@@ -124,7 +124,10 @@ jobs:
 
       - name: 🧪 Run native tests
         if: *build
-        run: cargo test --locked --workspace --exclude commonfabric-core-workloads
+        run: |
+          # The server's signed worker fixture launches the sibling binary.
+          cargo build --locked -p harness-binary --bin cf-harness
+          cargo test --locked --workspace --exclude commonfabric-core-workloads
 
       - name: 🧪 Check native pattern language table parity
         if: *build

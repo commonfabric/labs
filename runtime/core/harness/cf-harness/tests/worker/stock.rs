@@ -301,6 +301,7 @@ async fn t_effect_21() {
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     AboveCeiling,
+    PrivateKey,
     Inputs,
     Direct,
     Composed,
@@ -335,6 +336,11 @@ async fn requester_without_home_waits() {
 #[tokio::test]
 async fn above_ceiling_prompt_fails_before_dispatch() {
     run_stock(Scenario::AboveCeiling).await;
+}
+
+#[tokio::test]
+async fn a_private_key_labels_every_prompt_part_without_changing_authorship() {
+    run_stock(Scenario::PrivateKey).await;
 }
 
 #[tokio::test]
@@ -465,13 +471,21 @@ export const Work=pattern((s:PatternState<State>)=>{
         }
         Scenario::Composed => source.replace("task.text,task.text+", r#"task.text+":",task.text+"#),
         Scenario::Private | Scenario::Unbounded => source.replace(",ceiling:[]", ""),
-        Scenario::PerUser | Scenario::AboveCeiling => source
+        Scenario::PerUser | Scenario::AboveCeiling | Scenario::PrivateKey => source
             .replace(
                 "const task=s.tasks.at(0)",
                 if scenario == Scenario::AboveCeiling {
                     "const task=s.notes.at(0)"
                 } else {
                     "const task=s.tasks.at(0)"
+                },
+            )
+            .replace(
+                ",ceiling:[]",
+                if scenario == Scenario::PrivateKey {
+                    r#",key:s.notes.at(0)?.text??"""#
+                } else {
+                    ",ceiling:[]"
                 },
             )
             .replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>")
@@ -485,7 +499,11 @@ export const Work=pattern((s:PatternState<State>)=>{
     let (plan, lineage) = install_work(dir, &source);
     let instance = install_queue(dir);
     home(dir);
-    let readers: &[u8] = &[];
+    let readers: &[u8] = if scenario == Scenario::PrivateKey {
+        &[1]
+    } else {
+        &[]
+    };
     let stamp = IntegrityAtom::PolicyCertified {
         policy_id: "harness".into(),
         enforcer: None,
@@ -493,7 +511,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     let spec = SinkSpec {
         repeatable: false,
         integrity: vec![stamp.clone()],
-        response_confidentiality: readers
+        ceiling: readers
             .iter()
             .map(|&n| vec![Atom::User(key(n).did().to_string())])
             .collect(),
@@ -627,6 +645,38 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert!(inputs["list"]["instance"].is_string());
     assert_eq!(inputs["list"]["path"], "tasks");
 
+    let parts: Vec<(String, Label)> =
+        serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
+    let author = if scenario == Scenario::OtherAuthor {
+        4
+    } else {
+        1
+    };
+    assert_eq!(
+        parts[1].1.integrity.iter().any(
+            |a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==key(author).did().as_str())
+        ),scenario!=Scenario::Composed,
+        "{parts:?}"
+    );
+    assert!(
+        !parts[2]
+            .1
+            .integrity
+            .iter()
+            .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
+    );
+    if scenario == Scenario::PrivateKey {
+        let trigger = vec![vec![Atom::User(key(1).did().to_string())]];
+        assert!(
+            parts
+                .iter()
+                .all(|(_, label)| label.confidentiality == trigger)
+        );
+        drop((worker, owner));
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+        return;
+    }
     let refused = owner.read(&view("refusal"), Read::default()).await.unwrap();
     assert!(fields(&refused)["0"].is_string(), "{refused}");
     assert_eq!(fields(&refused)["1"], false);
@@ -673,26 +723,6 @@ export const Work=pattern((s:PatternState<State>)=>{
             "{result}"
         );
     }
-    let parts: Vec<(String, Label)> =
-        serde_json::from_str(fields(&queue)["9"].as_str().unwrap()).unwrap();
-    let author = if scenario == Scenario::OtherAuthor {
-        4
-    } else {
-        1
-    };
-    assert_eq!(
-        parts[1].1.integrity.iter().any(
-            |a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==key(author).did().as_str())
-        ),scenario!=Scenario::Composed,
-        "{parts:?}"
-    );
-    assert!(
-        !parts[2]
-            .1
-            .integrity
-            .iter()
-            .any(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
-    );
     let read_note = matches!(scenario, Scenario::Direct | Scenario::Private);
     let mut steps = vec![
         calls("report_progress", json!({"message":"started"})),

@@ -215,6 +215,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 });"#;
 
 #[test]
+fn rejects_an_empty_agent_prompt_array() {
+    for empty in ["[]", "[] as string[]"] {
+        let source = TASKS.replace(r#"[task.text,"Please summarize"]"#, empty);
+        assert!(
+            matches!(compile(&source), CompileResponse::Rejected(_)),
+            "{empty}"
+        );
+    }
+}
+
+#[test]
 fn t_lang_30() {
     let compiled = accepted(TASKS);
     let plan = decode_plan(&compiled.with_debug()).unwrap().executable;

@@ -700,7 +700,11 @@ impl Live {
             out.remove(&2);
         }
         // RULING-PENDING(IDENT-26) Progress and result use the response bound.
-        row.field_labels.insert(11, update.field_labels[&milestone]);
+        let label = update
+            .field_labels
+            .get(&milestone)
+            .ok_or("Missing milestone label")?;
+        row.field_labels.insert(11, *label);
         effects.progress = Some((relation, row));
         Ok(Some(origin))
     }
@@ -763,7 +767,7 @@ impl Response {
                 let base = labels.class_shape(class).ok_or(ReasonClass::Policy)?;
                 let output = labels.class_shape(actual).ok_or(ReasonClass::Policy)?;
                 let prior = labels
-                    .class_shape(row.field_labels[&11])
+                    .class_shape(*row.field_labels.get(&11).ok_or(ReasonClass::Policy)?)
                     .ok_or(ReasonClass::Policy)?;
                 let shape = base.join(output).join(prior);
                 class = if let Some(id) = labels.find_class(&shape) {

@@ -207,7 +207,15 @@ impl World {
 
     pub fn command(&self, name: &str) -> Command {
         let path = match option_env!("CARGO_BIN_EXE_commonfabric-row-server") {
-            Some(server) => Path::new(server).with_file_name(BINARY),
+            Some(server) => {
+                let path = Path::new(server).with_file_name(BINARY);
+                assert!(
+                    path.is_file(),
+                    "Missing `{}`. Run `cargo build --locked -p harness-binary --bin cf-harness` before the server worker tests.",
+                    path.display()
+                );
+                path
+            }
             None => PathBuf::from(BINARY),
         };
         binary::command(&path, &self.place, name)

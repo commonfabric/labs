@@ -381,6 +381,11 @@ impl<'a> Lower<'a, '_> {
         let text = self.ty(TypeDef::String);
         let strings = self.ty(TypeDef::Array { element: text });
         let e = opts["prompt"];
+        if let Expression::ArrayExpression(array) = e.get_inner_expression()
+            && array.elements.is_empty()
+        {
+            return Err(f.fail("LANG-137 requires at least one prompt part"));
+        }
         let prompt = if matches!(self.graph.checked(&f.file, e.span())?, Ty::Array(..)) {
             self.expected(f, e, strings)?
         } else {

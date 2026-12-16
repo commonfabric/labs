@@ -104,7 +104,14 @@ struct Task {
 /// subscription and any pending retry.
 async fn notice_loop<F: Future<Output = Result<()>>>(mut follow: impl FnMut() -> F) {
     let mut delay = Duration::from_secs(1);
-    while let Err(error) = follow().await {
+    loop {
+        let started = tokio::time::Instant::now();
+        let Err(error) = follow().await else {
+            return;
+        };
+        if started.elapsed() >= Duration::from_secs(60) {
+            delay = Duration::from_secs(1);
+        }
         eprintln!("cf-harness: notice unavailable: {error}");
         tokio::time::sleep(delay).await;
         delay = (delay * 2).min(Duration::from_secs(60));
@@ -423,6 +430,13 @@ impl Worker {
             .iter()
             .enumerate()
         {
+            let mut label = label.clone();
+            if unbounded(row) && !can_write(&row.response.0, &label.0) {
+                label.0.confidentiality = commonfabric_core_kernel::join_confidentiality(
+                    &label.0.confidentiality,
+                    &row.response.0.confidentiality,
+                );
+            }
             let authored = label
                 .0
                 .integrity
@@ -454,7 +468,7 @@ impl Worker {
                     PromptRole::Context
                 },
                 content: prompt.clone().into(),
-                label: (!label.is_public()).then(|| label.clone()),
+                label: (!label.is_public()).then_some(label),
                 evidence,
                 data: None,
             });
@@ -515,24 +529,28 @@ impl Worker {
     /// Waits for capacity before claiming, and rechecks the projection
     /// whenever an update wins the race with admission.
     async fn bounded(&self, updates: Updates) -> Result<()> {
-        let task = updates.borrow().as_ref().and_then(|r| r.task.clone());
-        let Some(task) = task else {
-            return self.follow(updates).await;
+        let bounds = {
+            let current = updates.borrow();
+            let Some(row) = current.as_ref() else {
+                return Ok(());
+            };
+            if !compatible(row, self.queue.profile.as_str()) {
+                return Ok(());
+            }
+            row.task.as_ref().map(|task| {
+                // RULING-PENDING(IDENT-26) Without a declared ceiling, claims
+                // carry the request bound and each output binds its conversation.
+                let ceiling = narrow(&self.ceiling, task.ceiling.as_ref());
+                let queue_bound = if unbounded(row) {
+                    row.response.clone()
+                } else {
+                    ceiling.clone()
+                };
+                (ceiling, queue_bound)
+            })
         };
-        // RULING-PENDING(IDENT-26) Both the queue verbs and provider calls
-        // carry the same narrowed bound on their acts-for sessions.
-        let ceiling = narrow(&self.ceiling, task.ceiling.as_ref());
-        // Claims carry only the request's bound. A run without a declared
-        // ceiling binds each output separately to its conversation.
-        let queue_bound = if task.ceiling.is_none() {
-            updates
-                .borrow()
-                .as_ref()
-                .ok_or("Request withdrawn")?
-                .response
-                .clone()
-        } else {
-            ceiling.clone()
+        let Some((ceiling, queue_bound)) = bounds else {
+            return self.follow(updates).await;
         };
         let mut engine = self
             .queue
@@ -722,10 +740,14 @@ impl Worker {
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(self.queue.profile.clone()));
         };
-        if task
-            .parts
-            .iter()
-            .any(|(_, label)| !can_write(&label.0, &self.ceiling.0))
+        if task.parts.is_empty() {
+            return Err("Missing prompt parts".into());
+        }
+        if (unbounded(row) && !can_write(&row.response.0, &self.ceiling.0))
+            || task
+                .parts
+                .iter()
+                .any(|(_, label)| !can_write(&label.0, &self.ceiling.0))
         {
             return Err("Prompt exceeds requested ceiling".into());
         }

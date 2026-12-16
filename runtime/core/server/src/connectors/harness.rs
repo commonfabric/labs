@@ -102,6 +102,10 @@ pub(crate) fn agent_bytes(
     let V::Bool(progress) = field(3)? else {
         return None;
     };
+    let trigger = labels.resolve(&payload.label).ok()?;
+    if parts.is_empty() || !trigger.exchange_units().is_empty() {
+        return None;
+    }
     let parts = parts
         .iter()
         .map(|v: &Datum| {
@@ -110,7 +114,9 @@ pub(crate) fn agent_bytes(
             Some((
                 string(&v.value)?,
                 Label {
-                    confidentiality: label.confidentiality().to_vec(),
+                    // VIEW-68 applies to the firing. Authorship belongs to
+                    // the bytes of this part alone (AGENT-50).
+                    confidentiality: label.join(trigger).confidentiality().to_vec(),
                     integrity: label.integrity().to_vec(),
                 },
             ))
@@ -615,6 +621,40 @@ mod tests {
     use super::*;
     use commonfabric_core_exec::{Datum, Reference, Value as V};
     use commonfabric_core_ir::plan::Text;
+
+    #[test]
+    fn refuses_empty_prompts_and_triggers_with_exchange_units() {
+        use commonfabric_core_kernel::{Atom, ExchangeUnit, FactoredLabel};
+
+        let mut labels = LabelDictionary::new();
+        let unit = ExchangeUnit::new(vec![vec![Atom::User("Ana".into())]], vec![], vec![]).unwrap();
+        let trigger = labels
+            .intern(FactoredLabel::new(Label::default(), vec![unit]).unwrap())
+            .unwrap();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| datum(V::Text(Text::from(v)));
+        let payload = |parts, label| {
+            Datum::new(
+                V::Record(
+                    [
+                        (0, datum(V::Array(parts))),
+                        (1, datum(V::Array(vec![]))),
+                        (2, text("")),
+                        (3, datum(V::Bool(false))),
+                        (4, text("{}")),
+                    ]
+                    .into(),
+                ),
+                label,
+            )
+        };
+        for request in [
+            payload(vec![], labels.public()),
+            payload(vec![text("Summarize")], trigger),
+        ] {
+            assert!(agent_bytes(&request, &labels, [1; 32], true).is_none());
+        }
+    }
 
     #[test]
     fn row_input_keeps_its_space_relation_and_identity_without_reading_contents() {
