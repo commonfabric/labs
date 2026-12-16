@@ -543,30 +543,130 @@ fn text_merge_limits_synchronous_work_at_multiple_levels_and_under_pressure() {
             if count < 128 {
                 assert_eq!(merges, 1);
             }
+            let rollbacks = store.wal_budget_rollbacks();
             store.write(|_| Ok(())).unwrap();
-            assert_eq!(store.take_work().transactions, 1);
+            let retries =
+                store.take_work().transactions - 1 + (store.wal_budget_rollbacks() - rollbacks);
+            if count < 128 {
+                assert_eq!(retries, 0);
+            } else {
+                // The last attempt under pressure exhausted its frame budget.
+                assert!((1..=4).contains(&retries), "{retries} retries");
+            }
         }
     }
 }
 
 #[test]
-fn text_merge_backs_off_when_one_posting_list_exceeds_the_wal_budget() {
+fn park_merges_an_idle_site_deferred_by_the_shared_attempt_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let mut store = store(&dir.path().join("text.sqlite"));
-    create(&mut store, FIRST);
-    let body = "a ".repeat(180_000);
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    let indexes = (1..=5)
+        .map(|id| Index { id, fields: 2 })
+        .collect::<Vec<_>>();
+    for &index in &indexes {
+        create(&mut store, index);
+    }
     for id in 0..16 {
-        seed(&mut store, FIRST, &[Note::new(id, "", &body)]);
+        let note = Note::new(id, "message", "body");
+        store
+            .write(|w| {
+                for &index in &indexes {
+                    w.change_text_index(index, None, note.project().as_ref())?;
+                }
+                note.write(w)
+            })
+            .unwrap();
     }
+    store.take_work();
+    store.write(|_| Ok(())).unwrap();
+    assert_eq!(store.take_work().transactions, 5);
+    let db = Connection::open(&path).unwrap();
+    let pending = || {
+        db.query_row(
+            "SELECT count(DISTINCT segid) FROM search_00000005_idx",
+            [],
+            |row| row.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(pending(), 16);
+    store.park().unwrap();
+    assert_eq!(pending(), 1);
+}
+
+#[test]
+fn text_merge_survives_more_than_the_segment_limit_after_an_oversized_posting_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let others = [
+        SECOND,
+        Index { id: 3, fields: 2 },
+        Index { id: 4, fields: 2 },
+    ];
+    for index in others {
+        create(&mut store, index);
+    }
+    let small = |w: &Writer, id| {
+        let note = Note::new(id, "small", "body");
+        others
+            .iter()
+            .try_for_each(|&index| w.change_text_index(index, None, note.project().as_ref()))
+    };
+    for id in 0..15 {
+        store.write(|w| small(w, id)).unwrap();
+    }
+    let body = "a ".repeat(180_000);
+    let mut notes = (0..16)
+        .map(|id| Note::new(id, if id == 0 { "last" } else { "" }, &body))
+        .collect::<Vec<_>>();
+    for note in &notes[..15] {
+        seed(&mut store, FIRST, std::slice::from_ref(note));
+    }
+    // The next turn starts just after FIRST. Three small merges leave
+    // one attempt for the large site before its page target must carry over.
+    store
+        .write(|w| {
+            small(w, 15)?;
+            change(w, FIRST, None, Some(&notes[15]))
+        })
+        .unwrap();
     assert_eq!(store.wal_budget_rollbacks(), 0);
-    seed(&mut store, FIRST, &[Note::new(16, "last", "body")]);
-    let retries = store.wal_budget_rollbacks();
-    assert_eq!(retries, 4);
-    for id in 17..=20 {
-        seed(&mut store, FIRST, &[Note::new(id, "last", "body")]);
+    store.take_work();
+    let marker = Note::new(16, "message", "body");
+    seed(&mut store, FIRST, std::slice::from_ref(&marker));
+    notes.push(marker);
+    assert_eq!(store.take_work().transactions, 4);
+    assert_eq!(store.wal_budget_rollbacks(), 1);
+
+    // The 8, 2 and 1 page steps all have to finish the common term.
+    // The fourth attempt can use the commit ceiling for that term.
+    store.write(|_| Ok(())).unwrap();
+    assert_eq!(store.wal_budget_rollbacks(), 4);
+    assert_eq!(store.take_work().transactions, 2);
+    for id in 17..=2072 {
+        let note = Note::new(id, if id >= 2069 { "last" } else { "message" }, "body");
+        store
+            .write(|w| change(w, FIRST, None, Some(&note)))
+            .unwrap_or_else(|error| panic!("append {id}: {error:?}"));
+        notes.push(note);
     }
-    assert_eq!(store.wal_budget_rollbacks(), retries);
-    assert_eq!(ranked(&store, "last", false, 0, 5).hits.len(), 5);
+    assert!(segments(&Connection::open(&path).unwrap()) < 128);
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    let result = ranked(&reopened, "last", false, 0, 5);
+    assert_eq!(result.hits.len(), 5);
+    assert_reference(
+        &result,
+        &notes.iter().collect::<Vec<_>>(),
+        "last",
+        &Default::default(),
+        0,
+        5,
+    );
 }
 
 #[test]

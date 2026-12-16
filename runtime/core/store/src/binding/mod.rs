@@ -343,10 +343,15 @@ enum OpenMode {
 // Includes rolled-back attempts and is shared across all sites in a write.
 const TEXT_MERGE_STEPS: usize = 4;
 
+#[derive(Clone, Copy)]
+enum MergeStep {
+    Pages(i32),
+    SingleTerm,
+}
+
 #[derive(Default)]
 struct TextMerges {
-    pending: BTreeMap<u32, crate::search::Index>,
-    cooldown: BTreeMap<u32, u8>,
+    pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
     next: u32,
 }
 
@@ -841,7 +846,19 @@ impl Store {
 
     pub(crate) fn cancel_text_merge(&mut self, id: u32) {
         self.text_merges.pending.remove(&id);
-        self.text_merges.cooldown.remove(&id);
+    }
+
+    // Reserve room for the next row batch and FTS5's merge output before
+    // the pinned FTS5 implementation exhausts its 2,000 segment IDs.
+    fn text_segment_limit(&self, index: crate::search::Index) -> Result<bool> {
+        self.db.run(|db| {
+            let sql = format!(
+                "SELECT EXISTS(SELECT 1 FROM search_{:08x}_idx GROUP BY segid
+                 LIMIT 1 OFFSET 1791)",
+                index.id,
+            );
+            Ok(db.query_row(&sql, [], |row| row.get(0))?)
+        })
     }
 
     /// Advances incremental merges in independent, WAL-bounded transactions.
@@ -855,47 +872,63 @@ impl Store {
         index: crate::search::Index,
         remaining: &mut usize,
     ) -> Result<()> {
-        if let Some(skip) = self.text_merges.cooldown.get_mut(&index.id) {
-            *skip -= 1;
-            if *skip == 0 {
-                self.text_merges.cooldown.remove(&index.id);
-            }
-            return Ok(());
-        }
-        let mut pages = 32;
+        let mut step = self
+            .text_merges
+            .pending
+            .get(&index.id)
+            .map_or(MergeStep::Pages(32), |&(_, step)| step);
         let mut progressed = false;
         while *remaining > 0 {
             if !self.db.run(|db| index.needs_merge(db, progressed))? {
                 break;
             }
             *remaining -= 1;
-            match self.transact(|db, _| db.run(|connection| index.merge(connection, pages))) {
-                Ok(true) => progressed = true,
-                Ok(false) => break,
-                // FTS5 finishes the current term even if it spans many leaves.
-                // Retry at 8, 2 and 1 pages, then defer an indivisible list.
-                Err(Error::WalBudgetExceeded) if pages > 1 && *remaining > 0 => {
-                    pages = (pages / 4).max(1)
+            let (pages, frames) = match step {
+                MergeStep::Pages(pages) => (pages, WAL_BATCH_FRAMES),
+                MergeStep::SingleTerm => (1, COMMIT_PAGES),
+            };
+            match self.transact_bounded(frames, |db, _| db.run(|c| index.merge(c, pages))) {
+                Ok(true) => {
+                    progressed = true;
+                    step = MergeStep::Pages(pages);
                 }
+                Ok(false) => break,
+                // FTS5 checks its page target between terms. Only a failed
+                // one-page step earns a retry under the commit ceiling.
                 Err(Error::WalBudgetExceeded) => {
-                    self.text_merges.cooldown.insert(index.id, 32);
-                    break;
+                    if frames == COMMIT_PAGES || self.text_segment_limit(index)? {
+                        self.transact(|db, _| unpublish_text_site(db, index.id))?;
+                        break;
+                    }
+                    step = if pages == 1 {
+                        MergeStep::SingleTerm
+                    } else {
+                        MergeStep::Pages((pages / 4).max(1))
+                    };
+                    if *remaining == 0 {
+                        self.text_merges.pending.insert(index.id, (index, step));
+                        return Ok(());
+                    }
                 }
                 Err(error) => return Err(error),
             }
         }
+        self.cancel_text_merge(index.id);
         Ok(())
     }
 
     // Rotate the first site so a busy low ordinal cannot starve later sites.
     fn merge_pending_text_indexes(&mut self) -> Result<()> {
         let mut remaining = TEXT_MERGE_STEPS;
-        let mut pending = std::mem::take(&mut self.text_merges.pending);
-        let first = pending.split_off(&self.text_merges.next);
-        for (id, index) in first.into_iter().chain(pending) {
-            if remaining == 0 {
+        while remaining > 0 {
+            let pending = &self.text_merges.pending;
+            let Some((&id, &(index, _))) = pending
+                .range(self.text_merges.next..)
+                .next()
+                .or_else(|| pending.first_key_value())
+            else {
                 break;
-            }
+            };
             self.text_merges.next = id.wrapping_add(1);
             self.advance_text_merge(index, &mut remaining)?;
         }
@@ -959,7 +992,16 @@ impl Store {
             self.rebuild_aggregate(*key)?;
         }
         let (value, installed, merges) = result?;
-        self.text_merges.pending = merges;
+        for (id, index) in merges {
+            let entry = self
+                .text_merges
+                .pending
+                .entry(id)
+                .or_insert((index, MergeStep::Pages(32)));
+            if entry.0 != index {
+                *entry = (index, MergeStep::Pages(32));
+            }
+        }
         if let Some(catalog) = installed {
             self.catalog = catalog;
         }
@@ -1197,6 +1239,30 @@ impl Drop for Store {
         self.idle_reader.take();
         self.readers.close();
     }
+}
+
+fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
+    if !db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.execute("DELETE FROM text_sites WHERE idx=?", [id])?;
+    }
+    if !db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_formats'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.execute("UPDATE search_formats SET ready=0 WHERE idx=?", [id])?;
+    }
+    Ok(())
 }
 
 fn page_size(db: &Database) -> Result<u64> {
@@ -1833,29 +1899,7 @@ impl Writer<'_> {
 
     /// Makes a site unavailable before its bounded teardown starts.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
-        self.write_op(|db| {
-            if !db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
-                db.execute("DELETE FROM text_sites WHERE idx=?", [index.id])?;
-            }
-            if !db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_formats'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
-                db.execute("UPDATE search_formats SET ready=0 WHERE idx=?", [index.id])?;
-            }
-            Ok(())
-        })
+        self.write_op(|db| unpublish_text_site(db, index.id))
     }
 
     /// Clears stale class mappings during teardown.
