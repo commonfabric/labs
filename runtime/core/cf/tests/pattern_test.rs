@@ -810,8 +810,8 @@ fn a_message_cannot_supply_a_sibling_fields_payload() {
         r#"ada.fills(field("title"),"Coffee"), ada.fills(field("New item")," Tea "),"#,
     );
     let dir = scenario(&pattern, &test);
-    let failure = run(dir.path(), &["main.test.ts"], 1);
-    assert!(failure.contains("missing field title"), "{failure}");
+    let failure = run(dir.path(), &["main.test.ts"], 2);
+    assert!(failure.contains("the event sends no title"), "{failure}");
 }
 
 #[test]
