@@ -28,6 +28,18 @@ describe("template properties", () => {
       ["cf-message-input", "buttonText"],
       ["cf-image-input", "maxImages"],
       ["cf-vstack", "gap"],
+      ...["variant", "tone", "block", "truncate"].map((n) => ["cf-text", n]),
+      ["cf-heading", "level"],
+      ["cf-heading", "noMargin"],
+      ["cf-separator", "orientation"],
+      ["cf-separator", "decorative"],
+      ...["label", "color", "size", "removable", "interactive"].map((n) => [
+        "cf-chip",
+        n,
+      ]),
+      ...["label", "description", "expandable", "expanded", "disabled"].map((
+        n,
+      ) => ["cf-list-item", n]),
     ]
   ) {
     it(`accepts the declared ${name} property on ${tag}`, () => {
@@ -47,6 +59,36 @@ describe("template properties", () => {
       expect(
         Reflect.get(root.elements(tag)[0], name === "$value" ? "value" : name),
       ).toBe("example");
+    });
+  }
+
+  // The heading's theme and the chip's retired variant are element
+  // properties the component table does not declare.
+  for (
+    const [tag, name] of [
+      ["cf-heading", "theme"],
+      ["cf-chip", "variant"],
+      ["cf-text", "textContent"],
+      ["cf-list-item", "onclick"],
+    ]
+  ) {
+    it(`refuses the undeclared ${name} property on ${tag}`, () => {
+      const { renderer, root } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template({
+          kind: "Component",
+          component: tag,
+          children: [],
+          events: new Map(),
+          properties: new Map([[name, { kind: "Constant", value: 0 }]]),
+        }),
+        new Map([[0, "example"]]),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([
+        { kind: "sink-violation", changeIndex: 0, templateKey: key(1) },
+      ]);
+      expect(Reflect.get(root.elements(tag)[0], name)).not.toBe("example");
     });
   }
 
