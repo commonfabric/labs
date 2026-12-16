@@ -233,7 +233,7 @@ pub async fn serve(
     if !config.dev_origins.is_empty() && !listen.ip().is_loopback() {
         return Err("Development origins require a loopback listener".into());
     }
-    let auth = auth.with_dev_origins(config.dev_origins)?;
+    let mut auth = auth.with_dev_origins(config.dev_origins)?;
     if let Some(mode) = options.compile_mode {
         config.compile.mode = mode;
     }
@@ -256,7 +256,20 @@ pub async fn serve(
     };
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
-    let directory = tokio::task::spawn_blocking(move || Directory::open(&spaces, policy)).await??;
+    let signer = auth.deployment.key.clone();
+    let directory = tokio::task::spawn_blocking(move || {
+        // Reserve the deployment's own space without consuming a creator grant.
+        let limit = policy
+            .creators
+            .entry(signer.did().to_string())
+            .or_insert(policy.default.unwrap_or_default());
+        *limit = limit.saturating_add(1);
+        let directory = Directory::open(&spaces, policy)?;
+        crate::directory::system::publish(&directory, &signer)?;
+        HostResult::Ok(directory)
+    })
+    .await??;
+    auth.deployment.system_patterns = true;
     #[cfg(feature = "embed-assets")]
     if embedded {
         http::publish_embedded(&public)?;

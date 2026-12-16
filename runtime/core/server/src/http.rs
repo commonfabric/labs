@@ -845,6 +845,7 @@ async fn description(State(state): State<Arc<HttpState>>, headers: HeaderMap) ->
     };
     let deployment = &state.auth.deployment;
     let snapshot = crate::lifecycle::Deployment {
+        system_patterns: deployment.system_patterns,
         key: deployment.key.clone(),
         sessions: deployment.sessions.clone(),
         config: crate::lifecycle::SessionConfig {

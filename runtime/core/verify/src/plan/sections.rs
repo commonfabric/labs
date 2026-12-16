@@ -1513,6 +1513,9 @@ impl Schema<'_> {
                 }
             }
             require(expected == event.session_reads, EventSessionReads)?;
+            if self.predecessor {
+                return Ok(());
+            }
             require(
                 event.prediction == Prediction::ConfirmedOnly
                     || !effects.context.contains(&ContextValue::SessionKey),
@@ -1643,7 +1646,7 @@ impl Schema<'_> {
             require(lookups.is_empty(), EventLookups)?;
             require(event.session_reads.is_empty(), EventSessionReads)?;
             require(
-                event.prediction == Prediction::ConfirmedOnly,
+                self.predecessor || event.prediction == Prediction::ConfirmedOnly,
                 EventPrediction,
             )?;
         }

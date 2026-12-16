@@ -210,7 +210,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 .await
         }
         Home(args::Home::Setup { entry, lock }) => {
-            install::home(&mut client, entry, lock.as_deref()).await
+            install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await
         }
         Save(s) | Check(s) => install::save(&mut client, &cli, s).await,
         Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,

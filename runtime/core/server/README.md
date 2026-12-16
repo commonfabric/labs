@@ -35,6 +35,13 @@ workflow, including `bin/cf dev --agent`, see
 Keep the seed private and stable across restarts. Operators can mount the seed
 as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
 
+At startup the deployment uses its key to publish the bundled Home and Proposals
+patterns with source for everyone. Its publication space has the deployment DID
+and a separate creation allowance. A changed plan starts a new release on the
+same lineage. The signed `/.well-known/cf-server` description names both
+lineages, the publisher and the space in `system_patterns`. The catalog can park
+between requests.
+
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
 `--any-creator-limit N` to allow every other principal up to N spaces each. The

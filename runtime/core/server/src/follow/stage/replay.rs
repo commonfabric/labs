@@ -229,6 +229,7 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
                 .map(|h| h.0),
         };
         let old = prior(live, lineage)?;
+        let before = old.as_ref().map(Prior::schema).transpose()?;
         let revision = live.core.running(lineage).map_or(0, |v| v.revision);
         let at = Occasion {
             space: live.core.space_id(),
@@ -238,24 +239,18 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
         };
         let proof = history
             .publication
-            .for_owner(
-                previous,
-                at,
-                old.as_ref().map(InstalledPlan::verified).as_ref(),
-                material,
-                u.number,
-            )
+            .for_owner(previous, at, before.as_ref(), material, u.number)
             .ok_or("Invalid restored admission")?;
         if commonfabric_core_exec::follow_upgrade_statement!(&proof, server, u.position)
             != signed.statement
         {
             return Err("Release does not match committed decision".into());
         }
-        let before = old.as_ref().map(InstalledPlan::verified);
+
         let cutover = api::Cutover {
             evidence: edge.or_else(|| proof.evidence()),
             previous: before.as_ref(),
-            migration: migration::restore(dir, live, f, revision, old.as_ref(), &plan, lock)?,
+            migration: migration::restore(dir, live, f, revision, before.as_ref(), &plan, lock)?,
             number: u.number,
             plan: &plan,
             imports: &imports,

@@ -207,7 +207,23 @@ fn lock(bytes: &[u8]) -> HostResult<PlanLock> {
     PlanLock::parse(std::str::from_utf8(bytes)?).map_err(|_| "Invalid release lock".into())
 }
 
-fn prior(live: &Live, lineage: LineageId) -> HostResult<Option<InstalledPlan>> {
+struct Prior {
+    plan: ExecutablePlan,
+    hash: PlanHash,
+    imports: Vec<InstalledPlan>,
+}
+
+impl Prior {
+    fn schema(&self) -> HostResult<commonfabric_core_verify::PlanSchema<'_>> {
+        Ok(commonfabric_core_verify::PlanSchema::stored_with_imports(
+            &self.plan,
+            self.hash,
+            &self.imports.iter().collect::<Vec<_>>(),
+        )?)
+    }
+}
+
+fn prior(live: &Live, lineage: LineageId) -> HostResult<Option<Prior>> {
     let Some(saved) = live.core.running(lineage) else {
         return Ok(None);
     };
@@ -230,14 +246,15 @@ fn prior(live: &Live, lineage: LineageId) -> HostResult<Option<InstalledPlan>> {
         .core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
-    Ok(Some(
-        InstalledPlan::install_with_imports(
-            &bytes,
-            saved.plan_hash,
-            &imports.iter().collect::<Vec<_>>(),
-        )
-        .map_err(|_| "Invalid prior executable")?,
-    ))
+    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
+    if plan.header.lineage != lineage {
+        return Err("Wrong prior lineage".into());
+    }
+    Ok(Some(Prior {
+        plan,
+        hash: saved.plan_hash,
+        imports,
+    }))
 }
 
 impl Prepared<'_> {
@@ -346,7 +363,7 @@ impl Prepared<'_> {
             return Err(migration::Restage.into());
         }
         let old = prior(live, lineage)?;
-        let before = old.as_ref().map(|p| p.verified());
+        let before = old.as_ref().map(Prior::schema).transpose()?;
         let plan = self.material.plan.verified();
         if plan.header.lineage != lineage {
             return Err("Wrong release lineage".into());
@@ -363,6 +380,9 @@ impl Prepared<'_> {
             .lineage_lock(lineage)?
             .map(|bytes| lock(&bytes))
             .transpose()?;
+        if old.is_some() && old_lock.is_none() {
+            return Err("Missing prior lock".into());
+        }
         let candidate = next_lock
             .upgrade_snapshot()
             .map_err(|_| "Invalid candidate lock")?;
@@ -484,15 +504,21 @@ fn acquire_turn(dir: &Shared, id: SpaceId) -> HostResult<crate::directory::creat
     })
 }
 
-pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
+pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration> {
     let key = mirror.key;
     let ids = mirror.spaces.lock().unwrap().clone();
     // A wake ticket completes after its destination has had a turn.
     // Never hold another space's writer while waiting for that turn.
     for &id in &ids {
         let mut turn = acquire_turn(dir, id)?;
+        let home = turn.slot.home(id);
         if let Some(live) = turn.slot.live.as_mut() {
+            let position = live.position;
             replay::restore(dir, live, key)?;
+            if home && live.position != position {
+                dir.homes.load(&live.core, id)?;
+                dir.invalidate_home(id);
+            }
         }
     }
     let source = Source::open(dir, key);
@@ -531,7 +557,9 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
             && let Some(r) = target
         {
             v.number = Some(r.number);
-            if let Some(refusal) = previous {
+            // Recheck a cached predecessor rejection against the stored schema.
+            // Other refusals still bind this release to the same decision.
+            if let Some(refusal) = previous.filter(|r| r.reason != "Invalid prior executable") {
                 v.changes = refusal.changes;
                 v.difference = refusal.difference;
                 refused(v, refusal.reason);
@@ -634,6 +662,13 @@ pub(super) fn refresh(dir: &Shared, mirror: &Mirror) -> HostResult<Duration> {
         }
         if changed || installed {
             live.publication_changed(installed)?;
+        }
+        if installed
+            && let Destination::Automatic(Some(turn)) = &dest
+            && turn.slot.home(id)
+        {
+            dir.homes.load(&dest.live()?.core, id)?;
+            dir.invalidate_home(id);
         }
         dest.reclaim(dir, LineageId(key.lineage))?;
     }

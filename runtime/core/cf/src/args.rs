@@ -195,8 +195,10 @@ pub struct Follow {
 #[derive(Subcommand)]
 pub enum Home {
     /// Create the authenticated principal's home and install its root
+    #[command(alias = "create")]
     Setup {
-        entry: PathBuf,
+        /// Use the bundled Home when no entry is supplied
+        entry: Option<PathBuf>,
         #[arg(long)]
         lock: Option<PathBuf>,
     },

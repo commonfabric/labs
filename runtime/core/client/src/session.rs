@@ -62,6 +62,7 @@ pub struct Client {
     /// Session count bound advertised by the deployment.
     pub max_sessions: Option<u32>,
     pub(crate) lock_edits: bool,
+    pub(crate) system_patterns: Option<Json>,
     pub(crate) credentials: Arc<Credentials>,
     pub(crate) endpoint: String,
     pub(crate) journal: Journal,
@@ -328,7 +329,7 @@ impl Client {
             deployment,
             journal,
         };
-        Self::authenticate(
+        let mut client = Self::authenticate(
             socket,
             host.into(),
             destination,
@@ -336,7 +337,9 @@ impl Client {
             reads_for,
             branch,
         )
-        .await
+        .await?;
+        client.system_patterns = body.get("system_patterns").cloned();
+        Ok(client)
     }
 
     async fn authenticate(
@@ -402,6 +405,7 @@ impl Client {
             limits: ready.limits,
             max_sessions: ready.max_sessions,
             lock_edits: ready.lock_edits,
+            system_patterns: None,
         }
     }
 
@@ -442,14 +446,16 @@ impl Client {
             authority: self.authority.clone(),
             deployment: self.deployment.clone(),
         };
-        Ok(Self::from_welcome(
+        let mut client = Self::from_welcome(
             ready?,
             self.commands.clone(),
             destination,
             credentials,
             reads_for,
             None,
-        ))
+        );
+        client.system_patterns.clone_from(&self.system_patterns);
+        Ok(client)
     }
 
     /// Connection-local number. Session zero uses untagged messages.

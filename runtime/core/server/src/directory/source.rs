@@ -17,7 +17,9 @@ use commonfabric_core_abi::{
     administration::{Condition, Options, Report},
     source::{self as wire, SaveResult, SourceMessage},
 };
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, PlanLock};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock,
+};
 use commonfabric_core_exec::space_instance::{
     self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
 };
@@ -635,10 +637,7 @@ struct Prepared {
     lock: PlanLock,
 }
 impl Prepared {
-    fn new(
-        request: &CompileRequest,
-        compiled: Box<commonfabric_core_compiler::CompiledPlan>,
-    ) -> HostResult<Self> {
+    fn new(request: &CompileRequest, compiled: Box<CompiledPlan>) -> HostResult<Self> {
         if request.lock_mode == LockMode::Check
             && request.lock.as_ref() != Some(&compiled.updated_lock)
         {
@@ -873,4 +872,110 @@ pub(super) fn replay(
         },
     );
     Ok(result)
+}
+
+impl Live {
+    /// Resolves the bundled plan against IDs reserved by earlier releases.
+    pub(super) fn compile_system(
+        &self,
+        pattern: &super::system::Pattern,
+    ) -> HostResult<(CompileRequest, Box<CompiledPlan>)> {
+        let lineage = pattern.plan.header.lineage;
+        let mut request = pattern.request.clone();
+        request.lock = self
+            .core
+            .lineage_lock(lineage)?
+            .map(|bytes| -> HostResult<_> {
+                PlanLock::parse(std::str::from_utf8(&bytes)?)
+                    .map_err(|_| "Invalid system lock".into())
+            })
+            .transpose()?;
+        let compiled = if request.lock.is_some() {
+            request.lock_mode = LockMode::Update;
+            let CompileResponse::Analyzed {
+                executable: Some(compiled),
+                ..
+            } = commonfabric_core_compiler::compile_in_process(&request)
+            else {
+                return Err("Cannot extend the deployment's system lock".into());
+            };
+            compiled
+        } else {
+            Box::new(pattern.compiled.clone())
+        };
+        Ok((request, compiled))
+    }
+
+    /// Installs a bundled compile through the same owner, lock and revision
+    /// checks as a signed save.
+    pub(super) fn save_system(
+        &mut self,
+        session: core::Session,
+        lineage: LineageId,
+        request: CompileRequest,
+        compiled: Box<CompiledPlan>,
+    ) -> HostResult<()> {
+        let current = self.core.running(lineage);
+        let previous = request
+            .lock
+            .as_ref()
+            .map(PlanLock::upgrade_snapshot)
+            .transpose()
+            .map_err(|_| "Invalid system lock")?;
+        let mut prepared = Prepared::new(&request, compiled)?;
+        let mut imports = std::mem::take(&mut prepared.installed);
+        self.include_prior(lineage, &mut imports)?;
+        let plans = prepared.plans()?;
+        let lock = prepared
+            .lock
+            .upgrade_snapshot()
+            .map_err(|_| "Invalid bundled lock")?;
+        let files = SourceFiles {
+            entry: request.entry,
+            modules: request
+                .modules
+                .into_iter()
+                .map(|(path, text)| (path, text.into_bytes()))
+                .collect(),
+            lock: prepared
+                .lock
+                .to_json()
+                .map_err(|_| "Invalid bundled lock")?
+                .into_bytes(),
+        };
+        let mut event = [0; 32];
+        getrandom::fill(&mut event).map_err(|_| "Missing system event randomness")?;
+        let result = with_plan_imports(&mut imports, || {
+            self.core.save(
+                session,
+                SaveRequest {
+                    client_event_id: &event,
+                    condition: current.map_or(SaveCondition::Absent, |v| {
+                        SaveCondition::Revision(v.revision)
+                    }),
+                    check: false,
+                    branch: None,
+                    now_ms: now() as i64,
+                    expected_plan_hash: Some(PlanHash(prepared.hash)),
+                },
+                || {
+                    Ok(CompiledSave {
+                        plans: &plans,
+                        files: &files,
+                        compiler_version: &prepared.version,
+                        lock: &lock,
+                        previous_lock: previous
+                            .as_ref()
+                            .map(|p| (current.and_then(|s| s.bundle_id), p)),
+                        consumers: &[],
+                        diagnostics: vec![],
+                    })
+                },
+            )
+        });
+        match result {
+            Ok(core::SaveResult::Saved(_)) => Ok(()),
+            other => Err(format!("System save failed: {other:?}").into()),
+        }
+    }
 }

@@ -469,7 +469,7 @@ impl VerifiedPlan<'_> {
     }
 }
 
-impl VerifiedPlan<'_> {
+impl PlanSchema<'_> {
     /// Checks the shape of a named root export across independently interned plans.
     pub fn accepts_export(
         &self,

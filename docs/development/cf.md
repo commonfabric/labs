@@ -37,13 +37,22 @@ export CF_KEY_FILE="$HOME/.cf/dev.key"
 cf home setup patterns/system/home/main.tsx --lock home.lock
 ```
 
-`home setup ENTRY [--lock FILE]` compiles locally to identify the root,
+`home setup [ENTRY] [--lock FILE]` compiles locally to identify the root,
 creates the personal space, saves the source and installs the root with its
 owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
-Use `save` to update the source.
+`cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
+source bundled with the CLI.
+
+When the signed deployment advertises system patterns, setup with the bundled
+Home source and lineage follows its Home and Proposals releases automatically.
+Each matching follow keeps source and has no hold. Repeating setup preserves
+existing follow settings and withdrawals. To edit a followed lineage yourself,
+use `cf unfollow` before `cf save`. Custom Home sources, a different Home
+lineage, an explicit `cf dev --home-entry` and servers without system
+publications leave setup under manual control.
 
 Use `cf --help` or `cf COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
