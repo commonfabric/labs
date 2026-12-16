@@ -35,7 +35,10 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
             }
           },
           "trust": "mediator",
@@ -118,6 +121,7 @@
               "referents": [
                 {
                   "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
                   "kind": "order",
                   "shape": "an order of two loaves"
                 }

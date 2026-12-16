@@ -30,7 +30,10 @@
               },
               "secret": {
                 "value": "placed-by-the-kit"
-              }
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
             }
           },
           "trust": "mediator",

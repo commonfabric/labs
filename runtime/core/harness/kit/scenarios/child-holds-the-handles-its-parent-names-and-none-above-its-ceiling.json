@@ -125,6 +125,7 @@
               "referents": [
                 {
                   "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
                   "kind": "order",
                   "shape": "an order of two loaves"
                 }
