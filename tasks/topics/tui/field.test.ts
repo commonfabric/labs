@@ -218,6 +218,17 @@ describe("field", () => {
       expect(shown(field, 4)).toEqual(["cd|日"]);
     });
 
+    it("ignores clicks on the prompt and below the visible field", () => {
+      for (const multiline of [false, true]) {
+        const field = new Field("one two", multiline);
+        shown(field, 10, 2);
+        field.place(0, -1);
+        field.place(0, multiline ? 2 : 1);
+        type(field, "_");
+        expect(field.text).toBe("one two_");
+      }
+    });
+
     it("places the cursor where a click falls", () => {
       const field = new Field("one two three", true);
       shown(field, 9, 2);

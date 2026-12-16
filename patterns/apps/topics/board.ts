@@ -180,9 +180,12 @@ export const retractComment: (state: Discussion) => Verb<RemoveComment> =
       if (!state.comments.includes(item) || item.retracted !== undefined) {
         throw new Error("Choose a live comment.");
       }
+      if (issuer !== item.posted.by.principal) {
+        throw new Error("Only the author can retract this comment.");
+      }
       const topic = requireTopic(state.topics, item.topic);
       item.retracted = audit(author, issuer, time);
-      topic.commentCount -= 1;
+      topic.commentCount = Math.max(0, topic.commentCount - 1);
       topic.lastActivityAt = time;
     },
   );
@@ -195,13 +198,15 @@ export const comment: (state: Discussion) => Verb<Replies> = handler<
     state.revision = (state.revision ?? 0) + 1;
     for (const row of rows) {
       const topic = requireTopic(state.topics, row.topic);
-      const text = row.continuation.length === 0 ? row.text.trim() : row.text;
-      if (text === "") throw new Error("A comment needs text.");
+      const text = row.continuation.length === 0
+        ? row.text.trim()
+        : row.text + row.continuation.join("");
+      if (text.trim() === "") throw new Error("A comment needs text.");
       const posted = audit(row.author, issuer, time);
       state.comments.push({
         author: row.author.trim(),
         topic,
-        text: text + row.continuation.join(""),
+        text,
         continuation: row.continuation,
         posted,
         retracted: row.removed ? posted : undefined,
@@ -234,6 +239,9 @@ export const retractLink: (state: Resources) => Verb<RemoveLink> = handler<
       throw new Error("Choose a live link.");
     }
     const topic = requireTopic(state.topics, item.topic);
+    if (issuer !== item.posted.by.principal) {
+      throw new Error("Only the author can retract this link.");
+    }
     item.retracted = audit(author, issuer, time);
     topic.lastActivityAt = time;
   },
@@ -257,7 +265,7 @@ export const link: (state: Resources) => Verb<Links> = handler<
         topic,
         url,
         kind: row.kind,
-        caption: row.caption,
+        caption: row.caption.trim(),
         posted,
         retracted: row.removed ? posted : undefined,
       });
@@ -268,6 +276,13 @@ export const link: (state: Resources) => Verb<Links> = handler<
 
 type References = Pick<Board, "topics" | "revision" | "mentions">;
 
+function canMention(state: References, source: TopicRow, target: TopicRow) {
+  if (source === target) throw new Error("Choose another Topic.");
+  return !state.mentions.some((edge) =>
+    edge.source === source && edge.target === target
+  );
+}
+
 export const citeTopic = handler<
   { number: number; target: TopicRow },
   References
@@ -277,11 +292,7 @@ export const citeTopic = handler<
     const source = state.topics.find((row) => row.number === number);
     if (source === undefined) throw new Error("Topic unavailable.");
     requireTopic(state.topics, target);
-    if (
-      !state.mentions.some((edge) =>
-        edge.source === source && edge.target === target
-      )
-    ) {
+    if (canMention(state, source, target)) {
       state.mentions.push({ source, target });
     }
   },
@@ -296,7 +307,9 @@ export const mention = handler<
     for (const row of rows) {
       const source = requireTopic(state.topics, row.source);
       const target = requireTopic(state.topics, row.target);
-      state.mentions.push({ source, target });
+      if (canMention(state, source, target)) {
+        state.mentions.push({ source, target });
+      }
     }
   },
 );

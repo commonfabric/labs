@@ -109,15 +109,23 @@ function action(
       }
       const url = text.trim();
       checkIndexedText(url);
-      checkIndexedText(label);
+      const caption = label.trim();
+      checkIndexedText(caption);
       return {
         verb: "link",
         args: {
-          rows: [{ 0: author, 1: label, 2: kind, 3: false, 4: topic, 5: url }],
+          rows: [{
+            0: author,
+            1: caption,
+            2: kind,
+            3: false,
+            4: topic,
+            5: url,
+          }],
         },
         verify: (t, id) =>
           t.links.some((l) =>
-            l.address === id && l.url === url && l.label === label &&
+            l.address === id && l.url === url && l.label === caption &&
             l.kind === kind && l.addedBy === author
           ),
       };

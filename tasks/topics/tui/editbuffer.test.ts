@@ -169,7 +169,9 @@ test("editbuffer: kill-whole-line of the last line keeps no trailing newline", (
   const c = new EditBuffer("a\nb");
   c.row = 1; // on "b", the last line
   c.killWholeLine();
-  assertEquals(c.killRing[0], "b", "last line carries no trailing newline");
+  assertEquals(c.killRing[0], "\nb");
+  c.yank();
+  assertEquals(c.text(), "a\nb");
 
   // A non-last line does have a terminating newline, which must be preserved.
   const d = new EditBuffer("x\ny");
@@ -200,6 +202,30 @@ test("editbuffer: backward kill word prepends and moves point", () => {
   b.killWordBackward(); // kills "beta"
   assertEquals(b.text(), "alpha ");
   assertEquals(b.col, 6);
+});
+
+test("delete inside a displayed cluster removes the whole character", () => {
+  for (const base of ["a", "\u202e", "\u200f"]) {
+    const b = new EditBuffer("x" + base + "\u0301y");
+    b.place(0, 2);
+    b.deleteForward();
+    assertEquals(b.text(), "xy");
+    assertEquals(b.col, 1);
+  }
+});
+
+test("edits before a mark invalidate its saved position", () => {
+  const b = new EditBuffer("abc\ndef");
+  b.moveBufferEnd();
+  b.setMark();
+  b.moveBufferStart();
+  b.insertNewline();
+  b.killRegion();
+  assertEquals(b.text(), "\nabc\ndef");
+  b.moveBufferEnd();
+  b.setMark();
+  b.deleteBackward();
+  assertEquals(b.mark, null);
 });
 
 test("editbuffer: kill region between mark and point", () => {

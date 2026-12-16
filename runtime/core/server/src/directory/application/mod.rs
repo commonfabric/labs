@@ -505,6 +505,7 @@ impl Execution<'_> {
         let mut pending_window = None;
         let posting_query = named.as_ref().and_then(|n| n.posting_query);
         let mut pending_search = None;
+        let mut loaded = None;
 
         let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
@@ -581,7 +582,7 @@ impl Execution<'_> {
                 },
             )
         } else {
-            let loaded = named.and_then(|named| {
+            loaded = named.and_then(|named| {
                 if configured || installed.ui.is_some() || peer.is_none() {
                     return None;
                 }
@@ -1177,6 +1178,9 @@ impl Execution<'_> {
                 if !matches!(source.source, RelationSource::Stored)
                     || source.allow_skip
                     || borrowed.contains(&relation)
+                    || loaded
+                        .as_ref()
+                        .is_some_and(|load| !load.scan(relation, false))
                     || !reads::local_fields(plan, relation)
                     || external_fields
                         .iter()

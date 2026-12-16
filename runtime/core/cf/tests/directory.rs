@@ -2649,8 +2649,15 @@ fn session_follows_parameterized_search_through_a_write() {
     let reply = receive();
     assert_eq!(reply["id"], 4);
     assert_eq!(column(&reply["reply"]), vec![json!("trees")]);
+    send(
+        json!({"id":5,"op":"call","address":format!("{app}/fill"),"event":"72".repeat(32),"args":{"rows":[{"0":3,"1":"treehouse"}]}}),
+    );
+    writeln!(stdin, "invalid").unwrap();
     drop(stdin);
-    assert!(process.0.wait().unwrap().success());
+    let committed = receive();
+    assert_eq!(committed["id"], 5);
+    assert_eq!(committed["reply"]["status"], "committed", "{committed}");
+    assert!(!process.0.wait().unwrap().success());
 }
 
 /// A literal search, an authored offset, and a second instance exercise
@@ -3408,6 +3415,87 @@ fn exported_verbs_use_fresh_session_defaults_with_and_without_a_root() {
             let read = s.ok(&["read", &format!("{app}/{output}")]);
             assert!(read["edits"].to_string().contains(expected), "{read}");
         }
+    }
+}
+
+#[test]
+fn topics_checks_final_indexed_values_and_the_original_poster() {
+    let s = Server::checking_loads();
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/apps/topics/ui.tsx");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&["save", space, entry.to_str().unwrap(), "--first"]);
+    let installed = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+    let app = installed["instance"].as_str().unwrap();
+    let invoke = |verb: &str, args| call(&s, &format!("{app}/{verb}"), args);
+    let file = |body: &str, rest: &str| {
+        invoke(
+            "file",
+            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+        )
+    };
+    // Both parts fit on their own. The event must settle without reaching SQLite.
+    let too_long = file(&"a".repeat(32750), "b");
+    assert_eq!(too_long["class"], "budget", "{too_long}");
+    let outcome = s.run(
+        1,
+        &["outcome", too_long["client_event_id"].as_str().unwrap()],
+        28,
+    );
+    assert_eq!(outcome["class"], "budget");
+    assert_eq!(
+        invoke(
+            "file",
+            json!({"rows":[{"0":"և".repeat(11000),"1":"","2":[],"3":"Hello"}]})
+        )["class"],
+        "budget"
+    );
+    let first = file("Hello", " world");
+    let second = file("Next", "");
+    let one = first["minted"][0].as_str().unwrap();
+    let two = second["minted"][0].as_str().unwrap();
+    let activity = format!("{app}/activity");
+    let page = s.ok(&["read", &activity, "--count", "1"]);
+    let cursor = two.rsplit_once(':').unwrap().1;
+    let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
+    for (window, expected) in [(page, two), (next, one)] {
+        let placed: Vec<_> = window["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["op"] == "place")
+            .map(|edit| edit["address"].as_str().unwrap())
+            .collect();
+        assert_eq!(placed, [expected]);
+    }
+    assert_eq!(
+        invoke("cite", json!({"number":1,"target":one}))["class"],
+        "handler"
+    );
+    let edge = json!({"0":one, "1":two});
+    let pair = invoke("mention", json!({"rows":[edge,edge]}));
+    assert_eq!(pair["minted"].as_array().unwrap().len(), 1);
+    let comment = |text: &str, rest: &str| {
+        invoke(
+            "comment",
+            json!({"rows":[{"0":"Ada","1":[rest],"2":false,"3":text,"4":one}]}),
+        )
+    };
+    assert_eq!(comment(" ", " ")["class"], "handler");
+    let posted = comment("", "Hello");
+    let link = invoke(
+        "link",
+        json!({"rows":[{"0":"Ada","1":"  ","2":"web","3":false,"4":one,"5":"https://example.org"}]}),
+    );
+    s.ok(&["grant", space, &did(2), "writer", "--confirm-stdin"]);
+    for (verb, receipt) in [("retractComment", posted), ("retractLink", link)] {
+        let item = receipt["minted"][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{receipt}"));
+        let args = json!({"author":"Ada","item":item}).to_string();
+        let target = format!("{app}/{verb}");
+        s.run(2, &["call", &target, &args], 24);
+        s.ok(&["call", &target, &args]);
     }
 }
 

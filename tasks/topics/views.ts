@@ -106,6 +106,7 @@ export async function watchSearch(
   signal: AbortSignal,
   receive: (items: Listing[]) => void,
 ) {
+  if (signal.aborted) return;
   const batches = new Map<string, Listing[]>();
   const stop = new AbortController();
   const until = AbortSignal.any([signal, stop.signal]);
@@ -215,7 +216,15 @@ const rows = z.array(z.object({ 0: row, 1: z.record(z.string(), z.unknown()) }))
   .transform((items) =>
     items.map((item) => ({ address: item[0], value: item[1] }))
   );
-const page = z.object({ 0: rows, 1: rows, 2: rows, 3: z.int(), 4: rows });
+// The compiler numbers the fields of detail alphabetically.
+const page = z.object({ 0: rows, 1: rows, 2: rows, 3: z.int(), 4: rows })
+  .transform((data) => ({
+    links: data[0],
+    mentions: data[1],
+    replies: data[2],
+    revision: data[3],
+    threads: data[4],
+  }));
 
 /** A later board revision superseded an incomplete page. */
 export class ConcurrentEdit extends Error {}
@@ -226,24 +235,26 @@ async function complete(
   first: unknown,
 ) {
   const data = page.parse(first);
-  const groups = [data[4], data[2], data[0], data[1]];
+  const groups = [data.threads, data.replies, data.links, data.mentions];
   let current = data;
   for (
     let start = 128;
-    [current[0], current[1], current[2]].some((batch) => batch.length === 128);
+    [current.links, current.mentions, current.replies].some((batch) =>
+      batch.length === 128
+    );
     start += 128
   ) {
     current = page.parse(
       scalar(new Window(), await session.read("detail", { number, start })),
     );
-    if (current[3] !== data[3]) {
+    if (current.revision !== data.revision) {
       throw new ConcurrentEdit(
         "The discussion changed while paging. Read it again.",
       );
     }
-    for (const item of current[2]) groups[1].push(item);
-    for (const item of current[0]) groups[2].push(item);
-    for (const item of current[1]) groups[3].push(item);
+    for (const item of current.replies) data.replies.push(item);
+    for (const item of current.links) data.links.push(item);
+    for (const item of current.mentions) data.mentions.push(item);
   }
   const [topic] = assemble(groups);
   if (!topic || Number(topic.number) !== number) {

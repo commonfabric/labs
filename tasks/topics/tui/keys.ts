@@ -1,15 +1,4 @@
-/**
- * Decodes raw terminal bytes into normalized {@link Key} events.
- *
- * Pure and incremental: {@link decodeKeys} returns the keys it could fully
- * parse plus any trailing bytes that form an incomplete escape sequence, which
- * the caller prepends to the next read. A lone ESC at the end of a read is
- * emitted as Escape immediately (local terminals deliver `ESC [ A` arrows in a
- * single read, so a solitary ESC means the Escape key) — this keeps Escape
- * responsive at the cost of mis-handling escape sequences split across reads,
- * which does not happen for local TTY input.
- */
-
+/** A normalized terminal input event. */
 export interface Key {
   /**
    * Normalized name: an arrow/nav name ("up", "down", "left", "right",
@@ -64,6 +53,17 @@ export interface DecodeResult {
   readonly rest: Uint8Array;
 }
 
+/**
+ * Decodes raw terminal bytes into normalized {@link Key} events.
+ *
+ * Pure and incremental: {@link decodeKeys} returns the keys it could fully
+ * parse plus any trailing bytes that form an incomplete escape sequence, which
+ * the caller prepends to the next read. A lone ESC at the end of a read is
+ * emitted as Escape immediately (local terminals deliver `ESC [ A` arrows in a
+ * single read, so a solitary ESC means the Escape key) — this keeps Escape
+ * responsive at the cost of mis-handling escape sequences split across reads,
+ * which does not happen for local TTY input.
+ */
 export function decodeKeys(buf: Uint8Array): DecodeResult {
   const keys: Key[] = [];
   let i = 0;
@@ -134,7 +134,7 @@ export function decodeKeys(buf: Uint8Array): DecodeResult {
       }
       if (n < 0x80) {
         const ch = String.fromCharCode(n);
-        keys.push({ name: ch, alt: true });
+        keys.push({ name: ch === " " ? "space" : ch, alt: true });
         i += 2;
         continue;
       }

@@ -235,7 +235,9 @@ async function main() {
       console.log(JSON.stringify({ matching: hits.length, topics }, null, 2));
     } else {
       for (const topic of topics) console.log(line(topic));
-      console.log(topics.length + " Topics shown.");
+      console.log(
+        topics.length + " of " + hits.length + " matching Topics shown.",
+      );
     }
     return;
   }

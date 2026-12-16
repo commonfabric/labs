@@ -112,7 +112,7 @@ const link = z.object({
   4: row,
   5: z.string(),
 });
-const edge = z.object({ 0: row, 1: row });
+const edge = z.object({ 0: row, 1: row, 2: z.int().positive(), 3: z.string() });
 
 /** Joins the four projections by permanent row address at a single revision. */
 export function assemble([threads, replies, links, mentions]: Rows[]) {
@@ -168,6 +168,7 @@ export function assemble([threads, replies, links, mentions]: Rows[]) {
     // Imported batches can contain multiple edges to the same destination.
     if (!source.edges[target]) source.mentions.push(target);
     source.edges[target] = address;
+    (source.mentionLabels ??= {})[target] = "top/" + r[2] + " " + r[3];
   }
   return [...topics.values()];
 }

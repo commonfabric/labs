@@ -60,7 +60,7 @@ const help = [
   "",
   "In the editor",
   "Ctrl-S review   Enter confirm   Esc keep draft",
-  "Ctrl-Z undo   Ctrl-Y redo   Ctrl-D discard draft",
+  "Ctrl-Z undo   Ctrl-R redo   Ctrl-D discard draft",
   "",
   "Press F1 or Esc to return.",
 ];
@@ -113,7 +113,11 @@ export function reader(topic: Topic, width: number) {
     );
   }
   for (const mention of topic.mentions) {
-    rows.push([span("→ " + mention.slice(-12), { fg: C.purple })]);
+    rows.push([
+      span("→ " + (topic.mentionLabels?.[mention] ?? mention.slice(-12)), {
+        fg: C.purple,
+      }),
+    ]);
   }
   for (const [i, comment] of topic.comments.entries()) {
     rows.push([], [
@@ -288,7 +292,7 @@ export class Browser {
     if (command !== "goto" && command !== "new" && !target) {
       return this.#report("Open a discussion first.");
     }
-    if (command !== "goto" && !this.#agent) {
+    if (command !== "goto" && command !== "mention" && !this.#agent) {
       return this.#report("Supply --agent-name or CF_AGENT_NAME to write.");
     }
     const key = command + "/" + (target?.address ?? "");
@@ -381,8 +385,9 @@ export class Browser {
       else if (k === "ctrl-s") e.confirm = true;
       else if (this.#state.drafts[e.key]?.invocation) {
         this.#report("Check outcome with Ctrl-S or discard with Ctrl-D.");
-      } else if (key.mouse?.down) e.field.place(key.mouse.x, key.mouse.y - 1);
-      else if (e.field.key(key) && e.command !== "goto") {
+      } else if (key.mouse?.down) {
+        e.field.place(key.mouse.x, key.mouse.y - 1);
+      } else if (e.field.key(key) && e.command !== "goto") {
         this.#state.drafts[e.key].text = e.field.text;
         this.#save();
       }
@@ -616,6 +621,8 @@ export class Browser {
       : this.#message || (this.#editor?.confirm
         ? this.#state.drafts[this.#editor.key]?.invocation
           ? "Check previous outcome?  Enter confirms   Esc cancels"
+          : this.#editor.command === "mention"
+          ? "Add mention?  Enter confirms   Esc edits"
           : "Submit as " + this.#agent + "?  Enter confirms   Esc edits"
         : this.#editor
         ? "Ctrl-S review   Esc keep draft   Ctrl-D discard"

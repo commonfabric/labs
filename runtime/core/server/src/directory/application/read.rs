@@ -315,6 +315,7 @@ impl Read {
                 sub,
                 tables,
                 &mut self.recipient,
+                &mut self.limit,
                 &installed,
                 projection,
                 &mut dependencies,
@@ -685,19 +686,10 @@ impl Read {
         let template = installed.plan.views[&view].template.is_some();
 
         let mut image =
-            match mounted.image(live, &subscription, &eval, &display, &mut labels, template)? {
+            match mounted.image(live, &subscription, &eval, &display, &mut labels, template) {
                 Ok(image) => image,
                 Err(reached) => {
-                    // The session learns the bound only where it may be shown
-                    // every row the evaluation was given.
-                    let visible = reached.bound.is_some()
-                        && world.rows.iter().all(|(_, row)| {
-                            row.fields
-                                .values()
-                                .map(|field| &field.label)
-                                .chain([&row.existence])
-                                .all(|label| labels.can_access_id(&display, label) == Ok(true))
-                        });
+                    let visible = reached.visible(&world, &display, &mut labels);
                     *failure = Some((reached, visible));
                     return None;
                 }

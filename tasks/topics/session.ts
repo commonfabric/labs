@@ -37,6 +37,12 @@ const envelope = z.object({
 });
 type Reply = z.infer<typeof envelope>["reply"];
 
+// Ranked replies and links can repeat a Topic. Merge the runtime's entire
+// search window by parent before applying the 50-Topic display limit.
+function windowSize(view: string) {
+  return view === "replies" || view === "resources" ? 1000 : 50;
+}
+
 /** A request owns its queue until completion, cancellation or connection loss. */
 export class Session implements AsyncDisposable {
   readonly board: Board;
@@ -124,7 +130,7 @@ export class Session implements AsyncDisposable {
   read(view: string, value?: Parameter) {
     return this.request({
       op: "read",
-      count: 50,
+      count: windowSize(view),
       address: this.board.address + "/" + view,
       parameters: value === undefined ? undefined : parameters(value),
     });
@@ -138,7 +144,7 @@ export class Session implements AsyncDisposable {
   ) {
     return this.#stream({
       op: "follow",
-      count: 50,
+      count: windowSize(view),
       after,
       address: this.board.address + "/" + view,
       parameters: value === undefined ? undefined : parameters(value),

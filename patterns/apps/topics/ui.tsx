@@ -92,6 +92,8 @@ export const Topics = pattern((state: PatternState<Board>) => {
       topic: row.topic,
     })),
     revision: state.revision ?? 0,
+    // A sorted projection needs an explicit prefix to compile as keyed rows.
+    // Keep the whole order addressable for cursors. Each request asks for 50.
     activity: state.topics.map((row) => listing(row)).toSorted((a, b) =>
       b.activity - a.activity || b.number - a.number
     ).slice(0, state.filedCount),
@@ -111,14 +113,14 @@ export const Topics = pattern((state: PatternState<Board>) => {
       searchText(state.comments, text, {
         fields: (row) => [row.text, row.author],
         prefix: true,
-      }).filter((hit) => hit.row.retracted === undefined).slice(0, 50).map(
+      }).filter((hit) => hit.row.retracted === undefined).map(
         (hit) => listing(hit.row.topic),
       ),
     resources: (text: string) =>
       searchText(state.links, text, {
         fields: (row) => [row.caption, row.url, row.author],
         prefix: true,
-      }).filter((hit) => hit.row.retracted === undefined).slice(0, 50).map(
+      }).filter((hit) => hit.row.retracted === undefined).map(
         (hit) => listing(hit.row.topic),
       ),
     related: (text: string) =>
@@ -179,7 +181,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
         row.source.number === page.number
       ).slice(page.start, page.start + 128).map((row) => ({
         address: row,
-        value: { source: row.source, target: row.target },
+        value: {
+          source: row.source,
+          target: row.target,
+          targetNumber: row.target.number,
+          targetTitle: row.target.title,
+        },
       })),
     }),
     retractLink: dropLink,
@@ -413,7 +420,9 @@ export const Topics = pattern((state: PatternState<Board>) => {
             {selectedNumber !== 0 && (
               <details>
                 <summary>Mention a topic</summary>
-                {topics.slice(0, shown).map((target) => (
+                {topics.slice(0, shown).filter((topic) =>
+                  topic.number !== selectedNumber
+                ).map((target) => (
                   <button
                     type="button"
                     onClick={() => cite({ number: selectedNumber, target })}

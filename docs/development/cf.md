@@ -362,8 +362,9 @@ which principal reads it.
   reply excludes the browser template, handlers and nested window data.
   Open the instance address in a browser to interact with the UI.
 - `cf session` shares a signed connection across concurrent requests. Send
-  one JSON object per line on stdin, with an increasing positive integer
-  `id` and an `op`. Each output line contains that `id` and a `reply` in
+  one JSON object per line on stdin with an `op` and a positive integer `id`.
+  Increase the ID for each new request. `cancel` reuses the ID of the follow it stops.
+  Each output line contains that `id` and a `reply` in
   the corresponding command's JSON format. Replies can interleave.
   - `read` and `follow` take an `address` and optional `parameters`, `count`
     and `after` as for `read`. For example,
@@ -373,7 +374,8 @@ which principal reads it.
   - `call` takes an `address`, an `args` record and an explicit hex event
     ID in `event`. A request requiring interactive consent is declined.
     `outcome` takes the same `event` to look up a journaled result.
-  - Closing stdin ends subscriptions and drains outstanding requests.
+  - Closing stdin or sending a malformed line or invalid request ID ends
+    subscriptions and drains outstanding requests before exit.
     If the connection fails, start a new session, reopen views and check
     outstanding event IDs with `outcome` before retrying a write.
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match

@@ -72,7 +72,9 @@ export function changes(before: Topic, after: Topic, topics: Topic[]) {
       const other = topics.find((t) => t.address === address);
       results.push({
         kind: added ? "mention" : "unmentioned",
-        text: other ? "top/" + other.number + " " + other.title : address,
+        text: other
+          ? "top/" + other.number + " " + other.title
+          : right.mentionLabels?.[address] ?? address,
       });
     }
   }

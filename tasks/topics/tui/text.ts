@@ -7,7 +7,7 @@
  */
 
 import { RESET, type Rgb, sgr, type Style, term } from "./ansi.ts";
-import { glyphFor } from "./display.ts";
+import { printable } from "./display.ts";
 import { palette as C } from "./theme.ts";
 import { charColumns, columns, graphemes } from "./width.ts";
 
@@ -29,10 +29,6 @@ export interface Span<C = never> {
 /** One row of a region, as runs of text. */
 export type Row<C = never> = Span<C>[];
 
-/** The characters that set the direction text runs in, or break a line. */
-const DIRECTING =
-  /[\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
-
 /**
  * A run of `text` in `style`, as {@link printable} draws it, linking to
  * `href` when there is one.
@@ -45,19 +41,7 @@ export function span(text: string, style: Style = {}, href?: string): Span {
   };
 }
 
-/**
- * `text` with a tab drawn as a space, and every other character a terminal
- * would act on rather than print, or that would turn the text around, drawn
- * as a glyph standing for it, so that what the board holds cannot drive the
- * terminal, and is measured as it is drawn.
- */
-export function printable(text: string): string {
-  let shown = "";
-  for (const char of text.replaceAll("\t", " ").replace(DIRECTING, "␦")) {
-    shown += glyphFor(char);
-  }
-  return shown;
-}
+export { printable };
 
 export { charColumns, columns, graphemes };
 

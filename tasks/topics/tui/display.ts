@@ -22,11 +22,22 @@ export function glyphFor(cp: string): string {
   return "␦";
 }
 
-/** Replace control characters in `text` with their Control Pictures glyphs. */
-function showControls(text: string): string {
-  let out = "";
-  for (const cp of text) out += glyphFor(cp);
-  return out;
+/** The characters that set the direction text runs in, or break a line. */
+const DIRECTING =
+  /[\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
+
+/**
+ * `text` with a tab drawn as a space, and every other character a terminal
+ * would act on rather than print, or that would turn the text around, drawn
+ * as a glyph standing for it, so that what the board holds cannot drive the
+ * terminal, and is measured as it is drawn.
+ */
+export function printable(text: string): string {
+  let shown = "";
+  for (const char of text.replaceAll("\t", " ").replace(DIRECTING, "␦")) {
+    shown += glyphFor(char);
+  }
+  return shown;
 }
 
 /**
@@ -40,7 +51,7 @@ export function characterAt(
   col: number,
 ): { start: number; end: number } {
   if (col >= chars.length) return { start: chars.length, end: chars.length };
-  const shown = showControls(chars.join(""));
+  const shown = printable(chars.join(""));
   let utf16Index = 0;
   for (let i = 0; i < col; i++) utf16Index += chars[i].length;
   const found = graphemeAt(shown, utf16Index);

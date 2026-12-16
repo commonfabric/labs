@@ -61,7 +61,10 @@ function board() {
         5: "https://example.org/",
       },
     }],
-    [{ address: space + "f".repeat(64), value: { 0: first, 1: second } }],
+    [{
+      address: space + "f".repeat(64),
+      value: { 0: first, 1: second, 2: 42, 3: "Bread" },
+    }],
   ]);
 }
 
@@ -153,6 +156,58 @@ describe("Topics board", () => {
     await expect(numberOf(session, second.replace("8090", "8091"))).rejects
       .toThrow();
   });
+  it("settles an already canceled search without opening a subscription", async () => {
+    await watchSearch(
+      {
+        follow: () => {
+          throw new Error("Unexpected subscription");
+        },
+      },
+      "pie",
+      AbortSignal.abort(),
+      () => {
+        throw new Error("Unexpected delivery");
+      },
+    );
+  });
+  it("counts distinct Topics after repeated hits in the same discussion", async () => {
+    const reply = (parents: string[]) => ({
+      status: "first",
+      edits: parents.flatMap((parent, i) => {
+        const address = space + i.toString(16).padStart(64, "0");
+        return [{ op: "place", address, at: i }, {
+          op: "update",
+          address,
+          fields: {
+            40: {
+              0: 500,
+              1: parent,
+              2: "Ada",
+              3: 1,
+              4: 200,
+              5: i + 1,
+              6: "Pie",
+            },
+          },
+        }];
+      }),
+    });
+    const session = {
+      follow: (view: string) =>
+        ReadableStream.from([
+          reply(
+            view === "replies"
+              ? [...Array.from({ length: 50 }, () => first), second]
+              : [],
+          ),
+        ]),
+    };
+    let seen: string[] = [];
+    await watchSearch(session, "pie", new AbortController().signal, (items) => {
+      seen = items.map((item) => item.address);
+    });
+    expect(seen).toEqual([first, second]);
+  });
   it("delivers direct search hits before secondary results and ignores superseded updates", async () => {
     const stop = new AbortController();
     type Packet = { status: string; edits: unknown[] };
@@ -220,6 +275,46 @@ describe("Topics board", () => {
     };
     const topics = await Array.fromAsync(observe(session, 7));
     expect(topics.map((t) => t.comments.length)).toEqual([1]);
+  });
+  it("pages outgoing mention rows and labels targets outside the watch list", async () => {
+    function result(start: number, count: number) {
+      const mentions = Array.from({ length: count }, (_, i) => ({
+        0: space + (i + start + 200).toString(16).padStart(64, "0"),
+        1: {
+          0: first,
+          1: space + (i + start).toString(16).padStart(64, "0"),
+          2: i + start + 10,
+          3: "Bread",
+        },
+      }));
+      const thread = {
+        0: first,
+        1: { 0: 500, 1: "Ada", 2: "Body", 3: [], 4: 100, 5: 7, 6: "Pie" },
+      };
+      return {
+        status: "first",
+        edits: [{ op: "place", address: first, at: 0 }, {
+          op: "update",
+          address: first,
+          fields: { 42: { 0: [], 1: mentions, 2: [], 3: 1, 4: [thread] } },
+        }],
+      };
+    }
+    const session = {
+      follow: () => ReadableStream.from([result(0, 128)]),
+      read: () => Promise.resolve(result(128, 1)),
+    };
+    const [topic] = await Array.fromAsync(observe(session, 7));
+    expect(topic.mentions).toHaveLength(129);
+    const before = { ...topic, mentions: topic.mentions.slice(0, 128) };
+    expect(changes(before, topic, [topic])).toEqual([{
+      kind: "mention",
+      text: "top/138 Bread",
+    }]);
+    expect(changes(topic, before, [before])).toEqual([{
+      kind: "unmentioned",
+      text: "top/138 Bread",
+    }]);
   });
   it("renders author and body text without passing terminal controls through", () => {
     const topic = board()[1];

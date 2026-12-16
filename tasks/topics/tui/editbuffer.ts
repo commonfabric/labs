@@ -175,18 +175,11 @@ export class EditBuffer {
   insert(s: string): void {
     this.#endKill();
     this.#endYank();
-    if (s.length === 0) return;
-    if (s.includes("\n")) {
-      for (const ch of s) {
-        if (ch === "\n") this.#splitLine();
-        else this.#insertChar(ch);
-      }
-      return;
-    }
-    for (const ch of [...s]) this.#insertChar(ch);
+    this.#insertRaw(s);
   }
 
-  #insertChar(ch: string): void { // a single code point
+  #insertChar(ch: string): void {
+    this.#checkMark(this.row, this.col);
     const cps = this.#chars(this.row);
     cps.splice(this.col, 0, ch);
     this.lines[this.row] = cps.join("");
@@ -200,6 +193,7 @@ export class EditBuffer {
   }
 
   #splitLine(): void {
+    this.#checkMark(this.row, this.col);
     const cps = this.#chars(this.row);
     const before = cps.slice(0, this.col).join("");
     const after = cps.slice(this.col).join("");
@@ -216,71 +210,57 @@ export class EditBuffer {
     this.#endKill();
     this.#endYank();
     if (this.col > 0) {
-      const cps = this.#chars(this.row);
-      // The whole character before the cursor goes, even when the cursor was
-      // put inside it.
       const { start, end } = this.#characterAt(this.row, this.col - 1);
-      cps.splice(start, end - start);
-      this.lines[this.row] = cps.join("");
+      this.#cut(this.row, start, this.row, end);
       this.col = start;
     } else if (this.row > 0) {
-      const previous = this.#chars(this.row - 1);
-      this.lines[this.row - 1] = previous.join("") + this.lines[this.row];
-      this.lines.splice(this.row, 1);
-      this.row -= 1;
-      this.col = previous.length;
+      const end = this.#lineLen(this.row - 1);
+      this.#cut(this.row - 1, end, this.row, 0);
+      this.row--;
+      this.col = end;
     }
   }
 
-  deleteForward(): void { // Delete / C-d
+  deleteForward(): void {
     this.#endKill();
     this.#endYank();
-    const cps = this.#chars(this.row);
-    if (this.col < cps.length) {
-      const next = this.#characterAt(this.row, this.col).end;
-      cps.splice(this.col, next - this.col);
-      this.lines[this.row] = cps.join("");
+    if (this.col < this.#lineLen(this.row)) {
+      const { start, end } = this.#characterAt(this.row, this.col);
+      this.#cut(this.row, start, this.row, end);
+      this.col = start;
     } else if (this.row < this.lines.length - 1) {
-      this.lines[this.row] = cps.join("") + this.lines[this.row + 1];
-      this.lines.splice(this.row + 1, 1);
+      this.#cut(this.row, this.col, this.row + 1, 0);
     }
   }
 
-  //
-  // kill / yank
-  //
-
-  /** C-k: kill to end of line; at end of line, kill the newline (join next). */
+  /** Kill to the end of the line, or join the next line at the end. */
   killLine(): void {
     this.#endYank();
-    const cps = this.#chars(this.row);
-    if (this.col < cps.length) {
-      const killed = cps.slice(this.col).join("");
-      this.lines[this.row] = cps.slice(0, this.col).join("");
-      this.#pushKill(killed, "append");
+    const end = this.#lineLen(this.row);
+    if (this.col < end) {
+      this.#pushKill(this.#cut(this.row, this.col, this.row, end), "append");
     } else if (this.row < this.lines.length - 1) {
-      this.lines[this.row] = cps.join("") + this.lines[this.row + 1];
-      this.lines.splice(this.row + 1, 1);
-      this.#pushKill("\n", "append");
+      this.#pushKill(this.#cut(this.row, end, this.row + 1, 0), "append");
     }
   }
 
-  /** Kill the whole current line (its text and its newline). */
+  /** Include the adjoining newline so a yank restores the line in place. */
   killWholeLine(): void {
     this.#endYank();
-    // The killed line has a terminating newline only when it is not the last
-    // line; killing the last line (no newline after it) must not add one, or a
-    // later yank would insert a spurious trailing newline.
-    const hadNewline = this.row < this.lines.length - 1;
-    const text = this.lines[this.row] + (hadNewline ? "\n" : "");
-    if (this.lines.length === 1) {
-      this.lines[0] = "";
-    } else {
-      this.lines.splice(this.row, 1);
-      if (this.row >= this.lines.length) this.row = this.lines.length - 1;
-    }
     this.col = 0;
-    this.#pushKill(text, "append");
+    if (this.row < this.lines.length - 1) {
+      this.#pushKill(this.#cut(this.row, 0, this.row + 1, 0), "append");
+    } else {
+      const last = this.row;
+      if (last > 0) {
+        this.row--;
+        this.col = this.#lineLen(this.row);
+      }
+      this.#pushKill(
+        this.#cut(this.row, this.col, last, this.#lineLen(last)),
+        "prepend",
+      );
+    }
   }
 
   killWordForward(): void { // M-d
@@ -371,6 +351,16 @@ export class EditBuffer {
   // helpers
   //
 
+  /** An edit before the mark invalidates its saved coordinates. */
+  #checkMark(row: number, col: number) {
+    if (
+      this.mark &&
+      (row < this.mark.row || (row === this.mark.row && col < this.mark.col))
+    ) {
+      this.mark = null;
+    }
+  }
+
   /** Cut text between two ordered points and return it; cursor left at a-side
    * is the caller's responsibility. */
   #cut(
@@ -379,6 +369,7 @@ export class EditBuffer {
     bRow: number,
     bCol: number,
   ): string {
+    if (aRow !== bRow || aCol !== bCol) this.#checkMark(aRow, aCol);
     if (aRow === bRow) {
       const cps = this.#chars(aRow);
       const out = cps.slice(aCol, bCol).join("");

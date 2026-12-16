@@ -470,6 +470,7 @@ impl Browser {
         sub: u32,
         tables: &mut Dictionaries,
         recipient: &mut Recipient,
+        limit: &mut Option<(crate::protocol::call::Limit, u64)>,
         installed: &InstancePlan,
         mut projection: Projection,
         dependencies: &mut BTreeSet<[u8; 32]>,
@@ -537,7 +538,12 @@ impl Browser {
         }
         let mut image = projection
             .mounted
-            .image(live, &request, &eval, &display, labels, project)?
+            .image(live, &request, &eval, &display, labels, project)
+            .map_err(|failure| {
+                if failure.visible(world, &display, labels) {
+                    *limit = failure.bound;
+                }
+            })
             .ok()?;
         windows.origins = projection.origins;
         if project {
@@ -789,6 +795,26 @@ pub(super) struct ReadFailure {
     pub bound: Option<(crate::protocol::call::Limit, u64)>,
 }
 
+impl ReadFailure {
+    // Which bound was reached depends on every row given to the evaluation.
+    pub(super) fn visible(
+        &self,
+        world: &World,
+        display: &commonfabric_core_kernel::Clearance,
+        labels: &mut LabelDictionary,
+    ) -> bool {
+        self.cause == commonfabric_core_exec::Refusal::Limit
+            && self.bound.is_some()
+            && world.rows.iter().all(|(_, row)| {
+                row.fields
+                    .values()
+                    .map(|field| &field.label)
+                    .chain([&row.existence])
+                    .all(|label| labels.can_access_id(display, label) == Ok(true))
+            })
+    }
+}
+
 impl MountedSearch {
     pub(super) fn image(
         &self,
@@ -798,12 +824,12 @@ impl MountedSearch {
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
         directory: bool,
-    ) -> Option<Result<views::Image, ReadFailure>> {
+    ) -> Result<views::Image, ReadFailure> {
         let mut render = |evaluator: &Evaluator| {
             view_image(eval.plan(), request, evaluator, display, labels, directory)
         };
         if self.sites.is_empty() {
-            return Some(render(eval));
+            return render(eval);
         }
         live.reader
             .borrow_mut()
@@ -816,7 +842,10 @@ impl MountedSearch {
                 };
                 Ok(render(&eval.with_postings(&postings)))
             })
-            .ok()
+            .map_err(|_| ReadFailure {
+                cause: commonfabric_core_exec::Refusal::Missing,
+                bound: None,
+            })?
     }
 }
 
@@ -1491,6 +1520,41 @@ export const Links=pattern((s:PatternState<State>)=>({
             .collect::<Vec<_>>();
         assert!(reader.windows(text.len()).any(|w| w == text));
         assert!(restricted.windows(text.len()).any(|w| w == text));
+    }
+
+    #[test]
+    fn read_limits_require_access_to_row_existence_and_fields() {
+        use commonfabric_core_exec::{Datum, Row, Value};
+        use commonfabric_core_kernel::Atom;
+        let policy = BrowserPolicy::default();
+        let mut labels = LabelDictionary::new();
+        let (_, display) = policy.session(&link_member(1), 0, &labels).unwrap();
+        let hidden = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(link_member(2).principal)]],
+                ..Default::default()
+            })
+            .unwrap();
+        let public = labels.public();
+        let failure = ReadFailure {
+            cause: commonfabric_core_exec::Refusal::Limit,
+            bound: Some((crate::protocol::call::Limit::Elements, 4096)),
+        };
+        for (existence, field, visible) in [
+            (public.clone(), public.clone(), true),
+            (public.clone(), hidden.clone(), false),
+            (hidden, public, false),
+        ] {
+            let mut world = World::default();
+            world.rows.insert(
+                client::session_key([2; 32], RelationId(7), 3),
+                Row {
+                    existence,
+                    fields: [(FieldId(0), Datum::new(Value::Int(1), field))].into(),
+                },
+            );
+            assert_eq!(failure.visible(&world, &display, &mut labels), visible);
+        }
     }
 
     #[test]

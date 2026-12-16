@@ -15,6 +15,13 @@ offline transition rehearsal have different exports. Confirm that
 `resources`, `related`, `lookup`, `revision` and `detail`. Each board has its
 own numbering.
 
+Before cutover, retire writers using other board versions. Verify the migrated
+comment counts against live comments and the activity timestamps against the
+latest changes. Recent activity sorts by the stored `lastActivityAt` field and
+the board maintains `commentCount` on each post and retraction. Both require all
+writers to use the current module. Only the original signing principal can
+retract a comment or link.
+
 Configure `CF_KEY_FILE` and the expected `CF_DEPLOYMENT`. The client uses
 `CF_SERVER` when supplied. Otherwise it uses the board authority with `wss://`,
 or `ws://` on loopback. A shell session can use a different signer. For the
@@ -37,13 +44,14 @@ retracted between observations leaves no live row.
 
 `search` lists recent activity. With words it uses the board's full-text
 indexes. All words must match one filing, comment or link. The final word can be
-a prefix. Each index returns up to 50 ranked hits. The task merges filings
-first, then live comments and links, dropping duplicate Topics and stopping
-at 50. A display name is searchable with its contribution. `similar` uses up to
-32 distinct words from the input and ranks titles and bodies matching any of
-them. Titles have double weight. The JSON `matching` count covers that bounded
-result after title exclusions, before `--limit`. Split words longer than 32,750
-bytes after index normalization.
+a prefix. The task merges up to 50 matching filings with live comments and
+links, in that order. Each child index can return up to 1,000 ranked hits.
+Duplicate parents count once toward the 50-Topic limit. Repeated hits can still
+fill the runtime's 1,000-hit window. A display name is searchable with its
+contribution. `similar` uses up to 32 distinct words from the input and ranks
+titles and bodies matching any of them. Titles have double weight. The JSON
+`matching` count covers that bounded result after title exclusions, before
+`--limit`. Split words longer than 32,750 bytes after index normalization.
 
 ## Using the terminal
 

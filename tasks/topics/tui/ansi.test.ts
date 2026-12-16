@@ -1,5 +1,5 @@
 import { assert, assertEquals } from "@std/assert";
-import { cpLen, hex, RESET, sgr, stripAnsi, term } from "./ansi.ts";
+import { hex, RESET, sgr, stripAnsi, term } from "./ansi.ts";
 import { columns, graphemeAt } from "./width.ts";
 import { test } from "@commonfabric/test-support/test";
 
@@ -21,31 +21,6 @@ test("stripAnsi / columns ignore escapes and measure wide characters", () => {
   assertEquals(columns(stripAnsi(colored)), 5);
   assert(colored.length > 5, "the colored form has escapes");
   assertEquals(columns("漢字"), 4);
-});
-
-test("cpLen counts a non-BMP glyph as one display column", () => {
-  // `𝑻` (U+1D47B) is a surrogate pair: two UTF-16 units, one column.
-  assertEquals("𝑻".length, 2, "two UTF-16 code units");
-  assertEquals(cpLen("𝑻"), 1, "one display column");
-  assertEquals(cpLen("a𝑻b"), 3);
-  assertEquals(cpLen(""), 0);
-  assertEquals(columns("𝑻 lift"), 6);
-});
-
-test("cpLen counts a lone surrogate as one column, as for...of does", () => {
-  for (
-    const text of [
-      "\udc7b",
-      "\udc7baB",
-      "a\ud835",
-      "\ud835\ud835\udc7b",
-      "\udc7b\ud835",
-    ]
-  ) {
-    assertEquals(cpLen(text), [...text].length, JSON.stringify(text));
-  }
-  assertEquals(cpLen("\udc7baB"), 3);
-  assertEquals(cpLen("\ud835\udc7b"), 1, "a pair is still one column");
 });
 
 test("hyperlink percent-encodes what in its address could drive the terminal, as UTF-8", () => {

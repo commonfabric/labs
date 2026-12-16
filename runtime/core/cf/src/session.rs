@@ -76,41 +76,52 @@ pub(super) async fn run(mut client: Client) -> Result<Value> {
     });
     let mut tasks: HashMap<u64, (bool, JoinHandle<()>)> = HashMap::new();
     let mut last = 0;
-    while let Some(line) = rx.recv().await {
-        let message: Value = serde_json::from_str(&line?)?;
-        let id = message["id"]
-            .as_u64()
-            .ok_or_else(|| usage("Expected a request id"))?;
-        tasks.retain(|_, (_, task)| !task.is_finished());
-        if message["op"] == "cancel" {
-            if let Some((true, task)) = tasks.get(&id) {
-                task.abort();
+    let result: Result<()> = async {
+        while let Some(line) = rx.recv().await {
+            let message: Value = serde_json::from_str(&line?)?;
+            let id = message["id"]
+                .as_u64()
+                .ok_or_else(|| usage("Expected a request id"))?;
+            tasks.retain(|_, (_, task)| !task.is_finished());
+            if message["op"] == "cancel" {
+                if let Some((true, task)) = tasks.get(&id) {
+                    task.abort();
+                }
+                continue;
             }
-            continue;
-        }
-        if id <= last {
-            return Err(usage("Use increasing positive request IDs").into());
-        }
-        last = id;
-        let live = message["op"] == "follow";
-        let session = client.clone();
-        let task = tokio::task::spawn_local(async move {
-            if let Err(error) = request(session, id, message).await {
-                let reply = match error.downcast::<Failure>() {
-                    Ok(failure) => failure.0,
-                    Err(error) => json!({"status":"error","message":error.to_string()}),
-                };
-                let _ = send(id, reply);
+            if id <= last {
+                return Err(usage("Use increasing positive request IDs").into());
             }
-        });
-        tasks.insert(id, (live, task));
+            last = id;
+            let live = message["op"] == "follow";
+            let session = client.clone();
+            let task = tokio::task::spawn_local(async move {
+                if let Err(error) = request(session, id, message).await {
+                    let reply = match error.downcast::<Failure>() {
+                        Ok(failure) => failure.0,
+                        Err(error) => json!({"status":"error","message":error.to_string()}),
+                    };
+                    let _ = send(id, reply);
+                }
+            });
+            tasks.insert(id, (live, task));
+        }
+        Ok(())
     }
-    for (_, (live, task)) in tasks {
+    .await;
+    // End every subscription before waiting on any outstanding write.
+    for (live, task) in tasks.values() {
+        if *live {
+            task.abort();
+        }
+    }
+    let mut drained = Ok(());
+    for (live, task) in tasks.into_values() {
         if !live {
-            task.await?;
-            continue;
+            drained = drained.and(task.await);
         }
-        task.abort();
     }
+    result?;
+    drained?;
     Ok(Value::Null)
 }

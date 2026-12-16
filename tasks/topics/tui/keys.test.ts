@@ -16,6 +16,7 @@ test("decode: printable characters and space", () => {
   assertEquals(keys[0].char, "a");
   assertEquals(keys[3].char, "\\");
   assertEquals(names(bytes(" ")), ["space"]);
+  assertEquals(decodeKeys(raw(27, 32)).keys, [{ name: "space", alt: true }]);
 });
 
 test("decode: enter, tab, backspace", () => {

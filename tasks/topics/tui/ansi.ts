@@ -1,11 +1,4 @@
-/**
- * Minimal ANSI escape-sequence helpers for terminal UIs.
- *
- * Self-contained (no dependencies). Colors use 24-bit truecolor
- * (`\x1b[38;2;r;g;bm`), which every modern macOS/Linux terminal we target
- * supports. When the output stream is not a TTY (or the user passes
- * `--no-color`) styling is suppressed at the call site, never here.
- */
+/** ANSI terminal controls and 24-bit colors for the interactive browser. */
 
 export type Rgb = readonly [number, number, number];
 
@@ -63,26 +56,6 @@ export function stripAnsi(text: string): string {
   return text.replace(ANSI_PATTERN, "");
 }
 
-/**
- * Number of code points in `s`, counted as `for...of` iterates them: a
- * surrogate pair counts once, and a lone surrogate counts once too. Column maths
- * uses this so glyphs like `𝑻` line up correctly.
- */
-export function cpLen(s: string): number {
-  let n = s.length;
-  for (let i = 1; i < s.length; i++) if (isSurrogatePairEnd(s, i)) n--;
-  return n;
-}
-
-/** Whether the UTF-16 unit at `i` is a low surrogate that completes a pair
- * with the high surrogate before it. */
-function isSurrogatePairEnd(s: string, i: number): boolean {
-  const unit = s.charCodeAt(i);
-  const previous = s.charCodeAt(i - 1);
-  return unit >= 0xdc00 && unit <= 0xdfff &&
-    previous >= 0xd800 && previous <= 0xdbff;
-}
-
 //
 // Terminal control
 //
@@ -98,18 +71,6 @@ export const term = {
   moveTo(row: number, col: number): string {
     return `${CSI}${row};${col}H`;
   },
-
-  /** Set the terminal's default background color (OSC 11). This is the color
-   * the terminal fills the area outside the character grid with — the sub-cell
-   * padding below the last row and beside the last column — which no cell can
-   * reach. */
-  setDefaultBg(rgb: Rgb): string {
-    const h = rgb.map((c) => c.toString(16).padStart(2, "0")).join("");
-    return `${OSC}11;#${h}${BEL}`;
-  },
-
-  /** Restore the terminal's own default background color (OSC 111). */
-  resetDefaultBg: `${OSC}111${BEL}`,
 
   /** `text` as a link to `url` (OSC 8), which a terminal without links
    * shows as the text alone. Every character of `url` outside printable

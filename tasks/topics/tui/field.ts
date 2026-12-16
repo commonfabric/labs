@@ -49,6 +49,7 @@ export class Field {
   /** The first row shown, and the width the field was last drawn at. */
   #top = 0;
   #width = 80;
+  #height = 0;
 
   /** For one line, the first column shown. */
   #left = 0;
@@ -186,19 +187,20 @@ export class Field {
    */
   draw(width: number, height: number, style: Style, cursor?: Style): Row[] {
     this.#width = width;
+    this.#height = this.#multiline ? height : 1;
     const b = this.#buffer;
     if (!this.#multiline) {
-      const chars = graphemes(b.lines[0]);
+      const chars = graphemes(printable(b.lines[0]));
       const at = graphemeIndex(chars, b.col);
       const before = columnsOf(chars.slice(0, at));
-      const wide = at < chars.length ? charColumns(printable(chars[at])) : 1;
+      const wide = at < chars.length ? charColumns(chars[at]) : 1;
       if (before < this.#left) this.#left = before;
       if (before + wide - this.#left > width) {
         // Scrolled to where a character begins, so that none is cut.
         let left = 0;
         for (const char of chars) {
           if (left >= before + wide - width) break;
-          left += charColumns(printable(char));
+          left += charColumns(char);
         }
         this.#left = left;
       }
@@ -212,7 +214,7 @@ export class Field {
     const charsOf = (line: number) => {
       let chars = split.get(line);
       if (chars === undefined) {
-        chars = graphemes(b.lines[line]);
+        chars = graphemes(printable(b.lines[line]));
         split.set(line, chars);
       }
       return chars;
@@ -244,16 +246,17 @@ export class Field {
    * drawn shows.
    */
   place(column: number, row: number): void {
+    if (row < 0 || row >= this.#height) return;
     this.#typing = false;
     const b = this.#buffer;
     if (!this.#multiline) {
-      const chars = graphemes(b.lines[0]);
+      const chars = graphemes(printable(b.lines[0]));
       b.place(0, codePointAt(chars, 0, chars.length, column + this.#left));
       return;
     }
     const segments = this.#layout(this.#width);
     const segment = segments[Math.min(this.#top + row, segments.length - 1)];
-    const chars = graphemes(b.lines[segment.line]);
+    const chars = graphemes(printable(b.lines[segment.line]));
     b.place(
       segment.line,
       codePointAt(
@@ -285,7 +288,7 @@ export class Field {
       text = "";
     };
     for (let index = from; index <= to; index++) {
-      const char = index < to ? printable(chars[index]) : " ";
+      const char = index < to ? chars[index] : " ";
       const wide = charColumns(char);
       if (skipped < left) {
         skipped += wide;
@@ -338,7 +341,7 @@ export class Field {
     const segments = this.#layout(this.#width);
     const here = this.#cursorSegment(segments);
     const segment = segments[here];
-    const chars = graphemes(b.lines[segment.line]);
+    const chars = graphemes(printable(b.lines[segment.line]));
     const column = columnsOf(
       chars.slice(
         graphemeIndex(chars, segment.start),
@@ -347,7 +350,7 @@ export class Field {
     );
     const target =
       segments[Math.max(0, Math.min(segments.length - 1, here + by))];
-    const into = graphemes(b.lines[target.line]);
+    const into = graphemes(printable(b.lines[target.line]));
     b.place(
       target.line,
       codePointAt(
@@ -412,7 +415,7 @@ export class Field {
  * space does. An empty line is one empty row.
  */
 export function breaks(line: string, width: number): [number, number][] {
-  const chars = graphemes(line);
+  const chars = graphemes(printable(line));
   const rows: [number, number][] = [];
   let start = 0;
   let startIndex = 0;
@@ -423,7 +426,7 @@ export function breaks(line: string, width: number): [number, number][] {
   let at = 0;
   for (let index = 0; index < chars.length; index++) {
     const char = chars[index];
-    const wide = charColumns(printable(char));
+    const wide = charColumns(char);
     if (used + wide > width && index > startIndex) {
       if (space > start) {
         rows.push([start, space]);
@@ -450,7 +453,7 @@ export function breaks(line: string, width: number): [number, number][] {
 }
 
 function columnsOf(chars: readonly string[]): number {
-  return chars.reduce((n, char) => n + charColumns(printable(char)), 0);
+  return chars.reduce((n, char) => n + charColumns(char), 0);
 }
 
 /** The grapheme of `chars` that the code point `cp` begins. */
@@ -476,7 +479,7 @@ function codePointAt(
   let cp = chars.slice(0, from).reduce((n, char) => n + [...char].length, 0);
   let used = 0;
   for (let index = from; index < to; index++) {
-    const wide = charColumns(printable(chars[index]));
+    const wide = charColumns(chars[index]);
     if (used + wide > column) return cp;
     used += wide;
     cp += [...chars[index]].length;

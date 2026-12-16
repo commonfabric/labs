@@ -42,7 +42,8 @@ filing, live comment or live link, including its author's display name. Filing
 matches come first, followed by comment and link matches. The task shows 20
 Topics by default and accepts up to 50. Use `similar` with a proposed body to
 find related Topics by relevance before filing. Use `--json` with search,
-similar and show. The result count covers the returned search window.
+similar and show. The `matching` count covers the bounded search window after
+title exclusions and before `--limit`.
 
 Choose a private file for `$seen` per board, signer and watch. Follow reports
 changes since the recorded baseline, or waits for a matching change and exits. A

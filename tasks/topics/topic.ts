@@ -26,6 +26,7 @@ export const discussion = z.object({
     addedAt: z.number(),
   })),
   mentions: z.array(z.string()),
+  mentionLabels: z.record(z.string(), z.string()).optional(),
   edges: z.record(z.string(), z.string()),
 });
 

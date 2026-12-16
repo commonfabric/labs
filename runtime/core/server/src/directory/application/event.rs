@@ -1963,6 +1963,13 @@ impl Execution<'_> {
             overlay.commit_decision = invocation(self.generation, m, disposition, true);
             overlay.commit_decision.record_observation(observation);
         }
+        // A tokenizer error inside SQLite would interrupt the whole batch.
+        // Refuse this event while its labeled decision is still available.
+        if !ExecSpaceCore::indexed_text_fits(plan, &overlay) {
+            let mut decision = overlay.commit_decision;
+            decision.refuse(RefusalReason::class(ReasonClass::Budget));
+            return Ok((EventOverlay::new(decision), vec![], Effects::default()));
+        }
         if installed.branch.is_some() {
             for request in requests.drain(..) {
                 let denied = |_| ReasonClass::Policy;

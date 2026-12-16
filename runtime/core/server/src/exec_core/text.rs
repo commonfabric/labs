@@ -31,6 +31,36 @@ fn directory_definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<
 }
 
 impl ExecSpaceCore {
+    /// Check each indexed column once, including values assembled by the handler.
+    pub(crate) fn indexed_text_fits(plan: &ExecutablePlan, overlay: &EventOverlay) -> bool {
+        if overlay.upserts.is_empty() {
+            return true;
+        }
+        let mut checked = BTreeSet::new();
+        for query in plan.queries.values() {
+            let Some(mut site) = Site::new(plan, query, 0) else {
+                continue;
+            };
+            site.fields
+                .retain(|&field| checked.insert((site.relation, field)));
+            if site.fields.is_empty() {
+                continue;
+            }
+            for (key, row) in &overlay.upserts {
+                if key.relation == site.relation
+                    && !site.texts(row).is_ok_and(|texts| {
+                        texts
+                            .iter()
+                            .all(commonfabric_core_store::search::fits_index)
+                    })
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Directory indexes partition each stored relation by instance owner.
     pub(crate) fn directory_site(
         snapshot: &binding::Snapshot,
