@@ -111,6 +111,7 @@ async function setup(options: {
   let pointer: unknown;
   const viewer = "did:example:viewer";
   let label = 1;
+  let theme: Record<string, string> = {};
   async function add(
     grants: GuestGrant[] = [],
     corrupt?: string,
@@ -152,7 +153,7 @@ async function setup(options: {
       clock: { now: () => 0 },
       read({ items: { cursor, count } }) {
         return {
-          theme: { mode: String(label) },
+          theme: { mode: String(label), ...theme },
           collections: {
             items: {
               label,
@@ -211,6 +212,9 @@ async function setup(options: {
     add,
     calls,
     presenceLabels,
+    setTheme(value: Record<string, string>) {
+      theme = value;
+    },
     setLabel(value: number) {
       label = value;
     },
@@ -246,6 +250,38 @@ async function open(page: Page, grants: GuestGrant[] = []) {
 }
 
 describe("T-CLIENT-16", { ignore: unitOnly }, () => {
+  it("applies the first theme over the port after an unthemed mount", () =>
+    exercise(async (page) => {
+      const frame = await open(page);
+      const read = () =>
+        frame.evaluate(() => ({
+          scheme: document.documentElement.getAttribute("data-color-scheme"),
+          density: document.documentElement.getAttribute("data-density"),
+          color: getComputedStyle(document.body).color,
+        }));
+      expect(await read()).toEqual({
+        scheme: null,
+        density: null,
+        color: "rgb(52, 55, 60)",
+      });
+      await page.evaluate(() => {
+        self.state.setTheme({
+          colorScheme: "dark",
+          density: "compact",
+          "--cf-theme-color-text": "#123456",
+        });
+        self.state.frames[0].frame.refresh();
+      });
+      await frame.locator("html[data-density=compact]").waitFor({
+        state: "attached",
+      });
+      expect(await read()).toEqual({
+        scheme: "dark",
+        density: "compact",
+        color: "rgb(18, 52, 86)",
+      });
+    }));
+
   it("inherits the host theme in a native control and a live opaque guest", () =>
     exercise(async (page) => {
       await page.evaluate(async () => {

@@ -16,9 +16,12 @@ import { GUEST_BASE_SHEET } from "./guest-base-sheet.ts";
 export type ThemeValue = readonly [name: string, value: string];
 
 /** Only declared, self-contained theme values may cross into guest CSS. */
-export function safeThemeValue(name: string, value: string): boolean {
-  return themeVariableNames().includes(name) && !!value.trim() &&
-    !/[;{}<>@\\!]|\/\*|\b(?:url|image|image-set|attr)\s*\(/iu.test(value);
+export function safeThemeValue(name: string, value: unknown): boolean {
+  return typeof value === "string" && themeVariableNames().includes(name) &&
+    !!value.trim() &&
+    // deno-lint-ignore no-control-regex -- Guest CSS excludes ASCII controls.
+    !/[\u0000-\u001f\u007f;{}<>@\\!]|\/\*|\b(?:url|src|image|image-set|attr)\s*\(/iu
+      .test(value);
 }
 
 const THEME_PREFIX = "--cf-theme-";
@@ -43,8 +46,8 @@ export function themeVariableNames(): readonly string[] {
 export function computedThemeValues(element: Element): ThemeValue[] {
   const computed = globalThis.getComputedStyle(element);
   return themeVariableNames().flatMap((name): ThemeValue[] => {
-    const value = computed.getPropertyValue(name).trim();
-    return safeThemeValue(name, value) ? [[name, value]] : [];
+    const value = computed.getPropertyValue(name);
+    return safeThemeValue(name, value) ? [[name, value.trim()]] : [];
   });
 }
 
@@ -52,15 +55,14 @@ export function computedThemeValues(element: Element): ThemeValue[] {
  * Returns the guest's theme stylesheet: `values` declared on `:root`, then the
  * guest base sheet.
  *
- * @throws When a name is outside the `--cf-theme-` namespace or a value is
- *   empty.
+ * @throws When a property is undeclared or its value is empty or unsafe.
  */
 export function guestThemeCss(values: readonly ThemeValue[]): string {
   for (const [name, value] of values) {
     if (!themeVariableNames().includes(name)) {
       throw new Error(debugStr`Not a \`--cf-theme-*\` property: $quote${name}`);
     }
-    if (!value.trim()) {
+    if (typeof value === "string" && !value.trim()) {
       throw new Error(debugStr`An empty value for $quote${name}`);
     }
     if (!safeThemeValue(name, value)) throw new Error("Invalid theme value");

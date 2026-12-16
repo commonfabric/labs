@@ -183,18 +183,23 @@ async function browserBuild(dir: string) {
     read("commonfabric_core_wasm.wasm"),
     read("worker.js"),
     read("main.js"),
-    read("map.js"),
+    read("map.js").catch((error) => {
+      if (error instanceof Deno.errors.NotFound) return undefined;
+      throw error;
+    }),
   ]);
 }
 
 /** Requires one consistent browser build before starting any database. */
-async function sharedBuild(routes: readonly { dir: string }[]) {
+export async function sharedBuild(routes: readonly { dir: string }[]) {
   const build = await browserBuild(routes[0].dir);
   if (routes.length === 1) return build;
-  const hashes = build.map((bytes) => sha256(bytes).toHex());
+  const hash = (bytes: Uint8Array | undefined) =>
+    bytes && sha256(bytes).toHex();
+  const hashes = build.map(hash);
   for (const { dir } of routes.slice(1)) {
     const other = await browserBuild(dir);
-    if (other.some((bytes, i) => sha256(bytes).toHex() !== hashes[i])) {
+    if (other.some((bytes, i) => hash(bytes) !== hashes[i])) {
       throw new Error("Rebuild all instances with the same browser assets.");
     }
   }

@@ -28,9 +28,11 @@ function installTheme(initial: GuestTheme) {
     for (const [name, value] of Object.entries(theme)) {
       if (name.startsWith("--cf-theme-")) rule.style.setProperty(name, value);
     }
-    root.dataset.colorScheme = theme.colorScheme;
-    root.dataset.density = theme.density;
-    rule.style.colorScheme = theme.colorScheme;
+    if (theme.colorScheme) {
+      root.dataset.colorScheme = theme.colorScheme;
+      rule.style.colorScheme = theme.colorScheme;
+    }
+    if (theme.density) root.dataset.density = theme.density;
   }
   apply(initial);
   globalThis.addEventListener("message", function attach(event) {
@@ -98,16 +100,14 @@ export function buildGuestDocument(options: {
   if (/\0|<!--/u.test(script)) throw new Error("Unsafe inline guest script");
   const hash = (source: string) =>
     encodeBase64(sha256(new TextEncoder().encode(source)));
-  const setup = options.theme
-    ? `(${installTheme.toString()})(${
-      JSON.stringify(options.theme).replaceAll("<", "\\u003c")
-    })`
-    : "";
-  const presentation = setup
-    ? `<style>${GUEST_BASE_SHEET}</style><script>${setup}</script>`
-    : "";
-  const scripts = [`'sha256-${hash(script)}'`];
-  if (setup) scripts.push(`'sha256-${hash(setup)}'`);
+  const initial = JSON.stringify(options.theme ?? {}).replaceAll(
+    "<",
+    "\\u003c",
+  );
+  const setup = `(${installTheme.toString()})(${initial})`;
+  const presentation =
+    `<style>${GUEST_BASE_SHEET}</style><script>${setup}</script>`;
+  const scripts = [script, setup].map((source) => `'sha256-${hash(source)}'`);
   const csp = [
     "default-src 'none'",
     `script-src ${scripts.join(" ")} 'wasm-unsafe-eval'`,

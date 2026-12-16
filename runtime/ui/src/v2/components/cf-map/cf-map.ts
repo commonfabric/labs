@@ -65,7 +65,8 @@ export class CFMap extends LitElement {
       this.#layer = mountMap(this, this.renderRoot.querySelector("div")!);
     } catch (error) {
       if (generation !== this.#generation) return;
-      this.renderRoot.querySelector("div")!.textContent = "Map unavailable";
+      const container = this.renderRoot.querySelector("div");
+      if (container) container.textContent = "Map unavailable";
       reportError(error);
     }
   }
