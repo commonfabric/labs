@@ -11,6 +11,7 @@ use commonfabric_core_protocol::space::{
     space_verb,
 };
 
+use crate::session::Key;
 use crate::{
     Address, Client, Entity, Failure, Id, Json, LabeledOutcome, Result, Surface, at, json, now,
     read::Target, space, usage, values,
@@ -48,7 +49,7 @@ impl Client {
         };
         genesis.signature = signer.try_sign(&genesis.signing_bytes())?.to_vec();
         let request = Create {
-            request_id: 1,
+            request_id: self.request_id()?,
             genesis,
         }
         .encode()
@@ -67,14 +68,14 @@ impl Client {
 
     pub(crate) fn created(&mut self, bytes: &[u8], address: &Address) -> Result<Json> {
         let Some(Created {
-            seq,
-            request_id: 1,
+            seq: _,
+            request_id: _,
             result,
         }) = Created::decode(bytes)
         else {
             return Err("Expected created".into());
         };
-        self.sequence(seq)?;
+
         Ok(match result {
             CreateResult::Created {
                 space_id,
@@ -154,13 +155,13 @@ impl Client {
             .await
     }
 
-    async fn call_inner(
+    pub(crate) async fn call_inner(
         &mut self,
         address: &Address,
         args: Json,
         id: Id,
         required_surface: Option<Surface>,
-        confirm: Confirmation<'_>,
+        confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
         let t = self.target(address, true).await?;
         let reserved = t.description.lineage.0 == *b"commonfabric-space-instance-v001";
@@ -280,7 +281,7 @@ impl Client {
         verb: SpaceVerbId,
         arguments: &[u8],
         surface: Surface,
-        confirm: Confirmation<'_>,
+        confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<Vec<u8>> {
         let space_id = space(&t.address)?;
         if !space_instance::SPACE_VERBS.contains(&(t.export.name.as_str(), verb)) {
@@ -288,23 +289,26 @@ impl Client {
         }
         let (digest, terms) = review_terms(verb, arguments)?;
         let request = Review {
-            request_id: 1,
+            request_id: self.request_id()?,
             space_id,
             verb_id: verb as u32,
         };
         let bytes = self
-            .exchange(request.encode().ok_or("Invalid review")?)
+            .exchange(
+                Key::Request(request.request_id),
+                request.encode().ok_or("Invalid review")?,
+            )
             .await?;
         let Some(Nonce {
-            seq,
-            request_id: 1,
+            seq: _,
+            request_id: _,
             nonce,
             expires_at_ms,
         }) = Nonce::decode(&bytes)
         else {
             return Err("Expected review nonce".into());
         };
-        self.sequence(seq)?;
+
         let terms = json!({
             "principal": self.principal.as_str(), "target": t.address.to_string(),
             "verb": t.export.name, "requirements": t.export.requirements,
