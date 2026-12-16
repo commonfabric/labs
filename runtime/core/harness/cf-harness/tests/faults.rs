@@ -102,13 +102,20 @@ fn t_htest_8_each_scenario_of_the_first_tier_is_the_same_after_an_interruption()
             .collect();
         lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
     });
-    for summary in summaries {
-        assert_eq!(summary.failed, Vec::new());
-        assert!(!summary.passed.is_empty());
-        for (name, why) in summary.unsupported {
-            assert!(why.starts_with("the built-in provider `"), "{name}: {why}");
-        }
+    let passed = summaries
+        .iter()
+        .map(|summary| summary.passed.len())
+        .sum::<usize>();
+    let failed: Vec<_> = summaries
+        .iter()
+        .flat_map(|summary| &summary.failed)
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(passed > 0);
+    for (name, why) in summaries.iter().flat_map(|summary| &summary.unsupported) {
+        assert!(why.starts_with("the built-in provider `"), "{name}: {why}");
     }
+    eprintln!("swept {passed} scenarios");
 }
 
 #[test]

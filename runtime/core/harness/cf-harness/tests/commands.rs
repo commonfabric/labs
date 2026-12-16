@@ -71,6 +71,29 @@ fn t_run_13_an_interrupt_cancels_the_run_and_the_command_exits_with_three() {
 }
 
 #[test]
+fn t_run_13_an_interrupt_while_a_provider_is_opened_cancels_the_run() {
+    // The interrupt arrives before the session has started its run. The
+    // configuration and the profiles are read by then.
+    let world = World::with_bakery(vec![held(says("Never sent."))]);
+    let mut child = world
+        .command("run")
+        .args(["--profile", "main", "Say hello."])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    assert!(world.endpoint.as_ref().unwrap().wait_for_requests(1, LIMIT));
+    let sent = std::process::Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    assert_eq!(
+        harness_kit::binary::exit(&mut child, LIMIT).unwrap().code(),
+        Some(3)
+    );
+}
+
+#[test]
 fn t_run_1_run_and_the_protocol_on_a_socket_give_the_same_log_and_the_same_export() {
     let steps = || {
         vec![

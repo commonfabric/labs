@@ -15,6 +15,7 @@ use harness_records::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader, Lines};
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::{
     configuration::{CommandLine, Configuration},
@@ -118,8 +119,14 @@ impl Client {
 
     /// The terminal report of `run`, from the follow of its session. An
     /// interrupt of the terminal cancels the run and goes on waiting for its
-    /// terminal state (AGENT-18).
-    async fn report(&mut self, session: &SessionId, run: &RunId) -> Result<SentReport, Stopped> {
+    /// terminal state (AGENT-18). `interrupts` holds those since the command
+    /// started, so one that arrived before the run did cancels it too.
+    async fn report(
+        &mut self,
+        session: &SessionId,
+        run: &RunId,
+        interrupts: &mut Signal,
+    ) -> Result<SentReport, Stopped> {
         let mut canceled = false;
         loop {
             while let Some(frame) = self.events.pop_front() {
@@ -129,7 +136,7 @@ impl Client {
             }
             let message = tokio::select! {
                 message = self.read() => message?,
-                _ = tokio::signal::ctrl_c(), if !canceled => {
+                _ = interrupts.recv(), if !canceled => {
                     canceled = true;
                     let cancel = Call::TurnCancel(SessionParams { session: session.clone() });
                     self.send(&cancel).await?;
@@ -170,6 +177,10 @@ pub(crate) async fn run(
     configuration: &Configuration,
     options: Options,
 ) -> Result<SentReport, Stopped> {
+    // Until the process listens, an interrupt ends it and leaves the run in
+    // flight.
+    let mut interrupts = signal(SignalKind::interrupt())
+        .map_err(|error| format!("The interrupt cannot be listened for: {error}."))?;
     let line = configuration.command_line.as_ref();
     let (mut client, service) = match socket::connect(&home.socket(), configuration, line).await? {
         Some((stream, secret)) => {
@@ -198,7 +209,7 @@ pub(crate) async fn run(
         }
     };
 
-    let turn = one_turn(&mut client, &options, line).await;
+    let turn = one_turn(&mut client, &options, line, &mut interrupts).await;
     if let Some(service) = service {
         service.stop().await;
     }
@@ -209,6 +220,7 @@ async fn one_turn(
     client: &mut Client,
     options: &Options,
     line: Option<&CommandLine>,
+    interrupts: &mut Signal,
 ) -> Result<SentReport, Stopped> {
     let state = match &options.session {
         Some(session) => {
@@ -271,7 +283,7 @@ async fn one_turn(
             ));
         }
     };
-    let report = client.report(&session, &run).await?;
+    let report = client.report(&session, &run, interrupts).await?;
     if options.session.is_none() && !options.keep_open {
         let close = Call::SessionClose(SessionParams { session });
         client.request::<SessionResult>(&close).await?;
