@@ -1,0 +1,138 @@
+{
+  "title": "The record of a bound prompt part holds which surface, subject, and bytes bound it apart from the label its caller stated, and the influence adds nothing to the conversation's label",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-54"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-8"
+    ],
+    "requirements": [
+      "AGENT-54"
+    ],
+    "tests": [
+      "T-AGENT-19"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "ceiling": {
+        "confidentiality": [
+          [
+            {
+              "user": "did:key:z6MkAda"
+            }
+          ]
+        ],
+        "integrity": []
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "text": "Hello."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Say hello.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            },
+            "label": {
+              "confidentiality": [
+                [
+                  {
+                    "user": "did:key:z6MkAda"
+                  }
+                ]
+              ],
+              "integrity": []
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "export": {
+        "records": [
+          {
+            "file": "events.jsonl",
+            "where": [
+              {
+                "pointer": "/kind",
+                "equals": "turn-started"
+              },
+              {
+                "pointer": "/body/parts/0/raw/stated_label",
+                "equals": {
+                  "confidentiality": [
+                    [
+                      {
+                        "user": "did:key:z6MkAda"
+                      }
+                    ]
+                  ],
+                  "integrity": []
+                }
+              },
+              {
+                "pointer": "/body/parts/0/raw/evidence/influence/surface",
+                "equals": "kit"
+              },
+              {
+                "pointer": "/body/parts/0/raw/evidence/influence/subject",
+                "equals": "did:key:z6MkKitOwner"
+              },
+              {
+                "pointer": "/body/parts/0/raw/evidence/influence/value_digest"
+              },
+              {
+                "pointer": "/labels/conversation",
+                "equals": {
+                  "confidentiality": [
+                    [
+                      {
+                        "user": "did:key:z6MkAda"
+                      }
+                    ]
+                  ],
+                  "integrity": []
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Hello."
+        }
+      }
+    }
+  ]
+}

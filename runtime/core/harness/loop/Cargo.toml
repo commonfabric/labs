@@ -4,6 +4,11 @@ version = "0.0.0"
 edition = "2024"
 publish = false
 
+[features]
+# Defects the conformance kit's own tests need a harness to have (HTEST-8,
+# T-HTEST-2). Off in every release.
+faults = ["harness-store/faults"]
+
 # The loop names no tool, no provider, and no product: of the harness it
 # depends on the records crate, the store crate, and the kernel, and on
 # nothing else (AGENT-2). The records crate is empty on WebAssembly, so this
@@ -17,5 +22,6 @@ serde_json = "1"
 tokio = { version = "1", features = ["macros", "sync"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+harness-store = { path = "../store", features = ["faults"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

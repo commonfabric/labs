@@ -3,6 +3,7 @@
 use super::*;
 use crate::frontend::Origin;
 
+#[derive(Clone)]
 pub(super) struct Application {
     pub site: String,
     pub target: String,
@@ -172,6 +173,8 @@ pub(super) fn declarations<'a>(
             };
             let name = if p.computed && graph.author(&body_file, p.key.span(), "UI") {
                 "[UI]".into()
+            } else if p.computed && graph.author(&body_file, p.key.span(), "TITLE") {
+                "[TITLE]".into()
             } else if !p.computed
                 && let Some(name) = p.key.static_name()
             {
@@ -518,8 +521,10 @@ pub(super) fn declarations<'a>(
                 decl.derived_sites.push(path.clone());
                 sites.insert((module.clone(), *start), path);
             }
-            if matches!(op, Ty::Author(name) if name == "nearest") {
-                let path = format!("{root}/nearest/{}", sites.len());
+            if let Ty::Author(name) = op
+                && matches!(name.as_str(), "nearest" | "searchText")
+            {
+                let path = format!("{root}/{name}/{}", sites.len());
                 decl.derived_sites.push(path.clone());
                 sites.insert((module.clone(), *start), path);
             }
@@ -557,6 +562,8 @@ pub(super) fn declarations<'a>(
             let fresh = !decl.handlers.contains(&name);
             if fresh {
                 decl.handlers.push(name.clone());
+                // An event can be the only use of an instance interface.
+                interface::declare(&ts[0], decl)?;
                 for (n, field) in ts[0].fields().into_iter().flatten() {
                     if schema::attribute(field, "RequiresMemberIntegrity").is_some() {
                         decl.policies.push(format!("{name}.{n}:requirement"));
@@ -799,6 +806,7 @@ impl<'a> Lower<'a, '_> {
         &mut self,
         f: &mut Frame,
         c: &'a CallExpression<'a>,
+        title: bool,
     ) -> Result<Value> {
         use commonfabric_core_ir::plan::Binding as Capture;
         if !f.pure {
@@ -825,10 +833,13 @@ impl<'a> Lower<'a, '_> {
         else {
             return Err(f.fail("pass an input record"));
         };
-        let app = self
-            .applications
-            .remove(&(f.file.clone(), c.span.start))
-            .ok_or_else(|| f.fail("bind the library result to a constant"))?;
+        let key = (f.file.clone(), c.span.start);
+        let app = if title {
+            self.applications.get(&key).cloned()
+        } else {
+            self.applications.remove(&key)
+        }
+        .ok_or_else(|| f.fail("bind the library result to a constant"))?;
         let mut captures = Map::new();
         let mut values = Map::new();
         for prop in &record.properties {
@@ -919,6 +930,24 @@ impl<'a> Lower<'a, '_> {
             }
             self.statement(f, st)?;
         }
+        let result = if title {
+            let Expression::ObjectExpression(record) = result.get_inner_expression() else {
+                return Err(f.fail("expected a pattern result"));
+            };
+            record
+                .properties
+                .iter()
+                .find_map(|prop| {
+                    let ObjectPropertyKind::ObjectProperty(prop) = prop else {
+                        return None;
+                    };
+                    (prop.computed && self.graph.author(&f.file, prop.key.span(), "TITLE"))
+                        .then_some(&prop.value)
+                })
+                .ok_or_else(|| f.fail("expected a child title"))?
+        } else {
+            result
+        };
         let output = self.expr(f, result)?;
         f.file = prior;
         f.env = env;

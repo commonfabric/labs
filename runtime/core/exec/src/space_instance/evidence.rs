@@ -107,7 +107,8 @@ impl SpaceInstance {
             .review_nonce(review.nonce, now_ms)
             .map_err(|_| Reason::new(ReasonClass::Unavailable))?
             .ok_or_else(|| field(4))?;
-        if issued.principal != session.principal
+        if issued.space != review.space_id
+            || issued.principal != session.principal
             || issued.verb != verb as u32
             || now_ms > issued.expires_at_ms
         {
@@ -155,7 +156,7 @@ impl ReviewNonceStore<'_> {
     ) -> Result<ReviewNonce, ReviewError> {
         let space = &mut *self.0;
         let refuse = |class| ReviewError::Refused(Reason::new(class));
-        if space.space_id() != space_id || space.role(principal).is_none() {
+        if space.space_id() != space_id || space.role(principal) != Some(super::Role::Owner) {
             return Err(refuse(ReasonClass::NotFound));
         }
         if acts_for || !verb_id.reviewed() {

@@ -185,6 +185,7 @@ struct MembershipChange {
     // Genesis, Grant, Revoke, Leave, or Redemption(invitation)
     cause: ChangeCause,
     evidence_digest: Option<[u8; 32]>,
+    surface: Option<ReviewSurface>,
 }
 ```
 
@@ -247,29 +248,33 @@ struct MembershipChange {
   session's signing key over the space, the verb's permanent identifier, the
   digest of the event's arguments in the encoding of the `abi` crate, the
   nonce, the time of the gesture, and the kind of surface that showed the
-  arguments: `shell` or `terminal`. The server verifies each covered field
+  arguments. The tags are 1 for `shell`, 2 for `terminal`, and 3 for
+  `native` (proposed, pending Q22). The server verifies each covered field
   against the nonce's record and the event that carries the evidence, builds
   none of it (LABEL-25), and consumes the nonce in the transaction that
   commits ([CLIENT-69](09-client-and-rendering.md#trusted-actions)). A
   client produces this evidence only on a surface of its own that showed the
   person every argument, and what the verb's requirement adds, and on which
-  the person then acted: the shell's surface outside every pattern's
-  elements (CLIENT-73), or the command line's prompt on a terminal. The
-  command line produces none when its input is not a terminal. A nonce is
+  the person then acted. The shell shows its control outside every pattern's
+  elements (CLIENT-73). The command line prompts on a terminal and produces
+  no evidence when its input is not a terminal. A native host shows its own
+  control outside every pattern's DOM and web view. Only the person's
+  explicit confirmation there authorizes the host to sign `native` evidence
+  for `grant`, `revoke`, `delete`, `invite`, or `recover`. A nonce is
   sent only to a session whose principal's role admits the verb, and a nonce
   that has lapsed is removed. A session with an `acts-for` link is sent no
   nonce ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)).
-  The record of SPACE-20 holds the kind of surface, and this holds for every
-  reviewed verb the space instance has, in this module and in others.
+  The space log retains the surface and evidence digest for each reviewed
+  verb. When membership changes, the record of SPACE-20 also holds them.
 - **SPACE-19.** `leave` is admitted from any principal that has an entry
   of its own, with no evidence. It removes that entry and leaves the
   `everyone` entry as it is, so a principal that leaves a space that
   admits everyone keeps the role everyone has.
 - **SPACE-20.** Every change to the member relation is recorded in the same
-  transaction as the change: the position, the acting principal, the
-  subject, the roles before and after, the cause, and the digest of the
-  evidence. The record is part of the monotone plane. A redelivered event
-  records nothing a second time
+  transaction as the change. The record holds the position, acting principal,
+  subject, roles before and after, cause and, for a reviewed change, the
+  evidence digest and surface. It belongs to the monotone plane. A
+  redelivered event records nothing a second time
   ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). The
   relation, this record, a consumed nonce, an invitation, and a redemption
   are rows of the space's file, written in that transaction. No part of a
@@ -407,12 +412,16 @@ struct MembershipChange {
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
   `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, with a nonce issued to another principal, with a lapsed nonce,
-  or by a key that is not the session's signing key is refused, and each
-  is refused again after a restart. A `grant` confirmed at the command
-  line's prompt commits, and its record states `terminal`. The command
-  line run with its input closed sends no event. A session with an
-  `acts-for` link is sent no nonce.
+  space, with a nonce issued to another principal, with a lapsed or spent
+  nonce, or by a key that is not the session's signing key is refused
+  before and after a restart. Changing the signed surface also fails.
+  A native confirmation of `grant`, `revoke`, `invite`, or `delete` commits
+  and its log record retains `native` across reopening. For `delete`, the
+  test reopens the final batch before the directory removes the file
+  (SPACE-22). Canceling the confirmation sends no event. A `grant` confirmed
+  at the command line's prompt commits, and its record states `terminal`.
+  The command line sends no event when its input is piped or closed.
+  A session with an `acts-for` link is sent no nonce.
 - **T-SPACE-13. The member list.** A reader subscribes to `members` and
   is sent every entry with its subject and its role, the `everyone` entry
   and an entry with the `sender` role included. A principal whose role is
@@ -467,7 +476,7 @@ built as this module proposes behind a marker that names the requirement.
 | Several owners, and the last one | SPACE-12, SPACE-13 | Not stated |
 | No owner by configuration | SPACE-14 gives no role to a service principal or to the space's key | The specification gives the owner capability to service principals without defining them |
 | Adding a member as a release | SPACE-18 requires a gesture that showed what the member will read | The specification says a new member reads existing data, and also that a wider audience is a new release judgment |
-| Evidence for a verb with no template | SPACE-25 signs the verb and its arguments, and counts a terminal's prompt as a surface | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
+| Evidence for a verb with no template | SPACE-25 signs the verb and its arguments and counts a terminal prompt and a host's native control (pending Q22) as surfaces | The specification defines a reviewed surface as a rendered tree and has no surface for an act of the system itself |
 | Removal | SPACE-15 applies it at the next check and rewrites no label | Not stated |
 | A deleted space | SPACE-23 makes it equal to a missing one for every principal | Not stated |
 | A home space's members | SPACE-13 fixes its owner and admits no reader or writer | The specification says a personal space has fixed membership and also that it can be converted |

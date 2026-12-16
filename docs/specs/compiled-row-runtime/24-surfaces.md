@@ -251,7 +251,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | End a removed member's reading | SPACE-15 | The role is checked at each use, and the member's subscriptions receive a `refusal` in the frame of the batch that changed it. |
 | Invite a person by a link | SHARE-3, SHARE-4, SHARE-5, SHARE-6 | An owner sends `invite` as a reviewed action for an open invitation with a role, uses, and an expiry, and the secret travels only in the link's fragment. |
 | Join, and retry a join | SHARE-8, SHARE-9, SHARE-10, SHARE-13 | `redeem`, sent from a session with no `acts-for` link, grants and records in one transaction, a second one by the same principal spends no use, and neither a retry nor a restore adds a removed member again. |
-| Preview before joining | SHARE-11 | The view `invitation` returns the note, the role, the expiry, the issuer, and the root lineage, and consumes nothing. |
+| Preview before joining | SHARE-11 | The view `invitation` returns the note, the role, the expiry, the issuer with any claimed space and inviter names, and the root lineage, and consumes nothing. |
 | Withdraw an invitation and keep its members | SHARE-7, SHARE-12 | `withdraw` stops later redemptions and removes no entry, and an issuer's invitations end when the issuer stops being an owner. |
 | Tell "joined" from "ready to show" | SHARE-9, SHARE-18 | A committed `redeem` returns the role and the root's address, and opening the root is a separate step that redeems nothing. |
 | Keep the list of a person's spaces | SPACE-24, SHARE-18, SHARE-2 | The list is rows in the home space, written after `create` and after `redeem` with client event identifiers derived from the space or the invitation. |
@@ -268,7 +268,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Bring a fix to the spaces that nobody opens | FOLLOW-54 | An operator's command wakes each space on its server that follows a publication, and each installs the release under its own follow. |
 | Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the sink bindings, the verbs in delegations, and the owners' statements of the first. No instance moves. |
 | Learn a deployment's invitation limits before issuing | Not served | The server description states features and no limits (CONN-3), so an `invite` over a bound is refused when it is sent. |
-| Carry a suggested profile and picture in an invitation | Not served | SHARE-3 gives an invitation a note of text and no other field for display. |
+| Carry a suggested profile and picture in an invitation | Not served | SHARE-3 limits display text to a note and optional space and inviter names. |
 | Ask the person whose data is shared again when the audience grows | Not served | SPACE-18 reviews a grant with the owner who makes it, and whether adding a member is a new release is a ruling module 21 lists. |
 | Tell a deleted space from a removed access | Not served | SPACE-23 returns the refusal of a missing space for both. |
 | Find the deployment that holds a space that moved | Not served | ADDR-19 keeps no forwarding, and a product that moves a space writes the new address where members read it. |
@@ -284,6 +284,8 @@ that runs the shell's engine client, from a build that CFS serves
 | --- | --- | --- |
 | Run the engine client in a web view | CONN-19, CONN-20 | CFS fetches a build's manifest, verifies each file, and serves the build, and the client lists the plan formats its core runs. |
 | Keep the person's root key out of the web view | IDENT-10, IDENT-22 | The web view's client makes a key and receives a delegation to it, and no private key is passed to a page or a host. |
+| Draw an instance in an element of a page CFS serves | CONN-20, SERVER-42 | The page imports the build's main module from CFS's origin and mounts an address in an element of its own document, without changing the page's location or history. It opens sessions with the server directly, from an origin the deployment lists in `host_origins`, and signs the server's authority in `open`. |
+| Keep a web view open past the delegation's expiry | IDENT-8, IDENT-20, CONN-14 | CFS has a newer `represents` statement signed for the same key before the current one expires, and the page opens a session under it beside each mount's session and moves the view onto it, which subscribes again from its positions without drawing the view again (CONN-15). A session still on the old statement closes with `authority` at its expiry, as it does after a revocation, and the page reports that end to its host. |
 | Pair a device | IDENT-10, IDENT-19 | The device makes a key, the person's client issues a `represents` delegation to it and records it, and the one-time code that carries the device's key identifier is the product's exchange. |
 | List devices and stop a lost one | IDENT-18, IDENT-19, IDENT-20 | The person reads `delegations` in the home space and revokes one, and the device's next use is refused. |
 | Act as a chosen profile | IDENT-11, IDENT-12 | The client presents the profile's control statement, and a session open as a profile reads nothing of its person's. |
@@ -297,7 +299,8 @@ that runs the shell's engine client, from a build that CFS serves
 | Show members with the cause of each one's access | SPACE-16, SPACE-20, SHARE-12 | Members are read from `members`, and owners read the cause of each change from `changes` and outstanding invitations from `invitations`. |
 | Receive notices of roster and membership changes | READ-14, SPACE-15 | CFS follows the views that hold them and is sent a `refusal` when its access ends. |
 | Make a named instance and change its source in place | LIFE-69, ADDR-17, LIFE-12, LIFE-67 | The tool instantiates, binds a name, and saves, and a `save` with `check` says whether stored data fits the new plan and why not. |
-| Confirm a reviewed action in a native control | Not served | CLIENT-65 and CLIENT-73 place a pattern's reviewed surface in the shell, SPACE-25 names the shell and a terminal for the verbs of the space instance, and a host's own control is neither. |
+| Confirm a reviewed space action in a native control | SPACE-18, SPACE-25 (proposed, pending Q22), IDENT-15 | The host calls `Client::call_reviewed` with `Surface::Native`, shows the arguments and required disclosures outside pattern web views, and confirms only when the person acts there. |
+| Confirm a pattern's reviewed action in a native control | Not served | CLIENT-65 and CLIENT-73 place a pattern's reviewed surface in the shell. |
 | Copy the root key to a new device by a code or a link | Not served | IDENT-10 gives each device a key of its own and keeps the root key out of storage. |
 | Open an address or identifier of the runtime this engine replaces | Not served | LIFE-31 mints a new identifier for every carried entity, and ADDR-20 refuses the earlier forms. |
 
@@ -375,7 +378,7 @@ is undecided.
 | Find a space that moved through its earlier address | CFS and Loom | ADDR-19. A forwarding record is an open question of module 18. |
 | Cancel an event that was sent | The agent harness | CALL-26. Work over many events is stopped by a verb its pattern exports. |
 | Tell a deleted space from one the principal may not open | The shell, CFS and Loom | SPACE-23, ADDR-15. A ruling module 21 lists. |
-| Produce evidence of a gesture in a host's native control | Weaver | CLIENT-65, CLIENT-73, SPACE-25. Whether a host's own control is a reviewed surface belongs with the ruling "Evidence for a verb with no template" in module 21. |
+| Confirm a pattern's reviewed action in a native control | Weaver | CLIENT-65 and CLIENT-73 require the shell. The proposed `native` surface in SPACE-25 covers only the space instance. |
 | Print a rendered view from a row client | The command line | READ-12. |
 | Keep and publish versions of a pattern outside a space | The command line | FOLLOW-1 publishes from a space. A place outside one is open in module 13, "Finding a pattern". |
 | Read the cause of a fault as the pattern's owner | The command line | SERVER-37. The cause is in the operator's log and in the file the inspector reads. |

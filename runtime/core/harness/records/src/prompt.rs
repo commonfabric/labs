@@ -207,6 +207,23 @@ pub struct PromptPart {
     /// The evidence of a direct command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PromptEvidence>,
+    /// For a part that is an image: the image's bytes. A sender leaves them
+    /// out where the session already holds the file `image` names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<ImageData>,
+}
+
+/// The bytes of an image a prompt part carries, in the standard base64
+/// alphabet with padding. The harness stores them as the file the part's
+/// `image` names, and no record holds them.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct ImageData(pub String);
+
+impl std::fmt::Debug for ImageData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "ImageData({} characters)", self.0.len())
+    }
 }
 
 /// One part of a prompt as the harness recorded it.
@@ -235,7 +252,8 @@ pub struct RecordedPartRaw {
     /// The label the part entered the context with: the stated label joined
     /// with the connection's default.
     pub label: Label,
-    /// The evidence the part arrived with, whether or not it was accepted.
+    /// The evidence the part arrived with, where it was accepted. A part
+    /// whose evidence was not has none.
     /// Its `influence` is the `PromptSlotInfluence` atom of AGENT-54.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PromptEvidence>,

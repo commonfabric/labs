@@ -1,7 +1,8 @@
 /**
  * Holds the Benchmarks workflow to what the dashboard reads it for: running
  * every benchmark file the dashboard names, and checking the report it
- * uploads.
+ * uploads. The separate compiled row job publishes JSON Lines outside the
+ * dashboard report.
  *
  * Two of the dashboard's numbers rest on a benchmark named outright -- the
  * machine factor it divides out of every trend, and the series the key
@@ -82,7 +83,9 @@ export function benchWorkflowProblems(
 ): readonly string[] {
   const problems: string[] = [];
   const steps = jobSteps(workflow);
-  const benching = steps.filter((words) => words.includes("bench"));
+  const benching = steps.filter((words) =>
+    words.some((word, index) => word === "deno" && words[index + 1] === "bench")
+  );
   const running = new Set(benching.flatMap((words) => [...words]));
   for (const file of namedBenchmarkFiles()) {
     if (!exists(file)) {

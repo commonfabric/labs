@@ -300,6 +300,7 @@ tagged! {
         105 => PrincipalOf { [kind: u32] values: Vec<ValueId> },
         106 => RowProbe { [relation: RelationId, row: ValueId, field: FieldId] reason: Option<UnavailableReason> },
         107 => MyRole { [viewer: ValueId] reference: Option<ValueId> },
+        108 => RowSeek { [relation: RelationId, index: SearchIndexId] values: Vec<ValueId>, first: bool },
     } operands([0u32; 4])
 }
 

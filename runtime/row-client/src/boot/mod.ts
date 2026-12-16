@@ -223,6 +223,9 @@ export function firstTransport(
   let pending: Bytes[] | undefined = [];
   let listener: RowTransportListener;
   return {
+    get welcome() {
+      return live.welcome;
+    },
     listen(target) {
       listener = target;
       listener.connected(true);

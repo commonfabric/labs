@@ -119,15 +119,6 @@ impl<'a> Checker<'a, '_> {
                 return Ok(result);
             }
         }
-        if let Expression::StaticMemberExpression(m) = &call.callee
-            && m.property.name == "stringify"
-            && matches!(&m.object, Expression::Identifier(id) if id.name == "JSON" && self.symbol(id).is_none())
-        {
-            return Err(self.error(
-                s,
-                "JSON.stringify is unavailable. Use cf-principal to display a principal",
-            ));
-        }
         let mut callee = self.expr(&call.callee, None)?;
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();
@@ -407,12 +398,60 @@ impl<'a> Checker<'a, '_> {
 
     fn author(&mut self, n: &str, ts: &[Ty], args: &Args<'a>, s: Span) -> Result<Ty> {
         Ok(match (n, ts, args) {
+            ("guest", [contract], [files]) => {
+                let declaration = crate::frontend::GuestDeclaration::parse(&self.file, files)?;
+                let sections = contract
+                    .fields()
+                    .ok_or_else(|| self.error(s, "expected a guest contract"))?;
+                for (name, section) in sections {
+                    if !matches!(
+                        name.as_str(),
+                        "inputs" | "presence" | "verbs" | "self" | "participants"
+                    ) || section.ty.fields().is_none()
+                    {
+                        return Err(self.error(s, "invalid guest contract section"));
+                    }
+                }
+                let declaration = Rc::new(declaration);
+                self.facts
+                    .declarations
+                    .insert((self.file.clone(), s.start), declaration.clone());
+                T::Guest(declaration, contract.clone().into())
+            }
+            ("open", [] | [_], [target]) => {
+                if !self
+                    .facts
+                    .handler_returns
+                    .remove(&(self.file.clone(), s.start, s.end))
+                {
+                    return Err(self.error(s, "return open directly from a handler"));
+                }
+                let t = self.expr(target, None)?;
+                if !matches!(t, T::Instance(_) | T::Row(..) | T::Ref(_) | T::Record(_)) {
+                    return Err(self.error(s, "open expects a row or instance"));
+                }
+                t
+            }
             ("handler", [event, state], [cb]) => {
+                let direct_return = if let Expression::ArrowFunctionExpression(arrow) = cb
+                    && !arrow.expression
+                    && let Some(Statement::ReturnStatement(ret)) = arrow.body.statements.last()
+                    && let Some(value) = &ret.argument
+                {
+                    let span = value.get_inner_expression().span();
+                    let key = (self.file.clone(), span.start, span.end);
+                    self.facts.handler_returns.insert(key.clone());
+                    Some(key)
+                } else {
+                    None
+                };
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;
                 let fields = self.state(state, s)?;
                 let (result, _) = self.callback(cb, &[event.clone(), fields, context], None)?;
-                if !matches!(result, T::Void | T::Undefined) && !decodable(&result) {
+                let opened =
+                    direct_return.is_some_and(|key| !self.facts.handler_returns.remove(&key));
+                if !opened && !matches!(result, T::Void | T::Undefined) && !decodable(&result) {
                     return Err(self.error(s, "handler results must be plain data"));
                 }
                 T::Handler(
@@ -464,7 +503,19 @@ impl<'a> Checker<'a, '_> {
                 self.stored(&out, s, "output")?;
                 T::Pattern(
                     input.clone().into(),
-                    ts.get(1).cloned().unwrap_or(out).into(),
+                    if let Some(written) = ts.get(1)
+                        && let Some(title) = out.fields().and_then(|fields| fields.get("[TITLE]"))
+                    {
+                        let mut fields = written
+                            .fields()
+                            .ok_or_else(|| self.error(s, "expected output fields"))?
+                            .clone();
+                        fields.insert("[TITLE]".into(), title.clone());
+                        T::Record(fields.into())
+                    } else {
+                        ts.get(1).cloned().unwrap_or(out)
+                    }
+                    .into(),
                 )
             }
             (
@@ -487,6 +538,20 @@ impl<'a> Checker<'a, '_> {
                 self.require(&row, &event, s)?;
                 self.require(&event, &row, s)?;
                 T::Void
+            }
+            ("present", [], [field]) => {
+                let value = self.expr(field, None)?.present();
+                let mut row = T::record([
+                    ("own", T::Bool),
+                    ("principal", T::Principal),
+                    ("value", value),
+                ]);
+                if let T::Record(fields) = &mut row {
+                    for field in Rc::make_mut(fields).values_mut() {
+                        field.readonly = true;
+                    }
+                }
+                T::Array(row.into(), Mode::Readonly)
             }
             ("myRole" | "members", [], [] | [_]) => {
                 if let [reference] = args
@@ -875,6 +940,12 @@ impl<'a> Checker<'a, '_> {
                             break;
                         }
                         let t = self.expr(x, None)?;
+                        if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
+                            return Err(self.error(
+                                s,
+                                "JSON.stringify requires plain data without references. Use cf-principal to display a principal",
+                            ));
+                        }
                         if n == "from" {
                             item = Some(
                                 t.item()
@@ -1165,6 +1236,21 @@ impl<'a> Checker<'a, '_> {
             }
             Ok(())
         })
+    }
+}
+
+// Decoding can construct a row. Stringifying one would expose its reference.
+fn json_value(t: &Ty) -> bool {
+    match t {
+        T::Null => true,
+        T::Record(fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && json_value(&f.ty)),
+        T::Tuple(items) | T::Union(items) => items.iter().all(json_value),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
+            json_value(t)
+        }
+        _ => t.printable() && !matches!(t, T::Int | T::Text),
     }
 }
 

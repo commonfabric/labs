@@ -145,10 +145,12 @@ export function bindTextField(
     composed = undefined;
   };
   const change = (event: Event) => {
+    if (!Object.is(event.target, element)) return;
     if (composing) composed = text(element, event);
     else edit?.send(text(element, event));
   };
   const send = (event: Event) => {
+    if (!Object.is(event.target, element)) return;
     if (composing) {
       event.preventDefault();
       return;
@@ -205,6 +207,7 @@ export function bindCheckbox(
     "checked",
     false,
     change && ((event) => {
+      if (!Object.is(event.target, element)) return;
       const checked = detail(event, "checked");
       if (typeof checked === "boolean") change.send(checked);
     }),
@@ -218,11 +221,7 @@ export function bindSelect(element: DomElement, change?: EventHandle<string>) {
     "value",
     "",
     change && ((event) => {
-      if (
-        element.localName === "cf-tabs" && !Object.is(event.target, element)
-      ) {
-        return;
-      }
+      if (!Object.is(event.target, element)) return;
       const value = detail(event, "value");
       if (typeof value === "string") change.send(value);
     }),
@@ -285,12 +284,25 @@ export const componentBindings: ComponentBindingRegistry = {
   },
   readHandle(element, event, name) {
     const tag = element.localName;
-    if (tag === "cf-drop-zone" && name === "sourceCell") {
+    if (!Object.is(event.target, element)) return { handled: false };
+    if (
+      tag === "cf-drop-zone" && name === "sourceCell" &&
+      (event.type === "cf-drop" || event.type === "cf-drag-enter")
+    ) {
       const row = detail(event, name);
       if (typeof row === "string") return { handled: true, value: row };
     }
-    if (name === "value" && (tag === "cf-input" || tag === "cf-textarea")) {
+    if (
+      name === "value" && (tag === "cf-input" || tag === "cf-textarea") &&
+      ["cf-input", "cf-change", "cf-submit"].includes(event.type)
+    ) {
       return { handled: true, value: text(element, event) };
+    }
+    if (
+      event.type !== "cf-change" &&
+      !(tag === "cf-select" && event.type === "change")
+    ) {
+      return { handled: false };
     }
     const value = detail(event, name);
     if (

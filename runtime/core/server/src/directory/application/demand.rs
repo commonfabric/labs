@@ -1,7 +1,7 @@
 //! Compiled demand uses the subscriber's query context and the installer's
 //! durable send authority. The request row owns coalescing across restarts.
 
-use super::{Execution, InstancePlan, Live, Peer, Read, admission};
+use super::{Execution, InstancePlan, Live, Peer, Read};
 use crate::{
     HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
     protocol::ReasonClass, queue::journal,
@@ -400,7 +400,7 @@ impl Live {
                 store = outbox.into_store();
             }
         }
-        self.application.admission = Some(admission(&mut store)?);
+        self.application.replenish(&mut store)?;
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
         if changed {

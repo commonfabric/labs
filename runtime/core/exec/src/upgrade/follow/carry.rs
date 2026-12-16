@@ -83,7 +83,7 @@ impl VerbScope<'_> {
 /// names, rows and state. Members, invitations, redemptions, delegations,
 /// consumed claims and egress records are never rewritten by this operation.
 pub struct Carry<'a> {
-    prior: &'a VerifiedPlan<'a>,
+    prior: &'a PlanSchema<'a>,
     next: &'a VerifiedPlan<'a>,
 }
 

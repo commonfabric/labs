@@ -11,10 +11,12 @@
 //! package. An entry can stand beside scenarios that check part of what it
 //! names. The package that owes the scenario removes the entry when its
 //! scenarios check the rest, and the gate of module 29 requires the list to
-//! be empty at the cutover. `other-checks.json` states, for a clause or
-//! requirement that no scenario can check, the check that does, so an entry
-//! there for something a scenario lists, or something that is owed a
-//! scenario, fails the script.
+//! be empty at the cutover. `other-checks.json` states the check of what no
+//! scenario can check: of a whole clause or requirement, or of a part of one
+//! that scenarios list, and then which part. An entry that stands beside
+//! scenarios and names no part fails the script, and so do one that names a
+//! part where no scenario lists the rest, and one for something that is owed
+//! a scenario.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -49,6 +51,9 @@ pub struct Owed {
 pub struct OtherCheck {
     /// The clause or requirement.
     pub id: String,
+    /// The part it checks, where scenarios check the rest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub part: Option<String>,
     /// The check, as a sentence.
     pub check: String,
     /// The work package of the harness lane that builds the check.
@@ -115,7 +120,10 @@ pub struct Report {
     pub listed_and_owed: BTreeMap<String, usize>,
     /// How many the owed list names and no scenario lists, by work package.
     pub owed_only: BTreeMap<String, usize>,
-    /// How many have a stated other check.
+    /// How many a scenario lists and a stated other check is for the rest of.
+    /// They are among `listed`.
+    pub listed_with_other: usize,
+    /// How many have a stated other check and no scenario.
     pub other: usize,
 }
 
@@ -285,19 +293,27 @@ pub fn check(inputs: &Inputs) -> Report {
                 entry.id
             ));
         }
-        if listed.contains(&entry.id) {
-            failures.push(format!(
-                "{} has a stated other check and a scenario lists it: an other check is for \
-                 what no scenario can check",
+        let part = entry.part.as_deref().map(str::trim);
+        match (listed.contains(&entry.id), part) {
+            (true, None | Some("")) => failures.push(format!(
+                "a scenario lists {}, and its other check does not say which part it checks",
                 entry.id
-            ));
+            )),
+            (false, Some(_)) => failures.push(format!(
+                "the other check for {} is of a part, and no scenario lists the rest",
+                entry.id
+            )),
+            _ => {}
         }
     }
 
     let mut report = Report::default();
     for id in &known {
         match (listed.contains(id), owed.get(id)) {
-            (true, None) => report.listed += 1,
+            (true, None) => {
+                report.listed += 1;
+                report.listed_with_other += usize::from(other.contains_key(id));
+            }
             (true, Some(entry)) => {
                 *report
                     .listed_and_owed
@@ -342,6 +358,10 @@ pub fn command() -> Result<bool, String> {
     };
     let total = |counts: &BTreeMap<String, usize>| counts.values().sum::<usize>();
     println!("listed by a scenario and not owed: {}", report.listed);
+    println!(
+        "    with another check for a part: {}",
+        report.listed_with_other
+    );
     println!(
         "listed by a scenario and owed:     {}",
         total(&report.listed_and_owed)
@@ -407,6 +427,7 @@ mod tests {
             owed: vec![owed("AGENT-7")],
             other: vec![OtherCheck {
                 id: "AGENT-8".into(),
+                part: None,
                 check: "A reading of the source.".into(),
                 package: "H.3".into(),
             }],
@@ -454,12 +475,24 @@ mod tests {
     }
 
     #[test]
-    fn htest_11_an_other_check_for_what_a_scenario_lists_fails() {
+    fn htest_11_an_other_check_beside_a_scenario_says_which_part_it_checks() {
         let mut changed = inputs();
         changed.scenarios[0].requirements.push("AGENT-8".into());
-        let found = failures(&changed);
-        assert_eq!(found.len(), 1, "{found:#?}");
-        assert!(found[0].starts_with("AGENT-8 has a stated other check and a scenario lists it"));
+        for part in [None, Some(" ".to_owned())] {
+            changed.other[0].part = part;
+            let found = failures(&changed);
+            assert_eq!(found.len(), 1, "{found:#?}");
+            assert!(found[0].contains("does not say which part"));
+        }
+        changed.other[0].part = Some("A second connection.".into());
+        let report = check(&changed);
+        assert_eq!(report.failures, Vec::<String>::new());
+        assert_eq!((report.listed, report.listed_with_other), (2, 1));
+        assert_eq!(report.other, 0);
+
+        // A part of what nothing else checks leaves the rest unchecked.
+        changed.scenarios[0].requirements.pop();
+        assert!(failures(&changed)[0].contains("no scenario lists the rest"));
     }
 
     #[test]
@@ -481,6 +514,7 @@ mod tests {
         changed.owed[0].package = "later".into();
         changed.owed[0].tests.clear();
         changed.other.push(OtherCheck {
+            part: None,
             id: "AGENT-7".into(),
             check: " ".into(),
             package: "H.3".into(),

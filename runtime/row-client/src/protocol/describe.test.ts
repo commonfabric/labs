@@ -44,6 +44,51 @@ function roundTrip(hex: string) {
 }
 
 describe("describe", () => {
+  it("round trips an instance contract inside an optional", () => {
+    const packet = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (packet.kind !== "described") {
+      throw new TypeError("Expected description");
+    }
+    const rows = {
+      kind: "optional",
+      element: { kind: "instance", interfaceId: 7 },
+    } as const;
+    const description = {
+      ...packet,
+      exports: packet.exports.map((item) =>
+        item.kind === "verb" ? item : { ...item, rows }
+      ),
+    };
+    expect(decodeDescription(encodeDescription(description))).toEqual(
+      description,
+    );
+  });
+
+  it("round trips the declared indexes of exported expressions", () => {
+    const reply = decodeDescription(
+      Uint8Array.fromHex(vectors.reads.delivery.interface),
+    );
+    if (reply.kind !== "described") throw new TypeError("Expected interface");
+    const message = {
+      ...reply,
+      indexes: [{
+        relation: 1,
+        index: 2,
+        query: 3,
+        expression: "thread",
+        keys: [
+          "field(4) asc",
+          "field(5) desc",
+          "input-order asc",
+          "row-id asc",
+        ],
+      }],
+    };
+    expect(decodeDescription(encodeDescription(message))).toEqual(message);
+  });
+
   for (const v of [...vectors.reads.accepted, ...vectors.reads.skipped]) {
     it(
       ("canonical" in v ? "skips unknown fields on " : "round trips ") + v.name,

@@ -58,6 +58,10 @@ References are the [room](../../../../patterns/system/fabrichat/room.tsx),
   session scope. The fixture does not coordinate the original's single active
   editor. Its personal reaction indicator uses principal equality where the
   original can distinguish selected profiles.
+- A live message can display a text attachment stored in a separate row. The
+  main and thread windows look up the attachment by message reference. A quote
+  includes only the body text. Each reader can expand it independently in the
+  two panes.
 - Display tombstones uniformly. A verified byline needs a joint read check. A
   rich body uses its declared minimum.
 

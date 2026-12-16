@@ -147,9 +147,8 @@ has parts that need different providers, each package names its part.
 - **Files owned.** `runtime/core/harness/store/`,
   `runtime/core/harness/loop/`.
 - **Rules.** The gateway's trait and the provider's trait are merged
-  first, so that H.4 can start. The loop crate's manifest lists the
-  records crate, the store crate, and the kernel (AGENT-2). A label
-  operation is a call
+  first, so that H.4 can start. The loop crate's manifest lists the records crate,
+  the store crate, and the kernel (AGENT-2). A label operation is a call
   of the kernel (AGENT-3). The loop holds no text for a named tool. The
   crates are tested here by unit tests with a provider and a gateway
   written in the tests. The kit's scenarios run from H.5, when a binary
@@ -405,25 +404,13 @@ today's harness before it.
 ## Changes this asks of the specification and the plan
 
 This lane's pull request adds modules 26 to 29 to the specification's
-module table and to its catalog of tests, adds D48 as proposed, names
-ledger G beside the other ledgers, and lists this lane in the plan. It makes
-no other change. These remain to be made:
+module table and to its catalog of tests, adds D48, names ledger G beside
+the other ledgers, and lists this lane in the plan. These remain to be
+made:
 
 - **The nine rows of H.16.** Each needs a package in the lane that owns
   its module, and eight of them add a requirement to a module of the
   engine.
-- **The decision register.** Give D48 a row, with what it replaces.
-- **D35.** Its last sentence keeps the agent harness on the TypeScript row
-  client. With D48 ruled, the sentence names the mount and the shell
-  alone.
-- **[The launch path](launch-path.md), "Deno when the harness runs".** It
-  records the ruling of 2026-12-13 that the harness stays a Deno program.
-  With D48 ruled, it records that ruling as replaced, and its commands
-  start the binary. The settings it names are kept (RUN-21), and the
-  directory it gives to proposals goes away with H.16's row.
-- **The specification's table of what is replaced and kept.** The row for
-  `runtime/cf-harness` says "Kept as a surface". It becomes "Replaced by a
-  Rust program", with modules 26 to 29.
 - **Module 24, "The agent harness".** Add the rows that external tools
   serve for CFS and the Weavers, and point the existing rows at TOOL-13 to
   TOOL-20.

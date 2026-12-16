@@ -311,6 +311,7 @@ tagged! {
         0 => Packed,
         1 => Column,
         2 => CollaborativeText,
+        3 => Presence,
     }
 }
 
@@ -355,6 +356,26 @@ record! {
 }
 
 impl RelationDef {
+    /// Scope suffix used by the schema lock and singleton input bindings.
+    pub fn scope_name(&self) -> &'static str {
+        match self.scope {
+            Scope::PerSpace => "PerSpace",
+            Scope::PerUser => "PerUser",
+            Scope::PerSession if self.presence() => "Presence",
+            Scope::PerSession => "PerSession",
+        }
+    }
+
+    /// Physical session partitions carry ephemeral fields in the client only.
+    pub fn presence(&self) -> bool {
+        self.scope == Scope::PerSession
+            && !self.fields.is_empty()
+            && self
+                .fields
+                .values()
+                .all(|f| f.storage == StorageClass::Presence)
+    }
+
     /// A local event has no server to establish authority or attest writes,
     /// while pure confidentiality floors are enforced locally against the
     /// server-delivered browser policy.
@@ -375,16 +396,17 @@ impl RelationDef {
                 })
             })
         };
-        self.scope == Scope::PerSession
-            && self.policies.write_ceiling.is_none()
-            && self.policies.authorized_writers.is_none()
-            && local_floor(self.policies.declared_floor)
-            && local_floor(self.policies.existence)
-            && self.fields.values().all(|field| {
-                local_floor(field.floor)
-                    && field.write_ceiling.is_none()
-                    && field.ty.requires_integrity.is_none()
-            })
+        self.presence()
+            || self.scope == Scope::PerSession
+                && self.policies.write_ceiling.is_none()
+                && self.policies.authorized_writers.is_none()
+                && local_floor(self.policies.declared_floor)
+                && local_floor(self.policies.existence)
+                && self.fields.values().all(|field| {
+                    local_floor(field.floor)
+                        && field.write_ceiling.is_none()
+                        && field.ty.requires_integrity.is_none()
+                })
     }
 }
 
@@ -666,9 +688,20 @@ tagged! {
     }
 }
 
+record! {
+    /// The physical key for a query expression in the interface (PLAN-101).
+    IndexRead {
+        relation: RelationId,
+        index: SearchIndexId,
+    }
+}
+
 /// Portable exports and work by relation, handler input, and expression site.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct InterfaceDef {
+    /// Each query ID names the complete expression, including its filter,
+    /// comparator and bounds. Several expressions may use one index.
+    pub index_reads: PlanMap<QueryId, IndexRead>,
     pub module_policies: PlanMap<[u8; 32], ModulePolicy>,
     pub transformations: PlanMap<FunctionId, Transformation>,
     pub outputs: PlanTable<ViewId, ExportOutput>,
@@ -676,6 +709,8 @@ pub struct InterfaceDef {
     pub verbs: PlanTable<VerbId, ExportVerb>,
     /// Handlers that require ownership at admission and commit (SHARE-23).
     pub owner_handlers: PlanKeys<HandlerId>,
+    /// Handlers returning Opened<T>. Their runtime result is the reference T.
+    pub opened_handlers: PlanKeys<HandlerId>,
     /// Handlers that admit the `sender` role (SHARE-14).
     pub sender_handlers: PlanKeys<HandlerId>,
     /// A stored field behind a scalar output. Writable exports bind the
@@ -794,6 +829,14 @@ impl Wire for InterfaceDef {
             writer.tag(0xf8)?;
             self.owner_handlers.write(writer)?;
         }
+        if !self.index_reads.is_empty() {
+            writer.tag(0xf7)?;
+            self.index_reads.write(writer)?;
+        }
+        if !self.opened_handlers.is_empty() {
+            writer.tag(0xf6)?;
+            self.opened_handlers.write(writer)?;
+        }
         Ok(())
     }
 
@@ -894,6 +937,20 @@ impl Wire for InterfaceDef {
                 return Err(reader.fail(CodecError::InvalidInteger));
             }
         }
+        if reader.peek_tag() == Some(0xf7) {
+            reader.tag()?;
+            interface.index_reads = Wire::read(reader)?;
+            if interface.index_reads.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
+        if reader.peek_tag() == Some(0xf6) {
+            reader.tag()?;
+            interface.opened_handlers = Wire::read(reader)?;
+            if interface.opened_handlers.is_empty() {
+                return Err(reader.fail(CodecError::InvalidInteger));
+            }
+        }
         Ok(interface)
     }
 }
@@ -927,6 +984,23 @@ record! {
         row_type: TypeId,
         fields: PlanTable<ExportFieldId, ExportField>,
         label: LabelExpr,
+    }
+}
+
+/// The reserved title symbol is part of the stable export name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OutputKind {
+    Value,
+    Title,
+}
+
+impl ExportOutput {
+    pub fn kind(&self) -> OutputKind {
+        if self.name.current.index_key() == b"[TITLE]" {
+            OutputKind::Title
+        } else {
+            OutputKind::Value
+        }
     }
 }
 

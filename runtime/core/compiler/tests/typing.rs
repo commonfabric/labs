@@ -344,3 +344,20 @@ fn reordered_types_expand_scope_aliases_and_keep_generic_policy_names() {
         assert!(ds[0].message.contains(fix), "{ds:?}");
     }
 }
+
+#[test]
+fn json_stringify_checks_nested_values_and_references() {
+    let src = "import type {Principal} from '@commonfabric/pattern-language'; interface Item { name: string } ";
+    for (ty, accepted) in [
+        ("{items: {name: string}[]}", true),
+        ("{items: Item[]}", false),
+        ("{items: {member?: Principal}[]}", false),
+    ] {
+        let text = format!("{src}function show(value: {ty}) {{ return JSON.stringify(value) }}");
+        assert_eq!(
+            matches!(check(&text), CompileResponse::Analyzed { .. }),
+            accepted,
+            "{text}"
+        );
+    }
+}

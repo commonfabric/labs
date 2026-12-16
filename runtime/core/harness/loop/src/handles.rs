@@ -119,7 +119,7 @@ pub(crate) struct Substituted {
 pub(crate) fn substitute(
     view: &ModelView,
     referents: &[Referent],
-    handles: &[Handle],
+    handles: &[&str],
     removed: &[&str],
     echoed: &[(&str, &str)],
 ) -> Result<Substituted, String> {
@@ -130,8 +130,7 @@ pub(crate) fn substitute(
             Span::Referent(index) => text.push_str(
                 handles
                     .get(*index as usize)
-                    .ok_or_else(|| format!("a span names the referent {index}"))?
-                    .as_str(),
+                    .ok_or_else(|| format!("a span names the referent {index}"))?,
             ),
         }
     }
@@ -144,14 +143,14 @@ pub(crate) fn substitute(
             .as_mut()
             .and_then(|fields| fields.pointer_mut(&position.pointer))
             .ok_or_else(|| format!("no field is at `{}`", position.pointer))?;
-        *place = Value::String(handle.as_str().into());
+        *place = Value::String((*handle).into());
     }
 
     // The longest identifier is replaced first, so that one that is part of
     // another is not replaced inside it.
     let mut replacements: Vec<(&str, &str)> = Vec::new();
     for (referent, handle) in referents.iter().zip(handles) {
-        replacements.push((&referent.identity, handle.as_str()));
+        replacements.push((&referent.identity, handle));
         if let Some(space) = &referent.space {
             replacements.push((space, REMOVED));
         }
@@ -173,6 +172,22 @@ pub(crate) fn substitute(
         scrub_value(fields, &scrub)?;
     }
     Ok(Substituted { text, fields })
+}
+
+/// What stands for a referent in a value that is sent with no address.
+const REFERENCE: &str = "[reference]";
+
+/// The text and the fields of `view` with no address in them: a mark stands
+/// for each of `referents`, where a span or a field names it and wherever
+/// else the view holds its identity. A provider that sends on a value a model
+/// passed by its handle sends this (AGENT-38, TOOL-43).
+pub fn without_addresses(
+    view: &ModelView,
+    referents: &[Referent],
+) -> Result<(String, Option<Value>), String> {
+    let marks = vec![REFERENCE; referents.len()];
+    let Substituted { text, fields } = substitute(view, referents, &marks, &[], &[])?;
+    Ok((text, fields))
 }
 
 /// Whether `character` can be part of an identity, so that an identity
@@ -308,7 +323,7 @@ mod tests {
         let substituted = substitute(
             &view,
             &[referent("of:abc123", Some("did:key:space"))],
-            &[Handle("h_1".into())],
+            &["h_1"],
             &["/work/out.bin"],
             &[],
         )
@@ -339,7 +354,7 @@ mod tests {
         let substituted = substitute(
             &plain("of:abc1234 and xof:abc123 and of:abc123"),
             &[referent("of:abc123", None)],
-            &[Handle("h_1".into())],
+            &["h_1"],
             &[],
             &[],
         )
@@ -363,7 +378,7 @@ mod tests {
             let substituted = substitute(
                 &plain(&text),
                 &[referent("of:abc123", Some("did:key:space"))],
-                &[Handle("h_1".into())],
+                &["h_1"],
                 &["/work/out/"],
                 &[],
             )
@@ -415,13 +430,7 @@ mod tests {
             attachments: Vec::new(),
         };
 
-        let failed = substitute(
-            &view,
-            &[referent("a", None)],
-            &[Handle("h_1".into())],
-            &[],
-            &[],
-        );
+        let failed = substitute(&view, &[referent("a", None)], &["h_1"], &[], &[]);
 
         assert_eq!(failed, Err("a span names the referent 1".into()));
     }

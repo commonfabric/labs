@@ -9,6 +9,7 @@ use super::{Error, Result};
 
 #[derive(Default)]
 pub(super) struct ReadGate {
+    pub(super) combined: super::aggregate::Combined,
     state: Mutex<State>,
     changed: Condvar,
 }

@@ -495,8 +495,14 @@ fn every_fuel_boundary_preserves_the_first_fault_and_label() {
     let plan = plan(Form::Linked);
     let (_, counts) = compare(&plan, &w, &mut labels, 2, 10000);
     for budget in 0..=counts.fuel_used + 1 {
-        let (result, _) = compare(&plan, &w, &mut labels, 2, budget);
+        let (result, cost) = compare(&plan, &w, &mut labels, 2, budget);
         assert_eq!(result.is_ok(), budget >= counts.fuel_used);
+        if result.is_err() {
+            assert_eq!(
+                cost.limit,
+                Some((commonfabric_core_exec::runtime::Limit::Fuel, budget))
+            );
+        }
     }
 }
 

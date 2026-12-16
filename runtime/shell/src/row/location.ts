@@ -41,3 +41,23 @@ export function readLocation(url: URL): RowLocation {
   }
   return state;
 }
+
+/** Opens a released URL on the trusted activation delivered by the mount. */
+export function openExternalUrl(
+  url: string,
+  browser: {
+    open(url: string, target: string, features: string): void;
+    location: Pick<Location, "assign">;
+  },
+) {
+  switch (new URL(url).protocol) {
+    case "http:":
+    case "https:":
+      browser.open(url, "_blank", "noopener,noreferrer");
+      break;
+    case "mailto:":
+    case "tel:":
+      browser.location.assign(url);
+      break;
+  }
+}

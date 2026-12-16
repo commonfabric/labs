@@ -652,9 +652,7 @@ fn htest_15_an_event_lost_at_a_resume_fails_the_sweep() {
 
 #[test]
 fn htest_15_a_harness_that_cannot_end_its_process_at_a_boundary_is_not_swept() {
-    let binary = Binary {
-        path: "no-such-binary".into(),
-    };
+    let binary = Binary::new("no-such-binary");
     assert!(matches!(
         sweep(&in_order().scenario, &binary),
         Err(DriverError::Unsupported(_))

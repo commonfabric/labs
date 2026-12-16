@@ -23,14 +23,25 @@ use std::{
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use sha2::{Digest as _, Sha256};
+
 use crate::secret::Secret;
 
 /// The version of the file's form.
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
 
 /// How long a change waits for the lock another process holds. A process
 /// holds it for one renewal at most, which the bounds of a request end.
 const LOCK_WAIT: Duration = Duration::from_secs(60);
+
+/// The start of a digest of `text`, which tells two texts apart.
+pub(crate) fn short_digest(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .take(6)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
 
 fn write_secret<S: Serializer>(secret: &Secret, serializer: S) -> Result<S::Ok, S::Error> {
     serializer.serialize_str(secret.expose())
@@ -86,6 +97,10 @@ pub(crate) struct Bound {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Contents {
     version: u32,
+    /// Random text of this file alone, from which the marks of its owners
+    /// are made. A file that holds a credential has it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    salt: String,
     #[serde(default)]
     owners: BTreeMap<String, BTreeMap<String, Bound>>,
 }
@@ -94,6 +109,7 @@ impl Default for Contents {
     fn default() -> Self {
         Self {
             version: VERSION,
+            salt: String::new(),
             owners: BTreeMap::new(),
         }
     }
@@ -104,7 +120,21 @@ impl Contents {
         self.owners.get(owner)?.get(gateway)
     }
 
+    /// A mark of `owner` that only a reader of this file can make. A
+    /// snapshot keeps it beside the owner's name, so one that was changed to
+    /// name another owner does not agree with that owner's mark (RUN-5). It
+    /// stays the same when the owner's key is replaced.
+    pub(crate) fn mark(&self, owner: &str) -> String {
+        short_digest(&format!("{}\n{owner}", self.salt))
+    }
+
+    /// Keeps the credential. The first one gives the file its salt.
     pub(crate) fn set(&mut self, owner: &str, gateway: &str, credential: Bound) {
+        if self.salt.is_empty() {
+            let mut random = [0_u8; 16];
+            getrandom::fill(&mut random).expect("the system gives random bytes");
+            self.salt = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        }
         self.owners
             .entry(owner.to_owned())
             .or_default()
@@ -401,7 +431,8 @@ impl CredentialFile {
         file.read_to_end(&mut text).map_err(io_error("read it"))?;
         let contents: Contents =
             serde_json::from_slice(&text).map_err(|_| CredentialError::Malformed)?;
-        if contents.version != VERSION {
+        let unsalted = contents.salt.is_empty() && !contents.owners.is_empty();
+        if contents.version != VERSION || unsalted {
             return Err(CredentialError::Malformed);
         }
         Ok(contents)
@@ -541,7 +572,7 @@ mod tests {
         let file = CredentialFile::new(home.path().join("credentials.json"));
         fs::write(
             file.path(),
-            format!("{{\"version\":1,\"owners\":{{\"a\":\"{KEY}\"}}}}"),
+            format!("{{\"version\":2,\"owners\":{{\"a\":\"{KEY}\"}}}}"),
         )
         .unwrap();
         fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600)).unwrap();
@@ -549,7 +580,7 @@ mod tests {
         assert_eq!(error, CredentialError::Malformed);
         assert!(!format!("{error} {error:?}").contains(KEY));
 
-        fs::write(file.path(), "{\"version\":2,\"owners\":{}}").unwrap();
+        fs::write(file.path(), "{\"version\":1,\"owners\":{}}").unwrap();
         assert_eq!(file.read(), Err(CredentialError::Malformed));
     }
 
@@ -606,7 +637,7 @@ mod tests {
         contents.set("alice", "main", key());
         assert!(contents.remove("alice", "main"));
         assert!(!contents.remove("alice", "main"));
-        assert_eq!(contents, Contents::default());
+        assert!(contents.owners.is_empty());
     }
 
     async fn stored(file: &CredentialFile) {

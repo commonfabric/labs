@@ -56,6 +56,8 @@ mod record {
     struct Heard(Mutex<Vec<String>>);
 
     impl Parts for Heard {
+        fn arrived(&self) {}
+
         fn text(&self, text: &str) {
             self.0.lock().unwrap().push(text.to_owned());
         }

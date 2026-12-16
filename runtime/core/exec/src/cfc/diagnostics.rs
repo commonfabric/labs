@@ -34,9 +34,12 @@ pub enum SinkKind {
 impl From<&SinkClass> for SinkKind {
     fn from(sink: &SinkClass) -> Self {
         match sink {
-            SinkClass::Text => Self::Text,
+            SinkClass::Text | SinkClass::Title => Self::Text,
             SinkClass::Attribute => Self::Attribute,
-            SinkClass::Url | SinkClass::BlobSource => Self::Url,
+            SinkClass::InsideLink
+            | SinkClass::OutsideLink
+            | SinkClass::Url
+            | SinkClass::BlobSource => Self::Url,
             SinkClass::Style => Self::Style,
             SinkClass::Trusted { .. } => Self::Trusted,
             SinkClass::ComponentProperty { .. } => Self::Property,

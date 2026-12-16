@@ -1,5 +1,7 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
+import type { SubmitGuest } from "../guest/compiled.ts";
+import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import type { Review, SignedGesture } from "../trusted/review.ts";
 import { CollaborativeEditor } from "../bindings/collaborative.ts";
@@ -42,7 +44,8 @@ import {
   type RenderEvent,
   type RenderIssue,
 } from "../render/mod.ts";
-import { trackEditReply } from "../render/renderer.ts";
+import { insideAddress } from "../render/links.ts";
+import { activation, trackEditReply } from "../render/renderer.ts";
 import type {
   CoreBridge,
   CoreEntry,
@@ -76,7 +79,7 @@ export interface RowClientHostOptions {
   readonly entryCounter: EntryCounter;
   readonly clock?: Clock;
   readonly scheduler?: FrameScheduler;
-  readonly renderer?: Omit<RendererOptions, "onEvent" | "onReview">;
+  readonly renderer?: Omit<RendererOptions, "onEvent" | "onReview" | "onGuest">;
   readonly confirmReview?: (review: Review) => Promise<SignedGesture>;
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
@@ -177,9 +180,14 @@ function copyWindow(window: ViewWindow): ViewWindow {
 export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
+  readonly #guestCalls = new Map<
+    string,
+    (reply: Awaited<ReturnType<SubmitGuest>>) => void
+  >();
   readonly #clock: Clock;
   readonly #scheduler: FrameScheduler;
   readonly #pending = new PendingEvents();
+  #presence?: PresenceBridge;
   readonly #editors = new Set<CollaborativeEditor>();
   readonly #sourceRequests = new Map<number, PendingSource>();
   readonly #subscriptions = new Map<number, Subscription>();
@@ -204,6 +212,10 @@ export class RowClientHost {
   #restoringConnection = false;
   #lastSeq = 0n;
   #sessionId?: string;
+  readonly #activations = new Map<
+    string,
+    { subId: number; mounted: () => boolean }
+  >();
   #recoveryEpoch = 0;
   #awaitingRecoveryAnchor = false;
   readonly #reviews = new Map<
@@ -242,6 +254,34 @@ export class RowClientHost {
       ...options.renderer,
       onReview: (target) => this.#review(target),
       onEvent: (event) => this.submit(event),
+      onGuest: (event, signal) =>
+        new Promise((resolve) => {
+          const close = () => resolve({ kind: "fault" });
+          if (signal.aborted || this.#closing) return close();
+          let id: string | undefined;
+          const finish = (reply: Awaited<ReturnType<SubmitGuest>>) => {
+            if (id) this.#guestCalls.delete(id);
+            signal.removeEventListener("abort", abort);
+            resolve(reply);
+          };
+          const abort = () => finish({ kind: "fault" });
+          signal.addEventListener("abort", abort, { once: true });
+          this.#submit(event, undefined, (result) => {
+            if (signal.aborted) return;
+            if (result?.event) {
+              id = result.event.clientEventId;
+              this.#guestCalls.set(id, finish);
+            } else if (
+              !result || result.changes.some((c) => c.kind === "Refused")
+            ) {
+              finish({
+                kind: "refused",
+                class: "policy",
+                reason: "Guest call refused",
+              });
+            } else finish({ kind: "committed" });
+          }, signal);
+        }),
     });
     this.#removeTransportListener = options.transport.listen({
       connected: (connected) => this.#connectionChanged(connected),
@@ -441,14 +481,27 @@ export class RowClientHost {
 
   /** Enters the core once for a gesture and applies its result on return. */
   submit(event: RenderEvent, evidence?: Bytes): void {
+    this.#submit(event, evidence);
+  }
+
+  #submit(
+    event: RenderEvent,
+    evidence?: Bytes,
+    submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
+    signal?: AbortSignal,
+  ): void {
     if (this.#closing) return;
+    const mounted = activation(event);
+    const epoch = this.#recoveryEpoch;
     this.#enqueue(() => {
       const { core, codec } = this.#options;
+      if (signal?.aborted) return;
       let bytes: Bytes;
       try {
         bytes = codec.encodeGesture(event);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
+        submitted?.();
         this.#apply({
           changes: [{
             kind: "Refused",
@@ -462,12 +515,19 @@ export class RowClientHost {
       return this.#enter("submit", () => core.submit(bytes, now), (payload) => {
         const result = codec.decodeSubmit(payload);
         if (result.event) {
-          if (!this.#subscriptions.has(result.subId)) return;
+          if (!this.#subscriptions.has(result.subId)) return submitted?.();
+          if (mounted && epoch === this.#recoveryEpoch && mounted()) {
+            this.#activations.set(result.event.clientEventId, {
+              subId: result.subId,
+              mounted,
+            });
+          }
           this.#pending.add(
             result.subId,
             evidence ? { ...result.event, evidence } : result.event,
           );
         }
+        submitted?.(result);
         trackEditReply(event, result.changes);
         this.#apply(result);
         this.#flushEvents();
@@ -481,7 +541,11 @@ export class RowClientHost {
     const sub = this.#subscriptions.get(subId);
     if (!sub) return;
     this.#subscriptions.delete(subId);
+    this.#presence?.remove(subId);
     this.#cancelRequest(sub);
+    for (const [id, a] of this.#activations) {
+      if (a.subId === subId) this.#activations.delete(id);
+    }
     this.#pending.retire(subId);
     this.#cancelEventRetry?.();
     this.#cancelEventRetry = undefined;
@@ -608,7 +672,7 @@ export class RowClientHost {
           this.#checkSettlement();
         }, (error) => this.#fail(error));
       },
-      send: (message) => this.#send(message),
+      send: (message) => this.#presence?.editor(message) || this.#send(message),
       submit: (edit) => {
         const event: EventMessage = {
           kind: "event",
@@ -638,8 +702,30 @@ export class RowClientHost {
   #connectionChanged(connected: boolean): void {
     if (this.#closing || connected === this.#connected) return;
     this.#connected = connected;
+    const { transport, core } = this.#options;
+    this.#presence?.disconnect();
+    this.#presence = undefined;
+    const welcome = transport.welcome;
+    if (connected && welcome?.limits.presence) {
+      this.#presence = new PresenceBridge(
+        welcome,
+        (bytes) => transport.send(bytes),
+        (bytes) => {
+          this.#enqueue(() =>
+            this.#enter("deliver", () => core.deliver(bytes), () => {
+              this.#dirty = true;
+              this.#requestPaint();
+            })
+          );
+        },
+        (sub, peers) => {
+          for (const editor of this.#editors) editor.carets(sub, peers);
+        },
+      );
+    }
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
+    this.#activations.clear();
     this.#recoveryEpoch++;
     const interruptedDrain = !connected && this.#drainingDeferredFrame;
     const recovering = this.#recoveringSubs.size > 0 || interruptedDrain;
@@ -675,6 +761,10 @@ export class RowClientHost {
 
   #receive(bytes: Bytes): void {
     if (this.#closing || !this.#connected) return;
+    if (bytes[5] === 38) {
+      this.#presence?.receive(bytes);
+      return;
+    }
     let message: KnownServerMessage | Extract<SpaceReply, { kind: "nonce" }>;
     try {
       const decoded = decodeRowDelivery(bytes);
@@ -926,7 +1016,7 @@ export class RowClientHost {
         ...codec.decodeDelivery(
           payload,
           ordinal,
-          (id) => this.#pending.cancel(id),
+          (id) => this.#cancel(id),
         ),
       ];
       this.#applied = ordinal;
@@ -1010,6 +1100,7 @@ export class RowClientHost {
       );
       return;
     }
+    this.#activations.clear();
     this.#recoveryEpoch++;
     this.#lastSeq = gap.seq;
     this.#awaitingRecoveryAnchor = true;
@@ -1110,6 +1201,30 @@ export class RowClientHost {
         );
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
+          const origin = this.#activations.get(reply.clientEventId);
+          this.#activations.delete(reply.clientEventId);
+          if (
+            origin && reply.kind === "committed" && reply.opened &&
+            insideAddress(reply.opened) && reply.result.kind === "value" &&
+            reply.result.value.kind === "ref" && origin.mounted() &&
+            this.#subscriptions.has(origin.subId)
+          ) {
+            this.#options.renderer?.onOpenAddress?.(reply.opened, false);
+          }
+          const finish = this.#guestCalls.get(reply.clientEventId);
+          if (finish && reply.kind !== "busy") {
+            finish(
+              reply.kind === "committed"
+                ? { kind: "committed" }
+                : reply.kind === "refused" || reply.kind === "rejected"
+                ? {
+                  kind: "refused",
+                  class: reply.reason.class,
+                  reason: "Guest call refused",
+                }
+                : { kind: "fault" },
+            );
+          }
           for (const editor of this.#editors) editor.settle(reply);
           this.#options.onOutcome?.(reply);
         }
@@ -1141,6 +1256,7 @@ export class RowClientHost {
 
   /** Helper for completing recovery, which releases a view from the fences. */
   #finishBaseline(sub: Subscription): void {
+    this.#options.renderer?.guests?.resume();
     const subId = sub.view.subId;
     for (const [space, waiting] of this.#reloadingSpaces) {
       if (waiting.delete(subId) && waiting.size === 0) {
@@ -1406,6 +1522,7 @@ export class RowClientHost {
   }
 
   #apply(batch: RenderBatch): void {
+    if (batch.publications) this.#presence?.update(batch.publications);
     for (const template of batch.templates ?? []) {
       this.#renderer.registerTemplate(
         template.key,
@@ -1415,11 +1532,19 @@ export class RowClientHost {
     }
     for (const change of batch.changes) {
       if (change.kind === "Refused" && typeof change.event === "string") {
-        this.#pending.cancel(change.event);
+        this.#cancel(change.event);
       }
     }
     const issues = this.#renderer.apply(batch.changes);
     if (issues.length) this.#options.onRenderIssues?.(issues);
+  }
+
+  #cancel(id: string): void {
+    this.#activations.delete(id);
+    this.#pending.cancel(id);
+    if (!this.#deliveringOutcomes.some((reply) => reply.clientEventId === id)) {
+      this.#guestCalls.get(id)?.({ kind: "fault" });
+    }
   }
 
   #enter(

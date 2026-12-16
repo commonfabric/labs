@@ -25,7 +25,7 @@ pub struct Cutover<'a> {
     pub number: u64,
     pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
     pub migration: Option<binding::ReleaseMigration>,
-    pub previous: Option<&'a VerifiedPlan<'a>>,
+    pub previous: Option<&'a commonfabric_core_verify::PlanSchema<'a>>,
     pub plan: &'a VerifiedPlan<'a>,
     pub imports: &'a [(Hash, Vec<u8>)],
     pub lock: &'a [u8],
@@ -50,6 +50,18 @@ pub fn release_bytes(store: &Store, hash: PlanHash) -> binding::Result<Option<Ve
     };
     match row.fields.remove(&1) {
         Some(Value::Bytes(bytes)) if content_hash(&bytes) == hash.0 => Ok(Some(bytes)),
+        _ => Err(INVALID),
+    }
+}
+
+/// Returns the retained lock for an installed release, including releases
+/// whose followers declined the source bundle.
+pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    let Some(mut row) = generation(store, hash)?.filter(|row| row.position != 0) else {
+        return Ok(None);
+    };
+    match row.fields.remove(&2) {
+        Some(Value::Bytes(lock)) => Ok(Some(lock)),
         _ => Err(INVALID),
     }
 }
@@ -245,8 +257,8 @@ impl SpaceInstance {
             modules: bundle
                 .modules
                 .into_iter()
-                .map(|(k, v)| (k, v.into_bytes()))
-                .collect(),
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()?,
             lock: bundle.lock.ok_or(INVALID)?,
         };
         let record = files.record("release")?;

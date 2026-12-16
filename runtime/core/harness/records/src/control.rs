@@ -86,6 +86,11 @@ pub struct DescribeParams {
     /// would be offered (RUN-2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileChoice>,
+    /// Where the profile is sent with the request: every child profile it
+    /// names that the configuration's profiles do not hold, by name, as
+    /// `session.open` takes them (RUN-13).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub child_profiles: BTreeMap<ProfileName, Profile>,
 }
 
 /// A profile's limits, as a description states them. A description skips a

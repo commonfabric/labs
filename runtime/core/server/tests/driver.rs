@@ -291,6 +291,9 @@ mod vectors {
                 Handler(text) => json!(String::from_utf16(text).unwrap()),
                 Row(id) => json!(hex(id)),
                 Policy(site) => json!(site),
+                Limit { limit, value } => {
+                    json!({"limit": limit.name(), "value": value.to_string()})
+                }
             };
         }
         value

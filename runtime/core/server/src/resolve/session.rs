@@ -25,8 +25,17 @@ impl SessionIds {
     }
 
     pub fn resolved(&mut self, result: &Resolved) {
-        if let Resolved::Found { space, entity, .. } = result {
+        if let Resolved::Found {
+            space,
+            entity,
+            kind,
+            ..
+        } = result
+        {
             self.sent(*space, *entity);
+            if let Kind::OwnedRow { instance } = kind {
+                self.sent(*space, *instance);
+            }
         }
     }
 
@@ -80,6 +89,9 @@ impl SessionIds {
         match &*value.value {
             Value::Reference(Reference::Row(row) | Reference::Field { row, .. }) => {
                 self.contains(space, *row.id.as_bytes())
+            }
+            Value::Reference(Reference::ExternalInstance(target)) => {
+                target.0 != space && self.contains(target.0, *target.1.as_bytes())
             }
             Value::Reference(Reference::Handle(id)) => self.contains(space, *id.as_bytes()),
             Value::Record(fields) => fields.values().all(check),
@@ -207,7 +219,9 @@ impl Resolver<'_> {
                 };
                 let row_type = plan.relations.get(&key.relation).ok_or(NotFound)?.row_type;
                 Value::Reference(match (kind, target) {
-                    (RefKind::RowRef { row_type: t }, Kind::Row) if *t == row_type => {
+                    (RefKind::RowRef { row_type: t }, Kind::Row | Kind::OwnedRow { .. })
+                        if *t == row_type =>
+                    {
                         Reference::Row(row)
                     }
                     (

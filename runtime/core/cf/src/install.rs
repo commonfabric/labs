@@ -3,7 +3,8 @@
 use std::{fs, io::Write, path::Path};
 
 use commonfabric_core_client::{
-    Address, Client, Condition, Entity, Failure, Result, Save, at, fixed, random, usage,
+    Address, Client, Condition, Entity, Failure, Result, Save, SourceBundle, at, fixed, random,
+    usage,
 };
 use commonfabric_core_compiler::{
     CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
@@ -197,19 +198,51 @@ fn committed(reply: Value) -> Result<Value> {
 
 /// Returns the same instance on a repeat and resumes after a committed
 /// genesis or save. An existing root is never replaced by setup.
-pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Result<Value> {
-    use commonfabric_core_server::directory::system::{PROPOSALS, PROPOSALS_SOURCE};
+pub async fn home(
+    client: &mut Client,
+    entry: Option<&Path>,
+    path: Option<&Path>,
+    discover: bool,
+) -> Result<Value> {
+    use commonfabric_core_client::releases::{Mode, Settings};
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS, PROPOSALS_SOURCE};
 
-    let mut home = home_root(client, entry, path).await?;
+    let lock = read_lock(path)?;
+    let source = match entry {
+        Some(path) => bundle(path, None, lock),
+        None => Ok(SourceBundle {
+            entry: HOME_ROOT.request.entry.clone(),
+            modules: HOME_ROOT.request.modules.clone(),
+            lock,
+        }),
+    };
+    let system = discover
+        && client
+            .system_source("home_root", HOME_ROOT.plan.header.lineage.0)
+            .is_some()
+        && source.as_ref().is_ok_and(|b| {
+            b.entry == HOME_ROOT.request.entry && b.modules == HOME_ROOT.request.modules
+        })
+        && source
+            .as_ref()
+            .ok()
+            .and_then(|b| b.lock.as_deref())
+            .map(parse_lock)
+            .transpose()?
+            .is_none_or(|lock| lock.lineage == HOME_ROOT.compiled.updated_lock.lineage);
+    let mut home = home_root(client, source, path, system).await?;
+    let system = system && home["lineage"] == HOME_ROOT.compiled.updated_lock.lineage;
     let base = client.home_address()?;
     let lock = &PROPOSALS.compiled.updated_lock;
     let lineage = fixed(&lock.lineage)?;
     if let Some((hash, _)) = client.installed_lineage(&base, lineage).await? {
-        if hash != PROPOSALS.hash().0 {
+        if hash != PROPOSALS.hash().0
+            && !(system && client.system_source("proposals", lineage).is_some())
+        {
             return Err("Installed proposals plan differs from the bundled plan".into());
         }
     } else {
-        let bundle = commonfabric_core_client::SourceBundle {
+        let bundle = SourceBundle {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), PROPOSALS_SOURCE.into())].into(),
             lock: Some(
@@ -252,10 +285,38 @@ pub async fn home(client: &mut Client, entry: &Path, path: Option<&Path>) -> Res
         )?["instance"]
             .clone()
     };
+    if system {
+        let settings = Settings {
+            mode: Mode::Auto,
+            hold_ms: 0,
+            keeps_source: true,
+        };
+        for (name, id) in [
+            ("home_root", HOME_ROOT.plan.header.lineage.0),
+            ("proposals", lineage),
+        ] {
+            if let Some(source) = client.system_source(name, id)
+                // Setup respects an owner's replacement or withdrawal.
+                && client.catalog_row(&base, "follows", id).await?.is_none()
+            {
+                eprintln!("{}", crate::releases::disclosure(Some(&source), settings));
+                committed(
+                    client
+                        .follow_releases(&base, Some(&source), settings, random()?)
+                        .await?,
+                )?;
+            }
+        }
+    }
     Ok(home)
 }
 
-async fn home_root(client: &mut Client, entry: &Path, path: Option<&Path>) -> Result<Value> {
+async fn home_root(
+    client: &mut Client,
+    source: Result<SourceBundle>,
+    path: Option<&Path>,
+    system: bool,
+) -> Result<Value> {
     let base = client.home_address()?;
     let root = at(&base, Entity::Root, vec![])?;
     let exists = resolve(client, &base).await?.is_some();
@@ -282,7 +343,34 @@ async fn home_root(client: &mut Client, entry: &Path, path: Option<&Path>) -> Re
             json!({"status":"found","address":base.to_string(),"instance":found["address"],"lineage":found["target"]["lineage"]}),
         );
     }
-    let mut source = bundle(entry, None, read_lock(path)?)?;
+    // The owner catalog remains available when the root cannot execute.
+    if exists && system {
+        let lineage = commonfabric_core_server::directory::system::HOME_ROOT
+            .plan
+            .header
+            .lineage
+            .0;
+        if let Some(row) = client.root_instance(&base, lineage).await? {
+            if let Some(path) = path
+                && !path.try_exists()?
+            {
+                let (hash, _) = client
+                    .installed_lineage(&base, lineage)
+                    .await?
+                    .ok_or("Missing Home plan")?;
+                let source = client.source(&base, hash).await?;
+                write_lock(
+                    path,
+                    source["lock"].as_str().ok_or("Missing installed lock")?,
+                )?;
+            }
+            let instance = fixed(row["1"].as_str().ok_or("Missing Home instance")?)?;
+            return Ok(
+                json!({"status":"found","address":base.to_string(),"instance":at(&base, Entity::Row(instance), vec![])?.to_string(),"lineage":hex::encode(lineage)}),
+            );
+        }
+    }
+    let mut source = source?;
     let lock = source.lock.as_deref().map(parse_lock).transpose()?;
     let request = CompileRequest {
         entry: source.entry.clone(),
@@ -290,6 +378,14 @@ async fn home_root(client: &mut Client, entry: &Path, path: Option<&Path>) -> Re
         edits: Default::default(),
         lock_mode: if lock.is_some() {
             LockMode::Check
+        } else if system {
+            LockMode::InitWithLineage(
+                commonfabric_core_server::directory::system::HOME_ROOT
+                    .plan
+                    .header
+                    .lineage
+                    .0,
+            )
         } else {
             LockMode::Init
         },

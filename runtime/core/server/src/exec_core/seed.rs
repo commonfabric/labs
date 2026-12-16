@@ -132,6 +132,7 @@ impl BrowserBindings {
                         );
                     }
                 }
+                index_classes(&mut row, def, labels)?;
                 rows.insert((k, id), row);
             }
         }

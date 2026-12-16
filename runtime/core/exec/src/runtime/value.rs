@@ -7,7 +7,7 @@ use std::{
 };
 
 use commonfabric_core_ir::{identity::Id, plan::*};
-use commonfabric_core_kernel::TimedLabel;
+use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom, TimedLabel};
 
 use super::QueryCursor;
 
@@ -16,7 +16,6 @@ use super::QueryCursor;
 pub fn file_evidence(
     file: &commonfabric_core_store::schema::BlobRef,
 ) -> Option<commonfabric_core_kernel::IntegrityAtom> {
-    use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
     fn hex(id: &[u8; 32]) -> String {
         use std::fmt::Write;
         let mut out = String::with_capacity(64);
@@ -51,6 +50,8 @@ pub enum Reference {
         writable: bool,
     },
     Handle(Id),
+    /// A pending wire input. Admission binds it to a local handle before execution.
+    ExternalInstance(Box<([u8; 32], Id)>),
     Pattern {
         use_id: SubPlanUseId,
         bindings: PlanTable<InputId, Datum>,
@@ -116,7 +117,7 @@ impl CollectionIndex {
 }
 
 /// SameValueZero keys. Each verified collection has one declared key type.
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum ScalarKey {
     Undefined,
     Null,
@@ -465,4 +466,36 @@ fn children_keep_map_pairs_and_visit_record_and_binding_keys_in_order() {
         bindings: PlanTable::from([(InputId(2), datum(2)), (InputId(1), datum(1))]),
     });
     assert!(reference.children().eq([&datum(1), &datum(2)]));
+}
+
+#[test]
+fn direct_input_is_neither_authorship_nor_ingest_evidence() {
+    use commonfabric_core_kernel::{
+        IntegrityMatchEnv, IntegrityPattern, integrity_satisfies_floor, join_integrity,
+    };
+    let marker = [super::direct_event("did:alice".into())];
+    assert!(join_integrity(&marker, &marker).is_empty());
+    for floor in [
+        IntegrityPattern::AuthoredBy {
+            sender: Some("did:alice".into()),
+            message_id: None,
+        },
+        IntegrityPattern::ExternalIngest {
+            channel: None,
+            audience: None,
+            kind: None,
+            pinned_source: None,
+            received_at: None,
+            value_digest: None,
+        },
+    ] {
+        assert!(!integrity_satisfies_floor(
+            &marker,
+            &[floor],
+            &IntegrityMatchEnv {
+                value_digest: Some(""),
+                ..Default::default()
+            }
+        ));
+    }
 }

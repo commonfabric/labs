@@ -77,17 +77,20 @@ pub trait Clock: Send + Sync {
     fn at(&self, time: Timestamp) -> BoxFuture<'static, ()>;
 }
 
-/// Runs `futures` at the same time and returns what each returned, in the
-/// order they were given. Reads that may run beside each other are joined
-/// this way (AGENT-13).
-pub(crate) async fn join_all<'a, T>(mut futures: Vec<BoxFuture<'a, T>>) -> Vec<T> {
-    let mut results: Vec<Option<T>> = futures.iter().map(|_| None).collect();
+/// Polls calls together until they all return or one fails (AGENT-13).
+/// The caller owns the slots so completed outcomes survive cancellation of
+/// the wait, including when an earlier call is still pending (AGENT-18).
+pub(crate) async fn try_join_all<T, E>(
+    mut futures: Vec<BoxFuture<'_, Result<T, E>>>,
+    results: &mut [Option<T>],
+) -> Result<(), E> {
+    assert_eq!(futures.len(), results.len());
     std::future::poll_fn(|context| {
         let mut waiting = false;
-        for (future, result) in futures.iter_mut().zip(&mut results) {
+        for (future, result) in futures.iter_mut().zip(results.iter_mut()) {
             if result.is_none() {
                 match future.as_mut().poll(context) {
-                    std::task::Poll::Ready(value) => *result = Some(value),
+                    std::task::Poll::Ready(value) => *result = Some(value?),
                     std::task::Poll::Pending => waiting = true,
                 }
             }
@@ -95,9 +98,8 @@ pub(crate) async fn join_all<'a, T>(mut futures: Vec<BoxFuture<'a, T>>) -> Vec<T
         if waiting {
             std::task::Poll::Pending
         } else {
-            std::task::Poll::Ready(())
+            std::task::Poll::Ready(Ok(()))
         }
     })
-    .await;
-    results.into_iter().flatten().collect()
+    .await
 }

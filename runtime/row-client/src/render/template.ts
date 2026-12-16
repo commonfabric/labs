@@ -1,6 +1,7 @@
 import type { DomElement, DomHost, DomNode } from "./dom.ts";
 import type {
   EventBinding,
+  GuestNode,
   HoleId,
   SinkClass,
   TemplateDef,
@@ -23,6 +24,7 @@ interface ConstantTarget extends Target {
 }
 
 interface EventTarget {
+  readonly guest?: boolean;
   readonly review?: Extract<EventBinding["target"], { kind: "Reviewed" }>;
   readonly path: Path;
   readonly eventType: string;
@@ -37,6 +39,7 @@ interface RegionTarget {
 }
 
 interface Blueprint {
+  readonly guests: readonly { path: Path; node: GuestNode; index: number }[];
   readonly spaceActs: readonly Path[];
   readonly tree: DomNode;
   readonly holes: ReadonlyMap<HoleId, readonly Target[]>;
@@ -88,6 +91,7 @@ export function compileTemplate(
   const slots: Path[] = [];
   const events: EventTarget[] = [];
   const forms: Path[] = [];
+  const guests: { path: Path; node: GuestNode; index: number }[] = [];
   const spaceActs: Path[] = [];
   let rejectedConstants = false;
 
@@ -140,6 +144,20 @@ export function compileTemplate(
         slots.push(path);
         parent.insertBefore(dom.createComment("slot"), null);
         break;
+      case "Guest": {
+        guests.push({ path, node, index: events.length });
+        for (const eventType of node.events.keys()) {
+          events.push({
+            path,
+            eventType,
+            guest: true,
+            handles: [],
+            payload: [],
+          });
+        }
+        parent.insertBefore(dom.createElement("cf-iframe"), null);
+        break;
+      }
       case "Element":
       case "Component": {
         const component = node.kind === "Component";
@@ -156,9 +174,9 @@ export function compileTemplate(
           }
           spaceActs.push(path);
         }
-        if (lowerTag === "cf-iframe" && !component) {
+        if (lowerTag === "cf-iframe") {
           throw new TemplateCompileError(
-            "Template guest frames require a Component",
+            "Template guest frames require a guest declaration",
           );
         }
         const svg = inSvg || lowerTag === "svg";
@@ -251,6 +269,7 @@ export function compileTemplate(
     tree,
     holes,
     constants: properties,
+    guests,
     spaceActs,
     rejectedConstants,
     regions,

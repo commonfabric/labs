@@ -368,6 +368,8 @@ mod event {
             surface: match r.byte().ok()? {
                 1 => ReviewSurface::Shell,
                 2 => ReviewSurface::Terminal,
+                // RULING-PENDING(SPACE-25) Q22 covers native space verbs only.
+                3 => ReviewSurface::Native,
                 _ => return None,
             },
         };
@@ -423,6 +425,12 @@ mod event {
                 }
                 if let Some(secret) = m.secret {
                     fields.insert(7, Value::Bytes(secret.to_vec()));
+                }
+                if let Some(name) = m.space_name {
+                    fields.insert(8, Value::Bytes(name.as_bytes().to_vec()));
+                }
+                if let Some(name) = m.inviter_name {
+                    fields.insert(9, Value::Bytes(name.as_bytes().to_vec()));
                 }
                 return arguments(&fields);
             }
@@ -495,11 +503,19 @@ mod event {
                     return None;
                 }
                 let note = std::str::from_utf8(octets(&mut r)?).ok()?;
-                let secret = if !r.remaining().is_empty() && r.u32().ok()? == 7 {
-                    Some(octets(&mut r)?)
-                } else {
-                    None
-                };
+                let (mut secret, mut space_name, mut inviter_name) = (None, None, None);
+                while !r.remaining().is_empty() {
+                    match r.u32().ok()? {
+                        7 if secret.is_none() => secret = Some(octets(&mut r)?),
+                        8 if space_name.is_none() => {
+                            space_name = Some(std::str::from_utf8(octets(&mut r)?).ok()?)
+                        }
+                        9 if inviter_name.is_none() => {
+                            inviter_name = Some(std::str::from_utf8(octets(&mut r)?).ok()?)
+                        }
+                        _ => return None,
+                    }
+                }
                 SpaceVerb::Invite(Invite {
                     id,
                     role,
@@ -507,6 +523,8 @@ mod event {
                     max_uses,
                     expires_at_ms,
                     note,
+                    space_name,
+                    inviter_name,
                     secret,
                 })
             }

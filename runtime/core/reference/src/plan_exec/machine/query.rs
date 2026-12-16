@@ -230,6 +230,7 @@ impl<'p> Machine<'p, '_, '_> {
                 .ok_or(RunFault::InvalidPlan.into())
         };
         match &node.operator {
+            Operator::Present { .. } => Ok(Vec::new()),
             Operator::Scan { relation } => self.scan(
                 *relation,
                 matches!(
@@ -242,6 +243,52 @@ impl<'p> Machine<'p, '_, '_> {
                     }
                 ),
             ),
+            Operator::FirstRows {
+                from,
+                key,
+                compare,
+                site,
+            } => {
+                let Some(compare) = compare else {
+                    return self.distinct(rows(from)?, *key, (*site, node.row_type), calls);
+                };
+                let mut groups = BTreeMap::<Id, usize>::new();
+                let mut output = Vec::<QueryRow>::new();
+                for row in rows(from)? {
+                    let group = self.query_function(*key, vec![row.record.clone()], calls)?;
+                    let id = self.query_key_id(*site, &group, keys::DeriveKey::Distinct)?;
+                    if let Some(&i) = groups.get(&id) {
+                        let result = self.query_function(
+                            *compare,
+                            vec![row.record.clone(), output[i].record.clone()],
+                            calls,
+                        )?;
+                        self.use_read_label(&result.label)?;
+                        if numeric::as_number(&result.value)? < 0. {
+                            output[i].record = row.record.clone();
+                        }
+                    } else {
+                        let i = output.len();
+                        let rank = self.query_function(
+                            *compare,
+                            vec![row.record.clone(), row.record.clone()],
+                            calls,
+                        )?;
+                        self.use_read_label(&rank.label)?;
+                        groups.insert(id, i);
+                        let order = self.query_order(QueryOrder::Ordinal(i as u64))?;
+                        self.push_query_row(
+                            &mut output,
+                            QueryRow {
+                                id,
+                                record: row.record.clone(),
+                                order,
+                            },
+                        )?;
+                    }
+                }
+                Ok(output)
+            }
             Operator::Sort { from, compare } => {
                 let input = rows(from)?;
                 self.reserve_query_values(input.len(), 256)?;
@@ -863,6 +910,103 @@ impl<'p> Machine<'p, '_, '_> {
         Ok(Value::Array(
             rows.into_iter().map(|row| row.record).collect(),
         ))
+    }
+
+    /// Recomputes equality in occurrence order. The element and fuel
+    /// bounds apply to the returned matches even for a large source.
+    pub(super) fn seek_rows(
+        &mut self,
+        relation: RelationId,
+        index: SearchIndexId,
+        args: &[Datum],
+        first: bool,
+    ) -> Step<Slot> {
+        use crate::plan_exec::{Change, Reference};
+        self.charge(1)?;
+        let IndexDef::Ordered { keys } = &self.plan.relations[&relation].indexes[&index] else {
+            return Err(RunFault::InvalidPlan.into());
+        };
+        let fields = keys
+            .iter()
+            .take(args.len())
+            .map(|key| match key.column {
+                OrderColumn::Field { field } => Ok(field),
+                _ => Err(RunFault::InvalidPlan),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let membership = self.relation_existence(relation)?;
+        self.use_read_label(&membership)?;
+        for arg in args {
+            self.use_read_label(&arg.label)?;
+        }
+        let world = self.environment.world;
+        let mut order = world.ordered_keys(relation);
+        for i in 0..self.changes.len() {
+            let entry = &self.changes[i];
+            if let Change::Create(key, _) | Change::MoveAfter(key, _) = &entry.change
+                && key.relation == relation
+            {
+                entry.change.reorder(&mut order);
+                self.use_read_label(&entry.label.clone())?;
+            }
+        }
+        let mut found = Vec::new();
+        for key in order {
+            if let Some((_, label)) = world.row_order.get(&key) {
+                self.use_read_label(label)?;
+            }
+            // A staged edit shadows the value, but the immutable snapshot
+            // still contributes its original classes to the range.
+            if self.rows.contains_key(&key)
+                && let Some(old) = world.rows.get(&key)
+            {
+                self.use_read_label(&old.existence)?;
+                for field in &fields {
+                    self.use_read_label(
+                        world
+                            .field_labels
+                            .get(&(relation, *field))
+                            .ok_or(RunFault::PolicyUnavailable)?,
+                    )?;
+                    if let Some(value) = old.fields.get(field) {
+                        self.use_read_label(&value.label)?;
+                    }
+                }
+            }
+            let Some(row) = self.row(&key) else { continue };
+            let link = Datum::new(
+                Value::Reference(Reference::Row(key.clone())),
+                row.existence.clone(),
+            );
+            let mut matches = true;
+            for (&field, arg) in fields.iter().zip(args) {
+                let value = self.read_field(&key, field, &link)?;
+                matches &= value.value.same_key(&arg.value)
+                    && !matches!(&*arg.value,Value::Number(n) if f64::from_bits(n.bits()).is_nan());
+            }
+            // Observe all compared fields even after the result overflows.
+            if matches && found.len() <= MAX_ELEMENTS && (!first || found.is_empty()) {
+                found.push(link);
+            }
+        }
+        if found.len() > MAX_ELEMENTS {
+            return Err(RunFault::ResourceLimit.into());
+        }
+        self.reserve_query_values(found.len(), 128)?;
+        if first {
+            self.result(
+                found
+                    .first()
+                    .map_or(Value::Undefined, |v| (*v.value).clone()),
+                false,
+            )
+        } else {
+            let label = self.operation_label()?;
+            for row in &mut found {
+                row.label = label.clone();
+            }
+            self.result(Value::Array(found), true)
+        }
     }
 
     fn scan(&mut self, relation: RelationId, references: bool) -> Step<Vec<QueryRow>> {
@@ -1506,7 +1650,8 @@ impl OrderPosition<'_> {
 fn inputs(operator: &Operator) -> Vec<&QueryEdge> {
     match operator {
         Operator::Project { from, sources, .. } => std::iter::once(from).chain(sources).collect(),
-        Operator::Sort { from, .. }
+        Operator::FirstRows { from, .. }
+        | Operator::Sort { from, .. }
         | Operator::Lookup { from, .. }
         | Operator::Filter { from, .. }
         | Operator::Map { from, .. }

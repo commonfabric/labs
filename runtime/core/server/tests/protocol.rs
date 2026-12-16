@@ -136,6 +136,15 @@ fn vectors() -> Vec<RowMessage> {
             request_id: 12,
             reason: Refusal::Busy { retry_after_ms: 0 },
         })),
+        RowMessage::Server(Denial(RefusalMessage {
+            seq: 6,
+            sub_id: 1,
+            request_id: 12,
+            reason: Refusal::Limit {
+                limit: call::Limit::Elements,
+                value: 4096,
+            },
+        })),
         RowMessage::Server(Stream(StreamMessage {
             seq: 5,
             sub_id: 1,
@@ -198,6 +207,71 @@ fn t_conn_1_matches_every_browser_codec_vector_in_both_directions() {
         let mut trailing = bytes;
         trailing.push(0);
         assert!(RowMessage::decode(&trailing).is_err());
+    }
+}
+
+#[test]
+fn call_29_every_bound_round_trips_with_its_value() {
+    let names = [
+        "event-bytes",
+        "fuel",
+        "commit-pages",
+        "elements",
+        "value-bytes",
+        "rows",
+        "hops",
+        "call-depth",
+        "value-depth",
+    ];
+    assert_eq!(call::Limit::ALL.map(call::Limit::name), names);
+    for (code, limit) in call::Limit::ALL.into_iter().enumerate() {
+        // The code on the wire is the bound's place in the closed list.
+        assert_eq!(limit as usize, code);
+        let message = ServerMessage::Refusal(RefusalMessage {
+            seq: 1,
+            sub_id: 1,
+            request_id: 2,
+            reason: Refusal::Limit {
+                limit,
+                value: 1 << 40,
+            },
+        });
+        let bytes = message.encode().unwrap();
+        assert_eq!(ServerMessage::decode(&bytes).unwrap(), message);
+    }
+}
+
+#[test]
+fn call_29_observations_follow_wire_details_even_for_future_limits() {
+    let vectors: Vec<_> = include_str!("limits.hex").lines().map(hex).collect();
+    assert_eq!(vectors.len(), 13);
+    for (i, bytes) in vectors.iter().enumerate() {
+        let response = call::Response::decode(None, bytes);
+        if i >= 11 {
+            assert_eq!(response, None);
+            continue;
+        }
+        let Some(call::Response::Settled(outcome)) = &response else {
+            panic!("vector {i}")
+        };
+        let Disposition::Refused { reason } = &outcome.disposition else {
+            panic!()
+        };
+        assert_eq!(reason.class(), call::ReasonClass::Budget);
+        if i < 9 {
+            assert_eq!(
+                reason.detail(),
+                Some(&call::Detail::Limit {
+                    limit: call::Limit::ALL[i],
+                    value: 1 << 40
+                })
+            );
+            assert_eq!(outcome.observation.as_ref().unwrap().id, 1);
+            assert_eq!(response.unwrap().encode().unwrap(), *bytes);
+        } else {
+            assert_eq!(reason.detail(), None);
+            assert_eq!(outcome.observation, None);
+        }
     }
 }
 

@@ -2,6 +2,7 @@
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
 mod application;
+mod guest;
 mod list;
 mod selection;
 mod style;
@@ -187,7 +188,12 @@ impl<'a> Lower<'a, '_> {
             && !effects.context.contains(&ContextValue::SessionKey)
             && !effects.context.contains(&ContextValue::Time)
             && !effects.context.contains(&ContextValue::Random)
-            && effects.reads.queries.is_empty()
+            && effects.reads.queries.iter().all(|q| {
+                self.plan
+                    .queries
+                    .get(q)
+                    .is_some_and(QueryDef::reads_presence)
+            })
             && effects.reads.inputs.iter().all(|input| {
                 effects
                     .reads
@@ -293,6 +299,112 @@ impl<'a> Lower<'a, '_> {
         }))
     }
 
+    /// A direct event binding uses the same local write path as a handler.
+    fn presence_event(
+        &mut self,
+        f: &Frame,
+        name: &str,
+        span: Span,
+        clear: bool,
+    ) -> Result<EventBinding> {
+        let slot = &self.state[name];
+        let input = slot
+            .writable
+            .ok_or_else(|| f.fail("expected writable presence"))?;
+        let path = self
+            .lock
+            .relations
+            .active
+            .iter()
+            .find(|(_, id)| **id == slot.relation.0)
+            .ok_or_else(|| f.fail("unknown presence relation"))?
+            .0;
+        let prefix = if clear { "clear-presence" } else { "presence" };
+        let handler = HandlerId(self.lock.handlers.active[&format!("{prefix}:{path}.{name}")]);
+        let ty = self.plan.relations[&slot.relation].fields[&slot.field.unwrap()]
+            .ty
+            .ty;
+        let record = matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. });
+        let fields: Map<_, _> = match &self.plan.types[ty.0 as usize] {
+            _ if clear => Map::new(),
+            TypeDef::Record { fields } => fields
+                .iter()
+                // Native events supply scalars. An optional row reference
+                // can only be populated by a pattern handler.
+                .filter(|(_, field)| {
+                    !field.optional
+                        || !matches!(
+                            self.plan.types[field.ty.0 as usize],
+                            TypeDef::Reference { .. }
+                        )
+                })
+                .map(|(&id, field)| (FieldId(id), field.clone()))
+                .collect(),
+            _ => [(FieldId(0), field_type(ty))].into(),
+        };
+        let arguments = fields
+            .keys()
+            .map(|&id| {
+                let key = if record {
+                    self.names[&ty][id.0 as usize].as_str()
+                } else {
+                    "value"
+                };
+                (id, EventArgument::Payload { name: key.into() })
+            })
+            .collect();
+        let argument_row_type = self.ty(TypeDef::Row {
+            fields: fields.clone(),
+        });
+        if !self.plan.handlers.contains_key(&handler) {
+            let mut inner = self.frame(&f.file, false);
+            let row = inner.param(argument_row_type);
+            let reference = inner.param(self.plan.inputs[&input].ty);
+            let state = [(ParameterId(reference.id.0), input)].into();
+            inner.slots.insert(name.into(), reference);
+            let mut values = Map::new();
+            for (field, def) in fields {
+                let trace = [self.influence(&inner, "event", span, None, true)].into();
+                let argument = self.read_type(&def);
+                values.insert(
+                    field,
+                    inner.push(argument, Operation::RowGet { row: row.id, field }, trace),
+                );
+            }
+            let value = if clear {
+                inner.push(self.optional(ty), Operation::OptionalNone, Trace::new())
+            } else if record {
+                self.event_record(&mut inner, ty, values)
+            } else {
+                values.remove(&FieldId(0)).unwrap()
+            };
+            self.write(&mut inner, name, span, value)?;
+            let result = self.ty(TypeDef::Unit);
+            let function = self.finish(inner, result, true)?;
+            let effects = self.plan.functions[function.0 as usize].effects.clone();
+            self.plan.handlers.insert(
+                handler,
+                HandlerDef {
+                    function,
+                    argument_row_type,
+                    state,
+                    result,
+                    exported_verb: None,
+                    bound: true,
+                    effects,
+                },
+            );
+        }
+        Ok(EventBinding {
+            target: EventBindingTarget::Handler { handler },
+            argument_row_type,
+            arguments,
+            lookups: vec![],
+            session_reads: Set::new(),
+            prediction: Prediction::SessionLocal,
+        })
+    }
+
     fn event(
         &mut self,
         f: &mut Frame,
@@ -326,6 +438,12 @@ impl<'a> Lower<'a, '_> {
         };
         if handler.is_none() {
             let callee = invocation.map_or(e, |c| &c.callee);
+            if let Some(Binding::Field(name)) = self.binding(f, callee)
+                && let Some(slot) = self.state.get(&name)
+                && self.plan.relations[&slot.relation].presence()
+            {
+                return self.presence_event(f, &name, callee.span(), false);
+            }
             if let Some(Binding::Field(name)) = self.binding(f, callee)
                 && let Some(slot) = self.state.get(&name)
                 && let TypeDef::Reference {
@@ -509,31 +627,32 @@ impl<'a> Lower<'a, '_> {
 
     // A button can precede the holes its handler updates in the same template.
     fn prediction_holes(&self, node: &mut TemplateNode, affected: &Map<InputId, Set<HoleId>>) {
-        let children = match node {
+        let (events, children): (_, &mut [TemplateNode]) = match node {
             TemplateNode::Element {
                 events, children, ..
             }
             | TemplateNode::Component {
                 events, children, ..
-            } => {
-                for event in events.values_mut() {
-                    let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
-                        (&event.target, &mut event.prediction)
-                    else {
-                        continue;
-                    };
-                    let h = &self.plan.handlers[handler];
-                    for param in h.effects.writes_through_parameters.keys() {
-                        if let Some(ids) = affected.get(&h.state[param]) {
-                            holes.extend(ids);
-                        }
-                    }
-                }
-                children
-            }
-            TemplateNode::Fragment { children } => children,
+            } => (Some(events), children),
+            TemplateNode::Guest { events, .. } => (Some(events), &mut []),
+            TemplateNode::Fragment { children } => (None, children),
             _ => return,
         };
+        if let Some(events) = events {
+            for event in events.values_mut() {
+                let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
+                    (&event.target, &mut event.prediction)
+                else {
+                    continue;
+                };
+                let h = &self.plan.handlers[handler];
+                for param in h.effects.writes_through_parameters.keys() {
+                    if let Some(ids) = affected.get(&h.state[param]) {
+                        holes.extend(ids);
+                    }
+                }
+            }
+        }
         for child in children {
             self.prediction_holes(child, affected);
         }
@@ -582,7 +701,12 @@ impl<'a> Lower<'a, '_> {
                                 .holes
                                 .iter()
                                 .find(|(_, hole)| {
-                                    same(p.values[hole.field.0 as usize].1.id, *value)
+                                    !matches!(
+                                        hole.sink,
+                                        SinkClass::InsideLink
+                                            | SinkClass::OutsideLink
+                                            | SinkClass::Title
+                                    ) && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
                                 .ok_or_else(|| {
                                     Error::error(
@@ -608,7 +732,7 @@ impl<'a> Lower<'a, '_> {
             }
         }
         for (&id, hole) in &p.holes {
-            if matches!(hole.sink, SinkClass::Trusted { .. }) {
+            if matches!(hole.sink, SinkClass::Trusted { .. } | SinkClass::Title) {
                 continue;
             }
             let (_, value) = &p.values[hole.field.0 as usize];
@@ -994,6 +1118,21 @@ impl<'a> Lower<'a, '_> {
         x: &'a JSXElement<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        if let Some((declaration, contract)) = self
+            .graph
+            .facts
+            .guests
+            .get(&(f.file.clone(), open.span.start))
+            .cloned()
+        {
+            return self.guest(
+                f,
+                p,
+                x,
+                declaration.frame(&self.graph.request.modules)?,
+                &contract,
+            );
+        }
         if let Some(symbol) = self.graph.sources[f.file.as_str()]
             .refs
             .get(&open.name.span().start)
@@ -1168,12 +1307,37 @@ impl<'a> Lower<'a, '_> {
                     if key == "style" {
                         self.style(f, p, e)?
                     } else {
-                        let mut value = self.expr(f, e)?;
+                        let mut value = if key == "href" && self.undefined(f, e) {
+                            let string = self.ty(TypeDef::String);
+                            let optional = self.optional(string);
+                            self.expected(f, e, optional)?
+                        } else {
+                            self.expr(f, e)?
+                        };
                         let sink = if key == "src"
                             && self.plan.types[value.ty.0 as usize] == TypeDef::Blob
                         {
                             SinkClass::BlobSource
-                        } else if matches!(key, "href" | "src") {
+                        } else if key == "href" {
+                            if self.member_records.contains(&value.ty) {
+                                value = self.instance(f, value)?.0;
+                            }
+                            let mut ty = value.ty;
+                            if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+                                ty = value;
+                            }
+                            match self.plan.types[ty.0 as usize] {
+                                TypeDef::Reference {
+                                    kind: RefKind::Instance { .. } | RefKind::RowRef { .. },
+                                } => SinkClass::InsideLink,
+                                TypeDef::String => SinkClass::OutsideLink,
+                                _ => {
+                                    return Err(
+                                        f.fail("expected a row, instance or string for href")
+                                    );
+                                }
+                            }
+                        } else if key == "src" {
                             SinkClass::Url
                         } else if component || matches!(key, "disabled" | "value" | "checked") {
                             SinkClass::ComponentProperty {
@@ -1200,6 +1364,18 @@ impl<'a> Lower<'a, '_> {
                             );
                         }
                         Attribute::Hole { hole }
+                    }
+                }
+                Some(JSXAttributeValue::StringLiteral(l)) if key == "href" => {
+                    let value = self.literal(
+                        f,
+                        TypeDef::String,
+                        Literal::String {
+                            value: crate::frontend::jsx_attribute(l),
+                        },
+                    );
+                    Attribute::Hole {
+                        hole: p.hole(value, SinkClass::OutsideLink),
                     }
                 }
                 Some(JSXAttributeValue::StringLiteral(l)) => {
@@ -1529,6 +1705,7 @@ impl<'a> Lower<'a, '_> {
         }
         // A role read implicitly uses the viewer. Compaction removes unused parameters.
         if body.params.items.len() > 1
+            || !self.graph.facts.guests.is_empty()
             || self.graph.facts.calls.values().any(
                 |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
             )
@@ -1643,6 +1820,7 @@ impl<'a> Lower<'a, '_> {
         }
         let base = f;
         let mut first = true;
+        let title = outputs.get("[TITLE]").copied();
         for (name, e) in outputs {
             let path = format!("{root}.{name}");
             if declared.get(&name).is_some_and(|field| {
@@ -1763,11 +1941,22 @@ impl<'a> Lower<'a, '_> {
                 _ => false,
             };
             let query = QueryId(id);
-            let pipeline = if name == "[UI]" || caller.is_some() {
+            let pipeline = if name == "[UI]" {
+                None
+            } else if let Some(returned) = caller
+                && self.collection_rows(&f, returned)?.is_some()
+            {
+                let saved = self.projection.replace((f.clone(), parameters.clone()));
+                let result = self.pipeline_output(&mut f, returned, query, &path)?;
+                self.projection = saved;
+                result
+            } else if caller.is_some() {
                 None
             } else {
-                self.pipeline_output(&mut f, e, query)?
+                self.pipeline_output(&mut f, e, query, &path)?
             };
+            let window = pipeline.as_ref().and_then(|p| p.window.clone());
+            let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
             if name != "[UI]"
                 && pipeline.is_none()
@@ -1791,7 +1980,14 @@ impl<'a> Lower<'a, '_> {
             }
             let mut fields = Map::new();
             let mut template = None;
+            let mut collection_type = None;
             let (value, dynamic) = if name == "[UI]" {
+                if let Some(title) = title
+                    && !self.undefined(&f, title)
+                {
+                    let value = self.expr(&mut f, title)?;
+                    projection.hole(value, SinkClass::Title);
+                }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
@@ -1807,20 +2003,76 @@ impl<'a> Lower<'a, '_> {
             } else {
                 let value = match &pipeline {
                     Some(v) => v.value.clone(),
+                    None if name == "[TITLE]" && self.undefined(&f, e) => {
+                        let string = self.ty(TypeDef::String);
+                        let optional = self.optional(string);
+                        self.expected(&mut f, e, optional)?
+                    }
                     None => self.expr(&mut f, caller.unwrap_or(e))?,
                 };
-                let field = FieldId(id);
-                fields.insert(
-                    ExportFieldId(id),
-                    ExportField {
-                        name: export(&name),
-                        field,
-                        ty: field_type(value.ty),
-                    },
-                );
-                let trace = value.trace.clone();
-                projection.values.push((field, value));
-                (trace, false)
+                // A record window orders the exported columns themselves.
+                // Keep their numeric positions in the source record layout.
+                if window.is_some()
+                    && self.names.contains_key(&value.ty)
+                    && let TypeDef::Record { fields: columns } =
+                        self.plan.types[value.ty.0 as usize].clone()
+                {
+                    let trace = value.trace.clone();
+                    for (index, column) in columns {
+                        let field = FieldId(index);
+                        let ty = self.read_type(&column);
+                        let name = &self.names[&value.ty][index as usize];
+                        fields.insert(
+                            ExportFieldId(index),
+                            ExportField {
+                                name: export(name),
+                                field,
+                                ty: self.projection_field(ty, false),
+                            },
+                        );
+                        projection.values.push((field, f.column(&value, index, ty)));
+                    }
+                    (trace, false)
+                } else if let Some(row_type) =
+                    pipeline.as_ref().and_then(|pipe| pipe.collection_type)
+                {
+                    let (relation, row) = self.resolve_row(&mut f, value)?;
+                    collection_type = Some(row_type);
+                    let names = self.lock.fields[&relation.0].active.clone();
+                    for (name, number) in names {
+                        let field = FieldId(number);
+                        let ty = self.plan.relations[&relation].fields[&field].ty.clone();
+                        let read = self.read_type(&ty);
+                        let column = f.push(
+                            read,
+                            Operation::RowGet { row: row.id, field },
+                            row.trace.clone(),
+                        );
+                        fields.insert(
+                            ExportFieldId(number),
+                            ExportField {
+                                name: export(&name),
+                                field,
+                                ty,
+                            },
+                        );
+                        projection.values.push((field, column));
+                    }
+                    (row.trace, false)
+                } else {
+                    let field = FieldId(id);
+                    fields.insert(
+                        ExportFieldId(id),
+                        ExportField {
+                            name: export(&name),
+                            field,
+                            ty: field_type(value.ty),
+                        },
+                    );
+                    let trace = value.trace.clone();
+                    projection.values.push((field, value));
+                    (trace, false)
+                }
             };
             let mut ceiling = vec![];
             if let Some(field) = declared.get(&name) {
@@ -1831,7 +2083,12 @@ impl<'a> Lower<'a, '_> {
                     !schema::write_attribute(role)
                         && !matches!(
                             role.as_str(),
-                            "Confidential" | "Default" | "PerSpace" | "PerUser" | "PerSession"
+                            "Confidential"
+                                | "Default"
+                                | "PerSpace"
+                                | "PerUser"
+                                | "PerSession"
+                                | "Presence"
                         )
                 }) {
                     return Err(self.graph.error(
@@ -1868,8 +2125,10 @@ impl<'a> Lower<'a, '_> {
                     value: v.id,
                 });
             }
-            let row_type = self.ty(TypeDef::Row {
-                fields: fields.clone(),
+            let row_type = collection_type.unwrap_or_else(|| {
+                self.ty(TypeDef::Row {
+                    fields: fields.clone(),
+                })
             });
             self.resolve_captures(file, view, row_type, projection.deferred)?;
             let row = f.push(
@@ -2101,8 +2360,17 @@ impl<'a> Lower<'a, '_> {
                     site,
                 }
             };
-            let node = NodeId(nodes.len() as u32);
+            let projection_node = NodeId(nodes.len() as u32);
             nodes.push(QueryNode { row_type, operator });
+            let mut node = projection_node;
+            if let Some(spec) = window {
+                let from = QueryEdge { node, row_type };
+                node = NodeId(nodes.len() as u32);
+                nodes.push(QueryNode {
+                    row_type,
+                    operator: Operator::Window { from, spec },
+                });
+            }
             let derived = if prefix == 0 && !indexed && scans.is_empty() {
                 self.plan.functions[function.0 as usize]
                     .result_label
@@ -2110,24 +2378,37 @@ impl<'a> Lower<'a, '_> {
             } else {
                 LabelExpr::Dynamic
             };
-            for &field in fields.keys() {
+            for index in projection_node.0..=node.0 {
+                let node = NodeId(index);
+                for &field in fields.keys() {
+                    self.plan.labels.insert(
+                        LabelTarget::OperatorColumn { query, node, field },
+                        derived.clone(),
+                    );
+                }
                 self.plan.labels.insert(
-                    LabelTarget::OperatorColumn { query, node, field },
-                    derived.clone(),
+                    LabelTarget::ElementOrder { query, node },
+                    LabelExpr::Dynamic,
+                );
+                self.plan.labels.insert(
+                    LabelTarget::ElementExistence { query, node },
+                    LabelExpr::Dynamic,
                 );
             }
-            self.plan.labels.insert(
-                LabelTarget::ElementOrder { query, node },
-                LabelExpr::Dynamic,
-            );
-            self.plan.labels.insert(
-                LabelTarget::ElementExistence { query, node },
-                LabelExpr::Dynamic,
-            );
-            let origin = nodes
+            let identity = nodes
                 .iter()
-                .rposition(|node| matches!(node.operator, Operator::Union { .. }))
-                .unwrap_or(0);
+                .enumerate()
+                .rev()
+                .find_map(|(i, node)| match node.operator {
+                    Operator::FirstRows { key, site, .. } => {
+                        Some(ElementIdentity::Distinct { key, site })
+                    }
+                    Operator::Union { .. } => Some(ElementIdentity::Input {
+                        from: NodeId(i as u32),
+                    }),
+                    _ => None,
+                })
+                .unwrap_or(ElementIdentity::Input { from: NodeId(0) });
             self.plan.queries.insert(
                 query,
                 QueryDef {
@@ -2136,10 +2417,8 @@ impl<'a> Lower<'a, '_> {
                     output: QueryEdge { node, row_type },
                     viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs: inputs.clone(),
-                    identity: if mapped {
-                        ElementIdentity::Input {
-                            from: NodeId(origin as u32),
-                        }
+                    identity: if mapped && !untraced {
+                        identity
                     } else {
                         ElementIdentity::Untraced
                     },
@@ -2148,6 +2427,19 @@ impl<'a> Lower<'a, '_> {
                     guards,
                 },
             );
+            if self.plan.queries[&query]
+                .nodes
+                .iter()
+                .any(|node| matches!(node.operator, Operator::Project { filter: true, .. }))
+                && commonfabric_core_verify::row_lookup(&self.plan, query).is_none()
+            {
+                self.notice(
+                    file,
+                    e.span(),
+                    "VIEW-11",
+                    "The filter scans the collection.",
+                );
+            }
             self.plan.views.insert(
                 view,
                 ViewDef {
@@ -2162,6 +2454,11 @@ impl<'a> Lower<'a, '_> {
             );
             if template.is_some() {
                 let def = &self.plan.queries[&query];
+                // A room projection belongs only to the live view. It cannot
+                // also be exported as a durable query.
+                if !def.presence_fields(&self.plan).is_empty() {
+                    continue;
+                }
                 self.plan.interface.queries.insert(
                     ExportQueryId(view.0),
                     ExportQuery {
@@ -2368,6 +2665,7 @@ fn prune<T>(slots: &mut Vec<T>, ids: &Map<ValueId, ValueId>) {
 fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<()> {
     use Operation::*;
     match op {
+        RowSeek { values, .. } => values.iter_mut().for_each(visit),
         Constant { .. } | RowScan { .. } | OptionalNone | LocalGet { .. } => {}
         If { condition, yes, no } => {
             visit(condition);

@@ -45,6 +45,72 @@ fn prints_the_default_seed_without_a_writable_temp_directory() {
 }
 
 #[test]
+fn explicit_root_allows_a_test_to_import_a_sibling_pattern() {
+    let dir = tempfile::tempdir().unwrap();
+    let suite = dir.path().join("suite");
+    let shared = dir.path().join("shared");
+    fs::create_dir(&suite).unwrap();
+    fs::create_dir(&shared).unwrap();
+    fs::write(shared.join("main.tsx"), PATTERN).unwrap();
+    fs::write(
+        suite.join("main.test.ts"),
+        TEST.replace("./main.tsx", "../shared/main.tsx"),
+    )
+    .unwrap();
+    fs::write(shared.join("unrelated.ts"), "invalid source!").unwrap();
+    run(&suite, &["main.test.ts"], 2);
+    run(&suite, &["--root", ".", "main.test.ts"], 2);
+    let output = run(&suite, &["--root", "..", "main.test.ts"], 0);
+    assert_eq!(output, "seed 0\nPASS a vote is counted once\n");
+    assert_eq!(run(dir.path(), &["suite", "--root", "."], 0), output);
+}
+
+#[cfg(unix)]
+#[test]
+fn explicit_root_refuses_an_entry_or_import_outside_the_root() {
+    let dir = fixture();
+    let suite = dir.path().join("suite");
+    fs::create_dir(&suite).unwrap();
+    fs::write(suite.join("main.test.ts"), TEST).unwrap();
+    std::os::unix::fs::symlink("../main.tsx", suite.join("main.tsx")).unwrap();
+    for file in ["main.test.ts", "suite/main.test.ts"] {
+        let output = run(dir.path(), &["--root", "suite", file, "--json"], 2);
+        let report: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(report["kind"], "CompileFailed");
+        assert_eq!(report["tests"], serde_json::json!([]));
+        assert!(
+            report["diagnostics"][0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("root")
+        );
+    }
+}
+
+#[test]
+fn rooted_test_resolves_the_parsed_test_api_specifier() {
+    let dir = scenario(
+        PATTERN,
+        &TEST.replace("language/test", r"language/\u0074est"),
+    );
+    let output = run(dir.path(), &["--root", ".", "main.test.ts"], 0);
+    assert_eq!(output, "seed 0\nPASS a vote is counted once\n");
+}
+
+#[test]
+fn rooted_test_reports_the_byte_limit_before_decoding_a_split_character() {
+    let dir = fixture();
+    let source = " ".repeat(commonfabric_core_compiler::MAX_MODULE_BYTES) + "é";
+    fs::write(dir.path().join("main.tsx"), source).unwrap();
+    let output = run(dir.path(), &["--root", ".", "main.test.ts", "--json"], 2);
+    let report: Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        report["diagnostics"][0]["message"],
+        "source byte limit exceeded"
+    );
+}
+
+#[test]
 fn files_without_exported_tests_fail_compilation() {
     let dir = fixture();
     fs::write(dir.path().join("empty.test.ts"), "").unwrap();
@@ -744,8 +810,8 @@ fn a_message_cannot_supply_a_sibling_fields_payload() {
         r#"ada.fills(field("title"),"Coffee"), ada.fills(field("New item")," Tea "),"#,
     );
     let dir = scenario(&pattern, &test);
-    let failure = run(dir.path(), &["main.test.ts"], 1);
-    assert!(failure.contains("missing field title"), "{failure}");
+    let failure = run(dir.path(), &["main.test.ts"], 2);
+    assert!(failure.contains("the event sends no title"), "{failure}");
 }
 
 #[test]
@@ -1207,4 +1273,167 @@ export const membership = test("room roles", t => {
         run(dir.path(), &["main.test.ts"], 0),
         "seed 0\nPASS room roles\n"
     );
+}
+
+#[test]
+fn members_reads_the_grants_for_distinct_test_principals() {
+    let pattern = r#"import {members, pattern, type PatternState} from "@commonfabric/pattern-language";
+        export default pattern((s: PatternState<{}>) => ({
+            roles: members().map(m => m.role), count: members().length
+        }));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+        import Room from "./main.tsx";
+        export const roster = test("roster", t => {
+            const owner = t.owner("Ada");
+            const writer = t.writer("Ben");
+            const reader = t.reader("Cat");
+            const again = reader.session("second");
+            const stranger = t.stranger("Dan");
+            const room = Room({});
+            return [
+                owner.sees(room.count, 3),
+                writer.sees(room.roles, ["owner", "writer", "reader"]),
+                reader.sees(room.count, 3),
+                again.sees(room.count, 3),
+            ];
+        });"#;
+    let dir = scenario(pattern, test);
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS roster"));
+    let denied = test.replace("again.sees(room.count, 3)", "stranger.sees(room.count, 3)");
+    let dir = scenario(pattern, &denied);
+    let failure = run(dir.path(), &["main.test.ts"], 1);
+    assert!(
+        failure.contains("stranger.sees(room.count, 3)\nread refused: not-found"),
+        "{failure}"
+    );
+}
+
+#[test]
+fn handler_creates_a_linked_child_with_its_inputs() {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::{instances::Source, schema::Value as Stored, space::AdminChange};
+
+    let dir = scenario(
+        r#"import {
+            handler, isUnavailable, members, pattern, UI, type JSX, type Confidential,
+            type Default, type PerUser, type InstanceRef, type PatternState
+        } from "@commonfabric/pattern-language";
+        type Private<T> = Confidential<T, readonly [{
+            type: "https://commonfabric.org/cfc/atom/User"; subject: "alice"
+        }]>;
+        interface Card {preference: string; title: string; people: number; draft: string}
+        type NoteState = {
+            title: string;
+            preference: PerUser<Default<string, "Fresh">>;
+            secret: Private<Default<string, "secret">>;
+        };
+        export const Note = pattern((s: PatternState<NoteState>): {
+            title: string; preference: string; people: number; draft: Private<string>; [UI]: JSX.Element;
+        } => ({
+            title: s.title, preference: s.preference, people: members().length,
+            draft: s.secret, [UI]: <p>{s.title}</p>
+        }));
+        type State = {cards: Default<{item: InstanceRef<Card>}[], []>};
+        const add = handler<{title: string}, State>(({title}, s) => {
+            const item: InstanceRef<Card> = Note({title});
+            s.cards.push({item});
+            if (title === "") throw new Error("Title required");
+        });
+        export default pattern((s: PatternState<State>) => ({
+            add: add(s), count: s.cards.length, titles: s.cards.map(c => c.item.title),
+            preferences: s.cards.map(c => c.item.preference), sizes: s.cards.map(c => c.item.people),
+            drafts: s.cards.map(c => isUnavailable(c.item.draft) ? "hidden" : c.item.draft)
+        }));"#,
+        r#"import {test} from "@commonfabric/pattern-language/test";
+        import Board from "./main.tsx";
+        export const create = test("create", t => {
+            const owner = t.owner("Ada");
+            const reader = t.reader("Ben");
+            const board = Board({});
+            return [
+                owner.sends(board.add, {title: ""}).refused("handler"),
+                owner.sees(board.count, 0),
+                owner.sends(board.add, {title: "One"}),
+                owner.sees(board.count, 1),
+                reader.sees(board.titles, ["One"]),
+                reader.sees(board.preferences, ["Fresh"]),
+                reader.sees(board.sizes, [2]),
+                reader.sees(board.drafts, ["hidden"])
+            ];
+        });"#,
+    );
+    let output = run(
+        dir.path(),
+        &["--json", "--store-dir", "kept", "main.test.ts"],
+        0,
+    );
+    let report: Value = serde_json::from_str(&output).unwrap();
+    let store = Store::open(Path::new(report["tests"][0]["store"].as_str().unwrap())).unwrap();
+    let children = store
+        .admin_changes(0)
+        .unwrap()
+        .into_iter()
+        .filter_map(|(_, _, change)| {
+            if let AdminChange::Instantiate { id, .. } = change {
+                Some(Id::from_bytes(id))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(children.len(), 1);
+    store
+        .read(|snapshot| {
+            let child = snapshot.instance(children[0])?.unwrap();
+            let bindings = snapshot.bindings(child.id)?;
+            assert_eq!(bindings.len(), 1);
+            let Source::Value(title) = &bindings.values().next().unwrap().source else {
+                panic!()
+            };
+            assert_eq!(title.value, Stored::text(&"One".into()));
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn loom_reads_applied_note_and_profile_instances_as_the_caller() {
+    let dir = scenario(
+        include_str!("../../../../patterns/system/loom/main.tsx"),
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import { Loom } from "./main.tsx";
+import { Note } from "./note.tsx";
+import { Profile } from "./profile.tsx";
+export const refs = test("instance arguments", t => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const eve = t.stranger("Eve");
+    const sender = t.sender("Sender");
+    const note = Note({title:"Reading"});
+    const profile = Profile({});
+    const loom = Loom({});
+    return [
+        ada.sends(profile.publish, {name:"Ada Lovelace"}),
+        sender.sends(loom.join, {displayName:"Sender", profile}).refused("not-found"),
+        ada.sends(loom.addPanel, {label:"Mismatch", piece:profile}).refused("not-found"),
+        eve.sends(loom.addPanel, {label:"Denied", piece:note}).refused("not-found"),
+        ben.sends(loom.addPanel, {label:"Book", piece:note}),
+        ada.sees(loom.panels, [{label:"Book", open:true}]),
+        ben.sends(loom.join, {displayName:"Ben", profile}).refused("handler"),
+        ada.sends(loom.join, {displayName:"A.", profile}),
+        ben.sees(loom.roster, rows => rows.some(row => row.name === "Ada Lovelace")),
+    ];
+});"#,
+    );
+    fs::write(
+        dir.path().join("note.tsx"),
+        include_str!("../../../../patterns/system/loom/note.tsx"),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("profile.tsx"),
+        include_str!("fixtures/instance-refs/profile.tsx"),
+    )
+    .unwrap();
+    assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS instance arguments"));
 }

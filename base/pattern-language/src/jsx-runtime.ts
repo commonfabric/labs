@@ -1,11 +1,14 @@
 /** TypeScript JSX declarations for compiled-row views. */
 
+import type { Profile } from "../guest/contract.ts";
 import type { JSXElement } from "@commonfabric/api";
 
 import type {
   BlobRef,
   InstanceRef,
+  Presence,
   Principal,
+  RowRef,
   Text,
   TextRange,
   Wish,
@@ -51,7 +54,9 @@ type ShapeProps = NativeProps<{
  * A control's event handler: one that reads data the control sends, or one
  * that reads none of it.
  */
-type ControlEvent<Data> = ((event: Data) => void) | (() => void);
+type ControlEvent<Data> =
+  | ((event: Data) => void)
+  | ((event: undefined) => void);
 
 /** Coordinates accept either unitless values or lengths with explicit units. */
 type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
@@ -64,6 +69,9 @@ export declare namespace JSX {
   interface IntrinsicElements extends
     Omit<
       NativeIntrinsic,
+      | "input"
+      | "div"
+      | "cf-iframe"
       | "cf-chip"
       | "cf-code-editor"
       | "cf-collapsible"
@@ -91,6 +99,14 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
+    input: Omit<NativeIntrinsic["input"], "onInput"> & {
+      onInput?: ((event: Event) => void) | Presence<string>;
+    };
+    div: Omit<NativeIntrinsic["div"], "onPointerMove"> & {
+      onPointerMove?:
+        | ((event: PointerEvent) => void)
+        | Presence<{ x: number; y: number }>;
+    };
     "cf-file": {
       name?: string;
       src?: BlobRef;
@@ -105,11 +121,11 @@ export declare namespace JSX {
       act: "create" | "grant" | "revoke" | "leave" | "delete";
       verb: string;
       space?: string;
-      subject?: Principal;
+      subject?: Principal | "everyone";
       role?: string;
       root?: string;
       bindings?: readonly { id: number; value: string | number | boolean }[];
-      subjects?: readonly { role: string; subject: Principal }[];
+      subjects?: readonly { role: string; subject: Principal | "everyone" }[];
     };
     "cf-principal": { value: Principal };
     "cf-principal-input": {
@@ -187,6 +203,7 @@ export declare namespace JSX {
     "cf-keybind":
       & Omit<
         NativeIntrinsic["cf-keybind"],
+        | "key"
         | "name"
         | "code"
         | "ctrl"
@@ -270,12 +287,17 @@ export declare namespace JSX {
             hasUnconfirmedBefore: boolean;
           };
         }) => void;
+        profiles?: readonly Profile[];
         highlights?: readonly { range: TextRange; active: boolean }[];
       };
-    a: Omit<NativeIntrinsic["a"], "rel" | "target"> & {
-      rel?: string;
-      target?: string;
-    };
+    a:
+      & Omit<
+        NativeIntrinsic["a"],
+        "href" | "rel" | "target" | "download" | "ping"
+      >
+      & {
+        href?: string | InstanceRef<object> | RowRef | undefined;
+      };
     time: NativeIntrinsic["time"] & { datetime?: string };
     svg: GroupProps & Dimensions<"width" | "height"> & {
       viewBox?: string;
@@ -290,9 +312,11 @@ export declare namespace JSX {
     "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
       onSubmit?: (event: { text: string }) => void;
     };
-    form: NativeIntrinsic["form"] & { onSubmit?: () => void };
+    form: Omit<NativeIntrinsic["form"], "action"> & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {
-      onInput?: (event: Event) => void;
+      onInput?:
+        | ((event: { value: string; type: string }) => void)
+        | (() => void);
     };
   }
   type ElementType =

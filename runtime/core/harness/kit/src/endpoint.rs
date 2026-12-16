@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::{self, Wait, WaitedOn};
-use crate::http::{Address, Bind, Handler, Peer, Reply, Request, Response, Server};
+use crate::http::{Address, Bind, Delayed, Handler, Peer, Reply, Request, Response, Server};
+use crate::schema;
 
 /// How long `GET /calls/{id}` waits for a pending call before it returns
 /// the pending outcome again.
@@ -57,6 +58,17 @@ pub struct ScriptedOutcome {
     /// given this entry's outcome.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hold: bool,
+    /// For how many milliseconds the endpoint works on the call before it
+    /// responds. Two calls that are sent at the same time then overlap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub takes_ms: u64,
+    /// Whether the endpoint fails instead: it refuses the call's request
+    /// with the status 500 and an error that holds the text of the entry's
+    /// outcome as its message for an operator (AGENT-14). The entry stays
+    /// the next one of its tool, so every later call of the tool is refused
+    /// as well.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fails: bool,
 }
 
 /// A scenario's statement of one tool endpoint: its tools, and the outcome
@@ -72,8 +84,15 @@ pub struct EndpointScript {
     /// The tools `GET /tools` returns, each a descriptor with the label of
     /// its description where the scenario states one (AGENT-28).
     pub tools: Vec<DescribedTool>,
+    /// What `GET /tools` returns in place of the descriptors, for a list
+    /// that no harness can use (TOOL-42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_body: Option<Value>,
     /// The descriptors `GET /tools` returns from its second request on,
-    /// where they differ (TOOL-42).
+    /// where they differ (TOOL-42). The count starts again with each
+    /// process of the harness: one that opens its
+    /// providers again and finds other tools refuses the session (TOOL-1),
+    /// and nothing would be left to compare.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub later_tools: Option<Vec<DescribedTool>>,
     /// What `GET /health` returns. Absent means reachable.
@@ -215,6 +234,10 @@ fn body<T: Serialize>(value: &T) -> Response {
     )
 }
 
+fn is_zero(number: &u64) -> bool {
+    *number == 0
+}
+
 fn is_pending(outcome: &ToolOutcome) -> bool {
     matches!(outcome.disposition, Disposition::Pending { .. })
 }
@@ -225,6 +248,8 @@ enum Started {
     Answered(Response),
     /// It holds the request, with no outcome decided.
     Held,
+    /// The response the call gets once the endpoint has worked on it.
+    Takes(Duration, Response),
 }
 
 impl Shared {
@@ -262,6 +287,19 @@ impl Shared {
             state.problems.push(problem.clone());
             return Started::Answered(refusal(404, "not-found", &problem));
         };
+        if entry.fails {
+            let text: String = entry
+                .outcome
+                .view
+                .iter()
+                .flat_map(|view| &view.text)
+                .filter_map(|span| match span {
+                    Span::Text(text) => Some(text.as_str()),
+                    Span::Referent(_) => None,
+                })
+                .collect();
+            return Started::Answered(refusal(500, "fault", &text));
+        }
         if entry.hold && state.held.insert(id.clone()) {
             return Started::Held;
         }
@@ -286,7 +324,10 @@ impl Shared {
                 canceled: false,
             },
         );
-        Started::Answered(body(&outcome))
+        match entry.takes_ms {
+            0 => Started::Answered(body(&outcome)),
+            takes => Started::Takes(Duration::from_millis(takes), body(&outcome)),
+        }
     }
 }
 
@@ -319,6 +360,9 @@ impl Handler for Shared {
             )
         } else {
             match (request.method.as_str(), request.path(), call_id) {
+                ("GET", "/tools", _) if self.script.tools_body.is_some() => {
+                    body(&self.script.tools_body)
+                }
                 ("GET", "/tools", _) => {
                     state.tool_lists += 1;
                     let tools = match &self.script.later_tools {
@@ -333,6 +377,28 @@ impl Handler for Shared {
                 })),
                 ("POST", "/calls", _) => match self.start_call(&mut state, &request) {
                     Started::Answered(response) => response,
+                    Started::Takes(time, response) => {
+                        // The work ends early where the harness is gone, as
+                        // one whose process was killed is.
+                        let until = Instant::now() + time;
+                        loop {
+                            let left = until.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            state = self
+                                .changed
+                                .wait_timeout(state, left.min(CLOSED_INTERVAL))
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .0;
+                            if peer.closed() {
+                                state.received[index].closed = Some(clock::now());
+                                self.changed.notify_all();
+                                return Reply::Drop;
+                            }
+                        }
+                        response
+                    }
                     Started::Held => {
                         // The request waits until the kit abandons it.
                         // Between two looks at that, the handler looks at
@@ -444,12 +510,22 @@ impl Drop for Endpoint {
 impl Endpoint {
     /// Starts an endpoint at `bind` that serves `script`.
     pub fn start(script: EndpointScript, bind: Bind) -> io::Result<Self> {
+        Self::start_delayed(script, bind, Duration::ZERO)
+    }
+
+    /// Starts an endpoint as [`Self::start`] does, whose every reply is held
+    /// for `delay`.
+    pub fn start_delayed(script: EndpointScript, bind: Bind, delay: Duration) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             script,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
-        let server = Server::start(bind, shared.clone())?;
+        let delayed = Delayed {
+            handler: shared.clone(),
+            delay,
+        };
+        let server = Server::start(bind, Arc::new(delayed))?;
         Ok(Self { server, shared })
     }
 
@@ -485,7 +561,18 @@ impl Endpoint {
     /// Each request the scenario did not expect, as a sentence. A scenario
     /// with any has failed.
     pub fn problems(&self) -> Vec<String> {
-        self.shared.lock().problems.clone()
+        let state = self.shared.lock();
+        let mut problems = state.problems.clone();
+        // Each call it was sent is of the committed schema (T-RUN-8).
+        for received in &state.received {
+            if received.method == "POST" && received.target == "/calls" {
+                problems.extend(match serde_json::from_slice(&received.body) {
+                    Ok(call) => schema::breach("CallRequest", &call),
+                    Err(error) => Some(format!("a call is not JSON: {error}")),
+                });
+            }
+        }
+        problems
     }
 
     /// The identifier of each call the endpoint was sent, in the order their
@@ -542,6 +629,33 @@ impl Endpoint {
         let waiting = state.waiting.clone();
         state.abandoned.extend(waiting);
         self.shared.changed.notify_all();
+    }
+
+    /// Whether the endpoint describes a tool named `tool`.
+    pub fn has_tool(&self, tool: &str) -> bool {
+        let described = |tools: &[DescribedTool]| {
+            tools
+                .iter()
+                .any(|described| described.descriptor.name.as_str() == tool)
+        };
+        let script = &self.shared.script;
+        described(&script.tools) || script.later_tools.as_deref().is_some_and(described)
+    }
+
+    /// Whether the `call`th call, counted from 1, was answered `pending`.
+    pub fn returns_pending(&self, call: usize) -> bool {
+        let state = self.shared.lock();
+        state
+            .order
+            .get(call - 1)
+            .and_then(|id| state.calls.get(id))
+            .is_some_and(|started| is_pending(&started.outcome))
+    }
+
+    /// Counts the requests for the list of tools from the start again, for
+    /// a harness that the sweep started again.
+    pub fn reopened(&self) {
+        self.shared.lock().tool_lists = 0;
     }
 
     /// Waits until `count` calls have arrived. Returns whether they did
@@ -623,6 +737,7 @@ mod tests {
                 descriptor("list_flavors", "read"),
                 descriptor("confirm_order", "change"),
             ],
+            tools_body: None,
             later_tools: Some(vec![descriptor("list_flavors", "read")]),
             health: None,
             calls: vec![
@@ -632,6 +747,8 @@ mod tests {
                     then: None,
                     repeats_input: false,
                     hold: false,
+                    fails: false,
+                    takes_ms: 0,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("list_flavors").unwrap(),
@@ -639,6 +756,8 @@ mod tests {
                     then: None,
                     repeats_input: false,
                     hold: false,
+                    fails: false,
+                    takes_ms: 0,
                 },
                 ScriptedOutcome {
                     tool: ToolName::new("confirm_order").unwrap(),
@@ -648,6 +767,8 @@ mod tests {
                     then: Some(ok("confirmed")),
                     repeats_input: false,
                     hold: false,
+                    fails: false,
+                    takes_ms: 0,
                 },
             ],
         }
@@ -688,6 +809,17 @@ mod tests {
 
     fn read<T: serde::de::DeserializeOwned>(response: &Response) -> T {
         serde_json::from_slice(&response.bytes()).unwrap()
+    }
+
+    #[test]
+    fn htest_15_a_harness_that_is_started_again_is_returned_the_first_list() {
+        let endpoint = start();
+        let list = || ask(&endpoint, "GET", "/tools", b"").body;
+        let first = list();
+        assert_ne!(list(), first);
+        endpoint.reopened();
+        assert_eq!(list(), first);
+        assert_ne!(list(), first);
     }
 
     #[test]

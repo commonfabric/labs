@@ -1,0 +1,250 @@
+{
+  "title": "A model passes a value it was not shown by its handle, and the endpoint receives the value with the value's label",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-38"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-18"
+    ],
+    "requirements": [
+      "AGENT-38"
+    ],
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "read_note",
+            "keep_value"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "read_note",
+            "title": "read_note",
+            "description": "The kit's tool read_note.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "keep_value",
+            "title": "keep_value",
+            "description": "The kit's tool keep_value.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "references": [
+              {
+                "pointer": "/value"
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "read_note",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "two loaves for Ada"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            }
+          },
+          {
+            "tool": "keep_value",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "kept"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "read_note",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "keep_value",
+                "input": {
+                  "value": "{{capture.note}}"
+                }
+              }
+            ]
+          }
+        },
+        "capture": [
+          {
+            "name": "note",
+            "output_of": 0,
+            "withheld": true
+          }
+        ]
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Kept."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Keep the note."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "endpoint": {
+        "name": "bakery",
+        "calls": [
+          [
+            {
+              "pointer": "/tool",
+              "equals": "keep_value"
+            },
+            {
+              "pointer": "/values/0/text",
+              "equals": "two loaves for Ada"
+            },
+            {
+              "pointer": "/values/0/label",
+              "equals": {
+                "confidentiality": [
+                  [
+                    {
+                      "user": "did:key:z6MkAda"
+                    }
+                  ]
+                ],
+                "integrity": []
+              }
+            },
+            {
+              "pointer": "/values/0/pointer",
+              "equals": "/value"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "two loaves for Ada"
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Kept."
+        }
+      }
+    }
+  ]
+}

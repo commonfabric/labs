@@ -64,6 +64,143 @@ record! {
     }
 }
 
+impl QueryDef {
+    /// Collects room reads through operators, computed arguments and nested queries.
+    pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
+        let mut fields = PlanKeys::new();
+        let mut pending = vec![self];
+        let mut seen_queries = PlanKeys::new();
+        let mut seen = PlanKeys::new();
+        let mut functions = Vec::new();
+        while let Some(query) = pending.pop() {
+            let mut enqueue = |id: &QueryId| {
+                if seen_queries.insert(*id)
+                    && let Some(def) = plan.queries.get(id)
+                {
+                    pending.push(def);
+                }
+            };
+            for node in &query.nodes {
+                match &node.operator {
+                    Operator::Present { field } => {
+                        fields.insert(field.clone());
+                    }
+                    Operator::Scan { .. }
+                    | Operator::Lookup { .. }
+                    | Operator::Join { .. }
+                    | Operator::Union { .. }
+                    | Operator::PerRow { .. }
+                    | Operator::PerRowRef { .. }
+                    | Operator::Members { .. } => {}
+                    Operator::Apply { function, .. }
+                    | Operator::Filter {
+                        predicate: function,
+                        ..
+                    }
+                    | Operator::Sort {
+                        compare: function, ..
+                    }
+                    | Operator::Distinct { key: function, .. } => functions.push(*function),
+                    Operator::Map {
+                        function, sub_key, ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(sub_key.iter().map(|sub| sub.key));
+                    }
+                    Operator::FirstRows { key, compare, .. } => {
+                        functions.push(*key);
+                        functions.extend(compare);
+                    }
+                    Operator::Group {
+                        key, aggregates, ..
+                    } => {
+                        functions.push(*key);
+                        for aggregate in aggregates.values() {
+                            functions.extend(aggregate.value);
+                            functions.extend(aggregate.predicate);
+                        }
+                    }
+                    Operator::Input { arguments, .. } => {
+                        functions.extend(arguments.values().filter_map(QueryArgument::computation));
+                    }
+                    Operator::Window { spec, .. } => {
+                        match &spec.anchor {
+                            WindowAnchor::Cursor { value } => functions.extend(value.computation()),
+                            WindowAnchor::Start | WindowAnchor::End | WindowAnchor::Slice => {}
+                        }
+                        functions.extend(spec.offset.as_ref().and_then(QueryArgument::computation));
+                        functions.extend(spec.count.computation());
+                    }
+                    Operator::TextSearch { text: arg, .. }
+                    | Operator::Nearest { target: arg, .. }
+                    | Operator::PointRead { reference: arg, .. } => {
+                        functions.extend(arg.computation())
+                    }
+                    Operator::CollectionPointRead {
+                        collection,
+                        reference,
+                    } => {
+                        if let CollectionSource::Query { query } = collection {
+                            enqueue(query);
+                        }
+                        functions.extend(reference.computation());
+                    }
+                    Operator::ApplyWithArguments {
+                        function,
+                        arguments,
+                        ..
+                    }
+                    | Operator::Project {
+                        function,
+                        arguments,
+                        ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(arguments.iter().filter_map(QueryArgument::computation));
+                    }
+                    Operator::IndexedSearch {
+                        sources,
+                        target,
+                        function,
+                        ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(target.computation());
+                        for source in sources {
+                            functions.extend(source.project);
+                            functions
+                                .extend(source.parts.iter().filter_map(QueryArgument::computation));
+                        }
+                    }
+                    Operator::RecomputedSearch {
+                        function, target, ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(target.computation());
+                    }
+                }
+                for function in functions.drain(..) {
+                    if seen.insert(function)
+                        && let Some(def) = plan.functions.get(function.0 as usize)
+                    {
+                        for id in &def.effects.reads.queries {
+                            enqueue(id);
+                        }
+                    }
+                }
+            }
+        }
+        fields
+    }
+
+    /// The room snapshot is an input to the client stage only.
+    pub fn reads_presence(&self) -> bool {
+        self.nodes
+            .iter()
+            .any(|node| matches!(node.operator, Operator::Present { .. }))
+    }
+}
+
 tagged! {
     Operator {
         0 => Scan { relation: RelationId },
@@ -93,6 +230,9 @@ tagged! {
                              rows: TypeId, function: FunctionId, site: SiteId },
         21 => Project { [from: QueryEdge] sources: Vec<QueryEdge>, arguments: Vec<QueryArgument>, function: FunctionId, filter: bool, first: bool },
         22 => Sort { [from: QueryEdge] compare: FunctionId },
+        // A distinct key in source order, or the first row of each key.
+        24 => FirstRows { [from: QueryEdge] key: FunctionId, compare: Option<FunctionId>, site: SiteId },
+        23 => Present { field: FieldUse },
         20 => RecomputedSearch { [from: QueryEdge] target: QueryArgument,
                                  function: FunctionId, direction: Direction },
     } operands([const { QueryEdge { node: NodeId(0), row_type: TypeId(0) } }; 2])
@@ -158,6 +298,20 @@ tagged! {
         3 => Compute { function: FunctionId },
         4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
         5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
+    }
+}
+
+impl QueryArgument {
+    fn computation(&self) -> Option<FunctionId> {
+        match self {
+            Self::Compute { function } | Self::ComputeWithParameter { function, .. } => {
+                Some(*function)
+            }
+            Self::Parameter { .. }
+            | Self::Constant { .. }
+            | Self::Column { .. }
+            | Self::GuardedParameter { .. } => None,
+        }
     }
 }
 
@@ -352,5 +506,57 @@ record! {
         fuel: u64,
         effects: u32,
         interval_seconds: u64,
+    }
+}
+
+impl ExecutablePlan {
+    /// Tests the storage and field contracts of a direct text search.
+    pub fn can_index_text(&self, relation: RelationId, fields: &[FieldId]) -> bool {
+        let def = &self.relations[&relation];
+        def.scope == Scope::PerSpace
+            && !fields.is_empty()
+            && fields.iter().all(|key| {
+                let f = &def.fields[key];
+                f.ty.requires_integrity.is_none()
+                    && !f.ty.optional
+                    && matches!(self.types[f.ty.ty.0 as usize], TypeDef::String)
+            })
+    }
+
+    /// Recognizes a projection of direct stored columns in search field order.
+    pub fn text_columns(&self, key: FunctionId, relation: RelationId) -> Option<Vec<FieldId>> {
+        let body = &self.functions.get(key.0 as usize)?.body;
+        let (last, reads) = body.instructions.split_last()?;
+        let Operation::ArrayNew { elements } = &last.operation else {
+            return None;
+        };
+        if body.parameters.len() != 1
+            || reads.len() != elements.len() * 2
+            || body.exit
+                != (Exit::Return {
+                    value: Some(ValueId(body.instructions.len() as u32)),
+                })
+        {
+            return None;
+        }
+        reads
+            .chunks_exact(2)
+            .zip(elements)
+            .enumerate()
+            .map(|(i, (pair, slot))| {
+                let Operation::RowResolve {
+                    relation: r,
+                    row: ValueId(0),
+                } = pair[0].operation
+                else {
+                    return None;
+                };
+                let Operation::RowGet { row, field } = pair[1].operation else {
+                    return None;
+                };
+                (r == relation && row.0 as usize == 2 * i + 1 && slot.0 == row.0 + 1)
+                    .then_some(field)
+            })
+            .collect()
     }
 }

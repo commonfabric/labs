@@ -93,23 +93,39 @@ pub fn guard<T, U>(
         .map_err(|reason| reason.deliver(clearance, labels)))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TraversalError {
+    Fuel,
+    Depth,
+    Policy,
+}
+
+impl TraversalError {
+    pub fn refusal(self) -> crate::Refusal {
+        match self {
+            Self::Policy => crate::Refusal::Refused,
+            _ => crate::Refusal::Limit,
+        }
+    }
+}
+
 /// Bounds traversal of an untrusted operand and preserves enclosing labels.
 pub(crate) fn nested(
     value: &Datum,
     labels: &mut LabelDictionary,
     remaining: &mut u64,
-    depth: u8,
-) -> Result<Option<Unavailable>, crate::Refusal> {
-    if depth >= 32 {
-        return Err(crate::Refusal::Limit);
+    depth: usize,
+) -> Result<Option<Unavailable>, TraversalError> {
+    if depth >= commonfabric_core_oplib::collections::MAX_DEPTH {
+        return Err(TraversalError::Depth);
     }
-    *remaining = remaining.checked_sub(1).ok_or(crate::Refusal::Limit)?;
+    *remaining = remaining.checked_sub(1).ok_or(TraversalError::Fuel)?;
     let mut winner = Unavailable::from_datum(value);
     for child in value.children() {
         if let Some(mut reason) = nested(child, labels, remaining, depth + 1)? {
             reason.label = labels
                 .join_ids(&value.label, &reason.label)
-                .map_err(|_| crate::Refusal::Refused)?;
+                .map_err(|_| TraversalError::Policy)?;
             winner = Unavailable::first(winner.into_iter().chain([reason]));
         }
     }

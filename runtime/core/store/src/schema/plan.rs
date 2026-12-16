@@ -30,6 +30,10 @@ CREATE TABLE IF NOT EXISTS file_refs (hash BLOB PRIMARY KEY, holds INTEGER NOT N
     removed INTEGER) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS file_claims (id BLOB PRIMARY KEY, holds INTEGER NOT NULL CHECK(holds>=0)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS sender_rows (
+    lineage BLOB NOT NULL, relation INTEGER NOT NULL, row_id BLOB NOT NULL,
+    principal BLOB NOT NULL, bytes INTEGER NOT NULL CHECK(bytes >= 0),
+    PRIMARY KEY (lineage, relation, row_id)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS partitions (part INTEGER PRIMARY KEY, principal BLOB NOT NULL,
     position INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS layouts (layout INTEGER PRIMARY KEY, relation TEXT NOT NULL,
@@ -215,6 +219,10 @@ impl Schema {
                     Operator::Filter { predicate, .. } => functions.push(*predicate),
                     Operator::Distinct { key, .. } | Operator::Group { key, .. } => {
                         functions.push(*key)
+                    }
+                    Operator::FirstRows { key, compare, .. } => {
+                        functions.push(*key);
+                        functions.extend(*compare);
                     }
                     Operator::Lookup { from, field } => {
                         query_fields
@@ -519,10 +527,47 @@ impl Schema {
         )
     }
 
+    pub(crate) fn has_lookup(&self) -> bool {
+        self.indexes.values().any(|i| {
+            let [
+                prefix @ ..,
+                (Column::Occurrence, false),
+                (Column::Id, false),
+            ] = i.keys.as_slice()
+            else {
+                return false;
+            };
+            !prefix.is_empty()
+                && prefix
+                    .iter()
+                    .all(|(c, d)| matches!(c, Column::Field(_)) && !d)
+        })
+    }
+
+    /// A missing field has no class. Use a sentinel outside the class ID
+    /// range so that a tuple comparison never stops at SQL NULL.
+    pub(crate) fn projection_labels(&self) -> Vec<String> {
+        let mut labels = vec![String::from("exist"), String::from("deriv")];
+        labels.extend(self.fields.keys().map(|id| format!("coalesce(l_{id},-1)")));
+        labels
+    }
+
+    pub(crate) fn admission_index(&self, table: &str) -> String {
+        let labels = self.projection_labels().join(",");
+        format!("CREATE INDEX {table}_admission ON {table} (owner, part, {labels})")
+    }
+
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
         let mut indexes = vec![format!(
             "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
         )];
+        // A handler can append on a miss without loading the prefix.
+        if self.has_lookup() {
+            indexes.push(self.admission_index(table));
+            indexes.push(format!(
+                "CREATE INDEX {table}_positions ON {table} (owner, part, occurrence)"
+            ));
+        }
         for (name, access) in &self.indexes {
             for reversed in [false, true] {
                 let order = self.order(access, reversed, 0);

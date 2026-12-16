@@ -17,7 +17,7 @@ fn compiled_topics_activity_at_browser_budget() {
         .args([
             "run",
             "--allow-read",
-            "--allow-env=TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV",
+            "--allow-env=CARGO_TARGET_DIR,TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV",
             "base/pattern-compiler/test/harness/topics-scale.ts",
         ])
         .output()
@@ -122,14 +122,24 @@ fn exercise(fixture: &serde_json::Value) {
     macro_rules! check {
         ($rows:expr) => {{
             let rows = $rows;
-            assert_eq!(rows.len(), 50);
+            assert_eq!(rows.len(), if scenario == "all" { 5000 } else { 50 });
             for (offset, row) in rows.iter().enumerate() {
                 let Value::Record(card) = &*row.value else {
                     panic!("missing card")
                 };
-                if scenario == "page" {
+                if scenario != "activity" {
+                    let projected = if scenario == "all" {
+                        // The named record output encloses the mapped value.
+                        assert_eq!(card.len(), 1);
+                        let Value::Record(fields) = &*card.values().next().unwrap().value else {
+                            panic!("missing mapped record")
+                        };
+                        fields
+                    } else {
+                        card
+                    };
                     assert_eq!(
-                        *card[&0].value,
+                        *projected[&0].value,
                         Value::Text(Text::from(format!("Topic {}", offset + 1).as_str()))
                     );
                     continue;
@@ -173,22 +183,16 @@ fn exercise(fixture: &serde_json::Value) {
         .query(query, &[], &mut labels, BUDGET, &mut counts);
         eprintln!("{scenario} exec fuel {}", counts.fuel_used);
         assert!(counts.fuel_used < BUDGET);
-        if scenario == "all" {
-            assert!(matches!(
-                result,
-                Err(commonfabric_core_exec::Refusal::Limit)
-            ));
-        } else {
-            assert_eq!(counts.rows_scanned, u64::from(count));
-            check!(
-                result
-                    .unwrap()
-                    .rows
-                    .into_iter()
-                    .map(|row| row.record)
-                    .collect::<Vec<_>>()
-            );
-        }
+        // The row evaluator returns a projection that clients can page.
+        assert_eq!(counts.rows_scanned, u64::from(count));
+        check!(
+            result
+                .unwrap()
+                .rows
+                .into_iter()
+                .map(|row| row.record)
+                .collect::<Vec<_>>()
+        );
     }
     {
         use reference::{Datum, LibraryOp, Reference, Row, RowKey, Value, World};
@@ -223,6 +227,7 @@ fn exercise(fixture: &serde_json::Value) {
             reference::interpret_query(&plan, query, vec![], &env, &mut labels, BUDGET).unwrap();
         eprintln!("{scenario} reference fuel {}", run.fuel_used);
         assert!(run.fuel_used < BUDGET);
+        // The reference invocation materializes the entire result as one array.
         if scenario == "all" {
             assert!(matches!(
                 run.result.unwrap_err().fault,

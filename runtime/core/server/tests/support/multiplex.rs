@@ -6,7 +6,7 @@ use commonfabric_core_server::directory::sharded_path;
 use commonfabric_core_server::lifecycle::renew_bytes;
 use serde_json::json;
 
-fn control() -> Vec<u8> {
+pub(super) fn control() -> Vec<u8> {
     Delegation::issue(
         &key(2),
         key(1).did().clone(),
@@ -26,6 +26,15 @@ async fn further(
     chain: Vec<Vec<u8>>,
     reads_for: Option<&[u8]>,
 ) -> (u32, Control) {
+    further_at(s, server.1, chain, reads_for).await
+}
+
+pub(super) async fn further_at(
+    s: &mut Socket,
+    addr: SocketAddr,
+    chain: Vec<Vec<u8>>,
+    reads_for: Option<&[u8]>,
+) -> (u32, Control) {
     let reply = exchange(s, Further.encode()).await;
     let Control::Challenge {
         nonce, identity, ..
@@ -40,7 +49,7 @@ async fn further(
         client_nonce: [7; 16],
         signing_key: did(&id(1)),
         signature: key(1)
-            .try_sign(&open_bytes(&nonce, &identity, &server.1.to_string()))
+            .try_sign(&open_bytes(&nonce, &identity, &addr.to_string()))
             .unwrap()
             .to_vec(),
         chain,
@@ -58,7 +67,7 @@ async fn further(
     (route.session, Control::decode(&result).unwrap())
 }
 
-async fn routed(s: &mut Socket, session: u32, bytes: Vec<u8>) -> Vec<u8> {
+pub(super) async fn routed(s: &mut Socket, session: u32, bytes: Vec<u8>) -> Vec<u8> {
     let reply = exchange(
         s,
         Routing {

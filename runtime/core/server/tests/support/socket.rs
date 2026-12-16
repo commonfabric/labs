@@ -7,7 +7,10 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use commonfabric_core_abi::Core;
+use commonfabric_core_abi::{
+    Core,
+    session::{ClientKind, CoreSupport},
+};
 use commonfabric_core_exec::{Datum, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::plan::{HandlerId, PlanHash};
@@ -140,12 +143,24 @@ pub(super) async fn authenticate_url(url: String, signer: u8) -> Socket {
     open_engine(url, signer).await.0
 }
 pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
+    open_kind(
+        url,
+        signer,
+        ClientKind::Engine(CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }),
+    )
+    .await
+}
+
+pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Socket, [u8; 32]) {
     let mut request = url.into_client_request().unwrap();
     request
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
     let (mut socket, _) = connect_async(request).await.unwrap();
-    use commonfabric_core_abi::session::{ClientKind, Control, CoreSupport, Open};
+    use commonfabric_core_abi::session::{Control, Open};
     use commonfabric_core_server::lifecycle::open_bytes;
     let Control::Challenge {
         nonce, identity, ..
@@ -155,10 +170,7 @@ pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
     };
     let authority = socket.get_ref().get_ref().peer_addr().unwrap().to_string();
     let open = Control::Open(Open {
-        kind: ClientKind::Engine(CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }),
+        kind,
         understands: vec!["base".into()],
         requires: vec![],
         client_nonce: [8; 16],

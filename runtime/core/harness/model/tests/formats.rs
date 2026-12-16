@@ -6,7 +6,7 @@
 
 mod support;
 
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use harness_kit::{
     gateway::{Gateway as Kit, RawReply, Respond, Script, Step},
@@ -1097,9 +1097,7 @@ async fn two_sessions_of_one_process_each_send_their_own_attribution() {
         // while the second session's request is made and responded to.
         let first = alice.send(&*gateway);
         let second = async {
-            while !kit.wait_for_requests(1, Duration::ZERO) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            until_at_least(1, || kit.recorded().len()).await;
             let response = bob.send(&*gateway).await;
             kit.release(0);
             response

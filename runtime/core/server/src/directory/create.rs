@@ -2,7 +2,7 @@
 //! space owns one database. Only the directory retains restore authority.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -15,7 +15,7 @@ use commonfabric_core_abi::space::{CreateResult, Genesis, PROOF_BYTES};
 use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_store::binding::Store;
+use commonfabric_core_store::binding::{SenderLimits, Store};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
@@ -68,7 +68,20 @@ pub struct CreationPolicy {
     #[serde(default)]
     pub sender_rate: Option<u32>,
     #[serde(default)]
+    pub sender_rows: Option<u64>,
+    #[serde(default)]
+    pub sender_rows_per_principal: Option<u64>,
+    #[serde(default)]
+    pub sender_bytes: Option<u64>,
+    #[serde(default)]
+    pub sender_bytes_per_principal: Option<u64>,
+    #[serde(default)]
     pub preview_rate: Option<u32>,
+
+    /// Plan hashes whose verified template bindings the deployment endorses.
+    #[serde(default)]
+    pub endorsed_plans: BTreeSet<String>,
+
     #[serde(default)]
     pub reviewed_actions: Vec<super::Surface>,
     #[serde(default)]
@@ -108,6 +121,20 @@ pub(super) struct Live {
 }
 
 impl CreationPolicy {
+    pub(super) fn sender_limits(&self) -> SenderLimits {
+        let defaults = SenderLimits::default();
+        SenderLimits {
+            rows: self.sender_rows.unwrap_or(defaults.rows),
+            rows_per_principal: self
+                .sender_rows_per_principal
+                .unwrap_or(defaults.rows_per_principal),
+            bytes: self.sender_bytes.unwrap_or(defaults.bytes),
+            bytes_per_principal: self
+                .sender_bytes_per_principal
+                .unwrap_or(defaults.bytes_per_principal),
+        }
+    }
+
     pub(super) fn configure(&self, core: &mut SpaceInstance) {
         core.set_ingress_journal(record_bound);
         core.set_invitation_settings(space_instance::InvitationSettings {
@@ -446,11 +473,18 @@ impl Directory {
     ) -> HostResult<Self> {
         let mut policy = policy;
         policy.reviewed_actions.extend(super::system::decisions());
-        let mut actions = std::collections::BTreeSet::new();
+        let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
+        if !policy
+            .endorsed_plans
+            .iter()
+            .all(|hash| canonical_hash(hash))
+        {
+            return Err("Invalid endorsed plan hash".into());
+        }
+        let mut actions = BTreeSet::new();
         for surface in &policy.reviewed_actions {
-            if decode_hex::<32>(&surface.plan).is_none_or(|hash| hex(&hash) != surface.plan)
-                || decode_hex::<32>(&surface.template)
-                    .is_none_or(|hash| hex(&hash) != surface.template)
+            if !canonical_hash(&surface.plan)
+                || !canonical_hash(&surface.template)
                 || surface.action.is_empty()
                 || surface.purpose.is_empty()
                 || !actions.insert((
@@ -952,7 +986,7 @@ impl Shared {
 
     fn prepare_live(&self, id: SpaceId, live: &Live, home: bool) -> HostResult<()> {
         if home {
-            self.homes.load(live.core.store(), id)?;
+            self.homes.load(&live.core, id)?;
         }
         self.ingress
             .lock()

@@ -115,18 +115,14 @@ Linux distributions. The test-records relay
 (`.github/workflows/test-records-relay.yml`) follows neither workflow.
 
 A check that nothing can be asked to run records nothing either.
-`docs/specs/test-records.md` under "Recording" holds the criterion. Two checks
-are of that shape: the store half of the topology's drift guard, a step of
-`Status` in `deno.yml` that reads the records of every lane in its own run, and
-the CFC Property Suite's audit step, which reads the corpus the suite in the
-step before it has just written. The coverage gates are recorded although no
+`docs/specs/test-records.md` under "Recording" holds the criterion.
+The store half of the topology's drift guard is a step of `Status` in `deno.yml` that reads the records of
+every lane in its own run. The coverage gates are recorded although no
 lane runs them, because a plan runs one by choosing its measured set's units,
 and the topology's `coverage-gate` suite claims their identities. `Status`
 judges them and ships their records on every run, with the coverage
-measurements a push run writes beside them. A gate
-comparing against a base ref is not this: `check-baselines-append-only` and
-`check-test-aliases` each resolve a merge base, and both run in a lane and
-record.
+measurements a push run writes beside them. The alias gate
+`check-test-aliases` resolves a merge base and records in a lane.
 
 Outside the workflows, `deno task run-recorded` belongs on a command that is
 itself the check, and not on one whose own tests are the checks: a local
@@ -134,9 +130,7 @@ itself the check, and not on one whose own tests are the checks: a local
 it records a gate's exit from the identity the suite's invocation names in
 `exitStatus`. A wrapper records the command under it and passes recording
 through, so a wrapped test command files a summary of the invocation beside
-whatever its tests record. The CFC Property Suite's test step runs `deno test`
-directly and unwrapped, since `workspace-unit` records those tests; it and the
-audit step leave that workflow taking no part in test records at all.
+whatever its tests record.
 
 ## Before changing how the lanes are sized
 

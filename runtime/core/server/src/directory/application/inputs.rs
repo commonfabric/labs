@@ -361,7 +361,6 @@ impl Inputs {
                     exec_core::empty(*id.as_bytes(), *instance.id.as_bytes(), 0, &indexes);
                 row.occurrence = Some((i as u64).to_be_bytes().to_vec());
                 row.labels.existence = label;
-                row.visibility.values_mut().for_each(|v| *v = label);
                 row.fields = fields.clone();
                 for (&id, column) in &rel.fields {
                     if let Some(p) = column.floor.or(rel.policies.declared_floor) {
@@ -369,6 +368,18 @@ impl Inputs {
                     } else if self.floor.is_some() {
                         row.field_labels.insert(id.0, stamp(0));
                     }
+                }
+                for &index in &indexes {
+                    let shape = row
+                        .index_label(rel, index, |id| classes.class_shape(id))
+                        .ok_or_else(invalid)?;
+                    let id = match classes.find_class(&shape) {
+                        Some(id) => id,
+                        None => classes
+                            .write(store, |tx| tx.intern_class_shape(&shape))
+                            .map_err(|_| ReasonClass::Policy)?,
+                    };
+                    row.visibility.insert(index, id);
                 }
                 rows.push((key, row));
             }
@@ -583,24 +594,43 @@ pub(super) fn validate_handle(
     Ok(target.hash)
 }
 
-pub(super) fn check_arguments(
-    live: &Live,
-    peer: &Peer,
-    p: &InstancePlan,
+/// Replaces qualified wire addresses with their storage handles. Only
+/// declared instance slots can introduce a handle into a verb.
+pub(super) fn instance_arguments(
+    plan: &ExecutablePlan,
     ty: TypeId,
-    value: &commonfabric_core_exec::Datum,
+    value: &mut commonfabric_core_exec::Datum,
+    edges: &mut BTreeSet<(Id, InterfaceId)>,
+    external: &mut BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
 ) -> Option<()> {
     use commonfabric_core_exec::{Reference, Value as V};
-    let field = &p.plan.types[ty.0 as usize];
-    match &*value.value {
-        V::Reference(Reference::Handle(id)) => {
+    let field = &plan.types[ty.0 as usize];
+    let mut child = |ty, item: &mut commonfabric_core_exec::Datum| {
+        instance_arguments(plan, ty, item, edges, external)
+    };
+    match std::rc::Rc::make_mut(&mut value.value) {
+        V::Reference(r @ (Reference::Handle(_) | Reference::ExternalInstance(_))) => {
             let TypeDef::Reference {
                 kind: RefKind::Instance { interface },
             } = field
             else {
                 return None;
             };
-            validate_handle(live, peer, p.hash, &p.plan, *interface, *id.as_bytes()).ok()?;
+            let id = match r {
+                Reference::Handle(id) => *id,
+                Reference::ExternalInstance(target) => {
+                    let target = commonfabric_core_store::instances::ExternalInstance {
+                        space: target.0,
+                        instance: target.1,
+                    };
+                    let id = target.handle();
+                    external.insert(id, target);
+                    *r = Reference::Handle(id);
+                    id
+                }
+                _ => unreachable!(),
+            };
+            edges.insert((id, *interface));
         }
         V::Record(items) => {
             for (&id, item) in items {
@@ -609,28 +639,37 @@ pub(super) fn check_arguments(
                     TypeDef::Record { fields } => fields.get(&id)?.ty,
                     _ => return None,
                 };
-                check_arguments(live, peer, p, ty, item)?;
+                child(ty, item)?;
             }
         }
-        V::Array(items) => {
-            let TypeDef::Array { element } = field else {
+        V::Array(items) | V::Set(items) => {
+            let (TypeDef::Array { element } | TypeDef::Set { element }) = field else {
                 return None;
             };
             for item in items {
-                check_arguments(live, peer, p, *element, item)?;
+                child(*element, item)?;
+            }
+        }
+        V::Map(entries) => {
+            let TypeDef::Map { key, value } = field else {
+                return None;
+            };
+            for (k, v) in entries {
+                child(*key, k)?;
+                child(*value, v)?;
             }
         }
         V::Some(item) => {
-            let TypeDef::Optional { value } = field else {
+            let (TypeDef::Optional { value } | TypeDef::Available { value }) = field else {
                 return None;
             };
-            check_arguments(live, peer, p, *value, item)?;
+            child(*value, item)?;
         }
         V::Union { tag, payload } => {
             let TypeDef::Union { cases } = field else {
                 return None;
             };
-            check_arguments(live, peer, p, *cases.get(tag)?, payload)?;
+            child(*cases.get(tag)?, payload)?;
         }
         _ => {}
     }
@@ -689,6 +728,9 @@ pub(in crate::directory) fn rebind(
             }
             row.fields.insert(field, value.value.clone());
             row.field_labels.insert(field, value.label);
+            let labels = LabelStore::open(live.core.store()).map_err(|_| invalid())?;
+            exec_core::index_classes(&mut row, &plan.relations[&relation], &labels)
+                .map_err(|_| invalid())?;
             result.push((key, row));
         }
     }

@@ -240,6 +240,102 @@ fn counts(root: &Path) -> (u64, usize) {
 }
 
 #[tokio::test]
+async fn wal_rollback_with_a_withheld_result_delivers_only_the_budget_class() {
+    use commonfabric_core_store::{
+        binding::COMMIT_PAGES,
+        events::{Admission, EventAdmission, EventTarget},
+        log::{EventOutcome, RefusalReason},
+        sequencer::{EventOverlay, OutboxEntry, OverlayView, QueuedEvent, Sequencer},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path()).await;
+    let sender = server.connect(1).await;
+    let event = server.event(&sender, 1);
+    drop(sender);
+    server.stop().await;
+
+    let store = Store::open(installed::path(dir.path(), 1)).unwrap();
+    let mut events = EventAdmission::open(store, Default::default(), 0, |_| Ok(())).unwrap();
+    let principal = PrincipalId(installed::id(1));
+    let target = EventTarget {
+        instance: event.instance.as_slice().try_into().unwrap(),
+        handler: event.handler,
+        owning_row: None,
+    };
+    let Admission::New(action) = events
+        .admit(principal, target, Some(event.client_event_id.clone()), 1, 1)
+        .unwrap()
+    else {
+        panic!()
+    };
+    let input = action.queue(event.plan.unwrap(), vec![], None, 1, [4; 32]);
+    let mut store = events.into_store();
+    let report = Sequencer::open(&mut store, Default::default())
+        .unwrap()
+        .submit(
+            vec![input],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Invocation {
+                    applied: true,
+                    receipt: Box::new(call::Outcome {
+                        generation: 0,
+                        request: None,
+                        event: Some(event.client_event_id.clone()),
+                        observation: None,
+                        disposition: Disposition::Committed {
+                            positions: Default::default(),
+                            result: Shown::Withheld,
+                            minted: vec![],
+                        },
+                    }),
+                });
+                // Force the SQLite page guard after the handler has returned.
+                overlay.outbox.push(OutboxEntry {
+                    idempotency_key: [1; 32],
+                    sink: vec![1],
+                    payload: vec![0; COMMIT_PAGES as usize * 4096 + 1],
+                    label: 0,
+                    principal: principal.0,
+                    expires_at_ms: i64::MAX,
+                });
+                Ok(overlay)
+            },
+            Default::default(),
+        )
+        .unwrap();
+    assert_eq!(report.refused, 1);
+    assert!(report.outbox.is_empty());
+    let EventOutcome::Invocation {
+        receipt: stored,
+        applied: false,
+    } = &report.outcomes[0].1
+    else {
+        panic!()
+    };
+    drop(store);
+
+    let server = Server::start(dir.path()).await;
+    let mut sender = server.connect(1).await;
+    let SettledState::Found(receipt) = lookup(&mut sender, &event).await else {
+        panic!()
+    };
+    assert_eq!(
+        receipt.disposition,
+        Disposition::Refused {
+            reason: call::Reason::new(ReasonClass::Budget)
+        }
+    );
+    assert_eq!(receipt.observation, None);
+    assert_eq!(&receipt, stored.as_ref());
+    assert_eq!(
+        RefusalReason::CommitPages.disposition(),
+        receipt.disposition
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn t_call_2_3_8_principal_target_restart_and_responses() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path()).await;

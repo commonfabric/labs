@@ -127,7 +127,7 @@ function numbered(n: unknown): n is number {
 }
 
 /** Starts one private v1 channel. Attach it once the frame document loads. */
-export function createGuestBridge<L>(host: GuestHost<L>) {
+export function createGuestBridge<L>(host: GuestHost<L>, files = host.assets) {
   const { bindings, bounds } = host;
   if (bindings.version !== 1) throw new Error("Unsupported guest version");
   if (
@@ -196,7 +196,7 @@ export function createGuestBridge<L>(host: GuestHost<L>) {
         bounds,
         verbs: Object.keys(bindings.verbs ?? {}),
         assets: Array.from(
-          host.assets ?? [],
+          files ?? [],
           ([path, file]) => ({
             path,
             type: file.type,
@@ -323,7 +323,7 @@ export function createGuestBridge<L>(host: GuestHost<L>) {
     assets.add(request);
     let file: GuestBytes | undefined;
     try {
-      if (typeof key === "string") file = host.assets?.get(key);
+      if (typeof key === "string") file = files?.get(key);
       else if (isPlainObject(key) && typeof key.blob === "string") {
         const ref = handles.argument("blob", key) as BlobRef;
         const result = await host.blob?.(ref);

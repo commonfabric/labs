@@ -85,7 +85,10 @@ else.
   principal's role, and nothing else in the space.
 - **READ-8.** Types in `described` are structural: a record with named
   fields, a union with tags, an array, a scalar, or a reference to a row
-  type, each field with its permanent identifier, whether it is a
+  type or an instance interface. An instance reference accepts a local
+  handle or a space-qualified address and names the required interface
+  by its identifier in the described plan. Each field carries its
+  permanent identifier, whether it is a
   reference position
   ([CALL-4](20-invocation-and-outcomes.md#one-invocation)), and its
   declared label derivation. The encoding is the one of

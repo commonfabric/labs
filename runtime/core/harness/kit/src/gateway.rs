@@ -7,7 +7,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io,
     sync::{Arc, Condvar, Mutex, MutexGuard},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use harness_records::{Handle, ShownView};
@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     clock::{self, Wait, WaitedOn},
-    http::{Address, Bind, Body, Handler, Peer, Reply, Request, Response, Server},
+    http::{Address, Bind, Body, Delayed, Handler, Peer, Reply, Request, Response, Server},
     names::NameTable,
     wire::{Item, ModelReply, RequestView, WireFormat, read_request, write_reply},
 };
@@ -200,6 +200,36 @@ struct State {
     abandoned: BTreeSet<usize>,
     /// How many responses have been decided and are still being written.
     writing: usize,
+    /// Whether the harness's process has ended and the kit has not said yet
+    /// what its store holds. A request waits for that.
+    undecided: bool,
+    /// Whether the kit has started the harness again and has not yet made
+    /// the scenario's next actions, up to the next thing it waits for. A
+    /// request waits for that, so that what it is answered never depends on
+    /// whether the harness or the kit was faster.
+    acting: bool,
+    /// Whether a run is canceled that has not ended, in a harness that was
+    /// started again.
+    canceling: bool,
+    /// How many requests wait for one of these.
+    arriving: usize,
+    /// The requests, by their place in `recorded`, that wait for one of
+    /// these.
+    parked: BTreeSet<usize>,
+    /// Those that were waiting when their run was canceled, or that arrived
+    /// before it ended. None is answered, and the harness closes each.
+    stale: BTreeSet<usize>,
+    /// Whether a process of the harness has ended. One of its requests may
+    /// be read from the connection it left afterwards.
+    ended: bool,
+    /// The requests of a process that ended, by their place in `recorded`,
+    /// that the harness's store holds no attempt for, so that the harness
+    /// may send them again. A failed attempt need not be durable before the
+    /// next is sent, so there can be several.
+    unstored: Vec<usize>,
+    /// The requests, by their place in `recorded`, that the harness sent
+    /// again after its process ended.
+    repeated: BTreeSet<usize>,
 }
 
 struct Shared {
@@ -415,6 +445,78 @@ impl Handler for Shared {
             }
         };
 
+        state.arriving += 1;
+        state.parked.insert(index);
+        if state.canceling {
+            state.stale.insert(index);
+        }
+        let until = Instant::now() + DECISION_LIMIT;
+        while (state.undecided || state.acting || state.stale.contains(&index))
+            && Instant::now() < until
+            && (state.undecided || !peer.closed())
+        {
+            state = self
+                .changed
+                .wait_timeout(state, CLOSED_INTERVAL)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+        }
+        let waited = state.undecided || state.acting || state.stale.contains(&index);
+        state.parked.remove(&index);
+        state.arriving -= 1;
+        if state.ended && peer.closed() {
+            // A process that has ended sent it, and the harness sends it
+            // again, or it is of a run that was canceled before the gateway
+            // answered. It is at no step.
+            state.repeated.insert(index);
+            state.recorded[index].dropped = Some(clock::now());
+            self.changed.notify_all();
+            return Reply::Drop;
+        }
+        if waited {
+            let what = if state.stale.contains(&index) {
+                "the harness did not close a request of a run that was canceled"
+            } else {
+                "the kit did not say what the harness had stored"
+            };
+            return refuse(state, format!("request {number}: {what}"));
+        }
+        // The first request of a process that was started again is the first
+        // one like it that the process before lost the attempt of. Those
+        // after it are sent again in their turn. A request of a run that was
+        // canceled has no attempt either, and is not sent again.
+        let unstored = std::mem::take(&mut state.unstored);
+        let alike: Vec<usize> = (0..unstored.len())
+            .filter(|place| state.recorded[unstored[*place]].body == state.recorded[index].body)
+            .collect();
+        // Several are alike where each but the last failed and was sent
+        // again, as one whose response held nothing is (AGENT-17). Where one
+        // of those was answered, it was canceled, and which of them the
+        // harness sends again cannot be told.
+        let answered = |place: &usize| {
+            state.recorded[unstored[*place]].step.is_some_and(|step| {
+                matches!(&self.script.steps[step].respond,
+                    Respond::Message(reply) if !reply.calls.is_empty()
+                        || reply.text.as_deref().is_some_and(|text| !text.trim().is_empty()))
+            })
+        };
+        if alike
+            .split_last()
+            .is_some_and(|(_, earlier)| earlier.iter().any(answered))
+        {
+            return refuse(
+                state,
+                format!(
+                    "request {number}: more than one request before it may be the one it repeats"
+                ),
+            );
+        }
+        if let Some(place) = alike.first().copied()
+            && let Some(step) = state.recorded[unstored[place]].step
+        {
+            state.next = step;
+            state.repeated.extend(&unstored[place..]);
+        }
         let step = state.next;
         let Some(expected) = self.script.steps.get(step) else {
             let steps = self.script.steps.len();
@@ -512,6 +614,10 @@ impl Handler for Shared {
 /// has closed the request's connection.
 const CLOSED_INTERVAL: Duration = Duration::from_millis(20);
 
+/// How long a request of a harness that was started again waits for the kit
+/// to say what its store held.
+const DECISION_LIMIT: Duration = Duration::from_secs(120);
+
 /// How long a reader of the gateway's record waits for a response that is
 /// being written. A write to a peer that is there ends at once, and a write
 /// to a peer that is gone fails at once.
@@ -527,13 +633,23 @@ impl Gateway {
     /// Starts a gateway on a loopback address that serves `script`, writing
     /// and reading tool names through `names`.
     pub fn start(script: Script, names: NameTable) -> io::Result<Self> {
+        Self::start_delayed(script, names, Duration::ZERO)
+    }
+
+    /// Starts a gateway as [`Self::start`] does, whose every reply is held
+    /// for `delay`.
+    pub fn start_delayed(script: Script, names: NameTable, delay: Duration) -> io::Result<Self> {
         let shared = Arc::new(Shared {
             script,
             names,
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
-        let server = Server::start(Bind::Loopback, shared.clone())?;
+        let delayed = Delayed {
+            handler: shared.clone(),
+            delay,
+        };
+        let server = Server::start(Bind::Loopback, Arc::new(delayed))?;
         Ok(Self { server, shared })
     }
 
@@ -586,7 +702,26 @@ impl Gateway {
         let (_state, waited) = self
             .shared
             .changed
-            .wait_timeout_while(state, limit, |state| state.recorded.len() < count)
+            .wait_timeout_while(state, limit, |state| {
+                state.recorded.len() - state.repeated.len() - state.arriving < count
+            })
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        !waited.timed_out()
+    }
+
+    /// Waits until a request has reached the script's step `step`, which
+    /// counts from 0. Returns whether one did before `limit` passed.
+    pub fn wait_for_step(&self, step: usize, limit: Duration) -> bool {
+        let state = self.shared.lock();
+        let (_state, waited) = self
+            .shared
+            .changed
+            .wait_timeout_while(state, limit, |state| {
+                !state
+                    .recorded
+                    .iter()
+                    .any(|request| request.step == Some(step))
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !waited.timed_out()
     }
@@ -625,22 +760,74 @@ impl Gateway {
         self.shared.changed.notify_all();
     }
 
-    /// Abandons each request that waits at a held step, as [`Self::abandon`]
-    /// does for one step: for a harness whose process ended while its
-    /// requests were in flight.
-    pub fn abandon_held(&self) {
+    /// Takes the end of the harness's process into account: closes the
+    /// connection of each request that is held, with no response. A request
+    /// that arrives afterwards waits until [`Self::resumed`] says what the
+    /// harness's store holds.
+    pub fn interrupted(&self) {
         let mut state = self.shared.lock();
-        let steps: BTreeSet<usize> = state
-            .waiting
-            .iter()
-            .filter_map(|request| state.recorded[*request].step)
+        let held = state.waiting.clone();
+        state.abandoned.extend(held);
+        state.undecided = true;
+        state.ended = true;
+        self.shared.changed.notify_all();
+    }
+
+    /// Says that the store of the process that ended holds `attempts`
+    /// attempts of model requests. A harness stores an attempt after its
+    /// response has arrived, so one that ended between the two sends the
+    /// request again, and the script serves it by the same step (AGENT-47).
+    pub fn resumed(&self, attempts: usize) {
+        let mut state = self.shared.lock();
+        state.undecided = false;
+        let sent: Vec<usize> = (0..state.recorded.len())
+            .filter(|index| {
+                state.recorded[*index].step.is_some() && !state.repeated.contains(index)
+            })
             .collect();
-        // The latest step first, so that the script goes on from the
-        // earliest of them.
-        for step in steps.into_iter().rev() {
-            state.abandon(step);
+        state.unstored = sent.get(attempts..).unwrap_or_default().to_vec();
+        self.shared.changed.notify_all();
+    }
+
+    /// Says whether the kit has actions of the scenario to make before it
+    /// waits for anything. While it has, no request is answered.
+    pub fn acting(&self, acting: bool) {
+        self.shared.lock().acting = acting;
+        self.shared.changed.notify_all();
+    }
+
+    /// Says that the harness accepted a request to cancel its run. Where a
+    /// process of the harness has ended, a request that has no step yet is
+    /// the canceled run's and is never answered, and neither is one that
+    /// arrives before [`Self::run_ended`].
+    pub fn canceled(&self) {
+        let mut state = self.shared.lock();
+        if state.ended {
+            let parked = state.parked.clone();
+            state.stale.extend(parked);
+            state.canceling = true;
         }
         self.shared.changed.notify_all();
+    }
+
+    /// Says that the canceled run has ended, so that the next request is of
+    /// another run.
+    pub fn run_ended(&self) {
+        self.shared.lock().canceling = false;
+    }
+
+    /// The requests received so far, without each that the harness sent
+    /// again after [`Self::interrupted`]: those a harness that was not
+    /// interrupted would have sent.
+    pub fn recorded_once(&self) -> Vec<Recorded> {
+        let recorded = self.recorded();
+        let state = self.shared.lock();
+        recorded
+            .into_iter()
+            .enumerate()
+            .filter(|(index, _)| !state.repeated.contains(index))
+            .map(|(_, request)| request)
+            .collect()
     }
 
     /// Each request so far as a wait of the harness on the gateway
@@ -998,6 +1185,152 @@ mod tests {
         let reply = json(&asking.join().unwrap());
         assert_eq!(reply["output"][0]["content"][0]["text"], "late");
         assert!(gateway.recorded()[0].left.is_some());
+    }
+
+    #[test]
+    fn htest_15_each_request_whose_attempt_was_lost_is_served_again_by_its_step() {
+        let status = |code| Step {
+            format: None,
+            capture: Vec::new(),
+            hold: false,
+            respond: Respond::Status(StatusReply {
+                code,
+                body: Value::Null,
+            }),
+        };
+        let steps = vec![status(503), status(502), message("Hello.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let body = json!({ "model": "m", "input": "go" });
+        let codes = |count: usize| -> Vec<u16> {
+            (0..count)
+                .map(|_| post(&gateway, "/v1/responses", &body).status)
+                .collect()
+        };
+        assert_eq!(codes(3), [503, 502, 200]);
+        // The store holds the first attempt alone.
+        gateway.interrupted();
+        gateway.resumed(1);
+        assert_eq!(codes(2), [502, 200]);
+        assert_eq!(gateway.recorded_once().len(), 3);
+        assert!(gateway.problems().is_empty());
+    }
+
+    #[test]
+    fn htest_15_a_request_that_may_repeat_either_of_two_fails_the_run() {
+        let steps = vec![message("Too late."), message("Second turn.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let body = json!({ "model": "m", "input": "the same" });
+        for _ in 0..2 {
+            assert_eq!(post(&gateway, "/v1/responses", &body).status, 200);
+        }
+        gateway.interrupted();
+        gateway.resumed(0);
+        assert_eq!(post(&gateway, "/v1/responses", &body).status, 400);
+        assert!(gateway.problems()[0].contains("may be the one it repeats"));
+    }
+
+    #[test]
+    fn htest_15_a_blank_response_is_one_whose_request_is_sent_again() {
+        let steps = vec![message(""), message("  "), message("Hello.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let body = json!({ "model": "m", "input": "go" });
+        let ask = || post(&gateway, "/v1/responses", &body).status;
+        assert_eq!([ask(), ask()], [200, 200]);
+        gateway.interrupted();
+        gateway.resumed(0);
+        assert_eq!([ask(), ask(), ask()], [200, 200, 200]);
+        assert!(gateway.problems().is_empty());
+    }
+
+    #[test]
+    fn htest_15_a_canceled_request_is_not_taken_for_one_that_is_sent_again() {
+        let steps = vec![message("Too late."), message("Second turn.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let ask = |input: &str| {
+            let body = json!({ "model": "m", "input": input });
+            post(&gateway, "/v1/responses", &body).status
+        };
+        assert_eq!([ask("one"), ask("two")], [200, 200]);
+        // The store holds neither attempt, and the first one's run was
+        // canceled.
+        gateway.interrupted();
+        gateway.resumed(0);
+        assert_eq!(ask("two"), 200);
+        assert_eq!(gateway.recorded_once().len(), 2);
+        assert!(gateway.problems().is_empty());
+    }
+
+    /// Sends a request and returns its connection, whose response is unread.
+    fn sent(gateway: &Gateway, input: &str) -> std::net::TcpStream {
+        use std::io::Write;
+
+        let Address::Loopback(address) = gateway.address() else {
+            unreachable!("the gateway listens on a loopback address");
+        };
+        let body = json!({ "model": "m", "input": input }).to_string();
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        write!(
+            stream,
+            "POST /v1/responses HTTP/1.1\r\ncontent-length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream
+    }
+
+    /// Waits until `count` requests wait for what the kit does next.
+    fn parked(gateway: &Gateway, count: usize) {
+        let state = gateway.shared.lock();
+        let (state, _) = gateway
+            .shared
+            .changed
+            .wait_timeout_while(state, LIMIT, |state| state.parked.len() != count)
+            .unwrap();
+        assert_eq!(state.parked.len(), count);
+    }
+
+    #[test]
+    fn htest_15_a_restarted_harness_is_answered_after_the_kits_own_actions() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        gateway.acting(true);
+        gateway.interrupted();
+        gateway.resumed(0);
+        let asking = sent(&gateway, "go");
+        parked(&gateway, 1);
+        assert!(!gateway.wait_for_requests(1, CLOSED_INTERVAL * 5));
+        assert_eq!(gateway.steps_left(), 1);
+        gateway.acting(false);
+        assert!(gateway.wait_for_step(0, LIMIT));
+        parked(&gateway, 0);
+        drop(asking);
+    }
+
+    #[test]
+    fn htest_15_a_request_of_a_canceled_run_takes_no_step_whenever_it_arrives() {
+        for early in [true, false] {
+            let gateway = gateway(WireFormat::Responses, vec![message("the next turn")]);
+            gateway.acting(true);
+            gateway.interrupted();
+            gateway.resumed(0);
+            let before = early.then(|| sent(&gateway, "canceled"));
+            if early {
+                parked(&gateway, 1);
+            }
+            gateway.canceled();
+            let asking = before.unwrap_or_else(|| sent(&gateway, "canceled"));
+            parked(&gateway, 1);
+            // Neither the end of the kit's actions nor the end of the run
+            // has it answered.
+            gateway.acting(false);
+            gateway.run_ended();
+            assert!(!gateway.wait_for_requests(1, CLOSED_INTERVAL * 5));
+            drop(asking);
+            parked(&gateway, 0);
+            let body = json!({ "model": "m", "input": "next" });
+            assert_eq!(post(&gateway, "/v1/responses", &body).status, 200);
+            assert_eq!(gateway.recorded_once().len(), 1);
+            assert!(gateway.problems().is_empty());
+        }
     }
 
     #[test]

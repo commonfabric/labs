@@ -16,7 +16,7 @@ use commonfabric_core_store::{
     events::PrincipalId,
     space::follow::{Follow, Mode, Observation, Target},
 };
-use commonfabric_core_verify::VerifiedPlan;
+use commonfabric_core_verify::{PlanSchema, VerifiedPlan};
 
 pub use carry::*;
 pub use reach::*;
@@ -155,7 +155,7 @@ impl Publication {
         &self,
         follow: Follow,
         at: Occasion,
-        prior: Option<&VerifiedPlan<'_>>,
+        prior: Option<&PlanSchema<'_>>,
         material: Material<'_>,
     ) -> Option<Admission> {
         self.check_release(follow, at, prior, material, None)
@@ -167,7 +167,7 @@ impl Publication {
         &self,
         follow: Follow,
         at: Occasion,
-        prior: Option<&VerifiedPlan<'_>>,
+        prior: Option<&PlanSchema<'_>>,
         material: Material<'_>,
         number: u64,
     ) -> Option<Admission> {
@@ -178,7 +178,7 @@ impl Publication {
         &self,
         follow: Follow,
         at: Occasion,
-        prior: Option<&VerifiedPlan<'_>>,
+        prior: Option<&PlanSchema<'_>>,
         material: Material<'_>,
         owner: Option<u64>,
     ) -> Option<Admission> {
@@ -243,7 +243,7 @@ impl Publication {
             occasion: at,
             number: target.number,
             digest: target.digest,
-            prior: prior.map_or(PlanHash([0; 32]), VerifiedPlan::hash),
+            prior: prior.map_or(PlanHash([0; 32]), PlanSchema::hash),
             plan: material.plan.hash(),
             difference: before.difference(&reach),
             reach,

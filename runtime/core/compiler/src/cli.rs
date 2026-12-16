@@ -152,7 +152,10 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<()> {
         .map_err(|_| "outside source directory")?
         .to_str()
         .ok_or(USAGE)?;
-    let modules = collect_modules(name, |file| source(&root, file)).map_err(|d| diagnostic(&d))?;
+    let mut modules =
+        collect_modules(name, |file| source(&root, file)).map_err(|d| diagnostic(&d))?;
+    commonfabric_core_compiler::collect_guest_files(&root, name, &mut modules, |_| true)
+        .map_err(|d| diagnostic(&d))?;
     let (lock_mode, previous) = match &lock {
         None => (LockMode::Init, None),
         Some((LockMode::Init, _)) => {

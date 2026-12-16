@@ -28,6 +28,85 @@ const list: ListRef = { instance: 1, list: 0 };
 
 describe("Renderer", () => {
   describe("template mounts", () => {
+    it("allows @ in a query or fragment and rejects userinfo and backslashes", () => {
+      const { root, renderer } = fixture();
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("a", [{ kind: "Hole", hole: 1 }], [["href", {
+            kind: "Hole",
+            hole: 0,
+          }]]),
+          [{ kind: "OutsideLink" }, { kind: "Text" }],
+        ),
+      );
+      expect(renderer.apply([mount(1, 1), setHole(1, 1, "Visit")])).toEqual([]);
+      for (
+        const [url, allowed] of [
+          ["https://example.com?email=a@b.com", true],
+          ["https://example.com#section@1", true],
+          ["http://example.com", true],
+          ["mailto:team@example.org?subject=Hello%20there", true],
+          ["TEL:+15550123", true],
+          ["mailto:", false],
+          ["tel://invalid", false],
+          ["javascript:alert(1)", false],
+          ["data:text/plain,hi", false],
+          ["blob:https://example.com/id", false],
+          ["file:///bad", false],
+          ["cf://example.com", false],
+          ["not a URL", false],
+          ["https://", false],
+          ["http://user:pass@example.com", false],
+          ["https://user@example.com", false],
+          ["https://@example.com", false],
+          ["https://example.com\\path", false],
+        ] as const
+      ) {
+        expect(renderer.apply([setHole(1, 0, url)])).toEqual([]);
+        expect(root.elements("a")).toHaveLength(allowed ? 1 : 0);
+        expect(root.textContent).toBe("Visit");
+      }
+    });
+
+    it("retains the children when a destination is withheld and resets an empty title", () => {
+      const titles: (string | undefined)[] = [];
+      const { root, renderer } = fixture({
+        onTitleChange: (title) => titles.push(title),
+      });
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("div", [
+            element("a", [{ kind: "Hole", hole: 1 }], [["href", {
+              kind: "Hole",
+              hole: 0,
+            }]]),
+          ]),
+          [{ kind: "InsideLink" }, { kind: "Text" }, { kind: "Title" }],
+        ),
+      );
+      expect(
+        renderer.apply([
+          mount(1, 1),
+          setHole(1, 0, undefined),
+          setHole(1, 1, "Private"),
+          setHole(1, 2, "<Home>"),
+        ]),
+      ).toEqual([]);
+      expect(root.elements("a")).toHaveLength(0);
+      expect(root.textContent).toBe("Private");
+      expect(
+        renderer.apply([
+          setHole(1, 0, "invalid"),
+          setHole(1, 1, "Public"),
+          setHole(1, 2, ""),
+        ]),
+      ).toEqual([]);
+      expect(root.elements("a")).toHaveLength(0);
+      expect(root.textContent).toBe("Public");
+      expect(titles).toEqual(["<Home>", undefined]);
+    });
     it("patches children of a component that exposes a string content property", () => {
       const { root, renderer } = fixture();
       renderer.registerTemplate(

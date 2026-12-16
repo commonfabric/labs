@@ -425,6 +425,203 @@ impl<'a> Lower<'a, '_> {
             .eq([receiver.span.start])
     }
 
+    /// Recognizes a conjunction of stored columns and already held values.
+    /// Evaluating a call or an indexed expression before the scan could
+    /// introduce a fault on an empty collection.
+    fn keyed_read(
+        &mut self,
+        f: &mut Frame,
+        call: &'a CallExpression<'a>,
+        source: &str,
+        first: bool,
+    ) -> Result<Option<Value>> {
+        let Ok(body) = self.graph.callback(&f.file, call) else {
+            return Ok(None);
+        };
+        let [param] = body.params.items.as_slice() else {
+            return Ok(None);
+        };
+        let Some(symbol) = param
+            .pattern
+            .get_binding_identifier()
+            .and_then(|id| id.symbol_id.get())
+        else {
+            return Ok(None);
+        };
+        let Some(test) = body.returned() else {
+            return Ok(None);
+        };
+        if body.body.statements.len() != 1 {
+            return Ok(None);
+        }
+        let slot = &self.state[source];
+        let relation = slot.relation;
+        let rel = &self.plan.relations[&relation];
+        if !matches!(rel.source, RelationSource::Stored)
+            || self.plan.inputs[&slot.input].wish.is_some()
+        {
+            return Ok(None);
+        }
+        let row_type = rel.row_type;
+        let column = |expr: &Expression| {
+            let Expression::StaticMemberExpression(m) = expr.get_inner_expression() else {
+                return None;
+            };
+            let Expression::Identifier(id) = m.object.get_inner_expression() else {
+                return None;
+            };
+            if self.graph.sources[f.file.as_str()].refs.get(&id.span.start) != Some(&symbol) {
+                return None;
+            }
+            let name = m.property.name.to_string();
+            let field = FieldId(*self.lock.fields[&relation.0].active.get(&name)?);
+            let def = &rel.fields[&field];
+            (!def.ty.optional
+                && def.ty.requires_integrity.is_none()
+                && def.nested_path.is_none()
+                && matches!(
+                    self.plan.types[def.ty.ty.0 as usize],
+                    TypeDef::Bool
+                        | TypeDef::Number
+                        | TypeDef::Int
+                        | TypeDef::String
+                        | TypeDef::Enum { .. }
+                        | TypeDef::Date
+                        | TypeDef::Time
+                ))
+            .then_some((name, field, def))
+        };
+        let mut tests = vec![test];
+        let mut pairs = vec![];
+        let mut fields = Set::new();
+        let mut trace: Trace = [self.influence(
+            f,
+            source,
+            call.span,
+            rel.policies.existence,
+            rel.policies.write_ceiling != rel.policies.declared_floor,
+        )]
+        .into();
+        while let Some(test) = tests.pop() {
+            if let Expression::LogicalExpression(and) = test.get_inner_expression()
+                && and.operator.as_str() == "&&"
+            {
+                tests.extend([&and.right, &and.left]);
+                continue;
+            }
+            let Expression::BinaryExpression(eq) = test.get_inner_expression() else {
+                return Ok(None);
+            };
+            if eq.operator.as_str() != "===" {
+                return Ok(None);
+            }
+            let Some(((name, field, def), value)) = column(&eq.left)
+                .map(|c| (c, &eq.right))
+                .or_else(|| column(&eq.right).map(|c| (c, &eq.left)))
+            else {
+                return Ok(None);
+            };
+            if !fields.insert(field) {
+                return Ok(None);
+            }
+            let mut root = value.get_inner_expression();
+            while let Expression::StaticMemberExpression(m) = root {
+                root = m.object.get_inner_expression();
+            }
+            match root {
+                Expression::Identifier(_)
+                    if matches!(
+                        self.binding(f, root),
+                        Some(Binding::Local(_) | Binding::Mutable(..))
+                    ) => {}
+                Expression::StringLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::BooleanLiteral(_) => {}
+                _ => return Ok(None),
+            }
+            trace.insert(self.influence(
+                f,
+                &name,
+                test.span(),
+                def.floor,
+                def.write_ceiling.is_some(),
+            ));
+            pairs.push((field, value, def.ty.ty));
+        }
+        let mut keys = vec![];
+        let mut values = vec![];
+        let asc = |column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        };
+        // A comparison can accept a wider operand type than the index
+        // column. Leave those comparisons with the ordinary predicate.
+        let mut candidate = f.clone();
+        for (field, value, ty) in pairs {
+            let start = candidate.block.instructions.len();
+            let bound = self.expr(&mut candidate, value)?;
+            // A local can still hold a row reference. Only plain record
+            // projections are safe to lift out of a short-circuited test.
+            if bound.ty != ty
+                || candidate.block.instructions[start..].iter().any(|i| {
+                    !matches!(
+                        i.operation,
+                        Operation::Constant { .. }
+                            | Operation::LocalGet { .. }
+                            | Operation::RecordGet { .. }
+                    )
+                })
+            {
+                return Ok(None);
+            }
+            values.push(bound.id);
+            trace.extend(bound.trace);
+            keys.push(asc(OrderColumn::Field { field }));
+        }
+        *f = candidate;
+        keys.extend([asc(OrderColumn::InputOrder), asc(OrderColumn::RowIdentity)]);
+        let index = self.ordered_index(relation, keys);
+        f.branch.extend(trace.iter().cloned());
+        let element = self.ty(TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        });
+        let result = if first {
+            self.optional(element)
+        } else {
+            self.ty(TypeDef::Array { element })
+        };
+        Ok(Some(f.push(
+            result,
+            Operation::RowSeek {
+                relation,
+                index,
+                values,
+                first,
+            },
+            trace,
+        )))
+    }
+
+    /// Shares identical physical keys across handlers and views.
+    pub(super) fn ordered_index(
+        &mut self,
+        relation: RelationId,
+        keys: Vec<OrderKey>,
+    ) -> SearchIndexId {
+        let indexes = &mut self.plan.relations.get_mut(&relation).unwrap().indexes;
+        let definition = IndexDef::Ordered { keys };
+        if let Some((&id, _)) = indexes.iter().find(|(_, v)| **v == definition) {
+            return id;
+        }
+        let mut number = 0;
+        while indexes.contains_key(&SearchIndexId(number)) {
+            number += 1
+        }
+        let id = SearchIndexId(number);
+        indexes.insert(id, definition);
+        id
+    }
+
     fn probe_target(
         &self,
         file: &str,
@@ -731,6 +928,17 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             _ => {}
+        }
+        if !f.pure
+            && matches!(name.as_str(), "find" | "filter")
+            && let Some(Binding::Field(source)) = self.binding(f, m.object())
+            && self
+                .state
+                .get(&source)
+                .is_some_and(|slot| slot.field.is_none())
+            && let Some(result) = self.keyed_read(f, c, &source, name == "find")?
+        {
+            return Ok(result);
         }
         if !f.pure
             && matches!(name.as_str(), "find" | "findLast" | "includes")

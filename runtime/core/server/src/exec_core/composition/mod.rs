@@ -133,7 +133,7 @@ impl State {
         }
         let mut base = World::default();
         for (&r, rel) in &plan.relations {
-            let path = format!("{}/{:?}", decl.name, rel.scope);
+            let path = format!("{}/{}", decl.name, rel.scope_name());
             if decl.lock.relations.active.get(&path) != Some(&r.0) {
                 continue;
             }
@@ -258,14 +258,39 @@ impl State {
         position: MemoPosition,
         labels: &mut LabelDictionary,
     ) -> HostResult<Frame> {
+        self.snapshot_for(
+            decl,
+            actor,
+            &BrowserPolicy {
+                time,
+                position,
+                ..Default::default()
+            },
+            labels,
+        )
+    }
+
+    /// Resolves provider policies in the viewer's space and partition.
+    pub fn snapshot_for(
+        &self,
+        decl: &Declaration,
+        actor: &BrowserSession,
+        viewer: &BrowserPolicy,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<Frame> {
         if self.hash != decl.plan.hash() || actor.principal.is_empty() || actor.id.is_empty() {
             return Err("Invalid session or plan".into());
         }
         let plan = decl.plan.executable();
         let mut policy = BrowserPolicy {
             instance: *self.id.as_bytes(),
-            position,
-            time,
+            position: viewer.position,
+            time: viewer.time,
+            viewer_role: viewer.viewer_role,
+            partition: viewer.partition,
+            policy_space: viewer.policy_space,
+            space_members: viewer.space_members.clone(),
+            access: viewer.access.clone(),
             ..Default::default()
         };
         policy
@@ -531,6 +556,15 @@ impl Frame {
         world
             .scoped_fields
             .extend(plan.interface.field_scopes.keys().cloned());
+        Self::prepare_creations(plan, world, labels)
+    }
+
+    /// Sets each creation site's write ceiling from the verified plan and captured rows.
+    pub fn prepare_creations(
+        plan: &ExecutablePlan,
+        world: &mut World,
+        labels: &mut LabelDictionary,
+    ) -> HostResult<()> {
         for &site in plan.sub_plans.keys() {
             let mut ceiling = labels.public();
             if let Some(captures) = plan.interface.verb_captures.get(&site) {
@@ -562,7 +596,7 @@ impl Frame {
 
     /// Attaches a verified directory snapshot to the same provider operations
     /// used for native instance composition.
-    pub(crate) fn directory(
+    pub fn directory(
         hash: PlanHash,
         instance: Id,
         actor: BrowserSession,

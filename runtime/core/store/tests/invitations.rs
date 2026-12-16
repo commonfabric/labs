@@ -16,6 +16,7 @@ use commonfabric_core_store::{
         membership_change, preview_invitation, redeem_invitation, redemptions, withdraw_invitation,
     },
     members::{Role, Subject},
+    park::{ParkedSpace, SpaceLifecycle},
 };
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
@@ -56,6 +57,8 @@ fn reviewed(mut issue: Issue) -> Issue {
         addressee: issue.addressee,
         max_uses: issue.max_uses,
         expires_at_ms: issue.expires_at_ms,
+        space_name: issue.space_name.clone(),
+        inviter_name: issue.inviter_name.clone(),
         shows_member_access: true,
     });
     issue
@@ -71,6 +74,8 @@ fn addressed() -> Issue {
         max_uses: 1,
         expires_at_ms: 101,
         note: "Join us".into(),
+        space_name: None,
+        inviter_name: None,
         reviewed: None,
     })
 }
@@ -111,6 +116,67 @@ fn actor(principal: PrincipalId) -> Actor {
     Actor {
         principal,
         acts_for: false,
+    }
+}
+
+#[test]
+fn preview_names_survive_reopen_and_authority_replay_with_unnamed_invitations() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    drop(setup(dir.path()));
+    let backup = fs::read(&path).unwrap();
+    let mut store = Store::open(&path).unwrap();
+    issue(&mut store, addressed());
+    drop(store);
+    // Reopen a projection with the original columns and an unnamed journal entry.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE invitations DROP COLUMN space_name;
+         ALTER TABLE invitations DROP COLUMN inviter_name;",
+        )
+        .unwrap();
+    let mut lifecycle = SpaceLifecycle::new(ParkedSpace::new(&path));
+    lifecycle.open_space(0, |_| Ok(())).unwrap();
+    drop(lifecycle);
+    Connection::open(&path)
+        .unwrap()
+        .prepare("SELECT space_name, inviter_name FROM invitations")
+        .unwrap();
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        preview_invitation(&store, SPACE, actor(A), ID, None, None, 2)
+            .unwrap()
+            .space_name,
+        None
+    );
+    let name = "🌻".repeat(200);
+    issue(
+        &mut store,
+        reviewed(Issue {
+            space_name: Some(name.clone()),
+            inviter_name: Some("Zoë".into()),
+            ..open(1)
+        }),
+    );
+    let records = store.authority_records().unwrap();
+    drop(store);
+    for restore in [false, true] {
+        if restore {
+            fs::write(&path, &backup).unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        if restore {
+            store.restore_authority(&records).unwrap();
+        }
+        assert!(store.authority_records().unwrap() == records);
+        let old = preview_invitation(&store, SPACE, actor(A), ID, None, None, 2).unwrap();
+        assert_eq!((old.space_name, old.inviter_name), (None, None));
+        let named =
+            preview_invitation(&store, SPACE, actor(A), OPEN, Some(SECRET), None, 2).unwrap();
+        assert_eq!(named.issuer, OWNER);
+        assert_eq!(named.space_name.as_ref(), Some(&name));
+        assert_eq!(named.inviter_name.as_deref(), Some("Zoë"));
     }
 }
 
@@ -354,6 +420,8 @@ fn refusals_and_preview_disclose_only_redeemable_terms() {
         preview_invitation(&store, SPACE, actor(A), ID, None, lineage, 2),
         Some(InvitationPreview {
             note: "Join us".into(),
+            space_name: None,
+            inviter_name: None,
             role: Role::Writer,
             expires_at_ms: 101,
             issuer: OWNER,
