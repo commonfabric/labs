@@ -507,8 +507,11 @@ impl PlanAssets {
             })
             .collect::<HostResult<Vec<_>>>()?;
         commonfabric_core_exec::space_instance::following::retain_imports(store, imports)?;
-        for (_, asset) in self.installed_plans() {
-            store.install_plan(asset.installed.verified().executable())?;
+        for (hash, asset) in self.installed_plans() {
+            let plan = asset.installed.verified().executable();
+            if store.active_plan(plan.header.lineage)? != Some(*hash) {
+                store.install_plan(plan)?;
+            }
         }
         Ok(())
     }
