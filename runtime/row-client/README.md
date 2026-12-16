@@ -323,14 +323,17 @@ the list's key lookup.
 
 `onEvent` receives the instance reference, binding index, event type, and
 declared handle values. When the binding declares scalar payload fields,
-`onEvent` also receives `payload`. The renderer fills those fields only with
-what a person entered (CLIENT-30): a component's own event detail, limited for
-`cf-chip`, `cf-list-item`, `cf-collapsible` and `cf-keybind` to the fields their
-events declare, and the `value` of a native `input`, `textarea` or `select`, the
-`checked` state of an `input`, and the `type` of such a control's event. It
-never reads another property of the element, such as its rendered text, or a
-field of the event object, such as its time. A field it cannot fill is left out,
-and the core refuses the gesture.
+`onEvent` also receives `payload`. The renderer fills those fields from a
+component's own event detail and from a native form control: the `value` of an
+`input`, `textarea` or `select`, the `checked` state of an `input`, and the
+`type` of such a control's event. For `cf-chip`, `cf-list-item`,
+`cf-collapsible`, `cf-keybind`, `cf-input`, `cf-textarea`, `cf-tabs` and
+`cf-copy-button` it takes only the detail fields a person entered (CLIENT-30),
+not a property the pattern set and the component echoes, such as a text field's
+previous value or a copy button's text. Other components' detail fields still
+pass through. It never reads another property of the element, such as its
+rendered text, or a field of the event object, such as its time. A field it
+cannot fill is left out, and the core refuses the gesture.
 
 For file controls, pass `fileSession(base, token, space, instance)` as the
 renderer's `files` option. The base URL and hex token come from the

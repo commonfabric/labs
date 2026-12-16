@@ -134,5 +134,20 @@ describe("event fields", () => {
       "cf-keybind",
       send("cf-keybind", { code: "KeyK", name: secret }),
     )).toEqual([{ code: "KeyK" }]);
+    expect(payloads(
+      component("cf-input", "cf-change", ["value", "oldValue", "name"]),
+      "cf-input",
+      send("cf-change", { value: "typed", oldValue: secret, name: secret }),
+    )).toEqual([{ value: "typed" }]);
+    expect(payloads(
+      component("cf-tabs", "cf-change", ["value", "oldValue"]),
+      "cf-tabs",
+      send("cf-change", { value: "next", oldValue: secret }),
+    )).toEqual([{ value: "next" }]);
+    expect(payloads(
+      component("cf-copy-button", "cf-copy-success", ["text", "length"]),
+      "cf-copy-button",
+      send("cf-copy-success", { text: secret, length: secret.length }),
+    )).toEqual([{}]);
   });
 });

@@ -31,14 +31,33 @@ type Report = (
 ) => void;
 type Fault = "unknown-target" | "invalid-change";
 
+/** What a text control's events carry: the text, and on a key, the key. */
+const TEXT_EVENTS = new Map<string, readonly string[]>([
+  ...["cf-input", "cf-change", "cf-submit", "cf-focus", "cf-blur"].map((
+    type,
+  ) => [type, ["value"]] as const),
+  [
+    "cf-keydown",
+    ["value", "key", "shiftKey", "ctrlKey", "metaKey", "altKey"],
+  ],
+]);
+
 /**
  * The data each of these controls' events carries to a handler. A control's
  * own properties came from the pattern, so its events carry only what the
- * person did (CLIENT-30).
+ * person did (CLIENT-30): a text field's previous value and name, a tab's
+ * previous value and the text a copy button copied stay behind.
  */
 const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
   ["cf-chip", new Map([["cf-click", []], ["cf-remove", []]])],
   ["cf-collapsible", new Map([["cf-toggle", ["open"]]])],
+  [
+    "cf-copy-button",
+    new Map([["cf-copy-success", []], ["cf-copy-error", []]]),
+  ],
+  ["cf-input", TEXT_EVENTS],
+  ["cf-tabs", new Map([["cf-change", ["value"]]])],
+  ["cf-textarea", TEXT_EVENTS],
   [
     "cf-keybind",
     new Map([[
