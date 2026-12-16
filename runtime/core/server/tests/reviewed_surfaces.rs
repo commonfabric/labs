@@ -24,6 +24,7 @@ use commonfabric_core_exec::space_instance::{
 use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::plan::{decode_executable, template_hash};
+use commonfabric_core_kernel::trusted::SignedGesture;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, PROTOCOL, did},
@@ -130,13 +131,17 @@ async fn install(
     id.as_slice().try_into().unwrap()
 }
 
-fn sign(payload: &serde_json::Value, signer: u8) -> Vec<u8> {
+fn signed_gesture(payload: &serde_json::Value, signer: u8) -> SignedGesture {
     let payload = payload.to_string();
     let signature = key(signer)
         .try_sign(format!("cf-gesture\n{payload}").as_bytes())
         .unwrap()
         .to_vec();
-    serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap()
+    SignedGesture { payload, signature }
+}
+
+fn sign(payload: &serde_json::Value, signer: u8) -> Vec<u8> {
+    signed_gesture(payload, signer).encode_evidence()
 }
 
 struct MountedAction {
@@ -309,6 +314,7 @@ impl MountedAction {
 
     async fn assert_commit(&self, browser: &mut Socket, server: &Server) {
         let proof = sign(&self.payload(browser).await, 1);
+        assert!(proof.len() < 6_000);
         let committed = invoke(browser, self.message(10, Some(proof.clone()))).await;
         assert!(
             matches!(committed.outcomes[0].kind, Outcome::Committed { .. }),
@@ -376,6 +382,44 @@ async fn designated_root_commits_a_reviewed_write_from_its_mounted_template() {
     let dir = tempfile::tempdir().unwrap();
     let (server, _owner, mut browser, action) = mount(dir.path(), true, endorse_plan).await;
     refused(&invoke(&mut browser, action.message(4, None)).await);
+    action.assert_commit(&mut browser, &server).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_review_nonce_is_single_use_across_binary_and_json_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, _owner, mut browser, action) = mount(dir.path(), false, endorse_plan).await;
+    let mut payload = action.payload(&mut browser).await;
+    let mut gesture = signed_gesture(&payload, 1);
+    let binary = gesture.encode_evidence();
+    assert!(binary.len() < 6_000);
+    let json = serde_json::to_vec(&json!({
+        "payload": gesture.payload, "signature": gesture.signature,
+    }))
+    .unwrap();
+    assert!(json.len() > 18_000);
+
+    let mut tampered = binary.clone();
+    *tampered.last_mut().unwrap() ^= 1;
+    refused(&invoke(&mut browser, action.message(14, Some(tampered))).await);
+    gesture.payload.push(' ');
+    refused(
+        &invoke(
+            &mut browser,
+            action.message(15, Some(gesture.encode_evidence())),
+        )
+        .await,
+    );
+    payload["nonce"] = json!(hex::encode([0; 32]));
+    refused(&invoke(&mut browser, action.message(16, Some(sign(&payload, 1)))).await);
+
+    let committed = invoke(&mut browser, action.message(17, Some(json))).await;
+    assert!(matches!(
+        committed.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    refused(&invoke(&mut browser, action.message(18, Some(binary))).await);
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
 }

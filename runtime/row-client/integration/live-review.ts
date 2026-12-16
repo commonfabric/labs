@@ -39,7 +39,10 @@ const host = new RowClientHost({
         message.kind === "unknown" &&
         decodeSpaceMessage(bytes).kind === "review"
       ) root.dataset.request = "review";
-      if (message.kind === "event") root.dataset.events = String(++events);
+      if (message.kind === "event") {
+        root.dataset.events = String(++events);
+        root.dataset.evidenceBytes = String(message.evidence?.length);
+      }
       return transport.send(bytes);
     },
   },

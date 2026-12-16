@@ -3,7 +3,8 @@
 import { sha256 } from "@commonfabric/content-hash";
 import { utf8Compare } from "@commonfabric/text/utf8";
 
-import { SigningKey } from "../identity/mod.ts";
+import { PRINCIPAL_SIGNATURE_LENGTH, SigningKey } from "../identity/mod.ts";
+import { type Bytes, MAX_FRAME_BYTES } from "../protocol/binary.ts";
 
 /** A server-issued challenge with the exact disclosure tree for this row. */
 export interface Review {
@@ -26,7 +27,30 @@ export interface Review {
 /** UTF-8 JSON is signed as transmitted, with a separate signature. */
 export interface SignedGesture {
   readonly payload: string;
-  readonly signature: number[];
+  readonly signature: Uint8Array;
+}
+
+/**
+ * Frames the exact signed UTF-8 bytes and raw principal proof for the kernel.
+ * Throws a `RangeError` for lengths outside the gesture envelope.
+ */
+export function encodeSignedGestureEvidence(gesture: SignedGesture): Bytes {
+  const header = 5;
+  const payload = new TextEncoder().encode(gesture.payload);
+  const { signature } = gesture;
+  const length = header + payload.length + signature.length;
+  if (
+    !payload.length || signature.length !== PRINCIPAL_SIGNATURE_LENGTH ||
+    length > MAX_FRAME_BYTES
+  ) {
+    throw new RangeError("Invalid signed gesture length");
+  }
+  const bytes = new Uint8Array(length);
+  bytes[0] = 1;
+  new DataView(bytes.buffer).setUint32(1, payload.length, false);
+  bytes.set(payload, header);
+  bytes.set(signature, header + payload.length);
+  return bytes;
 }
 
 /** Hashes the ordered, displayed string pairs. */
@@ -131,7 +155,7 @@ export function confirmAction(
         });
         const bytes = new TextEncoder().encode("cf-gesture\n" + payload);
         const signature = key.sign(bytes);
-        return { payload, signature: Array.from(signature) };
+        return { payload, signature };
       }),
     );
   };

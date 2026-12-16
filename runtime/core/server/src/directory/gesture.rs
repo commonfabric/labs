@@ -229,12 +229,20 @@ impl Live {
     }
 }
 
+// Only the nonce selects a review. The trusted verifier decodes and checks
+// every field of the signed payload before admitting the write.
+#[derive(Deserialize)]
+struct Lookup<'a> {
+    #[serde(borrow)]
+    nonce: std::borrow::Cow<'a, str>,
+}
+
 /// Resolves the row and action exclusively from the outstanding challenge.
 pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
-    let signed: SignedGesture = serde_json::from_slice(message.evidence.as_deref()?).ok()?;
-    let evidence: trusted::Evidence = serde_json::from_str(&signed.payload).ok()?;
+    let payload = SignedGesture::evidence_payload(message.evidence.as_deref()?)?;
+    let lookup: Lookup<'_> = serde_json::from_slice(&payload).ok()?;
     let records = peer.reviews.lock().ok()?;
-    let r = records.get(&evidence.nonce)?;
+    let r = records.get(lookup.nonce.as_ref())?;
     if r.claim_class != message.handler
         || r.instance != hex(&message.instance)
         || r.expires_at < now()
@@ -276,16 +284,17 @@ pub(super) fn verify_gesture(
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
-    let signed: SignedGesture =
-        serde_json::from_slice(m.evidence.as_deref().ok_or(Refusal::Missing)?)
-            .map_err(|_| Refusal::Missing)?;
-    let evidence: trusted::Evidence =
-        serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
+    let signed = m
+        .evidence
+        .as_deref()
+        .and_then(SignedGesture::decode_evidence)
+        .ok_or(Refusal::Missing)?;
+    let lookup: Lookup<'_> = serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
     let owning_row = peer
         .reviews
         .lock()
         .map_err(|_| Refusal::Commit)?
-        .get(&evidence.nonce)
+        .get(lookup.nonce.as_ref())
         .ok_or(Refusal::Session)?
         .owning_row
         .clone();
@@ -320,7 +329,7 @@ pub(super) fn verify_gesture(
         trusted::commit(&ReviewCrypto, &mut tx, request)?;
     }
     Ok(Some(
-        crate::auth::decode_hex(&evidence.nonce).ok_or(Refusal::Missing)?,
+        crate::auth::decode_hex(&lookup.nonce).ok_or(Refusal::Missing)?,
     ))
 }
 

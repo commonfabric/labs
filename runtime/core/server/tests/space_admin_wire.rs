@@ -3789,7 +3789,11 @@ async fn binary_gesture_binds_the_signed_session_and_consumes_the_nonce() {
             .try_sign(format!("cf-gesture\n{payload}").as_bytes())
             .unwrap()
             .to_vec();
-        serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap()
+        commonfabric_core_kernel::trusted::SignedGesture {
+            payload: payload.clone(),
+            signature,
+        }
+        .encode_evidence()
     };
     for (n, signer) in [(4, None), (5, Some(2)), (6, Some(1)), (7, Some(1))] {
         let mut m = app.call(n, "deliver");

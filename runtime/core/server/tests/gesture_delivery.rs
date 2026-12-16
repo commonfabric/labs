@@ -1042,6 +1042,7 @@ async fn reviewed_commit(case: Reception) {
     let hash = hex(&compiled.plan_hash);
     let mut replay = None;
     let mut accepted = None;
+    let mut committed_evidence = Vec::new();
     let mut denied = None;
     let inputs = if component {
         json!({"0":"detail"})
@@ -1198,7 +1199,8 @@ async fn reviewed_commit(case: Reception) {
                     .try_sign(format!("cf-gesture\n{payload}").as_bytes())
                     .unwrap()
                     .to_vec();
-                serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap()
+                commonfabric_core_kernel::trusted::SignedGesture { payload, signature }
+                    .encode_evidence()
             };
             let sign = |a: &str, t: &str| sign_for(a, t, nonce, instance);
             let proof = sign(action, &template);
@@ -1249,6 +1251,7 @@ async fn reviewed_commit(case: Reception) {
                 }
             }
             accepted = Some(nonce);
+            committed_evidence = proof.clone();
             if reviewed {
                 let other = invoke(
                     &mut ws,
@@ -1276,6 +1279,27 @@ async fn reviewed_commit(case: Reception) {
         stop.send(()).unwrap();
         task.await.unwrap().unwrap();
         let store = Store::open(&db).unwrap();
+        assert!(committed_evidence.len() < 6_000);
+        let retained = store
+            .reader()
+            .unwrap()
+            .read(|snapshot| {
+                let head = snapshot.image_positions()?;
+                for n in 1..=head.batch {
+                    let batch =
+                        commonfabric_core_store::log::read_batch(snapshot, head.generation, n)?
+                            .unwrap();
+                    if batch.events.iter().any(|event| {
+                        event.outcome.applied()
+                            && event.evidence.as_ref() == Some(&committed_evidence)
+                    }) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })
+            .unwrap();
+        assert!(retained);
         assert!(
             LabelStore::open(&store)
                 .unwrap()

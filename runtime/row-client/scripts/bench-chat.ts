@@ -15,6 +15,7 @@ import {
   type Positions,
   spaceArguments,
 } from "../src/protocol/mod.ts";
+import { encodeSignedGestureEvidence } from "../src/trusted/review.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import type { SeedRow } from "./bench-install.ts";
 
@@ -133,9 +134,7 @@ export async function reviewSend(
   const signature = signers.keys[user].sign(
     encoder.encode("cf-gesture\n" + payload),
   );
-  const evidence = encoder.encode(
-    JSON.stringify({ payload, signature: Array.from(signature) }),
-  );
+  const evidence = encodeSignedGestureEvidence({ payload, signature });
   return (body: string): EventMessage => {
     const writer = new FrameWriter("payload");
     const row = Uint8Array.fromHex(rows[user]);

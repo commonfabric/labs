@@ -124,8 +124,10 @@ async fn t_read_9_and_t_effect_18() {
             .try_sign(format!("cf-gesture\n{payload}").as_bytes())
             .unwrap()
             .to_vec();
-        m.evidence =
-            Some(serde_json::to_vec(&json!({"signature":signature,"payload":payload})).unwrap());
+        m.evidence = Some(
+            commonfabric_core_kernel::trusted::SignedGesture { payload, signature }
+                .encode_evidence(),
+        );
         let decided = invoke(&mut owner, m).await;
         assert_eq!(result(&decided), &Value::Unit);
         let ServerMessage::Frame(frame) =

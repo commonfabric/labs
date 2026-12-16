@@ -3,7 +3,11 @@
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
-import type { Review, SignedGesture } from "../trusted/review.ts";
+import {
+  encodeSignedGestureEvidence,
+  type Review,
+  type SignedGesture,
+} from "../trusted/review.ts";
 import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
@@ -467,7 +471,7 @@ export class RowClientHost {
           epoch === this.#recoveryEpoch &&
           this.#subscriptions.get(sub.view.subId) === sub
         ) {
-          this.submit(event, new TextEncoder().encode(JSON.stringify(proof)));
+          this.submit(event, encodeSignedGestureEvidence(proof));
         }
       }).catch(() =>
         this.#options.renderer?.onRefused?.({

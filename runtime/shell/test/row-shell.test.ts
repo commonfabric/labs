@@ -431,7 +431,7 @@ describe("Row shell browser", () => {
       verifyPrincipalSignature(
         decodeDelegation(records[0]).delegate,
         new TextEncoder().encode("cf-gesture\n" + payload),
-        Uint8Array.from(signature),
+        signature,
       ),
     ).toBe(true);
   });

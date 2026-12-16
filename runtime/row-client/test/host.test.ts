@@ -12,6 +12,7 @@ import {
   decodeClientMessage,
   decodeServerMessage,
   encodeMessage,
+  encodeSignedGestureEvidence,
   type EventMessage,
   type EventOutcome,
   type FirstMessage,
@@ -2728,7 +2729,10 @@ describe("host", () => {
 });
 
 it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed title", async () => {
-  const signed = { payload: "approval", signature: [1, 2] };
+  const signed = {
+    payload: "approval",
+    signature: new Uint8Array(5261).fill(42),
+  };
   const confirmReview = spy(() => Promise.resolve(signed));
   const f = fixture(undefined, { confirmReview });
   f.show();
@@ -2770,7 +2774,7 @@ it("T-CLIENT-24 asks on focus and sends one confirmed event with the displayed t
   ]]);
   expect(f.transport.events()).toEqual([{
     ...event("approved"),
-    evidence: new TextEncoder().encode(JSON.stringify(signed)),
+    evidence: encodeSignedGestureEvidence(signed),
   }]);
   f.transport.receive(
     frame(3n, [{
