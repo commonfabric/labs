@@ -209,13 +209,21 @@ pub(super) fn is_directory(installed: &InstancePlan) -> bool {
     installed.branch.is_none() && !installed.ui.as_ref().is_some_and(Ui::configured)
 }
 
-/// EFFECT-59 requires a checked child window for file fetches. Configured
-/// roots can compose locally only when no linked template renders a file.
+/// Outside links require a checked projection even on a branch. Local
+/// composition could send the source row alongside a withheld destination.
 fn project_windows(
     installed: &InstancePlan,
     assets: Option<&crate::http::PlanAssets>,
 ) -> Option<bool> {
-    if is_directory(installed) {
+    if is_directory(installed)
+        || (installed.branch.is_some() && !installed.plan.sub_plans.is_empty())
+        || installed.plan.templates.values().any(|template| {
+            template
+                .holes
+                .values()
+                .any(|hole| hole.sink == SinkClass::OutsideLink)
+        })
+    {
         return Some(true);
     }
     let Some(assets) = assets else {
@@ -246,22 +254,36 @@ fn project_windows(
     Some(false)
 }
 
-/// Validates an absolute web destination without fetching it.
-fn web_url(url: &str) -> bool {
+/// Validates a CLIENT-110 destination without contacting it.
+fn outside_url(url: &str) -> bool {
+    if url
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
+    {
+        return false;
+    }
+    let Some((scheme, rest)) = url.split_once(':') else {
+        return false;
+    };
+    if scheme.eq_ignore_ascii_case("mailto") || scheme.eq_ignore_ascii_case("tel") {
+        return !rest.is_empty() && !rest.starts_with('/');
+    }
     let destination = url.split_once('#').map_or(url, |(base, _)| base);
     let Ok(uri) = destination.parse::<axum::http::Uri>() else {
         return false;
     };
-    matches!(uri.scheme_str(), Some("http" | "https"))
-        && uri
-            .authority()
-            .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
-        && !url.contains('\\')
+    uri.scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+        && uri.authority().is_some_and(|a| {
+            !a.host().is_empty()
+                && !a.as_str().contains('@')
+                && (a.as_str() == a.host() || a.port().is_some())
+        })
 }
 
 impl Live {
-    // RULING-PENDING(LABEL-109) Resolve as the recipient, including the
-    // target's existence label and deployment authority, before release.
+    // Resolve as the recipient under the target's existence label and
+    // deployment authority before release.
     pub(super) fn link_address(
         &self,
         peer: &Peer,
@@ -312,7 +334,7 @@ impl Live {
             plan,
             image,
             |id| self.link_address(peer, id, dependencies),
-            web_url,
+            outside_url,
         );
     }
 }
@@ -565,7 +587,7 @@ impl Browser {
         {
             policy.mounts = Some(windows.mounts);
         }
-        let rows = if installed.branch.is_some() {
+        let rows = if installed.branch.is_some() && !project {
             projection.local
         } else {
             // The checked view already contains the selected fields. Shipping
@@ -922,16 +944,31 @@ mod tests {
 
     #[test]
     fn web_destinations_keep_fragments_out_of_the_authority() {
-        assert!(web_url("https://example.com#section@1"));
-        assert!(web_url("http://example.com/path?q=@#anchor"));
+        assert!(outside_url("HTTP://example.com"));
+        assert!(outside_url("HTTPS://example.com"));
+        assert!(outside_url("https://example.com#section@1"));
+        assert!(outside_url("http://example.com/path?q=@#anchor"));
+        assert!(outside_url("mailto:team@example.org?subject=Hello%20there"));
+        assert!(outside_url("TEL:+15550123"));
         for invalid in [
+            "javascript:alert(1)",
+            "data:text/plain,hi",
+            "blob:https://example.com/id",
+            "file:///tmp/file",
+            "cf://example.com",
+            "not a URL",
+            "tel:",
+            "mailto://example.org",
+            "mailto:test@example.org\n",
+            "http://user:pass@example.com",
+            "https://example.com:65536",
             "https://user@example.com#section",
             "https://@example.com#section",
             "https://example.com#back\\slash",
             "https://#example.com",
             "ftp://example.com#section",
         ] {
-            assert!(!web_url(invalid), "{invalid}");
+            assert!(!outside_url(invalid), "{invalid}");
         }
     }
 
@@ -950,14 +987,14 @@ mod tests {
     }
 
     #[test]
-    fn t_label_42_exported_control_and_early_return_require_review() {
+    fn t_label_42_exported_control_and_early_return_are_withheld() {
         let link = "<a href={s.bookmark}>Bookmark</a>";
-        check_link_copy("s.bookmark=e.value;", link, true, LinkOutcome::Review);
+        check_link_copy("s.bookmark=e.value;", link, true, LinkOutcome::Withheld);
         check_link_copy(
             "if(s.flag) return; s.bookmark=e.value;",
             link,
             false,
-            LinkOutcome::Review,
+            LinkOutcome::Withheld,
         );
     }
 
@@ -979,7 +1016,7 @@ mod tests {
 
     enum LinkOutcome {
         Direct,
-        Review,
+        Withheld,
         NoWriter,
         MissingIntegrity,
     }
@@ -1008,6 +1045,8 @@ export const Links=pattern((s:PatternState<State>)=>({
  [UI]:<div>
  <input onInput={save(s)}/>
  <a href="https://example.org/">Site</a>
+ <a href="mailto:team@example.org">Email</a>
+ <a href="tel:+15550123">Call</a>
  DESTINATION
  <a href={s.composed}>Composed</a>
  <a href={s.selected}>Selected</a>
@@ -1056,12 +1095,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             window: Default::default(),
         };
         assert_eq!(verified.person_input(handler, FieldId(0)), !exported);
-        for (channel, untrusted) in [
-            ("person", 0),
-            ("connector", 1),
-            ("model", 1),
-            ("forwarded", 1),
-        ] {
+        for channel in ["person", "connector", "model", "forwarded"] {
             let mut world = client::materialize(
                 &policy,
                 &plan,
@@ -1106,9 +1140,9 @@ export const Links=pattern((s:PatternState<State>)=>({
             for &id in definition.state.values() {
                 args.push(eval.input(id, &mut labels).unwrap());
             }
-            let review = match outcome {
-                LinkOutcome::Direct => false,
-                LinkOutcome::Review => true,
+            let released = match outcome {
+                LinkOutcome::Direct => channel == "person",
+                LinkOutcome::Withheld => false,
                 LinkOutcome::NoWriter | LinkOutcome::MissingIntegrity => {
                     use commonfabric_core_exec::runtime::RunFault;
                     let run = eval
@@ -1137,7 +1171,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             let mut image =
                 view_image(&plan, &request, &eval, &display, &mut labels, true).unwrap();
             views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
-            views::release_links(&plan, &mut image, |_| unreachable!(), web_url);
+            views::release_links(&plan, &mut image, |_| unreachable!(), outside_url);
             let mut actual = vec![];
             for output in image.values() {
                 for row in &output.rows {
@@ -1149,13 +1183,65 @@ export const Links=pattern((s:PatternState<State>)=>({
                 }
             }
             actual.sort();
-            let mut expected = vec!["0https://example.org/".to_owned()];
-            expected.push(format!("{}{url}", untrusted.max(u8::from(review))));
-            expected.push(format!("1{url}"));
-            expected.extend(vec!["1https://x.test/secret".to_owned(); 2]);
+            let mut expected = vec![
+                "https://example.org/".to_owned(),
+                "mailto:team@example.org".to_owned(),
+                "tel:+15550123".to_owned(),
+                if released { url.clone() } else { String::new() },
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
             expected.sort();
             assert_eq!(actual, expected, "{channel}");
+            let mut projected = policy.clone();
+            projected.inputs.clear();
+            let bytes = link_bytes(
+                &Release {
+                    plan: &verified,
+                    session: &member,
+                    policy: &projected,
+                },
+                request.clone(),
+                image,
+            );
+            assert_eq!(contains(&bytes, &url), released, "{channel}");
+            assert!(!contains(&bytes, "https://x.test/secret"));
+            assert!(contains(&bytes, "mailto:team@example.org"));
+            assert!(contains(&bytes, "tel:+15550123"));
         }
+    }
+
+    fn link_bytes(
+        release: &Release<'_>,
+        subscription: BrowserSubscription,
+        image: views::Image,
+    ) -> Vec<u8> {
+        let first = client::First {
+            sequence: 1,
+            request_id: 1,
+            space_position: 1,
+            user_position: Some(1),
+            policy: release.policy.clone(),
+            session: release.session.clone(),
+            subscription,
+            rows: vec![],
+            plans: vec![client::PlanBytes {
+                hash: release.plan.hash(),
+                bytes: encode_executable(release.plan.executable()).unwrap(),
+            }],
+        };
+        let checked = release.first_views(&first, &[], &[], true, image).unwrap();
+        commonfabric_core_abi::encode_first(&checked).unwrap()
+    }
+
+    fn contains(bytes: &[u8], s: &str) -> bool {
+        let text = s
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>();
+        bytes.windows(s.len()).any(|w| w == s.as_bytes())
+            || bytes.windows(text.len()).any(|w| w == text)
     }
 
     #[test]
@@ -1226,13 +1312,26 @@ export const Links=pattern((s:PatternState<State>)=>({
         let shared = key(Scope::PerSpace, 2, 8);
         let target = key(Scope::PerSpace, 1, 9);
         let private = key(Scope::PerUser, 1, 10);
+        let direct = labels
+            .intern(Label {
+                integrity: vec![commonfabric_core_exec::runtime::direct_event(
+                    link_member(1).principal,
+                )],
+                ..Label::default()
+            })
+            .unwrap();
         let row = |key: &RowKey, values: &[(&str, &str)]| Row {
             existence: labels.public(),
             fields: values
                 .iter()
                 .map(|(name, value)| {
                     let id = FieldId(lock.fields[&key.relation.0].active[*name]);
-                    (id, Datum::new(V::Text((*value).into()), labels.public()))
+                    let label = if *name == "url" {
+                        direct.clone()
+                    } else {
+                        labels.public()
+                    };
+                    (id, Datum::new(V::Text((*value).into()), label))
                 })
                 .collect(),
         };
@@ -1291,7 +1390,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                     resolved.push(id);
                     Some(ADDRESS.to_owned())
                 },
-                web_url,
+                outside_url,
             );
             let withheld = |sink: SinkClass| {
                 plan.templates
@@ -1315,34 +1414,24 @@ export const Links=pattern((s:PatternState<State>)=>({
                     vec![]
                 }
             );
-            let first = client::First {
-                sequence: 1,
-                request_id: 1,
-                space_position: 1,
-                user_position: Some(1),
-                policy: policy.clone(),
-                session: member.clone(),
-                subscription: request,
-                rows: vec![],
-                plans: vec![client::PlanBytes {
-                    hash: verified.hash(),
-                    bytes: encode_executable(plan).unwrap(),
-                }],
-            };
-            let release = Release {
-                plan: &verified,
-                session: &member,
-                policy: &policy,
-            };
-            let checked = release.first_views(&first, &[], &[], true, image).unwrap();
-            commonfabric_core_abi::encode_first(&checked).unwrap()
+            link_bytes(
+                &Release {
+                    plan: &verified,
+                    session: &member,
+                    policy: &policy,
+                },
+                request,
+                image,
+            )
         };
         let reader = deliver(&world, 2, false);
         assert_eq!(reader, deliver(&other, 2, false));
         let restricted = deliver(&other, 2, true);
         let owner = deliver(&other, 1, false);
-        let contains = |bytes: &[u8], s: &str| bytes.windows(s.len()).any(|w| w == s.as_bytes());
-        for value in [SECRET, PERSONAL, ADDRESS] {
+        for bytes in [&owner, &reader, &restricted] {
+            assert!(!contains(bytes, SECRET));
+        }
+        for value in [PERSONAL, ADDRESS] {
             assert!(contains(&owner, value), "{value}");
             assert!(!contains(&reader, value), "{value}");
             assert!(!contains(&restricted, value), "{value}");

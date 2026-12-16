@@ -33,22 +33,39 @@ describe("Renderer", () => {
       renderer.registerTemplate(
         key(1),
         template(
-          element("a", [], [["href", { kind: "Hole", hole: 0 }]]),
-          [{ kind: "OutsideLink" }],
+          element("a", [{ kind: "Hole", hole: 1 }], [["href", {
+            kind: "Hole",
+            hole: 0,
+          }]]),
+          [{ kind: "OutsideLink" }, { kind: "Text" }],
         ),
       );
-      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      expect(renderer.apply([mount(1, 1), setHole(1, 1, "Visit")])).toEqual([]);
       for (
         const [url, allowed] of [
           ["https://example.com?email=a@b.com", true],
           ["https://example.com#section@1", true],
+          ["http://example.com", true],
+          ["mailto:team@example.org?subject=Hello%20there", true],
+          ["TEL:+15550123", true],
+          ["mailto:", false],
+          ["tel://invalid", false],
+          ["javascript:alert(1)", false],
+          ["data:text/plain,hi", false],
+          ["blob:https://example.com/id", false],
+          ["file:///bad", false],
+          ["cf://example.com", false],
+          ["not a URL", false],
+          ["https://", false],
+          ["http://user:pass@example.com", false],
           ["https://user@example.com", false],
           ["https://@example.com", false],
           ["https://example.com\\path", false],
         ] as const
       ) {
-        expect(renderer.apply([setHole(1, 0, "0" + url)])).toEqual([]);
+        expect(renderer.apply([setHole(1, 0, url)])).toEqual([]);
         expect(root.elements("a")).toHaveLength(allowed ? 1 : 0);
+        expect(root.textContent).toBe("Visit");
       }
     });
 

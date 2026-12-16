@@ -1863,6 +1863,70 @@ export const Page = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn t_label_42_branch_and_main_withhold_a_composed_url_from_browser_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {handler, pattern, type PatternState, type Default, UI} from '@commonfabric/pattern-language';
+type State = {query:Default<string,"orchid">; url:Default<string,"">};
+const search = handler<{},State>((_,s) => {s.url="https://search.test/?q="+s.query;});
+export const Page = pattern((s: PatternState<State>) => ({
+    search:search(s),
+    [UI]:<div><a href="tel:+15550123">Call</a><a href={s.url}>Search ({s.url.length})</a></div>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    let position = subscribe(&mut owner, target, 9).await.positions.space;
+    let fork = event(
+        target,
+        5,
+        SpaceVerbId::Branch,
+        one(position.to_le_bytes()),
+        None,
+    );
+    let frame = invoke(&mut owner, fork).await;
+    let Value::Bytes(id) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let branch = u64::from_le_bytes(id.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.[UI]"];
+    let request = ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap();
+    let search = ClientMessage::Event(unit_event(&mut owner, app, "search", 6).await);
+    for scope in [None, Some(branch)] {
+        let reply = exchange(&mut owner, search.encode_scoped(scope).unwrap()).await;
+        assert_eq!(
+            result(&FrameMessage::decode_batch(&reply).unwrap().0),
+            &Value::Unit
+        );
+        let mut browser = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let bytes = exchange(&mut browser, request.encode_scoped(scope).unwrap()).await;
+        let ServerMessage::First(first) = ServerMessage::decode(&bytes).unwrap() else {
+            panic!("Expected first on {scope:?}")
+        };
+        let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"tel:+15550123"));
+        let url = "https://search.test/?q=orchid";
+        assert_value(&first.rows, Value::Number((url.len() as f64).to_bits()));
+        assert!(!contains(url.as_bytes()));
+        assert!(!contains(
+            &url.encode_utf16()
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        ));
+    }
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn rootless_browser_event_updates_the_addressed_instance() {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
