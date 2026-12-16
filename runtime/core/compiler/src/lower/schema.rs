@@ -145,6 +145,19 @@ fn attribute_present(f: &Field) -> bool {
     f.attributes.iter().any(|(name, _)| name == "Presence")
 }
 
+// An optional writable input still binds its backing column. Only the
+// column can be absent. Its value is not another writable reference.
+fn writable_input(ty: &Ty) -> Option<&Ty> {
+    let inner = match ty {
+        Ty::Optional(t) => t.as_ref(),
+        other => other,
+    };
+    match inner {
+        Ty::Writable(t) => Some(t),
+        _ => None,
+    }
+}
+
 fn scope(f: &Field) -> std::result::Result<Scope, String> {
     let mut scope = None;
     for (n, _) in &f.attributes {
@@ -560,6 +573,20 @@ fn current_principal(kind: u32) -> PolicyAtom {
         }],
         guards: Default::default(),
         evidence: Default::default(),
+    }
+}
+
+// This policy depends only on the viewing principal, which is shared by a
+// mounted child and its parent. Other policies can depend on local inputs.
+pub(super) fn viewer_policy() -> PolicyDef {
+    PolicyDef {
+        confidentiality: Confidentiality {
+            clauses: [PolicyClause {
+                alternatives: [current_principal(atom_kind::USER)].into(),
+            }]
+            .into(),
+        },
+        ..empty_policy()
     }
 }
 
@@ -1147,7 +1174,9 @@ impl Lower<'_, '_> {
                     StorageClass::Column
                 };
                 let ty = self.scalar(match &f.ty {
-                    Ty::Writable(t) | Ty::Optional(t) => t,
+                    Ty::Optional(t) if row.collection.is_some() => t,
+                    Ty::Optional(t) => writable_input(&f.ty).unwrap_or(t),
+                    Ty::Writable(t) => t,
                     other => other,
                 })?;
                 if optional && !attribute_present(f) && attribute(f, "Default").is_some() {
@@ -1434,7 +1463,7 @@ impl Lower<'_, '_> {
                     self.state.insert(
                         name.clone(),
                         Slot {
-                            explicit_ref: matches!(row.fields[name].ty, Ty::Writable(_)),
+                            explicit_ref: writable_input(&row.fields[name].ty).is_some(),
                             input,
                             writable: Some(writable),
                             relation,

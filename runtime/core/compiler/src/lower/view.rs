@@ -1873,8 +1873,10 @@ impl<'a> Lower<'a, '_> {
             let pipeline = if name == "[UI]" || caller.is_some() {
                 None
             } else {
-                self.pipeline_output(&mut f, e, query)?
+                self.pipeline_output(&mut f, e, query, &path)?
             };
+            let window = pipeline.as_ref().and_then(|p| p.window.clone());
+            let untraced = pipeline.as_ref().is_some_and(|p| p.untraced);
             let mapped = pipeline.as_ref().is_some_and(|v| v.mapped);
             if name != "[UI]"
                 && pipeline.is_none()
@@ -1916,17 +1918,40 @@ impl<'a> Lower<'a, '_> {
                     Some(v) => v.value.clone(),
                     None => self.expr(&mut f, caller.unwrap_or(e))?,
                 };
-                let field = FieldId(id);
-                fields.insert(
-                    ExportFieldId(id),
-                    ExportField {
-                        name: export(&name),
-                        field,
-                        ty: field_type(value.ty),
-                    },
-                );
                 let trace = value.trace.clone();
-                projection.values.push((field, value));
+                // A record window orders the exported columns themselves.
+                // Keep their numeric positions in the source record layout.
+                if window.is_some()
+                    && self.names.contains_key(&value.ty)
+                    && let TypeDef::Record { fields: columns } =
+                        self.plan.types[value.ty.0 as usize].clone()
+                {
+                    for (index, column) in columns {
+                        let field = FieldId(index);
+                        let ty = self.read_type(&column);
+                        let name = &self.names[&value.ty][index as usize];
+                        fields.insert(
+                            ExportFieldId(index),
+                            ExportField {
+                                name: export(name),
+                                field,
+                                ty: self.projection_field(ty, false),
+                            },
+                        );
+                        projection.values.push((field, f.column(&value, index, ty)));
+                    }
+                } else {
+                    let field = FieldId(id);
+                    fields.insert(
+                        ExportFieldId(id),
+                        ExportField {
+                            name: export(&name),
+                            field,
+                            ty: field_type(value.ty),
+                        },
+                    );
+                    projection.values.push((field, value));
+                }
                 (trace, false)
             };
             let mut ceiling = vec![];
@@ -2213,8 +2238,17 @@ impl<'a> Lower<'a, '_> {
                     site,
                 }
             };
-            let node = NodeId(nodes.len() as u32);
+            let projection_node = NodeId(nodes.len() as u32);
             nodes.push(QueryNode { row_type, operator });
+            let mut node = projection_node;
+            if let Some(spec) = window {
+                let from = QueryEdge { node, row_type };
+                node = NodeId(nodes.len() as u32);
+                nodes.push(QueryNode {
+                    row_type,
+                    operator: Operator::Window { from, spec },
+                });
+            }
             let derived = if prefix == 0 && !indexed && scans.is_empty() {
                 self.plan.functions[function.0 as usize]
                     .result_label
@@ -2222,20 +2256,23 @@ impl<'a> Lower<'a, '_> {
             } else {
                 LabelExpr::Dynamic
             };
-            for &field in fields.keys() {
+            for index in projection_node.0..=node.0 {
+                let node = NodeId(index);
+                for &field in fields.keys() {
+                    self.plan.labels.insert(
+                        LabelTarget::OperatorColumn { query, node, field },
+                        derived.clone(),
+                    );
+                }
                 self.plan.labels.insert(
-                    LabelTarget::OperatorColumn { query, node, field },
-                    derived.clone(),
+                    LabelTarget::ElementOrder { query, node },
+                    LabelExpr::Dynamic,
+                );
+                self.plan.labels.insert(
+                    LabelTarget::ElementExistence { query, node },
+                    LabelExpr::Dynamic,
                 );
             }
-            self.plan.labels.insert(
-                LabelTarget::ElementOrder { query, node },
-                LabelExpr::Dynamic,
-            );
-            self.plan.labels.insert(
-                LabelTarget::ElementExistence { query, node },
-                LabelExpr::Dynamic,
-            );
             let origin = nodes
                 .iter()
                 .rposition(|node| matches!(node.operator, Operator::Union { .. }))
@@ -2248,7 +2285,7 @@ impl<'a> Lower<'a, '_> {
                     output: QueryEdge { node, row_type },
                     viewer_dependent: inputs.contains(&ViewInput::Viewer),
                     inputs: inputs.clone(),
-                    identity: if mapped {
+                    identity: if mapped && !untraced {
                         ElementIdentity::Input {
                             from: NodeId(origin as u32),
                         }

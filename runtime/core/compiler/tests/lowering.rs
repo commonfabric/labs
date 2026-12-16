@@ -642,6 +642,62 @@ export const Poll=pattern((s:PatternState<Ballot>)=>({vote:vote(s),total:s.total
 }
 
 #[test]
+fn exported_prefixes_keep_row_order_and_fuse_numeric_sort_keys() {
+    use commonfabric_core_ir::plan::{
+        Direction, Operator, OrderColumn, OrderKey, QueryArgument, QueryId,
+    };
+    let source = r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        interface Item {title:string; rank:number}
+        interface State {items:Item[]; shown:number; enabled:boolean}
+        export const Board=pattern((state:PatternState<State>)=>{
+            const cards=state.items.map(item=>({title:item.title,rank:item.rank}));
+            const best=state.enabled ? cards.toSorted((a,b)=>b.rank-a.rank).slice(0,state.shown) : [];
+            return {page:state.items.slice(0,50),best,first:state.items.toSorted((a,b)=>a.rank-b.rank).slice(0,10)};
+        });
+    "#;
+    let (compiled, plan) = accepted(&request(source));
+    for (name, direction) in [
+        ("page", None),
+        ("best", Some(Direction::Descending)),
+        ("first", Some(Direction::Ascending)),
+    ] {
+        let id = compiled.updated_lock.exports.active[&format!("output:entry#Board.{name}")];
+        let query = &plan.queries[&QueryId(id)];
+        let Operator::Window { spec, .. } = &query.nodes[query.output.node.0 as usize].operator
+        else {
+            panic!("missing window on {name}")
+        };
+        assert!(
+            !query
+                .nodes
+                .iter()
+                .any(|node| matches!(node.operator, Operator::Sort { .. }))
+        );
+        let mut order = Vec::new();
+        if let Some(direction) = direction {
+            order.push(OrderKey {
+                column: OrderColumn::Field {
+                    field: commonfabric_core_ir::plan::FieldId(0),
+                },
+                direction,
+            });
+        }
+        for column in [OrderColumn::InputOrder, OrderColumn::RowIdentity] {
+            order.push(OrderKey {
+                column,
+                direction: Direction::Ascending,
+            });
+        }
+        assert_eq!(spec.order, order);
+        assert_eq!(
+            matches!(spec.count, QueryArgument::Parameter { .. }),
+            name == "best"
+        );
+    }
+}
+
+#[test]
 fn sorted_window_keeps_both_rows_and_its_input_limit() {
     use commonfabric_core_ir::plan::{Operator, QueryArgument, WindowAnchor};
     let src=LIST.replace("type State={items","type State={limit:number;items")
@@ -4547,4 +4603,38 @@ fn t_lang_28_pointer_can_join_a_stored_item_by_reference() {
         }));
     "#,
     ));
+}
+
+#[test]
+fn sorted_tuple_window_falls_back_to_sort_and_verifies() {
+    let (_, plan) = accepted(&request(
+        r#"
+        import {pattern,type Default,type PatternState} from '@commonfabric/pattern-language';
+        interface Item { score:number; label:string }
+        export const App = pattern((s:PatternState<{ items:Default<Item[],[]> }>) => ({
+          top: s.items
+            .map((item): [number, string] => [item.score, item.label])
+            .toSorted((a, b) => b[0] - a[0])
+            .slice(0, 5),
+        }));
+    "#,
+    ));
+    commonfabric_core_verify::verify_plan(&plan).unwrap();
+}
+
+#[test]
+fn windowed_record_with_optional_blob_preserves_export_field_type() {
+    let (_, plan) = accepted(&request(
+        r#"
+        import {pattern,type BlobRef,type Default,type PatternState} from '@commonfabric/pattern-language';
+        interface Item { score:number; file?:BlobRef }
+        export const App = pattern((s:PatternState<{ items:Default<Item[],[]> }>) => ({
+          top: s.items
+            .map((item) => ({ score: item.score, file: item.file }))
+            .toSorted((a, b) => b.score - a.score)
+            .slice(0, 5),
+        }));
+    "#,
+    ));
+    commonfabric_core_verify::verify_plan(&plan).unwrap();
 }

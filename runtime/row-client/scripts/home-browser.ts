@@ -26,7 +26,7 @@ const rows: SeedRow[] = [
     fields: { owner: { context: "principal" }, defaultAppUrl: "" },
   },
   {
-    relation: "directory.items",
+    relation: "items",
     id: "item",
     private: true,
     fields: { title: favorite, summary },

@@ -41,7 +41,7 @@ feature. Refused sources emit no plan to verify.
 | pieces.tsx        | V, five plans                                                                |
 | main.tsx          | V, nine plans, 90 flow sites, three MemberViews and one SendMember           |
 | portable.tsx      | V, three plans                                                               |
-| Unmodified survey | 65:5 unresolved intersection requires records or rows                        |
+| Unmodified survey | V, three plans                                                               |
 
 Each pair below is the resolved `member_view` view ID and `member_verb` handler
 ID. All nine pairs resolve, including the adapter in `pieces.tsx` that only
