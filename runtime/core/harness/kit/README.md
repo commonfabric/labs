@@ -6,19 +6,25 @@ HTEST-8 to HTEST-16). It runs a harness as a separate process against a scripted
 model gateway and the kit's own tool endpoint, and checks what the harness sent
 and reported. It links `harness-records` and no other crate of the harness.
 
-Of the four things HTEST-8 has the kit observe, it observes two today: the
-requests the scripted gateway and the tool endpoint received, and the export.
-The rows of the engine's server arrive with H.7, which builds the Fabric
-provider, and the requests of the browser host arrive with H.11, which builds
-that host. Until then the scenario format has no expectation about a row or
-about the browser host, and a scenario that states a `rows` fixture is reported
-as `unsupported` for every driver, never as passed.
+The kit records gateway, tool endpoint and browser host requests and reads the
+export. A scenario with a `rows` fixture is reported as `unsupported`.
+
+**Tier 1 holds the browsing scenarios** (H.11, T-TOOL-11, T-AGENT-7 and
+T-AGENT-10). They are Rust integration tests in
+[`harness-binary`](../cf-harness/tests/browsing.rs) and
+[`harness-browsing`](../browsing/tests/browsing.rs). The binary tests drive the
+control protocol and audit the exports. The scripted host uses a loopback socket
+and a reserved `.test` origin. It records operations by connection, can return
+page data or hold a reply until disconnect, and needs no browser, website, model
+service or sandbox. The [host protocol](../browsing/README.md) also serves
+deployments that supply a real browser.
 
 | Part                               | File                             |
 | ---------------------------------- | -------------------------------- |
 | Scripted gateway (HTEST-9)         | `src/gateway.rs`                 |
 | The three wire formats of AGENT-21 | `src/wire.rs`                    |
 | Tool endpoint (TOOL-40)            | `src/endpoint.rs`                |
+| Browser host (TOOL-35)             | `src/browser.rs`                 |
 | Scenario format and parser         | `src/scenario.rs`                |
 | Expectations                       | `src/expect.rs`                  |
 | Driver interface                   | `src/driver.rs`                  |

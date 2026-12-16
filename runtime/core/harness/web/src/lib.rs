@@ -23,6 +23,12 @@ use std::{
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
+/// Resolves an absolute DNS name for a host that pins the returned socket.
+/// Refuses the entire set if any answer is private or on a local interface.
+pub async fn public_address(host: &str, port: u16) -> Option<std::net::SocketAddr> {
+    network::checked(&network::Internet, host, port).await.ok()
+}
+
 const MAX_BYTES: usize = 1_000_000;
 const MAX_MS: u64 = 60_000;
 const REDIRECTS: usize = 5;

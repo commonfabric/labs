@@ -58,22 +58,6 @@
     "rest": "That one sync serves every session that waits for it, which is a figure (T-HTEST-4). The sweep checks the rest in every scenario."
   },
   {
-    "id": "AH-CFC-4",
-    "package": "H.11",
-    "tests": [
-      "T-AGENT-7"
-    ],
-    "rest": "What a browser observes. Skill text is checked in harness-binary/tests/providers.rs."
-  },
-  {
-    "id": "AH-CFC-13",
-    "package": "H.11",
-    "tests": [
-      "T-AGENT-10"
-    ],
-    "rest": "What a child observes in a browser."
-  },
-  {
     "id": "AH-CFC-15",
     "package": "H.15",
     "tests": [
@@ -103,41 +87,6 @@
     "package": "H.4",
     "tests": [
       "T-HTEST-6"
-    ]
-  },
-  {
-    "id": "TOOL-29",
-    "package": "H.11",
-    "tests": [
-      "T-TOOL-11"
-    ]
-  },
-  {
-    "id": "TOOL-35",
-    "package": "H.11",
-    "tests": [
-      "T-TOOL-11"
-    ]
-  },
-  {
-    "id": "TOOL-36",
-    "package": "H.11",
-    "tests": [
-      "T-TOOL-11"
-    ]
-  },
-  {
-    "id": "TOOL-37",
-    "package": "H.11",
-    "tests": [
-      "T-TOOL-11"
-    ]
-  },
-  {
-    "id": "TOOL-38",
-    "package": "H.11",
-    "tests": [
-      "T-TOOL-11"
     ]
   }
 ]
