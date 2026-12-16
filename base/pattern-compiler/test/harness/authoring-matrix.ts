@@ -479,6 +479,28 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
       },
     ),
   },
+  {
+    exports: "Opened RowRef TITLE open",
+    test: admitted(
+      `
+      import { open, TITLE, type Opened, type RowRef } from "@commonfabric/pattern-language";
+      export function probe(room: RowRef & { title: string }) {
+        const opened: Opened<RowRef & { title: string }> = open(room);
+        const page = { [TITLE]: opened.title };
+        return page[TITLE];
+      }
+      `,
+      "Rooms",
+      {
+        probes: [{
+          name: "probe",
+          inputs: () => ({
+            args: [{ title: "Rooms" }],
+          }),
+        }],
+      },
+    ),
+  },
 ];
 
 /** Declarations that need host support or a separate fixture context. */
