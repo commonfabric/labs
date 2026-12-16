@@ -3,6 +3,7 @@
 
 use std::{
     collections::BTreeMap,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -41,17 +42,20 @@ impl Destinations for LabeledDestinations {
 }
 
 /// Makes the provider of a profile's entry.
-pub(crate) struct ConfiguredProviders(pub(crate) std::path::PathBuf);
+pub(crate) struct ConfiguredProviders {
+    pub(crate) home: PathBuf,
+    pub(crate) work_root: PathBuf,
+}
 
 impl Providers for ConfiguredProviders {
     fn validate(&self, entry: &ProviderEntry) -> Result<(), Fault> {
         if matches!(&entry.source, ProviderSource::BuiltIn { provider, .. } if provider == "sandbox")
         {
-            harness_sandbox::Sandbox::new(entry, &self.0)?;
+            harness_sandbox::Sandbox::new(entry, &self.work_root)?;
         }
         if matches!(&entry.source, ProviderSource::BuiltIn { provider, .. } if provider == "knowledge")
         {
-            Knowledge::new(entry)?;
+            Knowledge::new(entry, &self.home, &self.work_root)?;
         }
         Ok(())
     }
@@ -61,21 +65,22 @@ impl Providers for ConfiguredProviders {
         parent: &SnapshotProfile,
         child: &SnapshotProfile,
     ) -> Result<(), Fault> {
-        harness_sandbox::Sandbox::validate_child(parent, child)
+        let hidden = harness_sandbox::Sandbox::validate_child(parent, child)?;
+        Knowledge::validate_child(child, &hidden)
     }
 
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
         match &entry.source {
             ProviderSource::ToolEndpoint(_) => Ok(Arc::new(ExternalTools::new(entry)?)),
-            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => {
-                Ok(Arc::new(harness_sandbox::Sandbox::new(entry, &self.0)?))
-            }
+            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => Ok(Arc::new(
+                harness_sandbox::Sandbox::new(entry, &self.work_root)?,
+            )),
             ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
                 Ok(Arc::new(Fabric::new(settings)?))
             }
-            ProviderSource::BuiltIn { provider, .. } if provider == "knowledge" => {
-                Ok(Arc::new(Knowledge::new(entry)?))
-            }
+            ProviderSource::BuiltIn { provider, .. } if provider == "knowledge" => Ok(Arc::new(
+                Knowledge::new(entry, &self.home, &self.work_root)?,
+            )),
             ProviderSource::BuiltIn { provider, .. } => {
                 let shown: String = provider.chars().take(80).collect();
                 Err(Fault {

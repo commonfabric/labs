@@ -1,7 +1,12 @@
 //! One POST per index call. The signature covers the service, exact body,
 //! operation and call identifier. Redirects and retries are never followed.
 
-use std::{fs::File, io::Read, net::Ipv4Addr, path::Path, sync::Arc};
+use std::{
+    io::Read,
+    net::{IpAddr, SocketAddr},
+    path::Path,
+    sync::Arc,
+};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use commonfabric_core_identity::SigningKey;
@@ -10,17 +15,16 @@ use harness_records::*;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Request, Uri, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use rustix::fs::{Mode, OFlags, open};
 use serde::Deserialize;
 use serde_json::json;
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
+    net::{TcpStream, lookup_host},
 };
 use tokio_rustls::{
     TlsConnector,
-    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+    rustls::{ClientConfig, RootCertStore, client::Resumption, pki_types::ServerName},
 };
 use zeroize::Zeroizing;
 
@@ -28,32 +32,87 @@ use super::{FEEDBACK, PATTERN, RESULTS, SEARCH, SOURCE, VIEW_BYTES, config, succ
 
 const RESPONSE_BYTES: usize = 256 * 1024;
 
-/// Only a literal loopback address may use cleartext transport.
-pub(super) fn endpoint(text: &str) -> Result<Uri, Fault> {
-    let invalid = || config("Expected an HTTPS index URL or HTTP on IPv4 loopback.");
-    let uri: Uri = text.parse().map_err(|_| invalid())?;
-    let authority = uri.authority().ok_or_else(invalid)?;
-    let host = authority.host();
-    if text.contains(['#', '\\'])
-        || uri.query().is_some()
-        || authority.as_str().contains('@')
-        || host.is_empty()
-        || host.starts_with('[')
-        || (authority.as_str() != host && !matches!(authority.port_u16(), Some(1..)))
-        || !(uri.scheme_str() == Some("https")
-            || (uri.scheme_str() == Some("http")
-                && host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback())))
+pub(super) struct Endpoint {
+    pub(super) url: Uri,
+    open_internet: bool,
+}
+
+/// Only an explicitly configured tool endpoint may use HTTP on loopback.
+pub(super) fn endpoint(text: &str, destination: Option<&Destination>) -> Result<Endpoint, Fault> {
+    let invalid = || config("Expected an HTTPS index URL or a loopback HTTP tool endpoint.");
+    let open_internet = match destination {
+        Some(Destination::OpenInternet {}) => true,
+        Some(Destination::ToolEndpoint {}) => false,
+        _ => {
+            return Err(config(
+                "The index requires a tool endpoint or internet destination.",
+            ));
+        }
+    };
+    let url: Uri = text.parse().map_err(|_| invalid())?;
+    let host = url.host().ok_or_else(invalid)?;
+    if !commonfabric_core_kernel::valid_fetch_url(text) || url.query().is_some() {
+        return Err(invalid());
+    }
+    if url.scheme_str() == Some("http") && (open_internet || !matches!(host, "127.0.0.1" | "[::1]"))
     {
         return Err(invalid());
     }
-    Ok(uri)
+    if open_internet
+        && (host
+            .rsplit('.')
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("localhost"))
+            || host.parse::<IpAddr>().is_ok_and(|ip| !public(ip)))
+    {
+        return Err(invalid());
+    }
+    Ok(Endpoint { url, open_internet })
+}
+
+/// Allows public unicast addresses only. The IPv6 range also excludes
+/// transition mechanisms, including IPv4-mapped addresses.
+fn public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                // Azure's platform virtual address.
+                || ip.octets() == [168, 63, 129, 16]
+                || matches!(
+                    ip.octets(),
+                    [0 | 224.., ..]
+                        | [100, 64..=127, ..]
+                        | [192, 0, 0, _]
+                        | [192, 88, 99, _]
+                        | [198, 18 | 19, ..]
+                ))
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            (0x2000..=0x3fff).contains(&a)
+                && !matches!(
+                    (a, b),
+                    (0x2001, 0..=0x1ff | 0xdb8) | (0x2002, _) | (0x3fff, 0..=0xfff)
+                )
+        }
+    }
+}
+
+/// Rejects a mixed answer before any connection attempt.
+fn checked_address(addresses: &[SocketAddr], open_internet: bool) -> Result<SocketAddr, Class> {
+    if open_internet && addresses.iter().any(|addr| !public(addr.ip())) {
+        return Err(Class::authority());
+    }
+    addresses.first().copied().ok_or_else(Class::fault)
 }
 
 /// Accepts the agent seed in the same raw or hex form as Fabric.
 fn signer(path: &Path) -> Option<SigningKey> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(67));
-    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-    let file = File::from(open(path, flags, Mode::empty()).ok()?);
+    let file = super::corpus::identity_file(path).ok()?;
     if !file.metadata().ok()?.is_file() {
         return None;
     }
@@ -69,6 +128,8 @@ fn signer(path: &Path) -> Option<SigningKey> {
 
 pub(super) struct Index {
     url: Uri,
+    open_internet: bool,
+    tls: Option<TlsConnector>,
     key: SigningKey,
     prefix: String,
 }
@@ -77,40 +138,69 @@ pub(super) trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
 impl Index {
-    pub(super) fn open(url: &str, identity: &Path) -> Result<Self, Fault> {
-        let url = endpoint(url)?;
+    pub(super) fn open(endpoint: &Endpoint, identity: &Path) -> Result<Self, Fault> {
+        let url = endpoint.url.clone();
         let key = signer(identity).ok_or_else(|| config("Cannot read the agent signing key."))?;
         let prefix = format!(
             "pattern:{}:",
             Digest::of(format!("{}\n{}", url, key.did()).as_bytes()).as_str()
         );
-        Ok(Self { url, key, prefix })
+        let tls = (url.scheme_str() == Some("https"))
+            .then(Self::connector)
+            .transpose()?;
+        Ok(Self {
+            url,
+            open_internet: endpoint.open_internet,
+            tls,
+            key,
+            prefix,
+        })
     }
 
     #[expect(deprecated, reason = "The workspace uses the ring TLS provider.")]
-    pub(super) async fn connect(&self) -> Result<Box<dyn Stream>, Class> {
-        let host = self.url.host().unwrap();
-        let tls = self.url.scheme_str() == Some("https");
-        let port = self.url.port_u16().unwrap_or(if tls { 443 } else { 80 });
-        let tcp = TcpStream::connect((host, port))
-            .await
-            .map_err(|_| Class::fault())?;
-        if !tls {
-            return Ok(Box::new(tcp));
-        }
+    fn connector() -> Result<TlsConnector, Fault> {
         let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let config = ClientConfig::builder_with_provider(Arc::new(
+        let mut client = ClientConfig::builder_with_provider(Arc::new(
             tokio_rustls::rustls::crypto::ring::default_provider(),
         ))
         .with_safe_default_protocol_versions()
-        .map_err(|_| Class::fault())?
+        .map_err(|_| config("Cannot configure index TLS."))?
         .with_root_certificates(roots)
         .with_no_client_auth();
-        let name = ServerName::try_from(host.to_owned()).map_err(|_| Class::configuration())?;
-        let stream = TlsConnector::from(Arc::new(config))
-            .connect(name, tcp)
+        client.resumption = Resumption::disabled();
+        Ok(TlsConnector::from(Arc::new(client)))
+    }
+
+    pub(super) async fn connect(&self) -> Result<Box<dyn Stream>, Class> {
+        let host = self.url.host().unwrap().trim_matches(['[', ']']);
+        let port = self
+            .url
+            .port_u16()
+            .unwrap_or(if self.tls.is_some() { 443 } else { 80 });
+        let addresses = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => {
+                // An absolute name avoids the resolver's local search suffixes.
+                let name = if self.open_internet {
+                    format!("{host}.")
+                } else {
+                    host.to_owned()
+                };
+                lookup_host((name.as_str(), port))
+                    .await
+                    .map_err(|_| Class::fault())?
+                    .collect()
+            }
+        };
+        let address = checked_address(&addresses, self.open_internet)?;
+        let tcp = TcpStream::connect(address)
             .await
             .map_err(|_| Class::fault())?;
+        let Some(tls) = &self.tls else {
+            return Ok(Box::new(tcp));
+        };
+        let name = ServerName::try_from(host.to_owned()).map_err(|_| Class::configuration())?;
+        let stream = tls.connect(name, tcp).await.map_err(|_| Class::fault())?;
         Ok(Box::new(stream))
     }
 
@@ -263,15 +353,92 @@ mod tests {
             "https://example.org/index?key=k",
             "https://example.org/index#fragment",
             "http://127.0.0.1:0/index",
+            "http://[::1]extra:80/index",
+            "http://[::2]:80/index",
         ] {
-            assert!(endpoint(url).is_err(), "{url}");
+            assert!(
+                endpoint(url, Some(&Destination::ToolEndpoint {})).is_err(),
+                "{url}"
+            );
         }
+    }
+
+    #[test]
+    fn endpoints_require_ingest_hostnames() {
+        for url in [
+            "https://foo_bar/index",
+            "https://example.org./index",
+            "https://-bad/index",
+        ] {
+            assert!(
+                endpoint(url, Some(&Destination::ToolEndpoint {})).is_err(),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_nonpublic_dns_answer_blocks_the_whole_dial() {
+        let first = "8.8.8.8:443".parse().unwrap();
+        let other = "[2606:4700:4700::1111]:443".parse().unwrap();
+        assert_eq!(checked_address(&[first, other], true), Ok(first));
+        assert!(checked_address(&[], true).is_err());
+        for ip in [
+            "0.0.0.0",
+            "10.1.2.3",
+            "100.64.0.1",
+            "127.0.0.1",
+            "169.254.169.254",
+            "168.63.129.16",
+            "172.16.0.1",
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "192.168.0.1",
+            "198.18.0.1",
+            "198.51.100.1",
+            "203.0.113.1",
+            "224.0.0.1",
+            "240.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:10.0.0.1",
+            "2001:db8::1",
+            "2002::1",
+            "3fff::1",
+        ] {
+            let address = SocketAddr::new(ip.parse().unwrap(), 443);
+            assert_eq!(
+                checked_address(&[first, address], true),
+                Err(Class::authority()),
+                "{ip}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_signing_key_cannot_be_reached_through_links() {
+        use std::{fs, os::unix::fs::symlink};
+        let dir = harness_kit::temp::TempDir::new("signer").unwrap();
+        let key = dir.path().join("key");
+        fs::write(&key, [7; 32]).unwrap();
+        symlink(&key, dir.path().join("link")).unwrap();
+        symlink(dir.path(), dir.path().join("alias")).unwrap();
+        assert!(signer(&key).is_some());
+        assert!(signer(&dir.path().join("link")).is_none());
+        assert!(signer(&dir.path().join("alias/key")).is_none());
     }
 
     #[test]
     fn source_that_exceeds_the_view_bound_after_json_escaping_is_refused() {
         let index = Index {
-            url: endpoint("https://example.org/index").unwrap(),
+            url: "https://example.org/index".parse().unwrap(),
+            open_internet: true,
+            tls: Some(Index::connector().unwrap()),
             key: SigningKey::from_seed(&[9; 32]),
             prefix: "example".into(),
         };

@@ -260,18 +260,31 @@ child's own request and tool limits. The searches make no model calls.
 ```
 
 Each entry may stand alone. Set its default confidentiality to cover all the
-content it can return. Documentation roots must be absolute directories with no
-symbolic links or parent traversal. Search returns up to ten quoted passages
-from UTF-8 `.md`, `.mdx` and `.txt` files of at most 1 MiB each. The first
-component of each result path numbers the root from one.
+content it can return and leave its default integrity empty.
+
+Documentation roots and the index identity must be absolute paths without
+symbolic links or parent traversal. A documentation root cannot be at or below
+the harness home or work root. Search skips those directories inside a broader
+root. A child's roots must also be disjoint from every host path hidden by a
+parent sandbox.
+
+Search returns up to ten quoted passages from UTF-8 `.md`, `.mdx` and `.txt`
+files of at most 1 MiB each. The first component of each result path numbers the
+root from one.
 
 The index uses the agent's 32-byte seed file (raw or hex) outside the corpus.
-Configure the destination's label in the harness home. Source and feedback take
-a pattern handle from a search. To allow `record_pattern_feedback`, an external
-effect, add it to the index entry's tools and name the mediator that bounds the
-change. The [kit index](../kit/src/pattern_index.rs) verifies the signature over
-the endpoint and request bytes. The index call takes at most 15 seconds and
-accepts at most 256 KiB, with a 64 KiB model view.
+Configure the destination's label in the harness home. Use HTTPS with a DNS
+hostname or IPv4 address. An `open-internet` index requires every resolved
+address to be public. A `tool-endpoint` index also allows HTTP on `127.0.0.1`
+and `[::1]`. The index client refuses redirects.
+
+Source and feedback take a pattern handle from a search. To allow
+`record_pattern_feedback`, an external effect, add it to the index entry's tools
+and name the mediator that bounds the change.
+
+The [kit index](../kit/src/pattern_index.rs) verifies the signature over the
+endpoint and request bytes. The index call takes at most 15 seconds and accepts
+at most 256 KiB, with a 64 KiB model view.
 
 ## Sandbox
 

@@ -863,6 +863,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "commonfabric-core-identity",
+ "commonfabric-core-kernel",
  "harness-kit",
  "harness-loop",
  "harness-records",

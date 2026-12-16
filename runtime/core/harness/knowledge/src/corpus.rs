@@ -2,7 +2,8 @@
 //! opens one component relative to its parent and refuses symbolic links.
 
 use std::{
-    fs::File,
+    collections::BTreeSet,
+    fs::{self, File, Metadata},
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Component, Path, PathBuf},
@@ -23,13 +24,7 @@ const MAX_FILE: u64 = 1024 * 1024;
 const MAX_PASSAGE: usize = 512;
 
 pub(super) fn validate(roots: &[PathBuf]) -> Result<(), Fault> {
-    if !(1..=32).contains(&roots.len())
-        || roots.iter().any(|path| {
-            !path.is_absolute()
-                || path.parent().is_none()
-                || path.components().any(|c| c == Component::ParentDir)
-        })
-    {
+    if !(1..=32).contains(&roots.len()) || roots.iter().any(|path| !super::absolute_path(path)) {
         return Err(config(
             "Expected 1 to 32 absolute documentation directories without parent traversal.",
         ));
@@ -41,19 +36,71 @@ fn flags() -> OFlags {
     OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK
 }
 
-fn directory(path: &Path) -> io::Result<File> {
-    let flags = flags() | OFlags::DIRECTORY;
-    let mut dir = open("/", flags, Mode::empty())?;
-    for component in path.components() {
-        if let Component::Normal(name) = component {
-            dir = openat(dir, name, flags, Mode::empty())?;
+type Identity = (u64, u64);
+
+fn identity(meta: &Metadata) -> Identity {
+    (meta.dev(), meta.ino())
+}
+
+/// Compares both directions by directory identity. A mask may name an absent
+/// file, in which case its existing ancestors still protect the future file.
+pub(super) fn disjoint(roots: &[PathBuf], hidden: &[PathBuf]) -> Result<(), Fault> {
+    validate(roots)?;
+    let exposed = || config("Child documentation overlaps a path hidden by its parent.");
+    let mut masks = BTreeSet::new();
+    let mut ancestors = BTreeSet::new();
+    for path in hidden {
+        for ancestor in path.ancestors() {
+            match fs::metadata(ancestor) {
+                Ok(meta) => {
+                    ancestors.insert(identity(&meta));
+                    if ancestor == path {
+                        masks.insert(identity(&meta));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => return Err(exposed()),
+            }
         }
     }
-    Ok(dir.into())
+    for path in roots {
+        let dir = directory(path, &masks).map_err(|_| exposed())?;
+        if ancestors.contains(&identity(&dir.metadata().map_err(|_| exposed())?)) {
+            return Err(exposed());
+        }
+    }
+    Ok(())
+}
+
+/// Checks the handle at each step, including the filesystem root, before
+/// using it to open another component.
+fn directory(path: &Path, excluded: &BTreeSet<Identity>) -> io::Result<File> {
+    let flags = flags() | OFlags::DIRECTORY;
+    let mut dir = File::from(open("/", flags, Mode::empty())?);
+    for component in path.components() {
+        match component {
+            Component::RootDir => (),
+            Component::Normal(name) => dir = openat(&dir, name, flags, Mode::empty())?.into(),
+            _ => return Err(io::ErrorKind::InvalidInput.into()),
+        }
+        if excluded.contains(&identity(&dir.metadata()?)) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    Ok(dir)
+}
+
+/// Opens the signing key through the same no-follow walk as a corpus root.
+pub(super) fn identity_file(path: &Path) -> io::Result<File> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let dir = directory(parent, &BTreeSet::new())?;
+    Ok(openat(dir, name, flags() | OFlags::NOCTTY, Mode::empty())?.into())
 }
 
 pub(super) struct Corpus {
     roots: Arc<Vec<File>>,
+    excluded: Arc<BTreeSet<Identity>>,
     label: Label,
 }
 
@@ -67,16 +114,30 @@ impl Drop for Stop {
 }
 
 impl Corpus {
-    pub(super) fn open(paths: &[PathBuf], label: Label) -> Result<Self, Fault> {
+    pub(super) fn open(
+        paths: &[PathBuf],
+        label: Label,
+        private: &[PathBuf],
+    ) -> Result<Self, Fault> {
+        let mut excluded = BTreeSet::new();
+        for path in private {
+            let meta = fs::metadata(path)
+                .map_err(|_| config("Cannot identify a private harness directory."))?;
+            if !meta.is_dir() {
+                return Err(config("Expected a private harness directory."));
+            }
+            excluded.insert(identity(&meta));
+        }
         let roots = paths
             .iter()
-            .map(|p| directory(p))
+            .map(|p| directory(p, &excluded))
             .collect::<io::Result<_>>()
             .map_err(|_| {
-                config("Cannot open a documentation directory without following links.")
+                config("Documentation must be accessible without crossing a link or a private harness directory.")
             })?;
         Ok(Self {
             roots: Arc::new(roots),
+            excluded: Arc::new(excluded),
             label,
         })
     }
@@ -86,6 +147,7 @@ impl Corpus {
         let stop = Stop(Canceled::new());
         let mut search = Search {
             canceled: stop.0.clone(),
+            excluded: self.excluded.clone(),
             phrase: query.trim().to_ascii_lowercase(),
             entries: MAX_ENTRIES,
             bytes: MAX_BYTES,
@@ -110,6 +172,7 @@ impl Corpus {
 }
 
 struct Search {
+    excluded: Arc<BTreeSet<Identity>>,
     canceled: Canceled,
     phrase: String,
     entries: usize,
@@ -148,7 +211,11 @@ impl Search {
             }
             // Skip devices, pipes and unrelated files before opening.
             // Recheck the opened handle in case the entry changed.
-            let stat = statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?;
+            let stat = match statat(dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(stat) => stat,
+                Err(rustix::io::Errno::NOENT) => continue,
+                Err(e) => return Err(e.into()),
+            };
             let options = match FileType::from_raw_mode(stat.st_mode) {
                 FileType::Directory if depth < MAX_DEPTH => flags() | OFlags::DIRECTORY,
                 FileType::RegularFile
@@ -169,7 +236,9 @@ impl Search {
             let file = File::from(fd);
             let meta = file.metadata()?;
             if options.contains(OFlags::DIRECTORY) {
-                self.walk(&file, &path, depth + 1)?;
+                if !self.excluded.contains(&identity(&meta)) {
+                    self.walk(&file, &path, depth + 1)?;
+                }
             } else if meta.is_file() && meta.nlink() == 1 && meta.len() <= MAX_FILE {
                 self.read(file, &path)?;
             }
@@ -223,8 +292,8 @@ mod tests {
         let link = dir.path().join("alias");
         fs::create_dir(dir.path().join("manual")).unwrap();
         symlink(dir.path(), &link).unwrap();
-        assert!(directory(&link).is_err());
-        assert!(directory(&link.join("manual")).is_err());
+        assert!(directory(&link, &BTreeSet::new()).is_err());
+        assert!(directory(&link.join("manual"), &BTreeSet::new()).is_err());
     }
 
     #[tokio::test]
@@ -232,7 +301,7 @@ mod tests {
         let dir = TempDir::new("pinned").unwrap();
         let path = dir.path().join("docs");
         fs::create_dir(&path).unwrap();
-        let docs = Corpus::open(std::slice::from_ref(&path), Label::default()).unwrap();
+        let docs = Corpus::open(std::slice::from_ref(&path), Label::default(), &[]).unwrap();
         fs::write(path.join("a.md"), "rye".repeat(400_000)).unwrap();
         fs::write(
             path.join("b.txt"),

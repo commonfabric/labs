@@ -6,7 +6,11 @@
 
 mod support;
 
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::{
+    fs,
+    os::unix::fs::{DirBuilderExt, symlink},
+    path::Path,
+};
 
 use commonfabric_core_identity::SigningKey;
 use harness_kit::{
@@ -101,6 +105,122 @@ fn output(request: &RequestView, name: &str) -> Value {
 
 fn search() -> Value {
     calls("search_patterns", json!({"query":"bread"}))
+}
+
+#[test]
+fn documentation_roots_cannot_start_in_the_home_or_a_separate_store() {
+    let world = World::new(vec![], json!({}));
+    let home = world.place.home();
+    let work = home.parent().unwrap().join("records");
+    world.configure(&json!({"work_root":work}));
+    for private in [home, &work] {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(private.join("notes"))
+            .unwrap();
+        let alias = private.with_file_name(private.file_name().unwrap().to_ascii_uppercase());
+        for root in [
+            private.to_owned(),
+            private.join("notes"),
+            alias.clone(),
+            alias.join("notes"),
+        ] {
+            if root.is_dir() {
+                let mut profile = world.profile.clone();
+                profile.providers = vec![serde_json::from_value(docs(&root)).unwrap()];
+                world.write_named(&[("main", &profile)]);
+                let mut serving = world.serve();
+                let result = serving.client.open(None);
+                assert!(serving.end().success());
+                let error = result.unwrap_err();
+                assert_eq!(error.class.as_str(), "configuration", "{}", root.display());
+                assert_eq!(error.field.as_deref(), Some("providers.0"));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_broad_search_skips_the_home_and_a_separate_store() {
+    let world = World::new(
+        vec![
+            calls("search_docs", json!({"query":"bread"})),
+            says("Done."),
+        ],
+        json!({}),
+    );
+    let home = world.place.home();
+    let root = home.parent().unwrap();
+    let work = root.join("records");
+    world.configure(&json!({"work_root":work}));
+    let mut profile = world.profile.clone();
+    profile.providers = vec![serde_json::from_value(docs(root)).unwrap()];
+    world.write_named(&[("main", &profile)]);
+    fs::write(root.join("public.md"), "Bread for everyone").unwrap();
+    fs::write(home.join("private.md"), "Bread in the home").unwrap();
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let id = client.open(None).unwrap().session;
+    fs::write(work.join("private.txt"), "Bread in the store").unwrap();
+    client.say(&id, "Find bread.").unwrap();
+    client.after_runs(&id, 1);
+    let seen = requests(&world, 2);
+    assert_eq!(
+        output(&seen[1], "search_docs"),
+        json!({"passages":[
+            {"document":"1/public.md","line":1,"quoted":"Bread for everyone"}
+        ]})
+    );
+}
+
+#[test]
+fn a_childs_documentation_must_be_disjoint_from_parent_sandbox_masks() {
+    let world = World::new(
+        vec![],
+        json!({"providers":[{
+            "name":"sandbox", "trust":"mediator", "required":true, "tools":["bash"],
+            "source":{"built_in":{"provider":"sandbox","settings":{
+                "runtime":"runsc","hidden":["/workspace/docs/private", "/workspace/future/file.txt"]
+            }}}
+        }]}),
+    );
+    let mut parent = world.profile.clone();
+    parent.child_profiles.push("research".into());
+    parent.loop_tools.push(harness_records::LoopTool::Delegate);
+    let root = Path::new(&parent.mounts[0].source);
+    fs::create_dir_all(root.join("docs/private/notes")).unwrap();
+    fs::create_dir(root.join("future")).unwrap();
+    fs::create_dir(root.join("public")).unwrap();
+    let mut child = world.profile.clone();
+    child.mounts.clear();
+    for dir in [
+        "docs/private",
+        "docs/private/notes",
+        "docs",
+        "docs/PRIVATE",
+        "future",
+        "public",
+    ] {
+        let path = root.join(dir);
+        if !path.is_dir() {
+            continue;
+        }
+        child.providers = vec![serde_json::from_value(docs(&path)).unwrap()];
+        world.write_named(&[("main", &parent), ("research", &child)]);
+        let mut serving = world.serve();
+        let result = serving.client.open(None);
+        assert!(serving.end().success());
+        if dir == "public" {
+            result.unwrap();
+        } else {
+            assert_eq!(
+                result.unwrap_err().field.as_deref(),
+                Some("child_profiles.research.providers"),
+                "{dir}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -332,26 +452,36 @@ fn t_tool_17_bad_index_responses_are_bounded_and_never_become_model_text() {
                     br#"{"patterns":[]}"#.to_vec(),
                 ]),
             },
+            "redirect" => Response {
+                status: 302,
+                headers: vec![("Location".into(), "/untrusted".into())],
+                body: http::Body::Whole(
+                    br#"{"patterns":[{"id":"1","title":"untrusted"}]}"#.to_vec(),
+                ),
+            },
             "forged" => Response::json(200, &json!({"patterns":[],"label":"untrusted"})),
             _ => Response::json(504, &json!({"detail":"untrusted"})),
         }
     })
     .unwrap();
-    let mut steps: Vec<_> = ["many", "large", "forged", "timeout"]
+    let mut steps: Vec<_> = ["many", "large", "forged", "redirect", "timeout"]
         .into_iter()
         .map(|query| calls("search_patterns", json!({"query":query})))
         .collect();
     steps.push(says("Stopped."));
     let world = World::new(steps, json!({"providers":[index(&dir,&server)]}));
     let events = turn(&world);
-    let seen = requests(&world, 5);
-    assert!(!seen[4].texts().join("").contains("untrusted"));
+    let seen = requests(&world, 6);
+    assert!(
+        seen.iter()
+            .all(|request| !request.texts().join("").contains("untrusted"))
+    );
     let classes: Vec<_> = events
         .iter()
         .filter_map(|e| e["body"]["record"]["outcome"]["disposition"]["class"].as_str())
         .collect();
-    assert_eq!(classes, ["fault", "fault", "fault", "timeout"]);
-    assert_eq!(server.recorded().len(), 4);
+    assert_eq!(classes, ["fault", "fault", "fault", "fault", "timeout"]);
+    assert_eq!(server.recorded().len(), 5);
 }
 
 #[test]

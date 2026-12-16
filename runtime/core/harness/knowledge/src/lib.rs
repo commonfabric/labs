@@ -13,7 +13,7 @@ mod corpus;
 mod index;
 
 use std::{
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -39,6 +39,18 @@ enum Settings {
     Index { endpoint: String, identity: PathBuf },
 }
 
+enum Source {
+    Docs {
+        roots: Vec<PathBuf>,
+        excluded: [PathBuf; 2],
+        label: Label,
+    },
+    Index {
+        endpoint: index::Endpoint,
+        identity: PathBuf,
+    },
+}
+
 enum Opened {
     Docs(corpus::Corpus),
     Index(Box<index::Index>),
@@ -46,7 +58,7 @@ enum Opened {
 
 /// One session's documentation corpus or pattern index (TOOL-33).
 pub struct Knowledge {
-    settings: Settings,
+    source: Source,
     opened: Mutex<Option<Arc<Opened>>>,
 }
 
@@ -146,47 +158,72 @@ fn tools(local: bool) -> Vec<DescribedTool> {
     ]
 }
 
+fn settings<S>(entry: &ProviderEntry<S>) -> Result<Settings, Fault> {
+    let ProviderSource::BuiltIn { settings, .. } = &entry.source else {
+        return Err(config("Expected a built-in knowledge provider."));
+    };
+    serde_json::from_value(Value::Object(settings.clone()))
+        .map_err(|_| config("Expected documentation roots or an index endpoint and identity."))
+}
+
+fn absolute_path(path: &Path) -> bool {
+    path.is_absolute()
+        && path.parent().is_some()
+        && !path.as_os_str().as_encoded_bytes().contains(&0)
+        && !path.components().any(|c| c == Component::ParentDir)
+}
+
 impl Knowledge {
     /// Checks configuration without opening files or contacting the index.
-    pub fn new(entry: &ProviderEntry) -> Result<Self, Fault> {
-        let ProviderSource::BuiltIn { settings, .. } = &entry.source else {
-            return Err(config("Expected a built-in knowledge provider."));
-        };
-        let settings: Settings =
-            serde_json::from_value(Value::Object(settings.clone())).map_err(|_| {
-                config("Expected documentation roots or an index endpoint and identity.")
-            })?;
+    pub fn new(entry: &ProviderEntry, home: &Path, work_root: &Path) -> Result<Self, Fault> {
         let Some(label) = &entry.default_label else {
             return Err(config("Knowledge requires an explicit default label."));
         };
-        match &settings {
+        if !label.0.integrity.is_empty() {
+            return Err(config("Knowledge labels cannot assert integrity."));
+        }
+        let source = match settings(entry)? {
             Settings::Docs { roots } => {
-                if entry.trust != TrustKind::Mediator || !label.0.integrity.is_empty() {
-                    return Err(config(
-                        "Documentation requires mediator trust and a confidentiality label without integrity claims.",
-                    ));
+                if entry.trust != TrustKind::Mediator {
+                    return Err(config("Documentation requires mediator trust."));
                 }
-                corpus::validate(roots)?;
+                corpus::validate(&roots)?;
+                Source::Docs {
+                    roots,
+                    excluded: [home.into(), work_root.into()],
+                    label: label.clone(),
+                }
             }
             Settings::Index { endpoint, identity } => {
-                if entry.trust != TrustKind::LabeledByOrigin
-                    || !identity.is_absolute()
-                    || !matches!(
-                        entry.destination,
-                        Some(Destination::ToolEndpoint {} | Destination::OpenInternet {})
-                    )
-                {
+                if entry.trust != TrustKind::LabeledByOrigin || !absolute_path(&identity) {
                     return Err(config(
-                        "The index requires origin labeling, an absolute identity path and a tool endpoint or internet destination.",
+                        "The index requires origin labeling and an absolute identity path without parent traversal.",
                     ));
                 }
-                index::endpoint(endpoint)?;
+                Source::Index {
+                    endpoint: index::endpoint(&endpoint, entry.destination.as_ref())?,
+                    identity,
+                }
             }
-        }
+        };
         Ok(Self {
-            settings,
+            source,
             opened: Mutex::new(None),
         })
+    }
+
+    /// Rejects any documentation tree that would expose a parent sandbox mask.
+    pub fn validate_child(child: &SnapshotProfile, hidden: &[PathBuf]) -> Result<(), Fault> {
+        if !hidden.is_empty() {
+            for entry in &child.providers {
+                if matches!(&entry.source, ProviderSource::BuiltIn { provider, .. } if provider == "knowledge")
+                    && let Settings::Docs { roots } = settings(entry)?
+                {
+                    corpus::disjoint(&roots, hidden)?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn execute(&self, call: Call<'_>) -> Result<ToolOutcome, Class> {
@@ -236,19 +273,16 @@ async fn bounded(
 impl Provider for Knowledge {
     fn open<'a>(
         &'a self,
-        opening: Opening<'a>,
+        _opening: Opening<'a>,
     ) -> BoxFuture<'a, Result<Vec<DescribedTool>, Fault>> {
         Box::pin(async move {
-            let opened = match &self.settings {
-                Settings::Docs { roots } => Opened::Docs(corpus::Corpus::open(
+            let opened = match &self.source {
+                Source::Docs {
                     roots,
-                    opening
-                        .entry
-                        .default_label
-                        .clone()
-                        .ok_or_else(|| config("Missing documentation label."))?,
-                )?),
-                Settings::Index { endpoint, identity } => {
+                    excluded,
+                    label,
+                } => Opened::Docs(corpus::Corpus::open(roots, label.clone(), excluded)?),
+                Source::Index { endpoint, identity } => {
                     Opened::Index(Box::new(index::Index::open(endpoint, identity)?))
                 }
             };
@@ -277,9 +311,9 @@ impl Provider for Knowledge {
     }
 
     fn authority(&self) -> Option<String> {
-        Some(match &self.settings {
-            Settings::Docs { .. } => "Read access to configured documentation roots".into(),
-            Settings::Index { endpoint, .. } => format!("Agent signature at {endpoint}"),
+        Some(match &self.source {
+            Source::Docs { .. } => "Read access to configured documentation roots".into(),
+            Source::Index { endpoint, .. } => format!("Agent signature at {}", endpoint.url),
         })
     }
 
@@ -341,19 +375,77 @@ mod tests {
         assert_eq!(late, failed(Class::timeout()));
     }
 
-    #[test]
-    fn an_index_requires_a_destination_and_origin_labeling() {
-        let mut entry: ProviderEntry = serde_json::from_value(json!({
+    fn configured(entry: &ProviderEntry) -> Result<Knowledge, Fault> {
+        Knowledge::new(entry, Path::new("/home"), Path::new("/store"))
+    }
+
+    fn index_entry(url: &str) -> ProviderEntry {
+        serde_json::from_value(json!({
             "name":"index","required":false,"tools":["search_patterns"],
             "source":{"built_in":{"provider":"knowledge","settings":{
-                "endpoint":"https://example.org/index","identity":"/keys/agent"}}},
+                "endpoint":url,"identity":"/keys/agent"}}},
             "default_label":{"confidentiality":[],"integrity":[]},"trust":"labeled-by-origin"
         }))
-        .unwrap();
-        assert!(Knowledge::new(&entry).is_err());
+        .unwrap()
+    }
+
+    #[test]
+    fn open_internet_requires_https_and_a_public_host() {
+        let mut entry = index_entry("https://example.org/index");
+        entry.destination = Some(Destination::OpenInternet {});
+        assert!(configured(&entry).is_ok());
+        for url in [
+            "http://127.0.0.1:8080/index",
+            "http://[::1]:8080/index",
+            "https://127.0.0.1/index",
+            "https://169.254.169.254/index",
+            "https://10.0.0.1/index",
+            "https://localhost/index",
+            "https://[::ffff:127.0.0.1]/index",
+        ] {
+            let mut entry = index_entry(url);
+            entry.destination = Some(Destination::OpenInternet {});
+            assert!(configured(&entry).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn tool_endpoints_allow_literal_loopback_on_both_families() {
+        for url in ["http://127.0.0.1:8080/index", "http://[::1]:8080/index"] {
+            let mut entry = index_entry(url);
+            entry.destination = Some(Destination::ToolEndpoint {});
+            assert!(configured(&entry).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn index_settings_forbid_parent_traversal_nuls_and_integrity_claims() {
+        let mut entry = index_entry("https://example.org/index");
         entry.destination = Some(Destination::ToolEndpoint {});
-        assert!(Knowledge::new(&entry).is_ok());
+        for path in ["/keys/../agent", "/keys/agent\0"] {
+            let mut invalid = entry.clone();
+            let ProviderSource::BuiltIn { settings, .. } = &mut invalid.source else {
+                unreachable!()
+            };
+            settings.insert("identity".into(), json!(path));
+            assert!(configured(&invalid).is_err(), "{path}");
+        }
+        entry.default_label = Some(
+            serde_json::from_value(json!({
+                "confidentiality":[], "integrity":[{"authored_by":{"sender":"test"}}]
+            }))
+            .unwrap(),
+        );
+        assert!(configured(&entry).is_err());
+    }
+
+    #[test]
+    fn an_index_requires_a_destination_and_origin_labeling() {
+        let mut entry = index_entry("https://example.org/index");
+        assert!(configured(&entry).is_err());
+        entry.destination = Some(Destination::ToolEndpoint {});
+        assert!(configured(&entry).is_ok());
         entry.trust = TrustKind::Mediator;
-        assert!(Knowledge::new(&entry).is_err());
+        assert!(configured(&entry).is_err());
     }
 }

@@ -37,7 +37,7 @@ pub use factored::{ExchangeUnit, FactoredLabel};
 pub use flows::{DeclaredPolicy, FlowVerdict, LabelExpr, UnknownPolicy, check_flows};
 // RULING-PENDING(LABEL-102)
 #[cfg(not(target_arch = "wasm32"))]
-pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label};
+pub use ingest::{IngestOrigin, IngestStamp, external_ingest_label, valid_fetch_url};
 pub use integrity::{
     DerivedIntegrity, IntegrityCheck, IntegrityDerivation, IntegrityMatchEnv, IntegrityPattern,
     PinnedSourcePattern, integrity_satisfies_floor,
