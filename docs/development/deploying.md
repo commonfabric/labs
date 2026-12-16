@@ -251,13 +251,14 @@ was given, and then holds the worker to its limit itself: it ends a worker
 whose heartbeats report a heap of the limit or more twice in a row. The
 compiled binary reads no V8 flags when it starts (it ignores `DENO_V8_FLAGS`,
 `NODE_OPTIONS` and `--v8-flags`), so the only V8 flags a deployment runs with
-are the ones built in. To let `perf` name the JavaScript a thread runs, a
-stalled serving worker's included, build a binary whose `--v8-flags=` in
+are the ones built in. To let `perf` name the JavaScript a thread runs,
+including a stalled serving worker, build a binary whose `--v8-flags=` in
 `tasks/build-binaries.ts` also has `--perf-basic-prof-only-functions`,
 `--interpreted-frames-native-stack`, `--no-logfile-per-isolate` and
 `--logfile=+`. The first makes V8 write each compiled function's name to
 `/tmp/perf-<pid>.map`, which grows for as long as the process runs and is left
-behind when it ends. The second gives functions still in V8's interpreter a
+behind when it ends; with it, `sudo perf record -t <thread> -g` and
+`perf report` on the host name the functions a thread runs. The second gives functions still in V8's interpreter a
 native frame of their own, so `perf` names them too. The first also turns on
 V8's event log, which would otherwise grow an `isolate-<address>-<pid>-v8.log`
 file in the working directory for each isolate; the last two give each
