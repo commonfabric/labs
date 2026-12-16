@@ -731,12 +731,12 @@ mod presence_tests {
             sender: Some("ada".into()),
             message_id: None,
         };
-        for slot in 0..5 {
-            def.ty.requires_integrity = (slot == 0).then_some(id);
-            def.write_ceiling = (slot == 1).then_some(id);
-            def.floor = (slot == 2).then_some(id);
-            relation.write_ceiling = (slot == 3).then_some(id);
-            relation.declared_floor = (slot == 4).then_some(id);
+        for position in 0..5 {
+            def.ty.requires_integrity = (position == 0).then_some(id);
+            def.write_ceiling = (position == 1).then_some(id);
+            def.floor = (position == 2).then_some(id);
+            relation.write_ceiling = (position == 3).then_some(id);
+            relation.declared_floor = (position == 4).then_some(id);
             let mut policy = BrowserPolicy::default();
             let check =
                 |policy: &BrowserPolicy| presence_requirements(&policies, policy, &relation, &def);
