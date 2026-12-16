@@ -117,6 +117,11 @@ jobs:
           cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
           cargo clippy --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --all-targets -- -D warnings
 
+      - name: 🏗️ Compile Topics scale fixtures
+        if: *build
+        working-directory: .
+        run: deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare
+
       - name: 🧪 Run native tests
         if: *build
         run: cargo test --locked --workspace --exclude commonfabric-core-workloads
@@ -155,11 +160,6 @@ jobs:
       - name: 🔧 Install the workspace toolchain
         if: *build
         run: rustup show
-
-      - name: 🏗️ Compile Topics scale fixtures
-        if: *build
-        working-directory: .
-        run: deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare
 
       - name: 🧪 Run native workload tests
         if: *build
