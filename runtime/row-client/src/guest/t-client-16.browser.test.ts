@@ -38,7 +38,7 @@ async function exercise(
     ]);
   const [adapter, component, script] = await Promise.all([
     bundle("runtime/row-client/src/guest/mod.ts"),
-    bundle("runtime/ui/src/v2/components/cf-iframe/row.ts"),
+    bundle("runtime/ui/src/v2/row-components.ts"),
     bundle("runtime/row-client/src/guest/browser-guest.ts"),
   ]);
   const files = new Map([
@@ -98,7 +98,7 @@ async function setup(options: {
   const module = new URL("/host.js", location.href).href;
   const ui = new URL("/component.js", location.href).href;
   const api: typeof Guest = await import(module);
-  customElements.define("cf-iframe", (await import(ui)).RowCFIframe);
+  (await import(ui)).registerRowComponents();
   const mount = api.createGuestMount(
     new URL(location.href),
     "private",
@@ -246,6 +246,94 @@ async function open(page: Page, grants: GuestGrant[] = []) {
 }
 
 describe("T-CLIENT-16", { ignore: unitOnly }, () => {
+  it("inherits the host theme in a native control and a live opaque guest", () =>
+    exercise(async (page) => {
+      await page.evaluate(async () => {
+        const provider = document.createElement("cf-theme");
+        const inner = document.createElement("cf-theme");
+        const button = document.createElement("cf-button");
+        provider.append(inner);
+        inner.append(button);
+        document.body.append(provider);
+        if (
+          !("setHostTheme" in provider) ||
+          typeof provider.setHostTheme !== "function"
+        ) throw new Error("Missing host hook");
+        provider.setHostTheme({
+          density: "compact",
+          colorScheme: "dark",
+          colors: { primary: "#345678" },
+          tokens: {
+            "--cf-theme-color-text": "#123456",
+            "--cf-theme-color-background": "url(https://foreign.invalid/)",
+            "--unrelated": "private",
+          },
+        });
+        self.state.frames.push(await self.state.add([], undefined, inner));
+      });
+      const frame = await (await page.locator("iframe").elementHandle())!
+        .contentFrame();
+      const read = () =>
+        frame!.evaluate(async () => {
+          const guest = await self.fixture.ready;
+          const root = document.documentElement;
+          return {
+            scheme: root.dataset.colorScheme,
+            density: root.dataset.density,
+            color: getComputedStyle(document.body).color,
+            text: guest.theme["--cf-theme-color-text"],
+            primary: guest.theme["--cf-theme-color-primary"],
+            spacing: guest.theme["--cf-theme-spacing-normal"],
+            origin: self.origin,
+            unrelated: guest.theme["--unrelated"] ?? null,
+            external: JSON.stringify(guest.theme).includes("foreign.invalid"),
+          };
+        });
+      const native = await page.locator("cf-button").evaluate((button) => {
+        const style = getComputedStyle(button);
+        return [
+          style.getPropertyValue("--cf-theme-color-text"),
+          style.getPropertyValue("--cf-theme-spacing-normal"),
+        ];
+      });
+      expect(native[0]).toBe("#123456");
+      expect(native[1]).toBeTruthy();
+      expect(await read()).toEqual({
+        scheme: "dark",
+        density: "compact",
+        color: "rgb(18, 52, 86)",
+        text: native[0],
+        primary: "#345678",
+        spacing: native[1],
+        origin: "null",
+        unrelated: null,
+        external: false,
+      });
+      await page.evaluate(() => {
+        const provider = document.querySelector("cf-theme")!;
+        if (
+          "setHostTheme" in provider &&
+          typeof provider.setHostTheme === "function"
+        ) {
+          provider.setHostTheme({
+            density: "spacious",
+            colorScheme: "light",
+            colors: { text: "#654321" },
+          });
+        }
+      });
+      await frame!.locator("html[data-density=spacious]").waitFor({
+        state: "attached",
+      });
+      const updated = await read();
+      expect(updated).toMatchObject({
+        scheme: "light",
+        text: "#654321",
+        color: "rgb(101, 67, 33)",
+      });
+      expect(updated.spacing).not.toBe(native[1]);
+    }));
+
   it("isolates two opaque guests and blocks network and extra scripts", () =>
     exercise(async (page, requests) => {
       const one = await open(page);

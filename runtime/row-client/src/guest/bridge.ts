@@ -7,6 +7,7 @@ import type {
   GuestBytes,
   GuestOutcome,
   GuestState,
+  GuestTheme,
   GuestWindowRequest,
 } from "@commonfabric/pattern-language/guest";
 
@@ -127,7 +128,11 @@ function numbered(n: unknown): n is number {
 }
 
 /** Starts one private v1 channel. Attach it once the frame document loads. */
-export function createGuestBridge<L>(host: GuestHost<L>, files = host.assets) {
+export function createGuestBridge<L>(
+  host: GuestHost<L>,
+  files = host.assets,
+  readTheme?: () => GuestTheme | undefined,
+) {
   const { bindings, bounds } = host;
   if (bindings.version !== 1) throw new Error("Unsupported guest version");
   if (
@@ -189,6 +194,8 @@ export function createGuestBridge<L>(host: GuestHost<L>, files = host.assets) {
       },
     );
     if (!state) return;
+    const theme = readTheme?.();
+    if (theme) state.theme = { ...theme };
     if (!previous) {
       send({
         ...state,

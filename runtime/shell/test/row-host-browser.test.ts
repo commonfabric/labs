@@ -60,6 +60,7 @@ interface HostPage {
   restore(): Promise<string[] | undefined>;
   mount(id: string, address: string): Promise<void>;
   failure(id: string, address: string): Promise<string>;
+  restyle(id: string): void;
   close(id: string): Promise<void>;
   readable(path: string): Promise<number | string>;
   errors: string[];
@@ -111,6 +112,7 @@ globalThis.host = {
       element,
       address,
       { deployment, device, assets,
+        theme: { colorScheme: "dark", density: "compact", tokens: {"--cf-theme-color-text":"#123456"} },
         onTitleChange: title=>host.titles.push(title),
         onOpenAddress: address=>host.addresses.push(address),
         onOpenExternalUrl:url=>host.urls.push(url),
@@ -130,6 +132,7 @@ globalThis.host = {
       return error.message;
     }
   },
+  restyle: (id) => mounts.get(id).setTheme({colorScheme:"light",density:"spacious",colors:{text:"#654321"}}),
   close: (id) => mounts.get(id).close(),
   async readable(path) {
     try {
@@ -599,7 +602,10 @@ interface State { count: Default<number,0>; cursor:Presence<number> }
 interface Contract { inputs: {count:number}; verbs:{increment:{by:number}}; presence:{cursor:number}; self:{}; participants:{} }
 const Board=guest<Contract>({document:"./index.html",script:"./guest.js", assets:"./assets"});
 const increment=handler<{by:number},State>((e,s)=>{s.count=s.count+e.by;});
-export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement={increment(s)} cursor={s.cursor} self participants title="Board"/>}));
+export default pattern<State,{}>((s)=>({[UI]:<cf-theme>
+  <Board count={s.count} onIncrement={increment(s)} cursor={s.cursor} self participants title="Board"/>
+  <cf-map markers={[{position:{lat:42,lng:-71},title:"Park"}]} center={{lat:42,lng:-71}} zoom={10} selection={s.count}/>
+</cf-theme>}));
 `,
             ),
           ],
@@ -695,6 +701,10 @@ addEventListener("message",function listen(event) {
         ]);
         const mount = () =>
           page.evaluate((a) => host.mount("first", a), address);
+        await page.route(
+          "https://tile.openstreetmap.org/**",
+          (route) => route.abort(),
+        );
         await mount();
         if (links) {
           const client = await RowDriver.connectDirectory(
@@ -713,6 +723,17 @@ addEventListener("message",function listen(event) {
         const frame = page.locator("#first cf-iframe iframe");
         const button = frame.contentFrame().locator("button");
         await button.filter({ hasText: /^0$/ }).waitFor();
+        const pin = page.locator('#first cf-map .map-pin[title="Park"]');
+        await pin.and(page.locator(".selected")).waitFor();
+        const text = (element: Element) =>
+          getComputedStyle(element).getPropertyValue("--cf-theme-color-text");
+        expect(await pin.evaluate(text)).toBe("#123456");
+        expect(await button.evaluate(text)).toBe("#123456");
+        await page.evaluate(() => host.restyle("first"));
+        await frame.contentFrame().locator('html[data-density="spacious"]')
+          .waitFor({ state: "attached" });
+        expect(await pin.evaluate(text)).toBe("#654321");
+        expect(await button.evaluate(text)).toBe("#654321");
         expect(await frame.getAttribute("sandbox")).toBe("allow-scripts");
         expect(await button.getAttribute("data-popup")).toBe("blocked");
         expect(await button.getAttribute("data-navigation")).toBe("blocked");
@@ -725,6 +746,7 @@ addEventListener("message",function listen(event) {
         await button.click();
         await frame.contentFrame().locator("button[data-outcome=committed]")
           .filter({ hasText: /^2$/ }).waitFor();
+        await pin.and(page.locator(".selected")).waitFor({ state: "detached" });
         await page.evaluate(
           (statement) => host.renew(statement),
           delegation(owner, did, 1_200_000n),

@@ -14,6 +14,26 @@ what it changes, such as `{ accentColor }`, and inherits the rest. It never
 declares a full theme, and never writes out a color or a font anywhere but in
 that tint.
 
+## Host styling for compiled views
+
+An embedding application can pass `theme` to `mountAddress` from
+`@commonfabric/lib-shell`. Use `mount.setTheme(theme)` to replace the
+defaults on a running mount, or `mount.setTheme()` to clear them. Each
+mount keeps its own theme across fresh subscriptions.
+
+The `HostTheme` type accepts semantic `colors`, typography, `density`
+(`compact`, `comfortable` or `spacious`), and `colorScheme` (`light`,
+`dark` or `auto`). Its optional `tokens` dictionary overrides individual
+published `--cf-theme-*` properties. For example, set
+`tokens: { "--cf-theme-color-primary": "#365acc" }`. Use self-contained
+values without resource URLs. An enclosing stylesheet can also supply the
+theme. Dispatch `theme-preference-changed` on the document after changing it.
+
+Native controls inherit those properties. Sandboxed compiled guests get
+the resolved properties and the base sheet, with `data-color-scheme` and
+`data-density` on the guest root. The guest SDK exposes the same properties,
+`colorScheme` and `density` through `connection.theme`.
+
 ## Why This System Works This Way
 
 Common Fabric UI is designed for composition across opaque subtrees.

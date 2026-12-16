@@ -40,6 +40,21 @@ describe("guest-presentation", () => {
       );
     });
 
+    it("rejects foreign tokens, declaration breaks and external resources", () => {
+      expect(() => guestThemeCss([["--cf-theme-unpublished", "red"]]))
+        .toThrow();
+      for (
+        const value of [
+          "red; color: blue",
+          "url(https://example.org)",
+          "</style>",
+          "red} body {",
+        ]
+      ) {
+        expect(() => guestThemeCss([["--cf-theme-color-text", value]]))
+          .toThrow();
+      }
+    });
     it("throws for an empty value", () => {
       expect(() => guestThemeCss([["--cf-theme-color-text", ""]])).toThrow(
         "empty",
@@ -52,7 +67,15 @@ describe("guest-presentation", () => {
       const values = [["--cf-theme-color-text", "rgb(1, 2, 3)"]] as const;
       expect(guestPresentation(values, "dark")).toEqual({
         css: guestThemeCss(values),
-        attributes: { "data-color-scheme": "dark" },
+        theme: {
+          "--cf-theme-color-text": "rgb(1, 2, 3)",
+          colorScheme: "dark",
+          density: "comfortable",
+        },
+        attributes: {
+          "data-color-scheme": "dark",
+          "data-density": "comfortable",
+        },
         stylesheets: [],
       });
     });

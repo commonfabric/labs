@@ -10,8 +10,11 @@ const mounted = new WeakMap<Document, number>();
 
 /** The row component owns the frame's position in its shadow tree. */
 interface GuestElement extends HTMLElement {
+  /** Public style tokens supplied by the enclosing theme. */
+  readonly guestTheme?: Record<string, string>;
+
   /** Returns the operation that releases this particular frame. */
-  mountGuest(frame: HTMLIFrameElement): () => void;
+  mountGuest(frame: HTMLIFrameElement, refresh: () => void): () => void;
 }
 
 /** Encodes a bundle-relative path without allowing URL normalization. */
@@ -91,10 +94,11 @@ export function createGuestMount(
 
     signal?.addEventListener("abort", unmount, options);
     try {
-      const files = await load(node);
+      const readTheme = () => element.guestTheme;
+      const files = await load(node, readTheme);
       signal?.throwIfAborted();
       checkPlacement();
-      const channel = bridge = createGuestBridge(host, files.assets);
+      const channel = bridge = createGuestBridge(host, files.assets, readTheme);
       const frame = doc.createElement("iframe");
       frame.setAttribute("sandbox", files.sandbox);
       if (files.allow) frame.setAttribute("allow", files.allow);
@@ -117,7 +121,7 @@ export function createGuestMount(
         visibility();
       });
       observer.observe(frame);
-      detach = element.mountGuest(frame);
+      detach = element.mountGuest(frame, channel.refresh);
       return {
         get label() {
           return channel.label;
