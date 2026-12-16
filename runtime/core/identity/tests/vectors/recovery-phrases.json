@@ -36,6 +36,14 @@
     {
       "phrase": "  abandon   \nAMOUNT   \nliar   \namount   \nexpire   \nadjust   \ncage   \ncandy   \narch   \ngather   \ndrum   \nbullet   \nabsurd   \nmath   \nera   \nlive   \nbid   \nrhythm   \nalien   \ncrouch   \nrange   \nattend   \njourney   \nunaware\t",
       "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "phrase": "\ufeffabandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey unaware\n",
+      "seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "phrase": "ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＢＡＮＤＯＮ\u3000ＡＲＴ",
+      "seed": "0000000000000000000000000000000000000000000000000000000000000000"
     }
   ],
   "refused": [
@@ -66,6 +74,10 @@
     {
       "phrase": "abandon amount liar amount expire adjust cage candy arch gather drum bullet absurd math era live bid rhythm alien crouch range attend journey zoo",
       "reason": "invalid"
+    },
+    {
+      "phrase": "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo\u0085vote",
+      "reason": "word-count"
     }
   ]
 }

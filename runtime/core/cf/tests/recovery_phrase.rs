@@ -112,6 +112,16 @@ fn a_refused_phrase_or_an_existing_file_writes_nothing() {
         assert!(!Path::new(&target).exists());
     }
     let phrase = vectors["encodings"][0]["phrase"].as_str().unwrap();
+    // A whole phrase followed by more than any phrase could hold is refused,
+    // not read as its first part.
+    let padded = format!("{phrase}{}extra", " ".repeat(4096));
+    let target = path(&dir, "padded.key");
+    let output = cf(
+        &["keygen", &target, "--from-recovery-phrase"],
+        padded.as_bytes(),
+    );
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(!Path::new(&target).exists());
     let existing = path(&dir, "existing.key");
     fs::write(&existing, b"kept").unwrap();
     let output = cf(

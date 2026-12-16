@@ -84,7 +84,12 @@ const PHRASE_INPUT_LIMIT: u64 = 4096;
 /// input so that it never appears in a process list or a shell's history.
 pub fn restore(path: &Path, input: impl Read) -> Result<String> {
     let mut text = Zeroizing::new(String::new());
-    input.take(PHRASE_INPUT_LIMIT).read_to_string(&mut text)?;
+    input
+        .take(PHRASE_INPUT_LIMIT + 1)
+        .read_to_string(&mut text)?;
+    if text.len() as u64 > PHRASE_INPUT_LIMIT {
+        return Err(usage("The recovery phrase input is longer than any phrase").into());
+    }
     let seed = seed_from_recovery_phrase(&text).map_err(|error| usage(&error.to_string()))?;
     private(path, seed.as_slice())?;
     Ok(SigningKey::from_seed(&seed).did().to_string())
