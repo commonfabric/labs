@@ -38,6 +38,33 @@ pub fn export(e: &Export) -> Json {
         "effects":e.effects,"requirements":e.requirements,"needs_person":e.needs_person,"callable":e.callable.map(|v|format!("{v:?}"))})
 }
 
+/// JSON Pointers to the references in a decoded result or field. Keys in
+/// the JSON encoding of records are decimal field identifiers.
+pub fn reference_paths(value: &Value) -> Vec<String> {
+    fn walk(value: &Value, path: &str, found: &mut Vec<String>) {
+        match value {
+            Value::Ref(_) => found.push(path.to_owned()),
+            Value::Record(fields) => {
+                for (key, value) in fields {
+                    walk(value, &format!("{path}/{key}"), found);
+                }
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    if let Some(v) = item {
+                        walk(v, &format!("{path}/{i}"), found);
+                    }
+                }
+            }
+            Value::Union(_, Some(value)) => walk(value, &format!("{path}/value"), found),
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(value, "", &mut found);
+    found
+}
+
 pub(crate) fn output(value: &Value, base: &Address) -> Result<Json> {
     Ok(match value {
         Value::Unit => Json::Null,
@@ -235,7 +262,8 @@ async fn input(
             }
             "principal" => Input::Principal(text(v)?.into()),
             "null" if v.is_null() => Input::Null,
-            "unit" | "undefined" if v.is_null() => Input::Undefined,
+            "unit" if v.is_null() => Input::Unit,
+            "undefined" if v.is_null() => Input::Undefined,
             "time" => Input::Time(v.as_i64().ok_or_else(invalid)?),
             "date" => Input::Date(v.as_i64().ok_or_else(invalid)?),
             _ => return Err(invalid().into()),
@@ -328,6 +356,25 @@ async fn input(
         }
     };
     Ok(value)
+}
+
+impl crate::Client {
+    /// Encodes a described query's arguments in declaration order.
+    pub async fn parameters(
+        &mut self,
+        address: &Address,
+        export: &Export,
+        args: &Json,
+    ) -> Result<Vec<u8>> {
+        let mut values = Vec::new();
+        for (f, v) in fields(&export.parameters, args)? {
+            values.push(input(self, &mut Vec::new(), &f.ty, v, address).await?);
+        }
+        Ok(
+            commonfabric_core_protocol::argument::encode_parameters(&values)
+                .ok_or_else(|| usage("Invalid parameters"))?,
+        )
+    }
 }
 
 /// Uses the typed protocol event writer so numbers, text and nested records

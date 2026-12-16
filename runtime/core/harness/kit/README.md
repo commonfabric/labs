@@ -498,27 +498,25 @@ are the work of the packages that own them.
 
 `cargo run -p harness-kit -- coverage` reads the clauses of
 `docs/specs/agent-harness/`, the requirements of modules 26 to 28, the coverage
-table of module 29, and the scenarios. Each clause and requirement is in one of
-three states:
+table of module 29, and the scenarios. Each clause and requirement needs at
+least one of the following.
 
-- a scenario lists it;
-- `other-checks.json` states the check that covers it, for what no scenario can
-  check, such as a search of a crate's source or two connections at one time;
-- `owed.json` names the work package of the harness lane that owes its scenario,
-  with the tests the scenario is a part of.
+- A scenario lists it.
+- `other-checks.json` states a check outside the scenarios, such as a search of
+  a crate's source or a test with two simultaneous connections.
+- `owed.json` names the work package that owes a scenario and the tests the
+  scenario contributes to.
 
-An owed entry may stand beside scenarios that list the same clause or
-requirement: those scenarios check a part of it, and the entry says a package
-still owes the rest (HTEST-11). An entry's `rest` names a part the kit cannot
-state yet and what the kit or the records crate lacks for it, and the script
-lists the entries that have one. The package that lands the scenarios for the
-rest removes the entry, and the gate for the cutover requires the list to be
-empty. An entry of `other-checks.json` can stand beside scenarios too, and then
-its `part` says what it checks that they do not.
+An owed entry can stand beside scenarios that check part of a clause or
+requirement (HTEST-11). An entry in `other-checks.json` beside a scenario or an
+owed entry names the `part` it checks. When an identifier appears in both files,
+the owed entry must name the `rest` that remains to be checked. The package that
+checks the rest removes the owed entry. The cutover gate requires an empty owed
+list.
 
-The script reports three counts: listed by a scenario and not owed, listed and
-owed, and owed only, the last two by work package. It fails on a clause or
-requirement with no scenario, no stated other check, and no entry; on an entry
-for something no specification states; on a duplicate or malformed entry; on an
-other check beside a scenario that names no part, and one of a part where no
-scenario lists the rest; and on a clause missing from the table of module 29.
+The script counts an identifier with outstanding work as owed, grouped by work
+package and by whether a scenario lists it. It counts the remaining identifiers
+under scenarios or, if no scenario lists them, under other checks. It rejects
+missing coverage, unknown identifiers, duplicate or malformed entries, partial
+checks with nothing accounting for the rest, and clauses missing from the table
+of module 29.

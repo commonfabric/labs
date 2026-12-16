@@ -1,0 +1,412 @@
+//! Drives the binary and the kit's gateway against a separate `cf serve`.
+//! Build `cf` in the same profile and run this test with `--include-ignored`.
+
+#![cfg(not(target_arch = "wasm32"))]
+
+mod support;
+
+use std::{
+    fs,
+    io::{BufRead, BufReader},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use harness_kit::temp::TempDir;
+use serde_json::{Value, json};
+
+use support::*;
+
+const BAKERY: &str = r#"import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+interface State {orders: Default<{bread:string}[], []>}
+const order = handler<{bread: string}, State>(({bread}, state) => { state.orders.push({bread}); });
+export const Bakery = pattern((state: PatternState<State>) => ({orders:state.orders, order:order(state)}));"#;
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+struct Bakery {
+    _server: Server,
+    dir: TempDir,
+    origin: String,
+    deployment: String,
+    agent: String,
+    home: String,
+    app: String,
+    lineage: String,
+}
+
+fn cf() -> PathBuf {
+    Path::new(BINARY).with_file_name("cf")
+}
+
+fn run(command: &mut Command) -> Value {
+    let o = command.output().unwrap();
+    assert!(
+        o.status.success(),
+        "{command:?}: {} {}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    serde_json::from_slice(&o.stdout).unwrap()
+}
+
+impl Bakery {
+    fn start() -> Self {
+        let dir = TempDir::new("bakery").unwrap();
+        let path = dir.path();
+        let cli = || {
+            let mut c = Command::new(cf());
+            c.env_clear().current_dir(path);
+            c
+        };
+        let agent = run(cli().args(["keygen", "agent"]))["did"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        run(cli().args(["keygen", "owner"]));
+        let init = run(cli().args([
+            "init",
+            "deployment",
+            "--creator-key",
+            "owner",
+            "--listen",
+            "127.0.0.1:0",
+        ]));
+        let config = path.join("deployment/server.json");
+        let mut settings: Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+        settings["acts_for_ms"] = json!(86400000);
+        fs::write(config, settings.to_string()).unwrap();
+        let mut server = Server(
+            cli()
+                .args(["serve", "deployment", "--compile-mode", "in-process"])
+                .env("TOKIO_WORKER_THREADS", "2")
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut reader = BufReader::new(server.0.stderr.take().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let addr = line
+            .trim()
+            .strip_prefix("Compiled-row server listening on ")
+            .unwrap_or_else(|| panic!("{line}"));
+        std::thread::spawn(move || {
+            let _ = std::io::copy(&mut reader, &mut std::io::stderr());
+        });
+        let mut fixture = Self {
+            _server: server,
+            dir,
+            origin: format!("ws://{addr}"),
+            agent,
+            deployment: init["deployment"].as_str().unwrap().into(),
+            home: String::new(),
+            app: String::new(),
+            lineage: String::new(),
+        };
+        let home = fixture.owner(&["create", "--home"]);
+        fixture.home = home["address"].as_str().unwrap().into();
+        let expires = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 600000;
+        fixture.owner(&[
+            "delegation",
+            "issue",
+            &fixture.home,
+            &fixture.agent,
+            "--acts-for",
+            "--expires",
+            &expires.to_string(),
+            "--out",
+            "link",
+        ]);
+        fs::write(fixture.dir.path().join("bakery.tsx"), BAKERY).unwrap();
+        let saved = fixture.owner(&[
+            "save",
+            &fixture.home,
+            "bakery.tsx",
+            "--first",
+            "--lock",
+            "bakery.lock",
+        ]);
+        fixture.lineage = saved["lineage"].as_str().unwrap().into();
+        fixture.app = fixture.owner(&["instantiate", &fixture.home, &fixture.lineage])["instance"]
+            .as_str()
+            .unwrap()
+            .into();
+        fixture
+    }
+
+    fn owner(&self, args: &[&str]) -> Value {
+        run(Command::new(cf())
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("CF_SERVER", &self.origin)
+            .env("CF_DEPLOYMENT", &self.deployment)
+            .env("CF_KEY_FILE", "owner")
+            .env("CF_JOURNAL", "owner-journal")
+            .args(args))
+    }
+
+    fn profile(&self, tools: &[&str]) -> Value {
+        let p = self.dir.path();
+        json!({"providers":[{"name":"bakery","trust":"mediator","mediator":"server","required":true,"tools":tools,
+            "source":{"built_in":{"provider":"fabric","settings":{
+                "target":self.app,"identity":p.join("agent"),"delegation":[p.join("link")],
+                "deployment":self.deployment,"journal":p.join("agent-journal")}}}}]})
+    }
+
+    fn orders(&self) -> usize {
+        self.orders_of(&self.app)
+    }
+    fn orders_of(&self, app: &str) -> usize {
+        let read = self.owner(&["read", &format!("{app}/orders")]);
+        read["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["fields"].as_object())
+            .flat_map(|f| f.values())
+            .find_map(|v| v.as_array().map(Vec::len))
+            .unwrap()
+    }
+}
+
+fn order() -> Value {
+    calls("order", json!({"bread":"rye"}))
+}
+
+fn states(events: &[Value]) -> Vec<&str> {
+    events
+        .iter()
+        .filter_map(|e| {
+            e.pointer("/body/record/outcome/disposition/state")?
+                .as_str()
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_4_5_6_16_and_t_run_13_delegated_bakery_then_revocation() {
+    let b = Bakery::start();
+    let invalid = calls(
+        "fabric_save",
+        json!({"entry":"bad.tsx","modules":{"bad.tsx":"export const broken = ;"}}),
+    );
+    let world = World::new(
+        vec![
+            order(),
+            calls("orders", json!({})),
+            invalid,
+            says("Ordered."),
+            held(order()),
+        ],
+        b.profile(&["order", "orders", "fabric_save"]),
+    );
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client
+        .order(
+            &session,
+            "Order rye, check the orders and save the test pattern.",
+        )
+        .unwrap();
+    let events = client.after_runs(&session, 1);
+    assert_eq!(states(&events), ["ok", "ok", "refused"], "{events:#?}");
+    assert_eq!(b.orders(), 1);
+    let requests = world.gateway.recorded();
+    let last = String::from_utf8_lossy(&requests[3].body);
+    assert!(
+        last.contains("bad.tsx") && last.contains("not-found"),
+        "{last}"
+    );
+    assert!(
+        !last.contains("cfrow1:") && !last.contains("cf://"),
+        "{last}"
+    );
+    client.order(&session, "Order more rye.").unwrap();
+    assert!(world.gateway.wait_for_step(4, LIMIT));
+    b.owner(&["delegation", "revoke", &b.home, &b.agent]);
+    world.gateway.release(4);
+    let events = client.after_runs(&session, 2);
+    let end = events.last().unwrap();
+    let failure = &end["body"]["report"]["outcome"]["failure"];
+    assert_eq!(failure["class"], "authority", "{end}");
+    assert_eq!(failure["boundary"], "mediator");
+    assert!(failure.get("detail").is_none());
+    assert_eq!(b.orders(), 1);
+    assert_eq!(world.gateway.recorded().len(), 5);
+    let refused = client.open(None).unwrap_err();
+    assert_eq!(refused.class.as_str(), "authority");
+}
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_agent_6_10_and_t_tool_16_a_child_starts_with_its_own_write_floor() {
+    let b = Bakery::start();
+    let mut parent = b.profile(&["order"]);
+    parent["ceiling"]["confidentiality"] =
+        json!([[{"user":b.home.split('/').next_back().unwrap()}]]);
+    parent["ceiling"]["integrity"] = json!([]);
+    parent["child_profiles"] = json!(["helper"]);
+    parent["loop_tools"] = json!(["delegate"]);
+    let world = World::new(
+        vec![
+            calls("delegate", json!({"profile":"helper","goal":"Order rye."})),
+            order(),
+            says("Placed."),
+            order(),
+            says("Done."),
+        ],
+        parent,
+    );
+    let mut child = world.profile.clone();
+    child.child_profiles.clear();
+    child.loop_tools.clear();
+    child.ceiling = Default::default();
+    world.write_named(&[("main", &world.profile), ("helper", &child)]);
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let id = c.open(None).unwrap().session;
+    c.order(&id, "Order and delegate.").unwrap();
+    let events = c.after_runs(&id, 1);
+    assert_eq!(states(&events), ["ok", "refused"], "{events:#?}");
+    assert_eq!(b.orders(), 1);
+}
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_run_9_a_new_plan_keeps_the_name_and_replaces_its_schema() {
+    let b = Bakery::start();
+    b.owner(&["name", &b.home, "shop", &b.app]);
+    let mut profile = b.profile(&["order"]);
+    profile["providers"][0]["source"]["built_in"]["settings"]["target"] =
+        json!(format!("{}/shop", b.home));
+    let world = World::new(
+        vec![
+            held(order()),
+            calls("order", json!({"loaf":"rye"})),
+            says("Done."),
+        ],
+        profile,
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let id = c.open(None).unwrap().session;
+    c.order(&id, "Order rye.").unwrap();
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    let new = BAKERY
+        .replace("{bread: string}", "{loaf: string}")
+        .replace("({bread},", "({loaf},")
+        .replace("push({bread})", "push({bread:loaf})");
+    fs::write(b.dir.path().join("shop.tsx"), new).unwrap();
+    let saved = b.owner(&["save", &b.home, "shop.tsx", "--first"]);
+    let other = b.owner(&["instantiate", &b.home, saved["lineage"].as_str().unwrap()]);
+    b.owner(&["unname", &b.home, "shop"]);
+    b.owner(&["name", &b.home, "shop", other["instance"].as_str().unwrap()]);
+    world.gateway.release(0);
+    let events = c.after_runs(&id, 1);
+    assert!(
+        events.iter().any(|e| e["kind"] == "tool-described"
+            && e["body"]["descriptor"]["input_schema"]["properties"]["loaf"]["type"] == "string"),
+        "{events:#?}"
+    );
+    assert_eq!(states(&events), ["failed", "ok"]);
+    assert_eq!(b.orders(), 0);
+    assert_eq!(b.orders_of(other["instance"].as_str().unwrap()), 1);
+}
+
+#[path = "fabric/peer.rs"]
+mod peer;
+
+#[test]
+#[ignore = "requires a separately built cf executable"]
+fn t_tool_20_instances_are_limited_to_the_agent_and_reused_by_handle() {
+    let b = Bakery::start();
+    let owner = b.home.split('/').next_back().unwrap();
+    // The session's write floor must fit the destination of the order.
+    let source = r#"import {pattern, handler, type PatternState, type Confidential, type Default} from "@commonfabric/pattern-language";
+type Orders = Confidential<Default<{bread:string}[], []>, readonly [{
+    type:"https://commonfabric.org/cfc/atom/User"; subject:"OWNER"
+}]>;
+interface State {title:string; orders:Orders}
+const order = handler<{bread: string}, State>(({bread}, state) => { state.orders.push({bread}); });
+export const NamedBakery = pattern((state: PatternState<State>) => ({heading:state.title, order:order(state)}));"#
+        .replace("OWNER", owner);
+    fs::write(b.dir.path().join("named.tsx"), source).unwrap();
+    let saved = b.owner(&["save", &b.home, "named.tsx", "--first"]);
+    let lock: Value = serde_json::from_str(saved["lock"].as_str().unwrap()).unwrap();
+    let title = lock["exports"]["active"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .find(|(name, _)| name.starts_with("input:") && name.ends_with(".title"))
+        .unwrap()
+        .1
+        .as_u64()
+        .unwrap();
+    let mut profile = b.profile(&[
+        "fabric_instantiate",
+        "fabric_instances",
+        "fabric_name",
+        "fabric_bind",
+        "fabric_describe",
+        "fabric_call",
+        "fabric_read",
+        "fabric_remove",
+    ]);
+    profile["ceiling"] = json!({"confidentiality":[[{"user":owner}]],"integrity":[]});
+    let handle = "{{capture.shop}}";
+    let mut describe = calls("fabric_describe", json!({"instance":handle}));
+    describe["capture"] = json!([{"name":"shop","output_of":0,"pointer":"/instance"}]);
+    let world = World::new(
+        vec![
+            calls(
+                "fabric_instantiate",
+                json!({"lineage":saved["lineage"],"bindings":{(title.to_string()):"Original"},"root":false}),
+            ),
+            describe,
+            calls("fabric_instances", json!({})),
+            calls("fabric_name", json!({"entity":handle,"name":"bakery"})),
+            calls(
+                "fabric_bind",
+                json!({"instance":handle,"input":title,"binding":"Sourdough shop"}),
+            ),
+            calls("fabric_read", json!({"target":handle,"query":"heading"})),
+            calls(
+                "fabric_call",
+                json!({"instance":handle,"verb":"order","args":{"bread":"rye"}}),
+            ),
+            calls("fabric_remove", json!({"instance":handle})),
+            says("Done."),
+        ],
+        profile,
+    );
+    let mut serving = world.serve();
+    let c = &mut serving.client;
+    let id = c.open(None).unwrap().session;
+    c.order(&id, "Create and inspect a bakery, then remove it.")
+        .unwrap();
+    let events = c.after_runs(&id, 1);
+    assert_eq!(
+        states(&events),
+        ["ok", "ok", "ok", "ok", "ok", "ok", "ok", "ok"],
+        "{events:#?}"
+    );
+    let requests = world.gateway.recorded();
+    let listed = String::from_utf8_lossy(&requests[3].body);
+    assert_eq!(listed.matches("created_at").count(), 1, "{listed}");
+    assert!(!listed.contains("cfrow1:"));
+    assert!(String::from_utf8_lossy(&requests[6].body).contains("Sourdough shop"));
+}

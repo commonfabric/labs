@@ -781,16 +781,22 @@ name = "harness-binary"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "commonfabric-core-address",
+ "commonfabric-core-identity",
+ "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-protocol",
  "futures-util",
  "getrandom 0.4.4",
  "harness-external-tools",
+ "harness-fabric",
  "harness-kit",
  "harness-loop",
  "harness-model",
  "harness-records",
  "harness-sandbox",
  "harness-store",
+ "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -801,6 +807,7 @@ dependencies = [
  "serde_path_to_error",
  "tokio",
  "tokio-tungstenite",
+ "tungstenite",
 ]
 
 [[package]]
@@ -818,6 +825,24 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "harness-fabric"
+version = "0.0.0"
+dependencies = [
+ "commonfabric-core-address",
+ "commonfabric-core-client",
+ "commonfabric-core-identity",
+ "commonfabric-core-kernel",
+ "commonfabric-core-protocol",
+ "harness-loop",
+ "harness-records",
+ "hex",
+ "serde",
+ "serde_json",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]

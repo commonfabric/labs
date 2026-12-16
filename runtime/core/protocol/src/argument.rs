@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 pub use commonfabric_core_store::schema::BlobRef;
 
 pub enum Argument {
+    Unit,
     Undefined,
     Null,
     Bool(bool),
@@ -40,6 +41,16 @@ pub fn encode_arguments(fields: &BTreeMap<u32, Argument>) -> Option<Vec<u8>> {
     Some(w.finish())
 }
 
+/// Encodes a query's positional parameters with the protocol literal writer.
+pub fn encode_parameters(values: &[Argument]) -> Option<Vec<u8>> {
+    let mut w = Writer::payload();
+    count(&mut w, values.len()).ok()?;
+    for value in values {
+        value.literal(&mut w, 0).ok()?;
+    }
+    Some(w.finish())
+}
+
 fn record(w: &mut Writer, fields: &BTreeMap<u32, Argument>, depth: usize) -> Result<()> {
     count(w, fields.len())?;
     for (id, value) in fields {
@@ -50,13 +61,49 @@ fn record(w: &mut Writer, fields: &BTreeMap<u32, Argument>, depth: usize) -> Res
 }
 
 impl Argument {
+    // A view takes literals. Only primitive tags through bytes are
+    // identical to the corresponding event input tags.
+    fn literal(&self, w: &mut Writer, depth: usize) -> Result<()> {
+        if depth >= 32 {
+            return Err(Error::Limit);
+        }
+        match self {
+            Self::Unit => w.byte(27),
+            Self::Undefined
+            | Self::Bool(_)
+            | Self::Int(_)
+            | Self::Number(_)
+            | Self::Text(_)
+            | Self::Bytes(_) => self.write(w, depth),
+            Self::Some(v) => v.literal(w, depth + 1),
+            Self::Array(values) => {
+                w.byte(8)?;
+                count(w, values.len())?;
+                for value in values {
+                    value.literal(w, depth + 1)?;
+                }
+                Ok(())
+            }
+            Self::Record(fields) => {
+                w.byte(9)?;
+                count(w, fields.len())?;
+                for (id, value) in fields {
+                    w.u32(*id)?;
+                    value.literal(w, depth + 1)?;
+                }
+                Ok(())
+            }
+            _ => Err(Error::Arguments),
+        }
+    }
+
     fn write(&self, w: &mut Writer, depth: usize) -> Result<()> {
         use Argument::*;
         if depth >= 32 {
             return Err(Error::Limit);
         }
         match self {
-            Undefined => w.byte(0),
+            Unit | Undefined => w.byte(0),
             Null => w.byte(6),
             Bool(v) => w.bytes(&[1, u8::from(*v)]),
             Int(v) | Time(v) | Date(v) => {
@@ -136,6 +183,20 @@ impl Argument {
 mod tests {
     use super::*;
     use crate::wire::Reader;
+
+    #[test]
+    fn query_literals_distinguish_unit_and_absence_and_reject_event_only_values() {
+        let values = [
+            Argument::Unit,
+            Argument::Undefined,
+            Argument::Array(vec![Argument::Bool(true)]),
+        ];
+        assert_eq!(
+            encode_parameters(&values).unwrap(),
+            [3, 0, 0, 0, 27, 0, 8, 1, 0, 0, 0, 1, 1]
+        );
+        assert!(encode_parameters(&[Argument::Array(vec![Argument::Row(3, [1; 32])])]).is_none());
+    }
 
     #[test]
     fn instance_addresses_retain_their_scope() {

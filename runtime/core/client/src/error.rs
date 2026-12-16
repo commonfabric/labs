@@ -44,7 +44,10 @@ impl ClientError {
             Err(e) => e,
         };
         if let Some(Failure(reply)) = error.downcast_ref() {
-            let class = reply["class"].as_str().map(str::to_owned);
+            let class = reply["class"]
+                .as_str()
+                .or_else(|| reply["reason"].as_str())
+                .map(str::to_owned);
             let message = reply["message"]
                 .as_str()
                 .map(str::to_owned)
@@ -61,6 +64,15 @@ impl ClientError {
                 Some("not-found") => Self::NotFound(message),
                 _ if class.as_deref() == Some("not-found") => Self::NotFound(message),
                 _ => Self::Refused { class, message },
+            };
+        }
+        if matches!(
+            error.downcast_ref(),
+            Some(commonfabric_core_identity::IdentityError::InvalidDelegation)
+        ) {
+            return Self::Refused {
+                class: Some("authority".into()),
+                message: error.to_string(),
             };
         }
         if error.is::<tokio::time::error::Elapsed>() {
@@ -117,6 +129,27 @@ impl ClientError {
 mod tests {
     use super::*;
     use crate::json;
+
+    #[test]
+    fn refusal_preserves_the_reason_without_parsing_the_message() {
+        for reason in ["authentication", "expired", "authority", "unavailable"] {
+            let reply = json!({"status":"refused","reason":reason,"message":"Session refused"});
+            let error = ClientError::classify(Failure(reply).into());
+            assert!(
+                matches!(error, ClientError::Refused { class: Some(class), .. } if class == reason)
+            );
+        }
+    }
+
+    #[test]
+    fn expired_delegation_at_challenge_is_an_authority_refusal() {
+        let error = ClientError::classify(
+            commonfabric_core_identity::IdentityError::InvalidDelegation.into(),
+        );
+        assert!(
+            matches!(error, ClientError::Refused { class: Some(class), .. } if class == "authority")
+        );
+    }
 
     #[test]
     fn closing_reports_the_lease_failure_reason() {

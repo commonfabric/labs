@@ -155,6 +155,34 @@ impl Client {
             .await
     }
 
+    /// Submits only against the described plan, without a gesture or automatic
+    /// redelivery. The caller can query the journal before deciding to replay.
+    pub async fn call_pinned(
+        &mut self,
+        address: &Address,
+        args: Json,
+        id: Id,
+        plan: Id,
+    ) -> Result<LabeledOutcome> {
+        let mut lease = self.clone();
+        lease.auto_reconnect = false;
+        let target = lease.target(address, true).await?;
+        if address.entity() == Some(&Entity::SpaceInstance)
+            && target.description.lineage.0 != *b"commonfabric-space-instance-v001"
+        {
+            return Err("Unexpected space interface".into());
+        }
+        if target.description.plan_hash.0 != plan {
+            return Err(crate::Failure(json!({"status":"plan-changed"})).into());
+        }
+        if target.export.needs_person {
+            return Err(usage("This verb requires a person").into());
+        }
+        lease
+            .submit_target(target, args, id, None, &mut |_| Ok(false))
+            .await
+    }
+
     pub(crate) async fn call_inner(
         &mut self,
         address: &Address,
@@ -164,10 +192,25 @@ impl Client {
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<LabeledOutcome> {
         let t = self.target(address, true).await?;
-        let reserved = t.description.lineage.0 == *b"commonfabric-space-instance-v001";
-        if address.entity() == Some(&Entity::SpaceInstance) && !reserved {
+        if address.entity() == Some(&Entity::SpaceInstance)
+            && t.description.lineage.0 != *b"commonfabric-space-instance-v001"
+        {
             return Err("Unexpected space interface".into());
         }
+        self.submit_target(t, args, id, required_surface, confirm)
+            .await
+    }
+
+    async fn submit_target(
+        &mut self,
+        t: Target,
+        args: Json,
+        id: Id,
+        required_surface: Option<Surface>,
+        confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
+    ) -> Result<LabeledOutcome> {
+        let address = &t.address;
+        let reserved = t.description.lineage.0 == *b"commonfabric-space-instance-v001";
         let reviewed = reviewed_verb(t.export.id).filter(|_| reserved);
         if required_surface.is_some() && reviewed.is_none() {
             return Err(usage("Expected a reviewed space verb").into());

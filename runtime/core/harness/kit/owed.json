@@ -49,15 +49,6 @@
     ]
   },
   {
-    "id": "AGENT-29",
-    "package": "H.7",
-    "tests": [
-      "T-AGENT-6",
-      "T-TOOL-16"
-    ],
-    "rest": "The Fabric provider, whose mediator is the server and which attaches neither the label nor the evidence."
-  },
-  {
     "id": "AGENT-30",
     "package": "H.9",
     "tests": [
@@ -85,14 +76,6 @@
       "T-RUN-6"
     ],
     "rest": "That no message of the protocol holds an entry of the handle table (T-RUN-6). A token of another session is refused in the tests of `harness-loop`, and a store that another user can reach in `tests/commands.rs` of `harness-binary`."
-  },
-  {
-    "id": "AGENT-41",
-    "package": "H.7",
-    "tests": [
-      "T-AGENT-10"
-    ],
-    "rest": "All of it: a child's engine session states the child's ceiling. The scenario that lists it has an endpoint."
   },
   {
     "id": "AGENT-42",
@@ -231,11 +214,11 @@
   },
   {
     "id": "AH-DIAG-1",
-    "package": "H.7",
+    "package": "H.6",
     "tests": [
       "T-RUN-13"
     ],
-    "rest": "As for RUN-23."
+    "rest": "Failures at the sandbox boundary."
   },
   {
     "id": "AH-INV-5",
@@ -296,15 +279,6 @@
     "rest": "A job that a pattern asked for and that goes on with no connection (T-RUN-12)."
   },
   {
-    "id": "RUN-9",
-    "package": "H.7",
-    "tests": [
-      "T-RUN-1",
-      "T-RUN-2"
-    ],
-    "rest": "The event of a tool that is described again (TOOL-18). Each other kind is in some scenario."
-  },
-  {
     "id": "RUN-10",
     "package": "H.8",
     "tests": [
@@ -352,11 +326,11 @@
   },
   {
     "id": "RUN-23",
-    "package": "H.7",
+    "package": "H.6",
     "tests": [
       "T-RUN-13"
     ],
-    "rest": "Failures at the boundaries `sandbox` and `mediator`. `tests/commands.rs` of `harness-binary` checks the status `run` exits with (T-RUN-13)."
+    "rest": "Failures at the sandbox boundary."
   },
   {
     "id": "RUN-27",
@@ -400,63 +374,6 @@
       "T-TOOL-12",
       "T-TOOL-10",
       "T-RUN-15"
-    ]
-  },
-  {
-    "id": "TOOL-13",
-    "package": "H.7",
-    "tests": [
-      "T-TOOL-16"
-    ]
-  },
-  {
-    "id": "TOOL-14",
-    "package": "H.7",
-    "tests": [
-      "T-TOOL-4"
-    ]
-  },
-  {
-    "id": "TOOL-15",
-    "package": "H.7",
-    "tests": [
-      "T-TOOL-4"
-    ]
-  },
-  {
-    "id": "TOOL-16",
-    "package": "H.7",
-    "tests": [
-      "T-AGENT-4"
-    ]
-  },
-  {
-    "id": "TOOL-17",
-    "package": "H.7",
-    "tests": [
-      "T-TOOL-4"
-    ]
-  },
-  {
-    "id": "TOOL-18",
-    "package": "H.7",
-    "tests": [
-      "T-TOOL-5",
-      "T-TOOL-16"
-    ]
-  },
-  {
-    "id": "TOOL-19",
-    "package": "H.7",
-    "tests": [
-      "T-TOOL-14"
-    ]
-  },
-  {
-    "id": "TOOL-20",
-    "package": "H.7",
-    "tests": [
-      "T-TOOL-6"
     ]
   },
   {
@@ -512,11 +429,11 @@
   },
   {
     "id": "TOOL-34",
-    "package": "H.7",
+    "package": "H.10",
     "tests": [
-      "T-TOOL-6",
       "T-TOOL-17"
-    ]
+    ],
+    "rest": "The signed index request belongs to H.10."
   },
   {
     "id": "TOOL-35",

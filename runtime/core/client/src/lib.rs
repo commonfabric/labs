@@ -48,6 +48,7 @@ pub use read::{Delivery, FollowHandle, Read};
 pub use session::{Client, ClientConfig, Credentials};
 pub use source::{Condition, Save, invalid_bundle};
 pub use typed::{TypedDelivery, TypedEdit, TypedField, TypedRow, TypedValue};
+pub use values::reference_paths;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type Id = [u8; 32];

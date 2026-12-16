@@ -296,6 +296,20 @@ async fn discover_endpoint(
     {
         return Err("Deployment identity mismatch".into());
     }
+    if credentials
+        .scope
+        .as_ref()
+        .is_some_and(|s| s.reads.is_some())
+        && credentials
+            .chain
+            .iter()
+            .any(|l| l.kind == commonfabric_core_identity::Kind::ActsFor)
+        && !body["offers"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == WRITE_BOUND))
+    {
+        return Err("Deployment does not offer acts-for-write-bound".into());
+    }
     Ok((uri, authority, deployment, body))
 }
 
@@ -388,6 +402,11 @@ impl Client {
         .map_err(ClientError::classify)
     }
 
+    /// Leaves recovery to a caller that queries settlement before replay.
+    pub fn manual_recovery(&mut self) {
+        self.auto_reconnect = false;
+    }
+
     /// Replaces this lease only after authenticating the same deployment.
     /// Handles and subscriptions on the prior lease remain bound to it.
     pub async fn reconnect(&mut self) -> ClientResult<()> {
@@ -407,6 +426,7 @@ impl Client {
         )
         .await?;
         next.journal_root = self.journal_root.clone();
+        next.auto_reconnect = self.auto_reconnect;
         Ok(next)
     }
 
@@ -595,6 +615,11 @@ impl Client {
         Ok(client)
     }
 
+    /// The lineage the deployment signed for a system pattern.
+    pub fn system_lineage(&self, name: &str) -> Option<Id> {
+        crate::fixed(self.system_patterns.as_ref()?[name].as_str()?).ok()
+    }
+
     /// Connection-local number. Session zero uses untagged messages.
     pub fn session(&self) -> u32 {
         self.session
@@ -642,6 +667,7 @@ struct Opening {
 }
 
 struct Proof {
+    requires_write_bound: bool,
     client_nonce: [u8; 16],
     principal: MlDsa65Did,
     bound: Option<u64>,
@@ -687,10 +713,11 @@ impl Opening {
             None
         };
         let client_nonce = random()?;
+        let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
         let open = Control::Open(Open {
             kind: ClientKind::Row,
             understands: vec!["base".into(), WRITE_BOUND.into(), LOCK_EDITS.into()],
-            requires: if actor.acts_for && actor.scope.reads.is_some() {
+            requires: if requires_write_bound {
                 vec!["base".into(), WRITE_BOUND.into()]
             } else {
                 vec!["base".into()]
@@ -707,6 +734,7 @@ impl Opening {
             client: None,
         });
         self.proof = Some(Proof {
+            requires_write_bound,
             client_nonce,
             principal: actor.principal,
             bound,
@@ -966,6 +994,9 @@ impl Connection {
                     || self.leases.contains_key(&id)
                 {
                     return Err("Invalid session principal or number".into());
+                }
+                if proof.requires_write_bound && !offers.iter().any(|name| name == WRITE_BOUND) {
+                    return Err("Session did not negotiate acts-for-write-bound".into());
                 }
                 self.limit = route.max_sessions.or(self.limit);
                 let routes = Arc::new(Routes::default());
