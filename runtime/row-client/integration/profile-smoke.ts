@@ -24,8 +24,6 @@ async function prepare(dir: string) {
       undefined,
       undefined,
       true,
-      undefined,
-      "rust",
     );
   }
   await buildConversation(dir + "/room");

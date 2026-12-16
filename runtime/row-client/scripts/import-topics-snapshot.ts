@@ -10,7 +10,8 @@ import { fromFileUrl, resolve } from "@std/path";
 import {
   decodeExecutablePlan,
   parsePlanLock,
-} from "../../../base/pattern-compiler/src/mod.ts";
+} from "@commonfabric/pattern-compiler/plan";
+
 import {
   type Bytes,
   decodeServerMessage,
@@ -293,7 +294,6 @@ export async function importTopics(
   dir: string,
   topics: SnapshotTopic[],
   exercise?: (origin: string) => Promise<void>,
-  compiler: "ts" | "rust" = "ts",
 ) {
   await Deno.mkdir(dir, { recursive: true });
   for await (const _entry of Deno.readDir(dir)) {
@@ -304,9 +304,6 @@ export async function importTopics(
     dir,
     "127.0.0.1:0",
     resolve(root, "runtime/row-client/demo/topics.json"),
-    false,
-    undefined,
-    compiler,
   );
   const core = resolve(root, "runtime/core");
   const status = await new Deno.Command("cargo", {
@@ -339,20 +336,16 @@ export async function importTopics(
 }
 
 if (import.meta.main) {
-  const { snapshot, out, limit, compiler } = parseArgs(Deno.args, {
-    string: ["snapshot", "out", "limit", "compiler"],
-    default: { compiler: "ts" },
+  const usage = "Expected --snapshot FILE --out DIR [--limit N]";
+  const { snapshot, out, limit } = parseArgs(Deno.args, {
+    string: ["snapshot", "out", "limit"],
+    unknown() {
+      throw new Error(usage);
+    },
   });
-  if (compiler !== "rust" && compiler !== "ts") {
-    throw new Error("Expected `--compiler=rust` or `--compiler=ts`.");
-  }
-  if (!snapshot || !out) {
-    throw new Error("Expected --snapshot FILE --out DIR [--limit N]");
-  }
+  if (!snapshot || !out) throw new Error(usage);
   await importTopics(
     out,
     await readTopics(snapshot, limit === undefined ? undefined : Number(limit)),
-    undefined,
-    compiler,
   );
 }

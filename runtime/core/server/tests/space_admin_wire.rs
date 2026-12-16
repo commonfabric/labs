@@ -621,8 +621,16 @@ async fn authority_is_rechecked_for_every_directory_request() {
             .await;
         assert!(matches!(control, Control::Welcome { .. }));
         subscribe(&mut s, target, 1).await;
+        if scope.reads.is_some() {
+            assert!(matches!(
+                read(&mut s, target, 3, vec![], None).await,
+                ServerMessage::Refusal(_)
+            ));
+        } else {
+            subscribe(&mut s, target, 3).await;
+        }
         assert!(matches!(
-            read(&mut s, target, 3, vec![], None).await,
+            read(&mut s, target, 4, vec![], None).await,
             ServerMessage::Refusal(_)
         ));
         if scope.role == Ceiling::Reader {
@@ -3216,5 +3224,201 @@ async fn t_xspace_15_revoked_unknown_and_deleted_spaces_refuse_in_equal_bytes() 
         )
         .await
     );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_space_13_members_visible_to_readers_only_without_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let mut reader = server.connect(2).await;
+    let mut outsider = server.connect(3).await;
+    let denied = exchange(&mut outsider, subscription(target.0, target.1, 3)).await;
+    assert!(matches!(
+        ServerMessage::decode(&denied).unwrap(),
+        ServerMessage::Refusal(_)
+    ));
+    assert_eq!(
+        denied,
+        exchange(
+            &mut server.connect(3).await,
+            subscription(id(11), target.1, 3)
+        )
+        .await
+    );
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        2,
+        SpaceVerb::Grant(person(3), Role::Sender),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(Subject::Everyone, Role::Sender),
+    )
+    .await;
+    assert!(matches!(
+        read(&mut outsider, target, 3, vec![], None).await,
+        ServerMessage::Refusal(_)
+    ));
+    for view in [4, 6, 7] {
+        assert!(matches!(
+            read(&mut reader, target, view, vec![], None).await,
+            ServerMessage::Refusal(_)
+        ));
+    }
+    let first = subscribe(&mut reader, target, 3).await;
+    assert_eq!(ids(&first.rows).len(), 4);
+    for subject in [id(1).to_vec(), id(2).to_vec(), id(3).to_vec(), vec![]] {
+        assert_value(&first.rows, Value::Bytes(subject));
+    }
+    for role in [Role::Owner, Role::Reader, Role::Sender] {
+        assert_value(&first.rows, Value::Enum(role as u32));
+    }
+    commit(
+        &mut owner,
+        target,
+        4,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    let next = rows(&mut owner, target, 3, None).await;
+    assert_eq!(ids(&first.rows), ids(&next));
+    commit(&mut owner, target, 5, SpaceVerb::Revoke(person(3))).await;
+    commit(
+        &mut owner,
+        target,
+        6,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    assert_ne!(ids(&next), ids(&rows(&mut owner, target, 3, None).await));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_space_13_room_members_advance_and_end_in_the_revoking_frame() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"import {members,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+    export const Page=pattern((s:PatternState<{name:Default<string,"">}>)=>({
+        people:members().map(m=>m.role),count:members().length
+    }));"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let view = lock.views.active["entry#Page.people"];
+    let mut owner = server.connect(1).await;
+    let mut writer = server.connect(2).await;
+    let mut newcomer = server.connect(3).await;
+    let first = subscribe(&mut writer, app, view).await;
+    assert_eq!(ids(&first.rows).len(), 2);
+    assert_value(&first.rows, Value::Enum(0));
+    assert_value(&first.rows, Value::Enum(3));
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let (added, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+    assert!(ended.is_empty());
+    assert_value(&added.deltas[0].delta, Value::Enum(1));
+    let mut keys =
+        commonfabric_core_abi::resolve::released_rows(&added.deltas[0].delta, true).unwrap();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), 1);
+    assert!(!ids(&first.rows).contains(&keys[0]));
+    let snapshot = subscribe(&mut newcomer, app, view).await;
+    assert_eq!(ids(&snapshot.rows).len(), 3);
+    assert!(ids(&snapshot.rows).contains(&keys[0]));
+    commit(&mut owner, target, 6, SpaceVerb::Revoke(person(3))).await;
+    let (removed, ended) = FrameMessage::decode_batch(&receive(&mut writer).await).unwrap();
+    assert!(ended.is_empty());
+    assert!(removed.deltas[0].delta.windows(32).any(|w| w == keys[0]));
+    let (batch, ended) = FrameMessage::decode_batch(&receive(&mut newcomer).await).unwrap();
+    assert!(batch.deltas.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].sub_id, view);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_space_13_member_rule_runs_without_a_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"import {members,onInsert,handler,pattern,type Principal,type PatternState,type Default} from '@commonfabric/pattern-language';
+    type State={history:Default<{count:number}[],[]>};
+    type Entry={role:"sender"|"reader"|"writer"|"owner";subject?:Principal};
+    const record=handler<Entry,State>((entry,s)=>{s.history.push({count:members().length});});
+    export const Page=pattern((s:PatternState<State>)=>{
+        onInsert(members(),record(s));
+        return {counts:s.history.map(row=>row.count)};
+    });"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!()
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    commit(
+        &mut owner,
+        target,
+        5,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        6,
+        SpaceVerb::Grant(person(3), Role::Writer),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        7,
+        SpaceVerb::Grant(person(4), Role::Reader),
+    )
+    .await;
+    drop(owner);
+    server.stop().await;
+    let server = Server::start(dir.path(), 99).await;
+    let mut reader = server.connect(4).await;
+    let rows = rows(
+        &mut reader,
+        app,
+        lock.views.active["entry#Page.counts"],
+        None,
+    )
+    .await;
+    assert_eq!(ids(&rows).len(), 2);
+    for count in [3.0f64, 4.0] {
+        assert_value(&rows, Value::Number(count.to_bits()));
+    }
     server.stop().await;
 }

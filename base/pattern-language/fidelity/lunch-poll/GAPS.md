@@ -19,11 +19,11 @@ and 390 px viewport widths. The development identity picker sits outside it.
 ## Native build and live checks
 
 The Rust CLI and its `--check-lock` replay produced the same plan bytes as
-`build-browser.ts --compiler=rust`. A separate native check called
-`compile_in_process`, compared the bytes, decoded each browser executable and
-checked its hash with `verify_plan` for the child and `verify_plan_with_imports`
-for the root. The D18 counts come from each executable's `flows` decisions.
-Runtime decisions still depend on the session and the event.
+`build-browser.ts`. A separate native check called `compile_in_process`,
+compared the bytes, decoded each browser executable and checked its hash with
+`verify_plan` for the child and `verify_plan_with_imports` for the root. The D18
+counts come from each executable's `flows` decisions. Runtime decisions still
+depend on the session and the event.
 
 | Plan           |  Bytes | Allowed | Decided at runtime | Refused |
 | -------------- | -----: | ------: | -----------------: | ------: |
@@ -89,7 +89,7 @@ compiler=runtime/core/target/debug/commonfabric-compiler
 "$compiler" --compile "$P/main.tsx" --out-dir "$out/cli"
 "$compiler" --compile "$P/main.tsx" --check-lock "$out/cli/root.lock" --out-dir "$out/replay"
 deno run -A runtime/row-client/scripts/build-browser.ts "$P/main.tsx" "$out/site" \
-  --compiler=rust --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
+  --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
 cmp "$out/replay/root.plan" "$out/site/instance.plan"
 cmp "$out/replay/link-0.plan" "$out/site/plans/"*.plan
 deno run -A runtime/row-client/demo/serve.ts --cache-assets --dev-principals 2 "$out/site/server.json"

@@ -20,6 +20,7 @@ use crate::{
 
 mod collaborative;
 mod evidence;
+mod presence;
 pub use commonfabric_core_protocol::payload::outcome;
 mod render;
 pub(super) mod server;
@@ -51,7 +52,8 @@ impl Core {
                 payload: named_values(&mut read)?,
             };
             read.finish()?;
-            self.browser
+            let mut output = self
+                .browser
                 .submit_with(gesture, now_ms, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
@@ -76,7 +78,9 @@ impl Core {
                         Ok(output)
                     }
                     other => Err(refusal(other)),
-                })
+                })?;
+            presence::append(self, &mut output, None);
+            Ok(output)
         })())
     }
 
@@ -87,7 +91,8 @@ impl Core {
             let now_ms = time(&mut read)?;
             read.finish()?;
             let deadline = self.browser.next_deadline(now_ms);
-            self.browser
+            let mut output = self
+                .browser
                 .tick_with(now_ms, |mut batch| {
                     if !self.retired.is_empty() {
                         batch
@@ -105,7 +110,9 @@ impl Core {
                     })
                 })
                 .inspect(|_| self.retired.clear())
-                .map_err(refusal)
+                .map_err(refusal)?;
+            presence::append(self, &mut output, Some(deadline.is_some()));
+            Ok(output)
         })())
     }
 
@@ -134,6 +141,9 @@ impl Core {
 
     fn deliver_message(&mut self, bytes: &[u8]) -> Result<Writer> {
         let (fragment, mut read) = Reader::message(bytes)?;
+        if fragment == 0x46 {
+            return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
+        }
         let tag = match fragment {
             4..=7 | 0x14 | 0x25 | 0x36 | 0x44 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
@@ -518,18 +528,37 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let evidence::Policy(access) = decode_binary(read)?;
     let bindings = table(read, 8, |r| Ok((PolicyId(r.u32()?), r.u32()?)))?;
     let floors = table(read, 8, |r| Ok((PolicyId(r.u32()?), decode_binary(r)?)))?;
-    let viewer_role = if read.remaining().starts_with(&(u32::MAX - 1).to_le_bytes()) {
+    let read_role = |read: &mut Reader| {
         use commonfabric_core_store::schema::Role;
-        read.u32()?;
-        Some(match read.byte()? {
+        Ok(match read.byte()? {
             0 => Role::Sender,
             1 => Role::Reader,
             2 => Role::Writer,
             3 => Role::Owner,
             _ => return Err(Error::Encoding),
         })
+    };
+    let viewer_role = if read.remaining().starts_with(&(u32::MAX - 1).to_le_bytes()) {
+        read.u32()?;
+        Some(read_role(read)?)
     } else {
         None
+    };
+    let space_members = if read.remaining().starts_with(&(u32::MAX - 2).to_le_bytes()) {
+        read.u32()?;
+        list(read, |r| {
+            Ok(commonfabric_core_exec::runtime::SpaceMember {
+                id: id_from_bytes(&r.fixed()?),
+                role: read_role(r)?,
+                subject: match r.byte()? {
+                    0 => None,
+                    1 => Some(r.fixed()?),
+                    _ => return Err(Error::Encoding),
+                },
+            })
+        })?
+    } else {
+        vec![]
     };
     let mounts = if read.remaining().starts_with(&u32::MAX.to_le_bytes()) {
         read.u32()?;
@@ -551,6 +580,7 @@ fn read_policy(read: &mut Reader) -> Result<BrowserPolicy> {
     let inputs = policy_inputs(read)?;
     Ok(BrowserPolicy {
         mounts,
+        space_members,
         viewer_role,
         inputs,
         position,

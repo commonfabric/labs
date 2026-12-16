@@ -133,7 +133,7 @@ impl State {
         }
         let mut base = World::default();
         for (&r, rel) in &plan.relations {
-            let path = format!("{}/{:?}", decl.name, rel.scope);
+            let path = format!("{}/{}", decl.name, rel.scope_name());
             if decl.lock.relations.active.get(&path) != Some(&r.0) {
                 continue;
             }

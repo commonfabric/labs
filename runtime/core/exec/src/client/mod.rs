@@ -20,6 +20,7 @@ pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
 mod outcome;
 mod prediction;
+pub mod presence;
 pub mod projected;
 mod slots;
 pub use slots::BrowserBatch;
@@ -35,6 +36,8 @@ pub use image::{
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
+    /// SPACE-21 rows, supplied only to a reader of a plan that consumes them.
+    pub space_members: Vec<crate::runtime::SpaceMember>,
     /// Authenticated effective role for this viewer and space.
     pub viewer_role: Option<commonfabric_core_store::schema::Role>,
     /// Owning space authenticated by the host when resolving module policies.
@@ -286,6 +289,7 @@ pub struct BrowserCore {
     classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
     snapshots: PlanMap<u32, Snapshot>,
+    presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: BrowserMounts,
     trees: slots::Trees,
@@ -404,6 +408,8 @@ impl BrowserCore {
         changes: views::Changes,
     ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
+        self.presence
+            .retain(|(sub, _), _| *sub != first.subscription.id);
         if self.session.as_ref().is_some_and(|current| {
             current.principal != first.session.principal
                 || (current.id != first.session.id
@@ -1392,6 +1398,7 @@ impl BrowserCore {
     fn remove_subscription(&mut self, id: u32) {
         self.trees.remove(id);
         self.snapshots.remove(&id);
+        self.presence.retain(|(sub, _), _| *sub != id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
             if event.subscription == id || event.dependencies.iter().any(|id| retired.contains(id))
@@ -1471,6 +1478,11 @@ impl BrowserCore {
             request.plan,
             snapshot.policy.partition,
         );
+        for ((sub, field), rows) in &self.presence {
+            if *sub == request.id {
+                world.presence.insert(field.clone(), rows.clone());
+            }
+        }
         Ok(world)
     }
 
@@ -1651,7 +1663,22 @@ impl BrowserCore {
                 evaluator.delivered = Some((&delivered, &sub.parameters));
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
-            let mut scene = compose(&world, &mut self.labels, &mut self.counters);
+            // A presence write can add or remove a list item. The ordinary
+            // prediction mask can update only scalar holes. Paint these
+            // session edits separately so other stored predictions remain masked.
+            let preview = presence::preview(
+                &world,
+                &verified,
+                &request,
+                &self.pending,
+                &self.session_local,
+                session.partition(),
+            );
+            let mut scene = compose(
+                preview.as_ref().unwrap_or(&world),
+                &mut self.labels,
+                &mut self.counters,
+            );
             if scene.is_some()
                 && (!verified.executable().sub_plans.is_empty()
                     || !verified.executable().interface.requires.is_empty()
@@ -1974,7 +2001,10 @@ pub fn session_reads(
             fields.insert(field.clone());
         }
     }
-    fields.retain(|field| plan.relations[&field.relation].scope == Scope::PerSession);
+    fields.retain(|field| {
+        plan.relations[&field.relation].scope == Scope::PerSession
+            && !plan.relations[&field.relation].presence()
+    });
     fields
 }
 
@@ -2012,7 +2042,10 @@ impl BrowserPolicy {
                 browser.id.clone(),
                 now.try_into().map_err(|_| Refusal::InvalidInput)?,
             )
-            .with_role(self.viewer_role),
+            .with_role(self.viewer_role)
+            // D38 uses the ambient space boundary for local data. Foreign
+            // projections carry an explicit source reader clause instead.
+            .with_members(&self.space_members, labels.public()),
             display,
         ))
     }

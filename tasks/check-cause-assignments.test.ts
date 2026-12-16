@@ -89,43 +89,6 @@ const TWO_CHILDREN = build("lobby.tsx", "s", [CHILD, CHILD]);
 
 const ROOT = fromFileUrl(new URL("..", import.meta.url));
 
-/**
- * A stand-in for the compiler of a checkout, at the paths the dump loads: a
- * module whose source names a pattern evaluates to one, and any other to no
- * default export.
- */
-const STAND_IN_COMPILER: Readonly<Record<string, string>> = {
-  "runtime/cli/lib/dev.ts": `
-    import { evaluate } from "../../runner/src/harness/evaluate.ts";
-    export const createRuntime = () => ({
-      harness: {
-        resolve: () => {},
-        compileToRecordGraph: () => ({ id: "", graph: {}, mainSpecifier: "" }),
-        evaluateRecordGraph: (_id, _graph, _main, program) => evaluate(program),
-      },
-      patternManager: {
-        registerEvaluatedModules: () => {},
-        getArtifactEntryRef: () => undefined,
-      },
-      dispose: () => {},
-    });
-  `,
-  "runtime/runner/src/harness/local-program.deno.ts": `
-    export const resolveLocalProgram = async (_resolve, { main }) => ({
-      main,
-      files: [{ name: "/main.tsx", contents: await Deno.readTextFile(main) }],
-    });
-  `,
-  "runtime/runner/src/harness/evaluate.ts": `
-    export const evaluate = (program) => ({
-      main: program.files[0].contents.includes("pattern")
-        ? { default: { nodes: [], argumentSchema: {}, result: {} } }
-        : {},
-    });
-  `,
-  "runtime/runner/src/harness/read-by-no-build.ts": "// a comment\n",
-};
-
 /** A change to a file under the gate's watched paths that no build reads. */
 const WATCHED_EDIT: Readonly<Record<string, string>> = {
   "runtime/runner/src/harness/read-by-no-build.ts": "// an edited comment\n",
@@ -985,7 +948,7 @@ describe("check-cause-assignments", () => {
             "base",
           ),
         ).rejects.toThrow(
-          /^dumping the base build failed:\n[^]*runtime\/cli\/lib\/dev\.ts/,
+          /^dumping the base build failed:\n[^]*tasks\/connector-tests\/runtime\.ts/,
         );
       } finally {
         await Deno.remove(root, { recursive: true });
@@ -1035,6 +998,8 @@ describe("check-cause-assignments", () => {
         removal?: "succeeds" | "fails";
       } = {},
     ): GateCheckout => ({
+      collectAllPatternFiles: () =>
+        Promise.resolve(["patterns/added.tsx", "patterns/room.tsx"]),
       git: async (...args) => {
         asked.push(args);
         switch (args[0]) {
@@ -1360,17 +1325,7 @@ describe("check-cause-assignments", () => {
       }
     }
 
-    /**
-     * Commits a repository holding a pattern, a helper module, a note, and the
-     * stand-in compiler, applies `change` to its working tree, and returns the
-     * result of running the gate there against that commit, with this
-     * checkout's own git and dumper. The repository's
-     * configuration lets the dump, whose modules are this checkout's, name the
-     * packages it imports, and compiles them with this checkout's compiler
-     * options. Deno caches one compiled copy of each module, so a dump compiled
-     * under other options replaces the copy a coverage profile of this test
-     * process was taken against, and that profile then fails to convert.
-     */
+    /** Runs the retired gate on a checkout with no Cell source trees. */
     async function runGate(
       change: Readonly<Record<string, string>>,
     ): Promise<{ code: number; stdout: string; stderr: string }> {
@@ -1382,7 +1337,7 @@ describe("check-cause-assignments", () => {
           join(ROOT, "deno.jsonc"),
         );
         await write(repo, {
-          ...STAND_IN_COMPILER,
+          "runtime/runner/src/harness/read-by-no-build.ts": "// a comment\n",
           "patterns/room.tsx": "// a pattern\n",
           "patterns/schemas.ts": "// a helper\n",
           "deno.jsonc": JSON.stringify({ imports, compilerOptions }),
@@ -1422,14 +1377,12 @@ describe("check-cause-assignments", () => {
       }
     }
 
-    it("exits 0 having compared the pattern, for a change that builds each pattern as the base does", async () => {
-      // The one run through real git and the real dumper; `main()` above
-      // holds each outcome to the facts a checkout supplies.
+    it("reports that it compared nothing when there are no Cell trees", async () => {
+      const { code, stdout, stderr } = await runGate(WATCHED_EDIT);
 
-      const { code, stdout } = await runGate(WATCHED_EDIT);
-
-      expect(stdout).toContain("compared 1 patterns");
-      expect(code).toBe(0);
+      expect(stdout).toContain("compared 0 patterns");
+      expect(stderr).toContain("compared no patterns");
+      expect(code).toBe(1);
     });
   });
 });

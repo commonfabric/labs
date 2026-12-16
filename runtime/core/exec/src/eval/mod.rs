@@ -633,7 +633,7 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
         let relation = &self.plan.relations[&key.relation];
-        if relation.scope != Scope::PerSession || !self.in_scope(key) {
+        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
             return None;
         }
         let row = self.world.rows.get(key)?;

@@ -5,6 +5,8 @@ import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
 import {
   checkPlainEvalIntegrity,
+  readPlainMembers,
+  readPlainPresence,
   readPlainPrincipal,
   readPlainRole,
 } from "./plain-eval.ts";
@@ -49,6 +51,22 @@ export type PerUser<T extends NonNullValue> = Scope<T, "user">;
 
 /** A field whose value belongs to a single session. */
 export type PerSession<T extends NonNullValue> = Scope<T, "session">;
+
+/** A session's ephemeral publication, cleared by assigning `undefined`. */
+export type Presence<T extends NonNullValue> = Scope<T, "presence"> | undefined;
+
+/** All current entries of this field, including the viewer's own tab. */
+export function present<T extends NonNullValue>(field: Presence<T>): readonly {
+  readonly principal: Principal;
+  readonly own: boolean;
+  readonly value: Exclude<T, undefined>;
+}[] {
+  return readPlainPresence(field) as readonly {
+    principal: Principal;
+    own: boolean;
+    value: Exclude<T, undefined>;
+  }[];
+}
 
 /** A field whose value starts at `Value`. */
 export type Default<
@@ -184,6 +202,20 @@ export type Verb<Event> = IsStoredType<Event> extends true
 export function myRole(ref?: object): "sender" | "reader" | "writer" | "owner" {
   return readPlainRole(ref);
 }
+
+/** Reads the current entries in the space containing the reference or this instance. */
+export function members(ref?: object): readonly {
+  readonly subject: Principal | undefined;
+  readonly role: ReturnType<typeof myRole>;
+}[] {
+  return readPlainMembers(ref);
+}
+
+/** Runs a bound handler once for each new entry in the current space. */
+export declare function onInsert(
+  rows: ReturnType<typeof members>,
+  handler: Verb<ReturnType<typeof members>[number]>,
+): void;
 
 /** Reads the one subject attested by the projected label. */
 export function principalOf(

@@ -1,10 +1,12 @@
 /** TypeScript JSX declarations for compiled-row views. */
 
+import type { Profile } from "../guest/contract.ts";
 import type { JSXElement } from "@commonfabric/api";
 
 import type {
   BlobRef,
   InstanceRef,
+  Presence,
   Principal,
   Text,
   TextRange,
@@ -58,6 +60,8 @@ export declare namespace JSX {
   interface IntrinsicElements extends
     Omit<
       NativeIntrinsic,
+      | "input"
+      | "div"
       | "cf-code-editor"
       | "cf-file"
       | "cf-submit-input"
@@ -75,6 +79,14 @@ export declare namespace JSX {
       | "rect"
       | "line"
     > {
+    input: Omit<NativeIntrinsic["input"], "onInput"> & {
+      onInput?: ((event: Event) => void) | Presence<string>;
+    };
+    div: Omit<NativeIntrinsic["div"], "onPointerMove"> & {
+      onPointerMove?:
+        | ((event: PointerEvent) => void)
+        | Presence<{ x: number; y: number }>;
+    };
     "cf-file": {
       name?: string;
       src?: BlobRef;
@@ -114,6 +126,7 @@ export declare namespace JSX {
             hasUnconfirmedBefore: boolean;
           };
         }) => void;
+        profiles?: readonly Profile[];
         highlights?: readonly { range: TextRange; active: boolean }[];
       };
     a: Omit<NativeIntrinsic["a"], "rel" | "target"> & {

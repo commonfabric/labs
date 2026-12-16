@@ -3,14 +3,8 @@
 Part of [the implementation plan](README.md). It runs beside milestones 0 to
 6 and needs no engine. It settles the pattern language by writing the hardest
 existing patterns in it and by checking every existing pattern against it.
-It also builds the static flow check, whose diagnostics reach authors of
-patterns on today's runtime before any engine exists. It emits no plans.
-Lowering to plans is [M7](m7-compiler.md), which starts after Gate A.
-
-The lane builds two checkers. The transition checker is a TypeScript
-program that reports on patterns of today's runtime (PLAN-86). The
-compiler's own parser, type checker, and checker are Rust, in the
-`compiler` crate, and M7 adds the lowering to them.
+The native parser and type checker live in the Rust `compiler` crate.
+[M7](m7-compiler.md) owns lowering and static flow analysis.
 
 Specification:
 [Pattern language](../../specs/compiled-row-runtime/02-pattern-language.md),
@@ -28,13 +22,12 @@ compiler exists.
 
 ## Work packages
 
-L.1 and L.2 start together. L.3 needs L.2. L.4 needs L.3. L.5 needs L.1, L.4,
+L.1 and L.2 start together. L.4 needs L.2. L.5 needs L.1, L.4,
 and L.10. L.6 starts with L.2 and generates its search vectors when L.2's
 reference implementations are merged. L.10 needs L.1 and L.2. L.7 needs L.1
 and, for each workload, the hand-written plan of the milestone that builds it:
 [M3](m3-one-vote.md) for the vote, [M4](m4-views-and-demand.md) for the board,
-and [M5](m5-rows-and-composition.md) for the room and the Home. L.8 needs L.3,
-and L.9 needs L.8. L.11 needs L.2 and the Cargo workspace of
+and [M5](m5-rows-and-composition.md) for the room and the Home. L.11 needs L.2 and the Cargo workspace of
 [M0.4](m0-controls-and-floors.md), and L.5 needs L.11.
 
 ### L.1 Four patterns written in the language
@@ -104,56 +97,15 @@ and L.9 needs L.8. L.11 needs L.2 and the Cargo workspace of
 - **Done when.** The package is a workspace member, and L.1's sources import
   only from it.
 
-### L.3 The transition checker
+### L.4 The rewrite inventory
 
-- [ ] **Goal.** The transition checker (PLAN-86), in
-      `base/pattern-compiler/`, types a pattern of today's runtime with
-      the TypeScript compiler and reports every construct outside the
-      language, with its location and the typed rewrite that would bring
-      it in.
-- **Read first.** Compiler and plan: stages, diagnostics, the checker.
-  Pattern language: typing rules, the standard library table, what is
-  excluded.
-- **Files owned.** `base/pattern-compiler/src/check/` and its tests.
-- **Tests.** One fixture per rule, accepted and rejected. A fixture that
-  renames every helper and reorders every declaration gets the same report.
-  A policy value given through a constant that does not resolve is reported.
-- **Out of scope.** Lowering. The transition checker produces no plan,
-  and it is not the checker that decides what the language accepts, which
-  is L.11's.
-- **Done when.** Its report on a fixture pattern of today's runtime names
-  each construct of the fixture that is outside the language, and L.4 can
-  run it over the tree.
-
-### L.4 The census
-
-- [ ] **Goal.** The transition checker has run over every pattern that
-      `deno task cfcheck` compiles, and a record says how large the rewrite
-      is. This is the transition census. The language census, in which an
-      accepted module is one whose plan verifies and agrees with its
-      source (PLAN-75), is [M7](m7-compiler.md)'s.
-- **Read first.** Compiler and plan: the census, PLAN-71 to PLAN-74.
-- **Role.** Measurer for the run; an implementer for the script.
-- **Rules.** The record says "accepted by the transition checker" and
-  never "accepted" or "compiles", because it produces no plan. The script has no
-  classifier of its own (PLAN-71). It counts each executable body exactly
-  once, including a handler or a derived value declared inside a pattern
-  function (PLAN-72). It fails when it is given no files, and its report
-  names the directories it read (PLAN-73).
-- **Tests.** T-PLAN-12: on a fixture with a known number of bodies, the
-  script's total equals an independent count.
-- **What the record counts.** Per module, as PLAN-74 lists: whether the
-  checker accepts it whole, and the number of executable bodies it holds
-  and how many of them the checker accepts, beside the count of whole
-  modules and never in its place. For the rest, each rejected construct by
-  kind. Fields redirected after the fact
-  that their owner's types do not declare as references. Handlers that
-  write a field they were passed and not its row. Sub-patterns with state
-  applied to a derived collection. Keys built from strings. Lists encoded in
-  strings. Standard-library methods used and not supported. Handlers that
-  take identity, time, or clearance as an argument.
-- **Done when.** The record is under `docs/history/`, indexed, and produced
-  by one command.
+- [ ] **Goal.** Record the changes each module needs for a rewrite (LANG-79).
+      Count uses of encoded keys and lists, missing reference declarations,
+      unsupported library members and handlers that take identity, time or
+      clearance from an event. Include imported modules.
+- **Read first.** The original pattern and its tests under `patterns-legacy/`.
+- **Done when.** The inventory covers every original and L.5 can use its
+  counts. The language census (PLAN-71 to PLAN-75) checks the rewrites.
 
 ### L.5 The language's definition
 
@@ -215,68 +167,11 @@ and L.9 needs L.8. L.11 needs L.2 and the Cargo workspace of
   the fourth agrees. This holds the hand-written plans to the meaning of
   the source before a compiler exists.
 
-### L.8 The static flow check for handler writes
+### L.8 and L.9 Static flow checks
 
-- [ ] **Goal.** The transition checker reports a handler write that the
-      pattern's declarations forbid, at the write, with the read that
-      caused it. It runs from `deno task cfcheck` and `cf check` on
-      patterns that run on today's runtime.
-- **Read first.** Compiler and plan:
-  [static flow checking](../../specs/compiled-row-runtime/03-compiler-and-plan.md#static-flow-checking),
-  label derivations.
-  [Labels and policy](../../specs/compiled-row-runtime/08-labels-and-policy.md#labels-inside-a-function):
-  labels inside a function, observations.
-  [The correspondence procedure](../../development/cfc-spec-correspondence.md),
-  to classify the change before writing it.
-- **Files owned.** `base/pattern-compiler/src/flow/` and its tests. The
-  wiring in the command that runs the checker.
-- **Rules.** The check holds no rule about which label flows to which. It
-  takes the flow decision as a parameter (PLAN-86), and the caller passes
-  today's runtime's decision. The compiler's own flow check, which asks
-  the kernel, is [M7.8](m7-compiler.md)'s. `base/` imports nothing from
-  `runtime/` for this. The check tracks, for each write, what influenced
-  the value, the destination, and whether the write runs, through helper
-  calls. A site gets a static verdict only when none of the conditions of
-  PLAN-78's last row holds: no term depends on a row's label, a grant, the
-  acting principal, the label of an argument, a time such as an expiry, or
-  the ceiling of a sink, and none is `Dynamic`. Any other site compiles and
-  keeps its check at run time. A site refused on every path is a compile
-  error, and a site refused on some paths is a notice (PLAN-80). One thing
-  is staged: for a pattern that was in the tree before the check,
-  `deno task cfcheck` prints the error and does not fail until the owner
-  has read L.8's record and turns the failure on. For any other pattern,
-  and in the check's own tests, the error fails the compile.
-- **Tests.** T-PLAN-19 and T-PLAN-20, written first. The three cases of
-  T-PLAN-19 are the acceptance test: a public write that happens only when
-  a private row exists is reported with both locations, a permitted write
-  compiles, and a write whose legality depends on the caller compiles and
-  is allowed and refused by today's runtime, caller by caller, as the
-  check's influences predict.
-- **Out of scope.** What a query reveals, which is L.9. Skipping any check
-  at run time, which is [M7.7](m7-compiler.md).
-- **Done when.** The three cases pass, the check has run over every pattern
-  `deno task cfcheck` compiles, and a record under `docs/history/` counts
-  the sites by verdict and lists each site reported as refused, with
-  whether a person judged it a real defect.
-
-### L.9 The static flow check for queries, and the site of a refusal
-
-- [ ] **Goal.** The transition checker's flow check covers what a query
-      or a view reveals through membership, order, and counts. A refusal
-      at run time on today's runtime is explained from the same
-      influences.
-- **Read first.** Compiler and plan: PLAN-48, PLAN-82, PLAN-84. Labels and
-  policy: projections, LABEL-88.
-- **Files owned.** `base/pattern-compiler/src/flow/`, and the part of the
-  test runner that prints a refusal.
-- **Rules.** The explanation of a refusal is shown only to a caller who may
-  read what the refusal depends on. In a test that an author runs as the
-  acting principal, that is the author.
-- **Tests.** T-PLAN-22. For T-PLAN-19's third case, the refusal printed by
-  the test runner names the lookup and the write.
-- **Done when.** A new record under `docs/history/`, with the metadata
-  header and an index entry, lists the sites found in queries and links to
-  L.8's record. L.8's record is not edited.
+[M7](m7-compiler.md) checks handler writes and query disclosures in the
+native compiler. Its diagnostics identify the source locations of the
+influences and the refused action (PLAN-76 to PLAN-86).
 
 ### L.11 The compiler's checker
 
@@ -319,11 +214,11 @@ and L.9 needs L.8. L.11 needs L.2 and the Cargo workspace of
   extensions, and the types it prints agree with the TypeScript compiler
   on them (T-LANG-20).
 - The static flow check passes T-PLAN-19's three acceptance cases,
-  T-PLAN-20, and T-PLAN-22, and its records over the tree exist.
+  T-PLAN-20 and T-PLAN-22 in the native compiler.
 - The four workload patterns and the chat extensions of L.10 are written
   in the language with nothing encoded around it, and L.5 has answered
   every finding of their `NEEDS.md` files.
-- The census finds no existing pattern that needs something the language, a
+- The inventory finds no existing pattern that needs something the language, a
   guest frame, or a connector cannot express, or each such case has a
   decision by the owner.
 - The owner has accepted the language's definition.

@@ -251,6 +251,71 @@ impl<'a> Lower<'a, '_> {
         Ok(out)
     }
 
+    pub(super) fn presence_field(
+        &self,
+        f: &Frame,
+        e: &Expression,
+    ) -> Result<(FieldUse, QueryId, Trace)> {
+        let Some(Binding::Field(name)) = self.binding(f, e) else {
+            return Err(f.fail("expected a presence field"));
+        };
+        let slot = self
+            .state
+            .get(&name)
+            .ok_or_else(|| f.fail("unknown presence field"))?;
+        let field = slot
+            .field
+            .ok_or_else(|| f.fail("expected a presence field"))?;
+        let def = &self.plan.relations[&slot.relation].fields[&field];
+        if def.storage != StorageClass::Presence {
+            return Err(f.fail("expected a presence field"));
+        }
+        Ok((
+            FieldUse {
+                relation: slot.relation,
+                field,
+            },
+            QueryId(slot.input.0),
+            [self.influence(f, &name, e.span(), def.floor, true)].into(),
+        ))
+    }
+
+    pub(super) fn presence_type(&mut self, field: &FieldUse) -> TypeId {
+        let value = self.plan.relations[&field.relation].fields[&field.field]
+            .ty
+            .ty;
+        let own = self.ty(TypeDef::Bool);
+        let principal = self.ty(TypeDef::Principal);
+        self.record_type(
+            vec!["own".into(), "principal".into(), "value".into()],
+            [
+                (0, field_type(own)),
+                (1, field_type(principal)),
+                (2, field_type(value)),
+            ]
+            .into(),
+        )
+    }
+
+    pub(super) fn space_member_type(&mut self) -> TypeId {
+        let role = self.ty(viewer_role_type());
+        let subject = self.ty(TypeDef::Principal);
+        self.record_type(
+            vec!["role".into(), "subject".into()],
+            [
+                (0, field_type(role)),
+                (
+                    1,
+                    FieldType {
+                        optional: true,
+                        ..field_type(subject)
+                    },
+                ),
+            ]
+            .into(),
+        )
+    }
+
     pub(super) fn search(
         &mut self,
         f: &mut Frame,
@@ -258,22 +323,44 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
-        if name == "myRole" {
-            let viewer = f
-                .context
-                .get("viewer")
-                .filter(|_| f.pure)
-                .ok_or_else(|| {
+        if name == "present" {
+            let (field, query, trace) = self.presence_field(f, args[0])?;
+            let element = self.presence_type(&field);
+            self.presence_query(query, field, element);
+            return Ok(f.push(
+                self.ty(TypeDef::Array { element }),
+                Operation::Query {
+                    query,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+                trace,
+            ));
+        }
+        if matches!(name, "myRole" | "members") {
+            let viewer = f.context.get("viewer").filter(|_| f.pure).map(|v| v.id);
+            if name == "myRole" {
+                viewer.ok_or_else(|| {
                     self.graph.error(
                         &f.file,
                         c.span,
                         "LANG-125",
                         "myRole is available only in views and derived values",
                     )
-                })?
-                .id;
+                })?;
+            }
             let mut trace = Trace::new();
-            trace.insert(self.influence(f, "viewer", c.span, None, true));
+            trace.insert(self.influence(
+                f,
+                if name == "myRole" {
+                    "viewer"
+                } else {
+                    "members"
+                },
+                c.span,
+                None,
+                true,
+            ));
             let reference = if let [arg] = args {
                 match self.binding(f, arg) {
                     Some(Binding::Row(_, id)) => Some(id),
@@ -291,6 +378,24 @@ impl<'a> Lower<'a, '_> {
             } else {
                 None
             };
+            if name == "members" {
+                let element = self.space_member_type();
+                let ty = self.ty(TypeDef::Array { element });
+                return Ok(f.push(
+                    ty,
+                    Operation::Library {
+                        op: if viewer.is_some() {
+                            LibraryOpId::VIEWER_MEMBERS
+                        } else {
+                            LibraryOpId::SPACE_MEMBERS
+                        },
+                        arguments: viewer.into_iter().chain(reference).collect(),
+                        regex: None,
+                    },
+                    trace,
+                ));
+            }
+            let viewer = viewer.unwrap();
             let ty = self.ty(viewer_role_type());
             return Ok(f.push(ty, Operation::MyRole { viewer, reference }, trace));
         }
@@ -381,7 +486,7 @@ impl<'a> Lower<'a, '_> {
         if matches!(name, "isReady" | "isUnavailable" | "isRefused") {
             if matches!(name, "isRefused" | "isReady")
                 && let Expression::CallExpression(call) = args[0].get_inner_expression()
-                && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole")
+                && matches!(self.graph.facts.calls.get(&(f.file.clone(), call.span.start, call.span.end)), Some((_,Ty::Author(name),_)) if name == "myRole" || name == "members")
             {
                 let role = self.expr(f, args[0])?;
 

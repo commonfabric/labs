@@ -36,13 +36,9 @@ use super::compose::Effects;
 type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 
 pub(super) enum Input<'a> {
+    Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a Peer, &'a super::demand::Activation),
-    Verb(
-        &'a Peer,
-        &'a EventMessage,
-        Role,
-        Option<&'a crate::directory::Surface>,
-    ),
+    Verb(&'a Peer, &'a EventMessage, Role, Option<&'a CreationPolicy>),
     Response(&'a ResponseEvent),
 }
 
@@ -351,21 +347,19 @@ impl Live {
                     seed,
                 );
                 let limits = BatchLimits::default();
-                let challenge = crate::directory::gesture::challenge(peer, message);
-                let surface = settings.reviewed_actions.iter().find(|a| {
-                    a.matches(installed.hash, message.handler)
-                        && challenge.is_none_or(|c| {
-                            crate::auth::decode_hex::<32>(&a.template) == Some(c.template_hash)
-                                && a.action == c.action_node.to_string()
-                        })
-                });
+                let missing_evidence = message.evidence.is_none()
+                    && (installed.plan.interface.reviewed_writers.contains(&handler)
+                        || settings
+                            .reviewed_actions
+                            .iter()
+                            .any(|s| s.matches(installed.hash, message.handler)));
                 let prepared = if queued.byte_len() > limits.max_bytes {
                     Err(ReasonClass::Budget)
-                } else if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
+                } else if missing_evidence || branch.is_some() && message.evidence.is_some() {
                     Err(ReasonClass::Evidence)
                 } else {
                     execution.run(
-                        Input::Verb(peer, message, required, surface),
+                        Input::Verb(peer, message, required, Some(settings)),
                         &installed,
                         instance,
                         handler,
@@ -687,7 +681,7 @@ impl Execution<'_> {
         let declined = |d| {
             let outcome = match input {
                 Input::Verb(_, m, ..) => invocation(self.generation, m, d, false),
-                Input::Response(_) | Input::Demand(..) => {
+                Input::Response(_) | Input::Member(..) | Input::Demand(..) => {
                     EventOutcome::Refused(RefusalReason::class(ReasonClass::Policy))
                 }
             };
@@ -703,7 +697,7 @@ impl Execution<'_> {
                 }
                 (Some(peer), definition, required)
             }
-            Input::Response(_) | Input::Demand(..) => (
+            Input::Response(_) | Input::Member(..) | Input::Demand(..) => (
                 None,
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler).max(Role::Writer),
@@ -739,10 +733,11 @@ impl Execution<'_> {
             } else {
                 super::windows::Review::Fresh(&mut projection.labels)
             };
-            template = Some(
+            template = Some((
+                action,
                 live.review_action(peer, instance, handler, &action, source)
                     .ok_or(ReasonClass::Evidence)?,
-            );
+            ));
         }
         let Projection {
             configured,
@@ -795,7 +790,7 @@ impl Execution<'_> {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         let mut claim = None;
-        if let Input::Verb(peer, message, _, surface) = input {
+        if let Input::Verb(peer, message, _, settings) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
             let target = if plan
@@ -823,17 +818,24 @@ impl Execution<'_> {
             } else {
                 None
             };
+            let surface = settings.and_then(|settings| {
+                settings.surface(
+                    installed.hash,
+                    message.handler,
+                    template.as_ref().map(|(action, state)| (action, state)),
+                )
+            });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
                 let id = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
-                    surface,
+                    surface.as_ref(),
                     &mut caller,
                     target,
                     template
                         .as_ref()
-                        .map(|t| (t, installed.hash, handler, event.ingress)),
+                        .map(|(_, t)| (t, installed.hash, handler, event.ingress)),
                 )
                 .map_err(|_| ReasonClass::Evidence)?
                 .ok_or(ReasonClass::Evidence)?;
@@ -916,6 +918,19 @@ impl Execution<'_> {
         }
         let mut fuel = 1_000_000;
         let argument = match input {
+            Input::Member(id, key) => {
+                let rule = &plan.rules[&id];
+                fuel = rule.budget.fuel;
+                let mut counters = Default::default();
+                let output = evaluator.query(rule.query, &[], &mut labels, fuel, &mut counters)?;
+                fuel = fuel.saturating_sub(counters.fuel_used);
+                output
+                    .rows
+                    .into_iter()
+                    .find(|row| row.id == key)
+                    .ok_or(ReasonClass::NotFound)?
+                    .record
+            }
             Input::Demand(viewer, activation) => {
                 fuel = plan.rules[&activation.id].budget.fuel;
                 activation.argument(self, viewer, &mut labels, &mut fuel)?
@@ -935,7 +950,7 @@ impl Execution<'_> {
                     &mut labels,
                 )
                 .ok_or(ReasonClass::Invalid)?;
-                if let Some(template) = template {
+                if let Some((_, template)) = template {
                     let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
                         return Err(ReasonClass::Invalid);
                     };
@@ -1760,6 +1775,97 @@ fn installation(
 }
 
 impl Live {
+    /// Run insertion handlers from the durable membership transition. No
+    /// subscriber or caller-provided argument participates in the firing.
+    pub(in crate::directory) fn member_inserted(
+        mut self,
+        key: commonfabric_core_ir::identity::Id,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let instances = self.core.rule_instances().collect::<Vec<_>>();
+        for instance in instances {
+            let id = instance.instance_id;
+            let actor = instance.created_by;
+            if !self.core.role(actor).is_some_and(Role::can_write) {
+                continue;
+            }
+            let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
+                continue;
+            };
+            let Some(installed) = installation(&mut self.reader.borrow_mut(), id, actor, row.plan)?
+            else {
+                continue;
+            };
+            let plan = &installed.plan;
+            for (&rule_id, rule) in &plan.rules {
+                if !matches!(rule.trigger, RuleTrigger::Change)
+                    || !matches!(rule.mode, RuleMode::EveryOccurrence)
+                    || !matches!(rule.principal, RulePrincipal::InstanceOwner)
+                    || !matches!(plan.queries[&rule.query].nodes.as_slice(),[node] if plan.member_scan(&node.operator)==Some(&[]))
+                    || plan.interface.reviewed_writers.contains(&rule.handler)
+                    || plan.interface.trusted_actions.contains_key(&rule.handler)
+                    || !plan.handlers[&rule.handler].effects.effects.is_empty()
+                {
+                    continue;
+                }
+                let target = EventTarget {
+                    instance: *id.as_bytes(),
+                    handler: rule.handler.0,
+                    owning_row: None,
+                };
+                self = self.with_ingress(settings)?;
+                let time = now() as i64;
+                let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+                    actor,
+                    target,
+                    Some(key.as_bytes().to_vec()),
+                    time,
+                    time,
+                )?
+                else {
+                    continue;
+                };
+                let mut seed = [0; 32];
+                getrandom::fill(&mut seed)?;
+                let queued = entry.queue(row.plan.0, vec![], None, time, seed);
+                let prepared = self
+                    .execution()
+                    .run(
+                        Input::Member(rule_id, key),
+                        &installed,
+                        target.instance,
+                        rule.handler,
+                        &queued,
+                        &self.application.effects,
+                    )
+                    .unwrap_or_else(|reason| {
+                        (
+                            EventOverlay::new(EventOutcome::Refused(RefusalReason::class(reason))),
+                            vec![],
+                            Effects::default(),
+                        )
+                    });
+                let mut store = self.core.into_store()?;
+                commit(
+                    &mut store,
+                    &self.application.effects,
+                    Some(plan),
+                    queued,
+                    prepared,
+                    None,
+                )?;
+                self.core = SpaceInstance::open(store, settings.sender_role)?;
+                settings.configure(&mut self.core);
+                self.position = self
+                    .core
+                    .store()
+                    .reader()?
+                    .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+            }
+        }
+        Ok(self)
+    }
+
     pub(in crate::directory) fn deliver(
         mut self,
         settings: &CreationPolicy,

@@ -60,11 +60,24 @@ pub fn viewer_role_type() -> TypeDef {
 impl Block {
     /// Whether a viewer's membership is read anywhere in this structured body.
     pub fn reads_viewer_role(&self) -> bool {
+        self.reads_membership(true)
+    }
+
+    /// Visits nested arms as well as the outer function.
+    pub fn reads_space_members(&self) -> bool {
+        self.reads_membership(false)
+    }
+
+    fn reads_membership(&self, role: bool) -> bool {
         let mut pending = vec![self];
         while let Some(block) = pending.pop() {
             for instruction in &block.instructions {
                 match &instruction.operation {
-                    Operation::MyRole { .. } => return true,
+                    Operation::MyRole { .. } if role => return true,
+                    Operation::Library {
+                        op: LibraryOpId::SPACE_MEMBERS | LibraryOpId::VIEWER_MEMBERS,
+                        ..
+                    } if !role => return true,
                     Operation::Block { arm } => pending.push(&arm.body),
                     Operation::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
                     Operation::Loop { body, .. } => pending.push(body),
@@ -84,6 +97,49 @@ impl Block {
 }
 
 impl ExecutablePlan {
+    /// A direct projection of members preserves SPACE-9 entry identity.
+    /// Only this exact function returns the unmodified snapshot in source order.
+    pub fn member_scan<'a>(&self, operator: &'a Operator) -> Option<&'a [QueryArgument]> {
+        let Operator::ApplyWithArguments {
+            sources,
+            arguments,
+            function,
+            ..
+        } = operator
+        else {
+            return None;
+        };
+        let block = &self.functions.get(function.0 as usize)?.body;
+        let [
+            Instruction {
+                operation:
+                    Operation::Library {
+                        op: LibraryOpId::SPACE_MEMBERS,
+                        arguments: args,
+                        regex: None,
+                    },
+                ..
+            },
+        ] = block.instructions.as_slice()
+        else {
+            return None;
+        };
+        (sources.is_empty()
+            && args.len() == arguments.len()
+            && matches!(args.as_slice(), [] | [ValueId(0)])
+            && matches!(block.exit,Exit::Return{value:Some(id)} if id.0 as usize==args.len()))
+        .then_some(arguments)
+    }
+
+    /// Includes both scalar reads and keyed list scans.
+    pub fn reads_space_members(&self) -> bool {
+        self.functions.iter().any(|f| f.body.reads_space_members())
+    }
+
+    pub fn reads_membership(&self) -> bool {
+        self.reads_viewer_role() || self.reads_space_members()
+    }
+
     /// Membership changes can invalidate a view without touching an application row.
     pub fn reads_viewer_role(&self) -> bool {
         self.functions.iter().any(|f| f.body.reads_viewer_role())
@@ -402,6 +458,8 @@ impl LibraryOpId {
     pub const MEMBER_VIEW: u8 = 0xf3;
     pub const MEMBER_UNAVAILABLE: u8 = 0xf4;
     pub const VIEW_UNAVAILABLE: u8 = 0xf5;
+    pub const SPACE_MEMBERS: Self = Self(0xffff_0106);
+    pub const VIEWER_MEMBERS: Self = Self(0xffff_0107);
     pub const UNAVAILABLE: Self = Self(0xffff_0105);
 
     /// Read a named export through the authenticated member snapshot. The

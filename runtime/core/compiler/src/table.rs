@@ -200,6 +200,8 @@ pub fn language() -> Table {
         ("handler", "function", &[2][..]),
         ("hasError", "function", &[0][..]),
         ("principalOf", "function", &[0][..]),
+        ("onInsert", "function", &[0][..]),
+        ("members", "function", &[0][..]),
         ("myRole", "function", &[0][..]),
         ("hasIntegrity", "function", &[1][..]),
         ("isObsolete", "function", &[0][..]),

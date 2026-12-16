@@ -117,93 +117,40 @@ Each of these gates fails CI on its own, and none of them run as part of
   classifications in `runtime/core/cf/src/surface.rs`.
 - `deno task check-command-docs` checks the public leaf commands in the
   same tree against their help and [manual](cf.md).
-- `deno task check-local-program` — a program built from local files by hand
-  rather than through `resolveLocalProgram`, which silently drops any data files
-  the caller attached
-- `deno task check-baselines-append-only` — a pattern baseline that was deleted
-  rather than added to. Moving a baseline counts as deleting it, so a pattern
-  that moves leaves its baselines where they are: its move goes in
-  `runtime/runner/src/pattern-key-moves.ts`, and `deno task pattern-compat`
-  reads them under every key the pattern had
-- `deno task check-cause-assignments` — a change to how patterns are built
-  that moves an anonymous cell of an in-tree pattern to a new
-  `{ $generated: N }` number while the pattern's source stays the same. The runtime mints such a cell's id from
-  its number, so a deployed piece would read each moved cell's state from the
-  document another cell wrote, under a pattern identity that did not change.
-  The gate compiles every pattern with the merge base's compiler and with the
-  change's, without type checking, each under its own revision's experimental
-  flag defaults (it runs the compiles without the environment variables that
-  set a flag), and compares the builds of each pattern
-  whose source files match, telling a cell apart from its neighbors by what
-  writes it rather than by its schema, which the schema generator reshapes
-  without moving anything. Cells holding state that share a description are
-  told apart by their order, so where their count or their numbers change,
-  which cell went where cannot be told: the gate fails on that as well, and
-  reports each build's numbers for them, or names them added or removed where
-  only one build has any. Cells holding no state that share a description are
-  reported the same way, but fail the gate only through a move the pairing
-  reports among them. A pattern that fails to compile on
-  either side fails the gate, unless that side's own
-  `tasks/pattern-compat-unevaluable.ts` lists it. A pattern the merge base
-  builds and the change compiles from the same source to no assignment fails
-  the gate as well, since the comparison would otherwise lose it without saying
-  so; a helper module, which exports no pattern on either side, is not one. A
-  run that compares no patterns fails, whatever the cause, because it has
-  checked nothing, so a change that moves or edits every pattern lands apart
-  from a change to what numbers them. Continuous integration runs the gate in
-  `CAUSE_ASSIGNMENT_PARTS` parts, each a gate of its own named
-  `check-cause-assignments K of N`, so that each fits in a lane: `--part K/N`
-  compares every Nth pattern of the sorted list starting from the Kth, and
-  judges the accepted moves naming its own patterns, the first part also those
-  naming no pattern the tree holds. The rule about comparing no patterns holds
-  for each part. The gate
-  compiles only for a change touching what a pattern's numbering is built by,
-  which is `base/js-compiler/`, `runtime/runner/src/builder/`,
-  `runtime/runner/src/builtins/`, `runtime/runner/src/harness/`,
-  `base/schema-generator/src/`, `base/ts-transformers/src/`, and
-  `runtime/runner/src/experimental-defaults.ts` (the local defaults of the
-  experimental flags a runtime consumes itself), or touching its own files
-  (`COMPILER_PATHS` and `GATE_PATHS` in `tasks/check-cause-assignments.ts`),
-  and passes any other change without compiling. A move that has to ship is
-  declared in `tasks/cause-assignments-accepted-moves.ts`, naming the two
-  builds by the digests the failure prints and giving a reason
+- `deno task check-test-topology` checks each test surface against the lane
+  suites and their explicit exclusions. `FROZEN_CELL_PACKAGES` in
+  `tasks/test-topology/unit.ts` keeps Cell tests and measured sets out of
+  the lanes while Deno resolves the harness imports. The compiled row
+  workflow runs the harness kit, row adapter, native patterns and browser
+  tests. The workspace type check still covers the harness.
+- `deno task check-action-pins` checks the release named beside each external
+  action against its pinned commit.
+- `deno task check-ruling-markers` validates compiled row ruling markers.
 - `deno task check-test-aliases` — a test-identity alias line that was edited or
   removed rather than appended, mapped an identity twice, or formed a cycle. The
   lines live under `tasks/test-identity-aliases/`, in files named after the last
   path segment of the test file they cover, so that renames in test files of
   different names do not meet in one file
-- `deno task check-pattern-tiers` — a legacy or fixture pattern that does not
-  open with the marker saying so. `patterns` is example code of unequal
-  authority, and the marker is what stops the wrong example being copied by
-  someone who never found the index. Membership is `tasks/pattern-tiers.ts`, and
-  `deno task fix-pattern-tiers` applies or corrects a marker
-- `deno task check-iframe-bundles` — an iframe pattern's committed `guest.js`
-  that differs, by a byte or more, from the bundle its `guest.ts` or
-  `guest.tsx` builds now. A guest bundle is build output the pattern reads as a
-  data file, and it inlines everything the guest imports, the data model's
-  codec and `@commonfabric/iframe-sandbox` among them, so a change to any of
-  those leaves every bundle running the guest as it was, and no other check
-  compiles the bundle again. The gate builds each bundle to `deno bundle`'s
-  standard output, with the lockfile frozen, and writes nothing.
-  `tasks/iframe-guest-bundles.ts` holds the one command every guest bundle is
-  built with, the one the iframe pattern guides give and
-  `scripts/write-iframe-wrapper.ts` runs too, so the gate has one generator to
-  learn. The build is deterministic for a given tree, lockfile and Deno version,
-  so a difference is a stale bundle and never noise; a Deno upgrade that
-  changes the bundler's output fails it as well, and is answered the same way.
-  `deno task bundle-iframe-guests` rebuilds every stale bundle in place. A
-  bundle with no single guest source beside it fails, since nothing can build
-  it
+- `deno task check-iframe-bundles` — a committed `guest.js` that differs from
+  the bundle its sibling `guest.ts` or `guest.tsx` builds. The gate checks
+  compiled guests under any pattern name in `patterns/`, excluding baselines.
+  Each bundle needs exactly one guest source beside it. Its source map must
+  show that the connection code from `@commonfabric/pattern-language/guest`
+  contributes to the emitted script. A type-only import disappears at build
+  time and fails this check. Changes to the guest module, its package manifest,
+  or other inlined dependencies can make a committed bundle stale.
+  `tasks/iframe-guest-bundles.ts` defines the `deno bundle` command. The gate
+  freezes the lockfile, compares the output byte for byte, and writes nothing.
+  A Deno upgrade can also change the output. Run `deno task bundle-iframe-guests`
+  to rebuild stale bundles in place.
 
-Three of these gates compare the tree with history:
-`check-baselines-append-only`, `check-cause-assignments`, and
-`check-test-aliases` each read the merge base of `HEAD` with a base revision,
+`check-test-aliases` reads the merge base of `HEAD` with a base revision,
 which an argument names. A pull request's lanes name the pull request's
 base. A run that names none, such as a run on the default branch or a local
 run, uses `upstream/main` where the checkout has it, which is where a fork's
 pull request is based, and `origin/main` otherwise. CI's checkouts have no
 `upstream`, so there it is `origin/main`. `defaultBase` in
-`tasks/repository-files.ts` makes that choice, for these gates, for
+`tasks/repository-files.ts` makes that choice for this gate, for
 `deno task test-gap`, and for `deno task refresh-fabrichat-rehearsal`.
 
 The detail behind each of these lives in `.claude/rules/`, one file per kind of

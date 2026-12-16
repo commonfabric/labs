@@ -1160,6 +1160,39 @@ async fn a_gateway_with_no_credential_sends_none() {
 }
 
 #[tokio::test]
+async fn a_gateway_that_needs_no_stored_credential_never_opens_the_file() {
+    let server =
+        Server::start(|_, _| json_response(200, &json!({ "status": "completed", "output": [] })));
+    // A credential file that cannot be used: it is refused wherever it is
+    // opened, as every one is on a system other than Unix.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("credentials.json")).unwrap();
+    for (credential, works) in [
+        (json!({ "kind": "none" }), true),
+        (json!({ "kind": "api-key", "variable": "MODEL_KEY" }), true),
+        (json!({ "kind": "api-key", "owner": "alice" }), false),
+    ] {
+        let change = json!({ "credential": credential, "stream": false });
+        let gateways = gateways_in(
+            home.path(),
+            entry(WireFormat::Responses, &server.url(), change),
+            keyed(),
+        );
+        match gateways.gateway(&model(), None) {
+            Ok(gateway) => {
+                assert!(works, "{credential}");
+                Ask::default().send(&*gateway).await.unwrap();
+            }
+            Err(fault) => {
+                assert!(!works, "{credential}: {fault:?}");
+                assert_eq!(fault.message, "The credential file could not be used.");
+            }
+        }
+    }
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[tokio::test]
 async fn the_sign_in_service_is_given_no_more_time_than_the_entrys_bounds() {
     let service = Server::start(|number, _| match number {
         0 => json_response(200, &tokens("made-up-account", "0", 3600)),

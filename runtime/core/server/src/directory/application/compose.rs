@@ -132,7 +132,7 @@ impl Live {
                 }
                 continue;
             };
-            if installed.plan.reads_viewer_role() {
+            if installed.plan.reads_membership() {
                 host.world.instance_roles.insert(
                     id,
                     (

@@ -12,6 +12,7 @@ use std::{
 use commonfabric_core_abi::session::{ClientKind, Closing, Control, Limits, Nonce, Open, Refused};
 
 use commonfabric_core_identity::{SigningKey, verify_principal_signature};
+use commonfabric_core_protocol::presence::{FEATURE, PresenceLimits};
 use commonfabric_core_store::events::{AdmissionConfig, PrincipalId};
 use commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE;
 use serde::Serialize;
@@ -34,6 +35,7 @@ pub struct Build {
 /// public authority unchanged in Host.
 pub struct SessionConfig {
     pub limits: crate::queue::Limits,
+    pub presence: Option<PresenceLimits>,
     /// Delegated sessions require explicit caps and a home-space provider.
     pub delegations: Option<chain::Policy>,
     pub authority: Option<String>,
@@ -49,6 +51,7 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
+            presence: None,
             authority: None,
             delegations: Some(chain::Policy::local()),
             max_sessions: 8,
@@ -101,18 +104,31 @@ struct Active {
 }
 
 struct Registry {
+    presence_configured: bool,
     features: Features,
     sessions: BTreeMap<[u8; 32], Active>,
 }
 
 /// Operator handle for live policy changes and session accounting.
 #[derive(Clone)]
-pub struct Sessions(Arc<Mutex<Registry>>);
+pub struct Sessions(
+    Arc<Mutex<Registry>>,
+    Option<crate::presence::dispatch::Relay>,
+);
 
 impl Sessions {
+    /// Bound only for a deployment configured with presence limits.
+    pub fn relay(&self) -> Option<&crate::presence::dispatch::Relay> {
+        self.1.as_ref()
+    }
+
     /// Revokes incompatible tokens before notifying their socket writers.
     pub fn set_features(&self, features: Features) {
         let mut registry = self.0.lock().expect("sessions");
+        if !registry.presence_configured && features.offers.iter().any(|f| f == FEATURE) {
+            eprintln!("Presence requires configured bounds at startup");
+            return;
+        }
         registry.sessions.retain(|_, s| {
             if s.requirements.check(&features).is_err() {
                 s.end.send_replace(Some(Closing::Features));
@@ -207,6 +223,11 @@ fn random<const N: usize>() -> Result<[u8; N], Box<Control>> {
 
 impl Deployment {
     pub fn new(key: SigningKey, config: SessionConfig) -> HostResult<Self> {
+        if config.presence.is_some_and(|p| !p.valid())
+            || (config.features.offers.iter().any(|f| f == FEATURE) && config.presence.is_none())
+        {
+            return Err("Invalid presence limits".into());
+        }
         if config.max_sessions == 0
             || config.lifetime_ms == 0
             || config.lifetime_ms > u32::MAX as u64
@@ -214,10 +235,16 @@ impl Deployment {
         {
             return Err("Invalid session durations".into());
         }
-        let sessions = Sessions(Arc::new(Mutex::new(Registry {
-            features: config.features.clone(),
-            sessions: BTreeMap::new(),
-        })));
+        let sessions = Sessions(
+            Arc::new(Mutex::new(Registry {
+                presence_configured: config.presence.is_some(),
+                features: config.features.clone(),
+                sessions: BTreeMap::new(),
+            })),
+            config
+                .presence
+                .and_then(crate::presence::dispatch::Relay::new),
+        );
         Ok(Self {
             key: Arc::new(key),
             config,
@@ -284,6 +311,7 @@ impl Deployment {
             *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
+        let principal = verified.principal().digest();
         let acting = verified.principal().to_string();
 
         let requirements = Requirements {
@@ -329,6 +357,10 @@ impl Deployment {
                 }
             });
         }
+        let presence = self.config.presence.filter(|_| {
+            requirements.understands.iter().any(|f| f == FEATURE)
+                && registry.features.offers.iter().any(|f| f == FEATURE)
+        });
         registry.sessions.insert(
             token,
             Active {
@@ -344,7 +376,14 @@ impl Deployment {
             ClientKind::Row => commonfabric_core_store::sequencer::BatchLimits::default().max_bytes,
         };
         let welcome = Control::Welcome {
-            offers: registry.features.offers.clone(),
+            // Only a transport with a presence dispatcher can advertise it.
+            offers: registry
+                .features
+                .offers
+                .iter()
+                .filter(|f| *f != FEATURE)
+                .cloned()
+                .collect(),
             principal: acting,
             expires,
             renewal_nonce,
@@ -359,8 +398,15 @@ impl Deployment {
             token,
             server_signature: proof.to_vec(),
         };
+        drop(registry);
+        if presence.is_some()
+            && let Some(relay) = self.sessions.relay()
+        {
+            relay.connect(public_id, principal);
+        }
         Ok((
             Lease {
+                presence,
                 authority: authority.to_owned(),
                 sessions: self.sessions.clone(),
                 public_id,
@@ -378,6 +424,7 @@ impl Deployment {
 }
 
 pub(crate) struct Lease {
+    pub presence: Option<PresenceLimits>,
     pub authority: String,
     sessions: Sessions,
 
@@ -441,6 +488,11 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.presence.is_some()
+            && let Some(relay) = self.sessions.relay()
+        {
+            relay.disconnect(self.public_id);
+        }
         self.sessions
             .0
             .lock()

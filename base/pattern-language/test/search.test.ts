@@ -296,4 +296,32 @@ describe("Search reference", () => {
     expect(() => embed({ sink: "model", text: "ready" }))
       .toThrow("Embedding requires a supplied response");
   });
+
+  it("matches Math.log across searchLog boundary branches and sampled inputs", () => {
+    expect(searchLog(1)).toBe(0);
+    const samples = [
+      1 + 2 ** -40,
+      1 + 2 ** -20,
+      1 + 2 ** -10,
+      2 - 2 ** -52,
+      2,
+      2 + 2 ** -40,
+      Math.SQRT2,
+      1.38,
+      1.42,
+      1.5,
+      Math.E,
+      4,
+      10,
+      100,
+      1000,
+      1e6,
+    ];
+    for (const value of samples) {
+      const actual = searchLog(value);
+      const expected = Math.log(value);
+      const tolerance = Math.max(1e-15, Math.abs(expected) * 1e-14);
+      expect(Math.abs(actual - expected)).toBeLessThanOrEqual(tolerance);
+    }
+  });
 });

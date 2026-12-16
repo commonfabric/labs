@@ -240,7 +240,14 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
         21 | 23 | 25 | 27 | 29 => {
             r.u64()?;
         }
-        13..=20 | 22 | 24 | 26 | 28 | FURTHER => {}
+        crate::presence::PRESENT
+        | crate::presence::PRESENCE
+        | 13..=20
+        | 22
+        | 24
+        | 26
+        | 28
+        | FURTHER => {}
         _ => return Err(Error::Encoding),
     }
     Ok(())

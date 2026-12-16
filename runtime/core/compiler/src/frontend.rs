@@ -478,7 +478,9 @@ pub fn collect_modules(
     collect(entry, &mut read, false)
 }
 
-pub(crate) fn collect_test_modules(
+/// Like `collect_modules`, with the test API built in for the entry alone.
+/// The reader resolves bundle-relative paths under the caller's source root.
+pub fn collect_test_modules(
     entry: &str,
     mut read: impl FnMut(&str) -> std::io::Result<Option<String>> + Send,
 ) -> Result<BTreeMap<String, String>, Diagnostic> {

@@ -85,7 +85,7 @@ impl Schema<'_> {
                     .inputs
                     .get(&ExportFieldId(input.0))
                     .ok_or(InvalidBinding)?;
-                let h = self.handler(capture.handler)?;
+                let h = self.durable_handler(capture.handler)?;
                 require(
                     h.state.values().any(|&i| i == capture.input)
                         && matches!(
@@ -104,7 +104,7 @@ impl Schema<'_> {
             let row = match sub.mode {
                 SubPlanMode::Once => None,
                 SubPlanMode::PerRow { query } => {
-                    let query = self.query(query)?;
+                    let query = self.durable_query(query)?;
                     require(query.identity != ElementIdentity::Untraced, QueryIdentity)?;
                     Some(query.output.row_type)
                 }
@@ -138,6 +138,9 @@ impl Schema<'_> {
                 handler.bound == bound.contains(&id),
                 InvalidBoundHandler(id),
             )?;
+            if !handler.bound {
+                self.durable_handler(id)?;
+            }
         }
         editors.finish();
         Ok(editors)
@@ -339,7 +342,14 @@ impl Schema<'_> {
         }
         for (&id, output) in &interface.outputs {
             let view = self.view(id)?;
-            require(view.row_type == output.row_type, ViewType)?;
+            require(
+                view.row_type == output.row_type
+                    && self
+                        .query(view.query)?
+                        .presence_fields(self.plan)
+                        .is_empty(),
+                ViewType,
+            )?;
             for field in output.fields.values() {
                 require(
                     self.row_field(output.row_type, field.field)? == &field.ty,
@@ -350,23 +360,25 @@ impl Schema<'_> {
         for export in interface.queries.values() {
             let query = self.query(export.query)?;
             require(
-                export.row_type == query.output.row_type && export.parameters == query.parameters,
+                query.presence_fields(self.plan).is_empty()
+                    && export.row_type == query.output.row_type
+                    && export.parameters == query.parameters,
                 ViewType,
             )?;
             self.work(&export.work)?;
         }
         for &handler in &interface.owner_handlers {
-            self.handler(handler)?;
+            self.durable_handler(handler)?;
             require(
                 !interface.sender_handlers.contains(&handler),
                 FunctionSignature,
             )?;
         }
         for &handler in &interface.sender_handlers {
-            self.handler(handler)?;
+            self.durable_handler(handler)?;
         }
         for (&id, verb) in &interface.verbs {
-            let handler = self.handler(verb.handler)?;
+            let handler = self.durable_handler(verb.handler)?;
             require(
                 handler.exported_verb == Some(id)
                     && handler.argument_row_type == verb.argument_row_type
@@ -524,7 +536,7 @@ impl Schema<'_> {
             Binding::Input { input } => self.input(*input)?.ty,
             Binding::Constant { constant } => self.value_constant(*constant)?,
             Binding::Compute { function } => {
-                let (parameters, result) = self.pure(*function)?;
+                let (parameters, result) = self.durable_pure(*function)?;
                 require(parameters == row.as_slice(), FunctionSignature)?;
                 result
             }
@@ -558,7 +570,7 @@ impl Schema<'_> {
                 })?
             }
             Binding::Query { query, captured } => {
-                let query = self.query(*query)?;
+                let query = self.durable_query(*query)?;
                 let mut unbound = Vec::new();
                 for parameter in &query.parameters {
                     if let Some(binding) = captured.get(&parameter.id) {
@@ -581,7 +593,7 @@ impl Schema<'_> {
             }
             Binding::Verb { handler, state } => {
                 bound.insert(*handler);
-                let handler = self.handler(*handler)?;
+                let handler = self.durable_handler(*handler)?;
                 require(state.len() == handler.state.len(), InvalidBinding)?;
                 for (&parameter, binding) in state {
                     let input = *handler
@@ -1464,6 +1476,16 @@ impl Schema<'_> {
         if let Some(handler) = handler {
             let effects = &self.function(handler.function)?.effects;
             require(lookups == effects.reads.queries, EventLookups)?;
+            require(
+                event.prediction == Prediction::SessionLocal
+                    || !handler.effects.reads.queries.iter().any(|id| {
+                        self.plan
+                            .queries
+                            .get(id)
+                            .is_some_and(|query| !query.presence_fields(self.plan).is_empty())
+                    }),
+                EventPrediction,
+            )?;
             let session = |id: &RelationId| self.plan.relations[id].scope == Scope::PerSession;
             let mut expected = PlanKeys::new();
             for field in &effects.reads.fields {
@@ -1515,6 +1537,27 @@ impl Schema<'_> {
                     let EventBindingTarget::Handler { handler: id } = event.target else {
                         return Err(EventPrediction);
                     };
+                    // A local lookup can consume only room snapshots. A declared
+                    // input alone cannot prove that all the operators are local.
+                    for &id in &effects.reads.queries {
+                        let query = self.query(id)?;
+                        self.charge(query.nodes.len() + query.inputs.len())?;
+                        let mut rooms = PlanKeys::new();
+                        for node in &query.nodes {
+                            let Operator::Present { field } = &node.operator else {
+                                return Err(EventPrediction);
+                            };
+                            rooms.insert(ViewInput::Relation {
+                                relation: field.relation,
+                            });
+                        }
+                        require(
+                            !rooms.is_empty()
+                                && rooms == query.inputs
+                                && query.parameters.is_empty(),
+                            EventPrediction,
+                        )?;
+                    }
                     let captured: PlanKeys<_> = effects
                         .reads
                         .through_parameters
@@ -1551,7 +1594,6 @@ impl Schema<'_> {
                                 .inputs
                                 .iter()
                                 .all(|input| captured.contains(input))
-                            && effects.reads.queries.is_empty()
                             && !self.plan.interface.trusted_actions.contains_key(&id)
                             && !self.plan.interface.event_floors.contains_key(&id)
                             && !self.plan.interface.member_requirements.contains_key(&id)

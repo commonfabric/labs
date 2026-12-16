@@ -37,7 +37,7 @@ const REDACTED: &str = "[redacted]";
 /// Removes the secrets an adapter holds from text that came from outside
 /// it: an error of the transport, what a model service stated, or a whole
 /// exchange that a tap is shown.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Redactor(Vec<Secret>);
 
 impl Redactor {
@@ -73,6 +73,11 @@ impl Redactor {
             }
         }
         merged
+    }
+
+    /// The secrets that are removed.
+    pub(crate) fn secrets(&self) -> impl Iterator<Item = Secret> + '_ {
+        self.0.iter().cloned()
     }
 
     /// Whether `text` holds a secret.

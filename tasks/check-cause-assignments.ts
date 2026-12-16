@@ -646,11 +646,14 @@ export interface GateCheckout {
   /** Runs git in the working directory. */
   git: Git;
 
+  /** Lists the Cell sources in this checkout. */
+  collectAllPatternFiles: typeof collectAllPatternFiles;
+
   /** Dumps one tree's patterns, as {@link dumpTree} does. */
   dumpTree: typeof dumpTree;
 }
 
-const CHECKOUT: GateCheckout = { git, dumpTree };
+const CHECKOUT: GateCheckout = { git, collectAllPatternFiles, dumpTree };
 
 /**
  * Runs the gate as `args` asks, against the merge base of its base revision
@@ -715,7 +718,7 @@ export async function main(
   await checkout.git("worktree", "add", "--detach", baseTree, mergeBase);
   let found: CommandOutput;
   try {
-    const all = await collectAllPatternFiles(head);
+    const all = await checkout.collectAllPatternFiles(head);
     const files = inPart(all, part);
     const inBase: string[] = [];
     for (const file of files) {

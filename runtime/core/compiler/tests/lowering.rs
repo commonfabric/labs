@@ -642,6 +642,62 @@ export const Poll=pattern((s:PatternState<Ballot>)=>({vote:vote(s),total:s.total
 }
 
 #[test]
+fn exported_prefixes_keep_row_order_and_fuse_numeric_sort_keys() {
+    use commonfabric_core_ir::plan::{
+        Direction, Operator, OrderColumn, OrderKey, QueryArgument, QueryId,
+    };
+    let source = r#"
+        import {pattern,type PatternState} from '@commonfabric/pattern-language';
+        interface Item {title:string; rank:number}
+        interface State {items:Item[]; shown:number; enabled:boolean}
+        export const Board=pattern((state:PatternState<State>)=>{
+            const cards=state.items.map(item=>({title:item.title,rank:item.rank}));
+            const best=state.enabled ? cards.toSorted((a,b)=>b.rank-a.rank).slice(0,state.shown) : [];
+            return {page:state.items.slice(0,50),best,first:state.items.toSorted((a,b)=>a.rank-b.rank).slice(0,10)};
+        });
+    "#;
+    let (compiled, plan) = accepted(&request(source));
+    for (name, direction) in [
+        ("page", None),
+        ("best", Some(Direction::Descending)),
+        ("first", Some(Direction::Ascending)),
+    ] {
+        let id = compiled.updated_lock.exports.active[&format!("output:entry#Board.{name}")];
+        let query = &plan.queries[&QueryId(id)];
+        let Operator::Window { spec, .. } = &query.nodes[query.output.node.0 as usize].operator
+        else {
+            panic!("missing window on {name}")
+        };
+        assert!(
+            !query
+                .nodes
+                .iter()
+                .any(|node| matches!(node.operator, Operator::Sort { .. }))
+        );
+        let mut order = Vec::new();
+        if let Some(direction) = direction {
+            order.push(OrderKey {
+                column: OrderColumn::Field {
+                    field: commonfabric_core_ir::plan::FieldId(0),
+                },
+                direction,
+            });
+        }
+        for column in [OrderColumn::InputOrder, OrderColumn::RowIdentity] {
+            order.push(OrderKey {
+                column,
+                direction: Direction::Ascending,
+            });
+        }
+        assert_eq!(spec.order, order);
+        assert_eq!(
+            matches!(spec.count, QueryArgument::Parameter { .. }),
+            name == "best"
+        );
+    }
+}
+
+#[test]
 fn sorted_window_keeps_both_rows_and_its_input_limit() {
     use commonfabric_core_ir::plan::{Operator, QueryArgument, WindowAnchor};
     let src=LIST.replace("type State={items","type State={limit:number;items")
@@ -4430,4 +4486,155 @@ fn t_view_87_union_filters_do_not_recompute_an_unrelated_fold() {
         })
         .collect::<Vec<_>>();
     assert_eq!(captures, [(true, 0), (true, 0), (false, 1)]);
+}
+
+#[test]
+fn t_space_13_members_are_read_only_in_views_and_handlers() {
+    let source = format!("import {{members}} from '@commonfabric/pattern-language';\n{COUNTER}")
+        .replace("s.count=0;", "s.count=members().length;")
+        .replace(
+            "<span>{doubled}</span>",
+            "<span>{members().length}</span>{members().map(m=><span>{m.role}</span>)}",
+        );
+    let (_, plan) = accepted(&request(&source));
+    assert!(plan.reads_space_members());
+    for bad in [
+        "members(1)",
+        "members().push({role:'reader'})",
+        "members()[0].role='owner'",
+        "members().pop()",
+    ] {
+        let r = request(&source.replace("s.count=members().length;", &format!("{bad};")));
+        assert!(matches!(parity(&r), CompileResponse::Rejected(_)), "{bad}");
+    }
+    accepted(&request(
+        r#"
+        import {pattern, members, isRefused, type PatternState, type Members} from "@commonfabric/pattern-language";
+        interface Room { title:string }
+        export default pattern((s:PatternState<{rooms:Members<Room>}>) => ({
+            counts:s.rooms.map(room => ({count:members(room).length,removed:isRefused(members(room))}))
+        }));"#,
+    ));
+}
+
+#[test]
+fn t_lang_28_presence_is_local_until_a_stored_drop() {
+    let src = r#"
+    import {handler,pattern,present,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+    interface State { pointer:Presence<number>; saved:Default<number,0> }
+    const move=handler<void,State>((_,s)=>{s.pointer=3;});
+    const drop=handler<void,State>((_,s)=>{s.saved=3;s.pointer=undefined;});
+    export const Board=pattern((s:PatternState<State>)=>({[UI]:<div><button onClick={move(s)}>move</button><button onClick={drop(s)}>drop</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>}));
+    "#;
+    let (_, plan) = accepted(&request(src));
+    assert!(plan.relations.values().any(|r| r.presence()));
+    assert!(plan.queries.values().any(|q| q.reads_presence()));
+    accepted(&request(
+        &src.replace("s.pointer=3", "s.pointer=present(s.pointer).length"),
+    ));
+    accepted(&request(
+        &src.replace("Presence<number>", "Presence<Default<number,1>>"),
+    ));
+}
+
+#[test]
+fn t_lang_28_presence_event_reference_sets_the_field() {
+    accepted(&request(
+        r#"
+        import {pattern,present,type Presence,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface State { pointer:Presence<{x:number;y:number}>; name:Presence<string> }
+        export const Board=pattern((s:PatternState<State>)=>({
+            [UI]:<div onPointerMove={s.pointer}><input onInput={s.name}/>{present(s.pointer).map(e=><span>{e.value.x}</span>)}</div>
+        }));
+    "#,
+    ));
+}
+
+#[test]
+fn t_lang_28_rejects_non_values_and_durable_presence_reads() {
+    let source = r#"
+        import {pattern,handler,present,type Vector,type PatternRef,type WriteAuthorizedBy,type Text,type BlobRef,type Presence,type PatternState,type Default,UI} from '@commonfabric/pattern-language';
+        interface State { pointer:Presence<number>; saved:Default<number,0> }
+        const drop=handler<void,State>((_,s)=>{s.saved=1;});
+        export const Board=pattern((s:PatternState<State>)=>({[UI]:<button onClick={drop(s)}>drop</button>}));
+    "#;
+    accepted(&request(source));
+    accepted(&request(&source.replace("interface State {", "interface Card { title:string; pointer:Presence<number> } interface State { cards:Default<Card[],[]>;")));
+    for ty in [
+        "number[]",
+        "Text",
+        "BlobRef",
+        "Vector<'numbers'>",
+        "PatternRef<{name:string},{name:string}>",
+        "WriteAuthorizedBy<number,typeof drop>",
+        "{ nested: BlobRef }",
+        "{ x: string[] }",
+    ] {
+        let bad = source.replace("Presence<number>", &format!("Presence<{ty}>"));
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{ty}"
+        );
+    }
+    for bad in [
+        source.replace("s.saved=1", "s.saved=present(s.pointer).length"),
+        source.replace("[UI]:", "count:present(s.pointer).length,[UI]:"),
+        source.replace("drop</button>", "{present(s.saved).length}</button>"),
+    ] {
+        assert!(
+            matches!(parity(&request(&bad)), CompileResponse::Rejected(_)),
+            "{bad}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_28_pointer_can_join_a_stored_item_by_reference() {
+    accepted(&request(
+        r#"
+        import {pattern,present,type Presence,type Default,type PatternState,UI} from '@commonfabric/pattern-language';
+        interface Item { x:number; y:number }
+        interface Pointer { x:number; y:number; dragging?:Item }
+        interface State { items:Default<Item[],[]>; pointer:Presence<Pointer> }
+        export default pattern((s:PatternState<State>)=>({
+          [UI]:<div onPointerMove={s.pointer}>{s.items.map(item=>
+            <span>{present(s.pointer).filter(e=>e.value.dragging===item).length}</span>
+          )}</div>
+        }));
+    "#,
+    ));
+}
+
+#[test]
+fn sorted_tuple_window_falls_back_to_sort_and_verifies() {
+    let (_, plan) = accepted(&request(
+        r#"
+        import {pattern,type Default,type PatternState} from '@commonfabric/pattern-language';
+        interface Item { score:number; label:string }
+        export const App = pattern((s:PatternState<{ items:Default<Item[],[]> }>) => ({
+          top: s.items
+            .map((item): [number, string] => [item.score, item.label])
+            .toSorted((a, b) => b[0] - a[0])
+            .slice(0, 5),
+        }));
+    "#,
+    ));
+    commonfabric_core_verify::verify_plan(&plan).unwrap();
+}
+
+#[test]
+fn windowed_record_with_optional_blob_preserves_export_field_type() {
+    let (_, plan) = accepted(&request(
+        r#"
+        import {pattern,type BlobRef,type Default,type PatternState} from '@commonfabric/pattern-language';
+        interface Item { score:number; file?:BlobRef }
+        export const App = pattern((s:PatternState<{ items:Default<Item[],[]> }>) => ({
+          top: s.items
+            .map((item) => ({ score: item.score, file: item.file }))
+            .toSorted((a, b) => b.score - a.score)
+            .slice(0, 5),
+        }));
+    "#,
+    ));
+    commonfabric_core_verify::verify_plan(&plan).unwrap();
 }

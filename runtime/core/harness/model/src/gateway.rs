@@ -741,6 +741,7 @@ impl ModelGateway {
             response_headers: Vec::new(),
             response_body: Vec::new(),
             repeats_secret: false,
+            secrets: Redactor::default(),
         };
         let result = async {
             let mut reply = self

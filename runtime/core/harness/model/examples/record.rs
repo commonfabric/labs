@@ -21,7 +21,8 @@
 //!
 //! The file written holds no credential: the request's body, and the
 //! response with its identifiers and times left out. An exchange with no
-//! response, or with one that repeats the credential, is not written. Read
+//! response, or with one that repeats the credential, is not written. A
+//! request that holds the credential is refused before it is sent. Read
 //! the file before committing it, because it holds whatever the model wrote.
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -164,11 +165,6 @@ mod record {
         let options = options(std::env::args().skip(1))?;
         let option = |name: &str| options[name].as_str();
         let configuration: Configuration = read_json(option("configuration"))?;
-        let recorder = Recorder::new(
-            read_json::<Recording>(option("request"))?,
-            &configuration,
-            option("source"),
-        )?;
         let kept = Arc::new(Kept::default());
         let gateways = ModelGateways::new(
             &configuration,
@@ -177,9 +173,16 @@ mod record {
         )
         .map_err(|fault| fault.message)?
         .with_tap(kept.clone());
+        let owner = options.get("owner").map(String::as_str);
+        let recorder = Recorder::new(
+            read_json::<Recording>(option("request"))?,
+            &gateways,
+            owner,
+            option("source"),
+        )?;
         let request = recorder.request();
         let gateway = gateways
-            .gateway(&request.model, options.get("owner").map(String::as_str))
+            .gateway(&request.model, owner)
             .map_err(|fault| fault.message)?;
         let out = Out::new(option("out"))?;
 

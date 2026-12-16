@@ -151,6 +151,34 @@ function replace(
 
 describe("plan-codec", () => {
   describe("Rust wire parity", () => {
+    it("round-trips presence fields, collaborative text and room reads", () => {
+      const rust = decodeExecutablePlan(RUST_EXECUTABLE);
+      const relation = rust.relations.get(1)!;
+      const column = relation.fields.get(1)!;
+      const query = rust.queries.get(0)!;
+      const plan: ExecutablePlan = {
+        ...rust,
+        relations: new Map([[1, {
+          ...relation,
+          fields: new Map([
+            [1, { ...column, storage: { variant: "Presence" } }],
+            [2, { ...column, storage: { variant: "CollaborativeText" } }],
+          ]),
+        }]]),
+        queries: new Map([[0, {
+          ...query,
+          nodes: [{
+            rowType: query.nodes[0].rowType,
+            operator: { variant: "Present", field: { relation: 1, field: 1 } },
+          }],
+          output: { ...query.output, node: 0 },
+        }]]),
+      };
+      expect(decodeExecutablePlan(encodeExecutablePlan(plan).bytes)).toEqual(
+        plan,
+      );
+    });
+
     it("encodes only nonempty sender handler sets in canonical order", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       const encode = (senderHandlers: Set<number>) =>
@@ -184,6 +212,132 @@ describe("plan-codec", () => {
       const debug = decodeDebugFrame(RUST_DEBUG, RUST_PLAN_HASH);
       const encoded = encodePlan({ executable, debug });
       expect(decodePlan(encoded.bytes)).toEqual({ executable, debug });
+    });
+
+    it("encodes only nonempty owner handler sets in canonical order after 0xf9", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const encode = (ownerHandlers: Set<number>) =>
+        encodeExecutablePlan({
+          ...plan,
+          interface: { ...plan.interface, ownerHandlers },
+        }).bytes;
+      expect(encode(new Set())).toEqual(RUST_EXECUTABLE);
+      const bytes = concat(RUST_EXECUTABLE, Uint8Array.of(0xf8, 2, 0, 1));
+      expect(encode(new Set([1, 0]))).toEqual(bytes);
+      expect(decodeExecutablePlan(bytes).interface.ownerHandlers)
+        .toEqual(new Set([0, 1]));
+      const ordered = encodeExecutablePlan({
+        ...plan,
+        interface: {
+          ...plan.interface,
+          reviewedWriters: new Set([0]),
+          refSites: new Map(),
+          refOutputs: new Map([[0, 7]]),
+          refInputs: new Map(),
+          ownerHandlers: new Set([1]),
+        },
+      }).bytes;
+      const decoded = decodeExecutablePlan(ordered);
+      expect(decoded.interface.reviewedWriters).toEqual(new Set([0]));
+      expect(decoded.interface.refOutputs).toEqual(new Map([[0, 7]]));
+      expect(decoded.interface.ownerHandlers).toEqual(new Set([1]));
+      expect(() =>
+        decodeExecutablePlan(concat(RUST_EXECUTABLE, Uint8Array.of(0xf8, 0)))
+      ).toThrow("InvalidInteger");
+    });
+
+    it("round-trips BlobSource, Blob, and operations 102 through 107", () => {
+      const plan = decodeExecutablePlan(RUST_EXECUTABLE);
+      const firstFn = plan.functions[0]!;
+      const blobTypeId = plan.types.length;
+      const addedInstructions = [
+        {
+          result: 0,
+          operation: { variant: "BlobType" as const, value: 0 },
+        },
+        {
+          result: 1,
+          operation: { variant: "BlobSize" as const, value: 0 },
+        },
+        {
+          result: 2,
+          operation: { variant: "BlobEq" as const, left: 0, right: 0 },
+        },
+        {
+          result: 3,
+          operation: {
+            variant: "PrincipalOf" as const,
+            kind: 0,
+            values: [0],
+          },
+        },
+        {
+          result: 4,
+          operation: {
+            variant: "RowProbe" as const,
+            relation: 0,
+            row: 0,
+            field: 0,
+            reason: { variant: "Pending" as const },
+          },
+        },
+        {
+          result: 5,
+          operation: {
+            variant: "MyRole" as const,
+            viewer: 0,
+            reference: 0,
+          },
+        },
+      ];
+      const nextTemplateId = plan.templates.size;
+      const modified: ExecutablePlan = {
+        ...plan,
+        types: [...plan.types, { variant: "Blob" }],
+        functions: [
+          {
+            ...firstFn,
+            body: {
+              ...firstFn.body,
+              instructions: [
+                ...firstFn.body.instructions,
+                ...addedInstructions,
+              ],
+            },
+          },
+          ...plan.functions.slice(1),
+        ],
+        templates: new Map([
+          ...plan.templates,
+          [
+            nextTemplateId,
+            {
+              view: 0,
+              root: { variant: "Text" as const, value: "" },
+              holes: new Map([
+                [
+                  0,
+                  {
+                    field: 0,
+                    ty: blobTypeId,
+                    sink: { variant: "BlobSource" as const },
+                  },
+                ],
+              ]),
+            },
+          ],
+        ]),
+      };
+      const encoded = encodeExecutablePlan(modified);
+      const decoded = decodeExecutablePlan(encoded.bytes);
+      expect(decoded.types[blobTypeId]).toEqual({ variant: "Blob" });
+      expect(
+        decoded.functions[0]!.body.instructions.slice(
+          -addedInstructions.length,
+        ),
+      ).toEqual(addedInstructions);
+      expect(decoded.templates.get(nextTemplateId)!.holes.get(0)!.sink)
+        .toEqual({ variant: "BlobSource" });
     });
 
     it("decodes all sixteen executable sections of the Rust vector", () => {

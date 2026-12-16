@@ -167,7 +167,7 @@ function checkNativeModules(modules: string[]) {
   );
   expect(
     modules.filter((url) =>
-      /\/base\/(?:js|pattern)-compiler\/|\/typescript-compiler\.ts$|\/typescript\/lib\/typescript\.js$|^npm:typescript@/
+      /\/base\/(?:js|pattern)-compiler\/|\/typescript\/lib\/typescript\.js$|^npm:typescript@/
         .test(url)
     ),
   ).toEqual([]);
@@ -193,7 +193,6 @@ async function exercise(
       builder,
       "base/pattern-language/survey/" + entry,
       dir,
-      "--compiler=rust",
       "--cache-assets",
       "--bootstrap",
       "runtime/row-client/demo/" + bootstrap + ".json",
@@ -299,7 +298,6 @@ describe("Rust-compiled browser plans", { ignore: unitOnly }, () => {
         builder,
         "runtime/row-client/integration/linked.tsx",
         dir,
-        "--compiler=rust",
       ]);
       await checkCompiler(coverage);
       const { root: hash, plans } = JSON.parse(

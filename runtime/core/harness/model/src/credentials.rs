@@ -374,7 +374,13 @@ impl CredentialFile {
         name
     }
 
-    /// Reads the file. A file that does not exist holds no credential.
+    /// Reads the file. A file or a directory that does not exist holds no
+    /// credential.
+    ///
+    /// On a system other than Unix this always fails, whether or not the
+    /// file exists: the harness cannot check there who may read it. It is
+    /// called only for a gateway whose credential is in the file, so a
+    /// gateway with a key from a variable or with none works there.
     pub(crate) fn read(&self) -> Result<Contents, CredentialError> {
         match Directory::open(self.directory()) {
             Ok(directory) => self.read_in(&directory),

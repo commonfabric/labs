@@ -48,7 +48,9 @@ pub(crate) struct Peer {
     retries: Mutex<std::collections::BTreeSet<Retry>>,
     pub(super) ids: Mutex<crate::resolve::SessionIds>,
     pub verified: Verified,
-    registry: crate::lifecycle::Sessions,
+    pub(super) registry: crate::lifecycle::Sessions,
+    /// Set by the transport when it dispatches negotiated presence messages.
+    pub(crate) presence: std::sync::OnceLock<crate::presence::dispatch::Relay>,
     token: [u8; 32],
     pub closed: CancellationToken,
     output: mpsc::Sender<(Vec<u8>, OwnedSemaphorePermit)>,
@@ -101,6 +103,7 @@ impl Peer {
                 session,
                 verified,
                 registry,
+                presence: Default::default(),
                 token,
                 output,
                 capacity: Arc::new(Semaphore::new(Limits::default().max_outbound_bytes)),
@@ -433,7 +436,13 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        slot.wake(self, id)?;
+        if let Err(error) = slot.wake(self, id) {
+            eprintln!(
+                "Directory wake failed for {}: {error}",
+                crate::auth::did(&id)
+            );
+            return Err(error);
+        }
         let admission = if admission.deferred {
             let Some(admission) = self.admit(peer, &mut request, false) else {
                 return Ok(());
@@ -789,9 +798,9 @@ impl Shared {
         if peer.engine
             && branch.is_none()
             && let Request::View(message, options) = &request
-            && !matches!(message,ClientMessage::Event(m) if access==Role::Sender || m.evidence.is_some() || self.policy.reviewed_actions.iter().any(|a|a.verb==m.handler))
+            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some())
             && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
-            && super::engine::handles(live, peer, message)
+            && super::engine::handles(live, peer, message, &self.policy)
         {
             if !access.can_read() || !peer.verified.unrestricted() || peer.session.acts_for {
                 peer.refuse(&request);
@@ -935,7 +944,7 @@ impl Shared {
                     .encode()
                 }),
             Request::Describe(m) if m.instance == live.instance => {
-                let mut description = views::describe(m.request_id, access, peer, id);
+                let mut description = views::describe(m.request_id, access, peer, live);
                 description.existence = peer.verified.entry(Default::default());
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
@@ -1228,6 +1237,7 @@ impl Shared {
                     );
                 }
                 let previous = live.position;
+                let membership_position = live.core.membership_position();
                 let mut result = match live.settle(peer, m, branch, &compiled, verb, presented) {
                     Ok(result) => result,
                     Err(error) => {
@@ -1297,6 +1307,14 @@ impl Shared {
                 {
                     engine.retire();
                 }
+                if committed
+                    && changed
+                    && matches!(verb, SpaceVerbId::Grant | SpaceVerbId::Redeem)
+                    && let Some(member) = live.core.inserted_member(membership_position)
+                {
+                    slot.update(|live| live.member_inserted(member.id, &self.policy))?;
+                }
+                let live = slot.live.as_mut().expect("live directory entry");
                 let event = EventOutcome {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
@@ -1553,7 +1571,7 @@ impl Live {
                         (Some(read), Publication::Space)
                             if read
                                 .current(self, &peer, demand.branch)
-                                .is_some_and(|p| p.plan.reads_viewer_role()) => {}
+                                .is_some_and(|p| p.plan.reads_membership()) => {}
                         (Some(_), Publication::Merge) => {}
                         (Some(read), _) => {
                             if read.current(self, &peer, demand.branch).is_some() {

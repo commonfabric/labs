@@ -238,7 +238,7 @@ export async function launch(
       join(root, "base/pattern-language/survey", survey, "main.tsx"),
       dir,
       "127.0.0.1:" + Number(port),
-      () => bootstrap(rows),
+      bootstrap(rows),
       args["cache-assets"],
       pattern,
     );
@@ -327,25 +327,42 @@ function room(): SeedRow[] {
     id,
     fields: {
       sentAt,
-      body: { tag: 3, payload: { 0: "text", 1: text } },
+      body: { tag: 0, payload: { 1: "text", 2: text } },
       reactions: [],
       reply,
     },
   });
+  // Backscroll adds one message. Attach the planting log so compression
+  // covers a document even when the server sends only the new occurrence.
+  const log = ["Tomato", "Basil", "Pepper", "Lettuce", "Cucumber", "Squash"]
+    .flatMap((crop, index) =>
+      Array.from(
+        { length: 32 },
+        (_, tray) =>
+          `${crop} tray ${tray + 1}, bed ${index + 1}: ${
+            16 - tray % 4
+          } seedlings ready for transplant. Water before moving outdoors.`,
+      )
+    ).join("\n");
   return [
     { relation: "/PerSpace", fields: { title, kind: { enum: 1 } } },
     message("quote", quote, 1),
+    {
+      relation: "attachments",
+      id: "log",
+      fields: { message: { ref: "quote" }, text: log },
+    },
     ...Array.from(
       { length: 29 },
       (_, i) => message("m" + i, "Garden notes " + (i + 1), i + 2),
     ),
     message("root", "When do we plant?", 31, {
-      tag: 1,
+      tag: 0,
       payload: { 0: { ref: "quote" }, 1: "main" },
     }),
     message("reply", reply, 32, {
-      tag: 0,
-      payload: { 1: { ref: "root" }, 2: { enum: 1 } },
+      tag: 1,
+      payload: { 1: { ref: "root" }, 2: "thread" },
     }),
     {
       relation: "titles",

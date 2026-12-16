@@ -22,6 +22,8 @@ pub(super) struct PipelineOutput {
     pub edge: QueryEdge,
     pub value: Value,
     pub mapped: bool,
+    pub window: Option<Window>,
+    pub untraced: bool,
 }
 
 impl Pipeline {
@@ -78,6 +80,34 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    pub(in crate::lower) fn presence_query(
+        &mut self,
+        query: QueryId,
+        field: FieldUse,
+        element: TypeId,
+    ) {
+        let mut pipe = Pipeline::default();
+        pipe.inputs.insert(ViewInput::Relation {
+            relation: field.relation,
+        });
+        let output = pipe.add(element, Operator::Present { field });
+        self.pipeline_labels(query, &mut pipe);
+        self.plan.queries.insert(
+            query,
+            QueryDef {
+                parameters: vec![],
+                nodes: pipe.nodes,
+                output,
+                viewer_dependent: false,
+                inputs: pipe.inputs,
+                identity: ElementIdentity::Input { from: NodeId(0) },
+                row_set_mode: RowSetMode::Strict,
+                evaluation: Evaluation::Recompute,
+                guards: vec![],
+            },
+        );
+    }
+
     pub(in crate::lower) fn private_scan(
         &mut self,
         relation: RelationId,
@@ -212,13 +242,18 @@ impl<'a> Lower<'a, '_> {
                 LabelExpr::Dynamic,
             );
             let function = match n.operator {
-                Operator::Project { function, .. }
+                Operator::ApplyWithArguments { function, .. }
+                | Operator::Project { function, .. }
                 | Operator::Map { function, .. }
                 | Operator::RecomputedSearch { function, .. } => function,
                 Operator::Sort { compare, .. } => compare,
                 _ => continue,
             };
             let fun = &self.plan.functions[function.0 as usize];
+            for nested in &fun.effects.reads.queries {
+                pipe.inputs
+                    .extend(self.plan.queries[nested].inputs.iter().cloned());
+            }
             pipe.inputs.extend(
                 fun.effects
                     .reads
@@ -226,6 +261,10 @@ impl<'a> Lower<'a, '_> {
                     .iter()
                     .map(|&relation| ViewInput::Relation { relation }),
             );
+            for nested in &fun.effects.reads.queries {
+                pipe.inputs
+                    .extend(self.plan.queries[nested].inputs.iter().cloned());
+            }
             last = fun
                 .body
                 .instructions
@@ -475,8 +514,12 @@ impl<'a> Lower<'a, '_> {
                 !inputs.is_empty()
             }
             Expression::CallExpression(c) => {
-                let Ty::Method(_, method) = self.graph.operation(&f.file, c)? else {
-                    return Ok(None);
+                let method = match self.graph.operation(&f.file, c)? {
+                    Ty::Author(name) if name == "members" || name == "present" => {
+                        return Ok(Some(true));
+                    }
+                    Ty::Method(_, method) => method,
+                    _ => return Ok(None),
                 };
                 let Some(m) = c.callee.as_member_expression() else {
                     return Ok(None);
@@ -492,7 +535,14 @@ impl<'a> Lower<'a, '_> {
                         }
                         true
                     }
-                    "slice" | "filter" | "map" | "toSorted" | "toReversed" => false,
+                    "filter" | "map" => {
+                        if !matches!(c.arguments.as_slice(), [Argument::ArrowFunctionExpression(cb)] if cb.params.items.len() == 1)
+                        {
+                            return Ok(None);
+                        }
+                        false
+                    }
+                    "slice" | "toSorted" | "toReversed" => false,
                     _ => return Ok(None),
                 }
             }
@@ -508,11 +558,234 @@ impl<'a> Lower<'a, '_> {
         Ok(Some(found))
     }
 
+    fn pipeline_arguments(
+        &self,
+        pipe: &mut Pipeline,
+        f: &Frame,
+        params: &[Parameter],
+        live: &Map<ValueId, ValueId>,
+        guards: &Set<ValueId>,
+    ) -> Result<(Vec<QueryEdge>, Vec<QueryArgument>)> {
+        let mut sources = vec![];
+        let mut arguments = vec![];
+        for param in params {
+            if !live.contains_key(&ValueId(param.id.0)) {
+                continue;
+            }
+            if guards.contains(&ValueId(param.id.0)) {
+                pipe.parameter(param);
+                pipe.guards.push(GuardedInput {
+                    parameter: param.id,
+                    path: vec![],
+                    consumer: f.id,
+                });
+                arguments.push(QueryArgument::GuardedParameter {
+                    id: param.id,
+                    path: vec![],
+                    available: true,
+                });
+                continue;
+            }
+            match param.source {
+                ParameterSource::Input { input } => {
+                    if let Some(slot) = self.state.values().find(|s| s.input == input)
+                        && slot.field.is_none()
+                    {
+                        let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
+                        else {
+                            unreachable!()
+                        };
+                        sources.push(pipe.scan(slot.relation, element));
+                        continue;
+                    }
+                    pipe.inputs.insert(ViewInput::Binding { input });
+                }
+                ParameterSource::Viewer => {
+                    pipe.inputs.insert(ViewInput::Viewer);
+                }
+                ParameterSource::CurrentDate => {
+                    pipe.inputs.insert(ViewInput::CurrentDate);
+                }
+                _ => return Err(f.fail("unsupported list parameter")),
+            }
+            arguments.push(pipe.parameter(param));
+        }
+        Ok((sources, arguments))
+    }
+
+    fn list_initializer(&self, file: &str, mut e: &'a Expression<'a>) -> &'a Expression<'a> {
+        for _ in 0..64 {
+            let Expression::Identifier(id) = e.get_inner_expression() else {
+                break;
+            };
+            let Some(init) = self
+                .graph
+                .symbol(file, id)
+                .and_then(|key| self.graph.initializer(&key))
+            else {
+                break;
+            };
+            e = init;
+        }
+        e.get_inner_expression()
+    }
+
+    // Evaluate a captured array and its lookup tables once. Sorting and slicing
+    // consume the resulting records as query rows, outside the function.
+    fn guarded_source(
+        &mut self,
+        pipe: &mut Pipeline,
+        source: &'a Expression<'a>,
+        guard: &'a Expression<'a>,
+        path: &str,
+    ) -> Result<QueryEdge> {
+        let (base, _) = self.projection.as_ref().unwrap();
+        self.graph.budget.charge(
+            &base.file,
+            64 * (base.types.len() + base.env.len() + base.block.instructions.len()),
+        )?;
+        let (mut f, params) = self.projection.clone().unwrap();
+        self.fork_projection(&mut f);
+        let test = self.expr(&mut f, guard)?;
+        let test = self.truthy(&mut f, test)?;
+        let mut yes = self.branch_frame(&f, 0)?;
+        let mut no = self.branch_frame(&f, 1)?;
+        let value = self.expr(&mut yes, source)?;
+        let TypeDef::Array { element } = self.plan.types[value.ty.0 as usize] else {
+            return Err(f.fail("expected an array"));
+        };
+        pipe.trace.extend(test.trace);
+        pipe.trace.extend(value.trace);
+        let empty = no.push(
+            value.ty,
+            Operation::ArrayNew { elements: vec![] },
+            Trace::new(),
+        );
+        let result = f.push(
+            value.ty,
+            Operation::If {
+                condition: test.id,
+                yes: Box::new(yes.arm(value.ty, Some(value.id))),
+                no: Box::new(no.arm(value.ty, Some(empty.id))),
+            },
+            Trace::new(),
+        );
+        f.block.exit = Exit::Return {
+            value: Some(result.id),
+        };
+        let live = compact_block(&mut f.block, None)?;
+        let (sources, arguments) =
+            self.pipeline_arguments(pipe, &f, &params, &live, &Set::new())?;
+        let site = self
+            .lock
+            .site_id(&format!("{path}/apply"))
+            .map_err(|_| f.fail("missing projection site"))?;
+        let function = self.finish(f, value.ty, false)?;
+        Ok(pipe.add(
+            element,
+            Operator::ApplyWithArguments {
+                sources,
+                arguments,
+                function,
+                site,
+            },
+        ))
+    }
+
+    // Only a prefix of a keyed collection exports one record per element.
+    // Array snapshots and indexed callbacks retain their array semantics.
+    fn output_window(
+        &mut self,
+        pipe: &mut Pipeline,
+        f: &Frame,
+        e: &'a Expression<'a>,
+        path: &str,
+    ) -> Result<Option<(QueryEdge, Window)>> {
+        let mut expr = self.list_initializer(&f.file, e);
+        let mut guard = None;
+        if let Expression::ConditionalExpression(c) = expr
+            && matches!(c.alternate.get_inner_expression(),Expression::ArrayExpression(a) if a.elements.is_empty())
+        {
+            guard = Some(&c.test);
+            expr = self.list_initializer(&f.file, &c.consequent);
+        }
+        let Expression::CallExpression(slice) = expr else {
+            return Ok(None);
+        };
+        if !matches!(self.graph.operation(&f.file,slice)?,Ty::Method(_,n) if n=="slice")
+            || !matches!(slice.arguments.as_slice(),[Argument::NumericLiteral(n),_] if n.value==0.)
+            || self.keyed_source(f, expr, 0)? != Some(false)
+        {
+            return Ok(None);
+        }
+        let Some(end) = slice.arguments[1].as_expression() else {
+            return Ok(None);
+        };
+        let Some(member) = slice.callee.as_member_expression() else {
+            return Ok(None);
+        };
+        let mut source = member.object();
+        let mut compare = None;
+        if let Expression::CallExpression(sort) = self.list_initializer(&f.file, source)
+            && matches!(self.graph.operation(&f.file,sort)?,Ty::Method(_,n) if n=="toSorted")
+        {
+            let [arg] = sort.arguments.as_slice() else {
+                return Ok(None);
+            };
+            let Some(arg) = arg.as_expression() else {
+                return Ok(None);
+            };
+            compare = Some(arg);
+            let Some(member) = sort.callee.as_member_expression() else {
+                return Ok(None);
+            };
+            source = member.object();
+        }
+        let mut edge = if let Some(guard) = guard {
+            self.guarded_source(pipe, source, guard, path)?
+        } else {
+            self.list_source(pipe, source, 0)?
+        };
+        // Use the same named record layout for a bare row and a mapped record.
+        edge = self.materialize_record(pipe, &f.file, edge, source.span())?;
+        let count = self.slice_argument(pipe, end)?;
+        let mut spec = self.window(None, Some(count));
+        if let Some(compare) = compare {
+            let (compare, trace) = self.comparator(&f.file, compare, edge.row_type, None)?;
+            pipe.trace.extend(trace);
+            // Reuse the verifier's exact subtraction check. A computed comparator
+            // can observe more than a single field and must remain a Sort.
+            if let Some((field, direction)) =
+                commonfabric_core_verify::numeric_window_sort(&self.plan, compare, &spec)
+                && self.names.contains_key(&edge.row_type)
+                && matches!(&self.plan.types[edge.row_type.0 as usize], TypeDef::Record{fields} if fields.get(&field.0).is_some_and(|t|!t.optional))
+            {
+                spec.order.insert(
+                    0,
+                    OrderKey {
+                        column: OrderColumn::Field { field },
+                        direction,
+                    },
+                );
+            } else {
+                edge = pipe.add(
+                    edge.row_type,
+                    Operator::Sort {
+                        from: edge,
+                        compare,
+                    },
+                );
+            }
+        }
+        Ok(Some((edge, spec)))
+    }
+
     pub(super) fn pipeline_output(
         &mut self,
         f: &mut Frame,
         e: &'a Expression<'a>,
         query: QueryId,
+        path: &str,
     ) -> Result<Option<PipelineOutput>> {
         if self.projection.is_none() {
             return Ok(None);
@@ -532,7 +805,12 @@ impl<'a> Lower<'a, '_> {
             _ => (e, None, false),
         };
         let mut mapped = map.is_some();
-        let mut edge = if let Some(edge) = self.vector_window(&mut pipe, window)? {
+        let mut tail = None;
+        let mut edge = if let Some((edge, spec)) = self.output_window(&mut pipe, f, e, path)? {
+            mapped = true;
+            tail = Some(spec);
+            edge
+        } else if let Some(edge) = self.vector_window(&mut pipe, window)? {
             edge
         } else if map.is_none_or(|c| {
             self.graph
@@ -552,7 +830,7 @@ impl<'a> Lower<'a, '_> {
         }
         // Returning the materialized row exposes its columns in addition to
         // the key used to rank it. Scalar projections track their own reads.
-        if !count {
+        if !count && tail.is_none() {
             for &(relation, row) in pipe.scans.keys() {
                 if edge.row_type == hit || edge.row_type == row {
                     let rel = &self.plan.relations[&relation];
@@ -583,7 +861,13 @@ impl<'a> Lower<'a, '_> {
             value = self.array_length(f, value);
         }
         value.trace = pipe.trace;
+        let untraced = pipe
+            .nodes
+            .iter()
+            .any(|n| matches!(n.operator, Operator::ApplyWithArguments { .. }));
         Ok(Some(PipelineOutput {
+            window: tail,
+            untraced,
             nodes: pipe.nodes,
             inputs: pipe.inputs,
             parameters: pipe.parameters,
@@ -798,7 +1082,7 @@ impl<'a> Lower<'a, '_> {
     // Different stored relations have distinct reference types, even
     // when declared with the same fields. Resolve each in its own relation
     // and map the columns to one record layout, retaining the query key.
-    fn union_record(
+    fn materialize_record(
         &mut self,
         pipe: &mut Pipeline,
         file: &str,
@@ -860,7 +1144,7 @@ impl<'a> Lower<'a, '_> {
             .any(|pair| pair[0].row_type != pair[1].row_type)
         {
             for edge in &mut edges {
-                *edge = self.union_record(pipe, file, edge.clone(), span)?;
+                *edge = self.materialize_record(pipe, file, edge.clone(), span)?;
             }
         }
         let Some(first) = edges.first() else {
@@ -1052,6 +1336,33 @@ impl<'a> Lower<'a, '_> {
                     _ => Err(Error::error(&file, "PLAN-61", "unsupported list stage")),
                 }
             }
+            Ty::Author(name) if name == "present" => {
+                let (field, _, trace) = self.presence_field(base, args[0])?;
+                pipe.trace.extend(trace);
+                pipe.inputs.insert(ViewInput::Relation {
+                    relation: field.relation,
+                });
+                let element = self.presence_type(&field);
+                Ok(pipe.add(element, Operator::Present { field }))
+            }
+            Ty::Author(name) if name == "members" => {
+                pipe.inputs.insert(ViewInput::Viewer);
+                pipe.trace
+                    .insert(self.influence(base, "members", c.span, None, true));
+                let reference = if let Some(e) = args.first() {
+                    let arg = self.list_argument(pipe, e)?;
+                    let QueryArgument::Parameter { id } = arg else {
+                        return Err(Error::error(&file, "LANG-129", "expected a reference"));
+                    };
+                    let ty = pipe.parameters.iter().find(|p| p.id == id).unwrap().ty;
+                    Some((arg, ty))
+                } else {
+                    None
+                };
+                let element = self.space_member_type();
+                let operator = self.member_scan(&file, element, reference)?;
+                Ok(pipe.add(element, operator))
+            }
             Ty::Author(name) if name == "listWithSkip" => {
                 let edge = self.list_source(pipe, args[0], depth + 1)?;
                 if pipe.skip.replace(edge.node).is_some() {
@@ -1176,50 +1487,7 @@ impl<'a> Lower<'a, '_> {
             value: Some(value.id),
         };
         let live = compact_block(&mut f.block, Some(row.id))?;
-        let mut sources = vec![];
-        let mut arguments = vec![];
-        for param in &params {
-            if !live.contains_key(&ValueId(param.id.0)) {
-                continue;
-            }
-            if guards.contains(&ValueId(param.id.0)) {
-                pipe.parameter(param);
-                pipe.guards.push(GuardedInput {
-                    parameter: param.id,
-                    path: vec![],
-                    consumer: f.id,
-                });
-                arguments.push(QueryArgument::GuardedParameter {
-                    id: param.id,
-                    path: vec![],
-                    available: true,
-                });
-                continue;
-            }
-            match param.source {
-                ParameterSource::Input { input } => {
-                    if let Some(slot) = self.state.values().find(|s| s.input == input)
-                        && slot.field.is_none()
-                    {
-                        let TypeDef::Array { element } = self.plan.types[param.ty.0 as usize]
-                        else {
-                            unreachable!()
-                        };
-                        sources.push(pipe.scan(slot.relation, element));
-                        continue;
-                    }
-                    pipe.inputs.insert(ViewInput::Binding { input });
-                }
-                ParameterSource::Viewer => {
-                    pipe.inputs.insert(ViewInput::Viewer);
-                }
-                ParameterSource::CurrentDate => {
-                    pipe.inputs.insert(ViewInput::CurrentDate);
-                }
-                _ => return Err(f.fail("unsupported list parameter")),
-            }
-            arguments.push(pipe.parameter(param));
-        }
+        let (sources, arguments) = self.pipeline_arguments(pipe, &f, &params, &live, &guards)?;
         let function = self.finish(f, value.ty, false)?;
         let ty = if filter { from.row_type } else { value.ty };
         if item.is_none() && sources.is_empty() && arguments.is_empty() && !filter {
@@ -1257,20 +1525,7 @@ impl<'a> Lower<'a, '_> {
             .as_member_expression()
             .ok_or_else(|| f.fail("expected a mapped list"))?
             .object();
-        let mut choice = source.get_inner_expression();
-        for _ in 0..64 {
-            let Expression::Identifier(id) = choice else {
-                break;
-            };
-            let Some(init) = self
-                .graph
-                .symbol(&f.file, id)
-                .and_then(|key| self.graph.initializer(&key))
-            else {
-                break;
-            };
-            choice = init.get_inner_expression();
-        }
+        let choice = self.list_initializer(&f.file, source);
         if matches!(choice, Expression::ConditionalExpression(_)) {
             return self.list_arm(f, p, c, choice, &path);
         }

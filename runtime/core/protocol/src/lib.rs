@@ -27,6 +27,8 @@ pub mod describe;
 #[cfg(feature = "tooling")]
 pub mod outcome_query;
 #[cfg(feature = "tooling")]
+pub mod presence;
+#[cfg(feature = "tooling")]
 pub mod resolve;
 #[cfg(feature = "tooling")]
 pub mod session;

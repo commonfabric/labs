@@ -1,25 +1,14 @@
-/** Runs both front ends and installs each emitted bundle in dependency order. */
+/** Checks native compiler output and installs each emitted bundle in dependency order. */
 
 import { expect } from "@std/expect";
-import { basename, dirname, join } from "@std/path";
+import { dirname, join } from "@std/path";
 
-import {
-  compilePatternSource,
-  decodeExecutablePlan,
-  loadFlowDecider,
-} from "@commonfabric/pattern-compiler";
+import { decodeExecutablePlan } from "@commonfabric/pattern-compiler/plan";
 
 const here = dirname(import.meta.dirname!);
 const work = join(here, ".work");
 const decoder = new TextDecoder();
-const kernel = join(
-  work,
-  "target/wasm32-unknown-unknown/release/commonfabric_core_wasm.wasm",
-);
-
-const flowDecider = await loadFlowDecider(await Deno.readFile(kernel));
-
-async function verify(frames: string[], args: string[] = []) {
+async function verify(frames: string[], args: string[]) {
   const child = new Deno.Command(
     join(work, "verify"),
     { args, stdout: "piped", stdin: "piped", stderr: "piped" },
@@ -55,12 +44,12 @@ function occurrences(value: unknown, variant: string): number {
     );
 }
 
-function inspect(entry: string, bytes: Uint8Array, dir?: string) {
+function inspect(entry: string, bytes: Uint8Array, dir: string) {
   const plan = decodeExecutablePlan(bytes);
   const views = occurrences(plan.templates, "MemberView");
   const sends = occurrences(plan.functions, "SendMember");
   console.log({ views, sends });
-  if (dir && entry === "main.tsx") {
+  if (entry === "main.tsx") {
     expect(views).toBe(3);
     expect(sends).toBe(1);
     expect(plan.interface.verbs.size).toBe(0);
@@ -98,10 +87,6 @@ const refusals = new Map([
     "[PLAN-14] unsupported value type Available(String)",
   ],
   ["probes/flow.tsx", "[D18] write to publicCount"],
-  [
-    "../../survey/fabrichat/main.tsx",
-    "[Unresolved type] intersection requires records or rows",
-  ],
 ]);
 
 async function compare(entry: string) {
@@ -133,47 +118,6 @@ async function compare(entry: string) {
       );
       if (!verified) throw new Error("Verification failed for " + entry);
       if (entry === "probes/flow.tsx") throw new Error("Missing D18 refusal");
-    }
-    const files: Record<string, string> = {};
-    const collect = (name: string) => {
-      if (name in files) return;
-      const source = Deno.readTextFileSync(join(dirname(path), name));
-      files[name] = source;
-      for (const match of source.matchAll(/from ["']\.\/([\w-]+\.tsx?)["']/g)) {
-        collect(match[1]);
-      }
-    };
-    collect(basename(path));
-    for (const checked of [false, true]) {
-      const result = compilePatternSource(
-        files,
-        basename(path),
-        checked ? { flowDecider } : {},
-      );
-      console.log(checked ? "TS + D18" : "TS", result.accepted);
-      for (const d of result.diagnostics.slice(0, 6)) {
-        console.log(d.file, d.start.line, d.start.column, d.rule, d.message);
-      }
-      if (!result.accepted) {
-        if (!checked) continue;
-        return;
-      }
-      const plans = [...result.children.values(), result];
-      console.log(
-        plans.map(
-          (p) => [
-            p.name,
-            p.planHash.toHex(),
-            Object.fromEntries(
-              Object.entries(Object.groupBy(p.flows, (f) => f.verdict)).map((
-                [name, rows],
-              ) => [name, rows.length]),
-            ),
-          ],
-        ),
-      );
-      inspect(entry, result.planBytes);
-      await verify(plans.map((p) => p.planHash.toHex() + p.planBytes.toHex()));
     }
   } finally {
     await Deno.remove(dir, { recursive: true });

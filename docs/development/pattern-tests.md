@@ -27,12 +27,19 @@ verb or an event of the wrong type stops the run with a file, line, and
 column. After compilation, a failure stops that test at its first failing
 step. The remaining tests still run.
 
+Use `cf test --root DIR PATH...` to allow imports across sibling
+directories. For example, `cf test --root . suite/` selects tests under
+`suite/` and lets them import a pattern from `../shared/` relative to
+the test file. The root bounds each selected file and its local imports,
+including the targets of symbolic links. Only reachable modules are loaded.
+
 ## Write a test
 
 Put a `.test.ts` or `.test.tsx` file beside the pattern. Import the pattern
 from a relative path and the test functions from
-`@commonfabric/pattern-language/test`. Keep the imported sources under the
-test directory. Export one constant per test. Inside the callback, declare
+`@commonfabric/pattern-language/test`. Keep local imports under the test
+directory or select a common root with `--root`. Export one constant per
+test. Inside the callback, declare
 principals and applied patterns with `const`, bind the pattern's inputs,
 and return the steps in order.
 

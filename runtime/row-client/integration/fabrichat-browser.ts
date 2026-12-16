@@ -294,7 +294,6 @@ export async function buildConversation(dir: string, bind = false) {
       resolve(import.meta.dirname!, "../scripts/build-browser.ts"),
       base + "/main.tsx",
       dir,
-      "--compiler=rust",
       "--bootstrap",
       seed,
     ],

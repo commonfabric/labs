@@ -31,10 +31,6 @@ describe("Topics", () => {
         fromFileUrl(new URL("../main.tsx", import.meta.url)),
         dir,
         "127.0.0.1:0",
-        undefined,
-        false,
-        undefined,
-        "rust",
       );
       const author = { name: "Sam" };
       const first = "a".repeat(32767);

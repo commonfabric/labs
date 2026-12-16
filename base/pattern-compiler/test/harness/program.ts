@@ -1,4 +1,4 @@
-/** In-memory TypeScript programs for the lowering fixtures. */
+/** In-memory TypeScript programs for the plain probes and native type agreement fixtures. */
 
 import ts from "typescript";
 

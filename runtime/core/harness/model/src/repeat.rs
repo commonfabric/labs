@@ -62,6 +62,16 @@ impl Guard {
         }
     }
 
+    /// A guard that looks for a secret of any length, for what is written
+    /// to a file.
+    pub(crate) fn of_any_length(secrets: impl IntoIterator<Item = Secret>) -> Self {
+        let secrets: Vec<Secret> = secrets.into_iter().collect();
+        Self {
+            finder: Redactor::new(secrets.iter().cloned()),
+            secrets,
+        }
+    }
+
     fn holds_escaped(&self, text: &str) -> bool {
         let mut text = text.to_owned();
         // A string can hold JSON whose strings hold JSON. Each round reads
@@ -79,7 +89,8 @@ impl Guard {
         self.finder.finds(&text)
     }
 
-    fn holds_value(&self, value: &Value) -> bool {
+    /// Whether a string, a name, or a number of `value` holds a secret.
+    pub(crate) fn holds_value(&self, value: &Value) -> bool {
         match value {
             Value::String(text) => self.holds_escaped(text),
             Value::Array(items) => items.iter().any(|item| self.holds_value(item)),

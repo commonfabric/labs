@@ -1,31 +1,19 @@
-/** Supplies the native scale test with the survey's exact executable and locked IDs. */
+/** Supplies the native scale test with the Topics plans and locked query IDs. */
 
-import { compilePatternSource } from "../../src/mod.ts";
+import { fromFileUrl, join } from "@std/path";
 
-const entry = "/survey/topics/main.ts";
+import { decodeExecutablePlan, parsePlanLock } from "../../src/plan/mod.ts";
 
-/** Compiles the original module and locates its activity query and topic fields. */
-export function topicsPlan() {
-  const result = compilePatternSource({
-    [entry]: Deno.readTextFileSync(
-      new URL("../../../pattern-language" + entry, import.meta.url),
-    ),
-  }, entry);
-  if (!result.accepted) throw new Error(JSON.stringify(result.diagnostics));
-  const { plan, lock } = result;
-  const activity = [...plan.interface.queries.values()].find((q) =>
-    q.name.current === "activity"
-  )!;
-  const relation = lock.relations.active["entry#Topics.topics"];
-  return { result, activity, relation, fields: lock.fields[relation].active };
-}
+const core = fromFileUrl(new URL("../../../../runtime/core/", import.meta.url));
+const output = join(core, "target/topics-scale");
 
-if (import.meta.main) {
-  const { result, activity, relation, fields } = topicsPlan();
-  // A separate relational pipeline crosses the local-array boundary without
-  // changing the survey or its execution plan.
-  const mapped = compilePatternSource({
-    [entry]: `
+// The Rust test reads the fixtures in a process with read access only.
+if (Deno.args[0] === "--prepare") {
+  await Deno.mkdir(output, { recursive: true });
+  const board = join(output, "board.ts");
+  await Deno.writeTextFile(
+    board,
+    `
     import {pattern,type PatternState,type PerSpace,type Default} from "@commonfabric/pattern-language";
     interface Topic { title: string }
     interface State { topics: PerSpace<Default<Topic[], []>> }
@@ -34,23 +22,48 @@ if (import.meta.main) {
       all: state.topics.map(row=>({label:row.title})),
     }));
   `,
-  }, entry);
-  if (!mapped.accepted) throw new Error(JSON.stringify(mapped.diagnostics));
-  const source = mapped.lock.relations.active["entry#Board.topics"];
+  );
+  const topics = join(
+    core,
+    "../../base/pattern-language/survey/topics/main.ts",
+  );
+  for (const [name, path] of [["Topics", topics], ["Board", board]]) {
+    const status = await new Deno.Command("cargo", {
+      cwd: core,
+      args: [
+        "run",
+        "--quiet",
+        "--locked",
+        "--bin",
+        "commonfabric-compiler",
+        "--",
+        "--compile",
+        path,
+        "--out-dir",
+        join(output, name),
+      ],
+    }).spawn().status;
+    if (!status.success) throw new Error("Scale fixture compilation failed");
+  }
+} else {
   console.log(JSON.stringify([
-    {
-      plan: result.planBytes.toHex(),
-      query: activity.query,
-      relation,
-      fields,
-      scenario: "activity",
-    },
-    ...[...mapped.plan.interface.queries.values()].map((q) => ({
-      plan: mapped.planBytes.toHex(),
-      query: q.query,
-      relation: source,
-      fields: mapped.lock.fields[source].active,
-      scenario: q.name.current,
-    })),
+    ...fixtures("Topics", ["activity"]),
+    ...fixtures("Board", ["page", "all"]),
   ]));
+}
+
+/** Resolves each output through the lock of the same executable. */
+function fixtures(name: string, scenarios: string[]) {
+  const bytes = Deno.readFileSync(join(output, name, "root.plan"));
+  const plan = decodeExecutablePlan(bytes);
+  const lock = parsePlanLock(
+    Deno.readTextFileSync(join(output, name, "root.lock")),
+  );
+  const relation = lock.relations.active[`entry#${name}.topics`];
+  const fields = lock.fields[relation].active;
+  return scenarios.map((scenario) => {
+    const query = lock.exports.active[`output:entry#${name}.${scenario}`];
+    if (!plan.queries.has(query)) throw new Error("Missing scale query");
+    return { plan: bytes.toHex(), query, relation, fields, scenario };
+  });
 }

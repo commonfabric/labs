@@ -4,16 +4,20 @@ import ts from "typescript";
 
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
-import { resolveValue, symbolAt, Symbols } from "../../src/check/symbols.ts";
-
 /** Finds a pinned JSON parser call and resolves its declared result type. */
 export function jsonBoundaryType(
   call: ts.CallExpression,
-  symbols: Symbols,
+  program: ts.Program,
+  target: ts.Symbol | undefined,
 ): ts.Type | undefined {
-  const checker = symbols.checker;
-  const callee = symbolAt(checker, resolveValue(checker, call.expression));
-  if (symbols.libraryMember(callee) !== "JSON.parse") return;
+  if (
+    target?.name !== "parse" ||
+    !target.declarations?.some(({ parent }) =>
+      ts.isInterfaceDeclaration(parent) && parent.name.text === "JSON" &&
+      program.isSourceFileDefaultLibrary(parent.getSourceFile())
+    )
+  ) return;
+  const checker = program.getTypeChecker();
 
   let expression: ts.Expression = call;
   while (ts.isParenthesizedExpression(expression.parent)) {

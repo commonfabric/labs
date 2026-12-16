@@ -7,7 +7,6 @@ import {
   expression,
   type FixtureCase,
   rejected,
-  rejectedByLowering,
 } from "./fixtures.ts";
 
 /** One fixture can cover multiple nodes that occur together in authored source. */
@@ -281,8 +280,6 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
     "MethodSignature MethodDeclaration",
     rejected(
       "interface Reading { read(): number } export function probe() { const source: Reading = { read() { return 8; } }; return source.read(); }",
-      "LANG-70",
-      "source.read",
     ),
   ),
   syntax(
@@ -333,27 +330,15 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "Decorator",
-    rejected(
-      `function mark(_: unknown) {} ${decoratedClass}`,
-      "LANG-35",
-      decoratedClass,
-    ),
+    rejected(`function mark(_: unknown) {} ${decoratedClass}`),
   ),
   syntax(
     "ClassDeclaration ClassStaticBlockDeclaration Constructor HeritageClause SemicolonClassElement PrivateIdentifier SuperKeyword",
-    rejected(
-      `class Parent {} ${classDeclaration}`,
-      "LANG-35",
-      classDeclaration,
-    ),
+    rejected(`class Parent {} ${classDeclaration}`),
   ),
   syntax(
     "ClassExpression PropertyDeclaration ThisKeyword",
-    rejected(
-      "const Box = class { value = 1; read() { return this.value; } };",
-      "LANG-35",
-      "class { value = 1; read() { return this.value; } }",
-    ),
+    rejected("const Box = class { value = 1; read() { return this.value; } };"),
   ),
   syntax(
     "ConstructorType ConstructSignature",
@@ -371,154 +356,101 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "ThisType",
-    rejected(
-      "class Box { self(): this { return this; } }",
-      "LANG-35",
-      "class Box { self(): this { return this; } }",
-    ),
+    rejected("class Box { self(): this { return this; } }"),
   ),
   syntax(
     "GetAccessor",
-    rejected(
-      "const box = { get value() { return 1; } };",
-      "LANG-35",
-      "get value() { return 1; }",
-    ),
+    rejected("const box = { get value() { return 1; } };"),
   ),
   syntax(
     "SetAccessor",
-    rejected(
-      "const box = { set value(n: number) {} };",
-      "LANG-35",
-      "set value(n: number) {}",
-    ),
+    rejected("const box = { set value(n: number) {} };"),
   ),
   syntax(
     "AwaitExpression AwaitKeyword AsyncKeyword",
     rejected(
       "async function read() { for await (const n of [4]) return await n; }",
-      "LANG-41",
-      "await n",
     ),
   ),
   syntax(
     "YieldExpression",
-    rejected("function* read() { yield 4; }", "LANG-35", "yield 4"),
+    rejected("function* read() { yield 4; }"),
   ),
   syntax(
     "DeleteExpression",
-    rejected(
-      "function remove(row: { value?: number }) { delete row.value; }",
-      "LANG-17",
-      "delete row.value",
-    ),
+    rejected("function remove(row: { value?: number }) { delete row.value; }"),
   ),
   syntax(
     "AnyKeyword",
-    rejected("function read(value: any) { return 4; }", "LANG-69", "any"),
+    rejected("function read(value: any) { return 4; }"),
   ),
   syntax(
     "NonNullExpression",
-    rejected(
-      "function read(value?: number) { return value!; }",
-      "LANG-69",
-      "value!",
-    ),
+    rejected("function read(value?: number) { return value!; }"),
   ),
   syntax(
     "OmittedExpression",
-    rejected("function read() { return [, 2]; }", "LANG-9", "", {}, {
-      offset: 26,
-    }),
+    rejected("function read() { return [, 2]; }"),
   ),
   syntax(
     "MetaProperty",
-    rejected("export const url = import.meta.url;", "LANG-35", "import.meta"),
+    rejected("export const url = import.meta.url;"),
   ),
   syntax(
     "ForInStatement",
     rejected(
       "function read() { const row = { a: 1 }; for (const key in row) {} }",
-      "LANG-35",
-      "for (const key in row) {}",
     ),
   ),
   syntax(
     "WithStatement",
-    rejected(
-      "function read() { with ({ value: 3 }) {} }",
-      "LANG-35",
-      "with ({ value: 3 }) {}",
-    ),
+    rejected("function read() { with ({ value: 3 }) {} }"),
   ),
   syntax(
     "LabeledStatement",
-    rejected(
-      "function read() { outer: for (;;) { break outer; } }",
-      "LANG-35",
-      "outer: for (;;) { break outer; }",
-    ),
+    rejected("function read() { outer: for (;;) { break outer; } }"),
   ),
   syntax(
     "TryStatement CatchClause",
     rejected(
       "function read() { try { return 1; } catch { return 2; } finally {} }",
-      "LANG-40",
-      "try { return 1; } catch { return 2; } finally {}",
     ),
   ),
   syntax(
     "DebuggerStatement",
-    rejected("function read() { debugger; }", "LANG-35", "debugger;"),
+    rejected("function read() { debugger; }"),
   ),
   syntax(
     "EnumDeclaration EnumMember",
-    rejected("enum Size { Small }", "LANG-35", "enum Size { Small }"),
+    rejected("enum Size { Small }"),
   ),
   syntax(
     "ModuleDeclaration ModuleBlock",
-    rejected(
-      "namespace Box { export const size = 5; }",
-      "LANG-35",
-      "namespace Box { export const size = 5; }",
-    ),
+    rejected("namespace Box { export const size = 5; }"),
   ),
   syntax(
     "ImportEqualsDeclaration ExternalModuleReference",
-    rejected(
-      'import helper = require("./helper.ts");',
-      "LANG-35",
-      'import helper = require("./helper.ts");',
-      moduleOptions,
-    ),
+    rejected('import helper = require("./helper.ts");', moduleOptions),
   ),
   syntax(
     "NamespaceExportDeclaration",
-    rejected(
-      "export as namespace Box; export const size = 5;",
-      "TS1315",
-      "export as namespace Box;",
-    ),
+    rejected("export as namespace Box; export const size = 5;"),
   ),
   syntax(
     "ImportAttributes ImportAttribute",
-    rejectedByLowering(
+    rejected(
       'import { value } from "./helper.ts" with { type: "json" }; export function probe() { return value.n; }',
-      "ImportAttributes",
-      'with { type: "json" }',
       moduleOptions,
     ),
   ),
   syntax(
     "JsxNamespacedName",
-    rejected("export const view = <unknown:tag />;", "TS2786", "unknown:tag"),
+    rejected("export const view = <unknown:tag />;"),
   ),
   syntax(
     "TaggedTemplateExpression",
-    rejectedByLowering(
+    rejected(
       "function tag(parts: TemplateStringsArray) { return parts[0]; } export function probe() { return tag`x`; }",
-      "TaggedTemplateExpression",
-      "tag`x`",
     ),
   ),
   syntax(
@@ -566,7 +498,7 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
   ),
   syntax(
     "IntrinsicKeyword",
-    rejected("type Custom = intrinsic;", "TS2795", "intrinsic"),
+    rejected("type Custom = intrinsic;"),
   ),
   syntax(
     "ExportKeyword DefaultKeyword",
@@ -586,18 +518,12 @@ export const syntaxMatrix: readonly SyntaxCase[] = [
     "DeclareKeyword",
     rejected(
       "declare function missing(): number; export function probe() { return missing(); }",
-      "LANG-70",
-      "missing",
-      {},
-      { offset: 69 },
     ),
   ),
   syntax(
     "ImportKeyword",
     rejected(
       'function probe() { return import("./helper.ts"); }',
-      "LANG-70",
-      "import",
       moduleOptions,
     ),
   ),
