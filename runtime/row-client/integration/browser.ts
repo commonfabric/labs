@@ -60,9 +60,12 @@ export async function webkit(run: (page: Page) => Promise<void>) {
  * `PLAYWRIGHT_BROWSERS_PATH`.
  */
 export function playwrightInstalled(name: string) {
-  // Playwright's own choice of cache for each platform.
+  // Playwright's own choice of cache for each platform. Browsers kept in
+  // the package itself, `0`, are left to the launch to report.
+  const configured = Deno.env.get("PLAYWRIGHT_BROWSERS_PATH");
+  if (configured === "0") return true;
   const home = Deno.env.get("HOME") ?? "";
-  const cache = Deno.env.get("PLAYWRIGHT_BROWSERS_PATH") ??
+  const cache = configured ??
     (Deno.build.os === "darwin"
       ? home + "/Library/Caches/ms-playwright"
       : Deno.build.os === "windows"

@@ -551,8 +551,10 @@ export async function mountAddress(
   /** Opens the address again when the socket the view is on closes. */
   function watch(active: Mounted, socket: WebSocket) {
     socket.addEventListener("close", () => {
+      // A renewal in progress decides: it moves the view or opens it again.
       if (
-        pattern === active && active.socket === socket && !done && !ending
+        pattern === active && active.socket === socket && !renewing &&
+        !done && !ending
       ) reopen();
     }, { once: true });
   }
@@ -577,7 +579,7 @@ export async function mountAddress(
         renewing = false;
         if (pattern !== active || done || ending) return;
         report(error);
-        active.socket.close();
+        reopen();
       },
     );
   }
