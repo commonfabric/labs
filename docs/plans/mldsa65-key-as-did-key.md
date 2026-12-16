@@ -170,8 +170,8 @@ so no deployment holds statements in two forms.
   `did:cf:1z<base58btc(SHA-256(K))>` in place of the `did:peer:3`, with an empty
   signature context. It leaves how a signer's key travels as it is here. It
   would spare a verifier the base58btc encoding of a whole key, which takes
-  about 0.15 ms in TypeScript
-  ([pull request 10593](https://github.com/commonfabric/labs/pull/10593)) and
+  about 0.17 ms in TypeScript (the baseline measured in
+  [pull request 10593](https://github.com/commonfabric/labs/pull/10593)) and
   which this plan limits to once for each `did:key` a verifier decodes. It would
   change every identifier: the grammar of an address (ADDR-2), the fixed 57-byte
   fields, section 4.9.5 of the Contextual Flow Control specification, and the
