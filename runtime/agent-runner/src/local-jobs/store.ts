@@ -396,8 +396,11 @@ export interface LocalJob {
   receipts?: Record<string, unknown>[];
 
   /**
-   * The passages the job's result cites, `{ ref, site, text, label }`, for
-   * the person's display alone (CFC BD34).
+   * The passages the job's result cites, `{ ref, site, text, label,
+   * address }`, for the person's display and for a later job of theirs whose
+   * ceiling admits each one's label (CFC BD34, BD35). A passage stored before
+   * passages carried their page's address has neither `address` nor
+   * integrity in its label.
    */
   passages?: Record<string, unknown>[];
 

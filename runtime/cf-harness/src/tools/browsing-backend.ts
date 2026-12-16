@@ -448,7 +448,10 @@ export const performOnSession = async (
     operation.action === "snapshot" ||
     (operation.action === "get" && operation.kind !== "url")
   ) {
-    slot.notePageText(result.page, output, confidentiality);
+    slot.notePageText(result.page, output, confidentiality, {
+      credentialed: lockedDown,
+      observedAt: new Date().toISOString(),
+    });
   }
   return {
     outputId,

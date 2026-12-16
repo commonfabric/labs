@@ -3152,16 +3152,30 @@ describe("local-jobs/lane", () => {
         }
       });
 
-      it("lists the passages a completed result cites on the job, and none for a result that cites none", async () => {
+      it("lists the passages a completed result cites on the job, with what each lets a reader believe and its address, and none for a result that cites none", async () => {
         const { store, lane, nextRun, enqueue } = laneWith({
           profiles: BROWSING,
         });
         await lane.start();
+        const observed = {
+          type: "https://commonfabric.org/cfc/atom/browser/BrowserObserved",
+          view: "passage" as const,
+          viewDigest: "sha256:text",
+          site: "https://dentists.example",
+          credentialed: false,
+          urlDigest: "sha256:address",
+          secure: true as const,
+          observedAt: "2026-12-15T10:00:00.000Z",
+        };
         const passage = {
           ref: "passage-1",
           site: "https://dentists.example",
           text: "Dr. Lee, 1 Main St",
-          label: { confidentiality: ["did:key:zSpace"] },
+          label: { confidentiality: ["did:key:zSpace"], integrity: [observed] },
+          address: {
+            url: "https://dentists.example/near",
+            label: { confidentiality: ["did:key:zSpace", "address"] },
+          },
         };
         const cited = enqueue("a", DECLARED);
         const first = await nextRun(0);

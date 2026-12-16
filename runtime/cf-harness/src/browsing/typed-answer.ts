@@ -160,7 +160,7 @@ export interface TypedAnswerResolvers {
    * a passage reference, or `undefined` when the agent has no page to have
    * selected it from.
    */
-  passage(text: string): string | undefined;
+  passage(text: string): Promise<string | undefined>;
 }
 
 /** A checked answer, or why the value does not match. */
@@ -388,7 +388,7 @@ const resolveLeaf = async (
       };
     }
     case "passage": {
-      const token = resolve.passage(text);
+      const token = await resolve.passage(text);
       return token !== undefined ? { value: token } : {
         error:
           `${where} is a passage, text copied exactly from what a page you read showed you`,

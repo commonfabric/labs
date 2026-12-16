@@ -369,13 +369,19 @@ export interface HarnessJobOptions {
 /**
  * A passage a job's result cites (CFC BD34): its reference as the result
  * writes it, `[[<ref>]]`, the site of the page it was selected from, its text,
- * and the label of what its subagent had read.
+ * and its label: the confidentiality of what its subagent had read, and as
+ * integrity the `BrowserObserved` atom that says what a reader may believe of
+ * where the text came from. `address` is the page's address, without its
+ * fragment, under its own label (CFC BD24, BD34). A later job of the same
+ * person reads the text, and the address, only where its ceiling admits
+ * their labels (CFC BD35).
  */
 export interface HarnessJobPassage {
   ref: string;
   site: string;
   text: string;
   label: IFCLabel;
+  address: { url: string; label: IFCLabel };
 }
 
 /** How a job ended. */
@@ -398,7 +404,8 @@ export type HarnessJobResult =
 
       /**
        * The passages the result cites, in the order first cited, for the
-       * person's display alone (CFC BD34).
+       * person's display and for a later job of theirs whose ceiling admits
+       * each one's label (CFC BD34, BD35).
        */
       passages?: HarnessJobPassage[];
 
@@ -819,7 +826,14 @@ export const runHarnessJob = async (
             ref: passage.ref,
             site: passage.site,
             text: passage.text,
-            label: { confidentiality: [...passage.confidentiality] },
+            label: {
+              confidentiality: [...passage.confidentiality],
+              integrity: [passage.observed],
+            },
+            address: {
+              url: passage.address.url,
+              label: { confidentiality: [...passage.address.confidentiality] },
+            },
           }))
           : [];
       };

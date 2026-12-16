@@ -1253,12 +1253,23 @@ describe("runHarnessJob()", () => {
       expect(receipts[0].label?.confidentiality).not.toContainEqual(mainRead);
     });
 
-    it("returns the passages a schema-less result cites, with their labels, and none it does not cite", async () => {
+    it("returns the passages a schema-less result cites, with their labels, what each lets a reader believe and its page's address, and none it does not cite", async () => {
       const { resultSchema: _, ...spec } = plainSpec();
       const read = {
         type: "https://commonfabric.org/cfc/atom/User",
         subject: "did:key:zPerson",
       };
+      const observed = {
+        type:
+          "https://commonfabric.org/cfc/atom/browser/BrowserObserved" as const,
+        view: "passage" as const,
+        viewDigest: "sha256:text",
+        site: "https://dentists.example",
+        credentialed: false,
+        urlDigest: "sha256:address",
+        observedAt: "2026-12-15T10:00:00.000Z",
+      };
+      const addressClause = { anyOf: [read, { type: "address-of", read }] };
       const { result } = await runScripted(spec, (context) => {
         const { sessions } = context.loopOptions.engine!.browsingStarter!;
         const mint = (text: string) =>
@@ -1267,6 +1278,11 @@ describe("runHarnessJob()", () => {
             text,
             site: "https://dentists.example",
             confidentiality: [read],
+            observed,
+            address: {
+              url: "https://dentists.example/near?zip=00000",
+              confidentiality: [read, addressClause],
+            },
           });
         const cited = mint("Dr. Lee, 1 Main St");
         mint("Dr. Kim, 2 Oak Ave");
@@ -1284,7 +1300,11 @@ describe("runHarnessJob()", () => {
           ref: expect.stringMatching(/^passage-/),
           site: "https://dentists.example",
           text: "Dr. Lee, 1 Main St",
-          label: { confidentiality: [read] },
+          label: { confidentiality: [read], integrity: [observed] },
+          address: {
+            url: "https://dentists.example/near?zip=00000",
+            label: { confidentiality: [read, addressClause] },
+          },
         }],
       });
     });

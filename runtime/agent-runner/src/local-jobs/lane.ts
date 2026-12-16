@@ -1024,8 +1024,9 @@ export class LocalJobLane {
     // `interrupted` when the runner next starts.
     if (this.#stopping && signal.aborted) return;
     await this.#removeOutbox(job.id, narrowed.profile.outboxes);
-    // The passages the result cites are kept with the job, with their labels,
-    // for the person's display.
+    // The passages the result cites are kept with the job, with their labels
+    // and their pages' addresses, for the person's display and for a later
+    // job of theirs whose ceiling admits them.
     if (result.outcome === "completed") {
       for (const passage of result.passages ?? []) {
         store.report(job.id, "passage", { ...passage });

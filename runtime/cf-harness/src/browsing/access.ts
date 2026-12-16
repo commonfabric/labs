@@ -28,11 +28,7 @@ export class BrowsingAnswerSlot {
   #answer: { value: unknown } | undefined;
   #sites = new Set<string>();
   #urlTokens = new Set<string>();
-  #texts: {
-    text: string;
-    site: string;
-    confidentiality: readonly CfcConfClause[];
-  }[] = [];
+  #texts: (BrowsingPageRead & { text: string })[] = [];
 
   /** Constructs a slot for an answer of `schema`. */
   constructor(schema: TypedAnswerSchema) {
@@ -62,35 +58,52 @@ export class BrowsingAnswerSlot {
   }
 
   /**
-   * Records `text`, which a read of `page`'s content showed the agent, under
-   * `confidentiality`, so that a passage the agent selects from it can be
-   * found, when the page is on one site and has no frame of another, so that
-   * the text is that site's.
+   * Records `text`, which a read of `page`'s content showed the agent at
+   * `observedAt`, under `confidentiality`, so that a passage the agent
+   * selects from it can be found, when the page is on one site and has no
+   * frame of another, so that the text is that site's. `credentialed` says
+   * whether the session is locked-down. The page's address and whether it
+   * loaded securely are the host's, as the result reported them.
    */
   notePageText(
     page: BrowserHostPage,
     text: string,
     confidentiality: readonly CfcConfClause[],
+    { credentialed, observedAt }: {
+      credentialed: boolean;
+      observedAt: string;
+    },
   ): void {
     const { site } = page;
     if (
       site !== null && site !== undefined &&
       (page.sites ?? [site]).every((each) => each === site)
     ) {
-      this.#texts.push({ text: spaced(text), site, confidentiality });
+      this.#texts.push({
+        text: spaced(text),
+        site,
+        confidentiality,
+        url: withoutFragment(page.url),
+        ...(page.tls === true ? { secure: true as const } : {}),
+        credentialed,
+        observedAt,
+      });
     }
   }
 
   /**
-   * Where the agent was shown `passage`: the site of the latest page whose
-   * text holds it, white space aside, and the label of that text, or
-   * `undefined` when no page showed it.
+   * Where the agent was shown `passage`: the latest read whose text holds
+   * it, white space aside, with the passage as that read holds it, or
+   * `undefined` when no read showed it.
    */
   passageSource(
     passage: string,
-  ): { site: string; confidentiality: readonly CfcConfClause[] } | undefined {
+  ): (BrowsingPageRead & { passage: string }) | undefined {
     const wanted = spaced(passage);
-    return this.#texts.findLast(({ text }) => text.includes(wanted));
+    const read = this.#texts.findLast(({ text }) => text.includes(wanted));
+    if (read === undefined) return undefined;
+    const { text: _text, ...facts } = read;
+    return { ...facts, passage: wanted };
   }
 
   /** Records that the agent was given the URL reference `token`. */
@@ -107,6 +120,21 @@ export class BrowsingAnswerSlot {
   holdsUrlToken(token: string): boolean {
     return this.#urlTokens.has(token);
   }
+}
+
+/**
+ * What the harness recorded of one read of a page's content: the page's
+ * site, the label of what the read showed, the page's address without its
+ * fragment, whether the host reported that it loaded over https with a
+ * certificate it accepted, whether the session is locked-down, and when.
+ */
+export interface BrowsingPageRead {
+  site: string;
+  confidentiality: readonly CfcConfClause[];
+  url: string;
+  secure?: true;
+  credentialed: boolean;
+  observedAt: string;
 }
 
 /** What a run may do in its browsing scope. */
@@ -263,3 +291,9 @@ export const mainBrowsingAccess = (
 
 /** `text` with each run of white space one space, and none at its ends. */
 const spaced = (text: string): string => text.replace(/\s+/g, " ").trim();
+
+/** `url` without its fragment, which never reached the network. */
+const withoutFragment = (url: string): string => {
+  const at = url.indexOf("#");
+  return at === -1 ? url : url.slice(0, at);
+};

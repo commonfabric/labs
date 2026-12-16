@@ -105,7 +105,9 @@ gains a source that a declassifier reports as missing today.
   never a typed value.
 - **Passage reference.** An opaque token the harness mints for at most 500
   characters of page text a subagent selected (CFC BD34), at most 50 in an
-  answer. Only the person's display reads the text.
+  answer. In the run, only the person's display reads the text. After it, a
+  later job of the same person reads it where its ceiling admits the
+  passage's label (CFC BD35).
 - **URL reference.** An opaque token that the Weaver mints for an address. The
   holder of a URL reference sees the address's site and never the address.
   A URL reference minted by a read-only session may open a session of
@@ -1562,9 +1564,24 @@ with a run of text, at most 500 characters, at most 50 in an answer
 (§13.13.19.13, BD34). The text must appear, white space aside, in what a read
 of a page's content (a snapshot, or a `get` of its text or title) showed the
 agent, on a page of one site with no frame of another; the harness finds the
-latest such read and mints a passage reference holding the text, that page's
-site, and the label of what the agent had read joined with that read's. Text
-no such read showed it, such as a script's result or an address, is refused.
+latest such read and mints a passage reference holding the text, with each
+run of white space one space, that page's site, and the label of what the
+agent had read joined with that read's. Text no such read showed it, such as
+a script's result or an address, is refused.
+
+From its record of that read, and never from a model, the harness also gives
+the passage the integrity atom that CFC BD34 names, `BrowserObserved` with
+`view: "passage"`: the digest of the text, the site, whether the session was
+locked-down (`credentialed`), the digest of the page's address without its
+fragment, `secure: true` where the host reported that the page loaded over
+https with a certificate it accepted (a locked-down session's page, today),
+and `observedAt`, when the harness recorded the read. It says that this text
+was on a page of that site at that address and time. It does not say who
+wrote the text or that it is true, and the text does not carry
+`NetworkProvenance`. The passage also keeps the page's address, without its
+fragment, labeled with the passage's label and the clause
+`anyOf(User(p), url-address(site))` (CFC BD24), since an address can hold an
+account's identifier or a signed query.
 The main agent asks for one with a `{ "type": "passage" }` leaf. The main agent holds the token and never the text: its
 own label takes the presence of the token, as with any typed answer.
 
@@ -1573,13 +1590,20 @@ it is written `[[passage-<id>]]`. Each of the main agent's browsing tools
 refuses an input that names one, in any case and spacing, so a passage goes
 into no question, action, need, address or search. When the run completes,
 the runner keeps the passages the answer cites, once each, in the order first
-cited and at most 50 of them, as `passage` events `{ ref, site, text, label }`,
-and the job's record lists them as `passages`. A browsing run's answer is its
+cited and at most 50 of them, as `passage` events
+`{ ref, site, text, label, address }`, where `label.integrity` holds the
+`BrowserObserved` atom and `address` is `{ url, label }`, and the job's record
+lists them as `passages`. A passage stored before passages carried their
+address has neither `address` nor `label.integrity`. A browsing run's answer is its
 text, since such a run has no result schema.
 CFS's `agent.job-status` passes the list through, and the Weaver shows each
 cited passage as plain quoted text beside its site, with fixed words saying
 that the page wrote it; a token with no entry shows a fixed placeholder. A
-later job that reads the answer sees the bare token.
+later job of the same person that reads the answer may read a passage's text
+and its `BrowserObserved` where its ceiling and observation policy admit the
+passage's label, which keeps the page's two caveats, and its address where
+they also admit the address's label; reading takes the label (CFC BD35).
+Otherwise it sees the bare token.
 
 #### Receipts
 

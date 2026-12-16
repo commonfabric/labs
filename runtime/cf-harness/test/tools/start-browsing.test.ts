@@ -54,6 +54,7 @@ import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import type { StartBrowsingToolInput } from "../../src/tools/start-browsing.ts";
 import { FakeBrowserHost } from "../browsing/fake-browser-host.ts";
+import { passageFixture } from "../browsing/passage-fixture.ts";
 
 const PERSON = "did:key:zPerson";
 const WORDS_TEXT = "find a dentist near my office";
@@ -345,12 +346,7 @@ describe("start-browsing", () => {
 
     it("returns `not_allowed` for a call naming a passage reference", async () => {
       const { engine } = jobEngine();
-      const passage = sessions.mintRef({
-        kind: "passage",
-        text: "Dr. Molar",
-        site: CLINIC,
-        confidentiality: [],
-      });
+      const passage = sessions.mintRef(passageFixture("Dr. Molar", CLINIC));
 
       expect(await start(engine, { task: `book with ${passage}` }))
         .toMatchObject({ status: "error", code: "not_allowed" });

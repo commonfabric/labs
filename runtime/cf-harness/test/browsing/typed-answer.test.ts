@@ -17,7 +17,7 @@ const resolvers: TypedAnswerResolvers = {
   urlRef: (written) => written === "url-1" ? written : undefined,
   nodeRef: (written) =>
     Promise.resolve(written === "@e3" ? "node-1" : undefined),
-  passage: (text) => `passage-of-${text}`,
+  passage: (text) => Promise.resolve(`passage-of-${text}`),
 };
 
 const schemaOf = (input: unknown): TypedAnswerSchema => {
@@ -331,7 +331,7 @@ describe("typed-answer", () => {
       const pageless = await checkTypedAnswer(
         { type: "passage" },
         "Dr. Lee",
-        { ...resolvers, passage: () => undefined },
+        { ...resolvers, passage: () => Promise.resolve(undefined) },
       );
 
       expect(checked.value).toEqual({

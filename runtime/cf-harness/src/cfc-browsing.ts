@@ -119,6 +119,69 @@ export const urlAddressAtom = (
   site: string,
 ): CfcConfClause => cfcAtom.resource(URL_ADDRESS_CLASS, person, { site });
 
+/**
+ * The confidentiality of the address of the page a passage was read on: the
+ * person's, or the address's own on `site` (CFC BD24, BD34). An address can
+ * hold an account's identifier or a signed query, so it carries this clause
+ * beside the passage's label; a later job of the person's whose ceiling
+ * admits them reads it with the passage, and no rule releases it to another
+ * site.
+ */
+// SPEC-PENDING https://github.com/commonfabric/specs/pull/130
+export const urlAddressConfidentiality = (
+  person: string,
+  site: string,
+): CfcConfClause => ({
+  anyOf: [cfcAtom.user(person), urlAddressAtom(person, site)],
+});
+
+/** The type of the browser rung's provenance atom (CFC BD1). */
+export const BROWSER_OBSERVED_ATOM_TYPE =
+  "https://commonfabric.org/cfc/atom/browser/BrowserObserved";
+
+/**
+ * What a passage's text lets a reader believe (CFC BD34): that the harness
+ * found this text, with each run of white space read as one space, in what a
+ * read of a page showed, where every frame of the page was on `site`; the
+ * page's address, by digest; when the harness recorded the read; and, where
+ * `secure` is set, that the page loaded over https with a certificate the
+ * engine accepted with no exception. Every field comes from the harness's
+ * record of the read, never from a model. It claims neither the bytes the
+ * site sent, nor who wrote the text, nor that the text is true.
+ */
+export type BrowserObservedPassageAtom = {
+  type: typeof BROWSER_OBSERVED_ATOM_TYPE;
+  view: "passage";
+
+  /** The digest of the passage's text. */
+  viewDigest: string;
+  site: string;
+
+  /** Whether the page was read in a locked-down session. */
+  credentialed: boolean;
+
+  /** The digest of the page's committed address, its fragment dropped. */
+  urlDigest: string;
+  secure?: true;
+
+  /** When the harness recorded the read, as an RFC 3339 time. */
+  observedAt: string;
+};
+
+/**
+ * The digest a passage's atom names `text` by: `sha256:` and the hex of the
+ * SHA-256 of its UTF-8 bytes.
+ */
+export const browsingTextDigest = async (text: string): Promise<string> =>
+  `sha256:${
+    Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+      ),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("")
+  }`;
+
 /** The alternative that releases a hit of the person's data to `site`. */
 export const releasedToSiteAtom = (
   person: string,

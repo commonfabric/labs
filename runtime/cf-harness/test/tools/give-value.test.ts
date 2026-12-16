@@ -20,6 +20,7 @@ import { CfHarnessEngine } from "../../src/engine.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import type { GiveValueToolInput } from "../../src/tools/give-value.ts";
 import { FakeBrowserHost } from "../browsing/fake-browser-host.ts";
+import { passageFixture } from "../browsing/passage-fixture.ts";
 
 const PERSON = "did:key:zPerson";
 const BENEFITS = "https://benefits.example";
@@ -92,7 +93,7 @@ describe("give_value", () => {
     text: string,
     confidentiality: CfcConfClause[] = [ACCOUNT],
     site = BENEFITS,
-  ) => sessions.mintRef({ kind: "passage", text, site, confidentiality });
+  ) => sessions.mintRef(passageFixture(text, site, confidentiality));
 
   it("gives a record's field with the passage's text in place of its reference, labeled by what the agent and the page carried, less the need's text", async () => {
     const caveat = browsingPageCaveat(BENEFITS);

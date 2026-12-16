@@ -22,7 +22,12 @@ import type { BrowsingAccess } from "../browsing/access.ts";
 import { generalizeToLevel, validateNeedValue } from "../browsing/needs.ts";
 import type { BrowserHostPage } from "../contracts/browser-host.ts";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
-import { browsingCeilingOf } from "../cfc-browsing.ts";
+import {
+  BROWSER_OBSERVED_ATOM_TYPE,
+  browsingCeilingOf,
+  browsingTextDigest,
+  urlAddressConfidentiality,
+} from "../cfc-browsing.ts";
 import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
 
 /** What an `answer` call carries. */
@@ -183,14 +188,34 @@ const answerResolvers = (
   return {
     site: (site) => answer.sawSite(site),
     // A passage is text a page showed the agent, shown beside that page's
-    // site, and carries what the agent had read and that page's label.
-    passage: (text) => {
+    // site, and carries what the agent had read and that page's label. What
+    // it claims of the page is the harness's record of the read.
+    passage: async (text) => {
       const source = answer.passageSource(text);
-      return source === undefined ? undefined : sessions.mintRef({
+      if (source === undefined) return undefined;
+      const confidentiality = [...read, ...source.confidentiality];
+      return sessions.mintRef({
         kind: "passage",
-        text,
+        text: source.passage,
         site: source.site,
-        confidentiality: [...read, ...source.confidentiality],
+        confidentiality,
+        observed: {
+          type: BROWSER_OBSERVED_ATOM_TYPE,
+          view: "passage",
+          viewDigest: await browsingTextDigest(source.passage),
+          site: source.site,
+          credentialed: source.credentialed,
+          urlDigest: await browsingTextDigest(source.url),
+          ...(source.secure === true ? { secure: true } : {}),
+          observedAt: source.observedAt,
+        },
+        address: {
+          url: source.url,
+          confidentiality: [
+            ...confidentiality,
+            urlAddressConfidentiality(sessions.person, source.site),
+          ],
+        },
       });
     },
     urlRef: (written) => answer.holdsUrlToken(written) ? written : undefined,

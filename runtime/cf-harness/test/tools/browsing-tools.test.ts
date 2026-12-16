@@ -28,9 +28,11 @@ import {
 } from "../../src/browsing/sessions.ts";
 import type { TypedAnswerSchema } from "../../src/browsing/typed-answer.ts";
 import {
+  BROWSER_OBSERVED_ATOM_TYPE,
   browserTaskAtom,
   browsingPageCaveat,
   releasedToSiteAtom,
+  urlAddressConfidentiality,
   webAccountDataAtom,
   webAccountDataConfidentiality,
 } from "../../src/cfc-browsing.ts";
@@ -46,8 +48,20 @@ import { browserSessionsTool } from "../../src/tools/browser-sessions.ts";
 import type { SandboxRuntime } from "../../src/sandbox/types.ts";
 import { startCommandHost } from "../support/command-host.ts";
 import { FakeBrowserHost, PLAIN_LINK } from "../browsing/fake-browser-host.ts";
+import { passageFixture } from "../browsing/passage-fixture.ts";
 
 const PERSON = "did:key:zPerson";
+
+/** The digest a harness record names `text` by. */
+const sha256 = async (text: string): Promise<string> =>
+  `sha256:${
+    Array.from(
+      new Uint8Array(
+        await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)),
+      ),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("")
+  }`;
 
 /** The consent of a run the person started with a direct command. */
 const CONSENT = {
@@ -176,6 +190,10 @@ describe("browsing tools", () => {
   });
 
   const main = (): BrowsingAccess => ({ role: "main", sessions });
+
+  /** The token a subagent's accepted answer holds. */
+  const tokenOf = (access: BrowsingAccess): string =>
+    String(access.role === "main" ? undefined : access.answer?.answer?.value);
 
   /**
    * Opens a locked-down session in a scope of its own, whose label holds what
@@ -842,6 +860,99 @@ describe("browsing tools", () => {
       ]);
     });
 
+    it("records with a passage, from the harness's own record of the read, BrowserObserved over its text and the page's address under its own clause", async () => {
+      const address = `${SHOP}/orders/42?sig=k3y`;
+      const name = await open("locked-down", `${address}#top`);
+      host.setTls(name, true);
+      host.setText(name, "Your order\n  shipped   on May 2.");
+      const access = loggedIn(name, { type: "passage" });
+      const engine = engineFor(access);
+      const before = new Date().toISOString();
+      await engine.invokeBuiltinTool("page", { action: "snapshot" });
+      const after = new Date().toISOString();
+
+      await engine.invokeBuiltinTool("answer", {
+        value: "order\n shipped  on May 2.",
+      });
+      const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+
+      expect(passage.text).toBe("order shipped on May 2.");
+      expect(passage.observed).toEqual({
+        type: BROWSER_OBSERVED_ATOM_TYPE,
+        view: "passage",
+        viewDigest: await sha256("order shipped on May 2."),
+        site: SHOP,
+        credentialed: true,
+        urlDigest: await sha256(address),
+        secure: true,
+        observedAt: expect.any(String),
+      });
+      expect(passage.observed.observedAt >= before).toBe(true);
+      expect(passage.observed.observedAt <= after).toBe(true);
+      expect(passage.address).toEqual({
+        url: address,
+        confidentiality: [
+          ...passage.confidentiality,
+          urlAddressConfidentiality(PERSON, SHOP),
+        ],
+      });
+    });
+
+    it("claims a secure connection for a passage only where the host reported one for the page it was read on", async () => {
+      const shop = await open("locked-down", `${SHOP}/help`);
+      host.setTls(shop, false);
+      host.setText(shop, "Returns are free.");
+      const fromShop = loggedIn(shop, { type: "passage" });
+      await engineFor(fromShop).invokeBuiltinTool("page", {
+        action: "snapshot",
+      });
+      await engineFor(fromShop).invokeBuiltinTool("answer", {
+        value: "Returns are free.",
+      });
+      const news = await open("read-only", "https://news.example/today");
+      host.setText(news, "Rain tomorrow.");
+      const fromNews = research(news, { type: "passage" });
+      await engineFor(fromNews).invokeBuiltinTool("browse", {
+        action: "snapshot",
+      });
+      await engineFor(fromNews).invokeBuiltinTool("answer", {
+        value: "Rain tomorrow.",
+      });
+
+      const [shopPassage, newsPassage] = sessions.passagesIn(
+        `[[${tokenOf(fromShop)}]] [[${tokenOf(fromNews)}]]`,
+      );
+      expect(shopPassage.observed).not.toHaveProperty("secure");
+      expect(shopPassage.observed.credentialed).toBe(true);
+      expect(newsPassage.observed).not.toHaveProperty("secure");
+      expect(newsPassage.observed.credentialed).toBe(false);
+      expect(newsPassage.address.url).toBe("https://news.example/today");
+    });
+
+    it("gives a passage the address of the page whose read showed it, not the page the session is on", async () => {
+      const handed = await open("read-only", "https://dentists.example/lee");
+      host.setText(handed, "Dr. Lee is open on Sundays.");
+      const access = research(handed, { type: "passage" });
+      const engine = engineFor(access);
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+      await engine.invokeBuiltinTool("browse", {
+        action: "open",
+        url: "https://dentists.example/kim",
+      });
+      host.setText(handed, "Dr. Kim is closed on Sundays.");
+      await engine.invokeBuiltinTool("browse", { action: "snapshot" });
+
+      await engine.invokeBuiltinTool("answer", {
+        value: "Dr. Lee is open on Sundays.",
+      });
+
+      const [passage] = sessions.passagesIn(`[[${tokenOf(access)}]]`);
+      expect(passage.address.url).toBe("https://dentists.example/lee");
+      expect(passage.observed.urlDigest).toBe(
+        await sha256("https://dentists.example/lee"),
+      );
+    });
+
     it("takes no passage from a script's result or a page with another site's frame", async () => {
       const handed = await open("read-only", "https://dentists.example/near");
       const access = research(handed, { type: "passage" });
@@ -865,12 +976,9 @@ describe("browsing tools", () => {
     });
 
     it("finds a passage's token in a tool's input however it is spelled", () => {
-      const token = sessions.mintRef({
-        kind: "passage",
-        text: "Dr. Lee",
-        site: "https://dentists.example",
-        confidentiality: [],
-      });
+      const token = sessions.mintRef(
+        passageFixture("Dr. Lee", "https://dentists.example"),
+      );
       const digits = token.slice("passage-".length);
 
       expect(sessions.namesPassage(`about ${token}`)).toBe(true);
@@ -1663,12 +1771,7 @@ describe("browsing tools", () => {
         ref: "@e3",
         confidentiality: [],
       });
-      const passage = sessions.mintRef({
-        kind: "passage",
-        text: "Dr. Lee",
-        site: SHOP,
-        confidentiality: [],
-      });
+      const passage = sessions.mintRef(passageFixture("Dr. Lee", SHOP));
       const act = async (goal: string) =>
         (await engine.invokeBuiltinTool("browser_act", {
           session: shop,

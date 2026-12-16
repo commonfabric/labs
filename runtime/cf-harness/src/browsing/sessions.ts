@@ -27,6 +27,7 @@ import {
 import type { BrowsingReceipt } from "../contracts/browsing-receipt.ts";
 import type { BrowsingConsent, BrowsingIntent } from "./agents.ts";
 import {
+  type BrowserObservedPassageAtom,
   type BrowsingCeiling,
   browsingCeilingAdmits,
   browsingHoldsPersonsState,
@@ -163,11 +164,14 @@ export interface BrowsingCardRef {
 
 /**
  * A run of page text a subagent selected for the person to be shown (CFC
- * BD34). Only the person's display resolves it: no model, site, session or
- * other job reads its text.
+ * BD34). In the run only the person's display resolves it: no model, site
+ * or session reads its text. After the run, a later job of the same person
+ * reads it where its ceiling admits `confidentiality` (CFC BD35).
  */
 export interface BrowsingPassageRef {
   kind: "passage";
+
+  /** The text, each run of white space one space, as the page showed it. */
   text: string;
 
   /** The site of the page the text was selected from. */
@@ -175,6 +179,15 @@ export interface BrowsingPassageRef {
 
   /** What the subagent had read when it selected the text. */
   confidentiality: readonly CfcConfClause[];
+
+  /** What the text lets a reader believe of where it came from. */
+  observed: BrowserObservedPassageAtom;
+
+  /**
+   * The address of the page the text was read on, without its fragment,
+   * under `confidentiality` and the address's own clause.
+   */
+  address: { url: string; confidentiality: readonly CfcConfClause[] };
 }
 
 /** One reference an agent holds by its token. */

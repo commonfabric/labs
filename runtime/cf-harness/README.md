@@ -4407,9 +4407,14 @@ A research, logged-in or reader agent may answer a `passage` leaf with at most
 500 characters of text a page of its session showed it (CFC BD34), which reaches
 the main agent as a `passage-` token whose text, that page's site, and label the
 run's sessions keep. The main agent cites a passage in its answer to the person
-as `[[passage-…]]`, and each of its tools refuses an input that names one. The
-agent runner keeps the passages a completed answer cites, with their labels, for
-the person's display.
+as `[[passage-…]]`, and each of its tools refuses an input that names one. Each
+passage also carries, from the harness's record of the read, a `BrowserObserved`
+atom (CFC BD34) naming the site, the digests of the text and of the page's
+address, whether the page loaded securely, and when it was read, and the page's
+address under its own label (`src/tools/answer.ts`). The agent runner keeps the
+passages a completed answer cites, with their labels and addresses, for the
+person's display and for a later job of theirs whose ceiling admits them (CFC
+BD35).
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question
