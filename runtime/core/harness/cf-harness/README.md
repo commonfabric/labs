@@ -100,6 +100,14 @@ restart it reads the row before resuming an interrupted turn or replaying a
 result. A lost claim ends the run as `superseded`. A new claimant sees a warning
 about earlier effects and starts from the prompt.
 
+Each queue admits up to eight requests at a time. The worker checks local
+settings and paths before starting any queue. If a delegation expires or a
+connection fails, that queue retries independently with a delay that doubles
+from one second to at most one minute. The other queues and the control protocol
+stay available. A disconnect leaves a live lease in force until its committed
+deadline. The worker keeps a separate journal for each target and issuer, so
+renaming a profile preserves pending writes.
+
 The worker sends the value of `submit_result` to `recordResult`, or the final
 message for a completed turn without a submitted value. The stock pattern
 exposes `claim`, `renew` and `recordResult`. The worker also accepts the

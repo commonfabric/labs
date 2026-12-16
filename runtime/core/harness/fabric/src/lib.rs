@@ -231,7 +231,21 @@ impl Settings {
         self.open(reads(ceiling)?, journal_name).await
     }
 
-    async fn open(&self, bound: Vec<MlDsa65Did>, journal_name: &str) -> Result<Delegated> {
+    /// Reads the local configuration independently of the current validity
+    /// of the delegation. Each connection verifies the chain at its own time.
+    pub fn request_queue(&self, ceiling: &Label) -> Result<(String, String)> {
+        let (target, credentials, _) = self.credentials(reads(ceiling)?)?;
+        let issuer = credentials
+            .chain
+            .first()
+            .ok_or("Missing delegation")?
+            .issuer
+            .to_string();
+        Journal(self.journal.clone()).prepare()?;
+        Ok((target.to_string(), issuer))
+    }
+
+    fn credentials(&self, bound: Vec<MlDsa65Did>) -> Result<(Address, Credentials, Scope)> {
         let target = parse_lenient(&self.target, None)?;
         if target.entity().is_none() || !target.tokens().is_empty() || target.space().is_none() {
             return Err("Expected a Fabric instance address".into());
@@ -251,22 +265,32 @@ impl Settings {
         let mut scope = chain.last().ok_or("Missing delegation")?.scope.clone();
         scope.reads = Some(bound);
         scope.further = false;
-        let actor = verify_chain(&chain, signer.did(), Some(&scope), client::now(), |_| false)?;
-        if !actor.acts_for || !scope.spaces.contains(&target.space().unwrap().parse()?) {
-            return Err(commonfabric_core_identity::IdentityError::InvalidDelegation.into());
-        }
-        let key_id = signer.did().to_string();
-        let deployment = self.deployment.parse()?;
-        let journal = Journal(
-            self.journal
-                .join(Digest::of(journal_name.as_bytes()).as_str()),
-        );
         let credentials = Credentials {
             signer,
             chain,
             scope: Some(scope.clone()),
-            deployment: Some(deployment),
+            deployment: Some(self.deployment.parse()?),
         };
+        Ok((target, credentials, scope))
+    }
+
+    async fn open(&self, bound: Vec<MlDsa65Did>, journal_name: &str) -> Result<Delegated> {
+        let (target, credentials, scope) = self.credentials(bound)?;
+        let actor = verify_chain(
+            &credentials.chain,
+            credentials.signer.did(),
+            Some(&scope),
+            client::now(),
+            |_| false,
+        )?;
+        if !actor.acts_for || !scope.spaces.contains(&target.space().unwrap().parse()?) {
+            return Err(commonfabric_core_identity::IdentityError::InvalidDelegation.into());
+        }
+        let key_id = credentials.signer.did().to_string();
+        let journal = Journal(
+            self.journal
+                .join(Digest::of(journal_name.as_bytes()).as_str()),
+        );
         let scheme = match target.authority().host() {
             "localhost" | "127.0.0.1" | "[::1]" => "ws",
             _ => "wss",

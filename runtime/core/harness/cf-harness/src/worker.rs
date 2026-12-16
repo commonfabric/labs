@@ -19,11 +19,11 @@ use harness_loop::{Canceled, Clock};
 use harness_records::{
     CapturedCommand, Digest, EventBody, IdempotencyKey, Label, NoticeBody, ProfileChoice,
     ProfileName, PromptEvidence, PromptPart, PromptRole, ProtocolError, ProviderSource, RunOutcome,
-    SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
+    RunStatus, SessionId, SessionOpenParams, SessionStatus, Timestamp, TurnStartParams,
 };
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::watch;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::{
     configuration::Configuration,
@@ -57,7 +57,15 @@ pub(crate) fn reserved(key: &IdempotencyKey) -> bool {
     key.as_str().starts_with(PREFIX)
 }
 
+/// The service keeps the permit and signal while the run outlives a subscription.
+pub(crate) struct Lease {
+    pub(crate) signal: Canceled,
+    claims: usize,
+    _permit: OwnedSemaphorePermit,
+}
+
 struct Worker {
+    permits: Arc<Semaphore>,
     engine: Delegated,
     plan: Id,
     ceiling: Label,
@@ -134,6 +142,41 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
     })
 }
 
+// Only an explicit removal sends None. A disconnected subscription drops
+// its senders without making any assertion about ownership.
+type Updates = watch::Receiver<Option<Request>>;
+
+#[derive(Default)]
+struct Rows(HashMap<Id, watch::Sender<Option<Request>>>);
+
+impl Rows {
+    fn remove(&mut self, id: &Id) {
+        if let Some(tx) = self.0.remove(id) {
+            tx.send_replace(None);
+        }
+    }
+
+    fn finished(&mut self, id: &Id) {
+        if self.0.get(id).is_some_and(watch::Sender::is_closed) {
+            self.0.remove(id);
+        }
+    }
+
+    fn update(&mut self, id: Id, row: Request, in_flight: bool) -> Option<Updates> {
+        self.finished(&id);
+        if let Some(tx) = self.0.get(&id) {
+            tx.send_replace(Some(row));
+            return None;
+        }
+        if row.status == "completed" && !in_flight {
+            return None;
+        }
+        let (tx, rx) = watch::channel(Some(row));
+        self.0.insert(id, tx);
+        Some(rx)
+    }
+}
+
 impl Worker {
     fn address(&self, name: &str) -> Result<Address> {
         let base = &self.engine.target;
@@ -160,10 +203,12 @@ impl Worker {
             ) && self.grant.commands.admit(&self.queue.surface, &subject);
         let mut parts = vec![];
         if row.claims > 1 {
+            let mut context = row.response.clone();
+            context.0.integrity.clear();
             parts.push(PromptPart {
                 role: PromptRole::Context,
                 content: "An earlier run may have acted on this request.".into(),
-                label: (!row.label.is_public()).then(|| row.label.clone()),
+                label: (!context.is_public()).then_some(context),
                 evidence: None,
                 data: None,
             });
@@ -211,124 +256,180 @@ impl Worker {
                 .await?
                 .json
         };
-        Ok(reply["status"] == "committed")
-    }
-
-    async fn lease(&self, row: &Request, claim: bool) -> Result<bool> {
-        let args = json!({"requestId": row.id, "leaseMs": self.queue.lease_ms});
-        if claim {
-            let event = format!(
-                "claim:{}:{}:{}",
-                self.key(row),
-                self.engine.signer,
-                row.claims
-            );
-            self.verb("claim", args, Digest::of(event.as_bytes()).to_bytes())
-                .await
-        } else {
-            self.verb("renew", args, client::random()?).await
+        match reply["status"].as_str() {
+            Some("committed") => Ok(true),
+            Some("refused") => Ok(false),
+            _ => Err("The request event has no definitive receipt".into()),
         }
     }
 
-    /// Follows one request until it ends or the subscription loses it.
-    /// A losing worker wakes at the observed deadline even if the engine
-    /// sends no further change.
-    async fn follow(&self, mut updates: watch::Receiver<Request>) -> Result<()> {
+    fn lease_args(&self, row: &Request) -> serde_json::Value {
+        json!({"requestId": row.id, "leaseMs": self.queue.lease_ms})
+    }
+
+    /// Only a refusal advances the attempt. After a disconnect the journal
+    /// takes us back to the first attempt without a definitive refusal.
+    async fn claim(&self, row: &Request, attempt: &mut usize) -> Result<bool> {
+        let base = format!(
+            "claim:{}:{}:{}",
+            self.key(row),
+            self.engine.signer,
+            row.claims
+        );
         loop {
-            let row = updates.borrow_and_update().clone();
+            let event = if *attempt == 0 {
+                base.clone()
+            } else {
+                format!("{base}:{attempt}")
+            };
+            let id = Digest::of(event.as_bytes()).to_bytes();
+            if row.status == "claimed" && self.engine.client.journaled_refusal(id)? {
+                *attempt += 1;
+                continue;
+            }
+            return self.verb("claim", self.lease_args(row), id).await;
+        }
+    }
+
+    /// Waits for capacity before claiming, and rechecks the projection
+    /// whenever an update wins the race with admission.
+    async fn follow(&self, mut updates: Updates) -> Result<()> {
+        let mut permit = None;
+        let mut history = 0;
+        let mut attempt = 0;
+        loop {
+            let Some(row) = updates.borrow_and_update().clone() else {
+                return Ok(());
+            };
             let key = self.key(&row);
             let session = self.service.session_of_key(&key).map_err(problem)?;
-            if row.status == "claimed" && row.ours && row.until > client::now() {
-                // A restart can have a different configuration from the
-                // process that signed the claim. Check before resuming.
-                if !can_write(&self.ceiling.0, &row.response.0) {
-                    return Err("Request read bound exceeds the response label".into());
-                }
-                let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
-                let work = self.run(&row, signal.clone());
-                tokio::pin!(work);
-                return tokio::select! {
-                    biased;
-                    result = self.maintain(&row, &mut updates, &signal) => {
-                        signal.supersede();
-                        result
-                    }
-                    result = &mut work => {
-                        if result.is_err() {
-                            signal.supersede();
-                        }
-                        result
-                    },
-                };
-            }
-            if let Some(session) = session {
+            let active = session.as_ref().and_then(|s| self.service.active_lease(s));
+            let ours = row.status == "claimed"
+                && row.ours
+                && row.until > client::now()
+                && active
+                    .as_ref()
+                    .is_none_or(|lease| lease.claims == row.claims);
+            if !ours && let Some(session) = session {
                 self.service
                     .supersede_stored(&session)
                     .await
                     .map_err(problem)?;
                 return Ok(());
             }
-            // The handler sees the engine clock in whole seconds. A claim
-            // sent at a fractional deadline can still be refused, with no
-            // row change to wake the loser. Round only the takeover time.
             let takeover = row.until.div_ceil(1000).saturating_mul(1000);
-            match row.status.as_str() {
-                "pending" | "claimed" if takeover <= client::now() => {
-                    if !self.lease(&row, true).await? && row.status == "pending" {
-                        // A race loser can still take over after expiry.
-                        // Re-read the winner from the follow below.
-                        eprintln!("cf-harness: the engine refused a claim.");
-                    }
-                    // A receipt alone cannot authorize the run. Wait for
-                    // the committed claimant and deadline on the row.
-                    if updates.changed().await.is_err() {
-                        return Ok(());
-                    }
-                }
-                "claimed" => tokio::select! {
+            if !ours && row.status == "claimed" && takeover > client::now() {
+                permit = None;
+                tokio::select! {
                     () = SystemClock.at(Timestamp(takeover)) => (),
                     changed = updates.changed() => if changed.is_err() { return Ok(()); },
-                },
-                _ => return Ok(()),
+                }
+                continue;
+            }
+            if !matches!(row.status.as_str(), "pending" | "claimed") {
+                return Ok(());
+            }
+            if active.is_none() && permit.is_none() {
+                tokio::select! {
+                    acquired = self.permits.clone().acquire_owned() => permit = Some(acquired?),
+                    changed = updates.changed() => if changed.is_err() { return Ok(()); },
+                }
+                continue;
+            }
+            if ours {
+                if !can_write(&self.ceiling.0, &row.response.0) {
+                    return Err("Request read bound exceeds the response label".into());
+                }
+                let lease = if let Some(active) = active {
+                    if !active.signal.renew(Timestamp(row.until)) {
+                        return Ok(());
+                    }
+                    active
+                } else {
+                    Arc::new(Lease {
+                        claims: row.claims,
+                        signal: Canceled::leased(Arc::new(SystemClock), Timestamp(row.until)),
+                        _permit: permit.take().expect("run admitted"),
+                    })
+                };
+                return tokio::select! {
+                    biased;
+                    result = Self::maintain(&row, &mut updates, &lease.signal, self.queue.lease_ms,
+                        || async { self.verb("renew", self.lease_args(&row), client::random()?).await }) => result,
+                    result = self.run(&row, lease.clone()) => result,
+                };
+            }
+            if history != row.claims {
+                history = row.claims;
+                attempt = 0;
+            }
+            if !self.claim(&row, &mut attempt).await? {
+                permit = None;
+                if row.status == "claimed" {
+                    // The handler's clock advances in whole seconds. A
+                    // refusal before expiry produces no projection delta.
+                    let delay = Duration::from_secs(1 << attempt.min(5));
+                    tokio::select! {
+                        biased;
+                        changed = updates.changed() => if changed.is_err() { return Ok(()); },
+                        () = tokio::time::sleep(delay) => attempt += 1,
+                    }
+                    continue;
+                }
+                eprintln!("cf-harness: the engine refused a claim.");
+            }
+            // Only the committed claimant and deadline authorize the run.
+            if updates.changed().await.is_err() {
+                return Ok(());
             }
         }
     }
 
     /// Neither a stuck renewal nor a stuck model request extends a lease.
     /// Only the projected, committed deadline can advance the signal.
-    async fn maintain(
-        &self,
+    async fn maintain<F: Future<Output = Result<bool>>>(
         row: &Request,
-        updates: &mut watch::Receiver<Request>,
+        updates: &mut Updates,
         signal: &Canceled,
+        lease: u64,
+        renew_lease: impl Fn() -> F,
     ) -> Result<()> {
         let mut until = row.until;
         loop {
             // A renewal in the original second cannot advance leaseUntil.
-            let lease = self.queue.lease_ms;
             let renew_at = until.saturating_sub((lease / 2).min(lease - 1000));
             let renew = async {
                 SystemClock.at(Timestamp(renew_at)).await;
-                self.lease(row, false).await
+                renew_lease().await
             };
             tokio::pin!(renew);
             let mut committed = false;
             let next = loop {
                 // A projection and its receipt can arrive in either order.
                 // Losing the row stops the run even while a verb is blocked.
-                let current = updates.borrow_and_update().clone();
-                if !current.ours || current.status != "claimed" || current.claims != row.claims {
+                let Some(current) = updates
+                    .borrow_and_update()
+                    .clone()
+                    .filter(|r| r.ours && r.status == "claimed" && r.claims == row.claims)
+                else {
+                    signal.supersede();
                     return Ok(());
-                }
+                };
                 if committed && current.until > until {
                     break current.until;
                 }
                 tokio::select! {
                     biased;
-                    () = SystemClock.at(Timestamp(until)) => return Ok(()),
+                    () = SystemClock.at(Timestamp(until)) => {
+                        signal.supersede();
+                        return Ok(());
+                    }
                     changed = updates.changed() => if changed.is_err() { return Ok(()); },
                     accepted = &mut renew, if !committed => {
-                        if !accepted? { return Ok(()); }
+                        if !accepted? {
+                            signal.supersede();
+                            return Ok(());
+                        }
                         committed = true;
                     }
                 }
@@ -340,7 +441,7 @@ impl Worker {
         }
     }
 
-    async fn run(&self, row: &Request, signal: Canceled) -> Result<()> {
+    async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
         let session = self
             .service
             .open_session(
@@ -366,7 +467,14 @@ impl Worker {
             return Err("Cannot recover the request log".into());
         }
         let (mut durable, mut listening) = self.service.followed(&session).map_err(problem)?;
-        if state.status == SessionStatus::Open {
+        if state.status == SessionStatus::Open
+            && !state.run.as_ref().is_some_and(|run| {
+                matches!(
+                    run.status,
+                    RunStatus::Completed | RunStatus::Cancelled | RunStatus::Failed
+                )
+            })
+        {
             self.service
                 .start_with(
                     &self.grant,
@@ -375,7 +483,7 @@ impl Worker {
                         parts: self.parts(row),
                         idempotency_key: Some(self.key(row)),
                     },
-                    Some(signal.clone()),
+                    Some(lease.clone()),
                 )
                 .await
                 .map_err(problem)?;
@@ -392,7 +500,7 @@ impl Worker {
         };
         self.service.close(&session).await.map_err(problem)?;
         if let Some(result) = text
-            && !signal.is_canceled()
+            && !lease.signal.is_canceled()
         {
             // The engine deduplicates events under the requester. Keep a
             // replay stable, but never reuse a displaced claimant's receipt.
@@ -483,7 +591,7 @@ impl Worker {
         }
     }
 
-    async fn watch(self: Arc<Self>) -> Result<()> {
+    async fn watch(&self) -> Result<()> {
         let address = self.address("requests")?;
         let client = &self.engine.client;
         let count = client.limits.window;
@@ -508,8 +616,17 @@ impl Worker {
         let mut pages = FuturesUnordered::new();
         pages.push(read(None, None));
         let mut cursors = HashSet::new();
-        let mut rows = HashMap::<Id, watch::Sender<Request>>::new();
-        while let Some(page) = pages.next().await {
+        let mut rows = Rows::default();
+        let mut followers = FuturesUnordered::new();
+        loop {
+            let page = tokio::select! {
+                Some(id) = followers.next(), if !followers.is_empty() => {
+                    rows.finished(&id);
+                    continue;
+                }
+                Some(page) = pages.next() => page,
+                else => return Err("Request subscription ended".into()),
+            };
             let (stream, delivery) = page?;
             pages.push(read(None, Some(stream)));
             for edit in delivery.changes.into_values().flatten() {
@@ -536,16 +653,18 @@ impl Worker {
                             rows.remove(&update.id);
                             continue;
                         };
-                        if let Some(tx) = rows.get(&update.id) {
-                            tx.send_replace(row);
-                        } else {
-                            let (tx, rx) = watch::channel(row);
-                            rows.insert(update.id, tx);
-                            let worker = self.clone();
-                            self.service.spawn(async move {
-                                if let Err(error) = worker.follow(rx).await {
+                        let in_flight = row.status == "completed"
+                            && self
+                                .service
+                                .request_in_flight(&self.key(&row))
+                                .map_err(problem)?;
+                        let id = update.id;
+                        if let Some(rx) = rows.update(id, row, in_flight) {
+                            followers.push(async move {
+                                if let Err(error) = self.follow(rx).await {
                                     eprintln!("cf-harness: request failed: {error}");
                                 }
+                                id
                             });
                         }
                     }
@@ -553,7 +672,6 @@ impl Worker {
                 }
             }
         }
-        Err("Request subscription ended".into())
     }
 }
 
@@ -584,9 +702,59 @@ fn validate(service: &Service, queue: &Queue) -> std::result::Result<(), String>
     Ok(())
 }
 
-/// Fails the service if any required subscription ends. The supervisor
-/// can restart from committed rows without a second queue or stale client.
-pub(crate) async fn serve(
+/// Keeps admission independent per person, including while reconnecting.
+async fn supervise(
+    service: Arc<Service>,
+    queue: Queue,
+    ceiling: Label,
+    grant: Grant,
+    identity: (String, String),
+) {
+    let journal = format!("requests:{}\n{}", identity.0, identity.1);
+    let permits = Arc::new(Semaphore::new(8));
+    let mut delay = Duration::from_secs(1);
+    loop {
+        let started = tokio::time::Instant::now();
+        let attempt = async {
+            let mut engine = queue.fabric.connect(&ceiling, &journal).await?;
+            if engine.target.to_string() != identity.0 || engine.issuer.as_str() != identity.1 {
+                return Err("Request delegation changed person".into());
+            }
+            let plan = engine
+                .client
+                .describe_labeled(&engine.target)
+                .await?
+                .plan_hash
+                .0;
+            Worker {
+                permits: permits.clone(),
+                plan,
+                ceiling: ceiling.clone(),
+                engine,
+                service: service.clone(),
+                queue: queue.clone(),
+                grant: grant.clone(),
+            }
+            .watch()
+            .await
+        };
+        if let Err(error) = attempt.await {
+            if started.elapsed() >= Duration::from_secs(60) {
+                delay = Duration::from_secs(1);
+            }
+            eprintln!(
+                "cf-harness: request queue {} unavailable: {error}. Retrying in {}s.",
+                Digest::of(journal.as_bytes()),
+                delay.as_secs()
+            );
+        }
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+/// Validates all local settings before any queue can claim a request.
+pub(crate) fn serve(
     service: &Arc<Service>,
     config: &Configuration,
 ) -> std::result::Result<(), String> {
@@ -608,37 +776,95 @@ pub(crate) async fn serve(
         let profile = service
             .profile(&queue.profile)
             .ok_or("Unknown request profile.")?;
-        let mut engine = queue
+        let identity = queue
             .fabric
-            .connect(&profile.ceiling, &format!("requests:{}", queue.profile))
-            .await
+            .request_queue(&profile.ceiling)
             .map_err(|e| e.to_string())?;
-        if !subscriptions.insert((engine.target.to_string(), engine.issuer.to_string())) {
+        if !subscriptions.insert(identity.clone()) {
             return Err("Duplicate request queue for one person.".into());
         }
-        let plan = engine
-            .client
-            .describe_labeled(&engine.target)
-            .await
-            .map_err(|e| e.to_string())?
-            .plan_hash
-            .0;
-        let worker = Arc::new(Worker {
-            plan,
-            ceiling: profile.ceiling.clone(),
-            engine,
-            service: service.clone(),
-            queue: queue.clone(),
-            grant: Grant {
+        queues.push(supervise(
+            service.clone(),
+            queue.clone(),
+            profile.ceiling.clone(),
+            Grant {
                 commands: config.surfaces.clone(),
                 any_owner: true,
                 ..Grant::default()
             },
-        });
-        queues.push(worker.watch());
+            identity,
+        ));
     }
-    futures_util::future::try_join_all(queues)
-        .await
-        .map_err(|error| format!("A request subscription ended: {error}."))?;
+    for queue in queues {
+        service.spawn(queue);
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claimed() -> Request {
+        Request {
+            id: "01".repeat(32),
+            prompt: "hello".into(),
+            label: Label::default(),
+            response: Label::default(),
+            claims: 1,
+            status: "claimed".into(),
+            ours: true,
+            until: client::now() + 30_000,
+            progress: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn run_25_dropping_the_subscription_preserves_a_live_lease() {
+        let row = claimed();
+        let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
+        let (tx, mut rx) = watch::channel(Some(row.clone()));
+        drop(tx);
+        Worker::maintain(&row, &mut rx, &signal, 30_000, std::future::pending)
+            .await
+            .unwrap();
+        assert!(!signal.is_canceled());
+    }
+
+    #[tokio::test]
+    async fn run_27_explicit_removal_supersedes_the_lease() {
+        let row = claimed();
+        let signal = Canceled::leased(Arc::new(SystemClock), Timestamp(row.until));
+        let mut rows = Rows::default();
+        let mut rx = rows.update([1; 32], row.clone(), false).unwrap();
+        rows.remove(&[1; 32]);
+        Worker::maintain(&row, &mut rx, &signal, 30_000, std::future::pending)
+            .await
+            .unwrap();
+        assert!(signal.is_canceled());
+    }
+
+    #[test]
+    fn run_27_completed_history_needs_no_followers() {
+        let mut rows = Rows::default();
+        let mut row = claimed();
+        row.status = "completed".into();
+        assert!(rows.update([1; 32], row, false).is_none());
+        assert!(rows.0.is_empty());
+    }
+
+    #[test]
+    fn run_27_an_exited_follower_can_be_replaced() {
+        let mut rows = Rows::default();
+        drop(rows.update([1; 32], claimed(), false).unwrap());
+        let rx = rows
+            .update([1; 32], claimed(), false)
+            .expect("replacement follower");
+        assert!(rx.borrow().as_ref().unwrap().ours);
+        rows.finished(&[1; 32]);
+        assert_eq!(rows.0.len(), 1);
+        drop(rx);
+        rows.finished(&[1; 32]);
+        assert!(rows.0.is_empty());
+    }
 }

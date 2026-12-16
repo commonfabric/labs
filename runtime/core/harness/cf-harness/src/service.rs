@@ -12,7 +12,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex, MutexGuard,
+        Arc, Mutex, MutexGuard, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -20,7 +20,7 @@ use std::{
 
 use base64::Engine as _;
 use commonfabric_core_kernel as kernel;
-use harness_loop::{Canceled, Harness, OpenRequest, Options, RunView, Setup, TurnStart, workspace};
+use harness_loop::{Harness, OpenRequest, Options, RunView, Setup, TurnStart, workspace};
 use harness_model::{CredentialFile, ModelGateways, ProcessEnvironment};
 use harness_records::{
     Attribution, AttributionField, AttributionSource, AttributionValue, Boundary, Class, Digest,
@@ -43,6 +43,7 @@ use crate::{
     private,
     surfaces::HeldCaptures,
     wiring::{ConfiguredProviders, LabeledDestinations, NamedProfiles, SystemClock},
+    worker::Lease,
 };
 
 /// How long a session with no run in flight stays in memory, where neither
@@ -231,6 +232,8 @@ struct Slot {
     lifecycle: AsyncMutex<()>,
     /// Whether a task of this process carries the session's run.
     running: watch::Sender<bool>,
+    /// A reconnect attaches to the same run, permit and deadline.
+    lease: Mutex<Weak<Lease>>,
     /// How many operations have used the session, by which the idle timer
     /// sees that it was not idle.
     uses: AtomicU64,
@@ -243,6 +246,7 @@ impl Slot {
         Arc::new(Self {
             lifecycle: AsyncMutex::new(()),
             running: watch::channel(false).0,
+            lease: Mutex::default(),
             uses: AtomicU64::new(0),
             timed: AtomicBool::new(false),
         })
@@ -261,7 +265,7 @@ pub struct Service {
     interrupted: InterruptedRuns,
     idle: Duration,
     sessions: Mutex<HashMap<SessionId, Arc<Slot>>>,
-    tasks: Mutex<JoinSet<()>>,
+    tasks: Mutex<Option<JoinSet<()>>>,
     /// Why the process has to end, once the store has failed.
     failed: watch::Sender<Option<String>>,
     #[cfg(feature = "faults")]
@@ -330,7 +334,7 @@ impl Service {
             interrupted: configuration.interrupted_runs,
             idle: configuration.idle_ms.map_or(IDLE, Duration::from_millis),
             sessions: Mutex::new(HashMap::new()),
-            tasks: Mutex::new(JoinSet::new()),
+            tasks: Mutex::new(Some(JoinSet::new())),
             failed: watch::channel(None).0,
             #[cfg(feature = "faults")]
             injected: *injected,
@@ -344,7 +348,10 @@ impl Service {
     /// Runs `work` as a task of the service, which outlives the connection
     /// that asked for it.
     pub(crate) fn spawn(&self, work: impl Future<Output = ()> + Send + 'static) {
-        let mut tasks = lock(&self.tasks);
+        let mut held = lock(&self.tasks);
+        // A supervisor being stopped cannot start work outside the set
+        // that stop() drains.
+        let Some(tasks) = held.as_mut() else { return };
         // A task that has ended is let go of here, so the set holds those
         // that go on.
         while tasks.try_join_next().is_some() {}
@@ -370,7 +377,7 @@ impl Service {
     /// recorded is durable, or with why it is not. A run in flight stays in
     /// flight in the store, and the next process resumes it (RUN-25).
     pub async fn stop(&self) -> Result<(), String> {
-        let mut tasks = std::mem::take(&mut *lock(&self.tasks));
+        let mut tasks = lock(&self.tasks).take().unwrap_or_default();
         tasks.shutdown().await;
         self.harness.forget_all().await;
         self.store
@@ -527,8 +534,10 @@ impl Service {
     fn carry(self: &Arc<Self>, session: &SessionId, slot: &Arc<Slot>) {
         slot.running.send_replace(true);
         let (service, session, slot) = (self.clone(), session.clone(), slot.clone());
+        let lease = lock(&slot.lease).upgrade();
         self.spawn(async move {
             let ended = service.harness.drive(&session).await;
+            drop(lease);
             // Whoever waits for the run, waits for this and not for what
             // follows.
             slot.running.send_replace(false);
@@ -675,10 +684,14 @@ impl Service {
 
     async fn end_orphan(&self, session: &SessionId) {
         let ended = async {
+            // The startup listing can predate the worker ending this tree.
+            if !self.stored(session)?.in_flight {
+                return Ok(());
+            }
             self.opened(session).await?;
             let ended = self.harness.interrupt(session).await.map_err(refusal);
             self.harness.forget(session).await;
-            ended
+            ended.map(|_| ())
         };
         if let Err(refused) = ended.await {
             eprintln!(
@@ -709,16 +722,39 @@ impl Service {
             .is_some_and(crate::worker::reserved))
     }
 
+    pub(crate) fn request_in_flight(&self, key: &harness_records::IdempotencyKey) -> Refused<bool> {
+        let Some(session) = self.session_of_key(key)? else {
+            return Ok(false);
+        };
+        Ok(self.stored(&session)?.in_flight)
+    }
+
+    pub(crate) fn active_lease(&self, session: &SessionId) -> Option<Arc<Lease>> {
+        let slots = lock(&self.sessions);
+        lock(&slots.get(session)?.lease).upgrade()
+    }
+
     /// Ends a request that was in flight at shutdown without opening any
     /// provider. Completed jobs can appear in every subscription baseline.
     pub(crate) async fn supersede_stored(&self, session: &SessionId) -> Refused<()> {
         let slot = self.slot(session);
         let _lifecycle = slot.lifecycle.lock().await;
-        if self.stored(session)?.in_flight && !*slot.running.borrow() {
-            self.harness
-                .supersede_stored(session)
-                .await
-                .map_err(refusal)?;
+        if *slot.running.borrow() {
+            if let Some(lease) = lock(&slot.lease).upgrade() {
+                lease.signal.supersede();
+            }
+        } else if self.stored(session)?.in_flight {
+            // A crash at any prefix leaves each remaining child with a
+            // parent in flight. Startup can never mistake it for an orphan.
+            let mut tree = vec![session.clone()];
+            let mut index = 0;
+            while index < tree.len() {
+                tree.extend(self.store.children(&tree[index]).map_err(store_failed)?);
+                index += 1;
+            }
+            for id in tree.iter().rev() {
+                self.harness.supersede_stored(id).await.map_err(refusal)?;
+            }
             eprintln!("cf-harness: the stored run of {session} was superseded.");
         }
         Ok(())
@@ -1019,7 +1055,20 @@ impl Service {
         let slot = self.slot(session);
         let _lifecycle = slot.lifecycle.lock().await;
         self.used(session, &slot);
-        if self.stored(session)?.status == SessionStatus::Closed {
+        let stored = self.stored(session)?;
+        if stored.status == SessionStatus::Closed {
+            return self.state(session);
+        }
+        if !stored.in_flight
+            && stored.run.is_some()
+            && stored
+                .snapshot
+                .idempotency_key
+                .as_ref()
+                .is_some_and(crate::worker::reserved)
+            && self.harness.conversation(session).is_none()
+        {
+            self.harness.close_stored(session).await.map_err(refusal)?;
             return self.state(session);
         }
         self.opened(session).await?;
@@ -1090,7 +1139,7 @@ impl Service {
         self: &Arc<Self>,
         grant: &Grant,
         params: TurnStartParams,
-        lease: Option<Canceled>,
+        lease: Option<Arc<Lease>>,
     ) -> Refused<TurnResult> {
         let TurnStartParams {
             session,
@@ -1107,10 +1156,11 @@ impl Service {
         if !self.stored(&session)?.in_flight {
             Self::run_ended(&slot).await;
         }
-        if let Some(signal) = &lease
+        if let Some(lease) = &lease
             && !*slot.running.borrow()
         {
-            self.harness.adopt(&session, signal.clone());
+            *lock(&slot.lease) = Arc::downgrade(lease);
+            self.harness.adopt(&session, lease.signal.clone());
         }
         self.go_on(&session, &slot).await?;
         self.store_images(&session, &parts).await?;
@@ -1124,7 +1174,7 @@ impl Service {
                     idempotency_key,
                     default_label: grant.default_label.clone(),
                 },
-                lease.unwrap_or_default(),
+                lease.map(|lease| lease.signal.clone()).unwrap_or_default(),
             )
             .await
             .map_err(refusal)?;

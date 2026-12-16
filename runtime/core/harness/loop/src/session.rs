@@ -980,6 +980,7 @@ impl Harness {
         given: &BTreeMap<ProfileName, Profile>,
     ) -> Result<Live, harness_store::StoreError> {
         let store = &self.setup().store;
+        let conversation = self.stored_conversation(&stored)?;
         let snapshot = stored.snapshot;
         let mut tools = Vec::new();
         for (place, opened) in assembled.providers.iter().enumerate() {
@@ -1021,13 +1022,6 @@ impl Harness {
             }
         }
         tools.extend(loop_tools(&snapshot.profile));
-        let last = store.events(&stored.id, stored.next_position.saturating_sub(1), 1)?;
-        let conversation = last
-            .into_iter()
-            .next()
-            .and_then(|event| event.labels)
-            .map(|labels| labels.conversation)
-            .unwrap_or_default();
         let flight = match (stored.in_flight, stored.turn, stored.run) {
             (true, Some(turn), Some(run)) => {
                 // A run whose cancel was stored is canceled from the start
@@ -1558,6 +1552,42 @@ impl Harness {
                 "The session's run is in flight. Cancel it and wait for its terminal state.",
             ));
         }
+        let conversation = lock(&live.conversation).clone();
+        self.record_close(session, conversation).await
+    }
+
+    fn stored_conversation(&self, stored: &StoredSession) -> Result<Label, StoreError> {
+        let last =
+            self.setup()
+                .store
+                .events(&stored.id, stored.next_position.saturating_sub(1), 1)?;
+        Ok(last
+            .into_iter()
+            .next()
+            .and_then(|event| event.labels)
+            .map(|labels| labels.conversation)
+            .unwrap_or_default())
+    }
+
+    /// Closes a terminal request from its verified log without restoring providers.
+    pub async fn close_stored(&self, session: &SessionId) -> Result<(), Failure> {
+        let store = &self.setup().store;
+        let stored = store
+            .session(session)
+            .map_err(failure::store)?
+            .ok_or_else(|| caller(Class::not_found(), "The store holds no such session."))?;
+        if stored.status != SessionStatus::Open || stored.in_flight || stored.run.is_none() {
+            return Err(caller(
+                LoopClass::Busy.into(),
+                "Expected an open session with a terminal run.",
+            ));
+        }
+        store.verify(session).map_err(failure::store)?;
+        let conversation = self.stored_conversation(&stored).map_err(failure::store)?;
+        self.record_close(session, conversation).await
+    }
+
+    async fn record_close(&self, session: &SessionId, conversation: Label) -> Result<(), Failure> {
         let store = &self.setup().store;
         store
             .record(
@@ -1569,7 +1599,7 @@ impl Harness {
                     body: EventBody::SessionClosed(SessionClosed {}),
                     labels: Some(EventLabels {
                         event: None,
-                        conversation: lock(&live.conversation).clone(),
+                        conversation,
                     }),
                 }],
             )

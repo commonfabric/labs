@@ -1514,6 +1514,7 @@ impl Run {
         let flight = self.flight.clone();
         let (report, status) = {
             let inbox = lock(&flight.inbox);
+            let canceled = flight.canceled.is_canceled();
             let outcome = if flight.canceled.superseded() {
                 RunOutcome::Failed {
                     failure: failure::failure(
@@ -1522,7 +1523,7 @@ impl Run {
                         "The worker no longer holds the request's lease.",
                     ),
                 }
-            } else if self.state.cancel_requested || self.flight.canceled.is_canceled() {
+            } else if self.state.cancel_requested || canceled {
                 // A request to cancel that was accepted before the run ended
                 // cancels it, whatever the run had come to.
                 RunOutcome::Cancelled

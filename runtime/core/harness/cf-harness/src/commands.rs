@@ -361,7 +361,8 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
     let stated = arguments.value("--socket")?.map(PathBuf::from);
     if arguments.single("option")?.is_some() || (stdio && (stated.is_some() || console)) {
         return Err(End::Arguments(
-            "Use `serve [--socket PATH] [--console]` or `serve --stdio`.".into(),
+            "Use `serve [--requests] [--socket PATH] [--console]` or `serve --stdio [--requests]`."
+                .into(),
         ));
     }
     let home = Home::open(arguments.home)?;
@@ -374,7 +375,9 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             None
         };
         let service = Service::open(&home, &configuration, &injected)?;
-        let worker = crate::worker::serve(&service, &configuration);
+        if requests {
+            crate::worker::serve(&service, &configuration)?;
+        }
         // The runs of the last process are resumed while connections are
         // served. A request that names one of their sessions waits for it.
         service.spawn({
@@ -400,7 +403,6 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             tokio::select! {
                 () = served => Ok(()),
                 () = asked_to_end() => Ok(()),
-                ended = worker, if requests => ended,
                 reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         } else {
@@ -434,7 +436,6 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
                 () = pages => Ok(()),
                 () = served => Ok(()),
                 () = asked_to_end() => Ok(()),
-                ended = worker, if requests => ended,
                 reason = service.failure() => Err(format!("The store failed: {reason}.")),
             }
         };

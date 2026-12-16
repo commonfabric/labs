@@ -53,6 +53,9 @@ pub fn did(n: u8) -> String {
 pub struct Pattern {
     listener: TcpListener,
     pub requester: u8,
+    pub request_id: Option<u8>,
+    pub expired_person: bool,
+    pub profile: &'static str,
     pub window: u32,
     pub authored: bool,
     pub progress: bool,
@@ -66,6 +69,9 @@ impl Pattern {
         Self {
             listener: TcpListener::bind("127.0.0.1:0").unwrap(),
             requester: 1,
+            request_id: None,
+            expired_person: false,
+            profile: "main",
             window: 100,
             authored: true,
             progress: false,
@@ -75,8 +81,12 @@ impl Pattern {
         }
     }
 
+    fn row_id(&self) -> [u8; 32] {
+        [self.request_id.unwrap_or(self.requester); 32]
+    }
+
     fn id(&self) -> String {
-        hex::encode([self.requester; 32])
+        hex::encode(self.row_id())
     }
 
     /// Starts an actual serve process with a private journal and store.
@@ -104,14 +114,32 @@ impl Pattern {
             vec![],
         )
         .unwrap();
-        world.configure(&json!({"surfaces":{"worker":[did(1)]},"requests":[{
-            "profile":"main","surface":"worker","lease_ms":lease,"progress_ms":1500,
+        let queue = json!({
+            "profile":self.profile,"surface":"worker","lease_ms":lease,"progress_ms":1500,
             "fabric":{"target":target.to_string(),"identity":path.join("agent"),"delegation":[path.join("link")],
-                    "deployment":did(99),"journal":path.join("journal")}}]}));
+                    "deployment":did(99),"journal":path.join("journal")}});
+        let mut queues = vec![queue.clone()];
+        if self.expired_person {
+            let expired = Delegation::issue(
+                &key(4),
+                key(signer).did().clone(),
+                Kind::ActsFor,
+                Scope::ALL,
+                now() - 60_000,
+                Some(now() - 1_000),
+            )
+            .unwrap();
+            fs::write(path.join("expired"), expired.encode().unwrap()).unwrap();
+            let mut other = queue;
+            other["fabric"]["delegation"] = json!([path.join("expired")]);
+            queues.push(other);
+        }
+        world.configure(&json!({"surfaces":{"worker":[did(1)]},"requests":queues}));
         let child = world
             .command("serve")
             .args(["--requests", "--stdio"])
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -125,11 +153,7 @@ impl Pattern {
             seq: 0,
             sub: 0,
         };
-        let ClientMessage::Subscribe(sub) = worker.next() else {
-            panic!("Expected a follow")
-        };
-        worker.sub = sub.sub_id;
-        worker.first(sub, self.projection(false));
+        worker.subscribe(self);
         worker
     }
 
@@ -177,11 +201,11 @@ impl Pattern {
         }
         if !delta {
             w.byte(1).unwrap();
-            w.bytes(&[self.requester; 32]).unwrap();
+            w.bytes(&self.row_id()).unwrap();
             w.u32(0).unwrap();
         }
         w.byte(2).unwrap();
-        w.bytes(&[self.requester; 32]).unwrap();
+        w.bytes(&self.row_id()).unwrap();
         w.byte(1).unwrap();
         w.u32(0).unwrap();
         evidence::encode(&mut w, &Label::default()).unwrap();
@@ -232,9 +256,19 @@ impl Pattern {
     }
 
     pub fn apply(&mut self, worker: &mut Worker, event: &EventMessage, text: &str) -> bool {
+        self.apply_at(worker, event, text, now())
+    }
+
+    pub fn apply_at(
+        &mut self,
+        worker: &mut Worker,
+        event: &EventMessage,
+        text: &str,
+        time: u64,
+    ) -> bool {
         self.check_arguments(worker, event, text);
         // Engine handlers receive the start of the current second.
-        let time = now() / 1000 * 1000;
+        let time = time / 1000 * 1000;
         let accepted = !worker.elevated
             && self.requester == 1
             && self.result.is_none()
@@ -429,6 +463,38 @@ impl Drop for Worker {
 }
 
 impl Worker {
+    fn subscribe(&mut self, pattern: &Pattern) {
+        let ClientMessage::Subscribe(sub) = self.next() else {
+            panic!("Expected a follow")
+        };
+        self.sub = sub.sub_id;
+        self.first(sub, pattern.projection(false));
+    }
+
+    pub fn reconnect(&mut self, pattern: &Pattern) {
+        self.ws
+            .get_mut()
+            .shutdown(std::net::Shutdown::Both)
+            .unwrap();
+        (self.ws, self.elevated) = pattern.open(self.signer);
+        self.seq = 0;
+        self.subscribe(pattern);
+    }
+
+    pub fn control(&mut self) -> super::support::Client {
+        super::support::Client {
+            connection: harness_kit::binary::Connection::new(
+                self.child.stdin.take().unwrap(),
+                self.child.stdout.take().unwrap(),
+            ),
+        }
+    }
+
+    pub fn stop(mut self) {
+        drop(self.child.stdin.take());
+        assert!(self.child.wait().unwrap().success());
+    }
+
     pub fn superseded(&mut self) {
         let stderr = self.child.stderr.take().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();

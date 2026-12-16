@@ -221,6 +221,8 @@ fn t_run_12_restart_replays_an_unacknowledged_result_without_a_model_call() {
     let mut a = run(&mut pattern, &world);
     let sent = a.event(RESULT);
     drop(a);
+    pattern.profile = "renamed";
+    world.write_named(&[(pattern.profile, &world.profile)]);
     let mut restarted = pattern.start(&world, 2, 10_000);
     let replay = restarted.event(RESULT);
     assert_eq!(sent.client_event_id, replay.client_event_id);
@@ -330,4 +332,198 @@ fn run_28_progress_is_coalesced_and_a_refusal_does_not_cancel_the_run() {
     world.gateway.release(3);
     let result = worker.event(RESULT);
     assert!(pattern.apply(&mut worker, &result, "done"));
+}
+
+fn in_flight(world: &World) -> usize {
+    rusqlite::Connection::open(world.store())
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM session WHERE in_flight = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn run_25_clean_stop_preserves_the_live_turn_for_restart() {
+    let mut pattern = Pattern::new();
+    let world = World::new(vec![held(says("resumed"))], json!({}));
+    let worker = run(&mut pattern, &world);
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    worker.stop();
+    assert_eq!(in_flight(&world), 1);
+    world.gateway.abandon(0);
+    world.gateway.release(0);
+    let mut restarted = pattern.start(&world, 2, 10_000);
+    let done = restarted.event(RESULT);
+    assert!(pattern.apply(&mut restarted, &done, "resumed"));
+    restarted.stop();
+    assert_eq!(pattern.history.len(), 1);
+    assert!(
+        !export(&world)
+            .1
+            .values()
+            .any(|v| String::from_utf8_lossy(v).contains("superseded"))
+    );
+}
+
+#[test]
+fn run_27_a_refused_early_takeover_retries_without_a_delta() {
+    let mut pattern = Pattern::new();
+    let now = commonfabric_core_client::now();
+    pattern.history.push((2, now - 10_000));
+    pattern.until = now / 1000 * 1000;
+    let world = World::new(vec![says("taken")], json!({}));
+    let mut worker = pattern.start(&world, 3, 30_000);
+    let early = worker.event(CLAIM);
+    // The engine still sees the preceding second. No projection changes.
+    assert!(!pattern.apply_at(&mut worker, &early, "", pattern.until - 1));
+    let retry = worker.event(CLAIM);
+    assert_ne!(early.client_event_id, retry.client_event_id);
+    assert!(retry.created_at_ms >= early.created_at_ms + 1000.0);
+    assert!(pattern.apply(&mut worker, &retry, ""));
+    let done = worker.event(RESULT);
+    assert!(pattern.apply(&mut worker, &done, "taken"));
+}
+
+#[test]
+fn run_27_restart_replays_only_the_unacknowledged_takeover_attempt() {
+    let mut pattern = Pattern::new();
+    pattern
+        .history
+        .push((2, commonfabric_core_client::now() - 10_000));
+    let world = World::new(vec![], json!({}));
+    let mut worker = pattern.start(&world, 3, 30_000);
+    let early = worker.event(CLAIM);
+    worker.reply(&early, false);
+    let retry = worker.event(CLAIM);
+    drop(worker);
+    let mut worker = pattern.start(&world, 3, 30_000);
+    let replay = worker.event(CLAIM);
+    assert_ne!(early.client_event_id, replay.client_event_id);
+    assert_eq!(retry.client_event_id, replay.client_event_id);
+    assert_eq!(retry.created_at_ms, replay.created_at_ms);
+}
+
+#[test]
+fn run_27_an_expired_person_leaves_the_other_queue_and_control_live() {
+    let mut pattern = Pattern::new();
+    pattern.expired_person = true;
+    let world = World::new(vec![says("done")], json!({}));
+    let mut worker = run(&mut pattern, &world);
+    let done = worker.event(RESULT);
+    assert!(pattern.apply(&mut worker, &done, "done"));
+    let mut control = worker.control();
+    assert!(control.connect(None, &[]).is_ok());
+    assert!(control.raw("list", "session.list", json!({}))["result"]["sessions"].is_array());
+}
+
+#[test]
+fn run_27_superseding_a_stored_parent_ends_its_child() {
+    let mut pattern = Pattern::new();
+    let delegate = calls("delegate", json!({"goal":"Say hello.", "profile":"helper"}));
+    let mut world = World::new(vec![delegate, held(says("never"))], json!({}));
+    let helper = world.profile.clone();
+    world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
+    world.profile.child_profiles = vec!["helper".into()];
+    world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+    let worker = run(&mut pattern, &world);
+    assert!(world.gateway.wait_for_step(1, LIMIT));
+    drop(worker);
+    assert_eq!(in_flight(&world), 2);
+    pattern.history.push((3, commonfabric_core_client::now()));
+    let mut restarted = pattern.start(&world, 2, 10_000);
+    restarted.superseded();
+    restarted.stop();
+    assert_eq!(in_flight(&world), 0);
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    let failures: usize = store.query_row(
+        "SELECT count(*) FROM event WHERE kind = 'run-failed' AND instr(body, 'superseded') > 0",
+        [], |r| r.get(0)
+    ).unwrap();
+    assert_eq!(failures, 2);
+    assert_eq!(world.gateway.recorded().len(), 2);
+}
+
+#[test]
+fn run_27_a_terminal_turn_closes_without_reopening_providers() {
+    let mut pattern = Pattern::new();
+    let world = World::with_bakery(vec![says("finished")]);
+    let mut worker = run(&mut pattern, &world);
+    let sent = worker.event(RESULT);
+    drop(worker);
+    // Recreate the last durable prefix before the close.
+    let store = rusqlite::Connection::open(world.store()).unwrap();
+    assert_eq!(
+        store
+            .execute("DELETE FROM event WHERE kind = 'session-closed'", [])
+            .unwrap(),
+        1
+    );
+    store
+        .execute("UPDATE session SET status = 'open'", [])
+        .unwrap();
+    drop(store);
+    let endpoint = world.endpoint.as_ref().unwrap();
+    let before = endpoint.received().len();
+    let mut restarted = pattern.start(&world, 2, 10_000);
+    let replay = restarted.event(RESULT);
+    assert_eq!(sent.client_event_id, replay.client_event_id);
+    assert!(pattern.apply(&mut restarted, &replay, "finished"));
+    assert_eq!(endpoint.received().len(), before);
+    assert_eq!(world.gateway.recorded().len(), 1);
+}
+
+#[test]
+fn run_27_a_burst_waits_for_a_free_run_before_claiming_more() {
+    let mut pattern = Pattern::new();
+    let world = World::new(vec![held(says("done")); 9], json!({}));
+    let mut worker = pattern.start(&world, 2, 30_000);
+    for id in 1..=8 {
+        pattern.request_id = Some(id);
+        if id > 1 {
+            worker.update(&pattern);
+        }
+        let claim = worker.event(CLAIM);
+        assert!(pattern.apply(&mut worker, &claim, ""));
+        pattern.history.clear();
+        pattern.until = 0;
+    }
+    assert!(world.gateway.wait_for_step(7, LIMIT));
+    pattern.request_id = Some(9);
+    worker.update(&pattern);
+    world.gateway.release(0);
+    let done = worker.event(RESULT);
+    worker.reply(&done, true);
+    let next = worker.event(CLAIM);
+    assert!(pattern.apply(&mut worker, &next, ""));
+    assert!(world.gateway.wait_for_step(8, LIMIT));
+}
+
+#[test]
+fn run_27_reconnecting_attaches_to_the_running_turn_and_its_signal() {
+    let mut pattern = Pattern::new();
+    let world = World::new(vec![held(says("never"))], json!({}));
+    let mut worker = run(&mut pattern, &world);
+    assert!(world.gateway.wait_for_step(0, LIMIT));
+    worker.reconnect(&pattern);
+    let renew = worker.event(RENEW);
+    assert_eq!(in_flight(&world), 1);
+    assert_eq!(world.gateway.recorded().len(), 1);
+    worker.reply(&renew, false);
+    assert!(world.gateway.wait_for_close(0, LIMIT));
+    assert!(pattern.holds(2));
+    world.gateway.release(0);
+}
+
+#[test]
+fn run_27_an_unreadable_local_delegation_fails_startup() {
+    let pattern = Pattern::new();
+    let world = World::new(vec![], json!({}));
+    drop(pattern.start(&world, 2, 30_000));
+    std::fs::remove_file(world.place.home().join("link")).unwrap();
+    let output = world.output("serve", &["--stdio", "--requests"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("No such file"));
 }
