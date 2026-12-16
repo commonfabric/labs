@@ -177,23 +177,18 @@ Each of these gates fails CI on its own, and none of them run as part of
   authority, and the marker is what stops the wrong example being copied by
   someone who never found the index. Membership is `tasks/pattern-tiers.ts`, and
   `deno task fix-pattern-tiers` applies or corrects a marker
-- `deno task check-iframe-bundles` — an iframe pattern's committed `guest.js`
-  that differs, by a byte or more, from the bundle its `guest.ts` or
-  `guest.tsx` builds now. A guest bundle is build output the pattern reads as a
-  data file, and it inlines everything the guest imports, the data model's
-  codec and `@commonfabric/iframe-sandbox` among them, so a change to any of
-  those leaves every bundle running the guest as it was, and no other check
-  compiles the bundle again. The gate builds each bundle to `deno bundle`'s
-  standard output, with the lockfile frozen, and writes nothing.
-  `tasks/iframe-guest-bundles.ts` holds the one command every guest bundle is
-  built with, the one the iframe pattern guides give and
-  `scripts/write-iframe-wrapper.ts` runs too, so the gate has one generator to
-  learn. The build is deterministic for a given tree, lockfile and Deno version,
-  so a difference is a stale bundle and never noise; a Deno upgrade that
-  changes the bundler's output fails it as well, and is answered the same way.
-  `deno task bundle-iframe-guests` rebuilds every stale bundle in place. A
-  bundle with no single guest source beside it fails, since nothing can build
-  it
+- `deno task check-iframe-bundles` — a committed `guest.js` that differs from
+  the bundle its sibling `guest.ts` or `guest.tsx` builds. The gate checks
+  compiled guests under any pattern name in `patterns/`, excluding baselines.
+  Each bundle needs exactly one guest source beside it. Its source map must
+  show that the connection code from `@commonfabric/pattern-language/guest`
+  contributes to the emitted script. A type-only import disappears at build
+  time and fails this check. Changes to the guest module, its package manifest,
+  or other inlined dependencies can make a committed bundle stale.
+  `tasks/iframe-guest-bundles.ts` defines the `deno bundle` command. The gate
+  freezes the lockfile, compares the output byte for byte, and writes nothing.
+  A Deno upgrade can also change the output. Run `deno task bundle-iframe-guests`
+  to rebuild stale bundles in place.
 
 Three of these gates compare the tree with history:
 `check-baselines-append-only`, `check-cause-assignments`, and

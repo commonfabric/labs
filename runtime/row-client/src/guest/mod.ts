@@ -1,5 +1,6 @@
 export * from "./bridge.ts";
 export * from "./document.ts";
+export * from "./mount.ts";
 export type {
   GuestBindings,
   GuestSnapshot,

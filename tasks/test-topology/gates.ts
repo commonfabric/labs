@@ -98,7 +98,7 @@ function denoTask(name: string): string[] {
   return [Deno.execPath(), "task", name];
 }
 
-/** The iframe patterns whose directories hold a guest bundle. */
+/** The pattern directories that hold a guest bundle. */
 export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [];
 
 /** The workspace packages whose sources the guest bundles inline. */
@@ -294,7 +294,7 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     name: "check-iframe-bundles",
     kind: "gate",
     run: denoTask("check-iframe-bundles"),
-    // What a guest bundle inlines: the iframe patterns holding one, the
+    // What a guest bundle inlines: the patterns holding one, the
     // module of another pattern one of them imports, the sources of the
     // workspace packages the bundles draw on, and the lockfile pinning
     // the rest. The manifests decide what each import resolves to, and
@@ -303,6 +303,8 @@ export const WORKING_TREE_GATES: readonly Gate[] = [
     // directories holding a bundle.
     reachedBy: [
       ...IFRAME_BUNDLE_PATTERNS,
+      "base/pattern-language/deno.jsonc",
+      "base/pattern-language/guest/",
       ...IFRAME_BUNDLE_PACKAGES.flatMap((member) => [
         `${member}/deno.jsonc`,
         `${member}/src/`,

@@ -21,6 +21,8 @@ pub mod directory;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod exec_core;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod files;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod launch;
