@@ -1,10 +1,21 @@
-//! Local key material stays out of command arguments and output.
+//! Local key material stays out of command arguments, logs and output. The
+//! one exception is `cf recovery-phrase`, whose answer is the 24 words a
+//! person writes down; they are read back only from standard input.
 
-use std::{fs, io::Write, path::Path, sync::Arc};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+    sync::Arc,
+};
 
 use commonfabric_core_client::{Credentials, Result, fixed, random, usage};
-use commonfabric_core_identity::{Covered, Delegation, MlDsa65Did, Role, Scope, SigningKey};
-use serde_json::Value;
+use commonfabric_core_identity::{
+    Covered, Delegation, MlDsa65Did, Role, Scope, SigningKey, recovery_phrase_from_seed,
+    seed_from_recovery_phrase,
+};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
 
 use crate::args::Cli;
 
@@ -28,18 +39,55 @@ pub fn generate(path: &Path) -> Result<String> {
     Ok(SigningKey::from_seed(&seed).did().to_string())
 }
 
-pub fn signer(path: Option<&Path>) -> Result<SigningKey> {
-    let seed = if let Some(file) = path {
-        let bytes = fs::read(file)?;
+/// The seed of the selected key: the file's 32 bytes or 64 hex digits, or
+/// `CF_SEED` when no file is named.
+fn seed(path: Option<&Path>) -> Result<Zeroizing<[u8; 32]>> {
+    let mut seed = Zeroizing::new([0; 32]);
+    if let Some(file) = path {
+        let bytes = Zeroizing::new(fs::read(file)?);
         if bytes.len() == 32 {
-            bytes.try_into().expect("32 bytes")
+            seed.copy_from_slice(&bytes);
         } else {
-            fixed(std::str::from_utf8(&bytes)?.trim())?
+            *seed = fixed(std::str::from_utf8(&bytes)?.trim())?;
         }
     } else {
-        fixed(&std::env::var("CF_SEED").map_err(|_| usage("Set --key, CF_KEY_FILE or CF_SEED"))?)?
-    };
-    Ok(SigningKey::from_seed(&seed))
+        let text = Zeroizing::new(
+            std::env::var("CF_SEED").map_err(|_| usage("Set --key, CF_KEY_FILE or CF_SEED"))?,
+        );
+        *seed = fixed(&text)?;
+    }
+    Ok(seed)
+}
+
+pub fn signer(path: Option<&Path>) -> Result<SigningKey> {
+    Ok(SigningKey::from_seed(&seed(path)?))
+}
+
+/// The selected key's DID and the 24 words that restore it. The words go to
+/// standard output only, as the command's answer.
+pub fn recovery_phrase(path: Option<&Path>) -> Result<Value> {
+    let seed = seed(path)?;
+    let phrase = recovery_phrase_from_seed(&seed);
+    Ok(json!({
+        "status": "identity",
+        "did": SigningKey::from_seed(&seed).did().as_str(),
+        "phrase": phrase.as_str(),
+    }))
+}
+
+/// Longest standard input a restore reads: 24 of the longest words, with
+/// room for any whitespace a person pastes around them.
+const PHRASE_INPUT_LIMIT: u64 = 4096;
+
+/// Writes, as a new private file at `path`, the key that the recovery phrase
+/// on `input` encodes, and returns its DID. The phrase is read from standard
+/// input so that it never appears in a process list or a shell's history.
+pub fn restore(path: &Path, input: impl Read) -> Result<String> {
+    let mut text = Zeroizing::new(String::new());
+    input.take(PHRASE_INPUT_LIMIT).read_to_string(&mut text)?;
+    let seed = seed_from_recovery_phrase(&text).map_err(|error| usage(&error.to_string()))?;
+    private(path, seed.as_slice())?;
+    Ok(SigningKey::from_seed(&seed).did().to_string())
 }
 
 pub fn credentials(cli: &Cli) -> Result<Arc<Credentials>> {

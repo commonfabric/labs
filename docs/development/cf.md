@@ -99,6 +99,14 @@ cf read "$app/count"
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   Keep the file private. `keygen` creates a new file and refuses to overwrite it.
+- `cf recovery-phrase` prints the selected key's DID and the 24 English
+  BIP39 words that encode its seed, the same words the shell shows and
+  accepts. Show them only to the person who writes them down.
+  `cf keygen FILE --from-recovery-phrase` reads the words from standard
+  input, never from an argument, and creates `FILE` holding the same key.
+  It refuses a terminal on standard input, which would echo the words:
+  pipe them in instead. A wrong word count, an unknown word or a failed
+  checksum is refused with exit status 2, and no file is written.
 - Repeat `--delegation FILE` in order from issuer to signer for a delegated
   session. `--scope JSON` narrows a session. The optional keys are `role`,
   `spaces` (space DIDs), `verbs` (pairs of hex lineage and verb name),

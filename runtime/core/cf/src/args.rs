@@ -281,9 +281,16 @@ pub enum Command {
         store_dir: Option<PathBuf>,
     },
     /// Generate a private seed and print its DID
-    Keygen { path: PathBuf },
+    Keygen {
+        path: PathBuf,
+        /// Write the seed that the recovery phrase on standard input encodes
+        #[arg(long)]
+        from_recovery_phrase: bool,
+    },
     /// Print the signing key’s DID
     Identity,
+    /// Print the signing key’s DID and the 24 words that restore it
+    RecoveryPhrase,
     /// Sign a genesis and create a space
     Create {
         #[arg(long)]
