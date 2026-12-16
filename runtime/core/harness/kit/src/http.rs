@@ -181,6 +181,8 @@ impl<H: Handler> Handler for Delayed<H> {
 pub enum Bind {
     /// A port of the loopback address that the system chooses.
     Loopback,
+    /// A specific loopback address and port.
+    Tcp(SocketAddr),
     /// A Unix socket at this path, which must not exist.
     Unix(PathBuf),
 }
@@ -287,7 +289,13 @@ impl Server {
     pub fn start(bind: Bind, handler: Arc<dyn Handler>) -> io::Result<Self> {
         let (listener, address) = match bind {
             Bind::Loopback => {
-                let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+                return Self::start(Bind::Tcp((Ipv4Addr::LOCALHOST, 0).into()), handler);
+            }
+            Bind::Tcp(address) => {
+                if !address.ip().is_loopback() {
+                    return Err(invalid("the server address must be loopback"));
+                }
+                let listener = TcpListener::bind(address)?;
                 let address = Address::Loopback(listener.local_addr()?);
                 (Listener::Tcp(listener), address)
             }
@@ -533,8 +541,26 @@ pub fn send(
     body: &[u8],
 ) -> io::Result<Response> {
     let connection = connect(address)?;
+    // An endpoint supplied by a caller may hold a pending outcome for
+    // the full minute the provider waits for one.
+    let limit = Some(Duration::from_secs(65));
+    match &connection {
+        Connection::Tcp(stream) => {
+            stream.set_read_timeout(limit)?;
+            stream.set_write_timeout(limit)?;
+        }
+        Connection::Unix(stream) => {
+            stream.set_read_timeout(limit)?;
+            stream.set_write_timeout(limit)?;
+        }
+    }
+    let host = match address {
+        Address::Loopback(socket) => socket.to_string(),
+        Address::Unix(_) => "localhost".into(),
+    };
     let mut writer = connection.try_clone()?;
-    let mut message = format!("{method} {target} HTTP/1.1\r\nhost: kit\r\nconnection: close\r\n");
+    let mut message =
+        format!("{method} {target} HTTP/1.1\r\nhost: {host}\r\nconnection: close\r\n");
     for (name, value) in headers {
         message.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -558,7 +584,9 @@ pub fn send(
         .ok_or_else(|| invalid("the status line has no status"))?;
     let headers = read_headers(&mut reader)?;
     let chunked = header(&headers, "transfer-encoding").is_some();
-    let body = if chunked || header(&headers, "content-length").is_some() {
+    let body = if status == 204 {
+        Vec::new()
+    } else if chunked || header(&headers, "content-length").is_some() {
         read_body(&mut reader, &headers)?
     } else {
         let mut body = Vec::new();

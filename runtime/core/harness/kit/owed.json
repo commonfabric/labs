@@ -571,14 +571,6 @@
     "rest": "A skill that asks for a tool its profile does not allow (T-TOOL-12), and a tool that states its class for each call."
   },
   {
-    "id": "TOOL-6",
-    "package": "H.12",
-    "tests": [
-      "T-TOOL-9"
-    ],
-    "rest": "An attachment of an endpoint's outcome: the protocol has no way to send its bytes."
-  },
-  {
     "id": "TOOL-8",
     "package": "H.9",
     "tests": [

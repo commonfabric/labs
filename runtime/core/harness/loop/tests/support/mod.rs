@@ -291,6 +291,7 @@ pub fn outcome(text: &str, label: Option<Label>) -> ToolOutcome {
             field_referents: Vec::new(),
             attachments: Vec::new(),
         }),
+        attachment_data: Vec::new(),
         raw: None,
         label,
         referents: Vec::new(),

@@ -1,0 +1,12 @@
+[package]
+name = "harness-reference-endpoint"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+base64 = "0.22"
+harness-binary = { path = "../cf-harness" }
+harness-kit = { path = "../kit" }
+harness-records = { path = "../records" }
+serde_json = "1"

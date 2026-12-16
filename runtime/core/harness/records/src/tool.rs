@@ -436,6 +436,17 @@ impl From<ToolDescriptor> for DescribedTool {
     }
 }
 
+/// The bytes of an attachment in standard base64 with padding.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(transparent)]
+pub struct AttachmentData(pub String);
+
+impl std::fmt::Debug for AttachmentData {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "AttachmentData({} characters)", self.0.len())
+    }
+}
+
 /// The outcome of a tool call, as a provider returns it (TOOL-6).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ToolOutcome {
@@ -444,6 +455,12 @@ pub struct ToolOutcome {
     /// What the model may be shown, within the tool's bound on size.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<ModelView>,
+    /// In an endpoint response, one base64 string per attachment in
+    /// `view.attachments`, in order. Each decodes to the stated byte count
+    /// and SHA-256 digest. The harness stores the files and omits this field
+    /// from the recorded outcome.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachment_data: Vec<AttachmentData>,
     /// The whole output, for the run's records and not for the model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<Content>,
@@ -482,6 +499,7 @@ impl ToolOutcome {
         Self {
             disposition,
             view: None,
+            attachment_data: Vec::new(),
             raw: None,
             label: None,
             referents: Vec::new(),

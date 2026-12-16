@@ -212,6 +212,10 @@
       ],
       "type": "object"
     },
+    "AttachmentData": {
+      "description": "The bytes of an attachment in standard base64 with padding.",
+      "type": "string"
+    },
     "AttemptId": {
       "description": "The identifier of one attempt of a model request (AGENT-23).",
       "type": "string"
@@ -8360,6 +8364,13 @@
     "ToolOutcome": {
       "description": "The outcome of a tool call, as a provider returns it (TOOL-6).",
       "properties": {
+        "attachment_data": {
+          "description": "In an endpoint response, one base64 string per attachment in `view.attachments`, in order. Each decodes to the stated byte count and SHA-256 digest. The harness stores the files and omits this field from the recorded outcome.",
+          "items": {
+            "$ref": "#/$defs/AttachmentData"
+          },
+          "type": "array"
+        },
         "described": {
           "description": "The tools of the session that the provider describes again, because the plan behind them changed (TOOL-18). The loop ignores one whose name the session does not hold from this provider (TOOL-4).",
           "items": {

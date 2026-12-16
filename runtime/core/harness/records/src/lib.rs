@@ -147,7 +147,7 @@ records!(
     ExportParams = 1,
     ExportResult = 1,
     // Events and notices.
-    Event = 2,
+    Event = 3,
     SentEvent = 2,
     Notice = 1,
     // The records of a session.
@@ -164,7 +164,7 @@ records!(
     // Tools and the external tools protocol.
     ToolDescriptor = 1,
     CallContext = 1,
-    ToolOutcome = 2,
+    ToolOutcome = 3,
     Health = 1,
     ToolList = 2,
     CallRequest = 2,

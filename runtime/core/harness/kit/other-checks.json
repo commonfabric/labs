@@ -175,5 +175,11 @@
     "part": "The entries of the socket, with their commands, credential owners, and default labels, and the command line.",
     "check": "`tests/protocol.rs` and `tests/commands.rs` of `harness-binary`",
     "package": "H.5"
+  },
+  {
+    "id": "TOOL-6",
+    "part": "The attachment bytes of an external tool outcome.",
+    "check": "T-TOOL-9, the model request and exported file in `tests/release.rs` of `harness-reference-endpoint`, and validation and recovery in `tests/provider.rs` of `harness-external-tools`",
+    "package": "H.12"
   }
 ]
