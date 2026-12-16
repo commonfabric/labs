@@ -120,6 +120,8 @@ pub struct Received {
     pub authorized: bool,
     /// When the request arrived, on the kit's clock ([`clock::now`]).
     pub arrived: Duration,
+    /// Whether this call arrived during the work of another call.
+    pub overlapped: bool,
     /// When its response left.
     pub left: Option<Duration>,
     /// When the endpoint saw, while the request waited, that the harness
@@ -170,7 +172,7 @@ struct State {
     /// The calls whose first request the endpoint held. A later request of
     /// one is not held again.
     held: BTreeSet<CallId>,
-    /// The requests, by their place in `received`, that the endpoint holds.
+    /// Calls in progress, including those with a scripted duration.
     waiting: BTreeSet<usize>,
     /// The held requests whose connection closes with no response.
     abandoned: BTreeSet<usize>,
@@ -336,7 +338,16 @@ impl Handler for Shared {
         let authorized = self.authorized(&request);
         let mut state = self.lock();
         let index = state.received.len();
+        // An earlier response can reach the harness before its writer
+        // reacquires this lock in `written`. Check the work itself here.
+        let overlapped = request.method == "POST"
+            && request.path() == "/calls"
+            && state
+                .waiting
+                .iter()
+                .any(|i| state.received[*i].closed.is_none());
         state.received.push(Received {
+            overlapped,
             method: request.method.clone(),
             target: request.target.clone(),
             headers: request.headers.clone(),
@@ -380,8 +391,13 @@ impl Handler for Shared {
                     Started::Takes(time, response) => {
                         // The work ends early where the harness is gone, as
                         // one whose process was killed is.
+                        state.waiting.insert(index);
                         let until = Instant::now() + time;
                         loop {
+                            if state.abandoned.remove(&index) || state.stopped {
+                                state.received[index].dropped = Some(clock::now());
+                                return Reply::Drop;
+                            }
                             let left = until.saturating_duration_since(Instant::now());
                             if left.is_zero() {
                                 break;
@@ -392,11 +408,14 @@ impl Handler for Shared {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                                 .0;
                             if peer.closed() {
+                                state.waiting.remove(&index);
+                                state.abandoned.remove(&index);
                                 state.received[index].closed = Some(clock::now());
                                 self.changed.notify_all();
                                 return Reply::Drop;
                             }
                         }
+                        state.waiting.remove(&index);
                         response
                     }
                     Started::Held => {
@@ -626,7 +645,9 @@ impl Endpoint {
     /// while the calls were in flight.
     pub fn abandon_held(&self) {
         let mut state = self.shared.lock();
-        let waiting = state.waiting.clone();
+        // Retire the work before a restarted process can send another
+        // call, even if the old handler has yet to wake up.
+        let waiting = std::mem::take(&mut state.waiting);
         state.abandoned.extend(waiting);
         self.shared.changed.notify_all();
     }
@@ -963,6 +984,33 @@ mod tests {
         let waits = endpoint.waits();
         assert!(waits[0].from >= before && waits[0].to.unwrap() <= closed.arrived);
         assert!(endpoint.resolve(&CallId("c1".into())));
+    }
+
+    #[test]
+    fn a_restart_ends_delayed_work_before_the_next_call_arrives() {
+        let mut script = script();
+        script.calls[0].takes_ms = 60_000;
+        let endpoint = Endpoint::start(script, Bind::Loopback).unwrap();
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                send(
+                    endpoint.address(),
+                    "POST",
+                    "/calls",
+                    &[(ENDPOINT_SECRET_HEADER, "Bearer kit-secret")],
+                    &call("c1", "list_flavors"),
+                )
+            });
+            assert!(endpoint.wait_for_calls(1, LIMIT));
+            ask(&endpoint, "POST", "/calls", &call("c2", "confirm_order"));
+            endpoint.abandon_held();
+            ask(&endpoint, "POST", "/calls", &call("c3", "list_flavors"));
+            assert!(first.join().unwrap().is_err());
+        });
+        let received = endpoint.received();
+        assert!(received[1].overlapped);
+        assert!(!received[2].overlapped);
+        assert!(received[0].dropped.is_some());
     }
 
     #[test]

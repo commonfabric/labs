@@ -47,6 +47,10 @@ fn scripted(format: WireFormat, replies: Vec<(Respond, bool)>) -> Kit {
 }
 
 fn sse(events: &[Value]) -> Respond {
+    Respond::Raw(stream_prefix(events))
+}
+
+fn stream_prefix(events: &[Value]) -> RawReply {
     let body: String = events
         .iter()
         .map(|event| match event {
@@ -54,11 +58,11 @@ fn sse(events: &[Value]) -> Respond {
             other => format!("data: {other}\n\n"),
         })
         .collect();
-    Respond::Raw(RawReply {
+    RawReply {
         status: 200,
         content_type: "text/event-stream".into(),
         body,
-    })
+    }
 }
 
 /// Checks what every failure of a gateway has: its class, and
@@ -579,6 +583,32 @@ async fn the_body_of_a_refusal_is_read_no_longer_than_the_gateway_may_send_nothi
     );
     assert_eq!(failure.retry_after_ms, Some(10), "{failure:?}");
     assert!(server.wait_for_close(0, Duration::from_secs(5)));
+}
+
+#[tokio::test]
+async fn the_same_stream_prefix_can_expire_at_the_idle_bound_or_end_short() {
+    let format = WireFormat::Responses;
+    let prefix = stream_prefix(&[delta_event(format)]);
+    let kit = scripted(
+        format,
+        vec![
+            (Respond::Silent(prefix.clone()), false),
+            (Respond::Short(prefix), false),
+        ],
+    );
+    let bounds = json!({ "bounds": { "idle_ms": 250, "retry_delay_ms": 10 } });
+    let gateway = select(format, &kit.url(), bounds);
+    for message in [
+        "The model gateway sent nothing for 250 milliseconds.",
+        "The model gateway's response ended before it was complete.",
+    ] {
+        let ask = Ask::default();
+        let failure = checked(ask.send(&*gateway).await.unwrap_err());
+        assert_eq!(ask.heard.parts(), ["Wor"]);
+        assert_eq!(failure.message, message);
+        assert_eq!(failure.retry_after_ms, Some(10));
+    }
+    assert!(kit.problems().is_empty());
 }
 
 #[tokio::test]

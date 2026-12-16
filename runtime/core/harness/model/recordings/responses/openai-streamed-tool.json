@@ -1,0 +1,197 @@
+{
+  "about": "Streaming text and a tool call with cached input, reasoning, and no cache write counter.",
+  "origin": "constructed",
+  "source": "Synthetic OpenAI Responses stream, https://developers.openai.com/api/docs/guides/agents-api/observability",
+  "format": "responses",
+  "request": {
+    "session": "run-responses",
+    "model": {
+      "gateway": "main",
+      "model": "gpt-5.6-terra"
+    },
+    "instructions": "Work in the files of the project.",
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/responses",
+  "sent": {
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "input": [
+      {
+        "content": [
+          {
+            "text": "Read the notes.",
+            "type": "input_text"
+          }
+        ],
+        "role": "user"
+      }
+    ],
+    "instructions": "Work in the files of the project.",
+    "model": "gpt-5.6-terra",
+    "parallel_tool_calls": true,
+    "prompt_cache_key": "run-responses",
+    "store": false,
+    "stream": true,
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "description": "Read a file",
+        "name": "read_file",
+        "parameters": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        },
+        "strict": null,
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "type": "response.created",
+        "response": {
+          "id": "resp_1",
+          "status": "in_progress",
+          "model": "gpt-5.6-terra",
+          "output": []
+        }
+      },
+      {
+        "type": "response.output_item.added",
+        "output_index": 0,
+        "item": {
+          "type": "message",
+          "role": "assistant",
+          "content": []
+        }
+      },
+      {
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "Reading "
+      },
+      {
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "content_index": 0,
+        "delta": "the notes."
+      },
+      {
+        "type": "response.output_item.added",
+        "output_index": 1,
+        "item": {
+          "type": "function_call",
+          "name": "read_file",
+          "call_id": "call_1",
+          "arguments": ""
+        }
+      },
+      {
+        "type": "response.function_call_arguments.delta",
+        "output_index": 1,
+        "delta": "{\"path\":"
+      },
+      {
+        "type": "response.function_call_arguments.delta",
+        "output_index": 1,
+        "delta": "\"notes.txt\"}"
+      },
+      {
+        "type": "response.completed",
+        "response": {
+          "id": "resp_1",
+          "status": "completed",
+          "model": "gpt-5.6-terra",
+          "output": [
+            {
+              "type": "message",
+              "role": "assistant",
+              "status": "completed",
+              "content": [
+                {
+                  "type": "output_text",
+                  "text": "Reading the notes.",
+                  "annotations": []
+                }
+              ]
+            },
+            {
+              "type": "function_call",
+              "name": "read_file",
+              "call_id": "call_1",
+              "arguments": "{\"path\": \"notes.txt\"}"
+            }
+          ],
+          "usage": {
+            "input_tokens": 2304,
+            "input_tokens_details": {
+              "cached_tokens": 1280
+            },
+            "output_tokens": 117,
+            "output_tokens_details": {
+              "reasoning_tokens": 91
+            },
+            "total_tokens": 2421
+          }
+        }
+      }
+    ]
+  },
+  "expect": {
+    "text": "Reading the notes.",
+    "parts": [
+      "Reading ",
+      "the notes."
+    ],
+    "tokens": {
+      "input": 2304,
+      "output": 117,
+      "cache_read": 1280,
+      "reasoning": 91
+    },
+    "model": "gpt-5.6-terra",
+    "context_tokens": 2421,
+    "calls": [
+      {
+        "tool": "read_file",
+        "input": {
+          "path": "notes.txt"
+        }
+      }
+    ],
+    "continuation": true
+  }
+}

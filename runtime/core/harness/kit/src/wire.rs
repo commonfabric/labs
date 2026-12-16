@@ -35,8 +35,14 @@ pub fn path(format: WireFormat) -> &'static str {
     }
 }
 
+/// The endpoint for service-side context replacement (AGENT-19).
+pub const COMPACT: &str = "/v1/responses/compact";
+
 /// The format whose requests are sent to `at`.
 pub fn format_at(at: &str) -> Option<WireFormat> {
+    if at == COMPACT {
+        return Some(WireFormat::Responses);
+    }
     FORMATS.into_iter().find(|format| path(*format) == at)
 }
 

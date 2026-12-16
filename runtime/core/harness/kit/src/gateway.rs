@@ -85,6 +85,14 @@ pub enum Respond {
     Status(StatusReply),
     /// Reply with these bytes.
     Raw(RawReply),
+    /// Send a prefix and close before the advertised end of the body.
+    Short(RawReply),
+    /// Send a prefix and stay silent until the client closes the stream.
+    Silent(RawReply),
+    /// A temporary redirect to another endpoint.
+    Redirect(String),
+    /// The JSON response of the Responses compaction endpoint.
+    Compaction(Value),
     /// Close the connection with no response.
     Drop,
 }
@@ -406,10 +414,38 @@ impl Shared {
                 substitute_value(&mut body, captures)?;
                 Response::json(status.code, &body)
             }
-            Respond::Raw(raw) => Response {
+            Respond::Compaction(value) => {
+                let mut body = value.clone();
+                substitute_value(&mut body, captures)?;
+                Response::json(200, &body)
+            }
+            Respond::Redirect(location) => {
+                if location.contains(['\r', '\n']) {
+                    return Err("the redirect location contains a line break".into());
+                }
+                Response {
+                    status: 307,
+                    headers: vec![("location".into(), location.clone())],
+                    body: Body::Whole(Vec::new()),
+                }
+            }
+            Respond::Short(raw) | Respond::Silent(raw) | Respond::Raw(raw) => Response {
                 status: raw.status,
                 headers: vec![("content-type".into(), raw.content_type.clone())],
-                body: Body::Whole(substitute(&raw.body, captures)?.into_bytes()),
+                body: {
+                    let prefix = substitute(&raw.body, captures)?.into_bytes();
+                    match self.script.steps[step].respond {
+                        Respond::Short(_) => Body::Incomplete {
+                            prefix,
+                            silent: false,
+                        },
+                        Respond::Silent(_) => Body::Incomplete {
+                            prefix,
+                            silent: true,
+                        },
+                        _ => Body::Whole(prefix),
+                    }
+                },
             },
             Respond::Drop => return Ok(None),
         }))
@@ -418,6 +454,7 @@ impl Shared {
 
 impl Handler for Shared {
     fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply {
+        let compact = request.path() == crate::wire::COMPACT;
         let format = crate::wire::format_at(request.path());
         let mut state = self.lock();
         let index = state.recorded.len();
@@ -529,7 +566,8 @@ impl Handler for Shared {
             );
         };
         let wanted = expected.format.unwrap_or(self.script.format);
-        if request.method != "POST" || format != Some(wanted) {
+        let wants_compact = matches!(expected.respond, Respond::Compaction(_));
+        if request.method != "POST" || format != Some(wanted) || compact != wants_compact {
             return refuse(
                 state,
                 format!(
@@ -537,7 +575,11 @@ impl Handler for Shared {
                     request.method,
                     request.target,
                     step + 1,
-                    crate::wire::path(wanted)
+                    if wants_compact {
+                        crate::wire::COMPACT
+                    } else {
+                        crate::wire::path(wanted)
+                    }
                 ),
             );
         }

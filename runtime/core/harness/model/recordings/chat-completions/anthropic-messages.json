@@ -1,0 +1,196 @@
+{
+  "about": "Cache reads and writes are beside input. Output includes thinking and the final count is cumulative.",
+  "origin": "constructed",
+  "source": "Synthetic Chat Completions rendering of anthropic-messages/streamed-tool.json",
+  "format": "chat-completions",
+  "request": {
+    "session": "run-chat",
+    "model": {
+      "gateway": "main",
+      "model": "claude-sonnet-4-5"
+    },
+    "tools": [
+      {
+        "name": "read_file",
+        "description": "Read a file",
+        "input_schema": {
+          "properties": {
+            "path": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      }
+    ],
+    "context": [
+      {
+        "kind": "prompt",
+        "role": "direct-command",
+        "text": "Read the notes."
+      }
+    ],
+    "attribution": {}
+  },
+  "path": "/v1/chat/completions",
+  "sent": {
+    "messages": [
+      {
+        "content": "Read the notes.",
+        "role": "user"
+      }
+    ],
+    "model": "claude-sonnet-4-5",
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    },
+    "tool_choice": "auto",
+    "tools": [
+      {
+        "function": {
+          "description": "Read a file",
+          "name": "read_file",
+          "parameters": {
+            "properties": {
+              "path": {
+                "type": "string"
+              }
+            },
+            "type": "object"
+          }
+        },
+        "type": "function"
+      }
+    ]
+  },
+  "response": {
+    "status": 200,
+    "headers": {
+      "content-type": "text/event-stream"
+    },
+    "events": [
+      {
+        "choices": [
+          {
+            "delta": {
+              "role": "assistant"
+            },
+            "finish_reason": null,
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "claude-sonnet-4-5",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [
+          {
+            "delta": {
+              "content": "Reading "
+            },
+            "finish_reason": null,
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "claude-sonnet-4-5",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [
+          {
+            "index": 0,
+            "delta": {
+              "content": "the notes."
+            }
+          }
+        ]
+      },
+      {
+        "choices": [
+          {
+            "delta": {
+              "tool_calls": [
+                {
+                  "function": {
+                    "arguments": "{\"path\":\"notes.txt\"}",
+                    "name": "read_file"
+                  },
+                  "id": "call_kit_1_0",
+                  "index": 0,
+                  "type": "function"
+                }
+              ]
+            },
+            "finish_reason": null,
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "claude-sonnet-4-5",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [
+          {
+            "delta": {},
+            "finish_reason": "tool_calls",
+            "index": 0
+          }
+        ],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "claude-sonnet-4-5",
+        "object": "chat.completion.chunk"
+      },
+      {
+        "choices": [],
+        "created": 0,
+        "id": "chatcmpl_kit_1",
+        "model": "claude-sonnet-4-5",
+        "object": "chat.completion.chunk",
+        "usage": {
+          "prompt_tokens": 17,
+          "completion_tokens": 83,
+          "prompt_tokens_details": {
+            "cached_tokens": 2048,
+            "cache_write_tokens": 1024
+          }
+        }
+      },
+      "[DONE]"
+    ]
+  },
+  "expect": {
+    "text": "Reading the notes.",
+    "calls": [
+      {
+        "tool": "read_file",
+        "input": {
+          "path": "notes.txt"
+        }
+      }
+    ],
+    "parts": [
+      "Reading ",
+      "the notes."
+    ],
+    "tokens": {
+      "input": 17,
+      "output": 83,
+      "cache_read": 2048,
+      "cache_write": 1024
+    },
+    "model": "claude-sonnet-4-5",
+    "context_tokens": 3172,
+    "continuation": true
+  },
+  "entry": {
+    "cache_counters": "beside-input"
+  }
+}

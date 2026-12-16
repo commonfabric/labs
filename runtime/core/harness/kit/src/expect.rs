@@ -7,7 +7,7 @@
 //! the raw body is there for what the format-neutral view leaves out, and
 //! holds for one format only.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -904,20 +904,7 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
         }
     }
     if let Some(wanted) = wanted.overlaps {
-        let mut spans: Vec<(Duration, Duration)> = endpoint
-            .received
-            .iter()
-            .filter(|request| request.method == "POST" && request.target == "/calls")
-            .map(|request| {
-                // The work on a call ends when its response leaves, or when
-                // its caller has gone.
-                let ends = [request.left, request.closed, request.dropped];
-                let ended = ends.into_iter().flatten().min();
-                (request.arrived, ended.unwrap_or(Duration::MAX))
-            })
-            .collect();
-        spans.sort();
-        let found = spans.windows(2).any(|pair| pair[1].0 < pair[0].1);
+        let found = endpoint.received.iter().any(|request| request.overlapped);
         if found != wanted {
             failures.push(format!(
                 "whether two calls of the endpoint `{name}` overlapped is {found}, not {wanted}"

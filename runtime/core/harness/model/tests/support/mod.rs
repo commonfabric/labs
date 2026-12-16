@@ -522,29 +522,8 @@ impl Tap for Kept {
     }
 }
 
-/// A token in the form of a JWT whose claims name `account`. It is made up
-/// and signed by nobody.
-pub fn token(account: &str, mark: &str) -> String {
-    use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-    let claims = json!({
-        "https://api.openai.com/auth": { "chatgpt_account_id": account },
-        "mark": mark,
-    });
-    format!(
-        "{}.{}.made-up-signature-{mark}",
-        URL_SAFE_NO_PAD.encode("{\"alg\":\"none\"}"),
-        URL_SAFE_NO_PAD.encode(claims.to_string())
-    )
-}
-
-/// The body of a token response of a sign-in service.
 pub fn tokens(account: &str, mark: &str, expires_in: u64) -> Value {
-    json!({
-        "access_token": token(account, &format!("access-{mark}")),
-        "refresh_token": format!("made-up-refresh-{mark}"),
-        "id_token": token(account, &format!("identity-{mark}")),
-        "expires_in": expires_in,
-    })
+    harness_kit::sign_in::tokens(account, mark, expires_in)
 }
 
 /// The fields of a form body.
