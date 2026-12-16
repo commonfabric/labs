@@ -35,6 +35,7 @@
     "./runtime/deno-web-test",
     "./runtime/fuse",
     "./runtime/generated-patterns",
+    "./runtime/harness-console",
     "./runtime/html",
     "./runtime/integration",
     "./runtime/lib-shell",

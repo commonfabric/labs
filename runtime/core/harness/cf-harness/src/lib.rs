@@ -19,6 +19,7 @@ compile_error!("the feature `faults` is for builds with debug assertions, and no
 pub mod commands;
 pub mod configuration;
 pub mod connection;
+mod console;
 pub mod describe;
 pub mod export;
 #[cfg(feature = "faults")]

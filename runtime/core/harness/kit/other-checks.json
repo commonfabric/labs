@@ -35,6 +35,16 @@
     "package": "H.3"
   },
   {
+    "id": "RUN-6",
+    "check": "Message framing, request identifiers and unsupported methods in `tests/protocol.rs` and `tests/console.rs` of `harness-binary`, and T-RUN-10 in `runtime/harness-console`",
+    "package": "H.14"
+  },
+  {
+    "id": "RUN-12",
+    "check": "Entry secrets and session visibility in `tests/protocol.rs` and `tests/console.rs` of `harness-binary`, and T-RUN-10 in `runtime/harness-console`",
+    "package": "H.14"
+  },
+  {
     "id": "RUN-17",
     "check": "T-RUN-8, validation of every message and file against the committed schemas",
     "package": "H.5"

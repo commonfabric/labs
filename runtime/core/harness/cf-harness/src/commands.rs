@@ -25,9 +25,10 @@ usage: cf-harness COMMAND [--home DIRECTORY] [OPTION...]
       session. A PROMPT of `-` is read from standard input.
   run --session SESSION [--json] [PROMPT]
       Resumes the session's run, or starts its next turn.
-  serve [--socket PATH | --stdio]
+  serve [--socket PATH] [--console] | serve --stdio
       Serves the control protocol on a Unix socket, `serve.sock` of the home
-      where none is named, or on standard input and output.
+      where none is named, or on standard input and output. With
+      --console, prints the loopback URL of the console on standard error.
   export --session SESSION --to DIRECTORY
       Writes a session's records as files.
   auth login GATEWAY [--owner OWNER] [--device]
@@ -235,7 +236,7 @@ fn command(mut given: Vec<String>) -> Result<u8, End> {
         }
         "serve" => {
             let values = with_faults(&["--socket"]);
-            serve(Arguments::read(given, &values, &["--stdio"])?)
+            serve(Arguments::read(given, &values, &["--stdio", "--console"])?)
         }
         "export" => export(Arguments::read(given, &["--session", "--to"], &[])?),
         "auth" => auth(Arguments::read(given, &["--owner"], &["--device"])?),
@@ -350,16 +351,22 @@ async fn asked_to_end() {
 fn serve(mut arguments: Arguments) -> Result<u8, End> {
     let injected = arguments.injected()?;
     let stdio = arguments.flag("--stdio");
+    let console = arguments.flag("--console");
     let stated = arguments.value("--socket")?.map(PathBuf::from);
-    if arguments.single("option")?.is_some() || (stdio && stated.is_some()) {
+    if arguments.single("option")?.is_some() || (stdio && (stated.is_some() || console)) {
         return Err(End::Arguments(
-            "The command takes one of `--socket PATH` and `--stdio`.".into(),
+            "Use `serve [--socket PATH] [--console]` or `serve --stdio`.".into(),
         ));
     }
     let home = Home::open(arguments.home)?;
     let configuration = home.configuration()?;
     let runtime = runtime()?;
     let ended = runtime.block_on(async {
+        let listener = if console {
+            Some(crate::console::bind().await?)
+        } else {
+            None
+        };
         let service = Service::open(&home, &configuration, &injected)?;
         // The runs of the last process are resumed while connections are
         // served. A request that names one of their sessions waits for it.
@@ -399,12 +406,24 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
                 }
             };
             eprintln!("cf-harness: listening on {}", path.display());
+            let pages = async {
+                let Some(listener) = listener else {
+                    return std::future::pending().await;
+                };
+                let access = Access {
+                    admission: socket.console_admission(),
+                    #[cfg(feature = "faults")]
+                    faults: injected,
+                };
+                crate::console::serve(listener, service.clone(), access).await
+            };
             let served = socket.serve(
                 service.clone(),
                 #[cfg(feature = "faults")]
                 injected,
             );
             tokio::select! {
+                () = pages => Ok(()),
                 () = served => Ok(()),
                 () = asked_to_end() => Ok(()),
                 reason = service.failure() => Err(reason),

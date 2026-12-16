@@ -1,5 +1,5 @@
 //! One connection of the control protocol: requests in, and responses,
-//! events, and notices out, one JSON object on each line (RUN-6 to RUN-12).
+//! events, and notices out, one JSON object per line or WebSocket message (RUN-6 to RUN-12).
 //!
 //! What a connection can make the process hold is bounded:
 //!
@@ -59,7 +59,7 @@ pub const FOLLOWS: usize = 64;
 pub const QUEUED_BYTES: usize = 4 * 1024 * 1024;
 
 /// How long a connection that has to present the secret may take to do it.
-const FIRST_LINE_WAIT: Duration = Duration::from_secs(10);
+pub(crate) const FIRST_LINE_WAIT: Duration = Duration::from_secs(10);
 
 /// What a message in the queue counts for beside its bytes.
 const MESSAGE_COST: usize = 256;
@@ -156,8 +156,7 @@ impl Outbound {
     }
 
     fn put(&self, message: &Message, room: OwnedSemaphorePermit) -> Result<(), Gone> {
-        let mut line = serde_json::to_vec(message).map_err(|_| Gone)?;
-        line.push(b'\n');
+        let line = serde_json::to_vec(message).map_err(|_| Gone)?;
         self.queue.send((line, room)).map_err(|_| Gone)
     }
 
@@ -196,12 +195,12 @@ impl Outbound {
 }
 
 async fn write(
-    mut writer: impl AsyncWrite + Unpin,
+    mut writer: impl Output,
     mut queue: mpsc::UnboundedReceiver<(Vec<u8>, OwnedSemaphorePermit)>,
     room: Arc<Semaphore>,
 ) {
     while let Some((line, held)) = queue.recv().await {
-        if writer.write_all(&line).await.is_err() || writer.flush().await.is_err() {
+        if !writer.send(line).await {
             break;
         }
         drop(held);
@@ -209,11 +208,10 @@ async fn write(
     // Whoever waits for room in the queue of a connection that has ended
     // stops waiting.
     room.close();
-    let _ = writer.shutdown().await;
 }
 
 /// What became of a wait for the next line.
-enum Line {
+pub(crate) enum Line {
     /// A line, without its end.
     Read(Vec<u8>),
     /// The input has ended.
@@ -582,13 +580,49 @@ fn acts_on(call: &Call) -> Option<&SessionId> {
 pub async fn serve(
     service: Arc<Service>,
     reader: impl AsyncRead + Unpin,
-    writer: impl AsyncWrite + Unpin + Send + 'static,
+    mut writer: impl AsyncWrite + Unpin,
     access: Access,
 ) {
-    let mut reader = BufReader::new(reader);
+    exchange(service, access, BufReader::new(reader), Lines(&mut writer)).await;
+    let _ = writer.shutdown().await;
+}
+
+/// Reads exactly one message under the current bound.
+pub(crate) trait Input {
+    async fn read(&mut self, bound: usize) -> std::io::Result<Line>;
+}
+
+impl<R: AsyncRead + Unpin> Input for BufReader<R> {
+    async fn read(&mut self, bound: usize) -> std::io::Result<Line> {
+        line(self, bound).await
+    }
+}
+
+/// Writes a single JSON object, returning false when the peer has gone.
+pub(crate) trait Output {
+    async fn send(&mut self, bytes: Vec<u8>) -> bool;
+}
+
+struct Lines<W>(W);
+
+impl<W: AsyncWrite + Unpin> Output for Lines<W> {
+    async fn send(&mut self, mut bytes: Vec<u8>) -> bool {
+        bytes.push(b'\n');
+        self.0.write_all(&bytes).await.is_ok() && self.0.flush().await.is_ok()
+    }
+}
+
+/// Drives both transports with the same admission, ordering, and queue bounds.
+/// Each read returns one complete JSON message, including any interior whitespace.
+pub(crate) async fn exchange(
+    service: Arc<Service>,
+    access: Access,
+    mut read: impl Input,
+    writer: impl Output,
+) {
     let (queue, queued) = mpsc::unbounded_channel();
     let room = Arc::new(Semaphore::new(QUEUED_BYTES));
-    let writing = tokio::spawn(write(writer, queued, room.clone()));
+    let writing = write(writer, queued, room.clone());
     let first_is_connect = matches!(access.admission, Admission::Secret(_));
     let connection = Arc::new(Connection {
         service,
@@ -598,23 +632,25 @@ pub async fn serve(
         sees: Mutex::new(HashSet::new()),
     });
 
-    if !first_is_connect || admitted(&connection, &mut reader).await {
-        requests(&connection, &mut reader).await;
-    }
+    let reading = async move {
+        if !first_is_connect || admitted(&connection, &mut read).await {
+            requests(&connection, &mut read).await;
+        }
 
-    // The last holder of the queue is dropped here, so the writer ends when
-    // it has written what is in the queue.
-    drop(connection);
-    let _ = writing.await;
+        // The last holder of the queue is dropped here, so the writer ends when
+        // it has written what is in the queue.
+        drop(connection);
+    };
+    tokio::join!(reading, writing);
 }
 
 /// Reads the first request of a connection that has to present the secret.
 /// A connection whose first line is anything but a `connect` request is
 /// closed with no response, and one that presents another secret is closed
 /// after its refusal (RUN-7, RUN-12).
-async fn admitted(connection: &Arc<Connection>, reader: &mut (impl AsyncBufRead + Unpin)) -> bool {
+async fn admitted(connection: &Arc<Connection>, read: &mut impl Input) -> bool {
     let Ok(Ok(Line::Read(first))) =
-        tokio::time::timeout(FIRST_LINE_WAIT, line(reader, FIRST_LINE_BYTES)).await
+        tokio::time::timeout(FIRST_LINE_WAIT, read.read(FIRST_LINE_BYTES)).await
     else {
         return false;
     };
@@ -630,7 +666,7 @@ async fn admitted(connection: &Arc<Connection>, reader: &mut (impl AsyncBufRead 
     admitted
 }
 
-async fn requests(connection: &Arc<Connection>, reader: &mut (impl AsyncBufRead + Unpin)) {
+async fn requests(connection: &Arc<Connection>, read: &mut impl Input) {
     let out = &connection.outbound;
     let handled = Arc::new(Semaphore::new(REQUESTS));
     let mut follows: HashMap<RequestId, Follow> = HashMap::new();
@@ -640,7 +676,7 @@ async fn requests(connection: &Arc<Connection>, reader: &mut (impl AsyncBufRead 
     loop {
         // The writer closes the room when the peer is gone.
         let read = tokio::select! {
-            read = line(reader, LINE_BYTES) => read,
+            read = read.read(LINE_BYTES) => read,
             () = out.queue.closed() => break,
         };
         let line = match read {

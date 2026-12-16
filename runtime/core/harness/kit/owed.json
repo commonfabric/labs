@@ -466,15 +466,6 @@
     "rest": "A job that a pattern asked for and that goes on with no connection (T-RUN-12)."
   },
   {
-    "id": "RUN-6",
-    "package": "H.14",
-    "tests": [
-      "T-RUN-1",
-      "T-RUN-15"
-    ],
-    "rest": "The messages of a page over a WebSocket. `tests/protocol.rs` of `harness-binary` checks the lines of the socket and of standard input and output."
-  },
-  {
     "id": "RUN-9",
     "package": "H.7",
     "tests": [
@@ -489,14 +480,6 @@
     "tests": [
       "T-RUN-6"
     ]
-  },
-  {
-    "id": "RUN-12",
-    "package": "H.14",
-    "tests": [
-      "T-AGENT-19"
-    ],
-    "rest": "The console's WebSocket. `tests/protocol.rs` of `harness-binary` checks the socket, its secrets, and what a connection sees (T-RUN-11)."
   },
   {
     "id": "RUN-13",

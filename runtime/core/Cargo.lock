@@ -782,6 +782,7 @@ version = "0.0.0"
 dependencies = [
  "base64",
  "commonfabric-core-kernel",
+ "futures-util",
  "getrandom 0.4.4",
  "harness-external-tools",
  "harness-kit",
@@ -789,12 +790,16 @@ dependencies = [
  "harness-model",
  "harness-records",
  "harness-store",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "rusqlite",
  "rustix",
  "serde",
  "serde_json",
  "serde_path_to_error",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
