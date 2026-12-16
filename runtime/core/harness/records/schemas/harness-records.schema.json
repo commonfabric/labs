@@ -2938,6 +2938,19 @@
             "parent"
           ],
           "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "description": "The worker admitted this named request input (EFFECT-62).",
+          "properties": {
+            "request": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "request"
+          ],
+          "type": "object"
         }
       ]
     },

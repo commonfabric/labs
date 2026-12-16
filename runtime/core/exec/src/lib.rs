@@ -12,6 +12,7 @@ pub mod demand;
 pub mod eval;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod instances;
+pub mod issues;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
 pub mod kept;
 #[cfg(any(feature = "server", not(target_arch = "wasm32")))]

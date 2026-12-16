@@ -67,6 +67,13 @@ record! {
 impl QueryDef {
     /// Collects room reads through operators, computed arguments and nested queries.
     pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
+        self.dependencies(plan).0
+    }
+
+    pub fn dependencies(
+        &self,
+        plan: &ExecutablePlan,
+    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
         let mut fields = PlanKeys::new();
         let mut pending = vec![self];
         let mut seen_queries = PlanKeys::new();
@@ -190,7 +197,16 @@ impl QueryDef {
                 }
             }
         }
-        fields
+        (fields, seen)
+    }
+
+    pub fn issues(&self, plan: &ExecutablePlan, rule: RuleId) -> bool {
+        self.dependencies(plan).1.iter().any(|id| {
+            plan.functions.get(id.0 as usize).is_some_and(|f| {
+                f.body
+                    .contains_op(|op| matches!(op,Operation::Issue{rule:r,..} if *r==rule))
+            })
+        })
     }
 
     /// The room snapshot is an input to the client stage only.
@@ -491,6 +507,7 @@ tagged! {
         0 => InstalledBy,
         1 => InstanceOwner,
         2 => Declared { principal: PolicyAtom },
+        3 => Writer { site: SiteId, scope: Scope, output: TypeId, agent: bool, ceiling: Option<PolicyId> },
     }
 }
 
@@ -510,6 +527,53 @@ record! {
 }
 
 impl ExecutablePlan {
+    pub fn issue_key(&self, ty: TypeId) -> bool {
+        let scalar = |ty: TypeId| {
+            matches!(
+                self.types.get(ty.0 as usize),
+                Some(
+                    TypeDef::String
+                        | TypeDef::Number
+                        | TypeDef::Bool
+                        | TypeDef::Principal
+                        | TypeDef::Int
+                        | TypeDef::Enum { .. }
+                        | TypeDef::Reference {
+                            kind: RefKind::RowRef { .. } | RefKind::Instance { .. }
+                        }
+                )
+            )
+        };
+        scalar(ty)
+            || matches!(self.types.get(ty.0 as usize),Some(TypeDef::Record{fields}) if fields.values().all(|f| !f.optional && scalar(f.ty)))
+    }
+
+    pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {
+        let allowed = |s| s == Scope::PerSpace || s == scope;
+        let (presence, functions) = q.dependencies(self);
+        presence.is_empty()
+            && q.inputs.iter().all(|input| match input {
+                ViewInput::Binding { input } => self
+                    .inputs
+                    .get(input)
+                    .is_some_and(|i| i.scope.is_none_or(allowed)),
+                ViewInput::Relation { relation } => self
+                    .relations
+                    .get(relation)
+                    .is_some_and(|r| allowed(r.scope)),
+                _ => true,
+            })
+            && functions.into_iter().all(|id| {
+                self.functions.get(id.0 as usize).is_some_and(|f| {
+                    f.effects
+                        .reads
+                        .relations
+                        .iter()
+                        .all(|r| self.relations.get(r).is_some_and(|r| allowed(r.scope)))
+                })
+            })
+    }
+
     /// Tests the storage and field contracts of a direct text search.
     pub fn can_index_text(&self, relation: RelationId, fields: &[FieldId]) -> bool {
         let def = &self.relations[&relation];

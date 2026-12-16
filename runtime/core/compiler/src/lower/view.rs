@@ -1961,6 +1961,14 @@ impl<'a> Lower<'a, '_> {
             if name != "[UI]"
                 && pipeline.is_none()
                 && collection_output
+                && !self
+                    .graph
+                    .facts
+                    .issue_attributes
+                    .keys()
+                    .any(|(module, start)| {
+                        module == file && (e.span().start..e.span().end).contains(start)
+                    })
                 && base.block.instructions.is_empty()
             {
                 if declared
@@ -2751,6 +2759,15 @@ fn operands(op: &mut Operation, mut visit: impl FnMut(&mut ValueId)) -> Result<(
         | UnionGet { union: value, .. }
         | UnionNew { value, .. }
         | ArrayReverse { array: value } => visit(value),
+        Issue {
+            event, key, owner, ..
+        } => {
+            visit(event);
+            visit(key);
+            if let Some(owner) = owner {
+                visit(owner);
+            }
+        }
         MyRole { viewer, reference } => {
             visit(viewer);
             if let Some(reference) = reference {

@@ -200,3 +200,78 @@ export const App = pattern<{{}}, {{ ok: boolean }}>(() => {{
         );
     }
 }
+
+const TASKS: &str = r#"import { pattern, once, agent, handler, type PerUser, type PatternState } from "@commonfabric/pattern-language";
+interface Task { text:string; ready:boolean; version:number }
+interface State { tasks:Task[]; stamp:PerUser<string> }
+const stamp=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
+export const Tasks=pattern((s:PatternState<State>)=>{
+ const send=stamp(s);
+ return {send, tasks:s.tasks.map(task=>{
+ const saved=once(send,task.ready?{text:task.text}:undefined,task.version);
+ const run=agent<{answer:string}>({prompt:[task.text,"Please summarize"],inputs:{task:task,tasks:s.tasks},key:task.version,progress:true});
+ return {saved:saved.pending, pending:run.pending,answer:run.result?.answer};
+ })};
+});"#;
+
+#[test]
+fn t_lang_30() {
+    let compiled = accepted(TASKS);
+    let plan = decode_plan(&compiled.with_debug()).unwrap().executable;
+    assert_eq!(plan.rules.len(), 2);
+    assert!(plan.rules.values().all(|r| matches!(
+        r.principal,
+        RulePrincipal::Writer {
+            scope: Scope::PerSpace,
+            ..
+        }
+    )));
+    assert_eq!(plan.effects.len(), 1);
+    assert!(!plan.effects.values().next().unwrap().repeatable);
+    for bad in [
+        "once(send,{text:task.text},s.tasks)",
+        "once(task.text,{text:task.text})",
+        "once(send,{text:s.stamp})",
+    ] {
+        let source = TASKS.replace(
+            "once(send,task.ready?{text:task.text}:undefined,task.version)",
+            bad,
+        );
+        assert!(
+            !matches!(
+                compile(&source),
+                CompileResponse::Analyzed {
+                    executable: Some(_),
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    // The verifier checks the link even if the plan did not come from
+    // this compiler. A writer rule cannot be redirected to another sink.
+    let mut redirected = plan.clone();
+    redirected.effects.values_mut().next().unwrap().sink = "other".into();
+    assert!(commonfabric_core_verify::verify_plan(&redirected).is_err());
+    let mut missing = plan.clone();
+    let rule = *missing.rules.keys().next().unwrap();
+    missing.relations.remove(&RelationId(rule.0));
+    assert!(commonfabric_core_verify::verify_plan(&missing).is_err());
+    let mut unbudgeted = plan.clone();
+    unbudgeted.rules.get_mut(&rule).unwrap().budget.effects = 0;
+    assert!(commonfabric_core_verify::verify_plan(&unbudgeted).is_err());
+    let bounded = accepted(&TASKS.replace("progress:true", "progress:true,ceiling:[]"));
+    let bounded = decode_executable(&bounded.plan_bytes).unwrap();
+    assert!(bounded.rules.values().any(|r| matches!(
+        r.principal,
+        RulePrincipal::Writer {
+            ceiling: Some(_),
+            ..
+        }
+    )));
+    let scoped = TASKS.replace(
+        "once(send,task.ready?{text:task.text}:undefined,task.version)",
+        "once<PerUser<boolean>>(send,{text:s.stamp})",
+    );
+    accepted(&scoped.replace("agent<{answer:string}>", "agent<PerUser<{answer:string}>>"));
+}

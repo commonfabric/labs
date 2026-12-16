@@ -1165,6 +1165,15 @@ impl Service {
         self.start_with(grant, params, None).await
     }
 
+    pub(crate) fn request_handle(
+        &self,
+        session: &SessionId,
+        name: &str,
+        referent: harness_records::Referent,
+    ) -> Result<harness_records::Handle, StoreError> {
+        self.harness.request_handle(session, name, referent)
+    }
+
     pub(crate) async fn start_with(
         self: &Arc<Self>,
         grant: &Grant,

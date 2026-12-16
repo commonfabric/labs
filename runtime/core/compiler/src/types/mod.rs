@@ -27,11 +27,12 @@ pub(crate) mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
+type Attributes = Vec<(String, Option<Ty>)>;
 type Path = (Key, Vec<String>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Field {
     pub ty: Ty,
-    pub attributes: Vec<(String, Option<Ty>)>,
+    pub attributes: Attributes,
     readonly: bool,
     pub(crate) default: bool,
 }
@@ -432,6 +433,7 @@ pub(crate) struct Facts<'a> {
     pub instance_args: Map<(String, u32), Ty>,
     pub instance_sites: Map<(String, u32), String>,
     pub listing_permissions: Set<(String, u32)>,
+    pub issue_attributes: Map<(String, u32), Attributes>,
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
@@ -442,8 +444,8 @@ pub(crate) struct Facts<'a> {
 
 struct Checker<'a, 'b> {
     facts: Facts<'a>,
-    attributes: Vec<(String, Option<Ty>)>,
-    alias_attributes: Map<Key, Vec<(String, Option<Ty>)>>,
+    attributes: Attributes,
+    alias_attributes: Map<Key, Attributes>,
     file: String,
     sources: &'b Map<&'a str, Source<'a>>,
     exports: &'b Map<String, Exports>,

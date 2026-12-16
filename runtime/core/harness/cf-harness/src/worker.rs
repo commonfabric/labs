@@ -38,6 +38,8 @@ pub struct Queue {
     fabric: Settings,
     profile: ProfileName,
     surface: String,
+    #[serde(default)]
+    home: bool,
     #[serde(default = "default_lease")]
     lease_ms: u64,
     #[serde(default = "default_progress")]
@@ -85,6 +87,90 @@ struct Request {
     ours: bool,
     until: u64,
     progress: bool,
+    task: Option<Task>,
+}
+
+#[derive(Clone)]
+struct Task {
+    parts: Vec<(String, Label)>,
+    tools: Vec<String>,
+    profile: String,
+    schema: serde_json::Value,
+    ceiling: Label,
+    inputs: serde_json::Value,
+}
+
+/// Decode the stock projection separately from the direct queue protocol.
+/// The history and optional milestone each contribute nested labels.
+fn stock(
+    field: &TypedField,
+    row: &std::collections::BTreeMap<u32, Value>,
+    issuer: &str,
+    signer: &str,
+) -> Option<Request> {
+    let text = |id| {
+        if let Value::Text(s) = row.get(&id)? {
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    let principal = |id, did: &str| matches!(row.get(&id),Some(Value::Opaque(v)) if v==Text::from(did).index_key());
+    let Value::Array(history) = row.get(&1)? else {
+        return None;
+    };
+    let Value::Number(until) = row.get(&4)? else {
+        return None;
+    };
+    let id = text(11)?;
+    client::fixed::<32>(&id).ok()?;
+    let milestone = match row.get(&5) {
+        Some(Value::Record(fields)) if fields.len() == 3 => 3,
+        None => 0,
+        _ => return None,
+    };
+    if !principal(12, issuer)
+        || row.keys().any(|k| *k > 16)
+        || field.labels.len() != 1 + row.len() + 3 * history.len() + milestone
+    {
+        return None;
+    }
+    let label = |id| {
+        field
+            .labels
+            .get(1 + row.range(..id).count() + 3 * history.len() + milestone)
+            .cloned()
+            .map(Label)
+    };
+    let response = label(13)?;
+    let task = if row.contains_key(&10) {
+        let ceiling: Label = serde_json::from_str(&text(10)?).ok()?;
+        if ceiling.0.confidentiality != response.0.confidentiality {
+            return None;
+        }
+        Some(Task {
+            parts: serde_json::from_str(&text(9)?).ok()?,
+            inputs: serde_json::from_str(&text(3)?).ok()?,
+            tools: serde_json::from_str(&text(16)?).ok()?,
+            schema: serde_json::from_str(&text(14)?).ok()?,
+            profile: text(6)?,
+            ceiling,
+        })
+    } else {
+        None
+    };
+    Some(Request {
+        id,
+        prompt: text(8)?,
+        label: label(8)?,
+        response,
+        claims: history.len(),
+        status: text(15)?,
+        ours: principal(0, signer),
+        until: (until * 1000.) as u64,
+        progress: matches!(row.get(&7), Some(Value::Bool(true))),
+        task,
+    })
 }
 
 /// The system pattern projects one record per row. Its field IDs are in
@@ -95,6 +181,9 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
         return None;
     };
     let principal = |id, did: &str| matches!(row.get(&id), Some(Value::Opaque(v)) if v == Text::from(did).index_key());
+    if row.contains_key(&15) {
+        return stock(field, row, issuer, signer);
+    }
     if !principal(6, issuer) {
         return None;
     }
@@ -139,6 +228,7 @@ fn request(field: &TypedField, issuer: &str, signer: &str) -> Option<Request> {
         ours: principal(0, signer),
         until: (until * 1000.0) as u64,
         progress,
+        task: None,
     })
 }
 
@@ -197,10 +287,6 @@ impl Worker {
     /// event's authorship on that field and leaves generated text unvouched.
     fn parts(&self, row: &Request) -> Vec<PromptPart> {
         let subject = self.engine.issuer.to_string();
-        let authored =
-            row.label.0.integrity.iter().any(
-                |a| matches!(a, IntegrityAtom::AuthoredBy { sender, .. } if sender == &subject),
-            ) && self.grant.commands.admit(&self.queue.surface, &subject);
         let mut parts = vec![];
         if row.claims > 1 {
             let mut context = row.response.clone();
@@ -213,31 +299,50 @@ impl Worker {
                 data: None,
             });
         }
-        let evidence = authored.then(|| {
-            PromptEvidence::direct_command(
-                CapturedCommand {
-                    source: "request".into(),
-                    kernel_name: "cf-harness".into(),
-                    surface: self.queue.surface.clone(),
-                    subject,
-                    capture: self.key(row).to_string(),
-                    slot_digest: Digest::of(b"requests.prompt").to_bytes(),
-                    label: row.label.clone(),
+        let direct = [(row.prompt.clone(), row.label.clone())];
+        for (index, (prompt, label)) in row
+            .task
+            .as_ref()
+            .map_or(direct.as_slice(), |task| task.parts.as_slice())
+            .iter()
+            .enumerate()
+        {
+            let authored = label
+                .0
+                .integrity
+                .iter()
+                .any(|a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==&subject))
+                && self.grant.commands.admit(&self.queue.surface, &subject);
+            let evidence = authored.then(|| {
+                PromptEvidence::direct_command(
+                    CapturedCommand {
+                        source: "request".into(),
+                        kernel_name: "cf-harness".into(),
+                        surface: self.queue.surface.clone(),
+                        subject: subject.clone(),
+                        capture: if row.task.is_some() {
+                            format!("{}:{index}", self.key(row))
+                        } else {
+                            self.key(row).to_string()
+                        },
+                        slot_digest: Digest::of(b"requests.prompt").to_bytes(),
+                        label: label.clone(),
+                    },
+                    prompt,
+                )
+            });
+            parts.push(PromptPart {
+                role: if authored {
+                    PromptRole::DirectCommand
+                } else {
+                    PromptRole::Context
                 },
-                &row.prompt,
-            )
-        });
-        parts.push(PromptPart {
-            role: if authored {
-                PromptRole::DirectCommand
-            } else {
-                PromptRole::Context
-            },
-            content: row.prompt.clone().into(),
-            label: (!row.label.is_public()).then(|| row.label.clone()),
-            evidence,
-            data: None,
-        });
+                content: prompt.clone().into(),
+                label: (!label.is_public()).then(|| label.clone()),
+                evidence,
+                data: None,
+            });
+        }
         parts
     }
 
@@ -293,6 +398,48 @@ impl Worker {
 
     /// Waits for capacity before claiming, and rechecks the projection
     /// whenever an update wins the race with admission.
+    async fn bounded(&self, updates: Updates) -> Result<()> {
+        let task = updates.borrow().as_ref().and_then(|r| r.task.clone());
+        let Some(task) = task else {
+            return self.follow(updates).await;
+        };
+        // RULING-PENDING(IDENT-26) Both the queue verbs and provider calls
+        // carry the same narrowed bound on their acts-for sessions.
+        let mut ceiling = self.ceiling.clone();
+        ceiling
+            .0
+            .confidentiality
+            .retain(|c| task.ceiling.0.confidentiality.contains(c));
+        let mut engine = self
+            .queue
+            .fabric
+            .connect(
+                &ceiling,
+                &format!(
+                    "requests:{}:{}:{:?}",
+                    self.engine.target, self.engine.issuer, ceiling
+                ),
+            )
+            .await?;
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        engine.target = self.engine.target.clone();
+        let mut grant = self.grant.clone();
+        grant.inline_profiles = true;
+        Self {
+            permits: self.permits.clone(),
+            engine,
+            plan: self.plan,
+            ceiling,
+            queue: self.queue.clone(),
+            service: self.service.clone(),
+            grant,
+        }
+        .follow(updates)
+        .await
+    }
+
     async fn follow(&self, mut updates: Updates) -> Result<()> {
         let mut permit = None;
         let mut history = 0;
@@ -441,18 +588,135 @@ impl Worker {
         }
     }
 
+    fn choice(&self, row: &Request) -> Result<ProfileChoice> {
+        use harness_records::{LoopTool, ProfileOwed};
+        let Some(task) = &row.task else {
+            return Ok(ProfileChoice::Name(self.queue.profile.clone()));
+        };
+        if !task.profile.is_empty() && task.profile != self.queue.profile.as_str() {
+            return Err("Unavailable request profile".into());
+        }
+        if task
+            .parts
+            .iter()
+            .any(|(_, label)| !can_write(&label.0, &self.ceiling.0))
+        {
+            return Err("Prompt exceeds requested ceiling".into());
+        }
+        let mut profile = self
+            .service
+            .profile(&self.queue.profile)
+            .ok_or("Missing profile")?
+            .clone();
+        profile.ceiling = self.ceiling.clone();
+        if !task.tools.is_empty() {
+            let offered = |name: &str| {
+                profile
+                    .providers
+                    .iter()
+                    .any(|p| p.tools.iter().any(|t| t.as_str() == name))
+                    || profile.loop_tools.iter().any(|t| t.name() == name)
+                    || profile.model.native_tools.iter().any(|t| t == name)
+            };
+            if !task.tools.iter().all(|t| offered(t)) {
+                return Err("Unavailable request tool".into());
+            }
+            for provider in &mut profile.providers {
+                provider
+                    .tools
+                    .retain(|t| task.tools.iter().any(|n| n == t.as_str()))
+            }
+            profile.providers.retain(|p| !p.tools.is_empty());
+            profile
+                .model
+                .native_tools
+                .retain(|t| task.tools.contains(t));
+            profile.loop_tools.retain(|t| {
+                matches!(t, LoopTool::Finish) || task.tools.iter().any(|n| n == t.name())
+            });
+        }
+        profile
+            .loop_tools
+            .retain(|t| !matches!(t, LoopTool::ReportProgress | LoopTool::SubmitResult));
+        profile.loop_tools.push(LoopTool::SubmitResult);
+        if row.progress {
+            profile.loop_tools.push(LoopTool::ReportProgress)
+        }
+        profile
+            .owes
+            .retain(|o| !matches!(o, ProfileOwed::Result { .. }));
+        profile.owes.push(ProfileOwed::Result {
+            schema: task.schema.clone(),
+        });
+        if !task.inputs.is_object() {
+            return Err("Invalid request inputs".into());
+        }
+        Ok(ProfileChoice::Inline(Box::new(profile)))
+    }
+
+    fn inputs(
+        &self,
+        row: &Request,
+    ) -> Result<std::collections::BTreeMap<String, harness_records::Referent>> {
+        let mut inputs = std::collections::BTreeMap::new();
+        let Some(task) = &row.task else {
+            return Ok(inputs);
+        };
+        for (name, value) in task.inputs.as_object().ok_or("Invalid request inputs")? {
+            let kind = if value.get("row").is_some() {
+                "row"
+            } else {
+                "instance"
+            };
+            let id = client::fixed(value[kind].as_str().ok_or("Missing input reference")?)?;
+            let address = client::at(&self.engine.target, client::Entity::Row(id), vec![])?;
+            inputs.insert(
+                name.clone(),
+                harness_records::Referent {
+                    identity: address.to_string(),
+                    kind: kind.into(),
+                    space: address.space().map(str::to_owned),
+                    label: Some(row.response.clone()),
+                    shape: if value.get("collection").is_some() {
+                        format!("collection {name}")
+                    } else {
+                        kind.into()
+                    },
+                },
+            );
+        }
+        Ok(inputs)
+    }
+
     async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
+        let profile = match self.choice(row) {
+            Ok(profile) => profile,
+            Err(_) if row.task.is_some() => return self.record(row, String::new()).await,
+            Err(e) => return Err(e),
+        };
+        let inputs = self.inputs(row)?;
+        let caller = if inputs.is_empty() {
+            None
+        } else {
+            let bindings = inputs
+                .iter()
+                .map(|(n, r)| (n, r.request_digest()))
+                .collect::<std::collections::BTreeMap<_, _>>();
+            Some(harness_records::CallerRecord::try_from(
+                harness_records::RawJson::encode(&bindings)?,
+            )?)
+        };
         let session = self
             .service
             .open_session(
                 &self.grant,
                 SessionOpenParams {
-                    profile: ProfileChoice::Name(self.queue.profile.clone()),
+                    profile,
                     child_profiles: Default::default(),
                     idempotency_key: Some(self.key(row)),
                     credential_owner: None,
                     attribution: None,
-                    caller: None,
+                    caller,
                 },
             )
             .await
@@ -475,12 +739,30 @@ impl Worker {
                 )
             })
         {
+            let mut parts = self.parts(row);
+            if !inputs.is_empty() {
+                let mut handles = std::collections::BTreeMap::new();
+                for (name, referent) in inputs {
+                    let handle = self
+                        .service
+                        .request_handle(&session, &name, referent)
+                        .map_err(|_| "Cannot bind request input")?;
+                    handles.insert(name, handle);
+                }
+                parts.push(PromptPart {
+                    role: PromptRole::Context,
+                    content: serde_json::to_string(&handles)?.into(),
+                    label: Some(row.response.clone()),
+                    evidence: None,
+                    data: None,
+                });
+            }
             self.service
                 .start_with(
                     &self.grant,
                     TurnStartParams {
                         session: session.clone(),
-                        parts: self.parts(row),
+                        parts,
                         idempotency_key: Some(self.key(row)),
                     },
                     Some(lease.clone()),
@@ -495,27 +777,33 @@ impl Worker {
             std::future::pending::<()>().await
         };
         let text = tokio::select! {
-            result = self.result(&session, &mut durable) => result?,
+            result = self.result(&session, &mut durable,row.task.is_some()) => result?,
             () = progress => unreachable!(),
         };
         self.service.close(&session).await.map_err(problem)?;
-        if let Some(result) = text
+        // Empty text is outside every JSON result schema. This distinguishes
+        // a failed typed run from a successful JSON string, including "".
+        if let Some(result) = text.or_else(|| row.task.is_some().then(String::new))
             && !lease.signal.is_canceled()
         {
-            // The engine deduplicates events under the requester. Keep a
-            // replay stable, but never reuse a displaced claimant's receipt.
-            let event =
-                Digest::of(format!("recordResult:{}:{}", self.key(row), row.claims).as_bytes());
-            if !self
-                .verb(
-                    "recordResult",
-                    json!({"requestId": row.id, "result": result}),
-                    event.to_bytes(),
-                )
-                .await?
-            {
-                return Err("The engine refused the request result".into());
-            }
+            self.record(row, result).await?;
+        }
+        Ok(())
+    }
+
+    async fn record(&self, row: &Request, result: String) -> Result<()> {
+        // The engine deduplicates events under the requester. Keep a
+        // replay stable, but never reuse a displaced claimant's receipt.
+        let event = Digest::of(format!("recordResult:{}:{}", self.key(row), row.claims).as_bytes());
+        if !self
+            .verb(
+                "recordResult",
+                json!({"requestId": row.id, "result": result}),
+                event.to_bytes(),
+            )
+            .await?
+        {
+            return Err("The engine refused the request result".into());
         }
         Ok(())
     }
@@ -525,6 +813,7 @@ impl Worker {
         &self,
         session: &SessionId,
         durable: &mut watch::Receiver<u64>,
+        typed: bool,
     ) -> Result<Option<String>> {
         let mut from = 0;
         loop {
@@ -546,8 +835,9 @@ impl Worker {
                             } = ended.report.outcome
                             {
                                 return Ok(match result {
-                                    Some(serde_json::Value::String(text)) => Some(text),
+                                    Some(serde_json::Value::String(text)) if !typed => Some(text),
                                     Some(value) => Some(value.to_string()),
+                                    None if typed => None,
                                     None => message,
                                 });
                             }
@@ -591,7 +881,130 @@ impl Worker {
         }
     }
 
-    async fn watch(&self) -> Result<()> {
+    /// Home carries only a queue locator. Verify the signed deployment's
+    /// stock plan before interpreting prompt labels from the source space.
+    async fn announced(&self, space: String, queue: Id, id: Id) -> Result<()> {
+        let target = Address::new(
+            self.engine.target.authority().clone(),
+            Some(space),
+            Some(client::Entity::Row(queue)),
+            vec![],
+        )?;
+        let mut engine = self
+            .queue
+            .fabric
+            .connect(
+                &self.ceiling,
+                &format!("requests:{target}:{}:{id:?}", self.engine.issuer),
+            )
+            .await?;
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        let plan = engine.client.describe_labeled(&target).await?.plan_hash.0;
+        if engine.client.system_lineage("harness_requests_plan") != Some(plan) {
+            return Err("Unrecognized request queue".into());
+        }
+        engine.target = target;
+        Self {
+            permits: self.permits.clone(),
+            engine,
+            plan,
+            ceiling: self.ceiling.clone(),
+            queue: self.queue.clone(),
+            service: self.service.clone(),
+            grant: self.grant.clone(),
+        }
+        .watch(Some(id))
+        .await
+    }
+
+    async fn home(&self) -> Result<()> {
+        let client = &self.engine.client;
+        let address = client::at(
+            &Address::new(
+                self.engine.target.authority().clone(),
+                Some(self.engine.issuer.to_string()),
+                None,
+                vec![],
+            )?,
+            client::Entity::Root,
+            vec!["agentNotices".into()],
+        )?;
+        let mut stream = client
+            .follow_handle(
+                &address,
+                Read {
+                    count: Some(client.limits.window),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        // Home projects a single array. Reconcile by request, keeping
+        // existing followers alive when another notice arrives or settles.
+        let mut watching = HashMap::new();
+        let mut active = FuturesUnordered::new();
+        loop {
+            let delivery = tokio::select! {
+                Some(result) = active.next(), if !active.is_empty() => {
+                    if let Ok(outcome) = result { outcome?; }
+                    continue;
+                },
+                delivery = stream.next() => delivery?,
+            };
+            for edit in delivery.changes.into_values().flatten() {
+                let rows = match edit {
+                    TypedEdit::Remove(_) => vec![],
+                    TypedEdit::Update(update) if update.support.is_none() => {
+                        let Some(Value::Array(rows)) = update
+                            .fields
+                            .into_iter()
+                            .find(|field| field.field_name.as_deref() == Some("agentNotices"))
+                            .and_then(|field| field.value)
+                        else {
+                            continue;
+                        };
+                        rows
+                    }
+                    _ => continue,
+                };
+                let mut seen = HashSet::new();
+                for value in rows.into_iter().flatten() {
+                    let Value::Record(record) = value else {
+                        continue;
+                    };
+                    let (Some(Value::Text(queue)), Some(Value::Text(id)), Some(Value::Text(space))) =
+                        (record.get(&0), record.get(&1), record.get(&2))
+                    else {
+                        continue;
+                    };
+                    let (Ok(queue), Ok(id)) = (client::fixed(queue), client::fixed(id)) else {
+                        continue;
+                    };
+                    let key = (space.clone(), queue, id);
+                    seen.insert(key.clone());
+                    watching.entry(key).or_insert_with(|| {
+                        let (future, stop) = futures_util::future::abortable(self.announced(
+                            space.clone(),
+                            queue,
+                            id,
+                        ));
+                        active.push(future);
+                        stop
+                    });
+                }
+                watching.retain(|key, stop| {
+                    if seen.contains(key) {
+                        return true;
+                    }
+                    stop.abort();
+                    false
+                });
+            }
+        }
+    }
+
+    async fn watch(&self, only: Option<Id>) -> Result<()> {
         let address = self.address("requests")?;
         let client = &self.engine.client;
         let count = client.limits.window;
@@ -641,7 +1054,9 @@ impl Worker {
                     TypedEdit::Remove(id) => {
                         rows.remove(&id);
                     }
-                    TypedEdit::Update(update) if update.support.is_none() => {
+                    TypedEdit::Update(update)
+                        if update.support.is_none() && only.is_none_or(|id| update.id == id) =>
+                    {
                         let Some(row) = update
                             .fields
                             .iter()
@@ -661,7 +1076,7 @@ impl Worker {
                         let id = update.id;
                         if let Some(rx) = rows.update(id, row, in_flight) {
                             followers.push(async move {
-                                if let Err(error) = self.follow(rx).await {
+                                if let Err(error) = self.bounded(rx).await {
                                     eprintln!("cf-harness: request failed: {error}");
                                 }
                                 id
@@ -716,17 +1131,31 @@ async fn supervise(
     loop {
         let started = tokio::time::Instant::now();
         let attempt = async {
-            let mut engine = queue.fabric.connect(&ceiling, &journal).await?;
+            let discovery = if queue.home {
+                Label(commonfabric_core_kernel::Label {
+                    confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                        identity.1.clone(),
+                    )]],
+                    ..Default::default()
+                })
+            } else {
+                ceiling.clone()
+            };
+            let mut engine = queue.fabric.connect(&discovery, &journal).await?;
             if engine.target.to_string() != identity.0 || engine.issuer.as_str() != identity.1 {
                 return Err("Request delegation changed person".into());
             }
-            let plan = engine
-                .client
-                .describe_labeled(&engine.target)
-                .await?
-                .plan_hash
-                .0;
-            Worker {
+            let plan = if queue.home {
+                [0; 32]
+            } else {
+                engine
+                    .client
+                    .describe_labeled(&engine.target)
+                    .await?
+                    .plan_hash
+                    .0
+            };
+            let worker = Worker {
                 permits: permits.clone(),
                 plan,
                 ceiling: ceiling.clone(),
@@ -734,9 +1163,12 @@ async fn supervise(
                 service: service.clone(),
                 queue: queue.clone(),
                 grant: grant.clone(),
+            };
+            if queue.home {
+                worker.home().await
+            } else {
+                worker.watch(None).await
             }
-            .watch()
-            .await
         };
         if let Err(error) = attempt.await {
             if started.elapsed() >= Duration::from_secs(60) {
@@ -816,6 +1248,7 @@ mod tests {
             ours: true,
             until: client::now() + 30_000,
             progress: false,
+            task: None,
         }
     }
 

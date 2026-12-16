@@ -55,3 +55,10 @@ rusqlite = { version = "0.32.1", features = ["bundled"] }
 commonfabric-core-address = { path = "../../address" }
 commonfabric-core-protocol = { path = "../../protocol" }
 tungstenite = "0.29"
+# Real signed directory and compiler for the stock worker test.
+commonfabric-core-abi = { path = "../../abi" }
+commonfabric-core-compiler = { path = "../../compiler" }
+commonfabric-core-exec = { path = "../../exec" }
+commonfabric-core-server = { path = "../../server" }
+commonfabric-core-store = { path = "../../store" }
+tempfile = "3"

@@ -274,7 +274,6 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
         let actor = peer.session.principal;
-        let name = did(&actor.0);
         let Some(plan) = self.instance_plan(peer, instance, None) else {
             return Ok(self);
         };
@@ -303,6 +302,19 @@ impl Live {
             )?;
             settings.configure(&mut self.core);
         }
+        self.prepare_actor(actor, instance, &plan, settings)
+    }
+
+    /// Internal events also need the principal-dependent policy classes
+    /// when no viewer has opened the destination instance.
+    fn prepare_actor(
+        mut self,
+        actor: commonfabric_core_store::events::PrincipalId,
+        instance: [u8; 32],
+        plan: &InstancePlan,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let name = did(&actor.0);
         if plan.plan.policies.is_empty() {
             return Ok(self);
         }
@@ -1205,6 +1217,7 @@ impl Execution<'_> {
             }
         }
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {
             let value = labels
                 .intern(ui::portable(reads::resolved_class(&store, id)?)?)

@@ -101,6 +101,43 @@ impl Handles {
     }
 }
 
+impl crate::Harness {
+    /// Mint only inputs recorded at session admission. Restarting the same
+    /// request recovers the same handles from the session store.
+    pub fn request_handle(
+        &self,
+        session: &SessionId,
+        name: &str,
+        referent: Referent,
+    ) -> Result<Handle, StoreError> {
+        let store = &self.shared.setup.store;
+        let invalid = || StoreError::Failed("Unbound request input".into());
+        let stored = store.session(session)?.ok_or_else(invalid)?;
+        let inputs = stored
+            .snapshot
+            .caller
+            .as_ref()
+            .and_then(|r| {
+                serde_json::from_str::<HashMap<String, harness_records::Digest>>(r.text()).ok()
+            })
+            .ok_or_else(invalid)?;
+        if !stored
+            .snapshot
+            .idempotency_key
+            .as_ref()
+            .is_some_and(|k| k.as_str().starts_with("cf-request:"))
+            || inputs.get(name) != Some(&referent.request_digest())
+        {
+            return Err(invalid());
+        }
+        Handles::new(store.clone(), session.clone(), stored.salt).mint(
+            referent,
+            HandleSource::Request(name.into()),
+            None,
+        )
+    }
+}
+
 /// A model view with a handle at each referent.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Substituted {

@@ -27,6 +27,12 @@ use super::trigger::{Changes, check_flow};
 /// A resolved subscription from the installed rule and its query dependencies.
 #[derive(Clone)]
 pub enum Trigger {
+    /// VIEW-90 binds every handoff to the commit that triggered it.
+    Writer {
+        space: SpaceId,
+        relation: RelationKey,
+        keys: RangeInclusive<RowId>,
+    },
     Writes {
         space: SpaceId,
         relation: RelationKey,
@@ -323,7 +329,8 @@ impl<'a> Engine<'a> {
                         && r.id == h.rule
                         && r.plan == h.plan
                         && r.target == h.target
-                        && r.principal == h.principal
+                        && (matches!(r.trigger, Trigger::Writer { .. })
+                            || r.principal == h.principal)
                 })
                 .ok_or(Error::Format("Unresolved pending rule"))?
                 .clone();
@@ -431,7 +438,7 @@ impl<'a> Engine<'a> {
                 if charge.is_none() {
                     return refuse(ReasonClass::Budget);
                 }
-                if !host.access(r, r.principal, &labels, now)
+                if !host.access(r, event.principal, &labels, now)
                     || !host.access(r, r.installer, &labels, now)
                 {
                     return refuse(ReasonClass::Policy);
@@ -457,7 +464,7 @@ impl<'a> Engine<'a> {
             }
             changes
                 .borrow_mut()
-                .observe(&self.rules, &labels, view, overlay)
+                .observe(&self.rules, &labels, view, overlay, event.principal)
                 .map_err(|err| {
                     *trigger_error.borrow_mut() = Some(err);
                     RefusalReason::class(ReasonClass::Policy)
@@ -577,7 +584,9 @@ impl<'a> Engine<'a> {
         }
         for r in self.rules.iter().filter(|r| r.destination == id) {
             match r.trigger {
-                Trigger::Writes { space, .. } if space != id => schedule.watched_spaces.push(space),
+                Trigger::Writes { space, .. } | Trigger::Writer { space, .. } if space != id => {
+                    schedule.watched_spaces.push(space)
+                }
                 Trigger::Schedule { .. } | Trigger::Freshness { .. } => {
                     let due_ms = match r.trigger {
                         Trigger::Schedule { due_ms } if due_ms > now_ms => due_ms,

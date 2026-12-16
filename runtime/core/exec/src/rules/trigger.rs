@@ -115,13 +115,27 @@ impl Changes<'_> {
         labels: &LabelStore,
         view: &OverlayView<'_>,
         overlay: &EventOverlay,
+        writer: [u8; 32],
     ) -> Result<()> {
-        for rule in rules {
-            let Trigger::Writes {
+        for declared in rules {
+            let mut resolved;
+            let rule = if matches!(declared.trigger, Trigger::Writer { .. }) {
+                resolved = declared.clone();
+                resolved.principal = writer;
+                &resolved
+            } else {
+                declared
+            };
+            let (Trigger::Writes {
                 space,
                 relation,
                 ref keys,
-            } = rule.trigger
+            }
+            | Trigger::Writer {
+                space,
+                relation,
+                ref keys,
+            }) = rule.trigger
             else {
                 continue;
             };
@@ -184,6 +198,7 @@ impl Changes<'_> {
             h.ticket.source == self.source
                 && h.destination == rule.destination
                 && h.rule == rule.id
+                && h.principal == rule.principal
                 && h.key == key
                 && self.parent.is_none_or(|parent| h.ticket != parent.ticket)
         };

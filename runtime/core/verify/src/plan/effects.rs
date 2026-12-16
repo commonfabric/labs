@@ -128,13 +128,104 @@ impl Schema<'_> {
                 FunctionSignature,
             )?;
         }
-        for rule in self.plan.rules.values() {
+        for (&id, rule) in &self.plan.rules {
             let query = self.durable_query(rule.query)?;
             let handler = self.durable_handler(rule.handler)?;
-            require(
-                query.output.row_type == handler.argument_row_type,
-                InvalidRule,
-            )?;
+            if let RulePrincipal::Writer {
+                scope,
+                output,
+                agent,
+                ceiling,
+                ..
+            } = rule.principal
+            {
+                let marker = self.relation(RelationId(id.0))?;
+                require(
+                    rule.mode == RuleMode::LatestState
+                        && rule.trigger == RuleTrigger::Change
+                        && rule.budget.effects > 0
+                        && scope != Scope::PerSession
+                        && marker.scope == scope
+                        && marker.source == RelationSource::Stored
+                        && marker.fields.len() == 12
+                        && marker
+                            .fields
+                            .get(&FieldId(11))
+                            .is_some_and(|f| f.ty.ty == output && f.ty.optional)
+                        && query.issues(self.plan, id)
+                        && self.plan.issue_scope_allows(query, scope),
+                    InvalidRule,
+                )?;
+                for slot in 0..11 {
+                    let field = &marker.fields.get(&FieldId(slot)).ok_or(InvalidRule)?.ty;
+                    let expected = match slot {
+                        3 | 4 | 6 | 8 | 9 => TypeDef::Int,
+                        _ => TypeDef::Bytes,
+                    };
+                    require(
+                        field.optional == (slot >= 9) && self.ty(field.ty)? == &expected,
+                        InvalidRule,
+                    )?;
+                }
+                self.storable(output)?;
+                if let Some(policy) = ceiling {
+                    require(
+                        agent && self.plan.policies.contains_key(&policy),
+                        InvalidRule,
+                    )?;
+                }
+                let TypeDef::Record { fields } = self.ty(output)? else {
+                    return Err(InvalidRule);
+                };
+                require(
+                    fields.len() == if agent { 4 } else { 3 }
+                        && fields
+                            .get(&1)
+                            .is_some_and(|f| !f.optional && self.ty(f.ty) == Ok(&TypeDef::Bool)),
+                    InvalidRule,
+                )?;
+                let error = fields.get(&0).ok_or(InvalidRule)?;
+                let result = fields.get(&if agent { 3 } else { 2 }).ok_or(InvalidRule)?;
+                require(
+                    error.optional && self.ty(error.ty)? == &TypeDef::String && result.optional,
+                    InvalidRule,
+                )?;
+                if agent {
+                    let milestone = fields.get(&2).ok_or(InvalidRule)?;
+                    let TypeDef::Record { fields: detail } = self.ty(milestone.ty)? else {
+                        return Err(InvalidRule);
+                    };
+                    require(milestone.optional && detail.len() == 3, InvalidRule)?;
+                    for (index, ty) in [TypeDef::String, TypeDef::Number, TypeDef::Number]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let part = detail.get(&(index as u32)).ok_or(InvalidRule)?;
+                        require(!part.optional && self.ty(part.ty)? == &ty, InvalidRule)?;
+                    }
+                }
+                if agent {
+                    let effect = self.effect(EffectId(id.0))?;
+                    let body = &self.function(handler.function)?.body;
+                    require(
+                        effect.response == marker.row_type
+                            && !effect.repeatable
+                            && effect.sink == Text::from("harness")
+                            && matches!(body.instructions.as_slice(),[Instruction{operation:Operation::Enqueue{effect,request:ValueId(0)},..}] if effect.0==id.0),
+                        InvalidRule,
+                    )?;
+                } else {
+                    require(
+                        !self.plan.effects.contains_key(&EffectId(id.0)),
+                        InvalidRule,
+                    )?;
+                }
+            } else {
+                require(
+                    query.output.row_type == handler.argument_row_type,
+                    InvalidRule,
+                )?;
+            }
             match &rule.trigger {
                 RuleTrigger::Demand { view } => {
                     self.view(*view)?;

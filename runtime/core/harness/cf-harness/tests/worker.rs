@@ -6,6 +6,8 @@
 
 #[path = "worker/fixture.rs"]
 mod fixture;
+#[path = "worker/stock.rs"]
+mod stock;
 mod support;
 
 use fixture::*;

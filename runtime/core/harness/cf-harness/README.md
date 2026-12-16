@@ -90,6 +90,7 @@ these fields.
 | Field         | Meaning                                                                                                                                                                                                                                         |
 | ------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `fabric`      | The Fabric provider settings. Set `target` to the instance address of `HarnessRequests`, `deployment` to the deployment DID, `identity` to the worker's seed file, `delegation` to the ordered link files and `journal` to a private directory. |
+| `home`        | Set to `true` to follow the issuer's private Home notices. The worker resolves each request against the signed stock queue plan at the same deployment. Defaults to `false` for a direct queue.                                                 |
 | `profile`     | The named profile for this queue. Its ceiling declares the read bound of the acts-for session. Any Fabric provider in the profile or its children uses the same deployment, key and delegation.                                                 |
 | `surface`     | The entry of `surfaces` that may give the requester's command. Only prompt text carrying that person's authorship can be a direct command. Other text is context.                                                                               |
 | `lease_ms`    | The lease to claim and renew, in milliseconds. The default is 30000. The engine clock advances in whole seconds. Choose a duration longer than one second and within the connector's cap.                                                       |
@@ -112,11 +113,12 @@ renaming a profile preserves pending writes.
 
 The worker sends the value of `submit_result` to `recordResult`, or the final
 message for a completed turn without a submitted value. The stock pattern
-exposes `claim`, `renew` and `recordResult`. The worker also accepts the
-fixture's optional progress extension, a trailing boolean field at slot 9 and a
-`reportProgress` verb taking `requestId` and `message`. For a request with that
-flag set it sends the latest `report_progress` message in each interval. A
-refused progress write leaves the run in flight.
+exposes `claim`, `renew`, `reportProgress` and `recordResult`. For a request
+with progress enabled, the worker sends the latest `report_progress` message in
+each interval. A refused progress write leaves the run in flight. The worker
+intersects the profile's read bound with the request's `readCeiling` before
+opening the run and writing to the queue. A structured request supplies the
+schema that `submit_result` must satisfy.
 
 ## Who may give a command
 

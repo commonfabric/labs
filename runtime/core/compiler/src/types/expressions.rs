@@ -387,7 +387,18 @@ impl<'a> Checker<'a, '_> {
                         if fields.is_some() && !matches!(k.as_str(), "[UI]" | "[TITLE]") {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
-                        let actual = self.expr(&p.value, None)?;
+                        let context = match (&*k, p.value.get_inner_expression()) {
+                            ("ceiling", Expression::ArrayExpression(a))
+                                if a.elements.is_empty() =>
+                            {
+                                Some(T::Principal.array())
+                            }
+                            ("tools", Expression::ArrayExpression(a)) if a.elements.is_empty() => {
+                                Some(T::String.array())
+                            }
+                            _ => None,
+                        };
+                        let actual = self.expr(&p.value, context.as_ref())?;
                         Field::new(if actual == T::Text {
                             actual
                         } else {

@@ -705,9 +705,14 @@ impl Shared {
                 live.deliver(&self.policy, &self.effects, &self.stop, &mut deadline)
             })?;
         }
+        let notices = match turn.slot.live.as_ref() {
+            Some(live) => live.notices()?,
+            None => vec![],
+        };
+        let source = turn.id;
         // Keep one wake-up per space, including while its writer is parked.
         // A completed request must not keep either a timer or the writer alive.
-        let id = turn.id;
+        let id = source;
         let mut timers = self.worker_timers.lock().expect("worker timers");
         if let Some(previous) = timers.remove(&id) {
             previous.abort();
@@ -729,6 +734,30 @@ impl Shared {
                 shared.deliver(turn);
             });
             timers.insert(id, timer.abort_handle());
+        }
+        drop(timers);
+        drop(turn);
+        for notice in notices {
+            let home = notice.requester;
+            let mut destination = tokio::runtime::Handle::current().block_on(self.turn(home));
+            destination.slot.wake(self, home)?;
+            let mut delivered = true;
+            if destination.slot.home(home) && destination.slot.live.is_some() {
+                destination
+                    .slot
+                    .update(|live| live.announce(&notice, &mut delivered, &self.policy))?;
+            }
+            drop(destination);
+            if !delivered {
+                continue;
+            }
+            let mut origin = tokio::runtime::Handle::current().block_on(self.turn(source));
+            origin.slot.wake(self, source)?;
+            if origin.slot.live.is_some() {
+                origin
+                    .slot
+                    .update(|live| live.acknowledge_notice(&notice, &self.policy))?;
+            }
         }
         Ok(())
     }
@@ -1159,8 +1188,14 @@ impl Shared {
                     });
                     peer.ids.lock().unwrap().delivery(id, &first);
                     let bytes = with_generation(first.encode()?, live.generation)?;
+                    let issues = demand
+                        .application
+                        .as_ref()
+                        .filter(|_| branch.is_none())
+                        .and_then(|read| read.user_issues(live, peer));
+                    let mut activation = None;
                     if !options.once {
-                        let activation = demand
+                        activation = demand
                             .application
                             .as_ref()
                             .filter(|_| branch.is_none() && !self.effects.specs().is_empty())
@@ -1178,12 +1213,32 @@ impl Shared {
                             })
                             .demands
                             .insert(m.sub_id, demand);
-                        if let Some(activation) = activation {
-                            peer.send(bytes);
-                            return slot.update(|live| {
-                                live.activate(peer, m.sub_id, activation, &self.policy)
-                            });
-                        }
+                    }
+                    if let Some((instance, installed, view)) = issues {
+                        peer.send(bytes);
+                        return slot.update(|live| {
+                            let (mut live, changed) = live.fire_issues(
+                                peer,
+                                instance,
+                                &installed,
+                                Some(view),
+                                &self.policy,
+                            )?;
+                            if changed {
+                                live.publish_response(instance)?;
+                            }
+                            if let Some(calls) = activation {
+                                live.activate(peer, m.sub_id, calls, &self.policy)
+                            } else {
+                                Ok(live)
+                            }
+                        });
+                    }
+                    if let Some(activation) = activation {
+                        peer.send(bytes);
+                        return slot.update(|live| {
+                            live.activate(peer, m.sub_id, activation, &self.policy)
+                        });
                     }
                     Some(bytes)
                 } else {

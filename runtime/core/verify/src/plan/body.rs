@@ -416,7 +416,8 @@ impl<'p> Body<'_, 'p> {
     ) -> Check<Provenance> {
         if matches!(
             operation,
-            Operation::Embedding { .. }
+            Operation::Issue { .. }
+                | Operation::Embedding { .. }
                 | Operation::ReasonOf { .. }
                 | Operation::PrincipalOf { .. }
                 | Operation::Library {

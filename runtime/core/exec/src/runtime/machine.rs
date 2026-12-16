@@ -343,7 +343,7 @@ pub(crate) fn execute(
     let (ingress, branch, legacy_reasons) = match origin {
         #[cfg(not(target_arch = "wasm32"))]
         ExecutionOrigin::Editor(_) | ExecutionOrigin::Setter(_) => (0, None, false),
-        ExecutionOrigin::Event(ingress, _) => (ingress, None, false),
+        ExecutionOrigin::Event(ingress, _) => (ingress, evaluator.trigger.cloned(), false),
         ExecutionOrigin::Pure => (0, None, false),
         ExecutionOrigin::Query {
             branch,
