@@ -53,11 +53,10 @@ import {
 import {
   blockSender,
   dismissOffer,
-  latest,
+  listedOffers,
   offer,
   pruneOffers,
   unblockSender,
-  withinCap,
 } from "./inbox.ts";
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
@@ -94,12 +93,11 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "deleted", label: "Deleted" },
     { id: "other", label: "Other states" },
   ];
-  const latestOffers = state.offers.filter((row) =>
-    viewer === state.owner &&
-    latest(row, state.offers, state.choices, state.blocked)
+  const listed = new Set(
+    listedOffers(state.offers, state.choices, state.blocked),
   );
-  const activeOffers = latestOffers.filter((row) =>
-    withinCap(row, latestOffers)
+  const activeOffers = state.offers.filter((row) =>
+    viewer === state.owner && listed.has(row)
   );
   const first = viewer !== state.owner || state.defaultProfile !== ""
     ? undefined
@@ -265,9 +263,12 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                     <h2 style="margin:0;font-size:19px">My Spaces</h2>
                     {activeOffers.map((item) => (
                       <p>
-                        Invitation · {item.title} · {item.note} · {item.did}
-                        {" "}
-                        · from {item.fromName}{" "}
+                        Invitation ·{" "}
+                        {item.title === "" ? "" : item.title + " · "}
+                        {item.note === "" ? "" : item.note + " · "}
+                        {item.did}
+                        {" · from "}
+                        {item.fromName === "" ? "" : item.fromName + " "}
                         <cf-principal value={item.fromPrincipal} />
                       </p>
                     ))}

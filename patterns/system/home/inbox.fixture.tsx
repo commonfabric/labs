@@ -6,16 +6,21 @@
  * own `activeOffers` carries each row's reference, which tests cannot project.
  */
 
-import { pattern, type PatternState, UI } from "@commonfabric/pattern-language";
+import {
+  type AdmitsSender,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
 
 import {
   blockSender,
   dismissOffer,
-  latest,
+  listedOffers,
   offer,
   pruneOffers,
   unblockSender,
-  withinCap,
 } from "./inbox.ts";
 import { acceptOffer, type HomeInput } from "./model.ts";
 
@@ -24,14 +29,39 @@ type Inbox = Pick<
   "owner" | "blocked" | "offers" | "choices" | "spaces" | "protocolRuns"
 >;
 
+/** Seeds deliveries from one real test principal without a step for each one. */
+const deliver = handler<
+  AdmitsSender<{ batches: string[] }>,
+  Pick<Inbox, "offers">
+>(
+  ({ batches }, state, { issuer, time }) => {
+    for (const batch of batches) {
+      for (const id of batch.split(" ")) {
+        state.offers.push({
+          fromPrincipal: issuer,
+          fromName: "",
+          id,
+          did: "did:key:a",
+          instance: "root",
+          invitationId: "",
+          note: "",
+          title: id,
+          receivedAt: time,
+        });
+      }
+    }
+  },
+);
+
 export const InboxFixture = pattern((state: PatternState<Inbox>, {
   viewer,
 }) => {
-  const latestOffers = state.offers.filter((row) =>
-    viewer === state.owner &&
-    latest(row, state.offers, state.choices, state.blocked)
+  const listed = new Set(
+    listedOffers(state.offers, state.choices, state.blocked),
   );
-  const open = latestOffers.filter((row) => withinCap(row, latestOffers));
+  const open = state.offers.filter((row) =>
+    viewer === state.owner && listed.has(row)
+  );
   return {
     open,
     // Keep a reference available to simulate accepting a stale listing.
@@ -53,6 +83,7 @@ export const InboxFixture = pattern((state: PatternState<Inbox>, {
       row,
     ) => ({ who: row.who })),
     offer: offer(state),
+    deliver: deliver(state),
     dismissOffer: dismissOffer(state),
     blockSender: blockSender(state),
     unblockSender: unblockSender(state),

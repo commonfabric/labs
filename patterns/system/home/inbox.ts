@@ -6,10 +6,12 @@
 
 import {
   type AdmitsSender,
+  type Confidential,
   type CurrentPrincipal,
   type Default,
   handler,
   type MaxConfidentiality,
+  type PerSpace,
   type Principal,
   type RepresentsCurrentUser,
   type RequiresOwner,
@@ -42,60 +44,64 @@ export interface Blocked {
   who: Principal;
 }
 
-/**
- * Acceptance reads private membership data and records a choice. Pruning
- * reads those choices and removes deliveries. Both operations need the
- * owner's ceiling, while a sender appends without reading any rows.
- */
-type InboxRows<T> = MaxConfidentiality<
-  T,
-  readonly [{
-    type: "https://commonfabric.org/cfc/atom/User";
-    subject: CurrentPrincipal;
-  }]
->;
+type User = readonly [{
+  type: "https://commonfabric.org/cfc/atom/User";
+  subject: CurrentPrincipal;
+}];
 
-/** Deliveries and the owner's decisions about them. */
+type Private<T> = Confidential<T, User>;
+
+/** Senders append without reading. Only the owner sees decisions about deliveries. */
 export interface InboxState {
-  offers: InboxRows<Default<Offer[], []>>;
-  choices: InboxRows<Default<{ delivery: Offer }[], []>>;
-  blocked: InboxRows<Default<Blocked[], []>>;
+  offers: MaxConfidentiality<Default<Offer[], []>, User>;
+  choices: PerSpace<Private<Default<{ delivery: Offer }[], []>>>;
+  blocked: PerSpace<Private<Default<Blocked[], []>>>;
 }
 
-/** The most open offers listed for one sender. */
+/** Maximum number of open offers listed from one sender. */
 export const OFFERS_PER_SENDER = 3;
 
-/** Whether an offer later in `offers` has the same sender and `id`. */
-function replaced(row: Offer, offers: readonly Offer[]): boolean {
-  return offers.slice(offers.indexOf(row) + 1).some((o) =>
-    o.fromPrincipal === row.fromPrincipal && o.id === row.id
-  );
-}
+/** Maximum number of open offers across all senders. */
+export const ACTIVE_OFFERS = 24;
 
 /**
- * Whether `row` is open, its sender is not blocked, and no later offer of
- * the same sender and `id` replaces it. Later means later in `offers`, which
- * holds offers in the order they committed; `receivedAt` has a resolution of
- * one second (LANG-33), so it cannot order two offers.
+ * Walk commit order backward so that the first delivery for a sender and id
+ * supersedes all older copies, even if the owner dismissed it. Return the
+ * selected rows in commit order, including when timestamps tie.
  */
-export function latest(
-  row: Offer,
+export function listedOffers(
   offers: readonly Offer[],
   choices: readonly { delivery: Offer }[],
   blocked: readonly Blocked[],
-): boolean {
-  return !blocked.some((b) => b.who === row.fromPrincipal) &&
-    !choices.some((c) => c.delivery === row) && !replaced(row, offers);
-}
-
-/**
- * Whether fewer than `OFFERS_PER_SENDER` of `latestOffers`, the offers that
- * `latest` keeps, come after `row` from its sender.
- */
-export function withinCap(row: Offer, latestOffers: readonly Offer[]): boolean {
-  return latestOffers.slice(latestOffers.indexOf(row) + 1).filter((o) =>
-    o.fromPrincipal === row.fromPrincipal
-  ).length < OFFERS_PER_SENDER;
+): readonly Offer[] {
+  const hidden = new Set(blocked.map((row) => row.who));
+  const decided = new Set(choices.map((row) => row.delivery));
+  const senders = new Map<Principal, number>();
+  const seen = new Map<string, boolean>();
+  const counts = new Map<Principal, number>();
+  const listed = new Map<Offer, boolean>();
+  for (
+    const entry of offers.map((row, index) => ({ row, index })).toReversed()
+  ) {
+    const row = entry.row;
+    const sender = row.fromPrincipal;
+    // A local number distinguishes senders without converting a principal to text.
+    const number = senders.get(sender) ?? entry.index;
+    senders.set(sender, number);
+    const key = `${number} ${row.id}`;
+    if (seen.get(key) !== true) {
+      seen.set(key, true);
+      const count = counts.get(sender) ?? 0;
+      if (
+        count < OFFERS_PER_SENDER &&
+        !hidden.has(sender) && !decided.has(row)
+      ) {
+        counts.set(sender, count + 1);
+        listed.set(row, true);
+      }
+    }
+  }
+  return offers.filter((row) => listed.get(row) === true).slice(-ACTIVE_OFFERS);
 }
 
 // It reads no other row, so its outcome is the same whatever else the inbox
@@ -162,14 +168,12 @@ const unblockSender = handler<
 
 /** Removes every offer the inbox does not list, and the choices naming one. */
 const pruneOffers = handler<RequiresOwner<void>, InboxState>((_, state) => {
-  const kept = state.offers.filter((row) =>
-    latest(row, state.offers, state.choices, state.blocked)
+  const listed = new Set(
+    listedOffers(state.offers, state.choices, state.blocked),
   );
-  const listed = kept.filter((row) => withinCap(row, kept));
-  for (const choice of state.choices) {
-    if (!listed.includes(choice.delivery)) state.choices.remove(choice);
-  }
-  const drop = state.offers.filter((row) => !listed.includes(row));
+  const drop = state.offers.filter((row) => !listed.has(row));
+  // No decided delivery can be in the list.
+  for (const choice of state.choices) state.choices.remove(choice);
   for (const row of drop) state.offers.remove(row);
 });
 

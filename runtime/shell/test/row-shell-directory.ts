@@ -271,13 +271,21 @@ export async function invite(deployment: Installed, key: SigningKey) {
 }
 
 /** Decodes the compiler output through the pinned Rust IR crate. */
-export async function checkSender(dir: string) {
+export async function checkSender(
+  dir: string,
+  relations: Record<string, number>,
+) {
   const { fixture } = await buildFixture(
     dir,
     fromFileUrl(new URL("./row-interface.rs", import.meta.url)),
   );
   const result = await new Deno.Command(fixture, {
-    args: [dir + "/root.plan"],
+    args: [
+      dir + "/root.plan",
+      ...["offers", "choices", "blocked", "spaces"].map((name) =>
+        String(relations["entry#Home." + name])
+      ),
+    ],
     stderr: "inherit",
   }).output();
   expect(result.success).toBe(true);

@@ -840,7 +840,7 @@ describe("row-shell-live", () => {
         room(server, (a) => personal(server, (b) => visit(a, b)));
       const lock = JSON.parse(await Deno.readTextFile(join(out, "root.lock")));
 
-      expect(await checkSender(out)).toBe(
+      expect(await checkSender(out, lock.relations.active)).toBe(
         lock.handlers.active["inbox.ts#offer"],
       );
       expect(lock.exports.active["output:entry#Home.verbRoles"])

@@ -15,7 +15,7 @@ import {
 } from "@commonfabric/pattern-language";
 
 import type { Piece, Refusal, SharedSpace } from "./cards.tsx";
-import type { InboxState, Offer } from "./inbox.ts";
+import { type InboxState, listedOffers, type Offer } from "./inbox.ts";
 
 interface Favorite {
   piece: Piece;
@@ -204,20 +204,16 @@ const leave = handler<
 });
 
 const acceptOffer = handler<
-  { delivery: Offer },
+  RequiresOwner<{ delivery: Offer }>,
   Pick<
     HomeInput,
     "owner" | "blocked" | "choices" | "offers" | "spaces" | "protocolRuns"
   >
 >(({ delivery }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
-  const item = state.offers.find((r) => r === delivery);
-  if (
-    item === undefined || state.blocked.some((b) =>
-      b.who === item.fromPrincipal
-    ) ||
-    state.choices.some((c) => c.delivery === delivery)
-  ) return;
+  const item = listedOffers(state.offers, state.choices, state.blocked)
+    .find((row) => row === delivery);
+  if (item === undefined) return;
   state.choices.push({ delivery });
   const row = state.spaces.find((r) => r.did === item.did);
   state.protocolRuns.push({

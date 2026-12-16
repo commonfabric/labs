@@ -143,6 +143,15 @@ export const replaced =
         title: "Garden club",
       }),
       owner.sees(inbox.listed, [{ title: "Garden club" }]),
+      owner.sends(inbox.acceptOffer, ({ read }) => ({
+        delivery: read(inbox.deliveries)[0],
+      })),
+      owner.sees(inbox.joins, 0),
+      owner.sends(inbox.acceptOffer, ({ read }) => ({
+        delivery: read(inbox.open)[0],
+      })),
+      owner.sees(inbox.joins, 1),
+      owner.sees(inbox.listed, []),
     ];
   });
 
@@ -493,3 +502,76 @@ export const staleOffer =
       owner.sees(inbox.listed, []),
     ];
   });
+
+/** The newest 24 eligible offers survive a prune across independent senders. */
+export const total = test("bounds the whole inbox across senders", (t) => {
+  const owner = t.owner("Owner");
+  const first = t.sender("First");
+  const a = t.sender("A");
+  const b = t.sender("B");
+  const c = t.sender("C");
+  const d = t.sender("D");
+  const e = t.sender("E");
+  const f = t.sender("F");
+  const g = t.sender("G");
+  const h = t.sender("H");
+  const inbox = InboxFixture({ owner });
+  return [
+    first.sends(inbox.deliver, { batches: ["oldest"] }),
+    a.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    b.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    c.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    d.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    e.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    f.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    g.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    h.sends(inbox.deliver, { batches: ["1 2 3"] }),
+    owner.sees(
+      inbox.listed,
+      (rows) => rows.length === 24 && rows[0].id === "1",
+    ),
+    owner.sends(inbox.acceptOffer, ({ read }) => ({
+      delivery: read(inbox.deliveries)[0],
+    })),
+    owner.sees(inbox.joins, 0),
+    owner.sends(inbox.pruneOffers, undefined),
+    owner.sees(inbox.listed, (rows) => rows.length === 24),
+    owner.sees(inbox.deliveries, (rows) => rows.length === 24),
+  ];
+});
+
+/** A long history of replacements still lets the owner read and prune. */
+export const many = test("prunes four hundred repeated offers", (t) => {
+  const owner = t.owner("Owner");
+  const sender = t.sender("Sender");
+  const inbox = InboxFixture({ owner });
+  return [
+    sender.sends(inbox.deliver, {
+      batches: [
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+        "1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20",
+      ],
+    }),
+    owner.sees(inbox.listed, [{ id: "18" }, { id: "19" }, { id: "20" }]),
+    owner.sends(inbox.pruneOffers, undefined),
+    owner.sees(inbox.deliveries, (rows) => rows.length === 3),
+  ];
+});
