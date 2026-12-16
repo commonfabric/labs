@@ -194,7 +194,7 @@ pub fn prepare(setup: &Setup<'_>) -> std::io::Result<Place> {
     if setup.format == WireFormat::CodexResponses {
         write_private(
             &place.home.join("model-credentials.json"),
-            &json!({ "version": 1, "owners": { "kit": { &setup.profile.model.gateway: {
+            &json!({ "version": 2, "salt": "the-kits-salt", "owners": { "kit": { &setup.profile.model.gateway: {
                 "origin": setup.gateway,
                 "kind": "sign-in",
                 "issuer": setup.gateway,

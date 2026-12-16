@@ -212,15 +212,16 @@ impl ExternalTools {
 
     /// The refusal of a call whose reference positions name something the
     /// endpoint's entry does not admit (TOOL-43). The loop has matched each
-    /// handle's kind to its position before. A referent that states no space
-    /// holds no space's address.
+    /// handle's kind to its position before. No entry admits a referent whose
+    /// space is not known. A value passed by its handle is sent as the value
+    /// and names no address (AGENT-38).
     fn inadmissible(&self, call: Call<'_>) -> Option<ToolOutcome> {
         let outside = call.references.iter().any(|reference| {
-            reference
-                .referent
-                .space
-                .as_ref()
-                .is_some_and(|space| !self.spaces.contains(space))
+            let space = &reference.referent.space;
+            reference.held.is_none()
+                && space
+                    .as_ref()
+                    .is_none_or(|space| !self.spaces.contains(space))
         });
         outside.then(|| {
             ToolOutcome::of(Disposition::Refused {

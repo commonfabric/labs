@@ -707,13 +707,28 @@ impl Run {
     }
 
     /// Ends the run as failed with the class `interrupted` (RUN-25).
-    pub(crate) async fn interrupt(mut self) -> Result<TerminalReport, Failure> {
-        let interrupted = RunOutcome::Failed {
-            failure: failure::failure(
-                Class::interrupted(),
-                harness_records::Boundary::Configuration,
-                "The run was in flight when its process ended, and it was not resumed.",
+    /// `differs` is the field of the session's snapshot for which the
+    /// session was refused a restore, where it was.
+    pub(crate) async fn interrupt(
+        mut self,
+        differs: Option<&'static str>,
+    ) -> Result<TerminalReport, Failure> {
+        let message = match differs {
+            None => "The run was in flight when its process ended, and it was not resumed.".into(),
+            Some(field) => format!(
+                "The run was in flight when its process ended, and its session could not be \
+                 restored: its snapshot's `{field}` differs."
             ),
+        };
+        let interrupted = RunOutcome::Failed {
+            failure: Failure {
+                field: differs.map(Into::into),
+                ..failure::failure(
+                    Class::interrupted(),
+                    harness_records::Boundary::Configuration,
+                    message,
+                )
+            },
         };
         self.end(interrupted)
             .await?

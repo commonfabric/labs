@@ -249,8 +249,36 @@ impl Connection {
         }
     }
 
+    /// Whether the connection sees a session: one of its own, or a child,
+    /// at any depth, of one (RUN-12).
     fn sees(&self, session: &SessionId) -> bool {
-        self.grant().sees_all || self.lock().contains(session)
+        if self.grant().sees_all {
+            return true;
+        }
+        let own = self.lock().clone();
+        let mut looked_at = Some(session.clone());
+        while let Some(session) = looked_at {
+            if own.contains(&session) {
+                return true;
+            }
+            looked_at = self.service.parent(&session);
+        }
+        false
+    }
+
+    /// Refuses a request that would act on a session the connection does not
+    /// see, or on a child. A child acts under what its parent's turn passed
+    /// it, and is driven by its parent alone: a caller that could add to it
+    /// would act under that too (RUN-12, RUN-26).
+    fn drives(&self, session: &SessionId) -> Result<(), ProtocolError> {
+        self.visible(session)?;
+        match self.service.parent(session) {
+            None => Ok(()),
+            Some(_) => Err(caller(
+                Class::authority(),
+                "The session is a child, and its parent's run alone acts on it.",
+            )),
+        }
     }
 
     fn visible(&self, session: &SessionId) -> Result<(), ProtocolError> {
@@ -322,7 +350,7 @@ impl Connection {
                 out.respond(id, found).await;
             }
             Call::SessionClose(params) => {
-                let closed = match self.visible(&params.session) {
+                let closed = match self.drives(&params.session) {
                     Ok(()) => self.service.close(&params.session).await,
                     Err(refused) => Err(refused),
                 };
@@ -330,21 +358,21 @@ impl Connection {
                     .await;
             }
             Call::TurnStart(params) => {
-                let started = match self.visible(&params.session) {
+                let started = match self.drives(&params.session) {
                     Ok(()) => self.service.start_turn(grant, params).await,
                     Err(refused) => Err(refused),
                 };
                 out.respond(id, started).await;
             }
             Call::TurnMessage(params) => {
-                let added = match self.visible(&params.session) {
+                let added = match self.drives(&params.session) {
                     Ok(()) => self.service.message(grant, params).await,
                     Err(refused) => Err(refused),
                 };
                 out.respond(id, added).await;
             }
             Call::TurnCancel(params) => {
-                let canceled = match self.visible(&params.session) {
+                let canceled = match self.drives(&params.session) {
                     Ok(()) => self.service.cancel(&params.session).await,
                     Err(refused) => Err(refused),
                 };

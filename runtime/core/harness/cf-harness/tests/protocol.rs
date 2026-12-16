@@ -7,6 +7,7 @@ mod support;
 
 use std::{collections::BTreeSet, os::unix::fs::PermissionsExt};
 
+use harness_kit::scenario::merge;
 use harness_records::{SessionId, SessionStatus};
 use serde_json::{Value, json};
 use support::*;
@@ -674,4 +675,148 @@ fn run_26_a_connections_default_label_is_joined_with_what_its_caller_states() {
         }
     }
     assert_eq!(world.gateway.recorded().len(), 1);
+}
+
+/// Makes the gateway `kit` take its key from the credential file, with
+/// `owner` as the owner its entry names.
+fn stored_keys(world: &World, owner: Option<&str>) {
+    world.configure(&json!({ "gateways": { "kit": { "credential": null } } }));
+    world.configure(&json!({ "gateways": { "kit": { "credential":
+        { "kind": "api-key", "owner": owner } } } }));
+    for owner in ["ada", "bea"] {
+        store_key(world, owner, &format!("the-kits-key-of-{owner}"));
+    }
+}
+
+#[test]
+fn run_26_a_session_uses_the_stored_credential_of_an_owner_its_entry_lists_alone() {
+    let open = |client: &mut Client, id: &str, params: Value| {
+        let mut sent = json!({ "profile": { "name": "main" } });
+        merge(&mut sent, &params);
+        client.raw(id, "session.open", sent)
+    };
+    let entries = json!({ "connections": { "socket": {
+        "none": {}, "ada": { "credential_owners": ["ada"] } } } });
+    // The gateway's entry names `ada`, or nobody.
+    for configured in [Some("ada"), None] {
+        let world = World::new(vec![], json!({}));
+        stored_keys(&world, configured);
+        world.configure(&entries);
+        let serving = world.listen();
+        let mut none = serving.connect("none");
+        let mut ada = serving.connect("ada");
+        for (entry, owner) in [
+            ("none", json!({ "credential_owner": "ada" })),
+            ("none", json!({ "credential_owner": "bea" })),
+            ("ada", json!({ "credential_owner": "bea" })),
+        ] {
+            let client = if entry == "ada" { &mut ada } else { &mut none };
+            let refused = open(client, &format!("{owner}"), owner);
+            assert_eq!(refused["error"]["class"], "configuration", "{refused}");
+            assert_eq!(refused["error"]["field"], "credential_owner");
+        }
+        let opened = open(&mut ada, "ada", json!({ "credential_owner": "ada" }));
+        assert!(opened.get("error").is_none(), "{opened}");
+        // A session that names no owner is given nobody's credential
+        // unless its entry lists whose it would be.
+        let refused = open(&mut none, "nobody", json!({}));
+        assert!(refused.get("error").is_some(), "{refused}");
+        if configured.is_some() {
+            assert_eq!(refused["error"]["field"], "credential_owner");
+        }
+        assert_eq!(
+            open(&mut ada, "default", json!({})).get("error").is_none(),
+            configured.is_some()
+        );
+        assert_eq!(world.gateway.recorded().len(), 0);
+    }
+
+    // The process that starts the harness is trusted.
+    let world = World::new(vec![], json!({}));
+    stored_keys(&world, None);
+    let mut serving = world.serve();
+    for owner in ["ada", "bea"] {
+        let opened = open(
+            &mut serving.client,
+            owner,
+            json!({ "credential_owner": owner }),
+        );
+        assert!(opened.get("error").is_none(), "{opened}");
+    }
+}
+
+#[test]
+fn run_26_a_child_reaches_no_stored_credential_its_connection_may_not_use() {
+    // The session's own gateway has a key from a variable, whose owner is
+    // `ada`, and the child's gateway the key that `ada` stored.
+    let mut world = World::new(vec![], json!({}));
+    world.configure(&json!({
+        "gateways": { "kit": { "credential": { "owner": "ada" } } },
+        "connections": { "socket": { "none": {}, "ada": { "credential_owners": ["ada"] } } },
+    }));
+    let path = world.place.home().join("configuration.json");
+    let held: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let mut other = held["gateways"]["kit"].clone();
+    other["credential"] = json!({ "kind": "api-key" });
+    world.configure(&json!({ "gateways": { "other": other } }));
+    store_key_at(&world, "other", "ada", "the-kits-key-of-ada");
+    let mut helper = world.profile.clone();
+    helper.model.gateway = "other".into();
+    world.profile.child_profiles = vec!["helper".into()];
+    world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+
+    let serving = world.listen();
+    for (entry, accepted) in [("none", false), ("ada", true)] {
+        let opened = serving.connect(entry).open(None);
+        assert_eq!(opened.is_ok(), accepted, "{entry}: {opened:?}");
+        if let Err(refused) = opened {
+            assert_eq!(refused.field.as_deref(), Some("credential_owner"));
+        }
+    }
+}
+
+#[test]
+fn run_12_a_connection_sees_the_children_of_its_sessions_and_drives_none() {
+    let delegate = calls(
+        "delegate",
+        json!({ "goal": "Say hello.", "profile": "helper" }),
+    );
+    let mut world = World::new(vec![delegate, says("Hello."), says("It did.")], json!({}));
+    let helper = world.profile.clone();
+    world.profile.loop_tools = vec![harness_records::LoopTool::Delegate];
+    world.profile.child_profiles = vec!["helper".into()];
+    world.write_named(&[("main", &world.profile), ("helper", &helper)]);
+    let serving = world.listen();
+    let mut client = serving.connect("default");
+    let session = client.open(None).unwrap().session;
+    client.say(&session, "Ask the helper.").unwrap();
+    let events = client.after_runs(&session, 1);
+    let child: SessionId = events
+        .iter()
+        .find(|event| event["kind"] == "child-started")
+        .unwrap()["body"]["child"]["session"]
+        .as_str()
+        .unwrap()
+        .into();
+
+    assert_eq!(client.get(&child).unwrap().parent.unwrap().session, session);
+    let listed = client.raw("list", "session.list", json!({}));
+    assert_eq!(listed["result"]["sessions"].as_array().unwrap().len(), 2);
+    let follow = client.follow(&child, 0);
+    let seen = client.events(&follow, |events| events.iter().any(is_end));
+    assert_eq!(seen[0]["kind"], "session-opened");
+    for (method, params) in [
+        ("turn.start", json!({ "parts": [] })),
+        ("turn.message", json!({ "parts": [] })),
+        ("turn.cancel", json!({})),
+        ("session.close", json!({})),
+    ] {
+        let mut params = params;
+        params["session"] = json!(child);
+        let refused = client.raw(method, method, params);
+        assert_eq!(refused["error"]["class"], "authority", "{method}");
+    }
+    // Another connection sees neither.
+    let mut other = serving.connect("default");
+    assert!(other.get(&child).is_err());
 }

@@ -99,6 +99,11 @@ pub struct SocketEntry {
     /// The commands a connection may give (RUN-26). Evidence of any other
     /// is not accepted, and its part is context.
     pub commands: Commands,
+    /// The owners whose stored model credentials a connection's sessions may
+    /// use (RUN-26). A session that names another owner is refused, and so
+    /// is one that names none where its gateway's entry would give it the
+    /// stored credential of another.
+    pub credential_owners: Vec<String>,
     /// As for standard input and output.
     pub inline_profiles: bool,
     /// As for standard input and output.
@@ -243,6 +248,7 @@ mod tests {
     fn run_12_an_entry_that_states_nothing_may_open_sessions_and_no_more() {
         let entry: SocketEntry = serde_json::from_value(json!({})).unwrap();
         assert_eq!(entry.commands, Commands::default());
+        assert!(entry.credential_owners.is_empty());
         assert!(!entry.inline_profiles);
         assert!(entry.export_roots.is_empty());
         assert!(entry.default_label.is_public());

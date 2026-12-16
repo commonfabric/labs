@@ -25,12 +25,14 @@ use harness_store::{Created, NewEvent, NewSession, StoreError, StoredSession, di
 use crate::{
     config::Setup,
     failure::{self, caller, configuration, configuration_at},
-    gateway::{Gateway, ModelSupport, OfferedTool},
+    gateway::{
+        Gateway, GatewayFailure, ModelRequest, ModelResponse, ModelSupport, OfferedTool, Parts,
+    },
     labels,
     provider::{Opening, Provider},
     run::{Grant, Run},
     schema_check,
-    signal::Canceled,
+    signal::{BoxFuture, Canceled},
 };
 
 /// Locks `mutex`. A thread that panicked while it held the lock left the
@@ -781,21 +783,29 @@ impl Harness {
         }
         let snapshot = &stored.snapshot;
         let profile = match (&snapshot.profile_name, inline) {
-            (Some(name), _) => setup.profiles.profile(name).ok_or_else(|| {
-                configuration("The configuration no longer holds the session's profile.")
-            })?,
-            (None, Some(profile)) => profile,
-            (None, None) => {
-                return Err(configuration(
-                    "The session was opened from a profile of its own, which a restore must be given.",
-                ));
-            }
+            (Some(name), _) => setup.profiles.profile(name),
+            (None, inline) => inline,
+        };
+        let Some(profile) = profile else {
+            // The configuration no longer holds the profile, or the session
+            // was opened from one of its own that the restore was not given.
+            return Err(self.refuse_restore(session, "profile").await);
         };
         let current = digests(&profile);
-        if !same_authority(&current, &snapshot.profile) {
-            return Err(configuration(
-                "The configuration that bears authority differs from the session's snapshot.",
-            ));
+        if let Some(field) = differing(&current, &snapshot.profile) {
+            return Err(self.refuse_restore(session, field).await);
+        }
+        // A credential the configuration no longer gives the session's owner
+        // is a difference. One that has to be renewed by a person is not.
+        let owner = &snapshot.credential.owner;
+        if let Err(fault) = setup.gateways.gateway(&profile.model, Some(owner))
+            && fault.class == Class::configuration()
+        {
+            let refused = self.refuse_restore(session, "credential").await;
+            return Err(Failure {
+                detail: Some(fault.detail.unwrap_or(fault.message)),
+                ..refused
+            });
         }
         let assembled = self
             .assemble(
@@ -804,36 +814,89 @@ impl Harness {
                 &snapshot.profile,
                 &snapshot.workspace,
                 snapshot.parent.as_ref(),
-                Some(&snapshot.credential.owner),
+                Some(owner),
             )
             .await?;
         let model = &snapshot.model;
         let support = &assembled.support;
-        if support.credential != snapshot.credential
-            || support.adapter != model.adapter
-            || support.format != model.format
-        {
-            for opened in &assembled.providers {
-                opened.provider.close().await;
-            }
-            return Err(configuration(
-                "The gateway or the credential differs from the session's snapshot.",
-            ));
-        }
         let expected = self.held_tools(&stored).map_err(failure::store)?;
-        if !same_tools(snapshot, &assembled, &expected) {
+        let differs = if support.credential != snapshot.credential {
+            Some("credential")
+        } else if support.adapter != model.adapter || support.format != model.format {
+            Some("model")
+        } else if !same_tools(snapshot, &assembled, &expected) {
+            Some("tools")
+        } else {
+            None
+        };
+        if let Some(field) = differs {
             for opened in &assembled.providers {
                 opened.provider.close().await;
             }
-            return Err(configuration(
-                "The providers of the session describe other tools than its snapshot holds.",
-            ));
+            return Err(self.refuse_restore(session, field).await);
         }
         let live = self
             .restored(stored, assembled, child_profiles)
             .map_err(failure::store)?;
         lock(&self.shared.sessions).insert(session.clone(), Arc::new(live));
         Ok(SessionStatus::Open)
+    }
+
+    /// The refusal of a restore, for `field` of the session's snapshot, which
+    /// differs from what the session would be restored with (RUN-5). A run
+    /// the session had in flight fails with the class `interrupted`
+    /// (RUN-25). Neither says what either side holds there.
+    pub async fn refuse_restore(&self, session: &SessionId, field: &'static str) -> Failure {
+        if let Err(failure) = self.end_unrestored(session, field).await {
+            return failure;
+        }
+        configuration_at(
+            field,
+            format!("The session cannot be restored: its snapshot's `{field}` differs."),
+        )
+    }
+
+    /// Ends the run in flight of a session that is not restored. The run
+    /// reads its log alone: no provider is opened, and no request is sent.
+    async fn end_unrestored(
+        &self,
+        session: &SessionId,
+        field: &'static str,
+    ) -> Result<(), Failure> {
+        let store = &self.setup().store;
+        let Some(stored) = store.session(session).map_err(failure::store)? else {
+            return Ok(());
+        };
+        if !stored.in_flight || stored.status != SessionStatus::Open {
+            return Ok(());
+        }
+        let model = &stored.snapshot.model;
+        let support = ModelSupport {
+            adapter: model.adapter.clone(),
+            format: model.format,
+            context_tokens: None,
+            native_tools: Vec::new(),
+            controls: Vec::new(),
+            compacts: false,
+            service: Label::default(),
+            credential: stored.snapshot.credential.clone(),
+        };
+        let assembled = Assembled {
+            gateway: Arc::new(NoGateway(support.clone())),
+            support,
+            providers: Vec::new(),
+            states: Vec::new(),
+        };
+        let live = self
+            .restored(stored, assembled, &BTreeMap::new())
+            .map_err(failure::store)?;
+        let flight = lock(&live.flight).clone();
+        if let Some(flight) = flight {
+            Run::load(self.clone(), Arc::new(live), flight, None)?
+                .interrupt(Some(field))
+                .await?;
+        }
+        Ok(())
     }
 
     /// The tools a stored session holds from its providers, each as it was
@@ -1416,7 +1479,7 @@ impl Harness {
             .clone()
             .ok_or_else(|| caller(Class::not_found(), "The session has no run in flight."))?;
         let run = Run::load(self.clone(), live.clone(), flight, None)?;
-        let report = run.interrupt().await?;
+        let report = run.interrupt(None).await?;
         *lock(&live.flight) = None;
         Ok(report)
     }
@@ -1531,18 +1594,55 @@ fn same_tools(
         })
 }
 
-/// Whether the parts of two profiles that bear authority are the same: the
-/// mounts, the policy, the model, and each provider's entry (RUN-5).
-fn same_authority(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> bool {
-    current.model == snapshot.model
-        && current.ceiling == snapshot.ceiling
-        && current.enforcement == snapshot.enforcement
-        && current.mounts == snapshot.mounts
-        && current.working_directory == snapshot.working_directory
-        && current.network == snapshot.network
-        && current.providers == snapshot.providers
-        && current.child_profiles == snapshot.child_profiles
-        && current.loop_tools == snapshot.loop_tools
+/// The first field in which the parts of two profiles that bear authority
+/// differ: the mounts, the policy, the model, and each provider's entry
+/// (RUN-5).
+fn differing(current: &SnapshotProfile, snapshot: &SnapshotProfile) -> Option<&'static str> {
+    [
+        ("model", current.model == snapshot.model),
+        ("ceiling", current.ceiling == snapshot.ceiling),
+        ("enforcement", current.enforcement == snapshot.enforcement),
+        ("mounts", current.mounts == snapshot.mounts),
+        (
+            "working_directory",
+            current.working_directory == snapshot.working_directory,
+        ),
+        ("network", current.network == snapshot.network),
+        ("providers", current.providers == snapshot.providers),
+        (
+            "child_profiles",
+            current.child_profiles == snapshot.child_profiles,
+        ),
+        ("loop_tools", current.loop_tools == snapshot.loop_tools),
+    ]
+    .into_iter()
+    .find_map(|(field, same)| (!same).then_some(field))
+}
+
+/// The gateway of a session whose run is ended and not resumed. It sends
+/// nothing.
+struct NoGateway(ModelSupport);
+
+impl Gateway for NoGateway {
+    fn support(&self) -> ModelSupport {
+        self.0.clone()
+    }
+
+    fn send<'a>(
+        &'a self,
+        _request: ModelRequest<'a>,
+        _parts: &'a dyn Parts,
+    ) -> BoxFuture<'a, Result<ModelResponse, GatewayFailure>> {
+        Box::pin(async {
+            Err(GatewayFailure {
+                class: Class::interrupted(),
+                message: "The session was not restored.".into(),
+                detail: None,
+                retry_after_ms: None,
+                usage: None,
+            })
+        })
+    }
 }
 
 /// The loop's tools that a profile offers (AGENT-16). The input of

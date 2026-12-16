@@ -65,6 +65,12 @@ const LAST_POSITION: u64 = u32::MAX as u64;
 pub struct Grant {
     /// The commands the caller may give (RUN-26).
     pub commands: Commands,
+    /// Whether its sessions may use the stored model credential of any
+    /// owner (RUN-26).
+    pub any_owner: bool,
+    /// The owners whose stored model credentials its sessions may use,
+    /// where they may not use any.
+    pub credential_owners: Vec<String>,
     /// Whether it may send a profile (RUN-13).
     pub inline_profiles: bool,
     /// The label joined with each prompt part it sends (RUN-26).
@@ -84,6 +90,8 @@ impl Grant {
         let entry = &configuration.connections.standard_io;
         Self {
             commands: configuration.surfaces.clone(),
+            any_owner: true,
+            credential_owners: Vec::new(),
             inline_profiles: entry.inline_profiles,
             default_label: entry.default_label.clone(),
             export_roots: entry.export_roots.clone(),
@@ -95,6 +103,8 @@ impl Grant {
     pub fn socket(entry: &SocketEntry) -> Self {
         Self {
             commands: entry.commands.clone(),
+            any_owner: false,
+            credential_owners: entry.credential_owners.clone(),
             inline_profiles: entry.inline_profiles,
             default_label: entry.default_label.clone(),
             export_roots: entry.export_roots.clone(),
@@ -269,6 +279,7 @@ pub struct Service {
     store: Store,
     surfaces: Arc<HeldCaptures>,
     profiles: Arc<NamedProfiles>,
+    gateways: Arc<ModelGateways>,
     hub: Arc<Hub>,
     sent: SentProfiles,
     interrupted: InterruptedRuns,
@@ -324,7 +335,7 @@ impl Service {
         let harness = Harness::new(Setup {
             store: store.clone(),
             providers: Arc::new(ConfiguredProviders),
-            gateways,
+            gateways: gateways.clone(),
             profiles: profiles.clone(),
             surfaces: surfaces.clone(),
             destinations: Arc::new(LabeledDestinations(configuration.destinations.clone())),
@@ -337,6 +348,7 @@ impl Service {
             store,
             surfaces,
             profiles,
+            gateways,
             hub,
             sent: SentProfiles::open(home.sent_profiles())?,
             interrupted: configuration.interrupted_runs,
@@ -459,9 +471,8 @@ impl Service {
                 &snapshot.profile.working_directory,
             )
         {
-            return Err(configuration_at(
-                "workspace",
-                "The session's workspace is not the one its mounts give.",
+            return Err(refusal(
+                self.harness.refuse_restore(session, "workspace").await,
             ));
         }
         let (profile, child_profiles) = self.sent_for(snapshot)?;
@@ -646,11 +657,23 @@ impl Service {
             return Ok(());
         }
         self.opened(session).await?;
+        self.go_on(session, &slot).await
+    }
+
+    /// Takes up the run in flight of a session that was just restored, or
+    /// ends it, as the configuration says (RUN-25). A session whose provider
+    /// could not be reached when the process started is restored by the
+    /// next request that names it. The caller holds the session's lifecycle
+    /// lock.
+    async fn go_on(self: &Arc<Self>, session: &SessionId, slot: &Arc<Slot>) -> Refused<()> {
+        if *slot.running.borrow() || self.harness.view(session).is_none() {
+            return Ok(());
+        }
         match self.interrupted {
-            InterruptedRuns::Resume => self.carry(session, &slot),
+            InterruptedRuns::Resume => self.carry(session, slot),
             InterruptedRuns::Fail => {
                 self.harness.interrupt(session).await.map_err(refusal)?;
-                self.drop_when_idle(session, &slot);
+                self.drop_when_idle(session, slot);
             }
         }
         Ok(())
@@ -688,12 +711,71 @@ impl Service {
     // The methods
     //
 
+    /// The session that started `session` as a child, where one did.
+    pub(crate) fn parent(&self, session: &SessionId) -> Option<SessionId> {
+        let stored = self.store.session(session).ok().flatten()?;
+        stored.snapshot.parent.map(|parent| parent.session)
+    }
+
     /// The session that was opened with `key`.
     pub(crate) fn session_of_key(
         &self,
         key: &harness_records::IdempotencyKey,
     ) -> Refused<Option<SessionId>> {
         self.store.session_by_key(key).map_err(store_failed)
+    }
+
+    /// Refuses a session that would use a stored model credential of an owner
+    /// the connection's entry does not list (RUN-26). A child uses its
+    /// parent's owner at the gateway of its own profile, so the profiles a
+    /// session may delegate to are checked with it.
+    fn check_owner(
+        &self,
+        grant: &Grant,
+        params: &SessionOpenParams,
+        profile: &Profile,
+    ) -> Refused<()> {
+        let admitted = |owner: &str| {
+            grant.any_owner || grant.credential_owners.iter().any(|listed| listed == owner)
+        };
+        let refused = |message: &str| Err(configuration_at("credential_owner", message));
+        let stated = params.credential_owner.as_deref();
+        if stated.is_some_and(|owner| !admitted(owner)) {
+            return refused(
+                "The configuration does not let this connection use the credentials of that \
+                 owner.",
+            );
+        }
+        let mut checked: Vec<(&ProfileName, String)> = Vec::new();
+        let mut next: Vec<(&Profile, Option<String>)> = vec![(profile, stated.map(str::to_owned))];
+        while let Some((profile, owner)) = next.pop() {
+            let gateway = profile.model.gateway.as_str();
+            let Some((owner, stored)) = self.gateways.credential_owner(gateway, owner.as_deref())
+            else {
+                // The gateway is selected next, and refuses the session.
+                continue;
+            };
+            if stored && !admitted(&owner) {
+                return refused(
+                    "The session would use a stored credential whose owner the configuration \
+                     does not let this connection use.",
+                );
+            }
+            for name in &profile.child_profiles {
+                let child = params
+                    .child_profiles
+                    .get(name)
+                    .or_else(|| self.profiles.0.get(name));
+                let with = (name, owner.clone());
+                if let Some(child) = child
+                    && !checked.contains(&with)
+                {
+                    checked.push(with);
+                    next.push((child, Some(owner.clone())));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The request to the loop that opens a session as `params` state, with
@@ -725,6 +807,7 @@ impl Service {
                 )
             })?,
         };
+        self.check_owner(grant, &params, profile)?;
         let workspace = workspace(&profile.mounts, &profile.working_directory);
         let supplied = params
             .attribution
@@ -998,6 +1081,7 @@ impl Service {
         let _lifecycle = slot.lifecycle.lock().await;
         self.used(&session, &slot);
         self.opened(&session).await?;
+        self.go_on(&session, &slot).await?;
         self.store_images(&session, &parts).await?;
         let _held = self.surfaces.hold(&grant.commands, &session, &parts);
         let started = self
@@ -1041,6 +1125,7 @@ impl Service {
         let _lifecycle = slot.lifecycle.lock().await;
         self.used(&session, &slot);
         self.opened(&session).await?;
+        self.go_on(&session, &slot).await?;
         let (turn, run) = self.in_flight(&session)?;
         self.store_images(&session, &parts).await?;
         let _held = self.surfaces.hold(&grant.commands, &session, &parts);

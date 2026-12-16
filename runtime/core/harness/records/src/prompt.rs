@@ -252,7 +252,8 @@ pub struct RecordedPartRaw {
     /// The label the part entered the context with: the stated label joined
     /// with the connection's default.
     pub label: Label,
-    /// The evidence the part arrived with, whether or not it was accepted.
+    /// The evidence the part arrived with, where it was accepted. A part
+    /// whose evidence was not has none.
     /// Its `influence` is the `PromptSlotInfluence` atom of AGENT-54.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence: Option<PromptEvidence>,

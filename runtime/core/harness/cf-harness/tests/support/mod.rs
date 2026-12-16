@@ -150,6 +150,17 @@ impl World {
         self.write("profiles.json", &serde_json::to_value(set).unwrap());
     }
 
+    /// Writes these profiles into the home, each under its name.
+    pub fn write_named(&self, profiles: &[(&str, &harness_records::Profile)]) {
+        let set = ProfileSet {
+            profiles: profiles
+                .iter()
+                .map(|(name, profile)| ((*name).into(), (*profile).clone()))
+                .collect(),
+        };
+        self.write("profiles.json", &serde_json::to_value(set).unwrap());
+    }
+
     pub fn write(&self, name: &str, value: &Value) {
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
         std::fs::File::options()
@@ -470,4 +481,28 @@ pub fn positions(events: &[Value]) -> Vec<u64> {
 /// The kit's surface and subject, as a configuration names them.
 pub fn kit_commands() -> Value {
     json!({ SURFACE: [SUBJECT] })
+}
+
+/// Stores `key` as the key of `owner` for the gateway `kit`.
+pub fn store_key(world: &World, owner: &str, key: &str) {
+    store_key_at(world, "kit", owner, key);
+}
+
+/// Stores `key` as the key of `owner` for `gateway`, with `auth key`.
+pub fn store_key_at(world: &World, gateway: &str, owner: &str, key: &str) {
+    use std::io::Write;
+    let mut child = world
+        .command("auth")
+        .args(["key", gateway, "--owner", owner])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(key.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
 }
