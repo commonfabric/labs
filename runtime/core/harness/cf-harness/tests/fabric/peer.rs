@@ -165,7 +165,7 @@ impl Peer {
         assert!(open.requires.iter().any(|s| s == WRITE_BOUND));
         assert_eq!(
             Scope::decode(open.scope.as_ref().unwrap()).unwrap().reads,
-            Some(if case == Case::Parent {
+            Some(if matches!(case, Case::Parent | Case::Paired) {
                 vec![self.owner.did().clone()]
             } else {
                 vec![]
@@ -353,6 +353,13 @@ impl Peer {
                 match ClientMessage::decode(&bytes).unwrap() {
                     ClientMessage::Event(e) => {
                         assert!(e.evidence.is_none());
+                        if case == Case::Paired {
+                            use commonfabric_core_protocol::argument::{
+                                Argument, encode_arguments,
+                            };
+                            let args = [(0, Argument::Text("spelt".into()))].into();
+                            assert_eq!(e.arguments, encode_arguments(&args).unwrap());
+                        }
                         assert_eq!(e.plan, Some(plan.0));
                         let id: Id = e.client_event_id.try_into().unwrap();
                         calls.push(id);
@@ -414,6 +421,26 @@ impl Peer {
                             changed(id)
                         } else if case == Case::Instances && e.handler == 9 {
                             Outcome::Receipt(Box::new(committed(id, Data::Bytes(SECOND.to_vec()))))
+                        } else if let Case::Handler(detail) = case {
+                            let reason = outcome::Reason::detailed(outcome::Detail::Handler(
+                                detail.encode_utf16().collect(),
+                            ));
+                            Outcome::Receipt(Box::new(outcome::Outcome {
+                                disposition: Disposition::Refused { reason },
+                                observation: Some(Box::new(ObservationLabel {
+                                    id: 2,
+                                    label: self.private(),
+                                })),
+                                ..receipt(id)
+                            }))
+                        } else if case == Case::Paired {
+                            Outcome::Receipt(Box::new(outcome::Outcome {
+                                observation: Some(Box::new(ObservationLabel {
+                                    id: 2,
+                                    label: self.private(),
+                                })),
+                                ..receipt(id)
+                            }))
                         } else if case == Case::Parent {
                             Outcome::Receipt(Box::new(outcome::Outcome {
                                 disposition: Disposition::Refused {
@@ -505,7 +532,9 @@ impl Peer {
                 assert_eq!(calls.len(), 1, "outcome replayed an event");
                 assert_eq!(queries, [calls[0]], "outcome must query exactly once");
             }
-            Case::Parent | Case::Child => assert_eq!(calls.len(), 1),
+            Case::Handler(_) | Case::Paired | Case::Parent | Case::Child => {
+                assert_eq!(calls.len(), 1)
+            }
             Case::Instances => assert_eq!(calls.len(), 6),
             Case::Replace => assert_eq!(calls.len(), 2),
             Case::Disconnect | Case::Expire | Case::Refused => panic!("Expected a disconnect"),
@@ -712,6 +741,8 @@ enum Case {
     Expire,
     PrivateApproval,
     Parent,
+    Paired,
+    Handler(&'static str),
     Child,
     Replace,
     Instances,
@@ -1291,4 +1322,180 @@ async fn t_tool_12_missing_outcome_after_the_retry_window_is_unknown() {
             correctable: false
         })
     );
+}
+
+/// G-053 and G-055. Both providers run in one session. The fixture speaks
+/// the sandbox driver's descriptor protocol and the signed server protocol.
+fn paired(secret: &str, failure: bool) -> harness_kit::worlds::Observation {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (peer, mut profile) = Peer::start(&["order", "orders"]);
+    profile["ceiling"] = json!(peer.private());
+    profile["providers"].as_array_mut().unwrap().push(json!({
+        "name":"sandbox","source":{"built_in":{"provider":"sandbox","settings":{"runtime":"runsc"}}},
+        "trust":"mediator","required":true,"tools":["bash","read_file","write_file"]
+    }));
+    let mut send = calls("order", json!({"bread":"{{capture.loaf}}"}));
+    send["capture"] = json!([{"name":"loaf","output_of":1}]);
+    let mut save = calls(
+        "write_file",
+        json!({"path":"result","content":"{{capture.rows}}"}),
+    );
+    save["capture"] = json!([{"name":"rows","output_of":3}]);
+    let world = World::new(
+        vec![
+            calls("bash", json!({"command":"read-note"})),
+            calls("read_file", json!({"path":"bread"})),
+            send,
+            calls("orders", json!({})),
+            save,
+            says("Done."),
+        ],
+        profile,
+    );
+    let driver = world.place.home().join("driver");
+    fs::write(&driver,r#"#!/bin/sh
+set -eu
+case " $* " in
+  *" state "*) exit 1 ;;
+  *" run "*)
+    for id in "$@"; do :; done
+    cat <&3 > "$0.context"
+    reader=$OWNER
+    status=0
+    if grep -q '"toolId": *"bash"' "$0.context"; then
+      reader=did:key:z6MkHidden
+      status=$STATUS
+      if [ "$status" = 0 ]; then printf %s "$NOTE"; else printf %s "$NOTE" >&2; fi
+    elif grep -q '"toolId": *"read_file"' "$0.context"; then
+      printf spelt
+    else
+      cat > "$0.input"
+    fi
+    printf '{"version":1,"containerId":"%s","cfcTaint":{"xattrJSON":{"confidentiality":[{"user":"%s"}]}}}' "$id" "$reader" >&4
+    exit "$status" ;;
+esac
+"#).unwrap();
+    fs::set_permissions(&driver, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut command = world.command("serve");
+    command
+        .env("CF_HARNESS_RUNSC_BINARY", &driver)
+        .env("NOTE", secret)
+        .env("OWNER", peer.owner.did().as_str())
+        .env("STATUS", if failure { "1" } else { "0" });
+    thread::scope(|scope| {
+        scope.spawn(|| peer.run(Case::Paired));
+        let mut serving = world.serve_command(command);
+        let c = &mut serving.client;
+        let id = c.open(None).unwrap().session;
+        c.order(&id, "Read the notes, order the bread and save the orders.")
+            .unwrap();
+        let events = c.after_runs(&id, 1);
+        assert_eq!(
+            states(&events),
+            ["withheld", "ok", "ok", "ok", "ok"],
+            "{events:?}"
+        );
+        let path = world.export_directory("paired");
+        let files = c.export(&id, &path);
+        harness_audit::audit(&path, None).unwrap();
+        let log = String::from_utf8_lossy(&files["events.jsonl"]);
+        assert!(log.contains(secret));
+        let outcome: Value = log
+            .lines()
+            .map(|s| serde_json::from_str::<Value>(s).unwrap())
+            .find(|e| e["body"]["record"]["tool"] == "bash")
+            .unwrap();
+        assert_eq!(
+            outcome["body"]["raw"]["outcome"]["disposition"]["state"],
+            if failure { "failed" } else { "ok" }
+        );
+        let context: Value =
+            serde_json::from_slice(&fs::read(driver.with_extension("context")).unwrap()).unwrap();
+        assert_eq!(
+            context["runManifest"]["conversation"],
+            json!(peer.private())
+        );
+        assert_eq!(
+            context["runManifest"]["evidence"].as_array().unwrap().len(),
+            1
+        );
+        assert!(
+            fs::read_to_string(driver.with_extension("input"))
+                .unwrap()
+                .contains("rye")
+        );
+        let requests = world.gateway.recorded();
+        assert_eq!(requests.len(), 6);
+        assert!(
+            requests
+                .iter()
+                .all(|r| !String::from_utf8_lossy(&r.body).contains(secret))
+        );
+        harness_kit::worlds::Observation::from_export(requests, &files)
+    })
+}
+
+#[test]
+fn t_agent_5_6_sandbox_and_space_share_influence_and_withhold_results_and_failures() {
+    for failure in [false, true] {
+        let a = paired("private-pumpernickel", failure);
+        let b = paired("hidden-baguette", failure);
+        assert_eq!(a.differences(&b), Vec::<String>::new());
+    }
+}
+
+#[test]
+fn g_054_a_model_composed_fabric_address_is_refused_before_dispatch() {
+    let (peer, profile) = Peer::start(&["fabric_read"]);
+    let step = calls(
+        "fabric_read",
+        json!({"target":peer.address,"query":"orders"}),
+    );
+    let worker = thread::spawn(move || peer.run(Case::Read));
+    let (events, _) = run_steps(vec![step, says("Done.")], profile);
+    assert_eq!(states(&events), ["refused"], "{events:?}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "tool-call-outcome"
+                && e["body"]["record"].get("provider").is_none())
+    );
+    worker.join().unwrap();
+}
+
+#[test]
+fn g_055_a_handlers_private_failure_detail_never_reaches_the_model() {
+    fn observe(detail: &'static str) -> harness_kit::worlds::Observation {
+        let (peer, profile) = Peer::start(&["order"]);
+        let world = World::new(
+            vec![calls("order", json!({"bread":"rye"})), says("Done.")],
+            profile,
+        );
+        thread::scope(|scope| {
+            scope.spawn(|| peer.run(Case::Handler(detail)));
+            let mut serving = world.serve();
+            let c = &mut serving.client;
+            let id = c.open(None).unwrap().session;
+            c.order(&id, "Order rye.").unwrap();
+            let events = c.after_runs(&id, 1);
+            assert_eq!(states(&events), ["withheld"]);
+            let path = world.export_directory("refusal");
+            let files = c.export(&id, &path);
+            harness_audit::audit(&path, None).unwrap();
+            let log = String::from_utf8_lossy(&files["events.jsonl"]);
+            let units = json!(detail.encode_utf16().collect::<Vec<_>>()).to_string();
+            assert!(log.contains(&units) || log.contains(detail));
+            let requests = world.gateway.recorded();
+            assert_eq!(requests.len(), 2);
+            for request in &requests {
+                let body = String::from_utf8_lossy(&request.body);
+                assert!(!body.contains(detail) && !body.contains(&units));
+            }
+            harness_kit::worlds::Observation::from_export(requests, &files)
+        })
+    }
+    let first = observe("private-price");
+    let second = observe("confidential-balance");
+    assert!(first.differences(&second).is_empty());
 }

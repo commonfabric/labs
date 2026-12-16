@@ -253,6 +253,7 @@ impl Slot {
 pub struct Service {
     harness: Harness,
     store: Store,
+    retention: Option<crate::configuration::Retention>,
     surfaces: Arc<HeldCaptures>,
     profiles: Arc<NamedProfiles>,
     gateways: Arc<ModelGateways>,
@@ -282,6 +283,8 @@ pub type Injected = crate::faults::Faults;
 #[cfg(not(feature = "faults"))]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Injected(());
+
+mod retention;
 
 impl Service {
     /// Opens the store of `home` and everything a session needs. Another
@@ -322,6 +325,7 @@ impl Service {
         Ok(Arc::new(Self {
             harness,
             store,
+            retention: configuration.retention.clone(),
             surfaces,
             profiles,
             gateways,
@@ -999,7 +1003,16 @@ impl Service {
         Self::run_ended(&slot).await;
         self.harness.close(session).await.map_err(refusal)?;
         self.sent.remove(session);
-        self.state(session)
+        let closed = self.state(session)?;
+        if let Some(policy) = &self.retention {
+            if policy.age_ms == 0 {
+                // A local run stops all background tasks on return.
+                self.expire_locked(session).await.map_err(host_failed)?;
+            } else {
+                self.expire_after(session.clone(), policy.age_ms);
+            }
+        }
+        Ok(closed)
     }
 
     /// Stores the images that prompt parts carry as files of the session,

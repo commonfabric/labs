@@ -2585,6 +2585,54 @@
       ],
       "type": "object"
     },
+    "ExportSeal": {
+      "description": "A proof over the complete export, written last. The signer identifies the session key so a reader can compare it with a previously pinned key.",
+      "properties": {
+        "digest": {
+          "$ref": "#/$defs/Digest",
+          "description": "The last link of the chain over all files except this one."
+        },
+        "proof": {
+          "description": "The principal signature in hexadecimal.",
+          "type": "string"
+        },
+        "schema": {
+          "description": "The record's schema.",
+          "properties": {
+            "name": {
+              "const": "ExportSeal",
+              "type": "string"
+            },
+            "revision": {
+              "format": "uint32",
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "name",
+            "revision"
+          ],
+          "type": "object"
+        },
+        "session": {
+          "$ref": "#/$defs/SessionId",
+          "description": "The root session."
+        },
+        "signer": {
+          "description": "The signing key's DID.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "schema",
+        "session",
+        "digest",
+        "signer",
+        "proof"
+      ],
+      "type": "object"
+    },
     "ExternalIngest": {
       "description": "Evidence that a value was admitted from outside, by the route it came.",
       "oneOf": [

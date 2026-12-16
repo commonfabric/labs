@@ -101,6 +101,14 @@ pub(crate) enum Command {
         bytes: Vec<u8>,
         done: Done<()>,
     },
+    Remove {
+        rows: Vec<(String, i64, Vec<u8>)>,
+        done: Done<()>,
+    },
+    RemovedFiles {
+        ids: Vec<String>,
+        done: Done<()>,
+    },
     Fail {
         id: String,
         done: Done<()>,
@@ -315,6 +323,30 @@ impl Writer {
                     owed.push(Owed::Done(done));
                     files::write(&directory, &name, &bytes, self.sync)?;
                 }
+                Command::Remove { rows, done } => {
+                    owed.push(Owed::Done(done));
+                    for (id, no, body) in rows {
+                        transaction.execute(
+                            "INSERT INTO removal (id, body, pending) VALUES (?1, ?2, 1)",
+                            params![id, body],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM event WHERE key >= ?1 AND key <= ?2",
+                            params![key(no, 0), key(no, u32::MAX.into())],
+                        )?;
+                        // Capture IDs stay spent across removal (AGENT-50).
+                        transaction.execute("DELETE FROM turn_key WHERE session = ?1", [no])?;
+                        transaction.execute("DELETE FROM handle WHERE session = ?1", [no])?;
+                        transaction.execute("DELETE FROM session WHERE no = ?1", [no])?;
+                    }
+                }
+                Command::RemovedFiles { ids, done } => {
+                    owed.push(Owed::Done(done));
+                    for id in ids {
+                        transaction
+                            .execute("UPDATE removal SET pending = 0 WHERE id = ?1", [id])?;
+                    }
+                }
                 Command::Fail { id, done } => {
                     owed.push(Owed::Done(done));
                     transaction.execute(
@@ -414,7 +446,11 @@ fn create(
         }
     }
     let exists = transaction
-        .query_row("SELECT 1 FROM session WHERE id = ?1", [&row.id], |_| Ok(()))
+        .query_row(
+            "SELECT 1 FROM session WHERE id = ?1 UNION ALL SELECT 1 FROM removal WHERE id = ?1",
+            [&row.id],
+            |_| Ok(()),
+        )
         .optional()?
         .is_some();
     if exists {

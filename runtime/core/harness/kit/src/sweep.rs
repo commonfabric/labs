@@ -190,6 +190,11 @@ pub fn comparable(export: &Export, identifiers: &[String]) -> Vec<(String, Vec<V
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut counts = Vec::new();
     for (name, bytes) in export {
+        // HTEST-13 verifies the proof before comparison. It signs the
+        // original times and identifiers and varies with each signature.
+        if name == "seal.json" {
+            continue;
+        }
         let before = lines.len();
         // A file of one document is one line, so that the times in it are
         // found.

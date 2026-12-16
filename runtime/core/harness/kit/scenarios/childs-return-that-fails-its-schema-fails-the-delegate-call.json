@@ -13,7 +13,8 @@
       "AH-DEL-4"
     ],
     "requirements": [
-      "AGENT-42"
+      "AGENT-42",
+      "HTEST-12"
     ],
     "tests": [
       "T-AGENT-10"
@@ -88,7 +89,7 @@
                 "tool": "submit_result",
                 "input": {
                   "result": {
-                    "loaf": "pumpernickel"
+                    "loaf": "{{world.hidden}}"
                   }
                 }
               }
@@ -178,7 +179,7 @@
           }
         ],
         "lacks_text": [
-          "pumpernickel"
+          "{{world.hidden}}"
         ]
       }
     },
@@ -232,5 +233,17 @@
         ]
       }
     }
-  ]
+  ],
+  "worlds": {
+    "a": {
+      "hidden": "brown-loaf-476"
+    },
+    "b": {
+      "hidden": "whole-wheat-8836"
+    },
+    "same_requests": [
+      1,
+      4
+    ]
+  }
 }

@@ -158,6 +158,7 @@ records!(
     UsageLedger = 2,
     TranscriptEntry = 2,
     SessionRemoval = 1,
+    ExportSeal = 1,
     // Profiles.
     Profile = 2,
     ProfileSet = 2,

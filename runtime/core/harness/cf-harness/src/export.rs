@@ -14,14 +14,16 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use commonfabric_core_identity::{SigningKey, derive_secret};
 use harness_loop::run_usage;
 use harness_records::{
-    Digest, Event, EventBody, HandleTable, RunId, RunUsageEntry, SessionId, Stamp, TranscriptBody,
-    TranscriptCall, TranscriptEntry, UsageLedger,
+    Digest, Event, EventBody, ExportSeal, HandleTable, RunId, RunUsageEntry, SessionId, Stamp,
+    TranscriptBody, TranscriptCall, TranscriptEntry, UsageLedger,
 };
 use harness_store::Store;
 use rustix::fs::{Mode, OFlags};
 use serde::Serialize;
+use sha2::{Digest as _, Sha256};
 
 use crate::service::PAGE;
 
@@ -99,6 +101,7 @@ impl Directory {
 struct Unfinished<'a> {
     directory: &'a Directory,
     file: BufWriter<File>,
+    hash: Sha256,
     unfinished: String,
     name: String,
 }
@@ -119,6 +122,7 @@ impl<'a> Unfinished<'a> {
         Ok(Self {
             directory,
             file: BufWriter::new(file.into()),
+            hash: Sha256::new(),
             unfinished,
             name: name.to_owned(),
         })
@@ -131,6 +135,7 @@ impl<'a> Unfinished<'a> {
 
     fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
         let failed = self.failed();
+        self.hash.update(bytes);
         self.file.write_all(bytes).map_err(failed)
     }
 
@@ -140,7 +145,7 @@ impl<'a> Unfinished<'a> {
         self.write(&line)
     }
 
-    fn finish(self) -> Result<(), String> {
+    fn finish(self) -> Result<Digest, String> {
         let failed = self.failed();
         let held = &self.directory.held;
         self.file
@@ -149,11 +154,12 @@ impl<'a> Unfinished<'a> {
             .sync_all()
             .map_err(&failed)?;
         rustix::fs::renameat(held, self.unfinished.as_str(), held, self.name.as_str())
-            .map_err(|error| failed(error.into()))
+            .map_err(|error| failed(error.into()))?;
+        Ok(Digest::from_bytes(self.hash.finalize().into()))
     }
 }
 
-fn document<T: Serialize>(directory: &Directory, name: &str, record: &T) -> Result<(), String> {
+fn document<T: Serialize>(directory: &Directory, name: &str, record: &T) -> Result<Digest, String> {
     let mut file = Unfinished::create(directory, name)?;
     file.write(&serde_json::to_vec_pretty(record).map_err(|error| error.to_string())?)?;
     file.write(b"\n")?;
@@ -242,6 +248,10 @@ pub fn write(store: &Store, session: &SessionId, directory: &Path) -> Result<Vec
     write_below(store, session, &parent, Path::new(name))
 }
 
+pub(crate) fn signing_key(salt: &[u8; 32]) -> SigningKey {
+    SigningKey::from_seed(&derive_secret(salt, "harness-export"))
+}
+
 /// Writes an export into the directory `below` of `root`, as [`write`] does.
 /// Every directory from `root` down is opened by its name in the one above
 /// it, and none may be a link.
@@ -260,11 +270,29 @@ pub(crate) fn write_below(
     if !directory.is_empty()? {
         return Err(format!("{} is not empty", directory.path.display()));
     }
-    let mut files = Vec::new();
-    session_files(store, session, &directory, "", &mut files)?;
+    let mut files = BTreeMap::new();
+    let salt = session_files(store, session, &directory, "", &mut files)?;
+    // Sign exactly what was written through the held descriptors. A reader
+    // can pin the same key across exports of this session.
+    let key = signing_key(&salt);
+    let mut seal = ExportSeal {
+        schema: Stamp::current(),
+        session: session.clone(),
+        signer: key.did().to_string(),
+        proof: String::new(),
+        digest: ExportSeal::chain(&files),
+    };
+    seal.proof = hex::encode(
+        key.try_sign(&seal.statement())
+            .map_err(|error| error.to_string())?,
+    );
+    files.insert(
+        "seal.json".into(),
+        document(&directory, "seal.json", &seal)?,
+    );
+    directory.sync()?;
     parent.sync()?;
-    files.sort();
-    Ok(files)
+    Ok(files.into_keys().collect())
 }
 
 fn session_files(
@@ -272,17 +300,21 @@ fn session_files(
     session: &SessionId,
     directory: &Directory,
     prefix: &str,
-    files: &mut Vec<String>,
-) -> Result<(), String> {
+    files: &mut BTreeMap<String, Digest>,
+) -> Result<[u8; 32], String> {
     let failed = |error: harness_store::StoreError| error.to_string();
     let stored = store
         .session(session)
         .map_err(failed)?
         .ok_or_else(|| format!("the store holds no session {session}"))?;
-    let mut wrote = |name: &str| files.push(format!("{prefix}{name}"));
-
-    document(directory, "snapshot.json", &stored.snapshot)?;
-    wrote("snapshot.json");
+    let mut wrote = |name: &str, digest| {
+        files.insert(format!("{prefix}{name}"), digest);
+    };
+    let salt = stored.salt;
+    wrote(
+        "snapshot.json",
+        document(directory, "snapshot.json", &stored.snapshot)?,
+    );
 
     let mut events = Unfinished::create(directory, "events.jsonl")?;
     let mut transcript = Unfinished::create(directory, "transcript.jsonl")?;
@@ -343,20 +375,21 @@ fn session_files(
         ("decisions.jsonl", decisions),
         ("reports.jsonl", reports),
     ] {
-        file.finish()?;
-        wrote(name);
+        wrote(name, file.finish()?);
     }
 
-    document(
-        directory,
+    wrote(
         "handles.json",
-        &HandleTable {
-            schema: Stamp::current(),
-            session: session.clone(),
-            entries: store.handles(session).map_err(failed)?,
-        },
-    )?;
-    wrote("handles.json");
+        document(
+            directory,
+            "handles.json",
+            &HandleTable {
+                schema: Stamp::current(),
+                session: session.clone(),
+                entries: store.handles(session).map_err(failed)?,
+            },
+        )?,
+    );
 
     // A run in flight has no report yet, so its totals are those of its own
     // records so far.
@@ -374,8 +407,7 @@ fn session_files(
             })
             .collect(),
     };
-    document(directory, "usage.json", &ledger)?;
-    wrote("usage.json");
+    wrote("usage.json", document(directory, "usage.json", &ledger)?);
 
     let digests = outputs(store, session)?;
     if !digests.is_empty() {
@@ -383,8 +415,7 @@ fn session_files(
         for digest in digests {
             let mut file = Unfinished::create(&outputs, digest.as_str())?;
             file.write(&store.read_file(session, &digest).map_err(failed)?)?;
-            file.finish()?;
-            wrote(&format!("outputs/{digest}"));
+            wrote(&format!("outputs/{digest}"), file.finish()?);
         }
         outputs.sync()?;
     }
@@ -399,7 +430,8 @@ fn session_files(
         }
         children.sync()?;
     }
-    directory.sync()
+    directory.sync()?;
+    Ok(salt)
 }
 
 fn no_usage(run: &RunId) -> RunUsageEntry {

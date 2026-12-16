@@ -210,6 +210,7 @@ async fn connected(
         return Ok((client, None));
     }
     let service = Service::open(home, configuration, &options.injected)?;
+    service.retain().await?;
     if let Some(session) = &options.session {
         service.resume(Some(session)).await?;
     }

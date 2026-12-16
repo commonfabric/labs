@@ -35,6 +35,12 @@
   "export_files": [
     {
       "form": "document",
+      "holds": "The root session's signature over the files of the whole tree.",
+      "path": "seal.json",
+      "schema": "ExportSeal"
+    },
+    {
+      "form": "document",
       "holds": "The snapshot.",
       "path": "snapshot.json",
       "schema": "Snapshot"
@@ -294,6 +300,10 @@
     },
     {
       "name": "SessionRemoval",
+      "revision": 1
+    },
+    {
+      "name": "ExportSeal",
       "revision": 1
     },
     {

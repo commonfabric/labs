@@ -31,6 +31,8 @@ usage: cf-harness COMMAND [--home DIRECTORY] [OPTION...]
       --console, prints the loopback URL of the console on standard error.
   export --session SESSION --to DIRECTORY
       Writes a session's records as files.
+  audit DIRECTORY [--signer DID]
+      Verifies an export offline and prints the session signer.
   auth login GATEWAY [--owner OWNER] [--device]
   auth key GATEWAY [--owner OWNER]
   auth logout GATEWAY [--owner OWNER]
@@ -238,6 +240,22 @@ fn command(mut given: Vec<String>) -> Result<u8, End> {
             let values = with_faults(&["--socket"]);
             serve(Arguments::read(given, &values, &["--stdio", "--console"])?)
         }
+        "audit" => {
+            let mut arguments = Arguments::read(given, &["--signer", "--from"], &[])?;
+            let signer = arguments.value("--signer")?;
+            let directory = match (arguments.single("directory")?, arguments.value("--from")?) {
+                (Some(path), None) | (None, Some(path)) => PathBuf::from(path),
+                _ => {
+                    return Err(End::Arguments(
+                        "The audit needs one export directory.".into(),
+                    ));
+                }
+            };
+            let verified = harness_audit::audit(&directory, signer.as_deref())
+                .map_err(|finding| End::Failed(finding.to_string()))?;
+            println!("{}", json(&verified)?);
+            Ok(0)
+        }
         "export" => export(Arguments::read(given, &["--session", "--to"], &[])?),
         "auth" => auth(Arguments::read(given, &["--owner"], &["--device"])?),
         "config" => config(Arguments::read(given, &[], &[])?),
@@ -368,6 +386,7 @@ fn serve(mut arguments: Arguments) -> Result<u8, End> {
             None
         };
         let service = Service::open(&home, &configuration, &injected)?;
+        service.retain().await?;
         // The runs of the last process are resumed while connections are
         // served. A request that names one of their sessions waits for it.
         service.spawn({

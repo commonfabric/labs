@@ -169,6 +169,16 @@ pub enum InterruptedRuns {
     Fail,
 }
 
+/// How long to keep a closed session and where to archive it (RUN-20).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Retention {
+    /// Age since the session closed, in milliseconds.
+    pub age_ms: u64,
+    /// A directory outside the store for completed exports.
+    pub export_root: Option<PathBuf>,
+}
+
 /// The harness's configuration, the file `configuration.json` of its home.
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -188,6 +198,8 @@ pub struct Configuration {
     /// The work root, which holds the store. Absent, it is the directory
     /// `store` of the harness's home.
     pub work_root: Option<PathBuf>,
+    /// Absent, closed sessions stay in the store.
+    pub retention: Option<Retention>,
     /// What becomes of a run that was in flight when the process ended.
     pub interrupted_runs: InterruptedRuns,
     /// After how many milliseconds with no run in flight a session leaves

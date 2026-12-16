@@ -280,8 +280,8 @@
   },
   {
     "id": "AH-DIAG-1",
-    "part": "The mediator boundary.",
-    "check": "T-RUN-13 checks that the public failure omits the mediator's detail (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "part": "The mediator and sandbox boundaries.",
+    "check": "T-RUN-13 checks that the public failure omits the mediator's detail (harness-binary, tests/fabric/peer.rs and tests/fabric.rs). T-RUN-13 in tests/sandbox.rs also checks that a driver failure names the sandbox and keeps the diagnostic out of the protocol.",
     "package": "H.7"
   },
   {
@@ -292,8 +292,8 @@
   },
   {
     "id": "RUN-23",
-    "part": "A failure of the server mediator during a run.",
-    "check": "T-RUN-13 checks the mediator boundary and authority class at reconnect (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
+    "part": "The mediator and sandbox boundaries.",
+    "check": "T-RUN-13 checks the mediator boundary and authority class at reconnect (harness-binary, tests/fabric/peer.rs and tests/fabric.rs). T-RUN-13 in tests/sandbox.rs also checks that a driver failure names the sandbox and keeps the diagnostic out of the protocol.",
     "package": "H.7"
   },
   {
@@ -341,5 +341,90 @@
     "part": "Saving Fabric source and keeping the engine out of the harness.",
     "check": "T-TOOL-6 checks Fabric save diagnostics in tests/fabric/peer.rs and the dependency graph in tests/source.rs of harness-binary.",
     "package": "H.7"
+  },
+  {
+    "id": "AGENT-26",
+    "check": "T-AGENT-5 and T-AGENT-6 compare sandbox results and failures across two worlds and pass values to and from a space in harness-binary tests/fabric/peer.rs (G-053 and G-055). That peer also checks composed addresses (G-054) and quoted descriptions (G-056). The kit checks the destination of a withheld handle (G-057) and that address-shaped text mints no handle (G-058). The model service ceiling refusal is in harness-loop tests/turn.rs.",
+    "package": "H.8",
+    "part": "One ceiling across both built-in providers."
+  },
+  {
+    "id": "AGENT-34",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8",
+    "part": "Disclosure to a caller of the control protocol."
+  },
+  {
+    "id": "AGENT-37",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8",
+    "part": "Disclosure to a caller of the control protocol."
+  },
+  {
+    "id": "AGENT-43",
+    "check": "T-AGENT-11 includes agent_43_a_failure_of_the_store_in_a_child_stops_its_parent_as_one_in_the_parent_does in harness-loop tests/durability.rs.",
+    "package": "H.8",
+    "part": "A failure of the store in a child."
+  },
+  {
+    "id": "AH-ART-1",
+    "check": "T-RUN-9 compares the records to the log and rejects missing projections in harness-binary tests/audit.rs.",
+    "package": "H.8",
+    "part": "Completeness."
+  },
+  {
+    "id": "AH-ART-2",
+    "check": "T-RUN-9 interrupts the process during an output write and compares each published file in harness-binary tests/audit.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "AH-ART-3",
+    "check": "T-RUN-9 checks output paths and symbolic links in harness-binary src/export.rs and tests/audit.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "AH-CFC-16",
+    "check": "T-RUN-9 rejects a missing basis in harness-binary tests/audit.rs.",
+    "package": "H.8",
+    "part": "Decision evidence."
+  },
+  {
+    "id": "AH-CFC-17",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "AH-CFC-19",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8"
+  },
+  {
+    "id": "RUN-1",
+    "check": "T-RUN-1 covers the other commands in harness-binary tests/commands.rs and standalone audit in tests/audit.rs.",
+    "package": "H.8",
+    "part": "The command line."
+  },
+  {
+    "id": "RUN-10",
+    "check": "T-RUN-6 compares followers and checks that the control protocol withholds raw evidence, labels, handle entries and resource locators in harness-binary tests/protocol.rs.",
+    "package": "H.8",
+    "part": "Disclosure to a caller of the control protocol."
+  },
+  {
+    "id": "RUN-18",
+    "check": "T-RUN-9 verifies child directories, projections, output digests and atomic publication in harness-binary tests/scenarios.rs and tests/audit.rs.",
+    "package": "H.8",
+    "part": "Atomic publication and child records."
+  },
+  {
+    "id": "RUN-19",
+    "check": "T-RUN-9 seeds defects in harness-binary tests/audit.rs. HTEST-13 runs the audit for every binary export in harness-kit src/binary.rs.",
+    "package": "H.8",
+    "part": "Injected defects and all exports."
+  },
+  {
+    "id": "RUN-20",
+    "check": "T-RUN-9 in harness-binary tests/audit.rs verifies the age, failed and successful archive, store removal event and file removal.",
+    "package": "H.8"
   }
 ]

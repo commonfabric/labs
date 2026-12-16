@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ids::{CallId, RunId, SessionId, Timestamp},
+    ids::{CallId, Digest, RunId, SessionId, Timestamp},
     prompt::{PartContent, PromptRole},
     run::ShownOutcome,
     schema::Stamp,
@@ -41,6 +41,12 @@ pub struct ExportFile {
 /// The files of an export of one session (RUN-18). A file appears under
 /// its name only when it is complete.
 pub const EXPORT_FILES: &[ExportFile] = &[
+    ExportFile {
+        path: "seal.json",
+        form: FileForm::Document,
+        schema: Some("ExportSeal"),
+        holds: "The root session's signature over the files of the whole tree.",
+    },
     ExportFile {
         path: "snapshot.json",
         form: FileForm::Document,
@@ -191,4 +197,49 @@ pub struct SessionRemoval {
     /// asks for an export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exported_to: Option<String>,
+}
+
+/// A proof over the complete export, written last. The signer identifies
+/// the session key so a reader can compare it with a previously pinned key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ExportSeal {
+    /// The record's schema.
+    pub schema: Stamp<ExportSeal>,
+    /// The root session.
+    pub session: SessionId,
+    /// The last link of the chain over all files except this one.
+    pub digest: Digest,
+    /// The signing key's DID.
+    pub signer: String,
+    /// The principal signature in hexadecimal.
+    pub proof: String,
+}
+
+impl ExportSeal {
+    /// Bind each path and its bytes in lexicographic path order. Each
+    /// link consists of three fixed-width SHA-256 digests.
+    pub fn chain(files: &std::collections::BTreeMap<String, Digest>) -> Digest {
+        files.iter().fold(
+            Digest::of(b"commonfabric/harness/export"),
+            |prior, (path, content)| {
+                Digest::of(
+                    &[
+                        prior.to_bytes(),
+                        Digest::of(path.as_bytes()).to_bytes(),
+                        content.to_bytes(),
+                    ]
+                    .concat(),
+                )
+            },
+        )
+    }
+
+    /// The domain-separated bytes signed by the exporter.
+    pub fn statement(&self) -> Vec<u8> {
+        format!(
+            "commonfabric/harness/export/{}/{}",
+            self.session, self.digest
+        )
+        .into_bytes()
+    }
 }

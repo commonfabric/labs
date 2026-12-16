@@ -210,8 +210,11 @@ impl World {
 
     /// Starts `serve --stdio`.
     pub fn serve(&self) -> Serving {
-        let mut child = self
-            .command("serve")
+        self.serve_command(self.command("serve"))
+    }
+
+    pub fn serve_command(&self, mut command: Command) -> Serving {
+        let mut child = command
             .arg("--stdio")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

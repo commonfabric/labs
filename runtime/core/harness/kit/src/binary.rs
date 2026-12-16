@@ -376,6 +376,8 @@ pub fn exit(child: &mut Child, limit: Duration) -> Result<ExitStatus, DriverErro
 struct Lines {
     /// Each message the harness sent, as it was sent.
     received: Vec<Value>,
+    /// Original framing for byte comparisons of event streams (T-RUN-6).
+    frames: Vec<String>,
     /// Each line that was no JSON.
     malformed: Vec<String>,
     /// Whether the harness's standard output has ended.
@@ -429,7 +431,17 @@ impl Connection {
                 for line in BufReader::new(reader).lines() {
                     let Ok(line) = line else { break };
                     match serde_json::from_str(&line) {
-                        Ok(value) => shared.lock().received.push(value),
+                        Ok(value) => {
+                            let mut lines = shared.lock();
+                            lines.received.push(value);
+                            if lines
+                                .received
+                                .last()
+                                .is_some_and(|v| v.get("follow").is_some())
+                            {
+                                lines.frames.push(line);
+                            }
+                        }
                         Err(_) => shared.lock().malformed.push(line),
                     }
                     shared.changed.notify_all();
@@ -472,6 +484,11 @@ impl Connection {
     /// Every message the harness has sent on this connection.
     pub fn received(&self) -> Vec<Value> {
         self.shared.lock().received.clone()
+    }
+
+    /// The original lines of the event and notice frames.
+    pub fn frames(&self) -> Vec<String> {
+        self.shared.lock().frames.clone()
     }
 
     /// Sends one line as it is.
@@ -902,6 +919,19 @@ impl BinarySession {
             directory: directory.to_string_lossy().into_owned(),
         });
         self.process.connection.accepted::<Value>(&export)?;
+        // HTEST-13 applies to every export, including an in-flight log
+        // read during a restart sweep. The audit runs outside the kit.
+        let result = Command::new(&self.binary.path)
+            .arg("audit")
+            .arg(&directory)
+            .output()
+            .map_err(failed)?;
+        if !result.status.success() {
+            self.breaches.push(format!(
+                "HTEST-13: {}",
+                String::from_utf8_lossy(&result.stderr)
+            ));
+        }
         let mut files = Export::new();
         read_files(&directory, "", &mut files)
             .map_err(|error| failed(format!("the export: {error}")))?;
