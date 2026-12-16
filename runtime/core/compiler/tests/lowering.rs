@@ -3469,7 +3469,6 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);return {[UI]:<d
         ("oncf-click={pick(s)}", "oncf-click={expand(s)}"),
         ("oncf-expand={expand(s)}", "oncf-expand={pick(s)}"),
         ("oncf-remove={up}", "oncf-remove={pick(s)}"),
-        ("oncf-click={up}", "oncf-click={clear(s)}"),
         (
             "<cf-separator orientation",
             r#"<cf-separator data-store="a" orientation"#,
@@ -3481,6 +3480,21 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);return {[UI]:<d
             "Type error",
         );
     }
+    // A handler that takes `void` reads none of the event's data, and an
+    // event arrow cannot take the event at all.
+    accepted(&request(
+        &source.replace("oncf-click={up}", "oncf-click={clear(s)}"),
+    ));
+    accepted(&request(
+        &source.replace("oncf-expand={expand(s)}", "oncf-expand={clear(s)}"),
+    ));
+    refused(
+        &request(&source.replace(
+            "oncf-click={pick(s)}",
+            "oncf-click={(e: {label: string}) => pick(s)(e)}",
+        )),
+        "PLAN-61",
+    );
 }
 
 #[test]

@@ -87,9 +87,9 @@ The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and
 name outside a list and a component attribute the table does not declare are
 each a compile error. The attributes every element takes, such as `className`,
 `slot`, `role` and `aria-label`, are accepted too. A handler bound to one of
-their events reads only the data the control sends: none for a chip's `cf-click`
-and `cf-remove`, so such a handler may take `void`; `label` for a list item's
-`cf-click`; `expanded` for its `cf-expand`.
+their events reads only data the control sends: none for a chip's `cf-click` and
+`cf-remove`, `label` for a list item's `cf-click`, and `expanded` for its
+`cf-expand`. A handler that takes `void` binds to any of them.
 
 The component table accepts `cf-empty-state`, `cf-link-preview`,
 `cf-message-input` and `cf-image-input`. Their property bindings require public

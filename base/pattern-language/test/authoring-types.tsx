@@ -770,6 +770,7 @@ export const displayControls = (state: Picked) => {
         oncf-remove={clear(state)}
       />
       <cf-chip label="Bob" oncf-remove={() => count({})} />
+      <cf-list-item label="Clear" oncf-click={clear(state)} />
       <cf-list-item
         label="Settings"
         description="Preferences"
