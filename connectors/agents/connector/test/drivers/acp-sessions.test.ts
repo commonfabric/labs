@@ -25,7 +25,9 @@ import { describe, it } from "@commonfabric/test-support/test";
  *   directory and mode, and its count of MCP servers, and ends the turn.
  *
  * Started with `--unauthenticated`, it refuses `session/new` as Antigravity
- * documents it does without cached credentials.
+ * documents it does without cached credentials. Started with `--close`, it
+ * advertises `session/close` and forgets a session it is asked to close. It
+ * numbers a new session one past those it holds.
  */
 const FAKE_ACP_AGENT = String.raw`#!/usr/bin/env python3
 import json, sys
@@ -67,6 +69,8 @@ for line in sys.stdin:
             capabilities["sessionCapabilities"]["list"] = {}
         if "--load" in flags:
             capabilities["loadSession"] = True
+        if "--close" in flags:
+            capabilities["sessionCapabilities"]["close"] = {}
         result = {"protocolVersion": 1, "agentCapabilities": capabilities, "agentInfo": {"name": "fake-agent", "version": "9"}}
     elif method == "session/new":
         if "--unauthenticated" in flags:
@@ -75,6 +79,8 @@ for line in sys.stdin:
             session = "agent-session-" + str(len(sessions) + 1)
             sessions[session] = params
             result = {"sessionId": session, "modes": {"currentModeId": "default", "availableModes": [{"id": "default", "name": "Default"}, {"id": "plan", "name": "Plan"}]}}
+    elif method == "session/close":
+        del sessions[params["sessionId"]]
     elif method == "session/set_mode":
         modes[params["sessionId"]] = params["modeId"]
     elif method == "session/prompt":
@@ -296,6 +302,55 @@ describe("AcpDriver", () => {
         expect(refused.affectedSession).toBe(null);
         expect(calls).toEqual(["close minted-0", "close minted-1"]);
         expect((await driver.listSessions()).sessions).toEqual([]);
+      });
+
+      it("has an agent process that closes sessions forget the session created for a mode it does not offer, so the next start is that agent's first session", async () => {
+        const f = await startAgent(["--close"], SOURCE);
+        try {
+          const refused = await f.driver.startSession("chosen-1", {
+            text: "hello",
+            mode: "missing",
+          });
+          const started = await f.driver.startSession("chosen-2", {
+            text: "hello",
+          });
+          expect([refused.status, refused.affectedSession]).toEqual([
+            "unsupported",
+            null,
+          ]);
+          expect(started.affectedSession).toBe("agent-session-1");
+        } finally {
+          await f.stop();
+        }
+      });
+
+      it("returns a `session-new-failed` failure carrying the text of a refusal that is not an error object", async () => {
+        const transport = {
+          setSessionUpdateSink: () => {},
+          initialize: () =>
+            Promise.resolve({ protocolVersion: 1, agentCapabilities: {} }),
+          newSession: () => Promise.reject("agent went away"),
+          stop: () => Promise.resolve(),
+        } as unknown as AcpTransport;
+        const driver = new AcpDriver(
+          {
+            id: "acp:fake",
+            driver: "acp",
+            enabled: true,
+            command: ["fake"],
+            cwd: "/work/labs",
+          },
+          transport,
+        );
+        await driver.start();
+        const result = await driver.startSession("chosen-id", {
+          text: "hello",
+        });
+        expect(result.error).toEqual({
+          code: "session-new-failed",
+          message: "agent went away",
+          retryable: false,
+        });
       });
 
       it("returns a `session-new-failed` failure carrying the agent's message and code when the agent refuses to create a session", async () => {
@@ -803,6 +858,18 @@ describe("AcpDriver", () => {
     });
 
     describe("readSession()", () => {
+      it("reads, of several sessions the driver started, the one whose start named the ID given", async () => {
+        const f = await startAgent([], SOURCE);
+        try {
+          await f.driver.startSession("chosen-1", { text: "first" });
+          await f.driver.startSession("chosen-2", { text: "second" });
+          expect((await transcript(f.driver, "chosen-2"))[0]).toBe("second");
+          expect((await transcript(f.driver, "chosen-1"))[0]).toBe("first");
+        } finally {
+          await f.stop();
+        }
+      });
+
       it("returns each prompt and the updates that answered it for a started session of an agent that loads none", async () => {
         const f = await startAgent([], SOURCE);
         try {
