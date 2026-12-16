@@ -270,6 +270,9 @@ pub enum Command {
         /// Test directories or individual .test.ts and .test.tsx modules
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
+        /// Resolve each test and its imports inside this bundle root
+        #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        root: Option<PathBuf>,
         /// Reproduce principal keys and batch logs
         #[arg(long, default_value_t = 0)]
         seed: u64,

@@ -732,7 +732,15 @@ fn signed_directory_lifecycle() {
     s.ok(&["instances", space]);
     s.ok(&["history", space]);
     s.ok(&["names", space]);
-    s.run(1, &["members", space, "--scope", r#"{"reads":[]}"#], 11);
+    // SPACE-16 exposes the member list to readers. Owner history requires
+    // the owner's private label even when the session has the owner role.
+    s.run(1, &["members", space, "--scope", r#"{"reads":[]}"#], 0);
+    s.run(
+        1,
+        &["members", space, "--scope", r#"{"role":"sender"}"#],
+        11,
+    );
+    s.run(1, &["history", space, "--scope", r#"{"reads":[]}"#], 11);
     let home = s.ok(&["create", "--home"]);
     let home = home["address"].as_str().unwrap();
     s.run(
@@ -750,18 +758,20 @@ fn signed_directory_lifecycle() {
         0,
     );
     s.run(2, &["members", space, "--delegation", "link"], 0);
-    s.run(
-        2,
-        &[
-            "members",
-            space,
-            "--delegation",
-            "link",
-            "--scope",
-            r#"{"role":"reader"}"#,
-        ],
-        11,
-    );
+    for (view, code) in [("members", 0), ("history", 11)] {
+        s.run(
+            2,
+            &[
+                view,
+                space,
+                "--delegation",
+                "link",
+                "--scope",
+                r#"{"role":"reader"}"#,
+            ],
+            code,
+        );
+    }
     let revoked = || {
         let listed = s.ok(&["delegation", "list", home]);
         assert_eq!(listed["rows"].as_array().unwrap().len(), 1);

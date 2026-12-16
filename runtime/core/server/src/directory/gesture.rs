@@ -1,5 +1,5 @@
-//! Trusted shell actions. Only the deployment can endorse an exact template
-//! and plan. Reviews are session-local and die with the signing connection.
+//! Trusted shell actions for installed templates and deployment surfaces.
+//! Reviews are session-local and die with the signing connection.
 
 use super::{Peer, create::Live};
 use crate::{auth::hex, lifecycle::now, plans::ReviewCrypto, protocol::EventMessage};
@@ -11,7 +11,7 @@ use commonfabric_core_kernel::trusted::{
 };
 use serde::Deserialize;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Surface {
     pub plan: String,
@@ -25,7 +25,37 @@ pub struct Surface {
 
 impl Surface {
     pub fn matches(&self, plan: PlanHash, verb: u32) -> bool {
-        self.plan == hex(&plan.0) && self.verb == verb
+        self.verb == verb && self.plan == hex(&plan.0)
+    }
+}
+
+impl super::CreationPolicy {
+    /// A mounted action carries the input names reconstructed by `review_action`
+    /// from the verified template. Explicit surfaces override that exact binding.
+    pub(super) fn surface(
+        &self,
+        plan: PlanHash,
+        verb: u32,
+        binding: Option<(&TemplateReview, &super::application::TemplateAction)>,
+    ) -> Option<Surface> {
+        let configured = self.reviewed_actions.iter().find(|s| {
+            s.matches(plan, verb)
+                && binding.is_none_or(|(a, _)| {
+                    s.template == hex(&a.template_hash) && s.action == a.action_node.to_string()
+                })
+        });
+        if let Some(surface) = configured {
+            return Some(surface.clone());
+        }
+        let (action, state) = binding?;
+        Some(Surface {
+            plan: hex(&plan.0),
+            verb,
+            template: hex(&action.template_hash),
+            action: action.action_node.to_string(),
+            purpose: format!("Reviewed handler {verb}"),
+            inputs: state.inputs.clone(),
+        })
     }
 }
 
@@ -35,30 +65,17 @@ impl Live {
         peer: &Peer,
         m: &Review,
         instance: [u8; 32],
-        action: Option<commonfabric_core_abi::space::TemplateReview>,
+        action: Option<TemplateReview>,
         settings: &super::CreationPolicy,
     ) -> Option<Vec<u8>> {
         let installed = self.instance_plan(peer, instance, None)?;
-        let surface = settings.reviewed_actions.iter().find(|s| {
-            s.matches(installed.hash, m.verb_id)
-                && action.is_none_or(|a| {
-                    s.template == hex(&a.template_hash) && s.action == a.action_node.to_string()
-                })
-        })?;
-        if action.is_some() && !peer.engine {
-            return None;
-        }
-        let bound = HandlerId(m.verb_id);
-        let template_handler = action.is_some()
-            && installed.plan.interface.reviewed_writers.contains(&bound)
-            && peer.verified.unrestricted();
-        let verb = installed
-            .plan
-            .interface
-            .verbs
-            .get(&VerbId(m.verb_id))
-            .filter(|_| !template_handler);
-        let handler = if let Some(verb) = verb {
+        let handler = if action.is_some() {
+            if !peer.engine || !peer.verified.unrestricted() {
+                return None;
+            }
+            HandlerId(m.verb_id)
+        } else {
+            let verb = installed.plan.interface.verbs.get(&VerbId(m.verb_id))?;
             let name = String::from_utf16(&verb.name.current.to_utf16()).ok()?;
             if !peer
                 .verified
@@ -67,11 +84,6 @@ impl Live {
                 return None;
             }
             verb.handler
-        } else {
-            if action.is_none() || !peer.engine || !peer.verified.unrestricted() {
-                return None;
-            }
-            HandlerId(m.verb_id)
         };
         if peer.session.acts_for
             || !installed.plan.handlers.contains_key(&handler)
@@ -91,9 +103,11 @@ impl Live {
         .collect::<std::collections::BTreeMap<_, _>>();
         let mut disclosed_bindings = Values::new();
         let mut owning_row = instance;
+        let surface;
         if let Some(a) = action {
             let state =
                 self.template_action(peer, instance, handler, &a, &mut Default::default())?;
+            surface = settings.surface(installed.hash, m.verb_id, Some((&a, &state)))?;
             if a.positions.space > state.positions.space
                 || a.positions
                     .user
@@ -108,11 +122,15 @@ impl Live {
             }
             owning_row = a.owning_row;
             disclosed_bindings = state.disclosed;
-        } else if installed
-            .plan
-            .policies
-            .values()
-            .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
+        } else {
+            surface = settings.surface(installed.hash, m.verb_id, None)?;
+        }
+        if action.is_none()
+            && installed
+                .plan
+                .policies
+                .values()
+                .any(|p| p.condition(atom_kind::UI_ACTION).is_some())
         {
             let mut policy = client::BrowserPolicy {
                 instance,
@@ -161,9 +179,9 @@ impl Live {
             expires_at,
             owning_row: hex(&owning_row),
             instance,
-            plan_hash: surface.plan.clone(),
-            template_hash: surface.template.clone(),
-            action_node: surface.action.clone(),
+            plan_hash: surface.plan,
+            template_hash: surface.template,
+            action_node: surface.action,
             positions,
             disclosed_bindings,
         };

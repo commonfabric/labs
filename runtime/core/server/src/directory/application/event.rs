@@ -38,12 +38,7 @@ type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 pub(super) enum Input<'a> {
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a Peer, &'a super::demand::Activation),
-    Verb(
-        &'a Peer,
-        &'a EventMessage,
-        Role,
-        Option<&'a crate::directory::Surface>,
-    ),
+    Verb(&'a Peer, &'a EventMessage, Role, Option<&'a CreationPolicy>),
     Response(&'a ResponseEvent),
 }
 
@@ -352,21 +347,19 @@ impl Live {
                     seed,
                 );
                 let limits = BatchLimits::default();
-                let challenge = crate::directory::gesture::challenge(peer, message);
-                let surface = settings.reviewed_actions.iter().find(|a| {
-                    a.matches(installed.hash, message.handler)
-                        && challenge.is_none_or(|c| {
-                            crate::auth::decode_hex::<32>(&a.template) == Some(c.template_hash)
-                                && a.action == c.action_node.to_string()
-                        })
-                });
                 let prepared = if queued.byte_len() > limits.max_bytes {
                     Err(ReasonClass::Budget)
-                } else if branch.is_some() && (surface.is_some() || message.evidence.is_some()) {
+                } else if branch.is_some()
+                    && (message.evidence.is_some()
+                        || settings
+                            .reviewed_actions
+                            .iter()
+                            .any(|s| s.matches(installed.hash, message.handler)))
+                {
                     Err(ReasonClass::Evidence)
                 } else {
                     execution.run(
-                        Input::Verb(peer, message, required, surface),
+                        Input::Verb(peer, message, required, Some(settings)),
                         &installed,
                         instance,
                         handler,
@@ -740,10 +733,11 @@ impl Execution<'_> {
             } else {
                 super::windows::Review::Fresh(&mut projection.labels)
             };
-            template = Some(
+            template = Some((
+                action,
                 live.review_action(peer, instance, handler, &action, source)
                     .ok_or(ReasonClass::Evidence)?,
-            );
+            ));
         }
         let Projection {
             configured,
@@ -796,7 +790,7 @@ impl Execution<'_> {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
         let mut claim = None;
-        if let Input::Verb(peer, message, _, surface) = input {
+        if let Input::Verb(peer, message, _, settings) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
             let target = if plan
@@ -824,17 +818,24 @@ impl Execution<'_> {
             } else {
                 None
             };
+            let surface = settings.and_then(|settings| {
+                settings.surface(
+                    installed.hash,
+                    message.handler,
+                    template.as_ref().map(|(action, state)| (action, state)),
+                )
+            });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
                 let id = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
-                    surface,
+                    surface.as_ref(),
                     &mut caller,
                     target,
                     template
                         .as_ref()
-                        .map(|t| (t, installed.hash, handler, event.ingress)),
+                        .map(|(_, t)| (t, installed.hash, handler, event.ingress)),
                 )
                 .map_err(|_| ReasonClass::Evidence)?
                 .ok_or(ReasonClass::Evidence)?;
@@ -949,7 +950,7 @@ impl Execution<'_> {
                     &mut labels,
                 )
                 .ok_or(ReasonClass::Invalid)?;
-                if let Some(template) = template {
+                if let Some((_, template)) = template {
                     let Value::Record(fields) = std::rc::Rc::make_mut(&mut argument.value) else {
                         return Err(ReasonClass::Invalid);
                     };
