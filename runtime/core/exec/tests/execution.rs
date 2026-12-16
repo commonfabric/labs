@@ -6361,3 +6361,285 @@ fn t_lang_3_bigint_literal_comparisons_match_reference() {
 
 #[path = "execution/bulk_fuel.rs"]
 mod bulk_fuel;
+
+fn seek_plan(count: bool) -> ExecutablePlan {
+    let mut plan = scan_plan(count);
+    let refs = plan_type(&mut plan, TypeDef::Array { element: REF });
+    let index = SearchIndexId(9);
+    let keys = commonfabric_core_verify::sorted_window_key(KEY, Direction::Ascending);
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .indexes
+        .insert(index, IndexDef::Ordered { keys });
+    let mut body = PureBody::new(vec![ROW]);
+    let v = body.add(
+        INT,
+        Operation::RowGet {
+            row: ValueId(0),
+            field: KEY,
+        },
+    );
+    let array = body.add(
+        refs,
+        Operation::RowSeek {
+            relation: REL,
+            index,
+            values: vec![v],
+            first: false,
+        },
+    );
+    let output = if count {
+        body.add(INT, Operation::ArrayLen { array })
+    } else {
+        array
+    };
+    let f = &mut plan.functions[1];
+    f.body.instructions = body.instructions;
+    f.body.exit = Exit::Return {
+        value: Some(output),
+    };
+    f.effects.reads.fields.insert(FieldUse {
+        relation: REL,
+        field: KEY,
+    });
+    plan.handlers.get_mut(&HANDLER).unwrap().effects = f.effects.clone();
+    plan.interface.verbs.get_mut(&VerbId(0)).unwrap().effects = f.effects.clone();
+    plan
+}
+
+#[test]
+fn t_core_18_keyed_handler_charges_matches_and_observes_nonmatching_classes() {
+    let plan = seek_plan(true);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 1);
+    let identity = SpaceIdentity::new(&[3; 32]);
+    let mut w = world(&labels);
+    let run = |w: &World, labels: &mut LabelDictionary| {
+        let arg = Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+            labels.public(),
+        );
+        Evaluator::new(
+            &verified,
+            w,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .trace_handler(HANDLER, vec![arg], 0, labels, 100)
+        .unwrap()
+    };
+    let mut fuel = None;
+    let mut start = 0;
+    for end in [1000, 10_000] {
+        for i in start..end {
+            insert_ordered(
+                &mut w,
+                REL,
+                &identity,
+                &labels,
+                i,
+                [(KEY, Value::Int(i as i64))],
+            );
+        }
+        start = end;
+        let result = run(&w, &mut labels);
+        assert_eq!(
+            result.result.unwrap(),
+            Datum::new(Value::Int(1), labels.public())
+        );
+        assert_eq!(result.fuel_used, *fuel.get_or_insert(result.fuel_used));
+        assert!(result.observations.scans.is_empty());
+        assert_eq!(result.observations.ranges.len(), 1);
+        let range = &result.observations.ranges[0];
+        for i in [7, 8] {
+            let k = key(&identity, i);
+            assert_eq!(range.conflicts(&k, w.rows.get(&k), None), i == 7);
+            assert_eq!(range.conflicts(&k, None, w.rows.get(&k)), i == 7);
+        }
+    }
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let shared = labels
+        .intern(Label {
+            confidentiality: vec![vec![
+                Atom::User("reader".into()),
+                Atom::User("other".into()),
+            ]],
+            ..Default::default()
+        })
+        .unwrap();
+    let mut small = world(&labels);
+    for i in 0..10 {
+        insert_ordered(
+            &mut small,
+            REL,
+            &identity,
+            &labels,
+            i,
+            [(KEY, Value::Int(i as i64))],
+        );
+    }
+    small.rows.get_mut(&key(&identity, 1)).unwrap().existence = shared;
+    small
+        .rows
+        .get_mut(&key(&identity, 2))
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = private.clone();
+    let expected = oracle::interpret_handler(
+        &plan,
+        HANDLER,
+        vec![oracle_value(&Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Int(7), labels.public()))].into()),
+            labels.public(),
+        ))],
+        &Environment {
+            world: &oracle_world(&small),
+            clearance: viewer.clearance(),
+            reader: None,
+            library: &BTreeMap::new(),
+            identity: &identity,
+            ingress: 0,
+        },
+        &mut labels,
+        65_536,
+    )
+    .unwrap()
+    .result
+    .unwrap();
+    let actual = run(&small, &mut labels).result.unwrap();
+    assert_eq!(actual.label, private);
+    assert_eq!(oracle_value(&actual), expected);
+    small.row_order.get_mut(&key(&identity, 3)).unwrap().1 = private.clone();
+    small
+        .rows
+        .get_mut(&key(&identity, 2))
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = labels.public();
+    assert_eq!(run(&small, &mut labels).result.unwrap().label, private);
+    let last = key(&identity, 9999);
+    w.rows
+        .get_mut(&last)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = private.clone();
+    let result = run(&w, &mut labels);
+    assert_eq!(result.result.unwrap().label, private);
+    w.rows.get_mut(&last).unwrap().existence = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("other".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    let before = run(&w, &mut labels);
+    assert!(before.result.is_err());
+    w.rows
+        .get_mut(&last)
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .value = Value::Int(-1).into();
+    assert_eq!(before.result, run(&w, &mut labels).result);
+}
+
+#[test]
+fn keyed_filter_labels_each_match_and_bounds_only_the_result() {
+    use commonfabric_core_oplib::collections::MAX_ELEMENTS;
+    let plan = seek_plan(false);
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 1);
+    let identity = SpaceIdentity::new(&[3; 32]);
+    let mut w = world(&labels);
+    let private = labels
+        .intern(Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        })
+        .unwrap();
+    for i in 0..=MAX_ELEMENTS + 1 {
+        let n = if i == 0 { 7 } else { 8 };
+        insert_ordered(
+            &mut w,
+            REL,
+            &identity,
+            &labels,
+            i as u64,
+            [(KEY, Value::Int(n))],
+        );
+    }
+    w.rows
+        .get_mut(&key(&identity, 1))
+        .unwrap()
+        .fields
+        .get_mut(&KEY)
+        .unwrap()
+        .label = private.clone();
+    for n in [7, 8] {
+        let arg = Datum::new(
+            Value::Record([(KEY.0, Datum::new(Value::Int(n), labels.public()))].into()),
+            labels.public(),
+        );
+        let expected = oracle::interpret_handler(
+            &plan,
+            HANDLER,
+            vec![oracle_value(&arg)],
+            &Environment {
+                world: &oracle_world(&w),
+                clearance: viewer.clearance(),
+                reader: None,
+                library: &BTreeMap::new(),
+                identity: &identity,
+                ingress: 0,
+            },
+            &mut labels,
+            10_000_000,
+        )
+        .unwrap()
+        .result;
+        let actual = Evaluator::new(
+            &verified,
+            &w,
+            &viewer,
+            &identity,
+            &Default::default(),
+            &Default::default(),
+        )
+        .trace_handler(HANDLER, vec![arg], 0, &mut labels, 10_000_000)
+        .unwrap()
+        .result;
+        if n == 8 {
+            assert_eq!(
+                actual.unwrap_err().fault,
+                commonfabric_core_exec::runtime::RunFault::ResourceLimit
+            );
+            assert_eq!(expected.unwrap_err().fault, oracle::RunFault::ResourceLimit);
+        } else {
+            let (actual, expected) = (actual.unwrap(), expected.unwrap());
+            assert_eq!(actual.label, expected.label);
+            let (Value::Array(a), oracle::Value::Array(b)) = (&*actual.value, &*expected.value)
+            else {
+                panic!()
+            };
+            assert_eq!((a.len(), b.len()), (1, 1));
+            assert_eq!(a[0].label, private);
+            assert_eq!(a[0].label, b[0].label);
+        }
+    }
+}

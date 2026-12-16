@@ -705,6 +705,7 @@ fn executable_sites(plan: &ExecutablePlan) -> BTreeSet<SiteId> {
                 op if plan.member_scan(op).is_some() => {}
                 Operator::Join { site, .. }
                 | Operator::Group { site, .. }
+                | Operator::FirstRows { site, .. }
                 | Operator::Distinct { site, .. }
                 | Operator::ApplyWithArguments { site, .. }
                 | Operator::IndexedSearch { site, .. }
@@ -804,6 +805,7 @@ impl MigrationFunction<'_> {
                         | Operation::Query { .. }
                         | Operation::RowGet { .. }
                         | Operation::RowExists { .. }
+                        | Operation::RowSeek { .. }
                         | Operation::RowScan { .. }
                         | Operation::RowProbe { .. }
                         | Operation::RowResolve { .. }

@@ -590,7 +590,15 @@ impl<'a> Lower<'a, '_> {
                             .id,
                         );
                     }
-                    let v = self.expected(f, &spread.argument, ty)?;
+                    let v = if matches!(
+                        self.graph.checked(&f.file, spread.argument.span())?,
+                        Ty::Set(_)
+                    ) {
+                        let set = self.expr(f, &spread.argument)?;
+                        f.push(ty, Operation::SetValues { set: set.id }, set.trace)
+                    } else {
+                        self.expected(f, &spread.argument, ty)?
+                    };
                     trace.extend(v.trace);
                     arrays.push(v.id);
                     continue;

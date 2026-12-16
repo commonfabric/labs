@@ -170,6 +170,15 @@ describe("plan-codec", () => {
           nodes: [{
             rowType: query.nodes[0].rowType,
             operator: { variant: "Present", field: { relation: 1, field: 1 } },
+          }, {
+            rowType: query.nodes[0].rowType,
+            operator: {
+              variant: "FirstRows",
+              from: { node: 0, rowType: query.nodes[0].rowType },
+              key: 0,
+              compare: 1,
+              site: new Uint8Array(32),
+            },
           }],
           output: { ...query.output, node: 0 },
         }]]),
@@ -246,7 +255,7 @@ describe("plan-codec", () => {
       ).toThrow("InvalidInteger");
     });
 
-    it("round-trips BlobSource, Blob, and operations 102 through 107", () => {
+    it("round-trips BlobSource, Blob, and operations 102 through 108", () => {
       const plan = decodeExecutablePlan(RUST_EXECUTABLE);
       const firstFn = plan.functions[0]!;
       const blobTypeId = plan.types.length;
@@ -287,6 +296,16 @@ describe("plan-codec", () => {
             variant: "MyRole" as const,
             viewer: 0,
             reference: 0,
+          },
+        },
+        {
+          result: 6,
+          operation: {
+            variant: "RowSeek" as const,
+            relation: 0,
+            index: 1,
+            values: [0, 1],
+            first: true,
           },
         },
       ];

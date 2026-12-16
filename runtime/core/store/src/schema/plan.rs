@@ -220,6 +220,10 @@ impl Schema {
                     Operator::Distinct { key, .. } | Operator::Group { key, .. } => {
                         functions.push(*key)
                     }
+                    Operator::FirstRows { key, compare, .. } => {
+                        functions.push(*key);
+                        functions.extend(*compare);
+                    }
                     Operator::Lookup { from, field } => {
                         query_fields
                             .entry(from.row_type)
@@ -523,10 +527,47 @@ impl Schema {
         )
     }
 
+    pub(crate) fn has_lookup(&self) -> bool {
+        self.indexes.values().any(|i| {
+            let [
+                prefix @ ..,
+                (Column::Occurrence, false),
+                (Column::Id, false),
+            ] = i.keys.as_slice()
+            else {
+                return false;
+            };
+            !prefix.is_empty()
+                && prefix
+                    .iter()
+                    .all(|(c, d)| matches!(c, Column::Field(_)) && !d)
+        })
+    }
+
+    /// A missing field has no class. Use a sentinel outside the class ID
+    /// range so that a tuple comparison never stops at SQL NULL.
+    pub(crate) fn projection_labels(&self) -> Vec<String> {
+        let mut labels = vec![String::from("exist"), String::from("deriv")];
+        labels.extend(self.fields.keys().map(|id| format!("coalesce(l_{id},-1)")));
+        labels
+    }
+
+    pub(crate) fn admission_index(&self, table: &str) -> String {
+        let labels = self.projection_labels().join(",");
+        format!("CREATE INDEX {table}_admission ON {table} (owner, part, {labels})")
+    }
+
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
         let mut indexes = vec![format!(
             "CREATE INDEX {table}_exp ON {table} (expiry) WHERE expiry IS NOT NULL"
         )];
+        // A handler can append on a miss without loading the prefix.
+        if self.has_lookup() {
+            indexes.push(self.admission_index(table));
+            indexes.push(format!(
+                "CREATE INDEX {table}_positions ON {table} (owner, part, occurrence)"
+            ));
+        }
         for (name, access) in &self.indexes {
             for reversed in [false, true] {
                 let order = self.order(access, reversed, 0);

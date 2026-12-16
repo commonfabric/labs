@@ -102,16 +102,12 @@ const search = handler<{ text: string }, Pick<MirrorInput, "query">>(
   },
 );
 
+const newest = (a: Message, b: Message) => b.sentAt - a.sentAt;
+
 export const Mirror = pattern((state: PatternState<MirrorInput>) => {
   const { messages, selected } = state;
   const query = state.query;
-  const newest = new Map<string, number>();
-  for (const row of messages) {
-    newest.set(
-      row.conversation,
-      Math.max(newest.get(row.conversation) ?? 0, row.sentAt),
-    );
-  }
+  const conversations = [...new Set(messages.map((row) => row.conversation))];
   return {
     ingested: state.ingested,
     // Row views: a client reads these in windows, and the engine can answer
@@ -126,11 +122,10 @@ export const Mirror = pattern((state: PatternState<MirrorInput>) => {
       weights: [2, 1, 1],
       prefix: true,
     }).slice(0, 50),
-    // The newest message of each conversation. The language has no grouping
-    // query, so this is computed as a value in the pattern body.
-    threads: messages.filter((row) =>
-      newest.get(row.conversation) === row.sentAt
-    ).toSorted((a, b) => b.sentAt - a.sentAt).slice(0, 50).map((row) => ({
+    threads: conversations.map((conversation) =>
+      messages.filter((row) => row.conversation === conversation)
+        .toSorted(newest)[0]
+    ).toSorted(newest).slice(0, 50).map((row) => ({
       conversation: row.conversation,
       sender: row.sender,
       subject: row.subject,

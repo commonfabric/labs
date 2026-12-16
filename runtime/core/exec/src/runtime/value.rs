@@ -118,7 +118,7 @@ impl CollectionIndex {
 }
 
 /// SameValueZero keys. Each verified collection has one declared key type.
-#[derive(Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Eq, Ord, PartialEq, PartialOrd)]
 pub(super) enum ScalarKey {
     Undefined,
     Null,

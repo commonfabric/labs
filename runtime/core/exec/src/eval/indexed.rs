@@ -1,5 +1,10 @@
 //! Reads windows from a single durable position, merging approved class streams.
 
+#[cfg(not(target_arch = "wasm32"))]
+mod first;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod groups;
+
 use crate::Refusal;
 use commonfabric_core_store::{
     image::{Cursor, RelationImage, Row},
@@ -10,6 +15,7 @@ use std::{
     collections::{BTreeSet, BinaryHeap},
 };
 
+#[derive(Clone, Copy)]
 pub enum Source<'a> {
     Loaded(&'a RelationImage),
     #[cfg(not(target_arch = "wasm32"))]
@@ -415,6 +421,14 @@ impl Evaluator<'_> {
         counters: &mut EvalCounters,
     ) -> Result<Option<QueryOutput>, Refusal> {
         let query = self.plan.queries.get(&id).ok_or(Refusal::Missing)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if query
+            .nodes
+            .get(1)
+            .is_some_and(|n| matches!(n.operator, Operator::FirstRows { .. }))
+        {
+            return self.indexed_first(id, access, labels, budget, counters);
+        }
         let (scan, window) = match query.nodes.as_slice() {
             [scan, window] => (scan, window),
             #[cfg(not(target_arch = "wasm32"))]
@@ -580,6 +594,8 @@ impl Evaluator<'_> {
 /// the equal range and leaves input order to the ordinary evaluator.
 #[derive(Clone)]
 pub struct SortedWindow {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub first: Option<groups::FirstRows>,
     pub relation: RelationId,
     pub index: Index,
     pub rows: Option<u32>,
@@ -617,6 +633,26 @@ impl SortedWindow {
         let classes = snapshot.projection_classes(key, self.index, time, owner)?;
         if classes.iter().any(|&class| !allows(class)) {
             return Ok(None);
+        }
+        if let Some(first) = &self.first {
+            let indexes = commonfabric_core_store::binding::groups::Groups {
+                relation: key,
+                ordered: self.index,
+                grouped: first.grouped,
+                owner,
+                time,
+            };
+            // Subtraction ties NaN with every rank even without an outer sort.
+            if !indexes.ordered_ranks(snapshot, &allows)? {
+                return Ok(None);
+            }
+            return first.rows(
+                snapshot,
+                indexes,
+                &classes,
+                self.rows.unwrap_or(u32::MAX) as usize,
+                allows,
+            );
         }
         let page = |class, prefix: &[Option<Value>], limit| {
             snapshot.scoped_window(
@@ -759,6 +795,10 @@ pub fn sorted_window_for(
     use commonfabric_core_ir::plan::{Constant, Literal};
     let query = plan.queries.get(&id)?;
     let read = commonfabric_core_verify::row_lookup(plan, id)?;
+    #[cfg(target_arch = "wasm32")]
+    if read.grouped.is_some() {
+        return None;
+    }
     let relation = read.relation;
     let definition = plan.relations.get(&relation)?;
     if definition.scope != Scope::PerSpace
@@ -799,6 +839,11 @@ pub fn sorted_window_for(
         None
     };
     let selection = |equality| SortedWindow {
+        #[cfg(not(target_arch = "wasm32"))]
+        first: read.grouped.map(|index| groups::FirstRows {
+            grouped: Index::Declared(index.0),
+            demand: Default::default(),
+        }),
         relation,
         index: Index::Declared(index.0),
         rows,
@@ -851,7 +896,7 @@ pub fn sorted_window_for(
 
 /// Whether every field of the relation is a scalar the index's reader
 /// materializes as the loader does.
-fn plain_columns(
+pub fn plain_columns(
     plan: &ExecutablePlan,
     definition: &commonfabric_core_ir::plan::RelationDef,
 ) -> bool {
@@ -898,4 +943,49 @@ impl Evaluator<'_> {
         }
         self.query(id, args, labels, budget, counters)
     }
+}
+
+/// Returns the handler's equality indexes, excluding any relation also
+/// reached by a scan or a move. Nested arms and called helpers count.
+pub fn handler_seeks(
+    plan: &ExecutablePlan,
+    handler: &commonfabric_core_ir::plan::HandlerDef,
+) -> Option<BTreeSet<(RelationId, commonfabric_core_ir::plan::SearchIndexId)>> {
+    let mut seeks = BTreeSet::new();
+    let mut mandatory = BTreeSet::new();
+    let effects = &handler.effects;
+    let mut functions = vec![handler.function];
+    let mut visited = BTreeSet::new();
+    while let Some(id) = functions.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let function = plan.functions.get(id.0 as usize)?;
+        functions.extend(function.calls.iter().copied());
+        let mut blocks = vec![&function.body];
+        while let Some(block) = blocks.pop() {
+            for ins in &block.instructions {
+                match &ins.operation {
+                    Operation::RowSeek {
+                        relation, index, ..
+                    } => {
+                        seeks.insert((*relation, *index));
+                    }
+                    Operation::RowScan { relation } | Operation::RowProbe { relation, .. } => {
+                        mandatory.insert(*relation);
+                    }
+                    Operation::RowMoveAfter { .. } => mandatory.extend(&effects.removes),
+                    Operation::Block { arm } => blocks.push(&arm.body),
+                    Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
+                    Operation::Loop { body, .. } => blocks.push(body),
+                    Operation::Switch { arms, default, .. } => {
+                        blocks.extend(arms.values().chain(default.as_deref()).map(|a| &a.body))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    seeks.retain(|(r, _)| !mandatory.contains(r));
+    Some(seeks)
 }

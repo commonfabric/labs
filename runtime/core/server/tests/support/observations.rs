@@ -1220,8 +1220,9 @@ type State={items:Default<{key:string,note:string}[],[]>; count?:Wish<number,"ho
 const seed=handler<void,State>((_,s)=>{
     for (const key of ["a","b"]) s.items.push({key,note:key});
 });
+const total=handler<void,Pick<State,"items">>((_,s)=>s.items.filter(r=>r.key==="a").length);
 export const List=pattern((s:PatternState<State>)=>({
-    seed:seed(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
+    seed:seed(s), total:total(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
 }));
 "#;
     let (frame, lock, target) = install_instance(
@@ -1293,7 +1294,18 @@ async fn t_view_26_home_grant_checks_clearance_on_unloaded_fields() {
     let server = Server::start(dir.path(), 99).await;
     // Without a Home fallback, the grant contributes no clearance check.
     let mut owner = server.connect(1).await;
+    let count = unit_event(&mut owner, app, "total", 8).await;
     let session = read_session(&server, &mut owner, 1, false).await;
+    let reply = multiplex::routed(
+        &mut owner,
+        session,
+        ClientMessage::Event(count).encode().unwrap(),
+    )
+    .await;
+    assert_eq!(
+        result(&FrameMessage::decode_batch(&reply).unwrap().0),
+        &Value::Number(1f64.to_bits())
+    );
     let reply = multiplex::routed(&mut owner, session, subscription(app.0, app.1, view)).await;
     let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
         panic!("expected the public match")
@@ -1312,7 +1324,19 @@ async fn t_view_26_home_grant_checks_clearance_on_unloaded_fields() {
     .await;
     assert!(matches!(result(&home), Value::Bytes(_)));
     let mut owner = server.connect(1).await;
+    let count = unit_event(&mut owner, app, "total", 9).await;
     let session = read_session(&server, &mut owner, 1, false).await;
+    let reply = multiplex::routed(
+        &mut owner,
+        session,
+        ClientMessage::Event(count).encode().unwrap(),
+    )
+    .await;
+    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+    assert!(
+        matches!(&frame.replies[0].kind,Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
+        "{frame:?}"
+    );
     let reply = multiplex::routed(&mut owner, session, subscription(app.0, app.1, view)).await;
     assert!(matches!(
         ServerMessage::decode(&reply).unwrap(),
@@ -1321,5 +1345,241 @@ async fn t_view_26_home_grant_checks_clearance_on_unloaded_fields() {
             ..
         })
     ));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_core_18_sqlite_row_seek_observes_staged_changes_and_withheld_nonmatches() {
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_store::schema::{RelationKey, Value as Column};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+type State={items:Default<{key:string,n:number}[],[]>};
+const seed=handler<void,State>((_,s)=>{
+    for (const key of ["a","a","other"]) s.items.push({key,n:1});
+});
+const edit=handler<void,State>((_,s)=>{
+    const a=s.items.find(r=>r.key==="a");
+    if (a===undefined) throw new Error("missing first");
+    a.n=2;
+    a.key="b";
+    const second=s.items.find(r=>r.key==="a");
+    if (second===undefined) throw new Error("missing second");
+    s.items.remove(second);
+    s.items.push({key:"b",n:3});
+    const both=s.items.filter(r=>r.key==="b");
+    if (both.length!==2) throw new Error("wrong count");
+    let expected=2;
+    for (const item of both) {
+        if (item.n!==expected) throw new Error("wrong order");
+        expected=expected+1;
+    }
+    if (s.items.find(r=>r.key==="a")!==undefined) throw new Error("stale key");
+});
+const count=handler<void,State>((_,s)=>s.items.filter(r=>r.key==="b").length);
+export const List=pattern((s:PatternState<State>)=>({seed:seed(s),edit:edit(s),count:count(s)}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "seed", 7).await;
+    invoke_unit(&mut owner, app, "edit", 8).await;
+    server.stop().await;
+
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let number = lock.relations.active["entry#List.items"];
+        let relation = RelationKey {
+            lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+            relation: RelationId(number),
+        };
+        let plan = store
+            .retained_plans()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.header.lineage == relation.lineage)
+            .unwrap();
+        for name in ["edit", "count"] {
+            let verb = plan
+                .interface
+                .verbs
+                .values()
+                .find(|v| v.name.current.index_key() == name.as_bytes())
+                .unwrap();
+            let seeks = commonfabric_core_exec::eval::indexed::handler_seeks(
+                &plan,
+                &plan.handlers[&verb.handler],
+            )
+            .unwrap();
+            assert!(seeks.iter().any(|(r, _)| *r == relation.relation), "{name}");
+        }
+        let key = lock.fields[&number].active["key"];
+        let mut rows = store.read(|s| s.scan_relation(relation)).unwrap();
+        rows.sort_by_key(|r| r.occurrence.clone());
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].fields[&key], Column::text(&"b".into()));
+        assert_eq!(rows[2].fields[&key], Column::text(&"b".into()));
+        let row = &mut rows[1];
+        assert_eq!(row.fields[&key], Column::text(&"other".into()));
+        let class = LabelStore::open(&store)
+            .unwrap()
+            .write(&mut store, |tx| tx.intern_class(private()))
+            .unwrap();
+        row.labels.existence = class;
+        assert!(!row.visibility.is_empty());
+        for visibility in row.visibility.values_mut() {
+            *visibility = class;
+        }
+        store.write(|w| w.upsert(relation, row)).unwrap();
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let count = unit_event(&mut owner, app, "count", 9).await;
+    assert_eq!(
+        result(&invoke(&mut owner, count).await),
+        &Value::Number(2f64.to_bits())
+    );
+    let (mut bounded, _) = server
+        .scoped(
+            1,
+            vec![],
+            Some(
+                Scope {
+                    reads: Some(vec![]),
+                    ..Scope::ALL
+                }
+                .encode()
+                .unwrap(),
+            ),
+        )
+        .await;
+    let mut viewer = server.connect(2).await;
+    let count = unit_event(&mut viewer, app, "count", 11).await;
+    let hidden = invoke(&mut viewer, count).await;
+    assert!(
+        matches!(receipt(&hidden).disposition, Disposition::Undisclosed),
+        "{hidden:?}"
+    );
+    let count = unit_event(&mut bounded, app, "count", 10).await;
+    let denied = invoke(&mut bounded, count).await;
+    assert!(
+        matches!(&denied.replies[0].kind,
+        Outcome::Rejected { reason } if reason.class() == ReasonClass::NotFound),
+        "{denied:?}"
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_view_26_first_rows_use_full_comparators_and_fall_back_for_nan() {
+    use commonfabric_core_exec::eval::indexed::sorted_window;
+    use commonfabric_core_ir::plan::{LineageId, RelationId, ViewId};
+    use commonfabric_core_store::schema::{RelationKey, Value as Column};
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default} from "@commonfabric/pattern-language";
+interface Item { group:string; name:string; priority:number; sentAt:number }
+type State={items:Default<Item[],[]>};
+const seed=handler<void,State>((_,s)=>{
+    for (const sentAt of [1,2,3,4]) {
+        const name=sentAt===1?"first":sentAt===2?"alpha":sentAt===3?"winner":"last";
+        const priority=sentAt===1 || sentAt===4 ? 1 : 2;
+        s.items.push({group:"x",name,priority,sentAt});
+    }
+});
+const recent=(a:Item,b:Item)=>b.sentAt-a.sentAt;
+const priority=(a:Item,b:Item)=>b.priority-a.priority || b.sentAt-a.sentAt;
+const byName=(a:Item,b:Item)=>a.name<b.name?-1:a.name>b.name?1:0;
+export const List=pattern((s:PatternState<State>)=>{
+    const {items}=s;
+    const groups=[...new Set(items.map(r=>r.group))];
+    return {
+        seed:seed(s),
+        recent:groups.map(g=>items.filter(r=>r.group===g).toSorted(recent)[0]).map(r=>r.name),
+        priority:groups.map(g=>items.filter(r=>r.group===g).toSorted(priority)[0]).map(r=>r.name),
+        byName:groups.map(g=>items.filter(r=>r.group===g).toSorted(byName)[0]).map(r=>r.name)
+    };
+});
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "seed", 7).await;
+    let view = |name: &str| lock.views.active[&format!("entry#List.{name}")];
+    for (name, winner) in [
+        ("priority", "winner"),
+        ("byName", "alpha"),
+        ("recent", "last"),
+    ] {
+        let page = rows(&mut owner, app, view(name), None).await;
+        assert_eq!(ids(&page).len(), 1);
+        assert_value(&page, Value::text(&winner.into()));
+    }
+    server.stop().await;
+    {
+        let mut store = Store::open(
+            sharded_path(&dir.path().join("directory/data"), target.0).join("space.sqlite"),
+        )
+        .unwrap();
+        let number = lock.relations.active["entry#List.items"];
+        let key = RelationKey {
+            lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+            relation: RelationId(number),
+        };
+        let plan = store
+            .retained_plans()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.header.lineage == key.lineage)
+            .unwrap();
+        let window = |name| sorted_window(&plan, plan.views[&ViewId(view(name))].query);
+        assert!(window("priority").is_none() && window("byName").is_none());
+        let recent = window("recent").unwrap();
+        assert!(recent.first.is_some() && !recent.sorted && recent.rows.is_none());
+        let seek = |store: &Store| {
+            store
+                .read(|s| recent.seek(s, key, &app.1, 0, &[], |_| true))
+                .unwrap()
+        };
+        assert_eq!(seek(&store).unwrap().len(), 1);
+        let mut first = store
+            .read(|s| s.scan_relation(key))
+            .unwrap()
+            .into_iter()
+            .min_by_key(|r| r.occurrence.clone())
+            .unwrap();
+        first.fields.insert(
+            lock.fields[&number].active["sentAt"],
+            Column::number(f64::NAN),
+        );
+        store.write(|w| w.upsert(key, &first)).unwrap();
+        assert!(seek(&store).is_none());
+    }
+    let server = Server::start(dir.path(), 99).await;
+    let page = rows(&mut server.connect(1).await, app, view("recent"), None).await;
+    assert_eq!(ids(&page).len(), 1);
+    assert_value(&page, Value::text(&"first".into()));
     server.stop().await;
 }

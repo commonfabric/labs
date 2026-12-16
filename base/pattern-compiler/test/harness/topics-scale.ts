@@ -1,11 +1,15 @@
 /** Supplies the native scale test with the Topics plans and locked query IDs. */
 
-import { fromFileUrl, join } from "@std/path";
+import { fromFileUrl, join, resolve } from "@std/path";
 
 import { decodeExecutablePlan, parsePlanLock } from "../../src/plan/mod.ts";
 
 const core = fromFileUrl(new URL("../../../../runtime/core/", import.meta.url));
-const output = join(core, "target/topics-scale");
+const output = resolve(
+  core,
+  Deno.env.get("CARGO_TARGET_DIR") || "target",
+  "topics-scale",
+);
 
 // The Rust test reads the fixtures in a process with read access only.
 if (Deno.args[0] === "--prepare") {

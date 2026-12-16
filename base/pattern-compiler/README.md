@@ -78,5 +78,6 @@ codec without loading TypeScript. The package root also exports these helpers.
 The Rust Topics scale test reads prepared fixtures with read-only permissions.
 From the repository root, run
 `deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare`
-before the test to compile the survey and mapped board into
-`runtime/core/target/topics-scale/`.
+before the test to compile the survey and mapped board into `topics-scale/`
+under the Cargo target directory. This defaults to `runtime/core/target/`. If
+you set `CARGO_TARGET_DIR`, use the same value for preparation and testing.

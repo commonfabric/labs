@@ -118,6 +118,7 @@ pub struct Evaluator<'a> {
     pub audit: Option<&'a Audit<'a>>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub reader: Option<&'a dyn SnapshotReader>,
+    pub seek: Option<&'a crate::runtime::Seek<'a>>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a PlanTable<PolicyId, TimedLabel>>,
@@ -167,6 +168,7 @@ impl<'a> Evaluator<'a> {
             reader: None,
             derivations: None,
             audit: None,
+            seek: None,
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,

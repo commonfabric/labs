@@ -7,6 +7,8 @@ pub struct Lookup {
     pub relation: RelationId,
     pub equality: Option<Equality>,
     pub sort: Option<(FieldId, Direction)>,
+    group_keys: Vec<OrderKey>,
+    pub grouped: Option<SearchIndexId>,
     pub window: Option<Window>,
 }
 
@@ -18,6 +20,9 @@ pub struct Equality {
 
 impl Lookup {
     pub fn keys(&self) -> Vec<OrderKey> {
+        if self.grouped.is_some() && self.sort.is_none() {
+            return self.group_keys.clone();
+        }
         let asc = |column| OrderKey {
             column,
             direction: Direction::Ascending,
@@ -80,10 +85,88 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
         relation,
         equality: None,
         sort: None,
+        group_keys: vec![],
+        grouped: None,
         window: None,
     };
     for (i, node) in rest.iter().enumerate() {
         let from = match &node.operator {
+            Operator::FirstRows {
+                from,
+                key,
+                compare: inner,
+                ..
+            } if i == 0 => {
+                let sort = inner.map(|id| row_field_sort(plan, id)).unwrap_or(None);
+                if inner.is_some() && !matches!(sort,Some((r,_,_)) if r==relation) {
+                    return None;
+                }
+                if let Some(QueryNode {
+                    operator: Operator::Sort { compare, .. },
+                    ..
+                }) = rest.get(1)
+                {
+                    if sort.is_none()
+                        || row_field_sort(plan, *compare) != sort
+                        || !matches!(rest.get(2)?.operator, Operator::Window { .. })
+                    {
+                        return None;
+                    }
+                } else if !rest[1..]
+                    .iter()
+                    .all(|n| matches!(n.operator, Operator::Map { .. }))
+                {
+                    return None;
+                }
+                let body = &plan.functions.get(key.0 as usize)?.body;
+                let [resolve, column] = body.instructions.as_slice() else {
+                    return None;
+                };
+                let Operation::RowResolve {
+                    relation: r,
+                    row: ValueId(0),
+                } = resolve.operation
+                else {
+                    return None;
+                };
+                let Operation::RowGet {
+                    row: ValueId(1),
+                    field,
+                } = column.operation
+                else {
+                    return None;
+                };
+                if r != relation
+                    || !matches!(
+                        body.exit,
+                        Exit::Return {
+                            value: Some(ValueId(2))
+                        }
+                    )
+                    || def.fields.get(&field)?.ty.optional
+                {
+                    return None;
+                }
+                let mut expected = vec![OrderKey {
+                    column: OrderColumn::Field { field },
+                    direction: Direction::Ascending,
+                }];
+                if let Some((_, rank, direction)) = sort {
+                    expected.extend(sorted_window_key(rank, direction));
+                } else {
+                    expected.extend([OrderColumn::InputOrder, OrderColumn::RowIdentity].map(
+                        |column| OrderKey {
+                            column,
+                            direction: Direction::Ascending,
+                        },
+                    ));
+                }
+                read.group_keys = expected.clone();
+                read.grouped = Some(def.indexes.iter().find_map(|(&id, index)| {
+                    matches!(index,IndexDef::Ordered{keys} if *keys==expected).then_some(id)
+                })?);
+                from
+            }
             Operator::Project {
                 from,
                 sources,
@@ -148,7 +231,10 @@ pub fn row_lookup(plan: &ExecutablePlan, id: QueryId) -> Option<Lookup> {
             return None;
         }
     }
-    (read.equality.is_some() || (read.sort.is_some() && read.window.is_some())).then_some(read)
+    (read.grouped.is_some()
+        || read.equality.is_some()
+        || (read.sort.is_some() && read.window.is_some()))
+    .then_some(read)
 }
 
 // The complete body must compute the equality. A residual condition could

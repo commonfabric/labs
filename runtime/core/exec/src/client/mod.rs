@@ -991,10 +991,11 @@ impl BrowserCore {
             &self.pending,
             &mut world,
             &mut self.labels,
-            &mut |event, run, _, _| {
+            &mut |event, run, _, _, revisions| {
                 if !session_local {
                     candidates.push(prediction::Candidate {
                         id: &event.id,
+                        revisions,
                         edits: run.changes,
                         allocations: run.observations.allocations,
                     });
@@ -1753,7 +1754,7 @@ impl BrowserCore {
                 &self.pending,
                 &mut world,
                 &mut self.labels,
-                &mut |event, _, world, labels| {
+                &mut |event, _, world, labels, _| {
                     if !event.holes.is_empty()
                         && let (Some(current), Some(next)) =
                             (&mut scene, compose(world, labels, &mut self.counters))
@@ -1795,14 +1796,22 @@ impl Replay<'_> {
         events: &'e [Pending],
         world: &mut World,
         labels: &mut LabelDictionary,
-        visit: &mut dyn FnMut(&'e Pending, crate::runtime::Run, &World, &mut LabelDictionary),
+        visit: &mut dyn FnMut(
+            &'e Pending,
+            crate::runtime::Run,
+            &World,
+            &mut LabelDictionary,
+            prediction::Revisions,
+        ),
     ) {
         let mut failed = PlanSet::new();
         for event in events {
+            let mut revisions = Vec::new();
             if same_target(self.request, event)
-                && let Some(run) = event.replay(self, world, labels, &mut failed)
+                && let Some(run) =
+                    event.replay(self, world, labels, Some(&mut revisions), &mut failed)
             {
-                visit(event, run, world, labels);
+                visit(event, run, world, labels, revisions);
             }
         }
     }
@@ -1814,7 +1823,7 @@ impl Replay<'_> {
             .iter_mut()
             .filter(|event| same_target(self.request, event))
         {
-            let run = event.replay(self, world, labels, &mut failed);
+            let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
                 event.record(run);
             }

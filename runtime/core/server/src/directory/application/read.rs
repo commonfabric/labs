@@ -24,6 +24,7 @@ use commonfabric_core_ir::{
 use std::collections::BTreeMap;
 
 pub(crate) struct Read {
+    grouped: commonfabric_core_exec::eval::indexed::groups::Demand,
     initial: Option<Box<InstancePlan>>,
     delivery: Option<Delivery>,
     pub(super) browser: Option<super::ui::Browser>,
@@ -204,6 +205,7 @@ impl Read {
         Some(Self {
             instance,
             hash: plan.hash,
+            grouped: Default::default(),
             initial: Some(Box::new(plan)),
             slot,
             browser,
@@ -362,7 +364,7 @@ impl Read {
             (computed, failure, deferred)
         };
         let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
-        let names = super::reads::view(
+        let mut names = super::reads::view(
             &installed.plan,
             self.slot,
             &params,
@@ -372,6 +374,9 @@ impl Read {
                 .is_empty()
                 .then_some(demand.window.count),
         );
+        if let Some(named) = &mut names {
+            named.demand(&self.grouped);
+        }
         let pin = check_loads() || names.as_ref().is_some_and(|n| n.indexed());
         let compare = || {
             let (computed, failure, deferred) = compute(names);

@@ -660,6 +660,52 @@ fn t_store_17_migrates_layouts_and_promotes_columns_atomically() {
     );
 }
 
+#[test]
+fn adding_a_field_keeps_projection_admission_covered() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space");
+    let mut store = Store::open(&path).unwrap();
+    let mut plan = plan();
+    let relation = plan.relations.get_mut(&RELATION.relation).unwrap();
+    let IndexDef::Ordered { keys } = relation.indexes.get_mut(&SearchIndexId(17)).unwrap() else {
+        panic!()
+    };
+    keys.extend(
+        [OrderColumn::InputOrder, OrderColumn::RowIdentity].map(|column| OrderKey {
+            column,
+            direction: Direction::Ascending,
+        }),
+    );
+    store.install_plan(&plan).unwrap();
+    store
+        .write(|w| w.upsert(RELATION, &row(1, GRANTED)))
+        .unwrap();
+    plan.relations
+        .get_mut(&RELATION.relation)
+        .unwrap()
+        .fields
+        .insert(FieldId(43), field(3, StorageClass::Packed));
+    store.install_plan(&plan).unwrap();
+    let mut reader = store.reader().unwrap();
+    reader.take_work();
+    assert!(
+        reader
+            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
+            .unwrap()
+    );
+    let work = reader.take_work();
+    assert_eq!(work.read_sorts, 0);
+    let mut private = row(2, GRANTED);
+    private.fields.insert(43, Value::Bytes(vec![1]));
+    private.field_labels.insert(43, WITHHELD);
+    store.write(|w| w.upsert(RELATION, &private)).unwrap();
+    assert!(
+        !reader
+            .read(|s| s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD))
+            .unwrap()
+    );
+}
+
 /// Default keys need no dictionary entries. An unknown key class refuses
 /// the installation before publication.
 #[test]

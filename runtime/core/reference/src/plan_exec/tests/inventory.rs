@@ -373,6 +373,15 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
         Some(RESPONSE),
     );
     body.add(RowScan { relation: RELATION }, Some(REFERENCES));
+    body.add(
+        RowSeek {
+            relation: RELATION,
+            index: SearchIndexId(2),
+            values: vec![integer],
+            first: false,
+        },
+        Some(REFERENCES),
+    );
     let resolved = body.add(
         RowResolve {
             relation: RELATION,
@@ -428,10 +437,10 @@ fn boundaries(body: &mut Body, integer: ValueId, vector: ValueId) -> [Operation;
                 row: new_row,
                 field: FIELD,
             },
-            OPTIONAL_INT,
+            INT,
         ),
         (RowExists { row: new_row }, BOOL),
-        (FieldGet { reference }, OPTIONAL_INT),
+        (FieldGet { reference }, INT),
         (
             Query {
                 query: QueryId(0),
@@ -835,6 +844,8 @@ fn inventory_queries(plan: &mut ExecutablePlan, fixture: &mut Fixture) {
     let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
         unreachable!()
     };
+    fields.insert(FIELD, field(INT));
+    relation.fields.get_mut(&FIELD).unwrap().ty = field(INT);
     for (field_id, ty) in [(FieldId(1), TEXT), (FieldId(2), VECTOR)] {
         let mut ty = field(ty);
         ty.optional = true;
@@ -846,6 +857,12 @@ fn inventory_queries(plan: &mut ExecutablePlan, fixture: &mut Fixture) {
             .insert((RELATION, field_id), fixture.public.clone());
     }
     relation.indexes = BTreeMap::from([
+        (
+            SearchIndexId(2),
+            IndexDef::Ordered {
+                keys: commonfabric_core_verify::sorted_window_key(FIELD, Direction::Ascending),
+            },
+        ),
         (
             SearchIndexId(0),
             IndexDef::Text {
@@ -1310,7 +1327,10 @@ fn install(fixture: &mut Fixture) -> (ExecutablePlan, HandlerId, Vec<Datum>, Exe
     );
     let handle_value = || fixture.public(Value::Reference(Reference::Handle(handle)));
     let args = vec![
-        fixture.public(Value::Record(BTreeMap::new())),
+        fixture.public(Value::Record(BTreeMap::from([(
+            FIELD.0,
+            fixture.public(Value::Int(17)),
+        )]))),
         fixture.public(Value::Bool(true)),
         fixture.link(),
         fixture.public(Value::Reference(Reference::Field {

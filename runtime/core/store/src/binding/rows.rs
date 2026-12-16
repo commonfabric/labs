@@ -158,6 +158,7 @@ impl super::Reader {
             let snapshot = Snapshot {
                 db: s.db,
                 catalog: s.catalog,
+                combined: s.combined,
                 observe: Some(&observe),
             };
             arena.load_relation_from_snapshot(&snapshot, relation, columns)
@@ -1377,6 +1378,39 @@ impl Snapshot<'_> {
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
+        let columns = schema.projection_labels();
+        if schema.has_lookup() {
+            let projection = columns.join(",");
+            let bound = vec!["?"; columns.len()].join(",");
+            let sql = format!(
+                "SELECT {projection} FROM {table} WHERE owner=? AND part=0 AND ({projection})>({bound}) ORDER BY {projection} LIMIT 1"
+            );
+            let mut last = vec![-1i64; columns.len()];
+            loop {
+                let params = std::iter::once(Sql::Blob(owner.to_vec()))
+                    .chain(last.iter().copied().map(Sql::Integer));
+                let next = self
+                    .db
+                    .query(&sql, params_from_iter(params), |row| {
+                        (0..columns.len())
+                            .map(|i| row.get::<_, i64>(i))
+                            .collect::<rusqlite::Result<Vec<_>>>()
+                    })?
+                    .pop();
+                let Some(tuple) = next else { return Ok(true) };
+                for &id in &tuple {
+                    if id != -1
+                        && !admits(
+                            u32::try_from(id)
+                                .map_err(|_| Error::Format("Invalid projection class"))?,
+                        )
+                    {
+                        return Ok(false);
+                    }
+                }
+                last = tuple;
+            }
+        }
         let mut columns = vec![String::from("exist"), String::from("deriv")];
         columns.extend(schema.fields.keys().map(|id| format!("l_{id}")));
         let sql = format!(
@@ -1445,6 +1479,40 @@ impl Snapshot<'_> {
             previous = class.into();
         }
         Ok(classes)
+    }
+
+    /// Seeks the end of an owned collection at the projection's expiry time.
+    pub fn seek_append_position(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        now: i64,
+    ) -> Result<u64> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let missing = format!(
+            "SELECT 1 FROM {table} WHERE owner=? AND part=0 AND occurrence IS NULL AND (expiry IS NULL OR expiry>=?) LIMIT 1"
+        );
+        if !self
+            .db
+            .query(&missing, params![owner, now], |_| Ok(()))?
+            .is_empty()
+        {
+            return Ok(u64::MAX);
+        }
+        let sql = format!(
+            "SELECT occurrence FROM {table} WHERE owner=? AND part=0 AND (expiry IS NULL OR expiry>=?) ORDER BY occurrence DESC LIMIT 1"
+        );
+        let last = self
+            .db
+            .query(&sql, params![owner, now], |row| {
+                row.get::<_, Option<[u8; 8]>>(0)
+            })?
+            .pop();
+        match last {
+            None => Ok(0),
+            Some(Some(bytes)) => Ok(u64::from_be_bytes(bytes).saturating_add(1)),
+            Some(None) => Err(Error::Format("Missing occurrence")),
+        }
     }
 
     /// Returns the first free position after the rows that `owner` holds in a

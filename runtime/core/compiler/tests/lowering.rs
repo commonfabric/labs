@@ -5356,3 +5356,127 @@ fn assert_separate_equality_index(plan: &ExecutablePlan) {
     lengths.sort();
     assert_eq!(lengths, [2, 4]);
 }
+
+// T-LANG-27
+#[test]
+fn keyed_handlers_and_first_rows_use_declared_keys() {
+    use commonfabric_core_ir::plan::{IndexDef, Operator};
+    let (_, plan) = accepted(&request(include_str!("../../workloads/mail/main.ts")));
+    let mut blocks = plan
+        .handlers
+        .values()
+        .map(|h| &plan.functions[h.function.0 as usize].body)
+        .collect::<Vec<_>>();
+    let mut seeks = 0;
+    while let Some(block) = blocks.pop() {
+        for instruction in &block.instructions {
+            match &instruction.operation {
+                Operation::RowSeek {
+                    relation,
+                    index,
+                    first,
+                    values,
+                } => {
+                    assert!(*first);
+                    assert_eq!(values.len(), 1);
+                    assert!(
+                        matches!(&plan.relations[relation].indexes[index],IndexDef::Ordered{keys} if keys.len()==3)
+                    );
+                    seeks += 1;
+                }
+                Operation::Block { arm } => blocks.push(&arm.body),
+                Operation::Loop { body, .. } => blocks.push(body),
+                Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(seeks, 1);
+    let grouped = plan
+        .queries
+        .values()
+        .find(|q| {
+            q.nodes
+                .iter()
+                .any(|n| matches!(n.operator, Operator::FirstRows { .. }))
+        })
+        .unwrap();
+    assert!(grouped.nodes.iter().all(|n| !matches!(
+        n.operator,
+        Operator::Apply { .. } | Operator::ApplyWithArguments { .. }
+    )));
+    assert!(plan.relations.values().any(|r| {
+        r.indexes
+            .values()
+            .filter(|i| matches!(i, IndexDef::Ordered { .. }))
+            .count()
+            >= 4
+    }));
+}
+
+#[test]
+fn t_lang_27_distinct_and_unwindowed_first_rows_are_indexed() {
+    use commonfabric_core_ir::plan::Operator;
+    let source = r#"
+import {pattern,type PatternState,type PerSpace,type Default} from '@commonfabric/pattern-language';
+interface Message { conversation:string; sentAt:number }
+interface State { messages:PerSpace<Default<Message[],[]>> }
+const newest=(a:Message,b:Message)=>b.sentAt-a.sentAt;
+export default pattern((s:PatternState<State>)=>{
+    const {messages}=s;
+    const conversations=[...new Set(messages.map(m=>m.conversation))];
+    return {
+        conversations,
+        first: conversations.map(c=>messages.filter(m=>m.conversation===c).toSorted(newest)[0]),
+        threads: conversations.map(c=>messages.filter(m=>m.conversation===c).toSorted(newest)[0]).toSorted(newest).slice(0,50)
+    };
+});
+"#;
+    let (_, plan) = accepted(&request(source));
+    let mut groups = 0;
+    for (&id, query) in &plan.queries {
+        assert!(!query.nodes.iter().any(|n| matches!(
+            n.operator,
+            Operator::Apply { .. } | Operator::ApplyWithArguments { .. }
+        )));
+        if query
+            .nodes
+            .iter()
+            .any(|n| matches!(n.operator, Operator::FirstRows { .. }))
+        {
+            assert!(plan.interface.index_reads.contains_key(&id));
+            groups += 1;
+        }
+    }
+    assert_eq!(groups, 3);
+}
+
+#[test]
+fn keyed_filters_keep_state_and_row_reads_inside_the_predicate() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface State { items:Default<{a:number,b:number}[],[]>; wanted:Default<number,0> }
+const byState=handler<void,State>((_,s)=>s.items.filter(r=>r.a===0 && r.b===s.wanted).length);
+const byRow=handler<void,State>((_,s)=>{
+    for(const other of s.items) {
+        const matches=s.items.filter(r=>r.a===0 && r.b===other.b);
+        if(matches.length>1) throw new Error("duplicate");
+    }
+});
+export default pattern((s:PatternState<State>)=>({byState:byState(s),byRow:byRow(s)}));
+"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.relations.values().all(|r| r.indexes.is_empty()));
+}
+
+#[test]
+fn repeated_equality_columns_keep_the_full_predicate() {
+    let source = r#"
+import {handler,pattern,type PatternState,type Default} from '@commonfabric/pattern-language';
+interface State { items:Default<{a:number}[],[]> }
+const count=handler<void,State>((_,s)=>s.items.filter(r=>r.a===0 && r.a===1).length);
+export default pattern((s:PatternState<State>)=>({count:count(s)}));
+"#;
+    let (_, plan) = accepted(&request(source));
+    assert!(plan.relations.values().all(|r| r.indexes.is_empty()));
+}

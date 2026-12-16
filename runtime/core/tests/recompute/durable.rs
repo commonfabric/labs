@@ -771,3 +771,70 @@ fn parked_window_reuses_only_current_ranges_and_refills_after_trim_and_expiry() 
         views.disconnect(1, step.into());
     }
 }
+
+#[test]
+fn t_view_23_opposing_class_orders_build_once_and_track_changed_scores() {
+    let mut plan = window_plan(50, false);
+    let relation = plan.relations.get_mut(&REL).unwrap();
+    relation.fields.insert(COUNT, relation.fields[&KEY].clone());
+    let IndexDef::Ordered { keys } = relation.indexes.get_mut(&SearchIndexId(0)).unwrap() else {
+        panic!()
+    };
+    keys.insert(
+        1,
+        OrderKey {
+            column: OrderColumn::Field { field: COUNT },
+            direction: Direction::Ascending,
+        },
+    );
+    let (_file, mut store) = File::new(&plan);
+    store
+        .install_aggregate(Definition {
+            summand: Some(COUNT.0),
+            ..aggregate()
+        })
+        .unwrap();
+    let contribution = |n: u32, class: u32, value: i64| {
+        let mut r = row(n * 2 + class, n.into(), class);
+        r.fields.insert(COUNT.0, Stored::Int(value));
+        r
+    };
+    for base in (0..10_000).step_by(100) {
+        store
+            .write(|writer| {
+                for n in base..base + 100 {
+                    writer.upsert(SOURCE, &contribution(n, 0, n.into()))?;
+                    writer.upsert(
+                        SOURCE,
+                        &contribution(n, 1, 10_000 - i64::from(n) + i64::from(n == 5000)),
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    let mut viewers = Vec::new();
+    for turn in 0..4 {
+        if turn == 3 {
+            viewers.clear();
+        }
+        if turn == 2 {
+            store
+                .write(|w| w.upsert(SOURCE, &contribution(3000, 0, 3002)))
+                .unwrap();
+        }
+        let mut reader = store.reader().unwrap();
+        let groups = reader
+            .read(|s| Ok(crate::eval::derived::top(s, TARGET, &[1, 0], 50).unwrap()))
+            .unwrap();
+        assert_eq!(groups.len(), 50);
+        assert_eq!(groups[0].value, if turn >= 2 { 10_002 } else { 10_001 });
+        let work = reader.take_work();
+        viewers.push(reader);
+        let built = turn == 0 || turn == 3;
+        assert_eq!(work.combined_builds, u64::from(built));
+        if !built {
+            assert!(work.rows_read < 160, "{work:?}");
+        }
+    }
+}

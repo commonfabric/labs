@@ -16,6 +16,7 @@ use super::value::{LocalCollection, ScanRows};
 mod collaborative;
 mod collections;
 mod operations;
+mod seek;
 use crate::eval::{EvalCounters, Evaluator};
 #[cfg(not(target_arch = "wasm32"))]
 mod projection;

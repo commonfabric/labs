@@ -17,7 +17,7 @@ fn compiled_topics_activity_at_browser_budget() {
         .args([
             "run",
             "--allow-read",
-            "--allow-env=TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV",
+            "--allow-env=CARGO_TARGET_DIR,TSC_*,NODE_INSPECTOR_IPC,VSCODE_INSPECTOR_OPTIONS,NODE_ENV",
             "base/pattern-compiler/test/harness/topics-scale.ts",
         ])
         .output()
@@ -128,8 +128,18 @@ fn exercise(fixture: &serde_json::Value) {
                     panic!("missing card")
                 };
                 if scenario != "activity" {
+                    let projected = if scenario == "all" {
+                        // The named record output encloses the mapped value.
+                        assert_eq!(card.len(), 1);
+                        let Value::Record(fields) = &*card.values().next().unwrap().value else {
+                            panic!("missing mapped record")
+                        };
+                        fields
+                    } else {
+                        card
+                    };
                     assert_eq!(
-                        *card[&0].value,
+                        *projected[&0].value,
                         Value::Text(Text::from(format!("Topic {}", offset + 1).as_str()))
                     );
                     continue;

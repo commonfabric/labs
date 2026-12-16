@@ -233,8 +233,11 @@ fn references(value: &Datum, ids: &mut PlanSet<Id>) {
 }
 
 /// Only successful replays contribute writes or provisional identities.
+pub(super) type Revisions = Vec<(RowKey, Option<crate::Row>, Option<crate::Row>)>;
+
 pub(super) struct Candidate<'a> {
     pub id: &'a [u8],
+    pub revisions: Revisions,
     pub edits: Vec<Staged>,
     pub allocations: PlanTable<Id, (SiteId, u64)>,
 }
@@ -268,7 +271,11 @@ pub(super) fn dependencies(
     let mut causes = PlanTable::new();
     let mut fields = PlanSet::new();
     for event in pending.iter().rev() {
-        let mut depends = false;
+        let mut depends = event.revisions.iter().any(|(key, before, after)| {
+            read.ranges
+                .iter()
+                .any(|range| range.conflicts(key, before.as_ref(), after.as_ref()))
+        });
         for (id, (site, ordinal)) in &event.allocations {
             if ids.contains(id) {
                 depends = true;
@@ -311,6 +318,7 @@ impl Pending {
         replay: &Replay,
         world: &mut World,
         labels: &mut LabelDictionary,
+        mut revisions: Option<&mut Revisions>,
         failed: &mut PlanSet<Vec<u8>>,
     ) -> Option<crate::runtime::Run> {
         if self.dependencies.iter().any(|id| failed.contains(id)) {
@@ -346,7 +354,23 @@ impl Pending {
                 run.changes.retain(|edit| !state.replaces(edit));
             }
         }
+        if let Some(changes) = &mut revisions {
+            for entry in &run.changes {
+                if let RowChange::Set(k, ..)
+                | RowChange::Create(k, _)
+                | RowChange::MoveAfter(k, _)
+                | RowChange::Remove(k) = &entry.change
+                {
+                    changes.push((k.clone(), world.rows.get(k).cloned(), None));
+                }
+            }
+        }
         crate::runtime::apply_rows(world, &run.changes, replay.session.partition());
+        if let Some(changes) = revisions {
+            for (key, _, after) in changes {
+                *after = world.rows.get(key).cloned();
+            }
+        }
         Some(run)
     }
 

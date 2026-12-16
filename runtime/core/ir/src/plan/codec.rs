@@ -276,7 +276,8 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                         pending.push(edge.row_type);
                     }
                 }
-                Operator::Sort { from, .. }
+                Operator::FirstRows { from, .. }
+                | Operator::Sort { from, .. }
                 | Operator::Lookup { from, .. }
                 | Operator::Filter { from, .. }
                 | Operator::Map { from, .. }

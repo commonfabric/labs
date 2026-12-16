@@ -6,6 +6,7 @@ export const mirror =
     const owner = t.owner("Ada");
     const store = Mirror({});
     return [
+      owner.sees(store.threads, []),
       owner.sends(store.append, {
         batch: [
           {
@@ -56,7 +57,7 @@ export const mirror =
             subject: "fig preserve",
             snippet: "snippet 2",
             body: "body 2",
-            sentAt: 2,
+            sentAt: 3,
             fromMe: false,
           },
           {
@@ -72,5 +73,27 @@ export const mirror =
         ],
       }),
       owner.sees(store.ingested, 4),
+      owner.sees(store.threads, [
+        { conversation: "c", subject: "pear" },
+        { conversation: "a", subject: "plum again" },
+        { conversation: "b", subject: "fig preserve" },
+      ]),
+      owner.sends(store.upsert, {
+        batch: [{
+          key: "m1",
+          conversation: "a",
+          sender: "ada@example.com",
+          subject: "plum update",
+          snippet: "one",
+          body: "body 1",
+          sentAt: 5,
+          fromMe: false,
+        }],
+      }),
+      owner.sees(store.threads, [
+        { conversation: "a", subject: "plum update" },
+        { conversation: "c", subject: "pear" },
+        { conversation: "b", subject: "fig preserve" },
+      ]),
     ];
   });

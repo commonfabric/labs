@@ -547,6 +547,15 @@ impl Machine<'_, '_, '_> {
             RecordGet { record, field } => {
                 return self.project(frame, *record, FieldId(*field));
             }
+            RowSeek {
+                relation,
+                index,
+                values,
+                first,
+            } => {
+                let args = self.args(frame, values)?;
+                return self.seek_rows(*relation, *index, args, *first).map(Some);
+            }
             RowScan { relation } => return self.scan_references(*relation).map(Some),
             RowProbe {
                 relation,

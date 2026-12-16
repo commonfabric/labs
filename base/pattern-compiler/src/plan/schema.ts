@@ -1265,6 +1265,7 @@ const operation = tagged({
     field: u32,
     reason: option(unavailableReason),
   }],
+  RowSeek: [108, { relation: u32, index: u32, values: list(u32), first: bool }],
   MyRole: [107, { viewer: u32, reference: option(u32) }],
 });
 
@@ -1845,6 +1846,12 @@ const operator = tagged({
     first: bool,
   }],
   Sort: [22, { from: queryEdge, compare: u32 }],
+  FirstRows: [24, {
+    from: queryEdge,
+    key: u32,
+    compare: option(u32),
+    site: digest,
+  }],
   Present: [23, { field: fieldUse }],
   RecomputedSearch: [20, {
     from: queryEdge,
