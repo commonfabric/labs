@@ -67,15 +67,12 @@ impl RefusalReason {
         Self::Denied(Reason::new(class))
     }
 
-    /// Preserves the observations released by the original decision on retry.
+    /// Converts a refusal without an invocation's observation label.
     pub fn disposition(self) -> Disposition {
         match self {
             Self::Denied(reason) => Disposition::Refused { reason },
             Self::CommitPages => Disposition::Refused {
-                reason: Reason::detailed(Detail::Limit {
-                    limit: Limit::CommitPages,
-                    value: crate::binding::COMMIT_PAGES as u64,
-                }),
+                reason: Reason::new(ReasonClass::Budget),
             },
             Self::Fault => Disposition::Fault,
             Self::Undisclosed => Disposition::Undisclosed,
@@ -121,10 +118,19 @@ impl EventOutcome {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
-                if reason != RefusalReason::CommitPages {
+                // CALL-29. The bound depends on the handler's reads. Without
+                // an observation label only the budget class can be released.
+                if reason == RefusalReason::CommitPages && receipt.observation.is_some() {
+                    receipt.disposition = Disposition::Refused {
+                        reason: Reason::detailed(Detail::Limit {
+                            limit: Limit::CommitPages,
+                            value: crate::binding::COMMIT_PAGES as u64,
+                        }),
+                    };
+                } else {
                     receipt.observation = None;
+                    receipt.disposition = reason.disposition();
                 }
-                receipt.disposition = reason.disposition();
             }
         } else {
             *self = Self::Refused(reason);

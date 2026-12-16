@@ -471,8 +471,8 @@ impl Live {
                             overlay,
                             caller,
                         ) {
-                            // The store rolled the whole commit back. The
-                            // event settles as a refusal that names the bound.
+                            // The store rolled the whole commit back. Only a
+                            // labeled observation can carry the bound (CALL-29).
                             Err(binding::Error::WalBudgetExceeded) => {
                                 decision.refuse(RefusalReason::CommitPages);
                                 let refused = EventOverlay::new(decision);
@@ -1710,6 +1710,10 @@ impl Execution<'_> {
                 let id = if let Some(id) = classes.find_class(&shape) {
                     id
                 } else {
+                    // Branches record rows without installing staged classes.
+                    if installed.branch.is_some() {
+                        return Err(ReasonClass::Policy);
+                    }
                     let i = staged.iter().position(|v| v == &shape).unwrap_or_else(|| {
                         staged.push(shape);
                         staged.len() - 1
