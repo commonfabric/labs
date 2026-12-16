@@ -898,7 +898,7 @@ impl Execution<'_> {
                 let stored = reader.read(|s| s.get(key, &edge.row)).ok()??;
                 if stored.owner != edge.instance
                     || stored.partition != 0
-                    || stored.expiry.is_some_and(|t| t.0 <= policy.time as i64)
+                    || stored.expiry.is_some_and(|t| t.0 < policy.time as i64)
                 {
                     return None;
                 }

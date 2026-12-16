@@ -417,12 +417,25 @@ impl Drop for Directory {
     }
 }
 
+/// Embedded hosts can supply a shared registry. Deployment credentials are
+/// selected by the durable space ID, including on recovery and wake.
+struct Registries {
+    shared: Arc<Effects>,
+    spaces: BTreeMap<SpaceId, Arc<Effects>>,
+}
+
+impl Registries {
+    fn select(&self, id: SpaceId) -> Arc<Effects> {
+        self.spaces.get(&id).unwrap_or(&self.shared).clone()
+    }
+}
+
 pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
-    pub(super) effects: Arc<Effects>,
+    effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
@@ -471,6 +484,35 @@ impl Directory {
         policy: CreationPolicy,
         effects: Arc<Effects>,
     ) -> HostResult<Self> {
+        Self::open_with(
+            path,
+            policy,
+            Registries {
+                shared: effects,
+                spaces: BTreeMap::new(),
+            },
+        )
+    }
+
+    pub(crate) fn with_space_effects(
+        path: &Path,
+        policy: CreationPolicy,
+        spaces: BTreeMap<SpaceId, Effects>,
+    ) -> HostResult<Self> {
+        Self::open_with(
+            path,
+            policy,
+            Registries {
+                shared: Arc::default(),
+                spaces: spaces
+                    .into_iter()
+                    .map(|(id, effects)| (id, Arc::new(effects)))
+                    .collect(),
+            },
+        )
+    }
+
+    fn open_with(path: &Path, policy: CreationPolicy, effects: Registries) -> HostResult<Self> {
         let mut policy = policy;
         policy.reviewed_actions.extend(super::system::decisions());
         let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
@@ -650,7 +692,7 @@ impl Directory {
 fn reconcile(
     root: &Path,
     policy: &CreationPolicy,
-    effects: &Effects,
+    effects: &Registries,
     catalog: &Catalog,
 ) -> HostResult<Vec<SpaceId>> {
     let mut resume = vec![];
@@ -752,7 +794,7 @@ impl SpaceSlot {
         root: &Path,
         policy: &CreationPolicy,
         id: SpaceId,
-        effects: &Effects,
+        effects: &Registries,
     ) -> HostResult<Option<Live>> {
         let (instance, generation) = match self.record {
             Registration::Active {
@@ -808,6 +850,8 @@ impl SpaceSlot {
             checkpoint(root, id, &store)?;
         }
         let mut application = super::application::Worker::new(&mut store, policy)?;
+        let effects = effects.select(id);
+        application.effects = effects.clone();
         if !effects.specs().is_empty() {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
             application.pending = !dispatcher.outbox().ready()?.is_empty()
@@ -1095,7 +1139,8 @@ impl Shared {
         let instance = *space_instance(&store)?.as_bytes();
 
         let reader = store.reader()?;
-        let application = super::application::Worker::new(&mut store, &self.policy)?;
+        let mut application = super::application::Worker::new(&mut store, &self.policy)?;
+        application.effects = self.effects.select(id);
         let mut core = SpaceInstance::create(
             store,
             space_instance::Genesis {

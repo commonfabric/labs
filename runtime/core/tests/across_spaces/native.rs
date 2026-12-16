@@ -348,6 +348,34 @@ fn source_refusal_unloaded_empty_and_revoked_are_distinct() {
 }
 
 #[test]
+fn cross_space_projection_keeps_the_expiry_second_and_drops_the_row_without_a_write() {
+    let files = Files::new();
+    files.seed(A, 0);
+    let mut store = Store::open(files.0.join(A[0].to_string())).unwrap();
+    let mut expiring = row(1, 7);
+    expiring.expiry = Some(commonfabric_core_store::TimestampSecs(5));
+    store.write(|writer| writer.upsert(REL, &expiring)).unwrap();
+    store.park().unwrap();
+    let source = files.space(A);
+    let plan = plan();
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let read = binding(&verified, A, false);
+    let mut labels = LabelDictionary::new();
+    for (now, count) in [(4, 1), (5, 1), (6, 0)] {
+        let result = read
+            .read(
+                Some(&source),
+                source.durable(),
+                &Viewer { now, ..viewer() },
+                &BTreeMap::new(),
+                &mut labels,
+            )
+            .unwrap();
+        assert_eq!(result.output.rows.len(), count, "time {now}");
+    }
+}
+
+#[test]
 fn pushdown_reads_only_matches_and_preserves_both_authors() {
     for count in [100, 10_000] {
         let files = Files::new();

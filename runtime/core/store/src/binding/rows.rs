@@ -1516,7 +1516,7 @@ impl Snapshot<'_> {
         let scope = if owner.is_some() {
             "(expiry IS NULL OR expiry>=?2) AND part=0 AND owner=?3"
         } else {
-            "(expiry IS NULL OR expiry>?2) AND ?3 IS NULL"
+            "(expiry IS NULL OR expiry>=?2) AND ?3 IS NULL"
         };
         let sql = format!(
             "SELECT v_{name} FROM {table} INDEXED BY {physical}

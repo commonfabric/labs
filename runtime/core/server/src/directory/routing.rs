@@ -702,7 +702,8 @@ impl Shared {
             .is_some_and(|l| l.application.pending)
         {
             turn.slot.update(|live| {
-                live.deliver(&self.policy, &self.effects, &self.stop, &mut deadline)
+                let effects = live.application.effects.clone();
+                live.deliver(&self.policy, &effects, &self.stop, &mut deadline)
             })?;
         }
         // Keep one wake-up per space, including while its writer is parked.
@@ -745,7 +746,7 @@ impl Shared {
         let Ok(id) = event.instance.as_slice().try_into() else {
             return false;
         };
-        self.effects.harness_target(id).is_some()
+        live.application.effects.harness_target(id).is_some()
             || live
                 .visible_instance(peer, Id::from_bytes(id), None)
                 .is_some_and(|(row, _)| super::system::standalone(row.plan))
@@ -766,7 +767,6 @@ impl Shared {
             return Ok(());
         };
         let actor = peer.session.principal;
-        live.application.effects = self.effects.clone();
         let id = live.core.space_id();
 
         let branch = extensions.branch;
@@ -1163,7 +1163,9 @@ impl Shared {
                         let activation = demand
                             .application
                             .as_ref()
-                            .filter(|_| branch.is_none() && !self.effects.specs().is_empty())
+                            .filter(|_| {
+                                branch.is_none() && !live.application.effects.specs().is_empty()
+                            })
                             .and_then(|read| read.activation(live, peer, &demand.parameters));
                         peer.subs
                             .lock()
@@ -1522,8 +1524,9 @@ impl Shared {
                 };
 
                 return slot.update(|live| {
+                    let effects = live.application.effects.clone();
                     let (mut live, kind, changed) =
-                        live.application_event(peer, m, &self.policy, &self.effects, branch)?;
+                        live.application_event(peer, m, &self.policy, &effects, branch)?;
                     let event = EventOutcome {
                         client_event_id: m.client_event_id.clone(),
                         kind,

@@ -231,6 +231,10 @@ impl Drop for Files {
 }
 
 fn fixture(count: u32, private: bool) -> (Files, Space<'static>) {
+    fixture_with_expiry(count, private, None)
+}
+
+fn fixture_with_expiry(count: u32, private: bool, expiry: Option<i64>) -> (Files, Space<'static>) {
     let path = std::env::temp_dir().join(format!(
         "remote-{}-{:?}",
         std::process::id(),
@@ -267,7 +271,11 @@ fn fixture(count: u32, private: bool) -> (Files, Space<'static>) {
         store
             .write(|tx| {
                 for n in start..(start + 100).min(count) {
-                    tx.upsert(REL, &row(n, n.into()))?;
+                    let mut item = row(n, n.into());
+                    if n == 22 {
+                        item.expiry = expiry.map(commonfabric_core_store::TimestampSecs);
+                    }
+                    tx.upsert(REL, &item)?;
                 }
                 Ok(())
             })
@@ -958,6 +966,35 @@ fn wrong_generation_and_over_ceiling_pushes_cannot_publish() {
     );
     mirror.release();
     assert_eq!(mirror.retained_rows(), 0);
+}
+
+#[test]
+fn row_expiry_limits_the_lease_after_the_last_readable_second() {
+    let (_files, space) = fixture_with_expiry(24, false, Some(0));
+    let plan = plan();
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let stage = stage(&verified, false);
+    let q = request(space.durable().generation);
+    let mut policy = policy();
+    policy.lifetime_ms = 5000;
+    let (lease, image) = stage
+        .issue(&space, &q, &viewer(), subscription(&policy))
+        .unwrap();
+    assert_eq!(image.rows.len(), 2);
+    assert_eq!(lease.expires_at_ms, 1000);
+    let (lease, image) = stage
+        .issue(
+            &space,
+            &q,
+            &Viewer { now: 1, ..viewer() },
+            Subscription {
+                now_ms: 1000,
+                ..subscription(&policy)
+            },
+        )
+        .unwrap();
+    assert_eq!(image.rows.len(), 1);
+    assert_eq!(lease.expires_at_ms, 2000);
 }
 
 #[test]

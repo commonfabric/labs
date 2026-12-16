@@ -275,13 +275,23 @@ impl Sink {
     }
 
     async fn accept_body(&mut self, expected: &[u8]) -> TcpStream {
+        self.request("/write", "fetch-token", expected).await
+    }
+
+    async fn request(&mut self, path: &str, token: &str, expected: &[u8]) -> TcpStream {
         let (stream, _) = self.listener.accept().await.unwrap();
         let mut reader = BufReader::new(stream);
         let mut head = String::new();
         while !head.ends_with("\r\n\r\n") {
             assert_ne!(reader.read_line(&mut head).await.unwrap(), 0);
         }
-        assert!(head.starts_with("POST /write HTTP/1.1\r\n"));
+        assert!(head.starts_with(&format!("POST {path} HTTP/1.1\r\n")));
+        assert_eq!(
+            head.lines()
+                .filter(|line| line.starts_with("authorization:"))
+                .collect::<Vec<_>>(),
+            [format!("authorization: Bearer {token}")]
+        );
         let mut body = vec![0; expected.len()];
         reader.read_exact(&mut body).await.unwrap();
         assert_eq!(body, expected);
@@ -325,6 +335,7 @@ fn effect_config(
         json!({"http":{"methods":["POST"]}})
     };
     json!([{
+        "space":key(10).did().as_str(), "credential_file":"http.json",
         "url":format!("http://{addr}/"), "sink_id":hex(&SINK),
         "connector":connector, "timeout_ms":30_000, "max_response_bytes":4096,
         "idempotent":true, "repeatable":true,
@@ -336,33 +347,18 @@ fn effect_config(
     }])
 }
 
-/// The connector adapter requires trusted grant bindings supplied by the
-/// embedding host. Run that host in a child so the parent can interrupt sync.
+/// Run the stock listener in a child so the parent can interrupt sync.
 #[tokio::test]
 #[ignore = "child process entry point for the effect tests"]
 async fn connector_host() {
-    use commonfabric_core_server::{auth::Auth, directory::Directory, http::serve};
     let root = std::path::PathBuf::from(std::env::var_os("ROW_EFFECT_FIXTURE").unwrap());
-    let registry = connectors::registry(
-        serde_json::from_slice(&fs::read(root.join("effects.json")).unwrap()).unwrap(),
-    )
-    .unwrap()
-    .unwrap();
-    let policy = serde_json::from_slice(&fs::read(root.join("creation.json")).unwrap()).unwrap();
-    let directory =
-        Directory::with_effects(&root.join("spaces"), policy, std::sync::Arc::new(registry))
-            .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    serve(
-        listener,
-        root.join("public"),
-        Auth::new(key(99), Default::default()).unwrap(),
-        directory,
-        Default::default(),
-        std::future::pending(),
-    )
-    .await
-    .unwrap();
+    let options = commonfabric_core_server::launch::Options {
+        base: root.clone(),
+        ..Default::default()
+    };
+    commonfabric_core_server::launch::serve(root.join("server.json"), options, None)
+        .await
+        .unwrap();
 }
 
 async fn binary(root: &Path) -> (ServerProcess, SocketAddr) {
@@ -573,11 +569,13 @@ fn directory_plan(
         installed::synthetic(root, n, plan);
     }
     let effects = effect_config(sink.listener.local_addr().unwrap(), hash, derived);
-    fs::write(root.join("effects.json"), effects.to_string()).unwrap();
-    let policy = json!({
-        "creators":{(key(1).did().as_str()):2}
-    });
-    fs::write(root.join("creation.json"), policy.to_string()).unwrap();
+    connectors::credential(
+        root,
+        "http.json",
+        &format!("http://{}", sink.listener.local_addr().unwrap()),
+        "fetch-token",
+    );
+    connectors::deployment(root, effects);
     hash
 }
 
@@ -661,6 +659,131 @@ async fn directory_event(
         other => panic!("Unexpected directory event outcome {other:?}"),
     }
     owner
+}
+
+#[tokio::test]
+async fn serve_binds_http_and_model_credentials_to_their_spaces_and_requires_a_send_grant() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir(root.join("public")).unwrap();
+        let mut sink = Sink::new().await;
+        let addr = sink.listener.local_addr().unwrap();
+        let origin = format!("http://{addr}");
+        let http = application(false);
+        let mut model = http.clone();
+        let Constant::Value {
+            value: Literal::Bytes { value: bytes },
+            ..
+        } = &mut model.constants[1]
+        else {
+            panic!()
+        };
+        *bytes = Bytes(br#"{"prompt":"hello"}"#.to_vec());
+        let fetch = executable_hash(&http).unwrap();
+        let generate = executable_hash(&model).unwrap();
+        let mut sinks = effect_config(addr, fetch, None);
+        let mut provider = effect_config(addr, generate, None)[0].take();
+        provider["space"] = json!(key(11).did().as_str());
+        provider["url"] = json!(format!("{origin}/generate"));
+        provider["credential_file"] = json!("model.json");
+        provider["connector"] = json!({"model":{"default":"small","allowed":["small"]}});
+        sinks.as_array_mut().unwrap().push(provider.clone());
+        provider["space"] = json!(key(13).did().as_str());
+        sinks.as_array_mut().unwrap().push(provider);
+        connectors::credential(root, "http.json", &origin, "fetch-token");
+        connectors::credential(root, "model.json", &origin, "model-token");
+        connectors::deployment(root, sinks);
+
+        // The neighboring space has the same plan, sink ID and grant ID.
+        for (n, plan, grant) in [
+            (10, &http, true),
+            (11, &model, true),
+            (12, &http, true),
+            (13, &model, false),
+        ] {
+            installed::synthetic(root, n, plan);
+            let mut store = Store::open(installed::path(root, n)).unwrap();
+            install_grant(&mut store, grant);
+            store.park().unwrap();
+        }
+        let (server, listener) = binary(root).await;
+        let (space, entity) = create_root(listener, 10).await;
+        let (neighbor, other) = create_root(listener, 12).await;
+        let (provider, target) = create_root(listener, 11).await;
+        drop(directory_event(listener, neighbor, other, fetch, false).await);
+        let (ungranted, denied) = create_root(listener, 13).await;
+        drop(directory_event(listener, ungranted, denied, generate, false).await);
+        let mut owner = directory_event(listener, space, entity, fetch, true).await;
+        Sink::reply(sink.accept().await).await;
+        settled(&mut owner).await;
+        drop(owner);
+        assert!(sink.listener.accept().now_or_never().is_none());
+        let mut owner = directory_event(listener, provider, target, generate, true).await;
+        let mut stream = sink
+            .request(
+                "/generate",
+                "model-token",
+                br#"{"model":"small","prompt":"hello"}"#,
+            )
+            .await;
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+            )
+            .await
+            .unwrap();
+        settled(&mut owner).await;
+        drop((owner, server));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn serve_refuses_missing_public_or_mismatched_credentials_before_listening() {
+    use commonfabric_core_server::launch;
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::create_dir(root.join("public")).unwrap();
+    let addr = Sink::new().await.listener.local_addr().unwrap();
+    let config = effect_config(addr, PlanHash([1; 32]), None);
+    for (name, origin, bearer) in [
+        ("missing", "", ""),
+        (
+            "public/token",
+            format!("http://{addr}").as_str(),
+            "private-token",
+        ),
+        ("unscoped", "", "private-token"),
+        ("wrong", "http://127.0.0.1:0", "private-token"),
+        ("empty", format!("http://{addr}").as_str(), ""),
+    ] {
+        if name != "missing" {
+            connectors::credential(root, name, origin, bearer);
+        }
+        let mut sinks = config.clone();
+        sinks[0]["credential_file"] = json!(name);
+        let options = connectors::deployment(root, sinks);
+        let (ready, _started) = oneshot::channel();
+        let error = timeout(
+            LIMIT,
+            launch::serve(root.join("server.json"), options, Some(ready)),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(!message.contains("private-token"));
+        match name {
+            "missing" => assert_eq!(
+                error.downcast_ref::<std::io::Error>().unwrap().kind(),
+                std::io::ErrorKind::NotFound
+            ),
+            "public/token" => assert!(message.contains("private files")),
+            _ => assert!(message.contains("Unauthorized connector origin")),
+        }
+    }
 }
 
 #[tokio::test]
@@ -972,7 +1095,7 @@ async fn branch_effect(granted: bool) {
     if !granted {
         let mut effects = effect_config(sink.listener.local_addr().unwrap(), hash, None);
         effects[0]["bindings"][0]["grant"] = json!(hex(&[42; 32]));
-        fs::write(root.join("effects.json"), effects.to_string()).unwrap();
+        connectors::deployment(root, effects);
     }
     let (child, addr) = binary(root).await;
     let (mut owner, _) = subscription(

@@ -260,7 +260,7 @@ struct Snapshot {
     request: BrowserSubscription,
     confirmed: image::Confirmed,
     support: PlanSet<Id>,
-    deadlines: Vec<(Id, i64)>,
+    deadlines: Deadlines,
     space_position: u64,
     user_position: Option<u64>,
 }
@@ -270,7 +270,7 @@ struct Replacement {
     delta: ConfirmedDelta,
     views: Option<views::Image>,
     support: PlanSet<Id>,
-    deadlines: Vec<(Id, i64)>,
+    deadlines: Deadlines,
 }
 
 struct Pending {
@@ -471,8 +471,6 @@ impl BrowserCore {
             &mut self.labels,
             &self.classes,
         )?;
-        let deadlines = deadlines(&first.rows);
-        let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let id = request.id;
         if first.request_id == 0
             || self
@@ -485,6 +483,8 @@ impl BrowserCore {
         let mut views = views::Image::new();
         views::apply(&mut views, &changes)?;
         views::restore(plan.executable(), &views, &mut self.labels)?;
+        let deadlines = self.deadlines(&first.rows, &first.policy, &views)?;
+        let confirmed = image::Confirmed::new(plan.executable(), first.rows)?;
         let snapshot = Snapshot {
             views,
             policy: first.policy,
@@ -555,7 +555,8 @@ impl BrowserCore {
             if !policy.succeeds(&snapshot.policy) {
                 return Err(Refusal::Refused);
             }
-            let deadlines = deadlines(&rows);
+            let deadlines =
+                self.deadlines(&rows, policy, views.as_ref().unwrap_or(&snapshot.views))?;
             let mut support = snapshot.support.clone();
             for edit in &delta.edits {
                 match edit {
@@ -1010,6 +1011,7 @@ impl BrowserCore {
         if row.as_ref().is_some_and(|row| {
             self.snapshots[&id]
                 .deadlines
+                .rows
                 .iter()
                 .any(|(key, end)| *key == row.id && (*end < 0 || (*end as u64) < policy.time))
         }) {
@@ -1334,8 +1336,11 @@ impl BrowserCore {
                 let time = now.max(i64::try_from(snapshot.policy.time).ok()?);
                 snapshot
                     .deadlines
+                    .rows
                     .iter()
-                    .filter_map(|(_, end)| end.checked_add(1))
+                    .map(|(_, end)| end)
+                    .chain(&snapshot.deadlines.labels)
+                    .filter_map(|end| end.checked_add(1))
                     .filter(|end| *end > time)
                     .min()
             })
@@ -1831,14 +1836,66 @@ impl Replay<'_> {
     }
 }
 
-fn deadlines(rows: &[ConfirmedRow]) -> Vec<(Id, i64)> {
-    let mut result = Vec::new();
-    for row in rows {
-        if let Some(end) = row.row.expiry {
-            result.push((image::parse_id(&row.row.id), end));
+#[derive(Default)]
+struct Deadlines {
+    rows: Vec<(Id, i64)>,
+    // A field can expire while its row remains a valid gesture target.
+    labels: PlanKeys<i64>,
+}
+
+impl Deadlines {
+    fn include(&mut self, clauses: &[commonfabric_core_kernel::Clause]) {
+        for atom in clauses.iter().flatten() {
+            if let Atom::Expires(end) = atom
+                && let Ok(end) = i64::try_from(*end)
+            {
+                self.labels.insert(end);
+            }
         }
     }
-    result
+}
+
+impl BrowserCore {
+    fn deadlines(
+        &self,
+        rows: &[ConfirmedRow],
+        policy: &BrowserPolicy,
+        views: &views::Image,
+    ) -> Result<Deadlines, Refusal> {
+        let mut result = Deadlines::default();
+        let mut classes = PlanKeys::new();
+        for row in rows {
+            if let Some(end) = row.row.expiry {
+                result.rows.push((image::parse_id(&row.row.id), end));
+            }
+            classes.insert(row.row.labels.existence);
+            classes.insert(row.row.labels.derived);
+            for class in row.row.field_labels.values() {
+                classes.insert(*class);
+            }
+        }
+        for id in classes.iter().chain(policy.bindings.values()) {
+            if let Some(label) = self.classes.get(id) {
+                let shape = self.labels.resolve(label).map_err(|_| Refusal::Refused)?;
+                result.include(shape.confidentiality());
+            }
+        }
+        for view in views.values() {
+            result.include(&view.existence.confidentiality);
+            for row in view
+                .rows
+                .iter()
+                .chain(view.support.values())
+                .chain(view.members.values())
+            {
+                result.include(&row.label.confidentiality);
+                for label in row.fields.values().flat_map(|field| &field.labels) {
+                    result.include(&label.confidentiality);
+                }
+            }
+        }
+        Ok(result)
+    }
 }
 
 fn advance(marks: &mut PlanMap<Vec<u8>, MemoPosition>, snapshot: &Snapshot) {

@@ -1,26 +1,26 @@
-# Common Fabric Documentation
+# Building patterns
 
-Documentation for building **patterns** — reactive TypeScript programs that run
-on the Common Fabric runtime.
+Start with [Write a compiled pattern](patterns/compiled.md). It takes an empty
+directory through a tested entry, a running instance and a lineage upgrade.
+Patterns in `patterns/` import `@commonfabric/pattern-language`. A pattern
+describes views over typed rows and binds handlers to the events that can
+change them. A client subscribes to a projection for its viewer.
 
-## Mental Model
+- [Authoring types](../../base/pattern-language/README.md) covers state, roles,
+  references and effects.
+- [Pattern tests](../development/pattern-tests.md) covers actors, rendered
+  controls, refusals and reproducible failures.
+- [Using cf](../development/cf.md) covers serving, checking, saving and
+  inspecting a deployment.
+- [Pattern layout](../../patterns/README.md) covers entries, categories and
+  native verification.
 
-- A pattern is a `.tsx` file (may import other `.tsx` files) that exports a
-  component built from reactive `Cell`s. Cells live in `Space`s (identified by
-  a DID) and enable durable communication between patterns.
-- Unlike React, a pattern body runs **once** to define a reactive graph; it is
-  not re-invoked on every change (closest analogy: Solid.js signal networks).
-  Use `computed()`/`lift()` for derived values and `action()`/`handler()` for
-  events. Reactivity comes from subscribing to queries defined by schemas/type
-  signatures.
-- A pattern returns a result cell containing `[UI]` (JSX rendered with the
-  `cf-*` components from `runtime/ui`) plus any named key-value outputs. A
-  running, instantiated pattern is called a **piece**.
-- Patterns compose freely: import another pattern, instantiate it, link cells.
-  Working examples live in `patterns/`. Compile and typecheck with
-  the `cf` CLI (`deno task cf`).
+## Cell runtime reference
 
-## Start Here by Task
+The guides below use the Cell runtime and its own compiler and CLI vocabulary.
+For a compiled entry use the guide above, including for navigation and testing.
+
+### Cell runtime tasks
 
 | Task | Read |
 |------|------|
@@ -33,7 +33,7 @@ on the Common Fabric runtime.
 | Style / UI work | [patterns/style.md](patterns/style.md) → [patterns/ui-cookbook.md](patterns/ui-cookbook.md) → [components/COMPONENTS.md](components/COMPONENTS.md) |
 | Something broke | [../development/debugging/README.md](../development/debugging/README.md) |
 
-## Index
+## Cell runtime index
 
 ### concepts/ — the programming model
 

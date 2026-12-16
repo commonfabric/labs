@@ -154,7 +154,7 @@ impl WindowRead<'_> {
             if row.visibility.get(&self.index) != Some(class) {
                 return Err(Refusal::Refused);
             }
-            if row.expiry.is_none_or(|t| t > self.now) {
+            if row.expiry.is_none_or(|t| t >= self.now) {
                 if skipped < self.offset {
                     skipped += 1;
                 } else {

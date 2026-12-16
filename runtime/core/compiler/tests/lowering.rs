@@ -381,6 +381,16 @@ fn record_policies_cannot_be_erased_by_type_resolution() {
 }
 
 #[test]
+fn unknown_space_roles_cannot_become_public_labels() {
+    for atom in ["PersonalSpace", "Member", "Admin", "Owner"] {
+        refused(
+            &request(&SECRET.replace("/atom/User", &format!("/atom/{atom}"))),
+            "PLAN-50",
+        );
+    }
+}
+
+#[test]
 fn errors_publish_no_artifact() {
     refused(&request("export const x = ;"), "parse");
     refused(

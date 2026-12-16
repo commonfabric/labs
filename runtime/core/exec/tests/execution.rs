@@ -2855,6 +2855,38 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
 }
 
 #[test]
+fn label_expiry_schedules_a_repaint_without_a_row_deadline_or_write() {
+    for field in [false, true] {
+        let mut first = baseline(&fixture());
+        first.policy.time = 1;
+        first.rows[0].row.labels.existence = u32::from(!field);
+        first.rows[0]
+            .row
+            .field_labels
+            .insert(KEY.0, u32::from(field));
+        let label = Label {
+            confidentiality: vec![vec![Atom::Expires(2)]],
+            ..Label::default()
+        };
+        let mut core = BrowserCore::default();
+        core.first_with_labels(first, vec![(1, label)]).unwrap();
+        hole(&core.tick(1000.).unwrap(), 1);
+        assert_eq!(core.next_deadline(1000.), Some(3));
+        assert!(core.tick(2000.).unwrap().changes.is_empty());
+        let batch = core.tick(3000.).unwrap();
+        assert!(
+            batch.changes.iter().any(|change| match change {
+                Change::Unmount { .. } => true,
+                Change::SetHole { value, .. } => *value.value == Value::Undefined,
+                _ => false,
+            }),
+            "field={field}: {batch:?}"
+        );
+        assert_eq!(core.next_deadline(3000.), None);
+    }
+}
+
+#[test]
 fn stored_expiry_is_inclusive_and_support_never_contributes_to_a_group() {
     let plan = fixture();
     let mut first = baseline(&plan);
@@ -5393,6 +5425,64 @@ fn t_call_17_hides_only_the_confidential_return_and_classifies_exhaustion() {
             })
         }
     );
+}
+
+#[test]
+fn t_label_4_participant_changes_and_expiry_gate_row_and_field_delivery() {
+    use commonfabric_core_exec::cfc::resolve_readers;
+    let plan = fixture();
+    let verified = verify_plan(&plan).unwrap();
+    let input = InputId(1);
+    let policy = Confidentiality {
+        clauses: [PolicyClause {
+            alternatives: [PolicyAtom {
+                kind: atom_kind::USER,
+                parameters: vec![AtomParameter::Input { input }],
+                guards: Default::default(),
+                evidence: Default::default(),
+            }]
+            .into(),
+        }]
+        .into(),
+    };
+    let mut first = baseline(&plan);
+    for (participants, visible) in [
+        (vec!["ada", "bea"], [true, true, false]),
+        (vec!["ada", "bea", "cam"], [true, true, true]),
+        (vec!["ada", "cam"], [true, false, true]),
+    ] {
+        let bindings = [(input, participants.into_iter().map(String::from).collect())].into();
+        let mut confidentiality = resolve_readers(&policy, "installer", &bindings).unwrap();
+        confidentiality.push(vec![Atom::Expires(20)]);
+        let table = [(
+            1,
+            Label {
+                confidentiality,
+                ..Default::default()
+            },
+        )];
+        for field in [false, true] {
+            let row = &mut first.rows[0].row;
+            row.labels.existence = u32::from(!field);
+            row.field_labels.insert(KEY.0, u32::from(field));
+            for (member, allowed) in ["ada", "bea", "cam"].into_iter().zip(visible) {
+                first.session.principal = member.into();
+                for time in [19, 20, 21] {
+                    first.policy.time = time;
+                    let release = release::Release {
+                        plan: &verified,
+                        policy: &first.policy,
+                        session: &first.session,
+                    };
+                    assert_eq!(
+                        release.first(&first, &[], &table, false).is_ok(),
+                        allowed && time <= 20,
+                        "{member}, field={field}, time={time}, {bindings:?}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]

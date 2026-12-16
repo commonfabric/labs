@@ -221,7 +221,8 @@ impl Stage<'_> {
             .store()
             .reader()
             .and_then(|mut connection| {
-                connection.read(|snapshot| snapshot.next_expiry(self.relation, now))
+                connection
+                    .read(|snapshot| snapshot.next_expiry(self.relation, now.saturating_sub(1)))
             })
             .map_err(|_| Failure::Unavailable(Missing::Unreachable))?;
         let labels = LabelStore::open(source.store()).map_err(|_| Failure::Refusal)?;
@@ -232,7 +233,7 @@ impl Stage<'_> {
         for deadline in grant
             .deadline
             .into_iter()
-            .chain(expiry.map(|t| commonfabric_core_store::TimestampSecs(t as u64)))
+            .chain(expiry.map(|t| commonfabric_core_store::TimestampSecs(t as u64 + 1)))
         {
             expires_at_ms = expires_at_ms.min(deadline.millis());
         }

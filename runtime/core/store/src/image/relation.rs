@@ -1041,6 +1041,6 @@ impl RelationImage {
         let order = self
             .ordered_index(index)
             .ok_or(Error::Format("Unknown index"))?;
-        Ok(order.live_classes(|slot| self.header.row(slot).expiry.is_none_or(|t| t > now)))
+        Ok(order.live_classes(|slot| self.header.row(slot).expiry.is_none_or(|t| t >= now)))
     }
 }
