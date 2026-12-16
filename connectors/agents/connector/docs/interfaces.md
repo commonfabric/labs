@@ -770,11 +770,11 @@ A start calls `session/new` with the start's directory, or the source's `cwd`,
 and an empty MCP server list, then runs the start's text as the session's first
 prompt. The agent chooses the session ID, so the result names it in
 `affectedSession`, events carry it, and the session's summary carries the ID the
-start named as `startedAs`. `cancel()`, `readSession()`, and `sendInput()`
-accept either ID. A `mode` is set with `session/set_mode` before the first
-prompt. ACP reports a session's modes only once the session exists, so a mode
-the new session does not offer, or one the agent refuses to set, is found after
-`session/new`: the start is then unsupported or failed with
+start named as `startedAs`. `prompt()`, `cancel()`, `readSession()`, and
+`sendInput()` accept either ID. A `mode` is set with `session/set_mode` before
+the first prompt. ACP reports a session's modes only once the session exists, so
+a mode the new session does not offer, or one the agent refuses to set, is found
+after `session/new`: the start is then unsupported or failed with
 `affectedSession: null`, the driver keeps nothing of the session, and it calls
 `session/close` when the agent advertises it. An agent without `session/close`
 keeps the empty session. A start with neither directory, or on a surface other

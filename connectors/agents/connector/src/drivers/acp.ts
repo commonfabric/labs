@@ -614,10 +614,11 @@ export class AcpDriver implements AgentDriver {
   }
 
   async prompt(
-    nativeSessionId: string,
+    named: string,
     input: PromptInput,
     options: CommandExecutionOptions = {},
   ): Promise<CommandExecutionResult> {
+    const nativeSessionId = this.#sessionNamed(named);
     if (
       this.#pendingPrompts.has(nativeSessionId) ||
       this.#activePrompts.has(nativeSessionId)

@@ -602,6 +602,22 @@ describe("AcpDriver", () => {
         }
       });
 
+      it("prompts a session the driver started when given the ID its start named", async () => {
+        const f = await startAgent([], SOURCE);
+        try {
+          await f.driver.startSession("chosen-id", { text: "hello" });
+          const result = await f.driver.prompt("chosen-id", { text: "again" });
+          expect(result.status).toBe("succeeded");
+          expect((await transcript(f.driver, "agent-session-1")).slice(2))
+            .toEqual([
+              "again",
+              `again in ${f.cwd}, mode default, 0 MCP servers`,
+            ]);
+        } finally {
+          await f.stop();
+        }
+      });
+
       it("returns `unsupported` for a session the driver did not start, for an agent that lists none", async () => {
         const f = await startAgent([], SOURCE);
         try {
