@@ -365,8 +365,11 @@ which principal reads it.
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
   Bytes use hex, decimals use `{"coefficient":125,"scale":2}`, and a row
-  reference takes an object with a numeric `relation` and a same-space
-  `address`. An instance field takes an address string. Use a full instance
+  reference on the main line accepts the full same-space row address
+  from a view or a creation receipt. The directory resolves the address
+  against the handler's declared row type. Clients with a previously
+  delivered row ID and its numeric relation can also pass an object with
+  `relation` and `address`. An instance field takes an address string. Use a full instance
   address on this deployment, a space address for its designated root, or
   a local `cfrow1:` ID or 64 hex digits. For example,
   `addPanel` takes a `piece` address for an instance that exports a title.

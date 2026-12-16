@@ -2866,6 +2866,15 @@ export const List=pattern((s:PatternState<State>)=>({add:add(s),remove:remove(s)
         .to_owned();
     let add = call(&s, &format!("{app}/add"), json!({}));
     let address = add["minted"][0].as_str().unwrap();
+    // Each CLI call opens a fresh session with no previously delivered row IDs.
+    let echo = call(&s, &format!("{app}/echo"), json!({"item":address}));
+    assert_eq!(echo["result"], address, "{echo}");
+    let nested = call(&s, &format!("{app}/accept"), json!({"box":{"0":[address]}}));
+    assert_eq!(nested["status"], "committed", "{nested}");
+    assert_eq!(
+        s.ok(&["replay", nested["client_event_id"].as_str().unwrap()])["status"],
+        "committed"
+    );
     use commonfabric_core_client::{Client, Credentials, Failure, Journal, random};
     let credentials = std::sync::Arc::new(Credentials {
         signer: SigningKey::from_seed(&[1; 32]),

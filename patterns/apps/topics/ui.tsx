@@ -74,6 +74,7 @@ interface Mention {
 }
 
 interface Filing {
+  revision?: PerSpace<number>;
   topics: PerSpace<WriteAuthorizedBy<Default<TopicRow[], []>, typeof file>>;
   lastNumber: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
   filedCount: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
@@ -120,6 +121,7 @@ type Filings = {
 };
 const file: (state: Filing) => Verb<Filings> = handler<Filings, Filing>(
   ({ rows }, state, { issuer, time }) => {
+    state.revision = (state.revision ?? 0) + 1;
     let number = state.lastNumber;
     for (const row of rows) {
       const title = row.title.trim();
@@ -144,22 +146,24 @@ const file: (state: Filing) => Verb<Filings> = handler<Filings, Filing>(
 );
 
 type Revision = {
+  continuation?: string[];
   topic: TopicRow;
   text: string;
   body: boolean;
   author: string;
 };
-type BoardTopics = Pick<Board, "topics">;
+type BoardTopics = Pick<Board, "topics" | "revision">;
 const revise: (state: BoardTopics) => Verb<Revision> = handler<
   Revision,
   BoardTopics
 >(
-  ({ topic, text, body, author }, state, { issuer, time }) => {
+  ({ topic, text, body, author, continuation }, state, { issuer, time }) => {
+    state.revision = (state.revision ?? 0) + 1;
     const row = requireTopic(state.topics, topic);
     const stamp = audit(author, issuer, time);
     if (body) {
-      row.body = text;
-      row.continuation = [];
+      row.continuation = continuation ?? [];
+      row.body = text + row.continuation.join("");
       row.bodyEdit = stamp;
     } else {
       const title = text.trim();
@@ -180,13 +184,14 @@ type Replies = {
     topic: TopicRow;
   }[];
 };
-type Discussion = Pick<Board, "topics" | "comments">;
+type Discussion = Pick<Board, "topics" | "revision" | "comments">;
 type RemoveComment = { item: Comment; author: string };
 const retractComment: (state: Discussion) => Verb<RemoveComment> = handler<
   RemoveComment,
   Discussion
 >(
   ({ item, author }, state, { issuer, time }) => {
+    state.revision = (state.revision ?? 0) + 1;
     if (!state.comments.includes(item) || item.retracted !== undefined) {
       throw new Error("Choose a live comment.");
     }
@@ -202,6 +207,7 @@ const comment: (state: Discussion) => Verb<Replies> = handler<
   Discussion
 >(
   ({ rows }, state, { issuer, time }) => {
+    state.revision = (state.revision ?? 0) + 1;
     for (const row of rows) {
       const topic = requireTopic(state.topics, row.topic);
       const text = row.continuation.length === 0 ? row.text.trim() : row.text;
@@ -230,13 +236,14 @@ type Links = {
     url: string;
   }[];
 };
-type Resources = Pick<Board, "topics" | "links">;
+type Resources = Pick<Board, "topics" | "revision" | "links">;
 type RemoveLink = { item: LinkItem; author: string };
 const retractLink: (state: Resources) => Verb<RemoveLink> = handler<
   RemoveLink,
   Resources
 >(
   ({ item, author }, state, { issuer, time }) => {
+    state.revision = (state.revision ?? 0) + 1;
     if (!state.links.includes(item) || item.retracted !== undefined) {
       throw new Error("Choose a live link.");
     }
@@ -248,6 +255,7 @@ const retractLink: (state: Resources) => Verb<RemoveLink> = handler<
 
 const link: (state: Resources) => Verb<Links> = handler<Links, Resources>(
   ({ rows }, state, { issuer, time }) => {
+    state.revision = (state.revision ?? 0) + 1;
     for (const row of rows) {
       const topic = requireTopic(state.topics, row.topic);
       const url = row.url.trim();
@@ -268,10 +276,11 @@ const link: (state: Resources) => Verb<Links> = handler<Links, Resources>(
   },
 );
 
-type References = Pick<Board, "topics" | "mentions">;
+type References = Pick<Board, "topics" | "revision" | "mentions">;
 
 const citeTopic = handler<{ number: number; target: TopicRow }, References>(
   ({ number, target }, state) => {
+    state.revision = (state.revision ?? 0) + 1;
     const source = state.topics.find((row) => row.number === number);
     if (source === undefined) throw new Error("Topic unavailable.");
     requireTopic(state.topics, target);
@@ -287,9 +296,10 @@ const citeTopic = handler<{ number: number; target: TopicRow }, References>(
 
 const mention = handler<
   { rows: { source: TopicRow; target: TopicRow }[] },
-  Pick<Board, "topics" | "mentions">
+  Pick<Board, "topics" | "revision" | "mentions">
 >(
   ({ rows }, state) => {
+    state.revision = (state.revision ?? 0) + 1;
     for (const row of rows) {
       const source = requireTopic(state.topics, row.source);
       const target = requireTopic(state.topics, row.target);
@@ -298,8 +308,12 @@ const mention = handler<
   },
 );
 
-const unmention = handler<{ edge: Mention }, Pick<Board, "mentions">>(
+const unmention = handler<
+  { edge: Mention },
+  Pick<Board, "mentions" | "revision">
+>(
   ({ edge }, state) => {
+    state.revision = (state.revision ?? 0) + 1;
     if (state.mentions.includes(edge)) state.mentions.remove(edge);
   },
 );
@@ -377,7 +391,9 @@ export const Topics = pattern((state: PatternState<Board>) => {
   return {
     topics: state.topics.map((row) => ({
       author: row.filed.by.name,
-      body: row.body.slice(0, 32768),
+      body: row.continuation.length === 0
+        ? row.body
+        : row.body.slice(0, row.body.length - row.continuation.join("").length),
       continuation: row.continuation,
       issuer: row.filed.by.principal,
       number: row.number,
@@ -392,6 +408,46 @@ export const Topics = pattern((state: PatternState<Board>) => {
       text: row.text,
       topic: row.topic,
     })),
+    // A single subscription can wake clients for edits anywhere on the board.
+    revision: state.revision ?? 0,
+    threads: state.topics.map((row) => ({
+      activity: row.lastActivityAt,
+      author: row.filed.by.name,
+      body: row.continuation.length === 0
+        ? row.body
+        : row.body.slice(0, row.body.length - row.continuation.join("").length),
+      continuation: row.continuation,
+      filed: row.filed.at,
+      number: row.number,
+      title: row.title,
+    })),
+    replies: state.comments.filter((row) => row.retracted === undefined).map((
+      row,
+    ) => ({
+      author: row.posted.by.name,
+      continuation: row.continuation,
+      posted: row.posted.at,
+      text: row.text,
+      topic: row.topic,
+    })),
+    links: state.links.filter((row) => row.retracted === undefined).map((
+      row,
+    ) => ({
+      author: row.posted.by.name,
+      caption: row.caption,
+      kind: row.kind,
+      posted: row.posted.at,
+      topic: row.topic,
+      url: row.url,
+    })),
+    mentions: state.mentions.map((row) => ({
+      source: row.source,
+      target: row.target,
+    })),
+    retractLink: dropLink,
+    retractComment: dropComment,
+    cite,
+    unmention: undo,
     update,
     file: submit,
     comment: post,
@@ -528,7 +584,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   <h2>#{topic.number} {topic.title}</h2>
                   <strong>{topic.filed.by.name}</strong>
                   <p style="white-space:pre-wrap;line-height:1.5">
-                    {topic.body.slice(0, 32768)}
+                    {topic.continuation.length === 0
+                      ? topic.body
+                      : topic.body.slice(
+                        0,
+                        topic.body.length - topic.continuation.join("").length,
+                      )}
                     {topic.continuation.join("")}
                   </p>
                   {topic.bodyEdit !== undefined && (

@@ -31,7 +31,8 @@ originals remains open.
   original uses a local calendar day. See the
   [survey findings](../base/pattern-language/survey/lunch-poll/NEEDS.md).
 - Topics has independent [logic and search](apps/topics/main.ts) and
-  [interactive board](apps/topics/ui.tsx) entries.
+  [interactive board](apps/topics/ui.tsx) entries. The
+  [Topics client](../tasks/topics/README.md) uses the interactive board.
 - [FabriChat](system/fabrichat/main.tsx) includes message rows and attachment
   providers. See the
   [delivery limits](../base/pattern-language/fidelity/fabrichat/GAPS.md).
