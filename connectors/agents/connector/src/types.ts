@@ -345,13 +345,14 @@ export interface AgentDriver {
     options?: CommandExecutionOptions,
   ): Promise<CommandExecutionResult>;
   /**
-   * Starts a new session whose provider identity is `nativeSessionId`, chosen
-   * by the caller. A headless start (the default surface) runs `input.text`
-   * as the session's first prompt here. A provider that names its own
-   * sessions (ACP) reports the session's identity in `affectedSession` and
-   * lists the session with `nativeSessionId` as `SessionSummary.startedAs`. A
-   * start on the `desktop` surface reads provider inventory and opens the
-   * Claude Code desktop app with `input.text` ready to send, but starts no
+   * Starts a new session. Where the provider lets the caller choose, its
+   * provider identity is `nativeSessionId`. A headless start (the default
+   * surface) runs `input.text` as the session's first prompt here. A provider
+   * that names its own sessions (ACP) reports the session's identity in
+   * `affectedSession` and lists the session with `nativeSessionId` as
+   * `SessionSummary.startedAs`. A start on the `desktop` surface reads
+   * provider inventory and opens the Claude Code desktop app with
+   * `input.text` ready to send, but starts no
    * prompt or turn here: the session exists once the person sends it, under an
    * id the app mints, and the driver pairs it with this start afterwards
    * (`SessionSummary.startedAs`), answering with `affectedSession: null`
