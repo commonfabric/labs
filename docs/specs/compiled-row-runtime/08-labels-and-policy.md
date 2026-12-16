@@ -332,10 +332,15 @@ Checks run in four places:
   trusted.
 - **LABEL-110.** A confidentiality clause or policy check that names a
   space evaluates membership by a point lookup of `(principal, space)`
-  against that space's published role snapshot
-  ([SPACE-15](21-spaces-and-membership.md#members-and-roles), §4.9.3,
-  §18.4.5), memoized under LABEL-5 and LABEL-63 with `(space, policy_pos,
-  grant_pos)`. A space's member list is never expanded into a disjunction
+  against that space's published role snapshot (`reader` or higher under
+  [SPACE-10, SPACE-15](21-spaces-and-membership.md#members-and-roles),
+  §4.9.3, §18.4.5), memoized under LABEL-5 and LABEL-63 with `(space,
+  policy_pos, grant_pos)`. When the named space is hosted on another server,
+  the check evaluates against a current per-principal role-membership lease
+  from that server for display, takes the freshness fence for a dependent
+  commit, and fails closed under LABEL-74 when no current lease is held
+  ([XSPACE-65](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)).
+  A space's member list is never expanded into a disjunction
   of per-principal atoms inside an interned or stored label, so dictionary
   entries stay bounded at any member count and a membership change
   invalidates clearance decisions in proportion to active viewer classes
@@ -1188,7 +1193,7 @@ builds it as proposed.
 
 | Item | Why it needs a ruling | First needed by |
 | --- | --- | --- |
-| A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, and what a commit must verify again, has to be stated. | M10 |
+| A mirror of another space's rows, held under a lease | A revocation reaches a mirror at acknowledgment or at lease expiry. What a read for display may rely on in that interval, including a leased membership check for a remote space ([XSPACE-65](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)), and what a commit must verify again, has to be stated. | M10 |
 | A fenced commit admitted as of a confirmed position | Whether a commit whose remote basis was confirmed before a revocation, and made durable after it, is admitted. [Across spaces and servers](12-across-spaces-and-servers.md#rulings-needed) states the case. | M10 |
 | A viewer's proof presented by a consumer server | Whether a statement signed by the viewer is sufficient evidence for a source on another server to evaluate a read as that viewer | M10 |
 | Undo, recovery, and merge as fresh writes | That a restored value is a new write under the join of its old label and the location's declared label is an inference from the store monotonicity rules of §8.12 | M11 |

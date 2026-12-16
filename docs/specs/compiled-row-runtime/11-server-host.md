@@ -337,7 +337,10 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   `DerivedExport` for a derived view, wish, or stored foreign handle with
   no rule trigger. When `source_space` commits, the host wakes parked
   spaces that match `(source_space, RuleTrigger)` and wakes zero parked
-  spaces that hold only `DerivedExport` edges.
+  spaces that hold only `DerivedExport` edges. When `source_space` is on
+  another server, the directory maintains a server-level `RuleWatch`
+  registration without keeping the parked consumer space open in memory
+  ([XSPACE-64](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)).
 - **SERVER-63.** Operator observability (SERVER-40, SERVER-41) records
   cross-space graph and cold-chain metrics with no row field values:
   per-export hot and parked consumer counts, `export_rev` change rate,

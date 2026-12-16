@@ -67,13 +67,24 @@ M10.6 last.
   - Per-field integrity and provenance survive the crossing.
   - A pushed delta lost in transit is detected and repaired from the
     change index.
+  - Across four processes, a 3-server derived chain refuses cycles and
+    17th hops via `visited_path` and `max_upstream_hops` (XSPACE-62), a
+    4-server diamond coalesces sub-tick skew by causal origin without
+    stalling past one `16 ms` frame tick on a paused peer (XSPACE-63), a
+    parked space's server-level `RuleWatch` wakes and runs its rule once
+    including across a peer reconnect (XSPACE-64), and a stored row labeled
+    with a remote `Space(C)` evaluates under a per-principal role lease with
+    no roster leak, fails closed without a current lease, and fences
+    dependent commits (XSPACE-65, T-XSPACE-18).
 - **Done when.** Each fails for the reason it states.
 
 ### M10.2 Server identity and the wire
 
 - [ ] **Goal.** Servers authenticate each other with the existing identity
-      formats. Every message between servers is bytes in a versioned
-      encoding. Nothing is passed by reference.
+      formats, maintain directory `RuleWatch` registrations for parked
+      cross-server rule consumers across peer reconnects (XSPACE-64), and
+      encode every message between servers (XSPACE-18) as bytes in a
+      versioned encoding. Nothing is passed by reference.
 - **Read first.** Across spaces and servers: transport between servers.
   [Server host](../../specs/compiled-row-runtime/11-server-host.md):
   "Transport", "Sessions".
@@ -102,16 +113,23 @@ M10.6 last.
 - **Needs.** Nothing more. The row on mirrors has no ruling and is built
   as proposed.
 - **Read first.** Across spaces and servers: "Mirrors and leases",
+  "Chains, diamonds, parked rules, and membership across servers",
   "Revocation".
 - **Files owned.** `runtime/core/exec/src/mirror/`.
 - **Rules.** A lease is issued to the grant's grantee for the grant's
-  resource, with the ceiling the source decides. A read for display may
+  resource, with the ceiling the source decides. Chained mirrors propagate
+  `visited_path` and `max_upstream_hops` to refuse cross-server cycles and
+  chains past 16 hops (XSPACE-62), coalesce diamond waves within one `16 ms`
+  frame tick by causal origin without blocking past the tick (XSPACE-63),
+  and serve remote `Space(C)` checks from per-principal role leases without
+  exposing the member list (XSPACE-65). A read for display may
   rely on a mirror within its lease. What a commit has to verify again is
   what the specification proposes, marked for the ruling.
 
 ### M10.5 The freshness fence
 
-- [ ] **Goal.** A commit that read a mirror names the positions it relied
+- [ ] **Goal.** A commit that read a mirror or relied on a remote
+      `Space(C)` role lease (XSPACE-65) names the positions it relied
       on, and the source confirms them before the commit is acknowledged.
 - **Read first.** Across spaces and servers: "Two commits", the fence.
 - **Files owned.** The fence in `runtime/core/store/`.
