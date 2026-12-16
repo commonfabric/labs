@@ -188,7 +188,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 | Source { .. }
                 | Outcome { .. }
                 | Replay { .. }
-                | Preview(_)
+                | Preview { .. }
                 | Redeem(_)
                 | Delegation(_)
                 | Publish { .. }
@@ -276,7 +276,7 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         Outcome { id, .. } => client.outcome(fixed(id)?).await,
         Replay { id } => client.replay(fixed(id)?).await,
-        Preview(i) | Redeem(i) => {
+        Preview { invitation: i, .. } | Redeem(i) => {
             let instance = address(&i.space_instance)?;
             let secret = i
                 .secret
@@ -284,7 +284,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 .map(hex::decode)
                 .transpose()
                 .map_err(|_| usage("Expected hex secret"))?;
-            if matches!(cli.command, Preview(_)) {
+            if matches!(cli.command, Preview { .. }) {
                 client.preview(&instance, fixed(&i.id)?, secret).await
             } else {
                 client
@@ -335,6 +335,7 @@ async fn client_main(cli: Cli) -> ExitCode {
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn finish(cli: Cli) -> ExitCode {
+    let text = matches!(cli.command, Command::Preview { text: true, .. });
     let result = run(cli)
         .await
         .unwrap_or_else(|e| match e.downcast::<Failure>() {
@@ -344,7 +345,25 @@ async fn finish(cli: Cli) -> ExitCode {
     if result.is_null() {
         return ExitCode::SUCCESS;
     }
-    println!("{result}");
+    if text && let Some(terms) = result.get("preview") {
+        println!("Issuer {}", terms["issuer"].as_str().unwrap_or_default());
+        for (key, label) in [
+            ("space_name", "Space name supplied by issuer"),
+            ("inviter_name", "Inviter name supplied by issuer"),
+            ("note", "Note from issuer"),
+        ] {
+            if let Some(value) = terms[key].as_str() {
+                println!("{label} {value:?}");
+            }
+        }
+        println!("Role {}", terms["role"].as_str().unwrap_or_default());
+        println!("Expires (Unix ms) {}", terms["expires_at_ms"]);
+        if let Some(root) = terms["root_lineage"].as_str() {
+            println!("Root lineage {root}");
+        }
+    } else {
+        println!("{result}");
+    }
     ExitCode::from(code(&result))
 }
 

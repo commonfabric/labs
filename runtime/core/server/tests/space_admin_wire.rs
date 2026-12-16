@@ -219,6 +219,16 @@ async fn read(
     parameters: Vec<u8>,
     branch: Option<u64>,
 ) -> ServerMessage {
+    ServerMessage::decode(&read_bytes(s, target, view, parameters, branch).await).unwrap()
+}
+
+async fn read_bytes(
+    s: &mut Socket,
+    target: Space,
+    view: u32,
+    parameters: Vec<u8>,
+    branch: Option<u64>,
+) -> Vec<u8> {
     let ClientMessage::Subscribe(mut m) =
         ClientMessage::decode(&subscription(target.0, target.1, view)).unwrap()
     else {
@@ -234,7 +244,29 @@ async fn read(
             branch,
         )
         .unwrap();
-    ServerMessage::decode(&exchange(s, bytes).await).unwrap()
+    exchange(s, bytes).await
+}
+
+// A fresh socket puts every refusal at the same sequence number (T-SHARE-4).
+async fn refused_preview(
+    server: &Server,
+    target: Space,
+    id: [u8; 16],
+    secret: Option<[u8; 32]>,
+) -> Vec<u8> {
+    let mut parameters = one(id);
+    parameters.drain(4..8);
+    if let Some(secret) = secret {
+        parameters[..4].copy_from_slice(&2u32.to_le_bytes());
+        parameters.extend_from_slice(&one(secret)[8..]);
+    }
+    let mut outsider = server.connect(5).await;
+    let bytes = read_bytes(&mut outsider, target, 5, parameters, None).await;
+    assert!(matches!(
+        ServerMessage::decode(&bytes),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    bytes
 }
 
 #[tokio::test]
@@ -251,6 +283,8 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         max_uses: 1,
         expires_at_ms: now() as i64 + 50000,
         note: "Join",
+        space_name: Some("Café"),
+        inviter_name: Some("Renée"),
         secret: None,
     });
     let challenge = nonce(&mut owner, target.0, gift.id()).await;
@@ -292,10 +326,16 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
     ));
     let mut preview = one(invitation);
     preview.drain(4..8);
-    assert!(matches!(
-        read(&mut guest, target, 5, preview, None).await,
-        ServerMessage::First(_)
-    ));
+    let ServerMessage::First(first) = read(&mut guest, target, 5, preview, None).await else {
+        panic!("Expected a preview")
+    };
+    for bytes in [id(1).as_slice(), "Café".as_bytes(), "Renée".as_bytes()] {
+        assert!(first.rows.windows(bytes.len()).any(|part| part == bytes));
+    }
+    let expected = refused_preview(&server, (id(44), target.1), invitation, None).await;
+    for id in [[8; 16], invitation] {
+        assert_eq!(refused_preview(&server, target, id, None).await, expected);
+    }
     let join = event(target, 2, SpaceVerbId::Redeem, one(invitation), None);
     let mut missing = join.clone();
     missing.space = id(44).to_vec();
@@ -345,6 +385,10 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         Some(proof),
     );
     assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    assert_eq!(
+        refused_preview(&server, target, [12; 16], Some([42; 32])).await,
+        expected
+    );
     let mut stranger = server.connect(4).await;
     for offered in [None, Some([42; 32])] {
         let args = invitation_arguments(SpaceVerb::Redeem(
@@ -371,8 +415,31 @@ async fn reviewed_invitation_preview_redemption_withdrawal_and_revocation() {
         ),
         Value::Record(_)
     ));
-    let withdraw = event(target, 3, SpaceVerbId::Withdraw, one(invitation), None);
+    assert_eq!(
+        refused_preview(&server, target, [12; 16], Some(secret)).await,
+        expected
+    );
+    let spare = SpaceVerb::Invite(core::Invite {
+        id: [13; 16],
+        addressee: Some(PrincipalId(id(5))),
+        ..terms
+    });
+    let challenge = nonce(&mut owner, target.0, spare.id()).await;
+    let proof = evidence(1, target.0, spare.id(), &spare.arguments(), challenge);
+    let issue = event(
+        target,
+        12,
+        spare.id(),
+        invitation_arguments(spare).unwrap(),
+        Some(proof),
+    );
+    assert_eq!(result(&invoke(&mut owner, issue).await), &Value::Unit);
+    let withdraw = event(target, 3, SpaceVerbId::Withdraw, one([13; 16]), None);
     assert_eq!(result(&invoke(&mut owner, withdraw).await), &Value::Unit);
+    assert_eq!(
+        refused_preview(&server, target, [13; 16], None).await,
+        expected
+    );
     commit(&mut owner, target, 4, SpaceVerb::Revoke(person(3))).await;
     assert!(matches!(
         read(&mut guest, target, 2, vec![], None).await,
@@ -2741,6 +2808,8 @@ async fn t_conn_13_one_form() {
         max_uses: 1,
         expires_at_ms: now() as i64 + 50000,
         note: "Join",
+        space_name: None,
+        inviter_name: None,
         secret: None,
     });
     let challenge = nonce(&mut owner, target.0, gift.id()).await;
@@ -3333,6 +3402,8 @@ async fn binary_t_share_5_preview_and_redeem_retain_only_the_digest() {
         max_uses: 3,
         expires_at_ms: now() as i64 + 50000,
         note: "Join",
+        space_name: Some("Open space"),
+        inviter_name: Some("Jules"),
     });
     let challenge = nonce(&mut owner, target.0, gift.id()).await;
     let proof = evidence(1, target.0, gift.id(), &gift.arguments(), challenge);

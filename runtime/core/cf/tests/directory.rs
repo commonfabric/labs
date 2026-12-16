@@ -188,6 +188,10 @@ impl Server {
     }
 
     fn run(&self, n: u8, args: &[&str], code: i32) -> Value {
+        self.run_with_stderr(n, args, code).0
+    }
+
+    fn run_with_stderr(&self, n: u8, args: &[&str], code: i32) -> (Value, String) {
         let mut child = self
             .command(n, args)
             .stdin(Stdio::piped())
@@ -212,7 +216,9 @@ impl Server {
                 "{stderr}"
             )
         }
-        serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{args:?} {stdout} {stderr}"))
+        let reply =
+            serde_json::from_str(&stdout).unwrap_or_else(|_| panic!("{args:?} {stdout} {stderr}"));
+        (reply, stderr)
     }
 
     fn ok(&self, args: &[&str]) -> Value {
@@ -536,6 +542,108 @@ export const Poll = pattern((s:PatternState<State>)=>({count:s.people.length}));
 }
 
 #[test]
+fn invitation_previews_display_the_issuers_claims() {
+    let s = Server::start();
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let instance = created["space_instance"].as_str().unwrap();
+    let recipient = did(2);
+    let expires = (now() + 60000).to_string();
+    let args = [
+        "invite",
+        space,
+        "reader",
+        "--expires",
+        &expires,
+        "--addressee",
+        &recipient,
+        "--confirm-stdin",
+    ];
+    for flag in ["--space-name", "--inviter-name"] {
+        s.run(1, &[&args[..], &[flag, &"é".repeat(201)]].concat(), 26);
+    }
+    let names = [
+        "--space-name",
+        "Café",
+        "--inviter-name",
+        "Renée",
+        "--note",
+        "Welcome",
+    ];
+    let (invite, review) = s.run_with_stderr(1, &[&args[..], &names].concat(), 0);
+    assert!(review.contains("Café") && review.contains("Renée"));
+    let replay = s.ok(&["replay", invite["client_event_id"].as_str().unwrap()]);
+    assert_eq!(replay["invitation"], invite["invitation"]);
+    let id = invite["invitation"].as_str().unwrap();
+    let preview = s.run(2, &["preview", instance, id, "--json"], 0);
+    let terms = &preview["preview"];
+    assert_eq!(terms["issuer"], did(1));
+    assert_eq!(terms["space_name"], "Café");
+    assert_eq!(terms["inviter_name"], "Renée");
+    assert_eq!(terms["note"], "Welcome");
+    let output = s
+        .command(2, &["preview", instance, id, "--text"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains(&did(1)) && text.contains("Café") && text.contains("Renée"));
+}
+
+#[test]
+fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
+    use commonfabric_core_identity::Delegation;
+    let s = Server::start();
+    let created = s.ok(&["create", "--home"]);
+    let home = created["address"].as_str().unwrap();
+    let person = did(2);
+    let issue = [
+        "delegation",
+        "issue",
+        home,
+        &person,
+        "--out",
+        "profile.link",
+    ];
+    let path = s.dir.path().join("profile.link");
+    for flags in [
+        &[][..],
+        &["--no-expiry", "--acts-for"],
+        &["--no-expiry", "--expires", "1"],
+        &["--no-expiry", "--grant-scope", r#"{"further":false}"#],
+    ] {
+        let result = s.command(1, &issue).args(flags).output().unwrap();
+        assert_eq!(result.status.code(), Some(2));
+        assert!(!path.exists());
+    }
+    s.run(
+        1,
+        &[
+            "delegation",
+            "issue",
+            home,
+            &did(1),
+            "--out",
+            "profile.link",
+            "--no-expiry",
+        ],
+        2,
+    );
+    assert!(!path.exists());
+    s.ok(&[&issue[..], &["--no-expiry"]].concat());
+    let bytes = fs::read(path).unwrap();
+    let control = Delegation::decode(&bytes).unwrap();
+    assert_eq!(control.expires, None);
+    assert_eq!(control.delegate.as_str(), person);
+    control
+        .verify_control(&did(1).parse().unwrap(), now())
+        .unwrap();
+    assert_eq!(control.encode().unwrap(), bytes);
+    s.run(2, &["members", home], 11);
+    s.run(2, &["members", home, "--delegation", "profile.link"], 0);
+}
+
+#[test]
 fn signed_directory_lifecycle() {
     let s = Server::start();
     let dir = s.dir.path();
@@ -721,7 +829,10 @@ fn signed_directory_lifecycle() {
         "--confirm-stdin",
     ]);
     let gift = invite["invitation"].as_str().unwrap();
-    s.run(2, &["preview", reserved, gift], 0);
+    let unnamed = s.run(2, &["preview", reserved, gift], 0);
+    assert_eq!(unnamed["preview"]["issuer"], did(1));
+    assert!(unnamed["preview"].get("space_name").is_none());
+    assert!(unnamed["preview"].get("inviter_name").is_none());
     s.run(2, &["redeem", reserved, gift], 0);
     s.run(2, &["leave", space], 0);
     s.ok(&["withdraw", space, gift]);

@@ -130,6 +130,16 @@ fn t_ident_2_checks_link_caps_keys_time_and_open_proofs() {
     assert!(verify_open(&key(99), &request, b"nonce", Some(&policy), 10).is_ok());
     refused(&request, 9);
     refused(&request, 120010);
+    let control = issue(1, 2, Kind::Represents, Scope::ALL, 10, None);
+    let session = verify_open(
+        &key(99),
+        &open(2, &[control], None, b"nonce"),
+        b"nonce",
+        Some(&policy),
+        120011,
+    )
+    .unwrap();
+    assert_eq!(session.principal(), &did(1));
     for link in [
         issue(1, 2, Kind::Represents, Scope::ALL, 10, Some(120011)),
         issue(1, 2, Kind::ActsFor, Scope::ALL, 10, Some(60011)),

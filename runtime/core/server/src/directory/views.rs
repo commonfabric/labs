@@ -90,6 +90,8 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("expiresAtMs", "int"),
             ("issuer", "bytes"),
             ("rootLineage?", "bytes"),
+            ("spaceName?", "bytes"),
+            ("inviterName?", "bytes"),
         ],
         6 => &[
             ("id", "bytes"),
@@ -102,6 +104,8 @@ fn columns(view: u32) -> Option<&'static [(&'static str, &'static str)]> {
             ("issuer", "bytes"),
             ("createdAt", "int"),
             ("withdrawnAt?", "int"),
+            ("spaceName?", "bytes"),
+            ("inviterName?", "bytes"),
         ],
         7 => &[
             ("invitation", "bytes"),
@@ -265,6 +269,8 @@ pub(super) fn describe(request_id: u32, role: Role, peer: &super::Peer, live: &L
                 ("expiresAtMs", "int"),
                 ("note", "bytes"),
                 ("secret?", "bytes"),
+                ("spaceName?", "bytes"),
+                ("inviterName?", "bytes"),
             ],
             Withdraw => &[("id", "bytes")],
             Redeem => &[("id", "bytes"), ("secret?", "bytes")],
@@ -1084,6 +1090,8 @@ impl Demand {
                         Some(Value::Int(v.expires_at_ms)),
                         bytes(v.issuer.0),
                         v.root_lineage.and_then(bytes),
+                        v.space_name.map(|name| Value::Bytes(name.into_bytes())),
+                        v.inviter_name.map(|name| Value::Bytes(name.into_bytes())),
                     ],
                 );
             }
@@ -1106,6 +1114,8 @@ impl Demand {
                             bytes(v.issuer.0),
                             int(v.created_at_position),
                             v.withdrawn_at_position.and_then(int),
+                            v.space_name.map(|name| Value::Bytes(name.into_bytes())),
+                            v.inviter_name.map(|name| Value::Bytes(name.into_bytes())),
                         ],
                     );
                 }

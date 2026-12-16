@@ -365,12 +365,19 @@ declined or expired confirmation prevents submission.
   `revoke SPACE SUBJECT` require review. A subject is a principal DID or
   `everyone`. Roles are `sender`, `reader`, `writer` and `owner`, subject to
   server policy. `leave SPACE` ends the caller's membership.
-- `invite SPACE ROLE --expires MS [--uses N] [--note TEXT] [--addressee DID]
-  [--secret HEX]` requests a reviewed invitation. Use an absolute Unix time
+- `invite SPACE ROLE --expires MS [--uses N] [--note TEXT] [--space-name TEXT]
+  [--inviter-name TEXT] [--addressee DID] [--secret HEX]` requests a reviewed
+  invitation. The optional names are your claims, each limited to 200 Unicode
+  scalar values. Check both in the review. Use an absolute Unix time
   in milliseconds and a reader or writer role. The default is one use.
   Prefer an addressee where possible. Command-line secrets can appear in
   shell history. `withdraw SPACE ID` withdraws the invitation.
-- `preview SPACE_INSTANCE ID [--secret HEX]` reads an invitation.
+- `preview SPACE_INSTANCE ID [--secret HEX] [--text | --json]` reads an
+  invitation as an authenticated recipient. The default JSON reply includes a
+  `preview` object with the issuer DID, role, expiry in Unix milliseconds, note
+  and any root lineage. Optional `space_name` and `inviter_name` are the
+  issuer's claims. The server never fills them from space data. Use `--text`
+  to read the same terms in the terminal.
   `redeem SPACE_INSTANCE ID [--secret HEX]` accepts it. Supply the issuer's
   canonical `space_instance` from `create` and `invitation` from `invite`.
   A recipient may lack permission to resolve `~space`.
@@ -379,11 +386,24 @@ declined or expired confirmation prevents submission.
 
 ## Delegation
 
-`delegation issue HOME DID --expires MS --out FILE [--acts-for]
+`delegation issue HOME DID --out FILE --expires MS [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
 private binary file before asking the home space to record it. Expiry is
 Unix time in milliseconds. The default kind is `represents` and the default
 scope permits all. `--grant-scope` uses the same syntax as `--scope`.
+
+For a new profile, use its key to create its home and run
+`delegation issue HOME PERSON_DID --out FILE --no-expiry`. This signs a
+profile control statement. The person can act as the profile with owner
+scope over every space and verb, including further delegation, until
+revocation. Use the statement first in the chain. The session acts only as
+the profile. Verify that the person can open the profile, then discard
+the profile key. The command does not delete your key file.
+
+Use `--expires` for devices and agents. The server checks its lifetime
+limits on each finite link. `--no-expiry` excludes `--expires`, `--acts-for`
+and `--grant-scope`.
+
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
 signs a revocation for a link or delegate.
 

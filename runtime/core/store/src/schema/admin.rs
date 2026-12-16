@@ -162,6 +162,8 @@ pub struct Invite<'a> {
     pub max_uses: u32,
     pub expires_at_ms: i64,
     pub note: &'a str,
+    pub space_name: Option<&'a str>,
+    pub inviter_name: Option<&'a str>,
     pub secret: Option<&'a [u8]>,
 }
 
@@ -173,7 +175,14 @@ impl Invite<'_> {
     }
 
     pub(super) fn review_bytes(self) -> Vec<u8> {
-        let mut bytes = b"cf-invite/member-access\0".to_vec();
+        // Separate the extended terms from the optional 32-byte secret digest
+        // while preserving the exact signing bytes for unnamed invitations.
+        let named = self.space_name.is_some() || self.inviter_name.is_some();
+        let mut bytes = if named {
+            b"cf-invite/member-access/names\0".to_vec()
+        } else {
+            b"cf-invite/member-access\0".to_vec()
+        };
         bytes.extend(self.id);
         bytes.push(self.role as u8);
         bytes.push(u8::from(self.addressee.is_some()));
@@ -184,6 +193,15 @@ impl Invite<'_> {
         bytes.extend(self.expires_at_ms.to_le_bytes());
         bytes.extend((self.note.len() as u64).to_le_bytes());
         bytes.extend(self.note.as_bytes());
+        if named {
+            for name in [self.space_name, self.inviter_name] {
+                bytes.push(u8::from(name.is_some()));
+                if let Some(name) = name {
+                    bytes.extend((name.len() as u64).to_le_bytes());
+                    bytes.extend(name.as_bytes());
+                }
+            }
+        }
         if let Some(secret) = self.secret {
             bytes.extend(content_hash(secret));
         }

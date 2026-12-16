@@ -8,6 +8,12 @@ use super::{InvitationId, InvitationRole, PrincipalId, Result, Role, SpaceId};
 
 type MemberUpdate = (Subject, Option<Role>);
 
+type Names = (Option<String>, Option<String>);
+
+fn unnamed(names: &Names) -> bool {
+    names.0.is_none() && names.1.is_none()
+}
+
 #[derive(Serialize, Deserialize)]
 pub(crate) enum Event {
     Issue {
@@ -20,6 +26,10 @@ pub(crate) enum Event {
         expires_at_ms: i64,
         note: String,
         issuer: [u8; 32],
+        // MessagePack fields are positional. Omit the pair together so replay
+        // reproduces the original bytes even for a record with no names.
+        #[serde(default, skip_serializing_if = "unnamed")]
+        names: Names,
     },
     Withdraw {
         id: InvitationId,

@@ -306,6 +306,7 @@ fn review_terms(verb: SpaceVerbId, bytes: &[u8]) -> Result<(Id, Json)> {
             "id":hex::encode(i.id),"role":format!("{:?}",i.role).to_lowercase(),
             "addressee":i.addressee.map(|p|subject(Subject::Principal(p))),
             "max_uses":i.max_uses,"expires_at_ms":i.expires_at_ms,"note":i.note,
+            "space_name":i.space_name,"inviter_name":i.inviter_name,
             "secret_digest":i.secret.map(|s|hex::encode(content_hash(s)))
         }),
         _ => return Err("Unexpected reviewed action".into()),

@@ -451,6 +451,12 @@ export interface Invitation {
   readonly uses: number;
   readonly expiresAtMs: bigint;
   readonly note: string;
+
+  /** Space name claimed by the issuer. */
+  readonly spaceName?: string;
+
+  /** Inviter name claimed by the issuer. */
+  readonly inviterName?: string;
 }
 
 /** Returns the event record. The signed review commits to a digest of its secret. */
@@ -467,6 +473,13 @@ export function inviteArguments(m: Invitation): Bytes {
     fields.set(3, { kind: "bytes", value: hash(m.addressee) });
   }
   if (m.secret !== undefined) fields.set(7, { kind: "bytes", value: m.secret });
+  for (const [id, name] of [[8, m.spaceName], [9, m.inviterName]] as const) {
+    if (name === undefined) continue;
+    if ([...name].length > 200 || !name.isWellFormed()) {
+      throw new TypeError("Invalid invitation name");
+    }
+    fields.set(id, { kind: "bytes", value: new TextEncoder().encode(name) });
+  }
   return spaceArguments(fields);
 }
 
@@ -479,17 +492,25 @@ function inviteReview(args: Bytes): Bytes {
     uses = fields.get(4),
     expires = fields.get(5),
     note = fields.get(6),
-    secret = fields.get(7);
+    secret = fields.get(7),
+    spaceName = fields.get(8),
+    inviterName = fields.get(9);
   if (
     id?.kind !== "bytes" || id.value.length !== 16 || role?.kind !== "enum" ||
     (role.value !== 1 && role.value !== 2) ||
     (address && (address.kind !== "bytes" || address.value.length !== 32)) ||
     uses?.kind !== "int" || expires?.kind !== "int" || note?.kind !== "bytes" ||
     (secret && secret.kind !== "bytes") ||
-    fields.size !== 5 + Number(!!address) + Number(!!secret)
+    (spaceName && spaceName.kind !== "bytes") ||
+    (inviterName && inviterName.kind !== "bytes") ||
+    fields.size !== 5 + Number(!!address) + Number(!!secret) +
+        Number(!!spaceName) + Number(!!inviterName)
   ) throw new TypeError("Invalid invitation");
   return field((w) => {
-    w.bytes(new TextEncoder().encode("cf-invite/member-access\0"));
+    const named = spaceName || inviterName;
+    w.bytes(new TextEncoder().encode(
+      named ? "cf-invite/member-access/names\0" : "cf-invite/member-access\0",
+    ));
     w.bytes(id.value);
     w.u8(role.value);
     w.bool(!!address);
@@ -498,6 +519,15 @@ function inviteReview(args: Bytes): Bytes {
     w.u64(expires.value);
     w.u64(BigInt(note.value.length));
     w.bytes(note.value);
+    if (named) {
+      for (const name of [spaceName, inviterName]) {
+        w.bool(!!name);
+        if (name) {
+          w.u64(BigInt(name.value.length));
+          w.bytes(name.value);
+        }
+      }
+    }
     if (secret) w.bytes(new Uint8Array(sha256(secret.value)));
   });
 }

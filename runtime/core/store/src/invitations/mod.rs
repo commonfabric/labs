@@ -60,12 +60,14 @@ pub struct Settings {
 }
 
 /// Terms shown by the trusted surface, including the effect on read access.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub struct Review {
     pub role: Role,
     pub addressee: Option<PrincipalId>,
     pub max_uses: u32,
     pub expires_at_ms: i64,
+    pub space_name: Option<String>,
+    pub inviter_name: Option<String>,
     pub shows_member_access: bool,
 }
 
@@ -80,6 +82,8 @@ pub struct Issue {
     pub max_uses: u32,
     pub expires_at_ms: i64,
     pub note: String,
+    pub space_name: Option<String>,
+    pub inviter_name: Option<String>,
     pub reviewed: Option<Review>,
 }
 
@@ -108,6 +112,8 @@ pub struct InvitationSummary {
     pub role: Role,
     pub addressee: Option<PrincipalId>,
     pub note: String,
+    pub space_name: Option<String>,
+    pub inviter_name: Option<String>,
     pub expires_at_ms: i64,
     pub issuer: PrincipalId,
     pub created_at_position: u64,
@@ -118,6 +124,8 @@ pub struct InvitationSummary {
 #[derive(Debug, Eq, PartialEq)]
 pub struct InvitationPreview {
     pub note: String,
+    pub space_name: Option<String>,
+    pub inviter_name: Option<String>,
     pub role: Role,
     pub expires_at_ms: i64,
     pub issuer: PrincipalId,
@@ -189,6 +197,26 @@ fn owner(store: &Store, actor: PrincipalId) -> Result<()> {
     }
 }
 
+impl Issue {
+    /// Keeps the open invitation secret out of all issuer-supplied display text.
+    pub fn accepts_secret(&self, secret: &[u8]) -> bool {
+        secret.len() >= 16
+            && [
+                Some(self.note.as_str()),
+                self.space_name.as_deref(),
+                self.inviter_name.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .all(|text| {
+                !text
+                    .as_bytes()
+                    .windows(secret.len())
+                    .any(|part| part == secret)
+            })
+    }
+}
+
 /// Issues reviewed terms. Only the digest crosses the transaction boundary.
 pub fn issue_invitation(
     store: &mut Store,
@@ -198,17 +226,8 @@ pub fn issue_invitation(
     now_ms: i64,
 ) -> Result<()> {
     let presented = match secret {
-        Some(bytes)
-            if bytes.len() >= 16
-                && !params
-                    .note
-                    .as_bytes()
-                    .windows(bytes.len())
-                    .any(|part| part == bytes) =>
-        {
-            Some(digest(space_id, params.id, bytes))
-        }
-        Some(_) => return Err(Error::Format("Invalid invitation secret or note")),
+        Some(bytes) if params.accepts_secret(bytes) => Some(digest(space_id, params.id, bytes)),
+        Some(_) => return Err(Error::Format("Invalid invitation secret or display text")),
         None => None,
     };
     store.write(|w| issue(w, space_id, params, presented, settings, now_ms))
@@ -229,12 +248,18 @@ pub(crate) fn issue(
         addressee: params.addressee,
         max_uses: params.max_uses,
         expires_at_ms: params.expires_at_ms,
+        space_name: params.space_name.clone(),
+        inviter_name: params.inviter_name.clone(),
         shows_member_access: true,
     };
     if params.acts_for
         || params.reviewed != Some(reviewed)
         || params.max_uses == 0
         || params.note.chars().count() > 500
+        || [params.space_name.as_ref(), params.inviter_name.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|name| name.chars().count() > 200)
         || params.expires_at_ms <= now_ms
         || params.expires_at_ms > now_ms.saturating_add(settings.max_lifetime_ms)
     {
@@ -255,6 +280,7 @@ pub(crate) fn issue(
         max_uses: params.max_uses,
         expires_at_ms: params.expires_at_ms,
         note: params.note,
+        names: (params.space_name, params.inviter_name),
         issuer: params.issuer.0,
     };
     writer.write_op(|db| {
@@ -335,6 +361,8 @@ pub fn preview_invitation(
     }
     Some(InvitationPreview {
         note: invitation.note,
+        space_name: invitation.space_name,
+        inviter_name: invitation.inviter_name,
         role: invitation.role,
         expires_at_ms: invitation.expires_at_ms,
         issuer: invitation.issuer,

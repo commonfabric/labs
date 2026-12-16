@@ -142,8 +142,13 @@ pub enum Delegation {
     Issue {
         home: String,
         delegate: String,
-        #[arg(long)]
-        expires: u64,
+        /// Absolute Unix time in milliseconds for a device or agent link
+        #[arg(long, required_unless_present = "no_expiry")]
+        expires: Option<u64>,
+        /// Give a person full control of a new profile until revocation.
+        /// Verify access before discarding the profile key.
+        #[arg(long, conflicts_with_all = ["expires", "acts_for", "grant_scope"])]
+        no_expiry: bool,
         #[arg(long)]
         acts_for: bool,
         #[arg(long)]
@@ -495,6 +500,12 @@ pub enum Command {
         uses: u32,
         #[arg(long, default_value = "")]
         note: String,
+        /// Space name to claim in the preview (at most 200 characters)
+        #[arg(long)]
+        space_name: Option<String>,
+        /// Inviter name to claim beside your principal (at most 200 characters)
+        #[arg(long)]
+        inviter_name: Option<String>,
         #[arg(long)]
         addressee: Option<String>,
         #[arg(long)]
@@ -503,7 +514,16 @@ pub enum Command {
     /// Withdraw an invitation by ID
     Withdraw { space: String, id: String },
     /// Read an invitation using the issuer’s space instance address
-    Preview(Invitation),
+    Preview {
+        #[command(flatten)]
+        invitation: Invitation,
+        /// Print readable terms instead of the JSON reply
+        #[arg(long, conflicts_with = "json")]
+        text: bool,
+        /// Print the JSON reply with decoded preview terms (default)
+        #[arg(long)]
+        json: bool,
+    },
     /// Accept an invitation using the issuer’s space instance address
     Redeem(Invitation),
     #[command(subcommand)]

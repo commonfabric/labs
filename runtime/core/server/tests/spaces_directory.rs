@@ -710,6 +710,8 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
                     max_uses: 1,
                     expires_at_ms: now() as i64 + 30000,
                     note: "join",
+                    space_name: None,
+                    inviter_name: None,
                     secret: None,
                 }),
             )

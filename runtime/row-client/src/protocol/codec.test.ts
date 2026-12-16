@@ -142,27 +142,42 @@ describe("codec", () => {
     for (const hex of v.invalid) {
       expect(() => decodeMessage(Uint8Array.fromHex(hex))).toThrow();
     }
-    expect(
-      inviteArguments({
-        id: new Uint8Array(16).fill(7),
-        role: 1,
-        addressee: "02".repeat(32),
-        uses: 1,
-        expiresAtMs: 45000n,
-        note: "Join π",
-      }).toHex(),
-    ).toBe(v.invite);
-    const signed = spaceReviewSigningBytes({
+    const invite = {
+      id: new Uint8Array(16).fill(7),
+      role: 1,
+      addressee: "02".repeat(32),
+      uses: 1,
+      expiresAtMs: 45000n,
+      note: "Join π",
+    } as const;
+    expect(inviteArguments(invite).toHex()).toBe(v.invite);
+    const named = inviteArguments({
+      ...invite,
+      spaceName: "Café",
+      inviterName: "Renée",
+    });
+    expect(named.toHex()).toBe(v.namedInvite);
+    expect(() => inviteArguments({ ...invite, spaceName: "🌻".repeat(201) }))
+      .toThrow();
+    const review = {
       space: "09".repeat(32),
       verbId: 5,
       arguments: Uint8Array.fromHex(v.invite),
       nonce: "08".repeat(32),
       gestureTimeMs: 101n,
       surface: "terminal",
-    });
+    } as const;
+    const signed = spaceReviewSigningBytes(review);
     const offset = new TextEncoder().encode("cf-space-review/v1\0").length +
       32 + 4;
     expect(signed.subarray(offset, offset + 32).toHex()).toBe(v.inviteDigest);
+    const signedNames = spaceReviewSigningBytes({
+      ...review,
+      arguments: named,
+    });
+    expect(signedNames.subarray(offset, offset + 32).toHex()).toBe(
+      v.namedInviteDigest,
+    );
   });
   describe("space messages", () => {
     it("round-trips a template review and both positions (T-CLIENT-24)", () => {
