@@ -327,6 +327,11 @@ pub(crate) struct Paused {
 }
 
 impl Paused {
+    /// Adopts the committed dictionary while the directory owns the writer.
+    pub(crate) fn replace_labels(&mut self, labels: LabelStore) {
+        self.labels = labels;
+    }
+
     pub(crate) fn resume(self, store: Store) -> Running {
         Running {
             writer: Writer::Direct {
@@ -1136,4 +1141,45 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+#[test]
+fn resumed_writer_interns_after_directory_labels() -> HostResult<()> {
+    use commonfabric_core_kernel::{Atom, Label};
+
+    let dir = tempfile::tempdir()?;
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("space.sqlite"),
+        limits: Default::default(),
+    };
+    let queue = config.queue(true)?;
+    let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
+    let running = Running::open(&config, &mut core, &queue, None)?;
+    let (mut store, mut paused) = running.pause()?;
+    let private = |name: &str| Label {
+        confidentiality: vec![vec![Atom::User(name.into())]],
+        ..Default::default()
+    };
+    let mut labels = LabelStore::open(&store)?;
+    let reader = labels.write(&mut store, |tx| tx.intern_class(private("reader")))?;
+    paused.replace_labels(labels);
+
+    let mut running = paused.resume(store);
+    let mut sequencer = Sequencer::resume(running.writer.store_mut()?, &mut running.sequencing);
+    let owner =
+        sequencer.write_labels(&mut running.labels, |tx| tx.intern_class(private("owner")))?;
+    assert_eq!(owner, reader + 1);
+    let durable = LabelStore::open(sequencer.store())?;
+    for labels in [&running.labels, &durable] {
+        assert_eq!(
+            labels.find_class(&private("reader").try_into()?),
+            Some(reader)
+        );
+        assert_eq!(
+            labels.find_class(&private("owner").try_into()?),
+            Some(owner)
+        );
+    }
+    Ok(())
 }

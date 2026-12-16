@@ -337,7 +337,8 @@ pub(super) struct Effects {
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
-pub(super) struct Child {
+/// A checked creation staged for the parent invocation's transaction.
+pub struct Child {
     label: u32,
     plan: ExecutablePlan,
     instance: Instance,
@@ -377,21 +378,7 @@ impl Effects {
             writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
         }
         if let Some(child) = &self.child {
-            writer.install_child(&child.plan)?;
-            writer.create_linked(child.instance, &child.bindings)?;
-            if child.label != 0 {
-                writer.label_instance(child.instance.id, child.label)?;
-            }
-            writer.record_admin(
-                batch,
-                actor,
-                AdminChange::Instantiate {
-                    id: *child.instance.id.as_bytes(),
-                    lineage: child.instance.lineage.0,
-                    root: false,
-                    delegate,
-                },
-            )?;
+            child.install(writer, batch, actor, delegate)?;
         }
         Ok(())
     }
@@ -408,25 +395,12 @@ pub(super) fn child(
     labels: &LabelDictionary,
     classes: &LabelStore,
 ) -> HostResult<Child> {
-    let Change::CreateInstance { target, instance } = &entry.change else {
-        return Err("Missing creation".into());
-    };
-    let (
-        Value::Reference(Reference::Pattern { use_id, bindings }),
-        Value::Reference(Reference::Handle(id)),
-    ) = (&*target.value, &*instance.value)
-    else {
-        return Err("Invalid creation".into());
-    };
-    if [&entry.label, &target.label, &instance.label]
-        .iter()
-        .any(|l| **l != labels.public())
-    {
-        return Err("Protected creation requires a labeled instance".into());
-    }
     let source = Program::load(live, installed).ok_or("Missing source")?;
+    let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
+        return Err("Missing creation site".into());
+    };
     let d = source.declaration();
-    let SubPlanTarget::Plan { hash } = d.plan.sub_plans.get(use_id).ok_or("Missing site")?.target
+    let SubPlanTarget::Plan { hash } = d.plan.sub_plans.get(&site).ok_or("Missing site")?.target
     else {
         return Err("Dynamic target".into());
     };
@@ -453,69 +427,148 @@ pub(super) fn child(
         lock: &source.lock,
         name,
     };
-    let mut values = BTreeMap::new();
-    for (&input, (row, field)) in &world.inputs {
-        if !matches!(
-            d.plan.types[d.plan.inputs[&input].ty.0 as usize],
-            TypeDef::Reference {
-                kind: RefKind::Writable { .. } | RefKind::Collection { .. }
-            }
-        ) && let Some(v) = world.rows.get(row).and_then(|r| r.fields.get(field))
-        {
-            values.insert(input, v.clone());
-        }
-    }
-    let state =
-        crate::exec_core::composition::State::new(&d, Id::from_bytes(parent), values, labels)?;
-    state.instantiate(&d, &provider, entry, labels)?;
-    let mut inputs = BTreeMap::new();
-    for (&input, v) in bindings {
-        let ty = provider.plan.inputs[&input].ty;
-        let label = classes
-            .find_class(labels.resolve(&v.label)?)
-            .ok_or("Unknown child label")?;
-        let source = match provider.plan.types[ty.0 as usize] {
-            TypeDef::Reference {
-                kind: RefKind::Collection { row_type },
-            } if label == 0 => Source::Instance(InstanceSource {
-                instance: parent,
-                consumer: hash.0,
-                provider: installed.hash.0,
-                interface: row_type.0,
-                input: input.0,
-                label,
-            }),
-            TypeDef::Reference { .. } => return Err("Unresolved binding".into()),
-            _ => Source::Value(Labeled {
-                value: client::encode_field(&provider.plan, ty, v)
-                    .map_err(|_| "Invalid child argument")?,
-                label,
-            }),
-        };
-        inputs.insert(
-            input,
-            Binding {
-                source,
-                fields: Default::default(),
-                allow_skip: false,
-            },
-        );
-    }
-    Ok(Child {
-        label: 0,
-        instance: Instance {
-            id: *id,
-            owner: None,
-            lineage: provider.plan.header.lineage,
-            plan: hash,
-        },
-        plan: provider.plan.executable().clone(),
-        bindings: inputs,
-    })
+    Child::linked(&d, &provider, parent, entry, world, labels, classes).map(|(child, _)| child)
 }
 
 impl Child {
-    pub(super) fn prepare(&self, store: &mut Store, actor: PrincipalId) -> binding::Result<()> {
+    /// Checks a static creation and builds its durable bindings and initial state.
+    pub fn linked(
+        caller: &Declaration,
+        provider: &Declaration,
+        parent: [u8; 32],
+        entry: &Staged,
+        world: &World,
+        labels: &LabelDictionary,
+        classes: &LabelStore,
+    ) -> HostResult<(Self, crate::exec_core::composition::State)> {
+        if !entry.bound_verbs.is_empty() {
+            return Err("Creation requires captured endpoints".into());
+        }
+        let hash = provider.plan.hash();
+        let Change::CreateInstance { target, instance } = &entry.change else {
+            return Err("Missing creation".into());
+        };
+        let (
+            Value::Reference(Reference::Pattern { bindings, .. }),
+            Value::Reference(Reference::Handle(id)),
+        ) = (&*target.value, &*instance.value)
+        else {
+            return Err("Invalid creation".into());
+        };
+        if [&entry.label, &target.label, &instance.label]
+            .iter()
+            .any(|l| **l != labels.public())
+        {
+            return Err("Protected creation requires a labeled instance".into());
+        }
+        let mut values = BTreeMap::new();
+        for (&input, (row, field)) in &world.inputs {
+            if !matches!(
+                caller.plan.types[caller.plan.inputs[&input].ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Writable { .. } | RefKind::Collection { .. }
+                }
+            ) && let Some(v) = world.rows.get(row).and_then(|r| r.fields.get(field))
+            {
+                values.insert(input, v.clone());
+            }
+        }
+        let state = crate::exec_core::composition::State::new(
+            caller,
+            Id::from_bytes(parent),
+            values,
+            labels,
+        )?;
+        let child = state.instantiate(caller, provider, entry, labels)?;
+        let mut inputs = BTreeMap::new();
+        for (&input, v) in bindings {
+            let ty = provider.plan.inputs[&input].ty;
+            let label = classes
+                .find_class(labels.resolve(&v.label)?)
+                .ok_or("Unknown child label")?;
+            let source = match provider.plan.types[ty.0 as usize] {
+                TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                } if label == 0 => Source::Instance(InstanceSource {
+                    instance: parent,
+                    consumer: hash.0,
+                    provider: caller.plan.hash().0,
+                    interface: row_type.0,
+                    input: input.0,
+                    label,
+                }),
+                TypeDef::Reference { .. } => return Err("Unresolved binding".into()),
+                _ => Source::Value(Labeled {
+                    value: client::encode_field(&provider.plan, ty, v)
+                        .map_err(|_| "Invalid child argument")?,
+                    label,
+                }),
+            };
+            inputs.insert(
+                input,
+                Binding {
+                    source,
+                    fields: Default::default(),
+                    allow_skip: false,
+                },
+            );
+        }
+        Ok((
+            Child {
+                label: 0,
+                instance: Instance {
+                    id: *id,
+                    owner: None,
+                    lineage: provider.plan.header.lineage,
+                    plan: hash,
+                },
+                plan: provider.plan.executable().clone(),
+                bindings: inputs,
+            },
+            child,
+        ))
+    }
+
+    /// Records a local creation only if the sequencer applied its parent event.
+    pub fn commit(
+        &self,
+        writer: &Writer<'_>,
+        ingress: u64,
+        actor: PrincipalId,
+    ) -> binding::Result<()> {
+        if let Some(batch) = writer.applied_batch(ingress, actor)? {
+            self.install(writer, batch, actor, None)?;
+        }
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        writer: &Writer<'_>,
+        batch: u64,
+        actor: PrincipalId,
+        delegate: Option<PrincipalId>,
+    ) -> binding::Result<()> {
+        writer.install_child(&self.plan)?;
+        writer.create_linked(self.instance, &self.bindings)?;
+        if self.label != 0 {
+            writer.label_instance(self.instance.id, self.label)?;
+        }
+        writer.record_admin(
+            batch,
+            actor,
+            AdminChange::Instantiate {
+                id: *self.instance.id.as_bytes(),
+                lineage: self.instance.lineage.0,
+                root: false,
+                delegate,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Registers the child’s input labels before the sequencer opens its transaction.
+    pub fn prepare(&self, store: &mut Store, actor: PrincipalId) -> binding::Result<()> {
         let mut inputs = inputs::Inputs::default();
         inputs.bindings = self.bindings.clone();
         inputs

@@ -841,10 +841,10 @@ impl Shared {
             }
             return slot.update(|live| live.engine_turn(peer, message, &self.policy));
         }
-        if peer.engine
-            && branch.is_none()
+        // Row clients and browser mounts resolve the same viewer-dependent
+        // classes, including on the first one-shot read by a new member.
+        if branch.is_none()
             && access.can_read()
-            && peer.verified.unrestricted()
             && !peer.session.acts_for
             && let Request::View(ClientMessage::Subscribe(m), _) = &request
             && m.instance != live.instance
