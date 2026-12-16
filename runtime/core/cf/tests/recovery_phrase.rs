@@ -129,7 +129,15 @@ fn a_refused_phrase_or_an_existing_file_writes_nothing() {
             case["phrase"].as_str().unwrap().as_bytes(),
         );
         assert_eq!(output.status.code(), Some(2), "{output:?}");
-        assert_eq!(answer(&output)["status"], "usage");
+        let refusal = answer(&output);
+        assert_eq!(refusal["status"], "usage");
+        // The shell's messages, each fixed so that it quotes no word given.
+        let message = match case["reason"].as_str().unwrap() {
+            "word-count" => "Enter all 24 recovery words.",
+            "invalid" => "Invalid recovery phrase. Check the words and their order.",
+            other => panic!("unknown reason {other}"),
+        };
+        assert_eq!(refusal["message"], message, "case {n}");
         assert!(!Path::new(&target).exists());
     }
     let phrase = vectors["encodings"][0]["phrase"].as_str().unwrap();
