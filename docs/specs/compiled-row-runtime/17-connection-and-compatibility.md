@@ -58,6 +58,7 @@ named features.
   | Part | Meaning |
   | --- | --- |
   | Identity | The principal identifier of the deployment's key |
+  | System patterns | Optional `system_patterns` with the deployment DID as `publisher` and publication `space`, and fixed `home_root` and `proposals` lineage identifiers |
   | Socket | The location of the session socket |
   | Offers | The features the server supports (CONN-5) |
   | Requires | The features a client must list to be served |
@@ -68,8 +69,8 @@ named features.
   | Valid for | How long a client may keep the description |
   | Signature | By the deployment's key, over the other parts and the authority |
 
-- **CONN-4.** The description says nothing that depends on a space or a
-  principal: no count, no name, no position, and no time other than its
+- **CONN-4.** The description depends only on the deployment's identity, build
+  and configuration. It reveals no user space or member information: no count, no name, no position, and no time other than its
   own lifetime. Two deployments with the same build and configuration
   serve equal descriptions apart from the identity, the authority, and
   the signature. A check that a deployment is alive is a separate
@@ -419,11 +420,12 @@ struct Welcome {
   [SERVER-42](11-server-host.md#configuration-deployment-and-backup),
   set its environment override to a different value and check that only
   the selected setting changes. Check the served browser files, permitted
-  development origins, manifest reload, authority behind a proxy, offered
-  and required features, and creation limits. Repeat the feature check
-  after reload. A principal the configuration does not name opens a
-  session, is refused `create` where the configuration bounds it, redeems
-  an invitation, and reads a space that grants `everyone` a role. The
+  development origins, permitted host origins, manifest reload, authority
+  behind a proxy, offered and required features, and creation limits.
+  Repeat the feature check after reload. A principal the configuration
+  does not name opens a session, is refused `create` where the
+  configuration bounds it, redeems an invitation, and reads a space that
+  grants `everyone` a role. The
   binary does not start without its signing key. The list of
   configuration keys holds none that names an owner, a member, a space, a
   plan, or a root instance, and no route of the operator's changes a member

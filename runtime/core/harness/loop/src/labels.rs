@@ -28,8 +28,26 @@ pub(crate) fn flows(value: &Label, destination: &Label) -> bool {
 }
 
 /// The join of two labels (AGENT-28).
+///
+/// The kernel's join holds every clause of both labels, so a clause that
+/// both hold is there twice. A clause stated twice requires what it requires
+/// once, and only the first is kept. A conversation that reads one thing a
+/// thousand times then has the label of having read it once, and the label
+/// each of its events records does not grow with their number (AGENT-45).
 pub(crate) fn join(a: &Label, b: &Label) -> Label {
-    Label(kernel::join_labels(&a.0, &b.0))
+    let mut joined = kernel::join_labels(&a.0, &b.0);
+    // A clause is a choice among its atoms, so their order says nothing.
+    let same = |one: &Vec<kernel::Atom>, other: &Vec<kernel::Atom>| {
+        one.iter().all(|atom| other.contains(atom)) && other.iter().all(|atom| one.contains(atom))
+    };
+    let mut held: Vec<Vec<kernel::Atom>> = Vec::with_capacity(joined.confidentiality.len());
+    for clause in joined.confidentiality.drain(..) {
+        if !held.iter().any(|known| same(known, &clause)) {
+            held.push(clause);
+        }
+    }
+    joined.confidentiality = held;
+    Label(joined)
 }
 
 /// The label the kernel gives an external ingest of the origin a provider
@@ -76,5 +94,29 @@ pub(crate) fn role(stated: PromptRole, accepted: bool) -> PromptRole {
     match stated {
         PromptRole::DirectCommand if !accepted => PromptRole::Context,
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_45_a_choice_among_the_same_readers_is_held_once_in_any_order() {
+        let label = |users: &[&str]| -> Label {
+            let clause: Vec<serde_json::Value> = users
+                .iter()
+                .map(|user| serde_json::json!({ "user": user }))
+                .collect();
+            serde_json::from_value(
+                serde_json::json!({ "confidentiality": [clause], "integrity": [] }),
+            )
+            .unwrap()
+        };
+        let one = label(&["ada", "bea"]);
+        assert_eq!(join(&one, &label(&["bea", "ada"])), one);
+        for other in [label(&["ada"]), label(&["ada", "carol"])] {
+            assert_eq!(join(&one, &other).0.confidentiality.len(), 2);
+        }
     }
 }

@@ -603,11 +603,15 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
         let (mut device, control) = server.open(2, vec![link.encode().unwrap()]).await;
         if kind == Kind::ActsFor {
             assert!(matches!(control, Control::Welcome { .. }));
-            let denied = exchange(&mut device, review(target.0, SpaceVerbId::Grant)).await;
-            assert!(matches!(
-                ServerMessage::decode(&denied),
-                Ok(ServerMessage::Refusal(_))
-            ));
+            // Every surface requests the same challenge before the gesture.
+            for handler in [1, 2, 4, 5, 6] {
+                let verb = reviewed_verb(handler).unwrap();
+                let denied = exchange(&mut device, review(target.0, verb)).await;
+                assert!(matches!(
+                    ServerMessage::decode(&denied),
+                    Ok(ServerMessage::Refusal(_))
+                ));
+            }
             continue;
         }
         assert!(matches!(control, Control::Welcome { .. }));
@@ -679,6 +683,12 @@ async fn t_space_12_only_the_authenticated_signing_device_can_confirm_a_review()
 
 #[tokio::test]
 async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_restart() {
+    for surface in [ReviewSurface::Terminal, ReviewSurface::Native] {
+        reject_mismatched_evidence(surface).await;
+    }
+}
+
+async fn reject_mismatched_evidence(surface: ReviewSurface) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
@@ -710,12 +720,15 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
                     max_uses: 1,
                     expires_at_ms: now() as i64 + 30000,
                     note: "join",
+                    space_name: None,
+                    inviter_name: None,
                     secret: None,
                 }),
             )
             .unwrap(),
             _ => unreachable!(),
         };
+        let signed_args = review_arguments(verb, &args);
         let own = nonce(&mut owner, target.0, verb).await;
         let foreign = nonce(&mut other, target.0, verb).await;
         let wrong = if verb == SpaceVerbId::Grant {
@@ -725,16 +738,23 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
         };
         for proof in [
             None,
-            Some(evidence(1, target.0, verb, b"other", own)),
-            Some(evidence(1, target.0, wrong, &args, own)),
-            Some(evidence(1, id(11), verb, &args, own)),
-            Some(evidence(1, target.0, verb, &args, foreign)),
-            Some(evidence(2, target.0, verb, &args, own)),
+            Some(evidence_on(surface, 1, target.0, verb, b"other", own)),
+            Some(evidence_on(surface, 1, target.0, wrong, &signed_args, own)),
+            Some(evidence_on(surface, 1, id(11), verb, &signed_args, own)),
+            Some(evidence_on(
+                surface,
+                1,
+                target.0,
+                verb,
+                &signed_args,
+                foreign,
+            )),
+            Some(evidence_on(surface, 2, target.0, verb, &signed_args, own)),
         ] {
             let m = event(target, n, verb, args.clone(), proof);
             assert!(matches!(
                 &invoke(&mut owner, m.clone()).await.outcomes[0].kind,
-                Outcome::Refused { reason } if reason.class() != ReasonClass::Handler
+                Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence
             ));
             cases.push(m);
             n += 1;
@@ -759,7 +779,14 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
                 .unwrap()
                 .arguments
                 .clone();
-            let proof = evidence(1, target.0, verb, &args, expired.nonce);
+            let proof = evidence_on(
+                surface,
+                1,
+                target.0,
+                verb,
+                &review_arguments(verb, &args),
+                expired.nonce,
+            );
             cases.push(event(target, n, verb, args, Some(proof)));
             n += 1;
         }
@@ -771,11 +798,22 @@ async fn t_space_12_every_reviewed_verb_rejects_mismatched_evidence_across_resta
         m.client_event_id[0] += 100;
         assert!(matches!(
             &invoke(&mut owner, m).await.outcomes[0].kind,
-            Outcome::Refused { reason } if reason.class() != ReasonClass::Handler
+            Outcome::Refused { reason } if reason.class() == ReasonClass::Evidence
         ));
     }
     assert_eq!(subscribe(&mut owner, target, 4).await.positions.space, 2);
     server.stop().await;
+}
+
+// Invitations bind the secret digest and member-access warning.
+fn review_arguments(verb: SpaceVerbId, args: &[u8]) -> Vec<u8> {
+    if verb == SpaceVerbId::Invite {
+        commonfabric_core_abi::space::space_verb(verb as u32, args)
+            .unwrap()
+            .arguments()
+    } else {
+        args.to_vec()
+    }
 }
 
 #[tokio::test]

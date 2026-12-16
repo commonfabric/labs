@@ -6,6 +6,7 @@
 
 import {
   type AdmitsSender,
+  type CurrentPrincipal,
   type Default,
   handler,
   type MaxConfidentiality,
@@ -42,14 +43,23 @@ export interface Blocked {
 }
 
 /**
- * The inbox's own fields of Home's state. A home space admits no reader but
- * its owner (SPACE-13), and the three fields share one ceiling, so that
- * `pruneOffers` may remove offers by what the other two hold.
+ * Acceptance reads private membership data and records a choice. Pruning
+ * reads those choices and removes deliveries. Both operations need the
+ * owner's ceiling, while a sender appends without reading any rows.
  */
+type InboxRows<T> = MaxConfidentiality<
+  T,
+  readonly [{
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: CurrentPrincipal;
+  }]
+>;
+
+/** Deliveries and the owner's decisions about them. */
 export interface InboxState {
-  offers: MaxConfidentiality<Default<Offer[], []>, readonly []>;
-  choices: MaxConfidentiality<Default<{ delivery: Offer }[], []>, readonly []>;
-  blocked: MaxConfidentiality<Default<Blocked[], []>, readonly []>;
+  offers: InboxRows<Default<Offer[], []>>;
+  choices: InboxRows<Default<{ delivery: Offer }[], []>>;
+  blocked: InboxRows<Default<Blocked[], []>>;
 }
 
 /** The most open offers listed for one sender. */

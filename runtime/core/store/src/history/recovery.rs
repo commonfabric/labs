@@ -72,12 +72,18 @@ fn prepare(
     authorize(store, input.actor, Role::Owner)?;
     let mut policy = Policy::load(store, &Default::default())?;
     let (overlay, report) = at_batch(store, target, |snapshot, generation, head| {
-        let state = log::rebuild_at_batch(snapshot, generation, target, &snapshot.relations())?;
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        let state = log::rebuild_with_senders(
+            snapshot,
+            generation,
+            target,
+            &snapshot.relations(),
+            Some(&mut overlay.sender_origins),
+        )?;
         let mut report = RecoveryReport {
             batch: head + 1,
             ..Default::default()
         };
-        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         for (relation, rows) in state {
             let expired = |row: &crate::binding::Row| {
                 row.expiry.is_some_and(|t| t.expired_at_ms(input.now_ms))

@@ -125,7 +125,7 @@ describe("sinks", () => {
       expect(submit.defaultPrevented).toBe(true);
     });
 
-    it("requires guest frames to use a Component node", () => {
+    it("requires guest frames to use a Guest node", () => {
       const { root, renderer } = fixture();
       renderer.registerTemplate(key(1), template(element("cf-iframe")));
       renderer.registerTemplate(
@@ -138,13 +138,21 @@ describe("sinks", () => {
           events: new Map(),
         }),
       );
-      expect(renderer.apply([mount(1, 1), mount(2, 2)])).toEqual([{
-        kind: "invalid-template",
-        changeIndex: 0,
-        templateKey: key(1),
-        message: "Template guest frames require a Component",
-      }]);
-      expect(root.elements("cf-iframe").length).toBe(1);
+      expect(renderer.apply([mount(1, 1), mount(2, 2)])).toEqual([
+        {
+          kind: "invalid-template",
+          changeIndex: 0,
+          templateKey: key(1),
+          message: "Template guest frames require a guest declaration",
+        },
+        {
+          kind: "invalid-template",
+          changeIndex: 1,
+          templateKey: key(2),
+          message: "Template guest frames require a guest declaration",
+        },
+      ]);
+      expect(root.elements("cf-iframe").length).toBe(0);
     });
   });
 
@@ -179,12 +187,12 @@ describe("sinks", () => {
     renderer.registerTemplate(
       key(1),
       template(
-        element("a", [], [["href", { kind: "Hole", hole: 0 }]]),
+        element("img", [], [["src", { kind: "Hole", hole: 0 }]]),
         [{ kind: "Url" }],
       ),
     );
     expect(renderer.apply([mount(1, 1)])).toEqual([]);
-    const [link] = root.elements("a");
+    const [link] = root.elements("img");
     const allowed = [
       "http://example.test",
       "https://example.test",
@@ -197,7 +205,7 @@ describe("sinks", () => {
     ];
     for (const value of allowed) {
       expect(renderer.apply([setHole(1, 0, value)])).toEqual([]);
-      expect(link.attributes.get("href")).toBe(value);
+      expect(link.attributes.get("src")).toBe(value);
     }
     for (
       const value of [
@@ -222,11 +230,11 @@ describe("sinks", () => {
             hole: 0,
           },
         ]);
-      expect(link.attributes.has("href")).toBe(false);
+      expect(link.attributes.has("src")).toBe(false);
     }
     expect(renderer.apply([setHole(1, 0, "/valid"), setHole(1, 0, undefined)]))
       .toEqual([]);
-    expect(link.attributes.has("href")).toBe(false);
+    expect(link.attributes.has("src")).toBe(false);
   });
 
   it("rejects executable attributes, URL sink bypasses, and HTML property writes", () => {
@@ -533,7 +541,7 @@ describe("sinks", () => {
     }
   });
 
-  it("keeps new tabs isolated across attribute writes and resets", () => {
+  it("rejects pattern control over link browsing contexts", () => {
     const { root, renderer } = fixture();
     renderer.registerTemplate(
       key(1),
@@ -546,12 +554,14 @@ describe("sinks", () => {
       ),
       new Map([[0, "_blank"]]),
     );
-    expect(renderer.apply([mount(1, 1)])).toEqual([]);
+    expect(renderer.apply([mount(1, 1)])[0].kind).toBe("sink-violation");
     const link = root.elements("a")[0];
-    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("target")).toBeNull();
     for (const rel of ["opener", undefined]) {
-      expect(renderer.apply([setHole(1, 0, rel)])).toEqual([]);
-      expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+      expect(renderer.apply([setHole(1, 0, rel)])[0].kind).toBe(
+        "sink-violation",
+      );
+      expect(link.getAttribute("rel")).toBeNull();
     }
   });
 
@@ -713,14 +723,27 @@ describe("sinks", () => {
           }, [{ kind: "ComponentProperty", property }]),
         );
         expect(renderer.apply([mount(1, 1), setHole(1, 0, "ignored")])).toEqual(
-          [
-            {
-              kind: "sink-violation",
-              changeIndex: 1,
-              templateKey: key(1),
-              hole: 0,
-            },
-          ],
+          tag === "cf-iframe"
+            ? [
+              {
+                kind: "invalid-template",
+                changeIndex: 0,
+                templateKey: key(1),
+                message: "Template guest frames require a guest declaration",
+              },
+              {
+                kind: "unknown-target",
+                changeIndex: 1,
+              },
+            ]
+            : [
+              {
+                kind: "sink-violation",
+                changeIndex: 1,
+                templateKey: key(1),
+                hole: 0,
+              },
+            ],
         );
       }
     }

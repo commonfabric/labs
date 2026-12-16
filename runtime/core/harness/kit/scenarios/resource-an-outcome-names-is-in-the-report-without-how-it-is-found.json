@@ -1,0 +1,194 @@
+{
+  "title": "A tool that creates something in a store of its endpoint's names it as a resource, and the terminal report lists its kind, how long it is kept, and how it is removed, and not how it is found",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "TOOL-6"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-TOOL-9"
+    ],
+    "requirements": [
+      "TOOL-6",
+      "RUN-10"
+    ],
+    "tests": [
+      "T-TOOL-9"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "place_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "resources": [
+                {
+                  "kind": "receipt",
+                  "locator": "receipts/7781",
+                  "retention": "30 days",
+                  "removal": "the bakery removes it"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "place_order",
+                "input": {}
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Placed."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "Order two loaves.",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/resources/0/resource",
+                "equals": {
+                  "kind": "receipt",
+                  "retention": "30 days",
+                  "removal": "the bakery removes it"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "every_request": {
+        "lacks_text": [
+          "receipts/7781"
+        ]
+      }
+    },
+    {
+      "export": {
+        "contains": [
+          "receipts/7781"
+        ]
+      }
+    }
+  ]
+}

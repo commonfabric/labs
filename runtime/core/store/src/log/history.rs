@@ -247,6 +247,16 @@ pub fn rebuild_at_batch(
     target_batch: u64,
     relations: &[RelationKey],
 ) -> Result<RebuiltState> {
+    rebuild_with_senders(snapshot, generation, target_batch, relations, None)
+}
+
+pub(crate) fn rebuild_with_senders(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    target_batch: u64,
+    relations: &[RelationKey],
+    mut origins: Option<&mut crate::binding::sender::Origins>,
+) -> Result<RebuiltState> {
     let db = snapshot.db();
     check_generation(db, generation)?;
     let head = head_batch(db)?;
@@ -279,6 +289,9 @@ pub fn rebuild_at_batch(
             let bytes = row.get_ref(1)?.as_blob().map_err(rusqlite::Error::from)?;
             for change in decode_at(batch, bytes)?.0.prior_rows {
                 if let Some(rows) = state.get_mut(&change.relation) {
+                    if let (Some(origins), Some(sender)) = (origins.as_deref_mut(), change.sender) {
+                        origins.insert((change.relation, change.id), sender.before);
+                    }
                     apply(db, rows, change)?;
                 }
             }
@@ -337,6 +350,7 @@ pub(crate) fn capture(
         relation,
         id,
         prior,
+        sender: None,
     })
 }
 

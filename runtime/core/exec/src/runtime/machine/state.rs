@@ -42,7 +42,12 @@ impl Machine<'_, '_, '_> {
         }
         match self.overlay.rows.get(key) {
             Some(row) => row.as_ref(),
-            None if self.environment.in_scope(key) => self.environment.world.rows.get(key),
+            None if self.environment.in_scope(key) => self
+                .environment
+                .world
+                .rows
+                .get(key)
+                .or_else(|| self.overlay.fetched.get(key)),
             None => None,
         }
     }
@@ -762,6 +767,10 @@ impl Machine<'_, '_, '_> {
             }
         }
         collect_files(&datum.value, &mut evidence);
+        self.add_evidence(datum, evidence)
+    }
+
+    fn add_evidence(&mut self, datum: &mut Datum, mut evidence: Vec<IntegrityAtom>) -> Step<()> {
         if evidence.is_empty() {
             return Ok(());
         }
@@ -1028,8 +1037,17 @@ impl Machine<'_, '_, '_> {
         for entry in &changes {
             if let Change::Set(key, field, _) = &entry.change
                 && let Some(previous) = previous_field_label(self.snapshot, key, *field)
+                    .cloned()
+                    .or_else(|| {
+                        self.overlay
+                            .fetched
+                            .get(key)?
+                            .fields
+                            .get(field)
+                            .map(|v| v.label.clone())
+                    })
             {
-                self.operand(previous)?;
+                self.operand(&previous)?;
             }
         }
         self.branch_on()?;
@@ -1082,7 +1100,7 @@ impl Machine<'_, '_, '_> {
                 }
             }
             if let Change::Set(key, field, value) = &mut entry.change {
-                Self::join_into(self.labels, overwrite.as_ref(), &mut value.label)?;
+                self.join_write(overwrite.as_ref(), value)?;
                 self.stamp_field(&entry.site, value)?;
                 self.attest(key, *field, value, false, Some(&entry.site))?;
                 self.admit(&entry.destination, &value.label, &entry.site)?;
@@ -1103,7 +1121,7 @@ impl Machine<'_, '_, '_> {
             if let Change::Create(key, row) = &mut entry.change {
                 Self::join_into(self.labels, admission.as_ref(), &mut row.existence)?;
                 for (field, value) in row.fields.iter_mut() {
-                    Self::join_into(self.labels, self.branch.as_ref(), &mut value.label)?;
+                    self.join_write(self.branch.clone().as_ref(), value)?;
                     self.stamp_field(&entry.site, value)?;
                     self.attest(key, *field, value, true, None)?;
                     self.charge(1)?;
@@ -1126,6 +1144,110 @@ impl Machine<'_, '_, '_> {
             }
         }
         self.overlay.staged = changes;
+        Ok(())
+    }
+
+    // Follow only a direct event projection in the
+    // entry block, optionally through the literal supplied to RowCreate.
+    // The event leaf, its authenticated supplier and the SSA producer must
+    // all agree. Equal text and policy attestations cannot establish a copy.
+    fn direct_author(
+        &mut self,
+        frame: &Frame<'_>,
+        field: FieldId,
+        value: &Datum,
+        branched: bool,
+    ) -> Step<Option<IntegrityAtom>> {
+        let Some(handler) = self.handler else {
+            return Ok(None);
+        };
+        if branched
+            || !matches!(*value.value, Value::Text(_))
+            || !frame.path.is_empty()
+            || self.plan.handlers[&handler].function != frame.function
+        {
+            return Ok(None);
+        }
+        let body = frame.block;
+        let prefix = &body.instructions[..frame.next - 1];
+        self.charge(prefix.len() as u64)?;
+        if prefix
+            .iter()
+            .any(|i| matches!(i.operation, Operation::If { .. } | Operation::Loop { .. }))
+        {
+            return Ok(None);
+        }
+        let producer = |id: ValueId| {
+            let index = (id.0 as usize).checked_sub(body.parameters.len())?;
+            prefix
+                .iter()
+                .filter(|i| i.result.is_some())
+                .nth(index)
+                .map(|i| &i.operation)
+        };
+        let slot = match body.instructions[frame.next - 1].operation {
+            Operation::FieldSet { value, .. } | Operation::RowSet { value, .. } => value,
+            Operation::RowCreate { record, .. } => {
+                let Some(Operation::RecordNew { fields }) = producer(record) else {
+                    return Ok(None);
+                };
+                let Some(entry) = fields.iter().find(|v| v.field == field.0) else {
+                    return Ok(None);
+                };
+                entry.value
+            }
+            _ => return Ok(None),
+        };
+        let Some(Operation::RowGet {
+            row: ValueId(0),
+            field: source,
+        }) = producer(slot)
+        else {
+            return Ok(None);
+        };
+        let event = &frame.slot(ValueId(0))?.datum;
+        let Value::Record(args) = &*event.value else {
+            return Ok(None);
+        };
+        let Some(input) = args.get(&source.0) else {
+            return Ok(None);
+        };
+        if !std::rc::Rc::ptr_eq(&input.value, &value.value)
+            || input.label != event.label
+            || !self.environment.plan.person_input(handler, *source)
+        {
+            return Ok(None);
+        }
+        let label = Self::resolve(self.labels, &input.label)?;
+        let [
+            IntegrityAtom::AuthoredBy {
+                sender,
+                message_id: None,
+            },
+        ] = label.integrity()
+        else {
+            return Ok(None);
+        };
+        Ok((sender.starts_with("did:")
+            && self
+                .environment
+                .session
+                .is_reader(&Text::from(sender.as_str())))
+        .then(|| crate::runtime::direct_event(sender.clone())))
+    }
+
+    // Admission observes the whole batch. Preserve only the local copy
+    // marker across that join. Policy claims must pass through attest().
+    fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
+        let marker = Self::resolve(self.labels, &value.label)?
+            .integrity()
+            .iter()
+            .find(|a| crate::runtime::is_direct_event(a))
+            .cloned();
+        Self::join_into(self.labels, observation, &mut value.label)?;
+        if let Some(marker) = marker {
+            self.add_evidence(value, vec![marker])?;
+        }
         Ok(())
     }
 
@@ -1254,6 +1376,7 @@ impl Machine<'_, '_, '_> {
         link: &Datum,
         value: Datum,
     ) -> Step<()> {
+        let marker = self.direct_author(frame, field, &value, self.branch.is_some())?;
         let mut value = self.prepare_write(value)?;
         let mut row = self.existence(key, link)?.clone();
         let field_info = self
@@ -1266,6 +1389,9 @@ impl Machine<'_, '_, '_> {
             return Err(Failure::invalid_value());
         }
         value.label = self.operation_label()?;
+        if let Some(marker) = marker {
+            self.add_evidence(&mut value, vec![marker])?;
+        }
         self.attest(key, field, &mut value, false, None)?;
         let text = self.text_write(
             (key.clone(), field),
@@ -1296,6 +1422,8 @@ impl Machine<'_, '_, '_> {
         site: SiteId,
         record: Datum,
     ) -> Step<Value> {
+        // Preparing the write itself observes the payload for storage checks.
+        let branched = self.branch.is_some();
         let record = self.prepare_write(record)?;
         let Value::Record(fields) = &*record.value else {
             return Err(Failure::invalid_value());
@@ -1339,7 +1467,11 @@ impl Machine<'_, '_, '_> {
                 return Err(Failure::invalid_value());
             }
             Self::storable(&value)?;
+            let marker = self.direct_author(frame, *field, &value, branched)?;
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
+            if let Some(marker) = marker {
+                self.add_evidence(&mut value, vec![marker])?;
+            }
             self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
         }

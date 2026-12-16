@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::runtime::{ExecutionOrigin, Run, SnapshotReader, Staged, execute};
+use crate::runtime::{ExecutionOrigin, Limit, Run, SnapshotReader, Staged, execute};
 use crate::{
     Datum, Refusal, RowKey, Value, VerifiedPlan, World,
     cfc::{self, Session},
@@ -35,7 +35,10 @@ pub use query::{OutputRow, QueryOutput};
 // Even a zero-fuel run must deliver the machine's labeled exhaustion fault.
 fn require_available(input: &Datum, labels: &mut LabelDictionary) -> Result<(), Refusal> {
     let mut remaining = types::MAX_INPUT_NODES as u64;
-    if crate::availability::nested(input, labels, &mut remaining, 0)?.is_some() {
+    if crate::availability::nested(input, labels, &mut remaining, 0)
+        .map_err(crate::availability::TraversalError::refusal)?
+        .is_some()
+    {
         return Err(Refusal::Refused);
     }
     Ok(())
@@ -53,6 +56,9 @@ pub struct EvalCounters {
     pub function_steps: u64,
     pub query_evaluations: u64,
     pub fuel_used: u64,
+    /// The bound a refused evaluation reached, where the evaluator knows it.
+    /// It depends on everything the evaluation read.
+    pub limit: Option<(Limit, u64)>,
     pub(crate) observations: Option<crate::runtime::Observations>,
     pub(crate) unavailable: Option<crate::availability::Unavailable>,
     pub(crate) query_fault_label: Option<TimedLabel>,
@@ -112,12 +118,15 @@ pub struct Evaluator<'a> {
     pub audit: Option<&'a Audit<'a>>,
     #[cfg(any(feature = "server", not(target_arch = "wasm32")))]
     pub reader: Option<&'a dyn SnapshotReader>,
+    pub seek: Option<&'a crate::runtime::Seek<'a>>,
     pub query_bindings: Option<&'a dyn QueryBindings>,
     pub bindings: &'a PlanTable<InputId, Vec<OutputRow>>,
     pub policies: Option<&'a PlanTable<PolicyId, TimedLabel>>,
     pub writer_authority: &'a PlanTable<RelationId, TimedLabel>,
     #[cfg(not(target_arch = "wasm32"))]
     pub postings: Option<&'a postings::Postings<'a>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub prepared_search: Option<&'a postings::Prepared>,
     pub(crate) delivered: Option<(&'a crate::client::views::Delivered, &'a [Datum])>,
     pub(crate) depth: usize,
 }
@@ -161,9 +170,12 @@ impl<'a> Evaluator<'a> {
             reader: None,
             derivations: None,
             audit: None,
+            seek: None,
             query_bindings: None,
             #[cfg(not(target_arch = "wasm32"))]
             postings: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            prepared_search: None,
             delivered: None,
             depth: 0,
         }
@@ -633,7 +645,7 @@ impl<'a> Evaluator<'a> {
         labels: &mut LabelDictionary,
     ) -> Option<Datum> {
         let relation = &self.plan.relations[&key.relation];
-        if relation.scope != Scope::PerSession || !self.in_scope(key) {
+        if relation.scope != Scope::PerSession || relation.presence() || !self.in_scope(key) {
             return None;
         }
         let row = self.world.rows.get(key)?;

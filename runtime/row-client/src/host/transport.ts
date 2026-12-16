@@ -40,6 +40,7 @@ export interface SessionOptions {
   onEnd?: (message: EndSession) => void;
 }
 
+const welcomes = new WeakMap<WebSocket, Welcome>();
 const utf8 = new TextEncoder();
 
 /** Fetches a fresh description without credentials and verifies the pinned
@@ -149,7 +150,7 @@ export function authenticateSocket(
           signature: key.sign(
             signed("open", message.nonce, identity + authority),
           ),
-          understands: options.understands ?? ["base"],
+          understands: options.understands ?? ["base", "presence"],
           requires: options.requires ?? ["base"],
           scope: options.scope,
           chain: options.chain ? [...options.chain] : [],
@@ -173,6 +174,7 @@ export function authenticateSocket(
         }
         schedule(message.expires, message.renewalNonce);
         active = true;
+        welcomes.set(socket, message);
         ready.resolve(message);
         return;
       }
@@ -221,6 +223,9 @@ export interface RowTransportListener {
 
 /** A reconnectable, binary, ordered connection owned by one host. */
 export interface RowTransport {
+  /** Authenticated limits for this connection. */
+  readonly welcome?: Welcome;
+
   /** Registers the listener and reports the initial connection state inline. */
   listen(listener: RowTransportListener): () => void;
 
@@ -254,6 +259,11 @@ export class WebSocketRowTransport implements RowTransport {
   #deployment?: string;
   #retry?: ReturnType<typeof setTimeout>;
   #attempt = 0;
+
+  /** @inheritDoc */
+  get welcome() {
+    return this.#socket && welcomes.get(this.#socket);
+  }
 
   /** Constructs an instance with an optional authenticated session socket. */
   constructor(socket?: WebSocket) {
@@ -393,6 +403,7 @@ export class WebSocketRowTransport implements RowTransport {
   send(bytes: Bytes): boolean {
     const socket = this.#socket;
     if (socket?.readyState !== WebSocket.OPEN) return false;
+    if (bytes[5] === 37 && socket.bufferedAmount > 0) return false;
     if (bytes[5] <= 2) {
       const request = decodeClientMessage(bytes);
       if (request.kind === "subscribe") {
@@ -439,6 +450,7 @@ export class WebSocketRowTransport implements RowTransport {
   }
 
   #receive(bytes: Bytes) {
+    if (bytes[5] === 38) return this.#listener?.receive(bytes);
     const m = decodeRowDelivery(bytes);
     if (m.kind === "unknown" || m.seq <= this.#last) return;
     this.#last = m.seq;

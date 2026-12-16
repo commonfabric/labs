@@ -78,7 +78,7 @@ impl Read<'_, '_> {
                     continue;
                 }
                 if origins.len() == MAX_ELEMENTS {
-                    return Err(Refusal::Limit);
+                    return Err(self.bound(super::Limit::Elements, MAX_ELEMENTS as u64));
                 }
                 let order = ascending(branch.clone(), row.order.clone());
                 origins.push((row.id, order));

@@ -66,8 +66,6 @@ impl<'a> Migration<'a> {
     pub fn turn(&mut self, store: &mut Store) -> Result<bool> {
         // Interleaved writes can allocate new class IDs.
         let mut classes = Classes::open(store)?;
-        classes.defaults(self.input.current)?;
-        classes.defaults(self.input.candidate)?;
         let mut failure = None;
         let result = self.stage.turn(
             store,
@@ -111,7 +109,7 @@ fn transform(
     indexes: &[Index],
 ) -> Result<Row> {
     for (&id, row) in &mut sources {
-        classes.project(input.current, id, row)?;
+        classes.project_for_migration(input.current, id, row)?;
     }
     let mut row = sources
         .get(&dest)

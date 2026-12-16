@@ -37,13 +37,22 @@ export CF_KEY_FILE="$HOME/.cf/dev.key"
 cf home setup patterns/system/home/main.tsx --lock home.lock
 ```
 
-`home setup ENTRY [--lock FILE]` compiles locally to identify the root,
+`home setup [ENTRY] [--lock FILE]` compiles locally to identify the root,
 creates the personal space, saves the source and installs the root with its
 owner binding and initial state. It installs the bundled proposals pattern as
 a separate instance and returns its address in `proposals`. Repeating setup
 reuses both instances. In the personal space the shell shows pending agent
 proposals and asks for a signed decision on the selected proposal.
-Use `save` to update the source.
+`cf home create` is an alias for `cf home setup`. Omit `ENTRY` to use the Home
+source bundled with the CLI.
+
+When the signed deployment advertises system patterns, setup with the bundled
+Home source and lineage follows its Home and Proposals releases automatically.
+Each matching follow keeps source and has no hold. Repeating setup preserves
+existing follow settings and withdrawals. To edit a followed lineage yourself,
+use `cf unfollow` before `cf save`. Custom Home sources, a different Home
+lineage, an explicit `cf dev --home-entry` and servers without system
+publications leave setup under manual control.
 
 Use `cf --help` or `cf COMMAND --help`
 for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes one
@@ -52,7 +61,7 @@ to stderr.
 
 ## Test a pattern locally
 
-`cf test PATH... [--seed N] [--json] [--store-dir DIR]` compiles
+`cf test PATH... [--root DIR] [--seed N] [--json] [--store-dir DIR]` compiles
 `.test.ts` and `.test.tsx` files and runs each test in an isolated space.
 A directory such as `cf test patterns/` selects tests recursively in path
 order, skipping symbolic links. An empty selection or a file without an
@@ -62,6 +71,12 @@ It needs no deployment, credentials, or browser. The human-readable report
 prints the seed (default `0`), each result, and the source and field
 differences for a failing step. Use `--json` for one report on stdout and
 `--store-dir` to keep the stores and print their paths.
+
+Use `--root DIR` when a test or its pattern imports a sibling module.
+For example, `cf test --root patterns/system patterns/system/fabrichat`
+allows imports from `patterns/system/fabrifile`. The paths still select
+the tests. Each selected file and its local imports must resolve inside
+the root, including through symbolic links.
 
 See [Testing a compiled row pattern](pattern-tests.md) for a runnable example,
 the step functions, and how to reproduce failures.
@@ -99,6 +114,14 @@ cf read "$app/count"
 - `--key FILE` or `CF_KEY_FILE` selects a raw 32-byte signing seed or
   64 hex digits. With no file, `CF_SEED` supplies 64 hex digits.
   Keep the file private. `keygen` creates a new file and refuses to overwrite it.
+- `cf recovery-phrase` prints the selected key's DID and the 24 English
+  BIP39 words that encode its seed, the same words the shell shows and
+  accepts. Show them only to the person who writes them down.
+  `cf keygen FILE --from-recovery-phrase` reads the words from standard
+  input, never from an argument, and creates `FILE` holding the same key.
+  It refuses a terminal on standard input, which would echo the words:
+  pipe them in instead. A wrong word count, an unknown word or a failed
+  checksum is refused with exit status 2, and no file is written.
 - Repeat `--delegation FILE` in order from issuer to signer for a delegated
   session. `--scope JSON` narrows a session. The optional keys are `role`,
   `spaces` (space DIDs), `verbs` (pairs of hex lineage and verb name),
@@ -261,7 +284,10 @@ which principal reads it.
 
 - `resolve ADDRESS` prints the canonical target and kind.
   `describe ADDRESS` lists visible exports, types and requirements for an
-  instance.
+  instance. Its `indexes` array pairs each indexed window or equality filter
+  with the query expression, relation and index IDs, and ordered key columns.
+  Expressions that share an index have separate entries. Parameters and
+  constants appear by ID so the description reveals no filter values.
 - `read VIEW` requests one window. `follow VIEW` keeps the session open,
   renews its lease and prints the first window and subsequent deltas until
   interrupted or disconnected. Both accept `--count N` (default 100 or the
@@ -284,7 +310,16 @@ which principal reads it.
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
   Bytes use hex, decimals use `{"coefficient":125,"scale":2}`, and a row
   reference takes an object with a numeric `relation` and a same-space
-  `address`. Each call starts with the session defaults. Draft resets stay
+  `address`. An instance field takes an address string. Use a full instance
+  address on this deployment, a space address for its designated root, or
+  a local `cfrow1:` ID or 64 hex digits. For example,
+  `addPanel` takes a `piece` address for an instance that exports a title.
+  The caller must be able to read the piece. Other viewers need their own
+  access to open it. Across spaces, an export carries the source space's
+  reader restrictions. A handler that branches on a private export cannot
+  write the result to a public row. A sender can call an admitted verb
+  using its full instance ID even when the target cannot be resolved by name.
+  Each call starts with the session defaults. Draft resets stay
   local to that call. The response includes `client_event_id` and `outcome_target`.
 
 ## Recover a lost reply
@@ -305,7 +340,9 @@ and retry once within the server's retry window.
   mean the server trimmed the record.
 - `replay ID` resends the journaled request to the same deployment within
   its retry window. Use this for a lost `save` or `create` reply too.
-  A new event ID would request a separate action.
+  A committed call can still return its receipt after you lose access to
+  an instance passed as an argument. A new event ID would request a separate
+  action.
 
 ## History
 
@@ -315,25 +352,47 @@ returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 `recover SPACE POSITION` requests reviewed recovery at a history position.
 
+## Reviewed pattern actions
+
+For a `TrustedActionWrite` handler, use the control that discloses the
+reviewed values in the shell. In `creation.json`, list a plan's lowercase
+hex hash in `endorsed_plans` to let the directory derive reviewed controls
+and inputs from its verified templates. The list defaults to empty.
+
+To endorse a single binding, add a `reviewed_actions` entry naming its
+exact plan hash, verb, template hash, and action. This entry takes
+precedence even for a listed plan. If its inputs differ from the mounted
+control's inputs, the directory refuses the action. Without either form
+of endorsement, the directory refuses review and commit. Calling the
+exported verb with `cf call` cannot supply a mounted control's gesture.
+
 ## Membership and sharing
 
 For reviewed actions the client requests a nonce, displays the principal,
 target, exact action terms and expiry, and signs terminal evidence after
 you type `yes`. The server supplies the nonce and expiry. The client derives
-the displayed terms from the same canonical arguments it signs. Scripted
-review requires `--confirm-stdin` and a line containing `yes`. A missing,
-declined or expired confirmation prevents submission.
+the displayed terms from the same canonical arguments it signs. Standard
+input must be a terminal. Use `--confirm-stdin` to confirm there when
+standard error is redirected. Piped input, a declined review or an expired
+confirmation prevents submission.
 
 - `members SPACE` lists members. `grant SPACE SUBJECT ROLE` and
   `revoke SPACE SUBJECT` require review. A subject is a principal DID or
   `everyone`. Roles are `sender`, `reader`, `writer` and `owner`, subject to
   server policy. `leave SPACE` ends the caller's membership.
-- `invite SPACE ROLE --expires MS [--uses N] [--note TEXT] [--addressee DID]
-  [--secret HEX]` requests a reviewed invitation. Use an absolute Unix time
+- `invite SPACE ROLE --expires MS [--uses N] [--note TEXT] [--space-name TEXT]
+  [--inviter-name TEXT] [--addressee DID] [--secret HEX]` requests a reviewed
+  invitation. The optional names are your claims, each limited to 200 Unicode
+  scalar values. Check both in the review. Use an absolute Unix time
   in milliseconds and a reader or writer role. The default is one use.
   Prefer an addressee where possible. Command-line secrets can appear in
   shell history. `withdraw SPACE ID` withdraws the invitation.
-- `preview SPACE_INSTANCE ID [--secret HEX]` reads an invitation.
+- `preview SPACE_INSTANCE ID [--secret HEX] [--text | --json]` reads an
+  invitation as an authenticated recipient. The default JSON reply includes a
+  `preview` object with the issuer DID, role, expiry in Unix milliseconds, note
+  and any root lineage. Optional `space_name` and `inviter_name` are the
+  issuer's claims. The server never fills them from space data. Use `--text`
+  to read the same terms in the terminal.
   `redeem SPACE_INSTANCE ID [--secret HEX]` accepts it. Supply the issuer's
   canonical `space_instance` from `create` and `invitation` from `invite`.
   A recipient may lack permission to resolve `~space`.
@@ -342,11 +401,24 @@ declined or expired confirmation prevents submission.
 
 ## Delegation
 
-`delegation issue HOME DID --expires MS --out FILE [--acts-for]
+`delegation issue HOME DID --out FILE --expires MS [--acts-for]
 [--grant-scope JSON]` signs a link with the principal key and creates a
 private binary file before asking the home space to record it. Expiry is
 Unix time in milliseconds. The default kind is `represents` and the default
 scope permits all. `--grant-scope` uses the same syntax as `--scope`.
+
+For a new profile, use its key to create its home and run
+`delegation issue HOME PERSON_DID --out FILE --no-expiry`. This signs a
+profile control statement. The person can act as the profile with owner
+scope over every space and verb, including further delegation, until
+revocation. Use the statement first in the chain. The session acts only as
+the profile. Verify that the person can open the profile, then discard
+the profile key. The command does not delete your key file.
+
+Use `--expires` for devices and agents. The server checks its lifetime
+limits on each finite link. `--no-expiry` excludes `--expires`, `--acts-for`
+and `--grant-scope`.
+
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`
 signs a revocation for a link or delegate.
 

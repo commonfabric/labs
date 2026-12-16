@@ -14,6 +14,7 @@ import {
   type PerSpace,
   type PerUser,
   type Principal,
+  type Profile,
   type Text,
   type TextRange,
   UI,
@@ -95,6 +96,9 @@ interface Note {
 
   /** Highest assigned thread number, including deleted threads. */
   lastId: PerSpace<Default<number, 0>>;
+
+  /** The display names that editors can show beside live carets. */
+  profiles: PerSpace<Default<Profile[], []>>;
 
   /** Label for future posts by this viewer. */
   displayName: PerUser<Default<string, "">>;
@@ -217,9 +221,16 @@ const replaceText = handler<
   }]);
 });
 
-const editName = handler<Input, Pick<Note, "displayName">>(
-  ({ detail }, state) => {
+const editName = handler<Input, Pick<Note, "displayName" | "profiles">>(
+  ({ detail }, state, { issuer }) => {
     state.displayName = detail.value;
+    const profile = state.profiles.find((row) => row.principal === issuer);
+    const displayName = detail.value.trim();
+    if (profile === undefined) {
+      state.profiles.push({ principal: issuer, displayName });
+    } else {
+      profile.displayName = displayName;
+    }
   },
 );
 
@@ -431,6 +442,10 @@ export default pattern((state: PatternState<Note>, { viewer }) => {
                 language="text/markdown"
                 wordWrap
                 $value={state.content}
+                profiles={state.profiles.map((profile) => ({
+                  displayName: profile.displayName,
+                  principal: profile.principal,
+                }))}
                 highlights={state.comments.filter((comment) =>
                   comment.range !== undefined
                 ).map((comment) => ({

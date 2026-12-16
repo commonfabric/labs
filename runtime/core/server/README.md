@@ -35,6 +35,13 @@ workflow, including `bin/cf dev --agent`, see
 Keep the seed private and stable across restarts. Operators can mount the seed
 as a secret and set `CF_SIGNING_SEED_FILE`. Startup requires it.
 
+At startup the deployment uses its key to publish the bundled Home and Proposals
+patterns with source for everyone. Its publication space has the deployment DID
+and a separate creation allowance. A changed plan starts a new release on the
+same lineage. The signed `/.well-known/cf-server` description names both
+lineages, the publisher and the space in `system_patterns`. The catalog can park
+between requests.
+
 Repeat `--creator-key FILE_OR_DID` for each named creator. The limit is eight
 spaces per named creator unless set with `--creator-limit N`. Use
 `--any-creator-limit N` to allow every other principal up to N spaces each. The
@@ -127,15 +134,16 @@ confined `compile-worker` with an empty environment. An explicit
 binary `commonfabric-row-server` uses its sibling `commonfabric-compiler` and
 resolves paths from the working directory.
 
-| Field         | Meaning                                                                                                                                              |
-| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `static_dir`  | Public asset directory, defaulting to `data_dir/public`.                                                                                             |
-| `data_dir`    | Required private directory containing `creation.json`.                                                                                               |
-| `listen`      | Socket address, defaulting to `127.0.0.1:8090`. Port zero selects an available port.                                                                 |
-| `server`      | Optional deployment DID. Startup checks it against the signing seed.                                                                                 |
-| `features`    | Arrays named `offers` and `requires`, each defaulting to `["base"]` when the object is omitted. Require `base` and offer every required feature.     |
-| `compile`     | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`. |
-| `dev_origins` | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                     |
+| Field          | Meaning                                                                                                                                              |
+| -------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `static_dir`   | Public asset directory, defaulting to `data_dir/public`.                                                                                             |
+| `data_dir`     | Required private directory containing `creation.json`.                                                                                               |
+| `listen`       | Socket address, defaulting to `127.0.0.1:8090`. Port zero selects an available port.                                                                 |
+| `server`       | Optional deployment DID. Startup checks it against the signing seed.                                                                                 |
+| `features`     | Arrays named `offers` and `requires`, each defaulting to `["base"]` when the object is omitted. Require `base` and offer every required feature.     |
+| `compile`      | [Compiler worker, queue and resource limits](src/compile.rs). The command-line override is `--compile-mode isolated` or `--compile-mode in-process`. |
+| `dev_origins`  | Exact additional HTTP or HTTPS origins for a loopback listener. Repeat `--dev-origin ORIGIN` to add entries on the command line.                     |
+| `host_origins` | Exact origins of pages that serve their own document and open sessions with this server from there, on a listener of any address. Defaults to none.  |
 
 Additional settings include `signing_seed_file`, `authority`, `dev_reload`,
 `creation_file`, the inline `creation` policy, `max_sessions`,
@@ -147,10 +155,40 @@ On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.
 Other settings take effect at startup.
 
+Set `CF_WORK_LOG` to a file path to record the store work of each request to a
+space. The server appends one JSON line for each request: its kind (`subscribe`,
+`window`, `event` or `other`), its time in `micros` from entering the directory
+to its outcome, which includes waking the space, the `rows_read`, `rows_decoded`
+and `pages_read` that the store binding counted on the space's projection reader
+while the request was served, and under `writer` the `rows_read`, `pages_read`,
+`bytes_read`, `bytes_written`, `syncs` and `transactions` it counted on the
+space's writer connection. A line holds no content of the space. The setting has
+no field in the configuration file and is read once at startup.
+
+Set `CF_CHECK_LOADS` to any value to check that a read loads everything its
+result depends on. A read of a row client loads only the relations its view
+reads. With the setting, the server computes each such read a second time from
+every relation of the instance, and panics with both results when the rows and
+labels it would send, the positions, the read's dependencies or the bound it
+would state differ. Every read then costs a load of the whole instance, so the
+setting is for tests and for diagnosis. It has no field in the configuration
+file and is read once at startup.
+
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact
 origin such as `https://example.ts.net:8090` can be supplied with
 `--dev-origin`. Omit paths, trailing slashes, credentials and wildcards.
+
+A host such as a local service that serves the shell's build from its own
+origin, and draws patterns in its own document, lists that origin in
+`host_origins`, for example `CF_HOST_ORIGINS='["https://host.example.ts.net"]'`.
+A page there opens `/ws` at this server's authority and signs that authority in
+`open`. Its description, its build, and the token routes `/api/upload`,
+`/api/fetch` and `/spaces/{space}/api/bootstrap` answer such a page with
+`Access-Control-Allow-Origin` set to its origin, and every other origin gets no
+such header. Write an origin as a browser sends it: lowercase, and with a port
+only where it is not the scheme's default. An origin cannot be both a host
+origin and a development origin.
 
 ## Local harness requests
 

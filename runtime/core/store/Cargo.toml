@@ -10,6 +10,7 @@ client = ["dep:serde"]
 server = [
     "dep:arc-swap",
     "dep:commonfabric-core-identity",
+    "commonfabric-core-kernel/serde",
     "commonfabric-core-oplib/server",
     "dep:libc",
     "dep:libsqlite3-sys",

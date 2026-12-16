@@ -3,6 +3,7 @@
 import {
   type DeviceIdentity,
   didFromDigest,
+  interfaceView,
   newSpace,
   type RowDriver,
   type RowSession,
@@ -262,9 +263,11 @@ export async function displayPanels(
       };
     }
     for (const offer of await personal.offers()) {
+      const sender = [offer.fromName.trim(), offer.fromPrincipal]
+        .filter(Boolean).join(" ");
       const line = element(
         "p",
-        [offer.title, offer.note, offer.did, "from " + offer.fromName]
+        [offer.title, offer.note, offer.did, "from " + sender]
           .filter((part) => part !== "").join(" · ") + " ",
       );
       action(line, "Accept invitation", async () => {
@@ -304,7 +307,8 @@ export async function displayPanels(
     } else app.append(element("h2", "Address not found"));
     return;
   }
-  const instance = result.entity;
+  const instance = result.target.kind === "row" && result.target.instance ||
+    result.entity;
   const description = await driver.describe(instance);
   if (recordVisit) {
     try {
@@ -320,21 +324,9 @@ export async function displayPanels(
     return;
   }
   const designation = result.target;
-  const ui = description.exports.find((e) =>
-    e.name === "[UI]" && e.kind !== "verb" &&
-    (designation.kind === "instance" ||
-      designation.kind === "export" && designation.export === e.id)
-  );
+  const ui = interfaceView(result, description);
   if (!state.panel && ui && mount) {
-    await mount(app, {
-      space: result.space,
-      instance,
-      view: ui.id,
-      subId: 1,
-      parameters: new Uint8Array(),
-      window: { cursor: new Uint8Array(), count: 65536 },
-      includeChanges: false,
-    });
+    await mount(app, ui);
     return;
   }
   const view = description.exports.find((e) =>

@@ -132,10 +132,11 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                     Some(row.changed_fields.keys().copied().collect::<BTreeSet<_>>())
                 }
             };
+            let sender = change.sender;
             let created = written.is_none();
             log::apply(snapshot.db(), rows, change)?;
             let before = rows.get(&id);
-            if created || after.is_none() {
+            if created || after.is_none() || sender.is_some() {
                 if !report.allow(
                     location,
                     edit.any,
@@ -146,6 +147,9 @@ fn prepare(store: &Store, target: u64, input: Input) -> Result<(EventOverlay, Po
                 if let Some(prior) = before {
                     let mut row = prior.clone();
                     policy.prepare(relation, &mut row, current, None, Action::Restore(input))?;
+                    if let Some(sender) = sender {
+                        overlay.sender_origins.insert(key, sender.before);
+                    }
                     overlay.upserts.push((relation, row));
                 } else if let Some(row) = current {
                     if row.issuer.is_some_and(|issuer| issuer != input.actor.0) {

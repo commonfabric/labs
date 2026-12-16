@@ -1,3 +1,31 @@
+import type { GuestGrant } from "@commonfabric/pattern-language/guest";
+
+import type { GuestFile } from "../guest/document.ts";
+
+/** One checked type tree in plan field order. */
+export interface GuestShape {
+  readonly kind: string;
+  readonly name: string;
+  readonly fields: readonly GuestShape[];
+}
+
+/** A plan-addressed guest and its arguments in the enclosing view. */
+export interface GuestNode {
+  readonly kind: "Guest";
+  readonly version: number;
+  readonly document: GuestFile;
+  readonly script: GuestFile;
+  readonly assets: ReadonlyMap<string, GuestFile>;
+  readonly grants: readonly GuestGrant[];
+  readonly bindings: readonly {
+    kind: string;
+    name: string;
+    shape: GuestShape;
+    hole?: number;
+  }[];
+  readonly events: ReadonlyMap<string, EventBinding>;
+}
+
 /** A hole number within a template. */
 export type HoleId = number;
 
@@ -16,6 +44,7 @@ export interface TemplateDef {
 
 /** A declarative node from the template IR. */
 export type TemplateNode =
+  | GuestNode
   | {
     readonly kind: "Element";
     readonly tag: string;
@@ -72,7 +101,17 @@ export interface Hole {
 
 /** The browser operation permitted for a hole. */
 export type SinkClass =
-  | { readonly kind: "Text" | "Attribute" | "Url" | "Style" | "BlobSource" }
+  | {
+    readonly kind:
+      | "Text"
+      | "Attribute"
+      | "Url"
+      | "Style"
+      | "BlobSource"
+      | "InsideLink"
+      | "OutsideLink"
+      | "Title";
+  }
   | { readonly kind: "Trusted"; readonly policy: number }
   | { readonly kind: "ComponentProperty"; readonly property: string };
 

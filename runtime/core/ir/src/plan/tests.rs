@@ -677,6 +677,26 @@ fn generated_plans_round_trip_each_section() {
 }
 
 #[test]
+fn opened_handlers_encode_independently_of_owner_authority() {
+    let mut plan = generated_plan(0).executable;
+    let prefix = encode_executable(&plan).unwrap();
+    plan.interface.opened_handlers.insert(HANDLER);
+    let opened = encode_executable(&plan).unwrap();
+    assert_eq!(
+        opened.strip_prefix(prefix.as_slice()),
+        Some(&[0xf6, 1, 0][..])
+    );
+    assert_eq!(decode_executable(&opened).unwrap(), plan);
+    plan.interface.owner_handlers.insert(HandlerId(1));
+    let both = encode_executable(&plan).unwrap();
+    assert_eq!(
+        both.strip_prefix(prefix.as_slice()),
+        Some(&[0xf8, 1, 1, 0xf6, 1, 0][..])
+    );
+    assert_eq!(decode_executable(&both).unwrap(), plan);
+}
+
+#[test]
 fn sender_requirements_have_one_canonical_encoding_and_bind_the_plan_hash() {
     let mut plan = generated_plan(0);
     let writer = encode_executable(&plan.executable).unwrap();

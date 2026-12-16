@@ -86,6 +86,7 @@ fn corresponding(
 
     compare! {
         Scan { relation },
+        Present { field },
         Input { input, arguments },
         Lookup { from: edge, field },
         Filter { from: edge, predicate },
@@ -98,6 +99,7 @@ fn corresponding(
         PerRowRef { from: edge, pattern, sub_plan },
         Members { from: edge, interface },
         Apply { sources: edges, function },
+        FirstRows { from: edge, key, compare, site },
         Distinct { from: edge, key, site },
         TextSearch { from: edge, index, text, mode, prefix },
         Nearest { from: edge, index, target },
@@ -213,6 +215,7 @@ impl Schema<'_> {
                 self.view_input(input)?;
             }
             if let Some(kept) = view.kept {
+                self.durable_query(view.query)?;
                 require(self.relation(kept)?.row_type == view.row_type, ViewType)?;
             }
             if let Some(template) = view.template {
@@ -698,7 +701,7 @@ impl QueryCheck<'_, '_> {
             }
             ElementIdentity::Distinct { key, site } => {
                 self.schema.pure(key)?;
-                require(self.query.nodes.iter().any(|node| matches!(node.operator, Operator::Distinct { key: k, site: s, .. } if k == key && s == site)), QueryIdentity)?;
+                require(self.query.nodes.iter().any(|node| matches!(node.operator, Operator::Distinct { key: k, site: s, .. } | Operator::FirstRows { key:k,site:s,.. } if k == key && s == site)), QueryIdentity)?;
             }
             ElementIdentity::SubKey { from, key, site } => {
                 node(from)?;
@@ -776,10 +779,17 @@ impl QueryCheck<'_, '_> {
                 key: *key,
                 site: *site,
             },
-            Operator::Distinct { from, key, site } if traced(from) => ElementIdentity::Distinct {
-                key: *key,
-                site: *site,
-            },
+            Operator::FirstRows {
+                from, key, site, ..
+            }
+            | Operator::Distinct { from, key, site }
+                if traced(from) =>
+            {
+                ElementIdentity::Distinct {
+                    key: *key,
+                    site: *site,
+                }
+            }
             _ => ElementIdentity::Untraced,
         })
     }
@@ -903,6 +913,38 @@ impl QueryCheck<'_, '_> {
         let out = node.row_type;
         let equal = |actual| require(actual == out, QueryOperatorType);
         match &node.operator {
+            Operator::Present { field } => {
+                let def = s
+                    .relation(field.relation)?
+                    .fields
+                    .get(&field.field)
+                    .ok_or(QueryOperatorType)?;
+                let TypeDef::Record { fields } = s.ty(out)? else {
+                    return Err(QueryOperatorType);
+                };
+                require(
+                    def.storage == StorageClass::Presence
+                        && (fields.len() == 3
+                            || (fields.len() == 4
+                                && fields
+                                    .get(&3)
+                                    .is_some_and(|t| matches!(s.ty(t.ty), Ok(TypeDef::Number)))))
+                        && fields
+                            .get(&0)
+                            .is_some_and(|t| matches!(s.ty(t.ty), Ok(TypeDef::Bool)))
+                        && fields
+                            .get(&1)
+                            .is_some_and(|t| matches!(s.ty(t.ty), Ok(TypeDef::Principal)))
+                        && fields.get(&2).is_some_and(|t| t.ty == def.ty.ty)
+                        && fields
+                            .values()
+                            .all(|t| !t.optional && t.requires_integrity.is_none()),
+                    QueryOperatorType,
+                )?;
+                self.input(ViewInput::Relation {
+                    relation: field.relation,
+                })?;
+            }
             Operator::Scan { relation } | Operator::PointRead { relation, .. } => {
                 let rel = s.relation(*relation)?;
                 if !matches!((&node.operator,s.ty(out)?, &rel.source),(Operator::Scan{..},TypeDef::Reference{kind:RefKind::RowRef{row_type}},RelationSource::Stored) if *row_type==rel.row_type)
@@ -974,6 +1016,20 @@ impl QueryCheck<'_, '_> {
                 for &target in s.relations_for(*row_type) {
                     require(self.query.inputs.iter().any(|input| matches!(input, ViewInput::ThroughField { field: use_, target: r } if *r == target && use_.field == *field)
                         || matches!(input, ViewInput::Relation { relation } | ViewInput::BindingRelation { relation, .. } if *relation == target)), UndeclaredQueryInput)?;
+                }
+            }
+            Operator::FirstRows {
+                from, key, compare, ..
+            } => {
+                let input = edge(from)?;
+                let group = self.function(*key, &[input])?;
+                require(s.equality_key(group)?, QueryOperatorType)?;
+                if let Some(compare) = compare {
+                    let result = self.function(*compare, &[input, input])?;
+                    require(matches!(s.ty(result)?, TypeDef::Number), QueryOperatorType)?;
+                    equal(input)?;
+                } else {
+                    equal(group)?;
                 }
             }
             Operator::Filter {
@@ -1381,7 +1437,8 @@ impl QueryCheck<'_, '_> {
         let source = |edge: &QueryEdge| sources[edge.node.0 as usize].ok_or(QueryIncremental);
         let s = self.schema;
         match operator {
-            Operator::Sort { .. }
+            Operator::FirstRows { .. }
+            | Operator::Sort { .. }
             | Operator::Project { .. }
             | Operator::Apply { .. }
             | Operator::ApplyWithArguments { .. }
@@ -1595,6 +1652,91 @@ pub fn numeric_window_sort(
         _ => return None,
     };
     Some((FieldId(*field), direction))
+}
+
+/// The index key of a window over a sort of a stored relation's rows by one
+/// of their number fields: the field in the sort's direction, then the
+/// collection's order, then the row's identity, which is the order a stable
+/// sort leaves equal fields in (PLAN-101).
+pub fn sorted_window_key(field: FieldId, direction: Direction) -> Vec<OrderKey> {
+    let key = |column, direction| OrderKey { column, direction };
+    vec![
+        key(OrderColumn::Field { field }, direction),
+        key(OrderColumn::InputOrder, Direction::Ascending),
+        key(OrderColumn::RowIdentity, Direction::Ascending),
+    ]
+}
+
+/// Recognizes a sort of a relation's rows by the difference of one number
+/// field, as `(a, b) => a.field - b.field` or its reverse compiles for a
+/// collection of stored rows. The field is a required number of the
+/// relation's own row, so no row is without the key. A row whose field is
+/// NaN, which the comparison finds equal to every number, makes the
+/// comparison differ from the order of an index, and the reader of an index
+/// checks for one. The index ties the two zeros, as the comparison does.
+pub fn row_field_sort(
+    plan: &ExecutablePlan,
+    compare: FunctionId,
+) -> Option<(RelationId, FieldId, Direction)> {
+    let body = &plan.functions.get(compare.0 as usize)?.body;
+    let [first, a, second, b, diff] = body.instructions.as_slice() else {
+        return None;
+    };
+    let (
+        Operation::RowResolve {
+            relation,
+            row: first_row,
+        },
+        Operation::RowGet {
+            row: ValueId(2),
+            field,
+        },
+        Operation::RowResolve {
+            relation: other_relation,
+            row: second_row,
+        },
+        Operation::RowGet {
+            row: ValueId(4),
+            field: other,
+        },
+        Operation::NumberArithmetic {
+            op: Arithmetic::Subtract,
+            left: ValueId(3),
+            right: ValueId(5),
+        },
+        Exit::Return {
+            value: Some(ValueId(6)),
+        },
+    ) = (
+        &first.operation,
+        &a.operation,
+        &second.operation,
+        &b.operation,
+        &diff.operation,
+        &body.exit,
+    )
+    else {
+        return None;
+    };
+    let definition = plan.relations.get(relation)?;
+    let column = definition.fields.get(field)?;
+    if body.parameters.len() != 2
+        || relation != other_relation
+        || field != other
+        || column.ty.optional
+        || column.ty.requires_integrity.is_some()
+        || column.nested_path.is_some()
+        || !matches!(plan.types.get(column.ty.ty.0 as usize)?, TypeDef::Number)
+    {
+        return None;
+    }
+    // The comparison is positive where its first row sorts after its second.
+    let direction = match (first_row.0, second_row.0) {
+        (0, 1) => Direction::Ascending,
+        (1, 0) => Direction::Descending,
+        _ => return None,
+    };
+    Some((*relation, *field, direction))
 }
 
 impl VerifiedPlan<'_> {

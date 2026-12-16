@@ -110,8 +110,8 @@ fn view(v: &View) -> Result<Read> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn confirm(terms: &Value, scripted: bool) -> Result<bool> {
-    if !scripted && (!io::stdin().is_terminal() || !io::stderr().is_terminal()) {
+fn confirm(terms: &Value, allow_redirected_prompt: bool) -> Result<bool> {
+    if !io::stdin().is_terminal() || (!allow_redirected_prompt && !io::stderr().is_terminal()) {
         return Ok(false);
     }
     eprintln!("Review the following action\n{terms:#}");
@@ -137,7 +137,21 @@ async fn run(cli: Cli) -> Result<Value> {
         Init(init) => return host::init(init, false),
         Serve(serve) => return host::serve(serve).await,
         Dev(dev) => return host::dev(&cli, dev).await,
-        Keygen { path } => return Ok(json!({"status":"identity","did":keys::generate(path)?})),
+        Keygen {
+            path,
+            from_recovery_phrase: false,
+        } => return Ok(json!({"status":"identity","did":keys::generate(path)?})),
+        Keygen {
+            path,
+            from_recovery_phrase: true,
+        } => {
+            // A terminal would show the words as they are typed, and keep them.
+            if io::stdin().is_terminal() {
+                return Err(usage("Pipe the recovery phrase on standard input").into());
+            }
+            return Ok(json!({"status":"identity","did":keys::restore(path, io::stdin())?}));
+        }
+        RecoveryPhrase => return keys::recovery_phrase(cli.key.as_deref()),
         Identity => {
             return Ok(
                 json!({"status":"identity","did":keys::signer(cli.key.as_deref())?.did().as_str()}),
@@ -174,7 +188,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 | Source { .. }
                 | Outcome { .. }
                 | Replay { .. }
-                | Preview(_)
+                | Preview { .. }
                 | Redeem(_)
                 | Delegation(_)
                 | Publish { .. }
@@ -197,7 +211,12 @@ async fn run(cli: Cli) -> Result<Value> {
         Client::connect(endpoint, keys::credentials(&cli)?, journal, cli.branch).await?;
     let mut review = |terms: &Value| confirm(terms, cli.confirm_stdin);
     match &cli.command {
-        Test { .. } | Keygen { .. } | Identity | Journal { .. } | WakeFollowers { .. } => {
+        Test { .. }
+        | Keygen { .. }
+        | Identity
+        | RecoveryPhrase
+        | Journal { .. }
+        | WakeFollowers { .. } => {
             unreachable!()
         }
         Create { home, root } => {
@@ -210,7 +229,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 .await
         }
         Home(args::Home::Setup { entry, lock }) => {
-            install::home(&mut client, entry, lock.as_deref()).await
+            install::home(&mut client, entry.as_deref(), lock.as_deref(), true).await
         }
         Save(s) | Check(s) => install::save(&mut client, &cli, s).await,
         Source { space, plan_hash } => client.source(&address(space)?, fixed(plan_hash)?).await,
@@ -257,7 +276,7 @@ async fn run(cli: Cli) -> Result<Value> {
         }
         Outcome { id, .. } => client.outcome(fixed(id)?).await,
         Replay { id } => client.replay(fixed(id)?).await,
-        Preview(i) | Redeem(i) => {
+        Preview { invitation: i, .. } | Redeem(i) => {
             let instance = address(&i.space_instance)?;
             let secret = i
                 .secret
@@ -265,7 +284,7 @@ async fn run(cli: Cli) -> Result<Value> {
                 .map(hex::decode)
                 .transpose()
                 .map_err(|_| usage("Expected hex secret"))?;
-            if matches!(cli.command, Preview(_)) {
+            if matches!(cli.command, Preview { .. }) {
                 client.preview(&instance, fixed(&i.id)?, secret).await
             } else {
                 client
@@ -292,12 +311,13 @@ fn main() -> ExitCode {
     }
     if let Command::Test {
         paths,
+        root,
         seed,
         json,
         store_dir,
     } = cli.command
     {
-        return tests_command::run(&paths, seed, json, store_dir.as_deref());
+        return tests_command::run(&paths, root.as_deref(), seed, json, store_dir.as_deref());
     }
     if matches!(cli.command, Command::Serve(_) | Command::Dev(_)) {
         return tokio::runtime::Runtime::new()
@@ -315,6 +335,7 @@ async fn client_main(cli: Cli) -> ExitCode {
 
 #[cfg(not(target_arch = "wasm32"))]
 async fn finish(cli: Cli) -> ExitCode {
+    let text = matches!(cli.command, Command::Preview { text: true, .. });
     let result = run(cli)
         .await
         .unwrap_or_else(|e| match e.downcast::<Failure>() {
@@ -324,7 +345,25 @@ async fn finish(cli: Cli) -> ExitCode {
     if result.is_null() {
         return ExitCode::SUCCESS;
     }
-    println!("{result}");
+    if text && let Some(terms) = result.get("preview") {
+        println!("Issuer {}", terms["issuer"].as_str().unwrap_or_default());
+        for (key, label) in [
+            ("space_name", "Space name supplied by issuer"),
+            ("inviter_name", "Inviter name supplied by issuer"),
+            ("note", "Note from issuer"),
+        ] {
+            if let Some(value) = terms[key].as_str() {
+                println!("{label} {value:?}");
+            }
+        }
+        println!("Role {}", terms["role"].as_str().unwrap_or_default());
+        println!("Expires (Unix ms) {}", terms["expires_at_ms"]);
+        if let Some(root) = terms["root_lineage"].as_str() {
+            println!("Root lineage {root}");
+        }
+    } else {
+        println!("{result}");
+    }
     ExitCode::from(code(&result))
 }
 

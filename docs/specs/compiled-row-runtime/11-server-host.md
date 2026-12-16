@@ -149,6 +149,18 @@ no second way to write.
   pattern instance per second, at a rate a person can reach
   ([LABEL-59](08-labels-and-policy.md#timing)). Events over the bound are
   held in arrival order, up to a stated count, and then answered `busy`.
+  The deployment sets `sender_rate` separately for senders (default 10
+  events per principal per second in a space). Its creation policy also
+  sets four independent limits on live sender rows
+  ([SHARE-25](23-sharing-and-invitations.md)). `sender_rows` defaults to
+  1,024 per space and `sender_rows_per_principal` to 64.
+  `sender_bytes` defaults to 2 MiB (2,097,152) per space and
+  `sender_bytes_per_principal` to 256 KiB (262,144). Each is an optional
+  nonnegative integer. Zero leaves no capacity for new sender rows.
+  The byte count includes the fixed-width row header and labels, any
+  issuer, expiry and occurrence key, and each field ID and encoded value
+  before large values are replaced by hashes. Each live row counts its
+  full values even when several rows share one stored copy.
 - **SERVER-57.** A client that writes in bulk, such as a connector that
   mirrors a store, sends ordinary events that each carry many rows, up to
   the largest event `welcome` states (CALL-30). The bound of SERVER-24
@@ -371,6 +383,7 @@ relies on are taken outside the code they measure:
   | `signing_seed_file`, `server` | `CF_SIGNING_SEED_FILE`, `CF_SERVER_DID` | Path to the required signing seed and optional check on its DID |
   | `static_dir` | `CF_STATIC_DIR` | Browser files, by default the deployment's `public` directory |
   | `dev_origins`, `dev_reload` | `CF_DEV_ORIGINS`, `CF_DEV_RELOAD` | Additional origins for a loopback listener (default empty) and manifest reload (default off) |
+  | `host_origins` | `CF_HOST_ORIGINS` | Exact origins of pages that serve the shell's build from their own origin and open sessions here (default empty). Allowed on any listener |
   | `authority` | `CF_AUTHORITY` | Public authority when a proxy terminates TLS, otherwise the authority clients reach directly |
   | `features`, `features.offers`, `features.requires` | `CF_FEATURES`, `CF_OFFERS`, `CF_REQUIRES` | Feature policy and the two lists in the signed description |
   | `creation`, `creation_file` | `CF_CREATION`, `CF_CREATION_FILE` | Inline creation policy or, if absent, its file (default `creation.json` under the data directory). It bounds creation without granting membership. |

@@ -205,12 +205,18 @@ const leave = handler<
 
 const acceptOffer = handler<
   { delivery: Offer },
-  Pick<HomeInput, "owner" | "choices" | "offers" | "spaces" | "protocolRuns">
+  Pick<
+    HomeInput,
+    "owner" | "blocked" | "choices" | "offers" | "spaces" | "protocolRuns"
+  >
 >(({ delivery }, state, { issuer }) => {
   requireOwner(state.owner, issuer);
   const item = state.offers.find((r) => r === delivery);
   if (
-    item === undefined || state.choices.some((c) => c.delivery === delivery)
+    item === undefined || state.blocked.some((b) =>
+      b.who === item.fromPrincipal
+    ) ||
+    state.choices.some((c) => c.delivery === delivery)
   ) return;
   state.choices.push({ delivery });
   const row = state.spaces.find((r) => r.did === item.did);

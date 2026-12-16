@@ -53,6 +53,27 @@ pub trait Notices: Send + Sync {
     fn notice(&self, notice: Notice);
 }
 
+/// A defect a build of the harness has on purpose, so that the conformance
+/// kit's tests see a scenario fail (T-HTEST-1, T-HTEST-2, T-HTEST-8). Only a
+/// build with the feature `faults` can have one.
+#[cfg(feature = "faults")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Defect {
+    /// An outcome is shown whatever its label is (AGENT-27).
+    LabelCheckSkipped,
+    /// A handle is minted for an address in a view's text (AGENT-35).
+    HandleMintedFromText,
+    /// A withheld outcome's view holds the value (AGENT-27).
+    WithheldValueShown,
+    /// A tool call starts before its response is durable (AGENT-46).
+    SyncSkipped,
+    /// Each step takes 5 ms longer.
+    StepSlowed,
+    /// The harness lets go of a run 200 ms after its end is durable, which
+    /// is no defect: a caller may act on the end in that time (RUN-3).
+    RunLetGoLate,
+}
+
 /// The loop's bounds that a deployment's configuration states and no
 /// profile does. What a profile states is in the profile: how many times a
 /// model request is sent is `Limits::model_attempts`, and how many times a
@@ -71,6 +92,9 @@ pub struct Options {
     /// The bytes of context the loop counts as one token where the model
     /// service has not counted them (AGENT-19).
     pub bytes_per_token: u64,
+    /// The defect this build has on purpose.
+    #[cfg(feature = "faults")]
+    pub defect: Option<Defect>,
 }
 
 impl Default for Options {
@@ -81,6 +105,8 @@ impl Default for Options {
             inline_bytes: 64 * 1024,
             child_return_bytes: 64 * 1024,
             bytes_per_token: 4,
+            #[cfg(feature = "faults")]
+            defect: None,
         }
     }
 }

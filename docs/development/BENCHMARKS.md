@@ -31,14 +31,17 @@ cannot establish retained memory cost.
 ## The pipeline
 
 The Benchmarks workflow (`.github/workflows/benchmarks.yml`) runs every four
-hours on a schedule, on the 32-core hosted runner `ubuntu-32-core`. It runs
-`deno bench --json` over `runtime/runner/test/*.bench.ts` plus explicitly listed
-benchmarks in `base/collections`, `base/js-values`, `runtime/fuse`,
-`runtime/memory`, `base/data-model`, `runtime/piece`, `dashboard`, and
-`patterns`. It uploads JSON stdout and a copy of stderr in the `bench-results`
-artifact with 90-day retention. A bench file outside those paths does not run in
-CI until it is added to the workflow. The workflow's manual trigger measures a
-specific commit.
+hours and on manual dispatch. The two jobs keep their results for 90 days.
+
+- The dashboard job runs `deno bench --json` over selected benchmarks in
+  `base/collections`, `base/js-values` and `dashboard` on `ubuntu-32-core`. Its
+  `bench-results` artifact contains JSON stdout and a copy of stderr.
+  The key tile tracks cache hits and deep equality of dense object arrays.
+  Archived Cell series remain visible in older reports.
+- The compiled row job runs the [Topics workload](../../runtime/core/workloads/topics/README.md)
+  in release mode on `ubuntu-24.04`. The `compiled-row-bench-results` artifact
+  contains `topics-figures.jsonl`. Each run starts with metadata followed by
+  the workload's measurements. The dashboard reads only `bench-results`.
 
 The team ops dashboard charts benchmark trends on its `/bench` page, and its
 trend reads one completed run per four-hour window from those artifacts. Each

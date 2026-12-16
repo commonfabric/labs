@@ -19,12 +19,26 @@ impl Program {
     pub(super) fn load(live: &Live, p: &InstancePlan) -> Option<Self> {
         let assets = live.application.assets(live.core.store(), p.hash).ok()?;
         let lock = PlanLock::parse(std::str::from_utf8(p.lock.as_ref()?).ok()?).ok()?;
-        let name = lock.relations.active.iter().find_map(|(path, n)| {
-            p.plan
-                .relations
-                .contains_key(&RelationId(*n))
-                .then(|| path.rsplit_once('/').map(|(root, _)| root.to_owned()))?
-        })?;
+        let name = lock
+            .relations
+            .active
+            .iter()
+            .find_map(|(path, n)| {
+                p.plan
+                    .relations
+                    .contains_key(&RelationId(*n))
+                    .then(|| path.rsplit_once('/').map(|(root, _)| root.to_owned()))?
+            })
+            .or_else(|| {
+                // A provider can export a view without any singleton state.
+                lock.views.active.iter().find_map(|(path, n)| {
+                    p.plan
+                        .interface
+                        .outputs
+                        .contains_key(&ViewId(*n))
+                        .then(|| path.rsplit_once('.').map(|(root, _)| root.to_owned()))?
+                })
+            })?;
         Some(Self {
             assets,
             hash: p.hash,
@@ -57,6 +71,117 @@ impl Projection {
 }
 
 impl Live {
+    // Never wait for another writer while holding this space. Keep successful
+    // turns until publication so source membership cannot change at commit.
+    pub(super) fn source(&self, space: super::super::SpaceId) -> Option<std::cell::Ref<'_, Live>> {
+        let worker = &self.application;
+        worker.remote_dependencies.borrow_mut().insert(space);
+        let directory = worker.directory.upgrade()?;
+        let mut sources = worker.sources.borrow_mut();
+        let turn = match sources.entry(space) {
+            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            std::collections::btree_map::Entry::Vacant(slot) => {
+                let Some(turn) = directory.available(space) else {
+                    worker.busy_sources.borrow_mut().insert(space);
+                    return None;
+                };
+                slot.insert(turn)
+            }
+        };
+        turn.slot.wake(&directory, space).ok()?;
+        turn.slot.live.as_mut()?.application.homes = directory.homes.clone();
+        drop(sources);
+        std::cell::Ref::filter_map(self.application.sources.borrow(), |s| {
+            s[&space].slot.live.as_deref()
+        })
+        .ok()
+    }
+
+    pub(super) fn project_handle(
+        &self,
+        peer: &Peer,
+        host: &mut Frame,
+        reader: &commonfabric_core_exec::VerifiedPlan,
+        edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
+        external: Option<commonfabric_core_store::instances::ExternalInstance>,
+        labels: &mut LabelDictionary,
+    ) -> Option<()> {
+        let (handle, interface, label) = edge;
+        let remote;
+        let (live, id) = if let Some(address) = external {
+            if !peer.verified.covers(&address.space) || address.space == self.core.space_id() {
+                return None;
+            }
+            remote = self.source(address.space)?;
+            (&*remote, address.instance)
+        } else {
+            (self, handle)
+        };
+        let role = peer.access(live).filter(|role| role.can_read())?;
+        // SPACE-10 is implicit only inside the source. Guard availability
+        // before checking the instance, including absent optional exports.
+        let audience = if external.is_some() {
+            let readers = super::super::views::members_label(live);
+            if readers.confidentiality.iter().any(Vec::is_empty) {
+                return None;
+            }
+            let audience = labels.intern(readers).ok()?;
+            *label = labels.observe(label, &audience).ok()?;
+            audience
+        } else {
+            labels.public()
+        };
+        let target = live.instance_plan(peer, *id.as_bytes(), None)?;
+        // A public handle must never reveal a protected existence label.
+        if target.existence != Default::default() {
+            return None;
+        }
+        let provider = Program::load(live, &target)?;
+        let pd = provider.declaration();
+        if !reader.accepts_slot(interface, &pd.plan) {
+            return None;
+        }
+        let mut nested = live.projection(peer, *id.as_bytes(), &target, true)?;
+        let frame = nested.frame(target.hash)?;
+        let members = if external.is_some() && reader.reads_space_members() {
+            Some(
+                commonfabric_core_exec::runtime::MemberSnapshot::project(
+                    live.core.store(),
+                    &did(&peer.session.principal.0),
+                    labels,
+                )
+                .ok()?,
+            )
+        } else {
+            None
+        };
+        let site = crate::exec_core::composition::ReferenceSite {
+            handle,
+            interface,
+            label: label.clone(),
+            role,
+        };
+        frame
+            .project_reference(
+                reader,
+                site,
+                &pd,
+                &live.application.identity,
+                labels,
+                Some((&mut nested.labels, audience)),
+                &mut host.world,
+                &host.session,
+            )
+            .ok()?;
+        if let Some(members) = members {
+            host.world.instance_members.insert(
+                handle,
+                (did(&peer.session.principal.0).as_str().into(), members),
+            );
+        }
+        Some(())
+    }
+
     pub(super) fn composed(
         &self,
         peer: &Peer,
@@ -76,6 +201,7 @@ impl Live {
             installed,
             skip,
             labels,
+            None,
         )?;
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
@@ -86,20 +212,23 @@ impl Live {
         let mut targets = BTreeMap::new();
         for (key, row) in &current.world.rows {
             for (&field, v) in &row.fields {
-                let Value::Reference(Reference::Handle(id)) = *v.value else {
-                    continue;
-                };
                 let ty = installed.plan.relations[&key.relation].fields[&field].ty.ty;
-                if let TypeDef::Reference {
-                    kind: RefKind::Instance { interface },
-                } = installed.plan.types[ty.0 as usize]
-                {
-                    targets.entry(id).or_insert_with(Vec::new).push((
-                        key.clone(),
-                        field,
-                        interface,
-                    ));
-                }
+                commonfabric_core_exec::instances::visit_handles(
+                    &installed.plan,
+                    ty,
+                    v,
+                    &row.existence,
+                    &mut current.labels,
+                    &mut |id, interface, mark| {
+                        targets.entry(id).or_insert_with(Vec::new).push((
+                            key.clone(),
+                            field,
+                            interface,
+                            mark,
+                        ));
+                    },
+                )
+                .ok()?;
             }
         }
         if targets.is_empty() {
@@ -113,13 +242,43 @@ impl Live {
         let mut exports = BTreeMap::new();
         for (id, edges) in targets {
             current.dependencies.insert(*id.as_bytes());
+            let external = self
+                .reader
+                .borrow_mut()
+                .read(|s| s.external_instance(id))
+                .ok()?;
+            if let Some(address) = external {
+                current.dependencies.insert(address.space);
+                for (_, _, interface, mut mark) in edges {
+                    if self
+                        .project_handle(
+                            peer,
+                            &mut host,
+                            &d.plan,
+                            (id, interface, &mut mark),
+                            external,
+                            &mut current.labels,
+                        )
+                        .is_none()
+                    {
+                        for export in std::iter::once(None).chain(
+                            d.plan.interface.requires[&interface]
+                                .outputs
+                                .keys()
+                                .copied()
+                                .map(Some),
+                        ) {
+                            host.world.member_unavailable.insert(
+                                (id, interface, export),
+                                commonfabric_core_exec::Datum::new(Value::Bool(true), mark.clone()),
+                            );
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(target) = self.instance_plan(peer, *id.as_bytes(), None) else {
-                for (row, field, interface) in edges {
-                    let occurrence = &host.world.rows[&row];
-                    let mark = current
-                        .labels
-                        .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
-                        .ok()?;
+                for (_, _, interface, mark) in edges {
                     let contract = d.plan.interface.requires.get(&interface)?;
                     for export in
                         std::iter::once(None).chain(contract.outputs.keys().copied().map(Some))
@@ -141,8 +300,12 @@ impl Live {
                     ),
                 );
             }
-            if edges.iter().all(|(_, _, interface)| {
-                d.plan
+            if edges.iter().all(|(row, field, interface, _)| {
+                matches!(
+                    *host.world.rows[row].fields[field].value,
+                    Value::Reference(Reference::Handle(_))
+                ) && d
+                    .plan
                     .interface
                     .requires
                     .get(interface)
@@ -163,7 +326,32 @@ impl Live {
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
             current.dependencies.extend(nested.dependencies);
-            for (row, field, interface) in edges {
+            for (row, field, interface, mark) in edges {
+                // Nested occurrences have no column of their own to bind.
+                if !matches!(
+                    *host.world.rows[&row].fields[&field].value,
+                    Value::Reference(Reference::Handle(_))
+                ) {
+                    let site = crate::exec_core::composition::ReferenceSite {
+                        handle: id,
+                        interface,
+                        label: mark,
+                        role: peer.access(self)?,
+                    };
+                    frame
+                        .project_reference(
+                            &d.plan,
+                            site,
+                            &pd,
+                            &self.application.identity,
+                            &mut current.labels,
+                            None,
+                            &mut host.world,
+                            &host.session,
+                        )
+                        .ok()?;
+                    continue;
+                }
                 let contract = d.plan.interface.requires.get(&interface)?;
                 let input = host.world.inputs.iter().find_map(|(i, (k, f))| {
                     if *k != row || *f != field {
@@ -178,11 +366,6 @@ impl Live {
                         }
                     })
                 });
-                let occurrence = &host.world.rows[&row];
-                let mark = current
-                    .labels
-                    .join_ids(&occurrence.existence, &occurrence.fields[&field].label)
-                    .ok()?;
                 let has_view = crate::http::root_view(&target.plan).is_some();
                 let flag = |b| commonfabric_core_exec::Datum::new(Value::Bool(b), mark.clone());
                 host.world
@@ -327,6 +510,8 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
+    pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
     pub removed_owners: Vec<Id>,
     pub file_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
@@ -334,10 +519,15 @@ pub(super) struct Effects {
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The first free position of each relation the event appended to and
+    /// did not load, by the owner of its rows.
+    pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 
-pub(super) struct Child {
+/// A checked creation staged for the parent invocation's transaction.
+#[derive(PartialEq, Eq)]
+pub struct Child {
     label: u32,
     plan: ExecutablePlan,
     instance: Instance,
@@ -345,6 +535,25 @@ pub(super) struct Child {
 }
 
 impl Effects {
+    /// Append hints belong only to the selective loader. Every committed
+    /// change, including edits outside the row overlay, must agree.
+    pub(super) fn same_changes(&self, other: &Self) -> bool {
+        let destination = |effects: &Self| {
+            effects
+                .destination
+                .as_ref()
+                .map(|(id, plan)| (*id, plan.hash))
+        };
+        self.removed_owners == other.removed_owners
+            && self.file_labels == other.file_labels
+            && self.session_columns == other.session_columns
+            && self.child == other.child
+            && self.edits == other.edits
+            && self.patterns == other.patterns
+            && self.flags == other.flags
+            && destination(self) == destination(other)
+    }
+
     pub(super) fn commit(
         &self,
         writer: &Writer<'_>,
@@ -352,7 +561,8 @@ impl Effects {
         actor: PrincipalId,
         delegate: Option<PrincipalId>,
     ) -> binding::Result<()> {
-        if self.flags.is_empty()
+        if self.external.is_empty()
+            && self.flags.is_empty()
             && self.removed_owners.is_empty()
             && self.child.is_none()
             && self.patterns.is_empty()
@@ -362,6 +572,9 @@ impl Effects {
         let Some(batch) = writer.applied_batch(ingress, actor)? else {
             return Ok(());
         };
+        for &target in self.external.values() {
+            writer.bind_external_instance(target)?;
+        }
         for &owner in &self.removed_owners {
             writer.remove_owned(owner)?;
         }
@@ -377,21 +590,7 @@ impl Effects {
             writer.handle_state(key, *owner, value, |_, _| Ok(value.clone()))?;
         }
         if let Some(child) = &self.child {
-            writer.install_child(&child.plan)?;
-            writer.create_linked(child.instance, &child.bindings)?;
-            if child.label != 0 {
-                writer.label_instance(child.instance.id, child.label)?;
-            }
-            writer.record_admin(
-                batch,
-                actor,
-                AdminChange::Instantiate {
-                    id: *child.instance.id.as_bytes(),
-                    lineage: child.instance.lineage.0,
-                    root: false,
-                    delegate,
-                },
-            )?;
+            child.install(writer, batch, actor, delegate)?;
         }
         Ok(())
     }
@@ -408,25 +607,12 @@ pub(super) fn child(
     labels: &LabelDictionary,
     classes: &LabelStore,
 ) -> HostResult<Child> {
-    let Change::CreateInstance { target, instance } = &entry.change else {
-        return Err("Missing creation".into());
-    };
-    let (
-        Value::Reference(Reference::Pattern { use_id, bindings }),
-        Value::Reference(Reference::Handle(id)),
-    ) = (&*target.value, &*instance.value)
-    else {
-        return Err("Invalid creation".into());
-    };
-    if [&entry.label, &target.label, &instance.label]
-        .iter()
-        .any(|l| **l != labels.public())
-    {
-        return Err("Protected creation requires a labeled instance".into());
-    }
     let source = Program::load(live, installed).ok_or("Missing source")?;
+    let commonfabric_core_exec::runtime::Destination::Instance(site) = entry.destination else {
+        return Err("Missing creation site".into());
+    };
     let d = source.declaration();
-    let SubPlanTarget::Plan { hash } = d.plan.sub_plans.get(use_id).ok_or("Missing site")?.target
+    let SubPlanTarget::Plan { hash } = d.plan.sub_plans.get(&site).ok_or("Missing site")?.target
     else {
         return Err("Dynamic target".into());
     };
@@ -453,69 +639,148 @@ pub(super) fn child(
         lock: &source.lock,
         name,
     };
-    let mut values = BTreeMap::new();
-    for (&input, (row, field)) in &world.inputs {
-        if !matches!(
-            d.plan.types[d.plan.inputs[&input].ty.0 as usize],
-            TypeDef::Reference {
-                kind: RefKind::Writable { .. } | RefKind::Collection { .. }
-            }
-        ) && let Some(v) = world.rows.get(row).and_then(|r| r.fields.get(field))
-        {
-            values.insert(input, v.clone());
-        }
-    }
-    let state =
-        crate::exec_core::composition::State::new(&d, Id::from_bytes(parent), values, labels)?;
-    state.instantiate(&d, &provider, entry, labels)?;
-    let mut inputs = BTreeMap::new();
-    for (&input, v) in bindings {
-        let ty = provider.plan.inputs[&input].ty;
-        let label = classes
-            .find_class(labels.resolve(&v.label)?)
-            .ok_or("Unknown child label")?;
-        let source = match provider.plan.types[ty.0 as usize] {
-            TypeDef::Reference {
-                kind: RefKind::Collection { row_type },
-            } if label == 0 => Source::Instance(InstanceSource {
-                instance: parent,
-                consumer: hash.0,
-                provider: installed.hash.0,
-                interface: row_type.0,
-                input: input.0,
-                label,
-            }),
-            TypeDef::Reference { .. } => return Err("Unresolved binding".into()),
-            _ => Source::Value(Labeled {
-                value: client::encode_field(&provider.plan, ty, v)
-                    .map_err(|_| "Invalid child argument")?,
-                label,
-            }),
-        };
-        inputs.insert(
-            input,
-            Binding {
-                source,
-                fields: Default::default(),
-                allow_skip: false,
-            },
-        );
-    }
-    Ok(Child {
-        label: 0,
-        instance: Instance {
-            id: *id,
-            owner: None,
-            lineage: provider.plan.header.lineage,
-            plan: hash,
-        },
-        plan: provider.plan.executable().clone(),
-        bindings: inputs,
-    })
+    Child::linked(&d, &provider, parent, entry, world, labels, classes).map(|(child, _)| child)
 }
 
 impl Child {
-    pub(super) fn prepare(&self, store: &mut Store, actor: PrincipalId) -> binding::Result<()> {
+    /// Checks a static creation and builds its durable bindings and initial state.
+    pub fn linked(
+        caller: &Declaration,
+        provider: &Declaration,
+        parent: [u8; 32],
+        entry: &Staged,
+        world: &World,
+        labels: &LabelDictionary,
+        classes: &LabelStore,
+    ) -> HostResult<(Self, crate::exec_core::composition::State)> {
+        if !entry.bound_verbs.is_empty() {
+            return Err("Creation requires captured endpoints".into());
+        }
+        let hash = provider.plan.hash();
+        let Change::CreateInstance { target, instance } = &entry.change else {
+            return Err("Missing creation".into());
+        };
+        let (
+            Value::Reference(Reference::Pattern { bindings, .. }),
+            Value::Reference(Reference::Handle(id)),
+        ) = (&*target.value, &*instance.value)
+        else {
+            return Err("Invalid creation".into());
+        };
+        if [&entry.label, &target.label, &instance.label]
+            .iter()
+            .any(|l| **l != labels.public())
+        {
+            return Err("Protected creation requires a labeled instance".into());
+        }
+        let mut values = BTreeMap::new();
+        for (&input, (row, field)) in &world.inputs {
+            if !matches!(
+                caller.plan.types[caller.plan.inputs[&input].ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Writable { .. } | RefKind::Collection { .. }
+                }
+            ) && let Some(v) = world.rows.get(row).and_then(|r| r.fields.get(field))
+            {
+                values.insert(input, v.clone());
+            }
+        }
+        let state = crate::exec_core::composition::State::new(
+            caller,
+            Id::from_bytes(parent),
+            values,
+            labels,
+        )?;
+        let child = state.instantiate(caller, provider, entry, labels)?;
+        let mut inputs = BTreeMap::new();
+        for (&input, v) in bindings {
+            let ty = provider.plan.inputs[&input].ty;
+            let label = classes
+                .find_class(labels.resolve(&v.label)?)
+                .ok_or("Unknown child label")?;
+            let source = match provider.plan.types[ty.0 as usize] {
+                TypeDef::Reference {
+                    kind: RefKind::Collection { row_type },
+                } if label == 0 => Source::Instance(InstanceSource {
+                    instance: parent,
+                    consumer: hash.0,
+                    provider: caller.plan.hash().0,
+                    interface: row_type.0,
+                    input: input.0,
+                    label,
+                }),
+                TypeDef::Reference { .. } => return Err("Unresolved binding".into()),
+                _ => Source::Value(Labeled {
+                    value: client::encode_field(&provider.plan, ty, v)
+                        .map_err(|_| "Invalid child argument")?,
+                    label,
+                }),
+            };
+            inputs.insert(
+                input,
+                Binding {
+                    source,
+                    fields: Default::default(),
+                    allow_skip: false,
+                },
+            );
+        }
+        Ok((
+            Child {
+                label: 0,
+                instance: Instance {
+                    id: *id,
+                    owner: None,
+                    lineage: provider.plan.header.lineage,
+                    plan: hash,
+                },
+                plan: provider.plan.executable().clone(),
+                bindings: inputs,
+            },
+            child,
+        ))
+    }
+
+    /// Records a local creation only if the sequencer applied its parent event.
+    pub fn commit(
+        &self,
+        writer: &Writer<'_>,
+        ingress: u64,
+        actor: PrincipalId,
+    ) -> binding::Result<()> {
+        if let Some(batch) = writer.applied_batch(ingress, actor)? {
+            self.install(writer, batch, actor, None)?;
+        }
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        writer: &Writer<'_>,
+        batch: u64,
+        actor: PrincipalId,
+        delegate: Option<PrincipalId>,
+    ) -> binding::Result<()> {
+        writer.install_child(&self.plan)?;
+        writer.create_linked(self.instance, &self.bindings)?;
+        if self.label != 0 {
+            writer.label_instance(self.instance.id, self.label)?;
+        }
+        writer.record_admin(
+            batch,
+            actor,
+            AdminChange::Instantiate {
+                id: *self.instance.id.as_bytes(),
+                lineage: self.instance.lineage.0,
+                root: false,
+                delegate,
+            },
+        )?;
+        Ok(())
+    }
+
+    /// Registers the child’s input labels before the sequencer opens its transaction.
+    pub fn prepare(&self, store: &mut Store, actor: PrincipalId) -> binding::Result<()> {
         let mut inputs = inputs::Inputs::default();
         inputs.bindings = self.bindings.clone();
         inputs
@@ -666,4 +931,298 @@ pub(super) fn capture(
         instance: captured.instance,
         bindings: captured.inputs,
     })
+}
+
+#[tokio::test]
+async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
+    use commonfabric_core_abi::space::{CreateResult, Genesis};
+    use commonfabric_core_identity::SigningKey;
+    let root = tempfile::tempdir().unwrap();
+    let directory = crate::directory::Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let create = |seed| {
+        let key = SigningKey::from_seed(&[seed; 32]);
+        let id = key.did().digest();
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: None,
+            created_at_ms: 0,
+            signature: vec![],
+        };
+        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        assert!(matches!(
+            directory.create(PrincipalId(id), &genesis).unwrap(),
+            CreateResult::Created { .. }
+        ));
+        id
+    };
+    let target = create(1);
+    let provider = create(2);
+    let mut turn = directory.shared.turn(target).await;
+    let held = directory.shared.turn(provider).await;
+    let live = turn.slot.live.as_mut().unwrap();
+    live.application.directory = Arc::downgrade(&directory.shared);
+    assert!(live.source(provider).is_none());
+    assert!(live.application.busy_sources.borrow().contains(&provider));
+    assert!(
+        live.application
+            .remote_dependencies
+            .borrow()
+            .contains(&provider)
+    );
+    drop(held);
+    assert_eq!(live.source(provider).unwrap().core.space_id(), provider);
+    assert!(directory.shared.available(provider).is_none());
+    live.application.sources.get_mut().clear();
+    assert!(directory.shared.available(provider).is_some());
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[expect(
+    clippy::duplicate_mod,
+    reason = "The socket helpers require a sibling fixture and exec_core keeps its copy private"
+)]
+#[path = "../../../../tests/browser/fixture.rs"]
+mod fixture;
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../../../tests/support/socket.rs"]
+mod socket;
+
+#[tokio::test]
+async fn contended_subscribe_and_window_return_busy() -> HostResult<()> {
+    use crate::{
+        auth::Auth,
+        compile::{CompileConfig, CompileMode},
+        directory::Directory,
+        protocol::{
+            ClientMessage, ReadOptions, Refusal, ServerMessage, SubscribeMessage, ViewWindow,
+            WindowMessage,
+        },
+    };
+    use commonfabric_core_abi::session::ClientKind;
+    use commonfabric_core_client::{
+        Address, Client, Condition, Credentials, Entity, Journal, Save, SourceBundle, at,
+        parse_lenient, space,
+    };
+    use futures_util::SinkExt;
+    use serde_json::json;
+    use socket::key;
+    use tokio_tungstenite::tungstenite::Message;
+
+    async fn install(client: &mut Client, n: u8, text: &str) -> HostResult<Address> {
+        let created = client.create(false, None, [n; 32]).await?;
+        let base = parse_lenient(created["space_instance"].as_str().unwrap(), None)?;
+        let save = Save {
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), text.into())].into(),
+                lock: None,
+            },
+            condition: Condition::First,
+            check: false,
+            update_lock: false,
+            edits: vec![],
+            event_id: [n + 1; 32],
+        };
+        let saved = client.send_save(&base, save).await?;
+        assert_eq!(saved["status"], "committed", "{saved}");
+        let verb = at(&base, Entity::SpaceInstance, vec!["instantiate".into()])?;
+        let args = json!({"lineage":saved["lineage"], "bindings":{}, "root":false});
+        let app = client
+            .call(&verb, args, [n + 2; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(app["status"], "committed", "{app}");
+        Ok(parse_lenient(app["instance"].as_str().unwrap(), None)?)
+    }
+
+    let root = tempfile::tempdir()?;
+    let directory = Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )?;
+    let shared = directory.shared.clone();
+    let public = tempfile::tempdir()?;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("ws://{}", listener.local_addr()?);
+    let stop = tokio_util::sync::CancellationToken::new();
+    let server = tokio::spawn(crate::http::serve(
+        listener,
+        public.path().into(),
+        Auth::new(key(99), Default::default())?,
+        directory,
+        CompileConfig {
+            mode: CompileMode::InProcess,
+            ..Default::default()
+        },
+        stop.clone().cancelled_owned(),
+    ));
+    let mut client = Client::connect(
+        &endpoint,
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(root.path().join("journal")),
+        None,
+    )
+    .await?;
+    let note = install(
+        &mut client,
+        10,
+        include_str!("../../../../../../patterns/system/loom/note.tsx"),
+    )
+    .await?;
+    let book = install(
+        &mut client,
+        20,
+        r#"
+import {pattern, handler, isUnavailable, type PatternState, type InstanceRef,
+    type Default} from "@commonfabric/pattern-language";
+type Entry = {piece:InstanceRef<{title:string}>};
+type State = {entries:Default<Entry[], []>};
+const append = handler<Entry, State>(({piece},s)=>{s.entries.push({piece});});
+export const Book = pattern((s:PatternState<State>)=>({
+    append:append(s),
+    headings:s.entries.map(row=>row.piece.title),
+    available:s.entries.map(row=>isUnavailable(row.piece.title) ? "unavailable" : row.piece.title)
+}));
+"#,
+    )
+    .await?;
+    let append = parse_lenient(&format!("{book}/append"), None)?;
+    let args = json!({"piece":note.to_string()});
+    let reply = client
+        .call(&append, args, [30; 32], &mut |_| Ok(false))
+        .await?;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let description = client.describe_labeled(&book).await?;
+    let view = |name| {
+        description
+            .exports
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .id
+    };
+    let Some(Entity::Row(instance)) = book.entity() else {
+        panic!()
+    };
+    let mut socket = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+        .await
+        .0;
+    let subscribe = |name, once, sub_id| {
+        SubscribeMessage {
+            sub_id,
+            request_id: 41,
+            space: space(&book).unwrap().to_vec(),
+            instance: instance.to_vec(),
+            view: view(name),
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        }
+        .encode_read(&ReadOptions {
+            once,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let window = ClientMessage::Window(WindowMessage {
+        sub_id: 1,
+        request_id: 42,
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+    })
+    .encode()?;
+    async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> ServerMessage {
+        socket.send(Message::Binary(bytes.into())).await.unwrap();
+        socket::receive(socket).await
+    }
+
+    let busy = |reply, sub_id, request_id| {
+        let ServerMessage::Refusal(m) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!((m.sub_id, m.request_id), (sub_id, request_id));
+        assert_eq!(
+            m.reason,
+            Refusal::Busy {
+                retry_after_ms: crate::queue::Limits::default().retry_after_ms,
+            }
+        );
+    };
+    let held = shared.turn(space(&note)?).await;
+    busy(
+        exchange(&mut socket, subscribe("available", true, 2)).await,
+        2,
+        41,
+    );
+    busy(
+        exchange(&mut socket, subscribe("headings", false, 1)).await,
+        1,
+        41,
+    );
+    {
+        let turn = shared.turn(space(&book)?).await;
+        let live = turn.slot.live.as_ref().unwrap();
+        assert!(live.application.busy_sources.borrow().is_empty());
+    }
+
+    // A live fallback receives a replacement as soon as the provider is free.
+    let baseline = exchange(&mut socket, subscribe("available", false, 3)).await;
+    drop(held);
+    assert!(matches!(baseline, ServerMessage::First(m) if m.sub_id == 3));
+    let ServerMessage::Frame(refresh) = socket::receive(&mut socket).await else {
+        panic!("Missing provider refresh")
+    };
+    assert_eq!(refresh.deltas[0].sub_id, 3);
+
+    let retry = exchange(&mut socket, subscribe("available", true, 2)).await;
+    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 2));
+    let retry = exchange(&mut socket, subscribe("headings", false, 1)).await;
+    assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
+
+    let held = shared.turn(space(&note)?).await;
+    busy(exchange(&mut socket, window.clone()).await, 1, 42);
+    drop(held);
+    let retry = loop {
+        match exchange(&mut socket, window.clone()).await {
+            ServerMessage::Frame(frame)
+                if frame.deltas.iter().any(|d| d.request_id == Some(42)) =>
+            {
+                break frame;
+            }
+            ServerMessage::Frame(_) => continue,
+            ServerMessage::Refusal(m) if matches!(m.reason, Refusal::Busy { .. }) => {
+                tokio::task::yield_now().await;
+            }
+            other => panic!("Window retry failed: {other:?}"),
+        }
+    };
+    assert_eq!(retry.deltas[0].request_id, Some(42));
+    stop.cancel();
+    server.await??;
+    Ok(())
 }

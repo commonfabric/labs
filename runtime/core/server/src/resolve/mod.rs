@@ -140,7 +140,32 @@ impl Resolver<'_> {
                 };
                 (kind, vec![current])
             }
-            (Target::Row(..), []) => (Kind::Row, vec![]),
+            (Target::Row(key, row, _), []) => {
+                // A configured installation stores the writer in owner.
+                // Only a visible instance may be returned as a mount target.
+                let owner = if row.partition == 0 {
+                    store
+                        .read(|s| s.instance(Id::from_bytes(row.owner)))?
+                        .filter(|i| i.lineage == key.lineage)
+                        .map(|i| *i.id.as_bytes())
+                } else if row.owner == self.actor.0 {
+                    None
+                } else {
+                    self.user_instance(store, *key, row.owner)?
+                };
+                let instance = match owner {
+                    Some(id) => Some(id),
+                    None => crate::exec_core::install::configured(store, key.lineage)?
+                        .map(|i| *i.id.as_bytes()),
+                };
+                match instance {
+                    Some(instance) if self.active_owner(store, instance)? => {
+                        (Kind::OwnedRow { instance }, vec![])
+                    }
+                    Some(_) => return Ok(None),
+                    None => (Kind::Row, vec![]),
+                }
+            }
             (Target::Row(key, row, hash), _) => {
                 let declarations = Declarations::load(store, *hash)?;
                 let Some((path, names)) = declarations.fields(key.relation, row, tokens) else {
@@ -227,21 +252,28 @@ impl Resolver<'_> {
         key: RelationKey,
         owner: Identifier,
     ) -> HostResult<bool> {
+        Ok(owner == self.actor.0 || self.user_instance(store, key, owner)?.is_some())
+    }
+
+    fn user_instance(
+        &self,
+        store: &Store,
+        key: RelationKey,
+        owner: Identifier,
+    ) -> HostResult<Option<Identifier>> {
         use commonfabric_core_ir::bundle::content_hash;
         use commonfabric_core_store::space::AdminChange;
-        if owner == self.actor.0 {
-            return Ok(true);
-        }
         let matches = |instance| content_hash(&[instance, self.actor.0].concat()) == owner;
-        let mut active = matches(*store.configured_instance(key.lineage)?.as_bytes());
+        let configured = *store.configured_instance(key.lineage)?.as_bytes();
+        let mut active = matches(configured).then_some(configured);
         for (_, _, change) in store.admin_changes(0)? {
             match change {
                 AdminChange::Instantiate { id, lineage, .. }
                     if lineage == key.lineage.0 && matches(id) =>
                 {
-                    active = true
+                    active = Some(id)
                 }
-                AdminChange::Remove(id) if matches(id) => active = false,
+                AdminChange::Remove(id) if matches(id) => active = None,
                 _ => {}
             }
         }

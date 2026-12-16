@@ -97,10 +97,26 @@ impl RemoteRow {
 }
 
 fn resolve(labels: &LabelDictionary, handle: &TimedLabel) -> Outcome<Evidence> {
-    labels
-        .resolve(handle)
-        .map(|label| Arc::new(label.clone()))
-        .map_err(|_| Failure::Refusal)
+    use commonfabric_core_kernel::{IntegrityAtom, Label};
+    let label = labels.resolve(handle).map_err(|_| Failure::Refusal)?;
+    // Only the originating deployment can attest a direct control copy.
+    let local = |atom: &IntegrityAtom| {
+        matches!(atom,
+        IntegrityAtom::ExternalIngest(commonfabric_core_kernel::ExternalIngest::Channel { channel, .. })
+            if channel == crate::runtime::DIRECT_EVENT)
+    };
+    if label.integrity().iter().any(local) {
+        let mut integrity = label.integrity().to_vec();
+        integrity.retain(|atom| !local(atom));
+        let plain = Label {
+            confidentiality: label.confidentiality().to_vec(),
+            integrity,
+        };
+        return FactoredLabel::new(plain, label.exchange_units().to_vec())
+            .map(Arc::new)
+            .map_err(|_| Failure::Refusal);
+    }
+    Ok(Arc::new(label.clone()))
 }
 
 impl RemoteField {

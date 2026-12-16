@@ -64,6 +64,7 @@ do it either, because no stored plan writes the member relation
   | Uses | How many principals may redeem it. One when it has an addressee |
   | Expires | A time, within the lifetime the deployment's configuration allows |
   | Note | Text the issuer wrote for the person invited, of at most 500 characters |
+  | Space name, inviter name | Optional claims the issuer writes, each at most 200 Unicode scalar values in UTF-8 |
   | Issuer | The owner that issued it |
 
 - **SHARE-4.** An _addressed_ invitation names its addressee and is
@@ -76,7 +77,8 @@ do it either, because no stored plan writes the member relation
   invitation. It is admitted from an owner, as a reviewed action
   ([SPACE-18](21-spaces-and-membership.md#the-space-instance)): its
   evidence is of a gesture on a surface that showed the role, the
-  addressee or that there is none, the uses, the expiry, and that whoever
+  addressee or that there is none, the uses, the expiry, any supplied
+  space and inviter names, and that whoever
   redeems it will read what the space's members can read.
 - **SHARE-6.** The secret of an open invitation is at least 16 random bytes
   that the issuing client makes. The space stores the secret digest and
@@ -129,7 +131,9 @@ do it either, because no stored plan writes the member relation
   ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)).
 - **SHARE-11.** The view `invitation` returns, for an invitation that
   holds and that the caller could redeem, its note, its role, its expiry,
-  its issuer, and the space's root lineage. It consumes nothing and
+  its issuer, and the space's root lineage. It shows any space and inviter
+  names supplied at issue as claims beside the issuer's principal. It
+  reads neither name from space rows or profiles. It consumes nothing and
   records nothing. Reads of it are counted against the principal's rate
   limit for the server, and not per space.
 - **SHARE-12.** The space instance's view `invitations` returns every
@@ -151,6 +155,8 @@ struct Invitation {
     uses: u32,
     expires: u64,
     note: Text,
+    space_name: Option<Text>,
+    inviter_name: Option<Text>,
     issuer: PrincipalId,
 }
 
@@ -192,6 +198,16 @@ mail.
   configuration sets apart from the members' ([SERVER-24](11-server-host.md)).
   When the share is full, such an event gets `busy`, and a member's event
   is not delayed by it.
+- **SHARE-25.** The deployment bounds the live rows created by events whose
+  acting principal held only the `sender` role at commit. Both row count
+  and encoded bytes have a limit per space and a limit per principal
+  ([SERVER-24](11-server-host.md)). An update charges the current size to
+  the original sender, even after a role change. Removal releases the row
+  and its bytes from both totals. Parking, restart, undo and recovery keep
+  the attribution of the rows that are live after the operation.
+  At commit, a sender event that would exceed any limit gets `budget` and
+  none of its changes take effect. These limits never refuse events from
+  readers, writers or owners, including calls to verbs that admit senders.
 - **SHARE-22.** A pattern declares that a verb admits senders by wrapping
   the event type of the verb's handler in `AdmitsSender`, as the example
   below shows. `AdmitsSender` is declared beside the policy types and is not
@@ -347,7 +363,7 @@ from, and what the engine does not hold for it.
 | An invitation outlives its issuer's ownership | SHARE-7 | T-SHARE-6 | E-073 |
 | An agent issues an invitation, or redeems one for the person it acts for | SHARE-5, SHARE-9 | T-SHARE-7 | E-064 |
 | A space that accepts messages from strangers lets every stranger read and change the others' messages | SHARE-14, SHARE-15 | T-SHARE-9 | E-075 |
-| A stranger writes a row the space's owner cannot read or remove, or fills the queue | SHARE-16, SHARE-17 | T-SHARE-10 | E-075 |
+| A stranger writes a row the space's owner cannot read or remove, or fills the queue or storage | SHARE-16, SHARE-17, SHARE-25 | T-SHARE-10 | E-075 |
 | The steps after a redemption run in one client, and a second device or a restart leaves a member with no entry in their list of spaces | SHARE-18, SHARE-19 | T-SHARE-11 | E-074, E-076 |
 | The server holds a product's state outside any space, with no owner and no label | SHARE-2 | T-SHARE-12 | E-078 |
 
@@ -418,6 +434,11 @@ from, and what the engine does not hold for it.
   that no owner may read is refused at commit. Senders fill their share
   of the queue: the next sender's event gets `busy`, and a member's event
   sent at that moment commits within the member's ordinary bound.
+  For rows and bytes separately, one sender reaches its own limit and
+  another reaches the space limit. The next write in each case gets
+  `budget` with no partial change. The limits still hold after a restart.
+  A member can write throughout. An owner removes the first sender's rows
+  and both senders can write again. Restoring the rows restores their charges.
 - **T-SHARE-11. A protocol repeats.** The shipped join protocol is cut after
   the redemption and before the row in the home space that records the
   space. A second client of the same principal, with no state from the
@@ -496,7 +517,7 @@ no invitation and no capability that admits a write without a read.
 | --- | --- | --- |
 | An addressed invitation | SHARE-3, SHARE-9: a grant of membership to a named principal, used once, consumed in the redeeming transaction | The owner's `grant` plus the invitee's acceptance as two consents |
 | An open invitation | SHARE-4: a secret binds the first principals that present it. Off unless `invitation_by_secret` is set | None: every invitation names a principal |
-| What a preview shows | SHARE-11: the issuer's note, the role, the expiry, the issuer, and the root lineage | The note only |
+| What a preview shows | SHARE-11: the issuer's note and optional name claims, the role, the expiry, the issuer, and the root lineage | The note only |
 | Redemption as the invitee's consent | SHARE-9 takes the event as the invitee's act and needs no gesture | A reviewed action |
 | Sending without reading | SHARE-14 to SHARE-16: the `sender` role. Off unless `sender_role` is set | The sender writes to its own space and a trusted service stages a reference in the receiver's |
 | The label a sender's row may carry | SHARE-16: one an owner may read | A maximum label declared by the receiving relation |

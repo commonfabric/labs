@@ -298,6 +298,7 @@ impl<'a> Lower<'a, '_> {
                     "Default"
                         | "PerSpace"
                         | "PerSession"
+                        | "Presence"
                         | "PerUser"
                         | "Confidential"
                         | "RequiresMemberIntegrity"
@@ -497,6 +498,12 @@ impl<'a> Lower<'a, '_> {
                 2 => f.bind(&p.pattern, Binding::Context)?,
                 _ => return Err(f.fail("unsupported handler context")),
             }
+        }
+        if let Some(Expression::CallExpression(call)) =
+            body.returned().map(Expression::get_inner_expression)
+            && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="open")
+        {
+            self.plan.interface.opened_handlers.insert(id);
         }
         let result = match self.body(&mut f, body)? {
             Some(value) => value.ty,
@@ -707,15 +714,15 @@ impl<'a> Lower<'a, '_> {
         LabelExpr::Join { terms }
     }
 
-    pub(super) fn sink(
-        &mut self,
+    pub(super) fn write_flow(
+        &self,
         f: &Frame,
         span: Span,
         name: &str,
         value: Trace,
         policies: &RelationPolicies,
         def: Option<&FieldDef>,
-    ) -> &mut Sink {
+    ) -> Sink {
         let site = f.site();
         let ceiling = [
             policies.declared_floor,
@@ -727,6 +734,29 @@ impl<'a> Lower<'a, '_> {
         .into_iter()
         .flatten()
         .collect();
+        Sink {
+            write: true,
+            destination: Trace::new(),
+            site,
+            at: self.graph.error(&f.file, span, "D18", "unknown policy"),
+            name: format!("write to {name}"),
+            value,
+            branch: f.branch.clone(),
+            ceiling,
+            dynamic: policies.authorized_writers.is_some(),
+        }
+    }
+
+    pub(super) fn sink(
+        &mut self,
+        f: &Frame,
+        span: Span,
+        name: &str,
+        value: Trace,
+        policies: &RelationPolicies,
+        def: Option<&FieldDef>,
+    ) -> &mut Sink {
+        let site = f.site();
         self.plan.labels.insert(
             LabelTarget::SinkValue { site: site.clone() },
             self.read_label(&value),
@@ -739,17 +769,8 @@ impl<'a> Lower<'a, '_> {
             LabelTarget::SinkDestination { site: site.clone() },
             LabelExpr::Dynamic,
         );
-        self.sinks.push(Sink {
-            write: true,
-            destination: Trace::new(),
-            site: site.clone(),
-            at: self.graph.error(&f.file, span, "D18", "unknown policy"),
-            name: format!("write to {name}"),
-            value,
-            branch: f.branch.clone(),
-            ceiling,
-            dynamic: policies.authorized_writers.is_some(),
-        });
+        self.sinks
+            .push(self.write_flow(f, span, name, value, policies, def));
         self.sinks.last_mut().unwrap()
     }
 
@@ -773,7 +794,13 @@ impl<'a> Lower<'a, '_> {
         self.write(f, name, span, value)
     }
 
-    fn write(&mut self, f: &mut Frame, name: &str, span: Span, value: Value) -> Result<()> {
+    pub(super) fn write(
+        &mut self,
+        f: &mut Frame,
+        name: &str,
+        span: Span,
+        value: Value,
+    ) -> Result<()> {
         let reference = f
             .slots
             .get(name)
@@ -1065,6 +1092,38 @@ impl<'a> Lower<'a, '_> {
                 };
                 self.binary(f, left, b.operator.as_str(), right)
             }
+            Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Author(n) if n=="open") =>
+            {
+                let v = self.expr(
+                    f,
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| f.fail("expected a reference"))?,
+                )?;
+                let v = self.present(f, v)?;
+                if self.member_records.contains(&v.ty) {
+                    Ok(self.instance(f, v)?.0)
+                } else {
+                    Ok(v)
+                }
+            }
+            Expression::ComputedMemberExpression(m)
+                if self.graph.author(&f.file, m.expression.span(), "TITLE") =>
+            {
+                if let Expression::Identifier(id) = m.object.get_inner_expression()
+                    && let Some(Expression::CallExpression(call)) = self
+                        .graph
+                        .symbol(&f.file, id)
+                        .and_then(|k| self.graph.initializer(&k))
+                    && self
+                        .applications
+                        .contains_key(&(f.file.clone(), call.span.start))
+                {
+                    return self.library_call(f, call, true);
+                }
+                let v = self.expr(f, &m.object)?;
+                self.member(f, v, "[TITLE]", s)
+            }
             Expression::ComputedMemberExpression(m) if matches!(m.expression.get_inner_expression(),Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")) =>
             {
                 let instance = self.expr(f, &m.object)?;
@@ -1173,7 +1232,7 @@ impl<'a> Lower<'a, '_> {
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
             {
-                self.library_call(f, c)
+                self.library_call(f, c, false)
             }
             Expression::CallExpression(c) => {
                 if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="anchorsOf") {
@@ -2071,12 +2130,11 @@ impl<'a> Lower<'a, '_> {
                         && let Expression::CallExpression(c) = e
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
                         && (self.sites.contains_key(&(f.file.clone(), c.span.start))
-                            || output
-                                .fields()
-                                .is_some_and(|fields| fields.contains_key("[UI]"))
-                                && self
-                                    .applications
-                                    .contains_key(&(f.file.clone(), c.span.start)))
+                            || output.fields().is_some_and(|fields| {
+                                fields.contains_key("[UI]") || fields.contains_key("[TITLE]")
+                            }) && self
+                                .applications
+                                .contains_key(&(f.file.clone(), c.span.start)))
                     {
                         continue;
                     }

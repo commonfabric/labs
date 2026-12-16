@@ -91,8 +91,9 @@ fn completion_slots() {
                 | "uses" | "expires" | "input" => {}
                 // User text, structured input and mixed forms such as path-or-DID.
                 "creator_key" | "listen" | "dev_origin" | "scope" | "grant_scope" | "rename"
-                | "retire" | "projection" | "parameters" | "note" | "reason"
-                | "replacement_map" | "args" | "bindings" | "value" | "root" => {}
+                | "retire" | "projection" | "parameters" | "note" | "space_name"
+                | "inviter_name" | "reason" | "replacement_map" | "args" | "bindings" | "value"
+                | "root" => {}
                 key => undecided.push(format!("{path} {key}")),
             }
         }

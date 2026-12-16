@@ -63,6 +63,8 @@ struct Config {
     #[serde(default)]
     dev_origins: Vec<String>,
     #[serde(default)]
+    host_origins: Vec<String>,
+    #[serde(default)]
     compile: CompileConfig,
     #[serde(default)]
     features: Features,
@@ -82,6 +84,24 @@ fn json_setting<T: DeserializeOwned>(name: &str) -> HostResult<Option<T>> {
         .transpose()
 }
 
+/// Resolves the deployment's directory thread budget. A small installation
+/// can pin fewer workers than the default floor.
+pub fn directory_workers() -> HostResult<usize> {
+    worker_count(
+        std::thread::available_parallelism().ok().map(usize::from),
+        json_setting("DIRECTORY_WORKERS")?,
+    )
+}
+
+fn worker_count(parallelism: Option<usize>, configured: Option<usize>) -> HostResult<usize> {
+    const MAX: usize = 32;
+    match configured {
+        Some(count @ 1..=MAX) => Ok(count),
+        Some(_) => Err(format!("CF_DIRECTORY_WORKERS must be between 1 and {MAX}").into()),
+        None => Ok(parallelism.unwrap_or(8).clamp(8, MAX)),
+    }
+}
+
 impl Config {
     /// Reapplies the same feature overrides on SIGHUP.
     fn read(path: &Path) -> HostResult<Self> {
@@ -98,6 +118,7 @@ impl Config {
         override_json!("REQUIRES", config.features.requires);
         config.features.validate()?;
         override_json!("DEV_ORIGINS", config.dev_origins);
+        override_json!("HOST_ORIGINS", config.host_origins);
         if env::var_os("CF_CREATION_FILE").is_some() {
             config.creation = None;
         }
@@ -215,7 +236,9 @@ pub async fn serve(
     if !config.dev_origins.is_empty() && !listen.ip().is_loopback() {
         return Err("Development origins require a loopback listener".into());
     }
-    let auth = auth.with_dev_origins(config.dev_origins)?;
+    let mut auth = auth
+        .with_dev_origins(config.dev_origins)?
+        .with_host_origins(config.host_origins)?;
     if let Some(mode) = options.compile_mode {
         config.compile.mode = mode;
     }
@@ -238,7 +261,20 @@ pub async fn serve(
     };
     let shutdown = shutdown_signal()?;
     let reload = reload_features(path, auth.sessions())?;
-    let directory = tokio::task::spawn_blocking(move || Directory::open(&spaces, policy)).await??;
+    let signer = auth.deployment.key.clone();
+    let directory = tokio::task::spawn_blocking(move || {
+        // Reserve the deployment's own space without consuming a creator grant.
+        let limit = policy
+            .creators
+            .entry(signer.did().to_string())
+            .or_insert(policy.default.unwrap_or_default());
+        *limit = limit.saturating_add(1);
+        let directory = Directory::open(&spaces, policy)?;
+        crate::directory::system::publish(&directory, &signer)?;
+        HostResult::Ok(directory)
+    })
+    .await??;
+    auth.deployment.system_patterns = true;
     #[cfg(feature = "embed-assets")]
     if embedded {
         http::publish_embedded(&public)?;
@@ -305,4 +341,23 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     Ok(async {
         let _ = signal::ctrl_c().await;
     })
+}
+
+#[test]
+fn directory_workers_scale_with_available_cpus_and_accept_bounded_overrides() {
+    for (cpus, expected) in [
+        (None, 8),
+        (Some(2), 8),
+        (Some(18), 18),
+        (Some(32), 32),
+        (Some(128), 32),
+    ] {
+        assert_eq!(worker_count(cpus, None).unwrap(), expected);
+    }
+    for count in [1, 4, 8, 32] {
+        assert_eq!(worker_count(Some(16), Some(count)).unwrap(), count);
+    }
+    for count in [0, 33, usize::MAX] {
+        assert!(worker_count(Some(16), Some(count)).is_err());
+    }
 }

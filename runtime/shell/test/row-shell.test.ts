@@ -20,6 +20,7 @@ import {
   verifyChain,
   verifyPrincipalSignature,
 } from "../../row-client/src/identity/mod.ts";
+import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
   consumeRowJoin,
@@ -210,6 +211,29 @@ function invitations() {
 }
 
 describe("Row shell browser", () => {
+  it("hands mail and telephone links to the device and opens web links in isolated tabs", () => {
+    const tabs: string[][] = [];
+    const device: string[] = [];
+    const browser = {
+      open: (...args: string[]) => tabs.push(args),
+      location: { assign: (url: string | URL) => device.push(String(url)) },
+    };
+    for (
+      const url of [
+        "mailto:team@example.org",
+        "TEL:+15550123",
+        "http://example.org/",
+        "https://example.org/",
+        "file:///bad",
+      ]
+    ) openExternalUrl(url, browser);
+    expect(device).toEqual(["mailto:team@example.org", "TEL:+15550123"]);
+    expect(tabs).toEqual([
+      ["http://example.org/", "_blank", "noopener,noreferrer"],
+      ["https://example.org/", "_blank", "noopener,noreferrer"],
+    ]);
+  });
+
   it("accepts navigation and returns only a confirmed, scoped delegation to a proven host key (T-IDENT-9)", async () => {
     let now = BigInt(Date.now());
     const identity = await linked(() => now);

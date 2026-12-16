@@ -62,6 +62,15 @@ const SELECT_CHANGE: &str =
 const TEXT_CHANGE: &str = "?EventHandler< { value: string; oldValue: string; name: string } >";
 const TEXT_KEYDOWN: &str = "?EventHandler<{ key: string; value: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean; name: string; }>";
 const TIMING: &str = "?\"immediate\" | \"debounce\" | \"throttle\" | \"blur\"";
+const NO_DATA_EVENT: &str = "?ControlEvent<Record<string, never>>";
+const TEXT_VARIANT: &str = concat!(
+    r#"?| "caption" | "body-compact" | "body" | "body-large" | "heading-sm" "#,
+    r#"| "heading-md" | "heading-lg""#
+);
+const TEXT_TONE: &str = concat!(
+    r#"?| "default" | "muted" | "tertiary" | "disabled" | "primary" | "success" "#,
+    r#"| "warning" | "error""#
+);
 pub fn language() -> Table {
     let mut exports = Names::new();
     for (name, kind, arities) in [
@@ -705,6 +714,55 @@ pub fn language() -> Table {
     for (name, element, attributes) in [
         ("cf-theme", "CFTheme", vec![("theme", "?theme")]),
         ("cf-screen", "CFScreen", vec![("scrollable", "?boolean")]),
+        (
+            "cf-text",
+            "CFText",
+            vec![
+                ("variant", TEXT_VARIANT),
+                ("tone", TEXT_TONE),
+                ("block", "?boolean"),
+                ("truncate", "?boolean"),
+            ],
+        ),
+        (
+            "cf-heading",
+            "CFHeading",
+            vec![("level", "?number"), ("noMargin", "?boolean")],
+        ),
+        (
+            "cf-separator",
+            "CFSeparator",
+            vec![
+                ("orientation", r#"?"horizontal" | "vertical""#),
+                ("decorative", "?boolean"),
+            ],
+        ),
+        (
+            "cf-chip",
+            "CFChip",
+            vec![
+                ("label", "?string"),
+                ("color", r#"?"neutral" | "primary" | "accent" | "danger""#),
+                ("size", r#"?"xs" | "sm" | "md" | "lg" | "xl""#),
+                ("removable", "?boolean"),
+                ("interactive", "?boolean"),
+                ("oncf-remove", NO_DATA_EVENT),
+                ("oncf-click", NO_DATA_EVENT),
+            ],
+        ),
+        (
+            "cf-list-item",
+            "CFListItem",
+            vec![
+                ("label", "?string"),
+                ("description", "?string"),
+                ("expandable", "?boolean"),
+                ("expanded", "?boolean"),
+                ("disabled", "?boolean"),
+                ("oncf-click", NO_DATA_EVENT),
+                ("oncf-expand", "?ControlEvent<{ expanded: boolean }>"),
+            ],
+        ),
         (
             "cf-card",
             "CFCard",

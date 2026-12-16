@@ -11,8 +11,8 @@ use harness_loop::TurnStart;
 use harness_loop::{ModelResponse, NativeTool, Options};
 use harness_records::{
     Boundary, CallId, Check, Class, Disposition, EnforcementMode, Event, EventBody, EventId,
-    EventKind, Label, LoopClass, LoopTool, MessageSource, Owed, PromptPart, PromptRole, RunOutcome,
-    RunStatus, SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
+    EventKind, Label, LimitName, LoopClass, LoopTool, MessageSource, Owed, PromptPart, PromptRole,
+    RunOutcome, SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
     usage::TokenCounts,
 };
 use harness_store::Store;
@@ -94,13 +94,6 @@ async fn resume(world: &mut World, session: &SessionId) -> RunOutcome {
     world.harness.drive(session).await.unwrap().outcome
 }
 
-/// Yields to the other tasks of the test until `done` holds.
-async fn until(done: impl Fn() -> bool) {
-    while !done() {
-        tokio::task::yield_now().await;
-    }
-}
-
 #[tokio::test]
 async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_resumes() {
     // The request to cancel arrives while the model answers, or while a
@@ -115,7 +108,7 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         let mut world = World::new(profile(), vec![wait]);
         // The session's opening, the turn's start, the response with its
         // attempt where a call is in flight, and the request to cancel.
-        let before: usize = if in_a_call { 4 } else { 2 };
+        let before: usize = if in_a_call { 5 } else { 2 };
         world.restart(Some(before as u64 + 1));
         world.script.push([if in_a_call {
             calls(&[("wait", json!({}))])
@@ -130,14 +123,11 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         world.harness.start(&session, start).await.unwrap();
 
         let (killed, answered) = tokio::join!(world.harness.drive(&session), async {
-            until(|| {
-                if in_a_call {
-                    !world.kit.received.lock().unwrap().is_empty()
-                } else {
-                    !world.script.seen().is_empty()
-                }
-            })
-            .await;
+            if in_a_call {
+                world.called(None).await;
+            } else {
+                world.requested().await;
+            }
             world.harness.cancel(&session).await
         });
 
@@ -164,16 +154,20 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         assert_eq!(received, usize::from(in_a_call));
         let mut expected = vec![EventKind::SessionOpened, EventKind::TurnStarted];
         if in_a_call {
-            expected.extend([EventKind::ModelAttempt, EventKind::ModelMessage]);
+            expected.extend([
+                EventKind::ModelAttempt,
+                EventKind::Usage,
+                EventKind::ModelMessage,
+            ]);
         }
         expected.push(EventKind::CancelRequested);
         if in_a_call {
-            // The call that had no outcome is closed as canceled.
+            // The call that had no outcome is recorded as interrupted.
             expected.push(EventKind::ToolCallOutcome);
             assert_eq!(
                 world.outcomes(&session)[0].record.outcome.disposition,
                 Disposition::Failed {
-                    class: Class::new("cancelled").unwrap(),
+                    class: Class::interrupted(),
                     correctable: false
                 }
             );
@@ -183,16 +177,191 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
     }
 }
 
+#[tokio::test]
+async fn agent_18_a_refused_change_does_not_hide_a_sent_read_after_restart() {
+    let mut read = tool("read", ToolEffect::Read, "");
+    read.descriptor.concurrent = true;
+    read.behavior = Behavior::Hang;
+    let mut world = World::new(profile(), vec![send(None, false), read]);
+    world
+        .script
+        .push([calls(&[("send", json!({})), ("read", json!({}))])]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "look")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Neither outcome is durable when the read starts. The first call
+    // lacks evidence and shares the read's group.
+    tokio::select! {
+        biased;
+        () = world.called(Some("read")) => {}
+        _ = world.harness.drive(&session) => panic!("the read never ends"),
+    }
+    world.harness.cancel(&session).await.unwrap();
+    assert_eq!(resume(&mut world, &session).await, RunOutcome::Cancelled);
+    let records = world.outcomes(&session);
+    assert_eq!(records.len(), 2);
+    assert!(matches!(
+        records[0].record.outcome.disposition,
+        Disposition::Refused { .. }
+    ));
+    let read = &records[1].record;
+    assert_eq!(
+        *world.kit.canceled.lock().unwrap(),
+        std::slice::from_ref(&read.call)
+    );
+    assert_eq!(
+        *world.kit.outcome_asked.lock().unwrap(),
+        std::slice::from_ref(&read.call)
+    );
+    assert!(
+        read.outcome
+            .view
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("effect is unknown")
+    );
+}
+
+#[tokio::test]
+async fn agent_18_a_cancel_sent_again_before_the_run_is_resumed_is_stored_once() {
+    // The process ended once the request was durable, so its caller has no
+    // answer and asks the next process again.
+    let mut world = World::new(profile(), vec![]);
+    world.restart(Some(3));
+    world.script.push([Reply::Hang]);
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "go")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    let (killed, answered) = tokio::join!(world.harness.drive(&session), async {
+        world.requested().await;
+        world.harness.cancel(&session).await
+    });
+    assert!(killed.is_err() && answered.is_err());
+
+    world.restart(None);
+    world.harness.restore(&session, None).await.unwrap();
+    world.harness.cancel(&session).await.unwrap();
+    let report = world.harness.drive(&session).await.unwrap();
+
+    assert_eq!(report.outcome, RunOutcome::Cancelled);
+    assert_eq!(
+        kinds(&world.events(&session)),
+        [
+            EventKind::SessionOpened,
+            EventKind::TurnStarted,
+            EventKind::CancelRequested,
+            EventKind::RunCancelled,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn agent_18_a_change_of_a_canceled_run_is_recorded_where_it_took_effect_and_never_invoked() {
+    // The change was in flight when the process was killed after the
+    // request to cancel. By the resume its provider holds its outcome, or
+    // does not, in which case it may be sent again by its descriptor.
+    for took_effect in [true, false] {
+        let place = KitTool {
+            descriptor: harness_records::ToolDescriptor {
+                repeatable_for_ms: Some(60_000),
+                ..descriptor("place", ToolEffect::Change)
+            },
+            label: Some(Label::default()),
+            behavior: Behavior::Hang,
+        };
+        let mut world = World::new(profile(), vec![place]);
+        world.script.push([calls(&[("place", json!({}))])]);
+        // The opening, the start, the response with its attempt, and the
+        // request to cancel.
+        world.restart(Some(6));
+        let session = world.open("one").await;
+        let start = TurnStart {
+            parts: vec![command("place it")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, start).await.unwrap();
+        let (killed, _) = tokio::join!(world.harness.drive(&session), async {
+            world.called(None).await;
+            world.harness.cancel(&session).await
+        });
+        assert!(killed.is_err());
+        let received = || world.kit.received.lock().unwrap().clone();
+        let before = received();
+        let told = world.kit.canceled.lock().unwrap().len();
+        if took_effect {
+            let call = before[0].1.clone();
+            let placed = outcome("placed", Some(Label::default()));
+            world.kit.outcomes.lock().unwrap().insert(call, placed);
+        }
+
+        let ended = resume(&mut world, &session).await;
+
+        assert_eq!(ended, RunOutcome::Cancelled);
+        assert_eq!(world.kit.received.lock().unwrap().len(), before.len());
+        let recorded = &world.outcomes(&session)[0].record.outcome.disposition;
+        if took_effect {
+            assert_eq!(*recorded, Disposition::Ok);
+        } else {
+            assert!(
+                matches!(recorded, Disposition::Failed { class, .. } if *class == Class::interrupted())
+            );
+        }
+        let told = world.kit.canceled.lock().unwrap().len() - told;
+        assert_eq!(told, 1);
+    }
+}
+
+#[tokio::test]
+async fn agent_10_a_run_killed_at_its_limit_on_output_is_at_it_after_a_resume() {
+    let mut profile = profile();
+    profile.limits.output_bytes = 1;
+    let mut world = World::new(profile, vec![]);
+    world.script.push([calls(&[("no_such_tool", json!({}))])]);
+    world.script.push([says("never sent")]);
+    // The opening, the start, and the response with its attempt. The input
+    // of its call and its text are above the limit.
+    world.restart(Some(5));
+
+    let session = world.open("one").await;
+    let start = TurnStart {
+        parts: vec![part(PromptRole::Context, "go")],
+        ..TurnStart::default()
+    };
+    world.harness.start(&session, start).await.unwrap();
+    assert!(world.harness.drive(&session).await.is_err());
+
+    let RunOutcome::Failed { failure } = resume(&mut world, &session).await else {
+        panic!("the run did not fail");
+    };
+    assert_eq!(failure.limit, Some(LimitName::OutputBytes));
+    assert_eq!(world.script.seen().len(), 1);
+}
+
 /// The events of the turn that no kill interrupts.
-const WHOLE: [EventKind; 10] = [
+const WHOLE: [EventKind; 12] = [
     EventKind::SessionOpened,
     EventKind::TurnStarted,
     EventKind::ModelAttempt,
+    EventKind::Usage,
     EventKind::ModelMessage,
     EventKind::Decision,
     EventKind::Decision,
     EventKind::ToolCallOutcome,
     EventKind::ModelAttempt,
+    EventKind::Usage,
     EventKind::ModelMessage,
     EventKind::RunCompleted,
 ];
@@ -209,10 +378,10 @@ async fn t_agent_12_the_turn_no_kill_interrupts_records_these_events() {
 #[tokio::test]
 async fn t_agent_12_a_kill_after_the_response_is_durable_starts_its_call_once() {
     // The writer stops at the response: no call of it has started.
-    let (mut world, session) = started(send(Some(60_000), false), Some(4)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
     let killed = world.harness.drive(&session).await;
     assert_eq!(killed.unwrap_err().class.as_str(), "store");
-    assert_eq!(kinds(&world.events(&session)), WHOLE[..4]);
+    assert_eq!(kinds(&world.events(&session)), WHOLE[..5]);
     assert!(world.kit.received.lock().unwrap().is_empty());
 
     let outcome = resume(&mut world, &session).await;
@@ -233,10 +402,10 @@ async fn t_agent_12_a_kill_after_the_response_is_durable_starts_its_call_once() 
 async fn t_agent_12_a_call_that_took_effect_before_a_kill_is_not_sent_again() {
     // The writer stops after the response: the call reaches its tool, and
     // its outcome is never durable.
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     assert_eq!(world.kit.invoked_of("send").len(), 1);
-    assert_eq!(kinds(&world.events(&session)), WHOLE[..4]);
+    assert_eq!(kinds(&world.events(&session)), WHOLE[..5]);
 
     let outcome = resume(&mut world, &session).await;
 
@@ -263,14 +432,10 @@ async fn t_agent_12_a_repeatable_call_in_flight_at_a_kill_is_sent_again_under_it
     // the run is dropped.
     tokio::select! {
         biased;
-        () = async {
-            while world.kit.received.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = world.called(None) => {}
         _ = world.harness.drive(&session) => panic!("the call never ends"),
     }
-    assert_eq!(kinds(&world.events(&session)), WHOLE[..4]);
+    assert_eq!(kinds(&world.events(&session)), WHOLE[..5]);
 
     let outcome = resume(&mut world, &session).await;
 
@@ -292,11 +457,7 @@ async fn t_agent_12_a_call_that_is_not_repeatable_is_shown_as_interrupted_and_no
     let (mut world, session) = started(send(None, true), None).await;
     tokio::select! {
         biased;
-        () = async {
-            while world.kit.received.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = world.called(None) => {}
         _ = world.harness.drive(&session) => panic!("the call never ends"),
     }
 
@@ -331,11 +492,7 @@ async fn agent_47_a_read_in_flight_at_a_kill_is_sent_again_whatever_its_descript
     let (mut world, session) = started(read, None).await;
     tokio::select! {
         biased;
-        () = async {
-            while world.kit.received.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = world.called(None) => {}
         _ = world.harness.drive(&session) => panic!("the call never ends"),
     }
     // Time passes before the process that goes on, as it does for the
@@ -429,17 +586,6 @@ async fn agent_15_a_receipt_supplied_before_a_kill_is_not_owed_again() {
     }
 }
 
-/// Yields to the other tasks of the test until the session's run awaits a
-/// pending call.
-async fn awaiting(world: &World, session: &SessionId) {
-    while !matches!(
-        world.harness.view(session).map(|view| view.status),
-        Some(RunStatus::Awaiting { .. })
-    ) {
-        tokio::task::yield_now().await;
-    }
-}
-
 /// A world whose model calls `ask`, which is pending until the kit settles
 /// it, and then stops. A turn of its session is started.
 async fn asking(halt_after_events: Option<u64>) -> (World, SessionId) {
@@ -495,7 +641,7 @@ async fn run_7_a_message_is_durable_before_the_call_that_delivered_it_returns() 
     // session when `message` returns, before the run takes any other step.
     let (world, session) = asking(None).await;
     let (report, at) = tokio::join!(world.harness.drive(&session), async {
-        awaiting(&world, &session).await;
+        world.awaiting(&session).await;
         world
             .harness
             .message(
@@ -524,7 +670,7 @@ async fn run_7_a_message_is_durable_before_the_call_that_delivered_it_returns() 
     // model what the run no kill interrupted sent.
     let (mut world, session) = asking(Some(at[0].0 + 1)).await;
     let (driven, ()) = tokio::join!(world.harness.drive(&session), async {
-        awaiting(&world, &session).await;
+        world.awaiting(&session).await;
         // The caller is not told, and the message is durable.
         world
             .harness
@@ -550,7 +696,7 @@ async fn run_7_a_message_is_durable_before_the_call_that_delivered_it_returns() 
 
 #[tokio::test]
 async fn t_agent_12_a_repeatable_call_is_not_sent_again_after_the_time_its_descriptor_states() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     // The kit's tool has forgotten the call's identifier, and the resume
     // comes after the time the descriptor states.
@@ -573,7 +719,7 @@ async fn t_agent_12_a_repeatable_call_is_not_sent_again_after_the_time_its_descr
 
 #[tokio::test]
 async fn t_agent_12_a_repeatable_call_the_provider_forgot_is_sent_again_within_its_time() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     *world.kit.forgetful.lock().unwrap() = true;
     world.clock.advance(59_000);
@@ -592,13 +738,13 @@ async fn t_agent_12_a_repeatable_call_the_provider_forgot_is_sent_again_within_i
 
 #[tokio::test]
 async fn t_agent_12_a_kill_after_an_outcome_is_durable_runs_no_call_again() {
-    for halt in [7, 8] {
+    for halt in [8, 9] {
         // At 7 the writer stops at the call's outcome. At 8 the next request
         // is sent as well, and its response is never durable.
         let (mut world, session) = started(send(Some(60_000), false), Some(halt)).await;
         world.harness.drive(&session).await.unwrap_err();
-        assert_eq!(kinds(&world.events(&session)), WHOLE[..7]);
-        assert_eq!(world.script.seen().len(), halt as usize - 6);
+        assert_eq!(kinds(&world.events(&session)), WHOLE[..8]);
+        assert_eq!(world.script.seen().len(), halt as usize - 7);
 
         let outcome = resume(&mut world, &session).await;
 
@@ -609,7 +755,7 @@ async fn t_agent_12_a_kill_after_an_outcome_is_durable_runs_no_call_again() {
         // The request after the resume holds what the one before the kill
         // held.
         let seen = world.script.seen();
-        if halt == 8 {
+        if halt == 9 {
             assert_eq!(seen[1].shown, seen[2].shown);
         }
         assert_eq!(shown_outcomes(&seen.last().unwrap().context).len(), 1);
@@ -650,7 +796,7 @@ async fn t_agent_12_a_kill_at_every_event_of_the_turn_resumes_to_the_same_log() 
 async fn t_agent_12_a_terminal_state_that_is_durable_and_not_reported_is_read_from_the_log() {
     // The writer stops at the run's last event: the state is durable, and
     // the caller is told of a failure of the store.
-    let (mut world, session) = started(send(Some(60_000), false), Some(10)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(12)).await;
     world.harness.drive(&session).await.unwrap_err();
 
     world.restart(None);
@@ -778,7 +924,7 @@ async fn agent_46_each_record_is_durable_before_what_follows_it_starts() {
 
 #[tokio::test]
 async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapshot() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
 
     // The provider is vouched for in another way than the snapshot states.
@@ -790,14 +936,46 @@ async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapsho
     let refused = world.harness.restore(&session, None).await.unwrap_err();
 
     assert_eq!(refused.class, Class::configuration());
+    assert_eq!(refused.field.as_deref(), Some("providers"));
     assert_eq!(world.kit.invoked_of("send").len(), 1);
     assert_eq!(world.harness.view(&session), None);
+    // The run ends, and says what differs and not how (RUN-25).
+    let events = world.events(&session);
+    let EventBody::RunFailed(ended) = &events.last().unwrap().body else {
+        panic!("the run did not fail");
+    };
+    let RunOutcome::Failed { failure } = &ended.report.outcome else {
+        panic!("the run did not fail");
+    };
+    assert_eq!(failure.class, Class::interrupted());
+    assert!(failure.message.contains("`providers`"));
+    assert!(!failure.message.contains("another"));
+    // No traffic goes to a provider whose authority could not be restored.
+    assert!(world.kit.canceled.lock().unwrap().is_empty());
+    assert!(world.kit.outcome_asked.lock().unwrap().is_empty());
+    let closed = &world.outcomes(&session)[0].record.outcome;
+    assert_eq!(
+        closed.disposition,
+        Disposition::Failed {
+            class: Class::interrupted(),
+            correctable: false
+        }
+    );
+    assert!(
+        closed
+            .view
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("effect is unknown")
+    );
+    assert!(world.store.sessions_in_flight().unwrap().is_empty());
 
     // A change that bears no authority is not refused.
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
+    world.harness.drive(&session).await.unwrap_err();
     world.reconfigure(|config| {
         let profile = config.profiles.get_mut(&"main".into()).unwrap();
-        profile.providers[0].trust = TrustKind::Mediator;
-        profile.providers[0].mediator = None;
         profile.limits.tool_calls = 7;
     });
     assert_eq!(
@@ -812,8 +990,57 @@ async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapsho
 }
 
 #[tokio::test]
+async fn agent_18_a_restart_at_the_deadline_or_without_resume_closes_a_sent_change() {
+    for expired in [true, false] {
+        for known in [true, false] {
+            let (mut world, session) = started(send(Some(60_000), true), None).await;
+            tokio::select! {
+                biased;
+                () = world.called(None) => {}
+                _ = world.harness.drive(&session) => panic!("the call never ends"),
+            }
+            let id = world.kit.received.lock().unwrap()[0].1.clone();
+            if known {
+                *world.kit.on_cancel.lock().unwrap() =
+                    Some(outcome("delivered", Some(Label::default())));
+            }
+            world.restart(None);
+            world.harness.restore(&session, None).await.unwrap();
+            let report = if expired {
+                world.clock.advance(profile().limits.elapsed_ms);
+                world.harness.drive(&session).await.unwrap()
+            } else {
+                world.harness.interrupt(&session).await.unwrap()
+            };
+            let RunOutcome::Failed { failure } = report.outcome else {
+                panic!("the run must fail");
+            };
+            if expired {
+                assert_eq!(failure.limit, Some(LimitName::ElapsedTime));
+            } else {
+                assert_eq!(failure.class, Class::interrupted());
+            }
+            assert_eq!(world.kit.received.lock().unwrap().len(), 1);
+            assert_eq!(
+                *world.kit.canceled.lock().unwrap(),
+                std::slice::from_ref(&id)
+            );
+            assert_eq!(*world.kit.outcome_asked.lock().unwrap(), [id]);
+            let records = world.outcomes(&session);
+            assert_eq!(records.len(), 1);
+            let shown = &records[0].record.outcome.view.as_ref().unwrap().text;
+            if known {
+                assert_eq!(shown, "delivered");
+            } else {
+                assert!(shown.contains("was sent") && shown.contains("effect is unknown"));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn agent_47_a_run_that_is_not_to_be_resumed_fails_with_the_class_interrupted() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     world.restart(None);
     world.harness.restore(&session, None).await.unwrap();
@@ -1329,4 +1556,37 @@ async fn agent_18_a_request_to_cancel_that_names_no_turn_or_run_is_refused_as_a_
         assert_eq!(refused.boundary, Boundary::Store, "{turn} {run}");
         assert!(world.script.seen().is_empty());
     }
+}
+
+#[tokio::test]
+async fn agent_17_the_attempt_that_fails_a_run_and_the_runs_end_are_stored_together() {
+    // The store has room for the attempt and none for the run's end.
+    let mut world = World::new(profile(), Vec::new());
+    world.restart(Some(3));
+    world.script.push([fails(Class::gateway(), false)]);
+    let session = world.open("one").await;
+    world
+        .harness
+        .start(
+            &session,
+            TurnStart {
+                parts: vec![part(PromptRole::Context, "go")],
+                ..TurnStart::default()
+            },
+        )
+        .await
+        .unwrap();
+    world.harness.drive(&session).await.unwrap_err();
+
+    world.restart(None);
+    assert_eq!(world.events(&session).len(), 2);
+    world.script.push([fails(Class::gateway(), false)]);
+    world.harness.restore(&session, None).await.unwrap();
+    let report = world.harness.drive(&session).await.unwrap();
+
+    let RunOutcome::Failed { failure } = report.outcome else {
+        panic!("the run did not fail");
+    };
+    assert_eq!(failure.message, "The gateway failed.");
+    assert_eq!(world.events(&session).len(), 4);
 }

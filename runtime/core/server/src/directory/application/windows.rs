@@ -258,12 +258,13 @@ impl Windows {
                         .ok()?;
                     child.query_bindings = Some(&arrays);
                 }
-                let image = match window(&child, &sub, display, labels) {
+                let mut image = match window(&child, &sub, display, labels) {
                     Ok(image) => image,
                     Err(commonfabric_core_exec::Refusal::Refused) if member => continue,
                     Err(_) if dynamic => continue,
                     Err(_) => return None,
                 };
+                live.release_links(peer, &verified, &mut image, &mut self.dependencies);
                 if member || dynamic {
                     if member {
                         self.providers.insert(*instance.as_bytes(), hash);
@@ -322,7 +323,7 @@ fn window(
     let mut image = views::Image::new();
     let mut counters = Default::default();
     views::walk(plan, sub, |id, nested| {
-        let mut out = eval.read_view(id, &[], None, labels, 16_777_216, &mut counters)?;
+        let mut out = eval.read_display(id, display, &[], labels, 16_777_216, &mut counters)?;
         let slot = if let Some(w) = nested {
             out = eval.template_window(
                 plan.views[&id].query,
@@ -430,6 +431,7 @@ fn application(
 /// occurrence labels only for relations selected by its bindings.
 fn captured_world(parent: &World, relations: &std::collections::BTreeSet<RelationId>) -> World {
     let mut world = World {
+        presence: Default::default(),
         instance_members: parent.instance_members.clone(),
         instance_roles: parent.instance_roles.clone(),
         references: parent.references.clone(),
@@ -455,6 +457,7 @@ fn captured_world(parent: &World, relations: &std::collections::BTreeSet<Relatio
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
         row_order: Default::default(),
+        append_positions: Default::default(),
         cursors: parent.cursors.clone(),
         query_parameters: Default::default(),
         field_labels: parent.field_labels.clone(),
@@ -611,7 +614,8 @@ impl Live {
             &display,
             labels,
             ui::is_directory(&installed),
-        )?;
+        )
+        .ok()?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
         let mut selected = owners.iter().filter(|(tid, row)| {
             *tid == id

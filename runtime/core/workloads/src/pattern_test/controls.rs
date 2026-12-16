@@ -264,7 +264,9 @@ impl<'a> Tree<'a> {
                 return Ok(content);
             }
             // A control selector is scoped to the selected instance.
-            TemplateNode::Application { .. } | TemplateNode::MemberView { .. } => {
+            TemplateNode::Application { .. }
+            | TemplateNode::MemberView { .. }
+            | TemplateNode::Guest { .. } => {
                 return Ok(String::new());
             }
         };

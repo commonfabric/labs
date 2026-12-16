@@ -15,7 +15,7 @@ enum Wrapper {
 fn wrapper(name: &str) -> Option<Wrapper> {
     Some(match name {
         "Wish" => Wrapper::Wish,
-        "PerSpace" | "PerUser" | "PerSession" => Wrapper::Scope,
+        "PerSpace" | "PerUser" | "PerSession" | "Presence" => Wrapper::Scope,
         "Writable" => Wrapper::Writable,
         "Confidential"
         | "Integrity"
@@ -471,6 +471,9 @@ impl<'a> Checker<'a, '_> {
                 return Err(self.bad(prop.span(), "write a named field"));
             };
             let name = self.property_key(&p.key)?;
+            if name == "[TITLE]" {
+                return Err(self.error(p.span, "write [TITLE] only in a pattern result"));
+            }
             let a = p
                 .type_annotation
                 .as_ref()
@@ -486,6 +489,54 @@ impl<'a> Checker<'a, '_> {
             self.check_wrapper_order(written, &attributes)?;
             attributes.retain(|(n, _)| n != "Writable");
             let default = attributes.iter().any(|(n, _)| n == "Default");
+            if attributes.iter().any(|(n, _)| n == "Presence") {
+                let mut pending = vec![&ty];
+                while let Some(t) = pending.pop() {
+                    self.budget.charge(&self.file, 1)?;
+                    match t {
+                        T::Optional(t) | T::Nullable(t) => pending.push(t),
+                        T::Record(fields) | T::Row(_, fields) => {
+                            pending.extend(fields.values().map(|f| &f.ty))
+                        }
+                        T::Union(cases) => pending.extend(cases.iter()),
+                        T::Ref(_)
+                        | T::Number
+                        | T::String
+                        | T::Bool
+                        | T::Int
+                        | T::Principal
+                        | T::Bytes
+                        | T::Literal(_)
+                        | T::Numeric(_)
+                        | T::Boolean(_)
+                        | T::Undefined
+                        | T::Null => {}
+                        _ => {
+                            return Err(Diagnostic::at(
+                                &self.file,
+                                self.source().program.source_text,
+                                p.span.start as usize,
+                                "PLAN-80",
+                                "Presence requires a scalar, a literal union or a record of those values",
+                            ));
+                        }
+                    }
+                }
+                if attributes.iter().any(|(n, t)| {
+                    n == "WriteAuthorizedBy"
+                        || n == "uiContract"
+                        || matches!(t, Some(T::Writer(_) | T::ReviewedWriter(_)))
+                }) {
+                    return Err(Diagnostic::at(
+                        &self.file,
+                        self.source().program.source_text,
+                        p.span.start as usize,
+                        "PLAN-80",
+                        "Presence cannot require a handler",
+                    ));
+                }
+                ty = ty.optional();
+            }
             if p.optional {
                 ty = ty.optional()
             }
@@ -508,9 +559,10 @@ impl<'a> Checker<'a, '_> {
             return Ok(n.into_owned());
         }
         if let PropertyKey::Identifier(id) = k
-            && matches!(self.identifier(id)?,T::Author(n) if n=="UI")
+            && let T::Author(n) = self.identifier(id)?
+            && matches!(n.as_str(), "UI" | "TITLE")
         {
-            return Ok("[UI]".into());
+            return Ok(format!("[{n}]"));
         }
         Err(self.bad(k.span(), "write a constant property name"))
     }
@@ -737,6 +789,9 @@ impl<'a> Checker<'a, '_> {
                 ("CurrentPrincipal", []) => T::CurrentPrincipal,
 
                 ("Principal", []) => T::Principal,
+                ("Profile", []) => {
+                    T::record([("principal", T::Principal), ("displayName", T::String)])
+                }
                 ("BlobRef", []) => T::Blob,
                 ("Statement", []) => {
                     let mut f = Field::new(T::Principal);
@@ -761,6 +816,7 @@ impl<'a> Checker<'a, '_> {
                     "PerUser"
                     | "PerSpace"
                     | "PerSession"
+                    | "Presence"
                     | "AllowListingSkip"
                     | "Kept"
                     | "AuthoredByCurrentUser"

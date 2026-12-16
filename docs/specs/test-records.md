@@ -317,12 +317,10 @@ execution of one test, and every history built from records — flake rate,
 duration, and what a pull request selects — answers whether to run that
 test again. A check reading what the run around it produced exists only
 as part of that run, so there is nothing to select and no suite in the
-test topology to claim its identity. Two checks are of this shape: the
-store half of the test topology's drift guard, which reads the records of
-every lane in its own run, and the CFC Property Suite's audit step, which
-reads the corpus the step before it wrote. The first is a step of `Status`,
-the job in `deno.yml` that waits for every lane. A gate resolving a merge base
-against a base ref is not, and records normally.
+test topology to claim its identity. The store half of the topology's
+drift guard reads the records of every lane in its own run. It runs in
+`Status`, the job in `deno.yml` that waits for every lane. A gate resolving a
+merge base against a base ref records normally.
 
 The coverage gates read what the lanes produced as well, and are recorded
 all the same. A plan runs one by choosing to run every unit of its measured

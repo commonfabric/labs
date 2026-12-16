@@ -81,11 +81,19 @@ Lunch Poll, Topics, FabriChat and Home. Pass one or more names (`lunch-poll`,
 `topics`, `fabrichat`, `home`) to limit the check. It uses the survey sources
 for Lunch Poll and Topics and the system patterns for FabriChat and Home.
 
-The `fabrichat-browser.ts` and `home-browser.ts` launchers exercise the original
-surveys. Native compilation stops before loading their fixtures. FabriChat uses
-an unsupported intersection and Home needs distinct literal tags on its record
-variants. To check the linked plans of the native variants, run the cold browser
-suite in `runtime/row-client/integration/screen.browser.test.ts`.
+The `fabrichat-browser.ts` and `home-browser.ts` launchers compile the survey
+entries and exercise their linked plans in Chrome with two viewers. FabriChat
+checks the conversation window, quote visibility and thread panel. Home checks
+the owner's overview and the unavailable view for the other viewer.
+
+```sh
+deno run -A --frozen runtime/row-client/scripts/fabrichat-browser.ts --verify --cache-assets --port 0
+deno run -A --frozen runtime/row-client/scripts/home-browser.ts --verify --cache-assets --port 0 --extended
+```
+
+The cold browser suite in
+`runtime/row-client/integration/screen.browser.test.ts` exercises the system
+patterns.
 
 ## Mixed List and Mixed Board
 
@@ -313,11 +321,65 @@ disconnect and reconnect callbacks on the nodes it relocates. `Rekey` changes
 the list's key lookup.
 [Custom element move behavior](https://html.spec.whatwg.org/multipage/custom-elements.html#custom-element-conformance)
 
-`onEvent` receives the instance reference, binding index, event type, and
-declared handle values. When the binding declares scalar payload fields,
-`onEvent` also receives `payload`. By default the renderer reads those fields
-from the event's own detail data and falls back to scalar event or element
-fields when the detail field is absent.
+### Event arguments
+
+`onEvent` receives the instance reference, binding index, event type and
+declared handles. A binding that requests scalar fields also receives a
+`payload`. The core computes arguments from rows and the host supplies only the
+person's input
+([CLIENT-30](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md)).
+A field the host cannot supply is absent, so the core refuses a binding that
+requests it.
+
+- A native `input`, `textarea` or `select` supplies the event's `type` on its
+  own `input` and `change` events. Checkbox and radio inputs supply only
+  `checked` and `type`. Other inputs, textareas and selects supply `value` and
+  `type`. Native pointer movement supplies `x` and `y` for presence. Clicking or
+  focusing a control supplies none of its contents.
+- A component supplies only its own event's fields listed in `EVENT_DATA` in
+  [the renderer](src/render/renderer.ts). Other tags, events and fields supply
+  no scalar detail. The renderer ignores a nested control's edits and custom
+  events. Text edits, submissions and selections can supply the new value. The
+  compiled `detail` field wraps that value. A checkbox supplies `checked`, and
+  an expandable list item supplies `expanded`. A key press supplies the key and
+  modifiers. Properties such as previous values, labels, names and copied text
+  stay in the component.
+- A new control that sends data needs a matching entry in
+  [the compiler's `sent_data`](../core/compiler/src/types/jsx.rs) and tests on
+  both sides. Uploads use the separate picker below.
+
+### Who supplied the arguments
+
+In a direct browser session, the core predicts entered values with empty
+confidentiality and `AuthoredBy(principal)` integrity. A typed message or vote
+can therefore reach a public `PerSpace` row. The server derives the supplier
+from the authenticated session. It records the class on the submitted argument
+row and on captured session inputs for replay. The protocol carries values, so
+the supplier identifies who submitted the bytes. It proves neither a human
+gesture nor the origin of each byte. A reviewed action requires independent
+evidence and the server reconstructs its template captures
+([LANG-32–34](../../docs/specs/compiled-row-runtime/02-pattern-language.md),
+[CLIENT-53, CLIENT-67](../../docs/specs/compiled-row-runtime/09-client-and-rendering.md),
+[LABEL-24, LABEL-25, LABEL-75](../../docs/specs/compiled-row-runtime/08-labels-and-policy.md)).
+Declared event floors still apply. The kernel checks the resulting integrity and
+all data dependencies at commit (LABEL-46, LABEL-71, LABEL-92–93).
+
+[Directory admission](../core/server/src/directory/application/event.rs)
+requires an unrestricted engine session without an `acts-for` link and a mounted
+plan for a browser-only binding. Ordinary exported verbs use their own admission
+path. The [engine route](../core/server/src/directory/routing.rs) also excludes
+`acts-for` sessions. The [verified session](../core/server/src/session/chain.rs)
+derives `write_bound` from a stated nonempty read bound on an `acts-for`
+session. The server applies that confidentiality floor to nested arguments and
+any captured session inputs, records the labels and decodes them again on
+replay. Bounded sessions cannot submit a branch event or control refresh. A
+session without a stated read bound gets no automatic floor
+([IDENT-13–16, IDENT-26](../../docs/specs/compiled-row-runtime/22-identity-and-delegation.md#acting-for-a-principal)).
+The harness sink additionally checks that a prompt came directly from the
+authenticated input before retaining its authorship
+([EFFECT-55](../../docs/specs/compiled-row-runtime/10-effects-and-agents.md)).
+
+### File controls
 
 For file controls, pass `fileSession(base, token, space, instance)` as the
 renderer's `files` option. The base URL and hex token come from the
@@ -331,6 +393,8 @@ download button. The host asks for the current field by instance, view, list row
 and column. The session token travels in the authorization header. The renderer
 revokes the element's object URL when the value changes or the element is
 removed.
+
+### Editing and component bindings
 
 For a `cf-submit` from `cf-input` (Enter) or `cf-textarea` (Ctrl/Cmd+Enter), the
 standard component bindings read `detail.value` from the live editor. This
@@ -355,6 +419,8 @@ or rolls back a failed mount. A handle reader returns `{ handled: true, value }`
 to supply a value, including `undefined`, or `{ handled: false }` to use the
 default DOM reader.
 
+### Rendering values
+
 Text writes use `textContent`. URL writes accept HTTP, HTTPS, mailto, and
 explicit relative paths or fragments, including the empty string. Style writes
 accept checked CSS declarations and individual properties from the same safe
@@ -368,8 +434,11 @@ Static SVG templates accept only geometry and literal presentation attributes.
 Links opening a new tab force `rel="noopener noreferrer"`. The `cf-markdown`
 display renders headings, emphasis, code, lists, quotes and HTTP(S) links
 through DOM constructors. Raw HTML remains text. The display wrappers
-`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar` and
-`cf-profile-badge` provide default styling and slots. The renderer's vocabulary
+`cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar`, `cf-profile-badge`,
+`cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
+draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` and
+`cf-list-item` sends `cf-click` without data a compiled handler reads, and a
+list item sends its `expanded` state with `cf-expand`. The renderer's vocabulary
 is independent of the elements accepted by the native compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string

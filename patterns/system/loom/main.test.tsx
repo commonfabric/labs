@@ -1,0 +1,91 @@
+import { test } from "@commonfabric/pattern-language/test";
+
+import { Loom } from "./main.tsx";
+import { Note } from "./note.tsx";
+
+export const existingPanel = test("a writer adds an existing note", (t) => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const cy = t.reader("Cy");
+  const eve = t.stranger("Eve");
+  const loom = Loom({});
+  const note = Note({ title: "Ideas" });
+  return [
+    eve.sends(loom.addPanel, { label: "Hidden", piece: note }).refused(
+      "not-found",
+    ),
+    cy.sends(loom.addPanel, { label: "Denied", piece: note }).refused("policy"),
+    ben.sends(loom.addPanel, { label: "Ideas", piece: note }),
+    ada.sees(loom.panels, [{ label: "Ideas", open: true, mine: false }]),
+  ];
+});
+
+export const settings =
+  test("owners rename and restyle; nobody else does", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const cy = t.reader("Cy");
+    const eve = t.stranger("Eve");
+    const loom = Loom({});
+    return [
+      ada.sees(loom.canAdminister, true),
+      ben.sees(loom.canAdminister, false),
+      ben.sends(loom.retitle, { title: "Mine" }).refused("policy"),
+      cy.sends(loom.restyle, { style: "dark" }).refused("policy"),
+      eve.sends(loom.retitle, { title: "Mine" }).refused("not-found"),
+      ada.sends(loom.retitle, { title: " " }).refused("handler"),
+      ada.sends(loom.retitle, { title: "Garden" }),
+      ada.sends(loom.restyle, { style: "dark" }),
+      cy.sees(loom.title, "Garden"),
+      cy.sees(loom.style, "dark"),
+    ];
+  });
+
+export const people =
+  test("every member, a reader too, writes only their own row", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const cy = t.reader("Cy");
+    const eve = t.stranger("Eve");
+    const loom = Loom({});
+    return [
+      cy.sends(loom.join, { displayName: "Cy" }),
+      eve.sends(loom.join, { displayName: "Eve" }).refused("not-found"),
+      ben.sends(loom.join, { displayName: " " }).refused("handler"),
+      ben.sees(loom.people, [{ displayName: "Cy" }]),
+      ada.sends(loom.join, { displayName: "Ada" }),
+      cy.sends(loom.join, { displayName: "Cy L." }),
+      ben.sees(loom.people, [{ displayName: "Ada" }, { displayName: "Cy L." }]),
+      ben.sends(
+        loom.forget,
+        ({ read }) => ({ member: read(loom.peopleRows)[0] }),
+      )
+        .refused("policy"),
+    ];
+  });
+
+export const membership =
+  test("only an owner records a grant or a revocation", (t) => {
+    const ada = t.owner("Ada");
+    const ben = t.writer("Ben");
+    const loom = Loom({});
+    return [
+      ben.sends(loom.join, { displayName: "Ben" }),
+      ben.sends(loom.granted, ({ read }) => ({
+        subject: read(loom.people)[0].principal,
+        role: "owner",
+      })).refused("policy"),
+      ada.sends(loom.granted, ({ read }) => ({
+        subject: read(loom.people)[0].principal,
+        role: "owner",
+      })),
+      ben.sends(loom.revoked, ({ read }) => ({
+        subject: read(loom.people)[0].principal,
+        role: "writer",
+      })).refused("policy"),
+      ada.sends(loom.revoked, ({ read }) => ({
+        subject: read(loom.people)[0].principal,
+        role: "writer",
+      })),
+    ];
+  });

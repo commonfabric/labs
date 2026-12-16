@@ -9,7 +9,7 @@ fi
 
 logical_core=$(cd "$(dirname "$0")/.." && pwd -L)
 core=$(cd "$logical_core" && pwd -P)
-target="$core/target/browser"
+target="${CARGO_TARGET_DIR:-$core/target}/browser"
 (
   cd "$core"
   # Cargo can pass either spelling of a source path to rustc. Map both

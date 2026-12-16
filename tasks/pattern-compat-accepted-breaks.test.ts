@@ -2,12 +2,11 @@ import { expect } from "@std/expect";
 import { dirname, fromFileUrl, join } from "@std/path";
 import { formerPatternKeys } from "@commonfabric/runner";
 import { acceptedBreakKey } from "./pattern-compat-lib.ts";
-import { patternPath, PATTERNS_DIR } from "./pattern-files.ts";
 import { ACCEPTED_CONTRACT_BREAKS } from "./pattern-compat-accepted-breaks.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const REPO_ROOT = dirname(dirname(fromFileUrl(import.meta.url)));
-const BASELINES_DIR = join(REPO_ROOT, PATTERNS_DIR, "baselines");
+const BASELINES_DIR = join(REPO_ROOT, "patterns-legacy", "baselines");
 
 const exists = async (path: string): Promise<boolean> => {
   try {
@@ -20,22 +19,8 @@ const exists = async (path: string): Promise<boolean> => {
 };
 
 describe("pattern-compat-accepted-breaks", () => {
-  // The compatibility run reaches these entries only after compiling every
-  // authored pattern, and it reads each one in the run that examined its
-  // pattern. So the shape of an entry — a pattern that exists, a baseline that
-  // exists, a pair named once, a path spelled the way the proof spells it — is
-  // worth settling here, in milliseconds, against the files on disk.
-
+  // A retired Cell source can leave its recorded contracts in the archive.
   describe("ACCEPTED_CONTRACT_BREAKS", () => {
-    it("names a pattern file that exists for every entry", async () => {
-      for (const accepted of ACCEPTED_CONTRACT_BREAKS) {
-        expect(
-          await exists(join(REPO_ROOT, patternPath(accepted.pattern))),
-          `${accepted.pattern} does not exist`,
-        ).toBe(true);
-      }
-    });
-
     it("names a baseline file that exists for every forgiven pair", async () => {
       for (const accepted of ACCEPTED_CONTRACT_BREAKS) {
         expect(accepted.baselines.length).toBeGreaterThan(0);

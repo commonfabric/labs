@@ -459,3 +459,37 @@ export const replacedUncounted =
       owner.sees(inbox.listed, [{ title: "A" }, { title: "B3" }]),
     ];
   });
+
+/** A stale listing cannot start a join while the sender is blocked. */
+export const staleOffer =
+  test("accepts a delivery only after unblocking its sender", (t) => {
+    const owner = t.owner("Owner");
+    const sender = t.sender("Sender");
+    const inbox = InboxFixture({ owner });
+    return [
+      sender.sends(inbox.offer, {
+        did: "did:key:a",
+        fromName: "Sender",
+        id: "a",
+        instance: "root",
+        invitationId: "invite",
+        note: "",
+        title: "Garden",
+      }),
+      owner.sends(inbox.blockSender, ({ read }) => ({
+        who: read(inbox.listed)[0].fromPrincipal,
+      })),
+      owner.sends(inbox.acceptOffer, ({ read }) => ({
+        delivery: read(inbox.deliveries)[0],
+      })),
+      owner.sees(inbox.joins, 0),
+      owner.sends(inbox.unblockSender, ({ read }) => ({
+        who: read(inbox.blockedSenders)[0].who,
+      })),
+      owner.sends(inbox.acceptOffer, ({ read }) => ({
+        delivery: read(inbox.open)[0],
+      })),
+      owner.sees(inbox.joins, 1),
+      owner.sees(inbox.listed, []),
+    ];
+  });

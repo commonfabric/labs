@@ -131,9 +131,10 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-cfc-label", "atom kind text value variant".split(" ")],
   ["cf-cfc-render-boundary", "maxConfidentiality value".split(" ")],
   ["cf-checkbox", "checked disabled indeterminate".split(" ")],
+  ["cf-chip", "color interactive label removable size".split(" ")],
   [
     "cf-code-editor",
-    "disabled highlights language lineNumbers placeholder readonly value wordWrap"
+    "disabled highlights profiles language lineNumbers placeholder readonly value wordWrap"
       .split(" "),
   ],
   [
@@ -150,6 +151,7 @@ const componentProperties = new Map<string, readonly string[]>([
     "expanded messages pending pinCount placeholder position previewMessage variant"
       .split(" "),
   ],
+  ["cf-heading", "level noMargin".split(" ")],
   [
     "cf-hstack",
     "align gap justify padding pb pl pr pt px py reverse wrap".split(" "),
@@ -165,6 +167,10 @@ const componentProperties = new Map<string, readonly string[]>([
       .split(" "),
   ],
   ["cf-link-preview", "url".split(" ")],
+  [
+    "cf-list-item",
+    "description disabled expandable expanded label".split(" "),
+  ],
   ["cf-principal", []],
   ["cf-principal-input", []],
   ["cf-markdown", "compact content streaming variant".split(" ")],
@@ -182,6 +188,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   ["cf-render", "cell variant".split(" ")],
   ["cf-screen", "scrollable".split(" ")],
+  ["cf-separator", "decorative orientation".split(" ")],
   [
     "cf-select",
     "disabled items multiple name placeholder required size value visibleRows"
@@ -198,6 +205,7 @@ const componentProperties = new Map<string, readonly string[]>([
   ["cf-tab-panel", "value".split(" ")],
   ["cf-tabs", "orientation value".split(" ")],
   ["cf-tags", "readonly tags".split(" ")],
+  ["cf-text", "block tone truncate variant".split(" ")],
   [
     "cf-textarea",
     "autoResize autocomplete autofocus cols disabled error maxlength minlength name placeholder readonly required resize rows size spellcheck timingDelay timingStrategy value wrap"
@@ -267,6 +275,9 @@ function textOrAttributeWriter(
   const element = node as DomElement;
   switch (sink.kind) {
     case "Text":
+    case "InsideLink":
+    case "OutsideLink":
+    case "Title":
     case "BlobSource":
     case "ComponentProperty":
       return () => false;
@@ -305,21 +316,10 @@ export function writeAttribute(
   if (blockedAttribute(lower) || isFormDestination(element.localName, lower)) {
     return false;
   }
-  if (element.localName === "a") {
-    if (lower === "target" && value !== undefined) {
-      if (value !== "_blank" && value !== "_self") {
-        element.removeAttribute("target");
-        return false;
-      }
-      if (value === "_blank") {
-        element.setAttribute("rel", "noopener noreferrer");
-      }
-    }
-    if (lower === "rel" && element.getAttribute("target") === "_blank") {
-      element.setAttribute("rel", "noopener noreferrer");
-      return true;
-    }
-  }
+  if (
+    element.localName === "a" &&
+    ["href", "target", "download", "ping", "rel"].includes(lower)
+  ) return false;
   if (element.localName === "cf-markdown" && lower === "content") {
     if (typeof value !== "string") {
       element.removeAttribute("content");

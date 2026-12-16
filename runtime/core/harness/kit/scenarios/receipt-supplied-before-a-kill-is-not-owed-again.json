@@ -63,7 +63,11 @@
                   "name": "order-placed"
                 }
               }
-            ]
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
           }
         ],
         "calls": [

@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::{
     ids::{Class, ToolName},
+    label::Label,
     tool::{CallContext, DescribedTool},
 };
 
@@ -88,6 +89,28 @@ pub struct ToolList {
     pub tools: Vec<DescribedTool>,
 }
 
+/// A value the session holds and its model may not be shown, which a call
+/// passes by its handle (AGENT-38). A referent of the value is written
+/// `[reference]` in its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PassedValue {
+    /// The reference position of the input the value stands at, as a JSON
+    /// Pointer. The input holds the handle's identity there.
+    pub pointer: String,
+    /// The value's label. An endpoint that changes something with the value
+    /// attaches it (TOOL-9, AH-CFC-18).
+    pub label: Label,
+    /// The value's text.
+    pub text: String,
+    /// The value's typed fields.
+    #[serde(
+        default,
+        deserialize_with = "crate::raw::present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fields: Option<Value>,
+}
+
 /// The body of `POST /calls`: the call's context, a tool's name, and the
 /// input.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -99,6 +122,9 @@ pub struct CallRequest {
     /// The input, with the referent's address at each reference position the
     /// endpoint's entry admits (TOOL-43).
     pub input: Value,
+    /// The values the call passes by handle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<PassedValue>,
     /// The `caller` object of the endpoint's entry in the profile, which the
     /// harness sends and never reads (TOOL-39).
     #[serde(default, skip_serializing_if = "Option::is_none")]

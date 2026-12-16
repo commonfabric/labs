@@ -251,6 +251,59 @@ impl<'a> Lower<'a, '_> {
         Ok(out)
     }
 
+    pub(super) fn presence_field(
+        &self,
+        f: &Frame,
+        e: &Expression,
+    ) -> Result<(FieldUse, QueryId, Trace)> {
+        let Some(Binding::Field(name)) = self.binding(f, e) else {
+            return Err(f.fail("expected a presence field"));
+        };
+        let slot = self
+            .state
+            .get(&name)
+            .ok_or_else(|| f.fail("unknown presence field"))?;
+        let field = slot
+            .field
+            .ok_or_else(|| f.fail("expected a presence field"))?;
+        let def = &self.plan.relations[&slot.relation].fields[&field];
+        if def.storage != StorageClass::Presence {
+            return Err(f.fail("expected a presence field"));
+        }
+        Ok((
+            FieldUse {
+                relation: slot.relation,
+                field,
+            },
+            QueryId(slot.input.0),
+            [self.influence(f, &name, e.span(), def.floor, true)].into(),
+        ))
+    }
+
+    pub(super) fn presence_type(&mut self, field: &FieldUse) -> TypeId {
+        self.room_entry_type(field, false)
+    }
+
+    pub(super) fn room_entry_type(&mut self, field: &FieldUse, numbered: bool) -> TypeId {
+        let value = self.plan.relations[&field.relation].fields[&field.field]
+            .ty
+            .ty;
+        let own = self.ty(TypeDef::Bool);
+        let principal = self.ty(TypeDef::Principal);
+        let mut names = vec!["own".into(), "principal".into(), "value".into()];
+        let mut fields: Map<_, _> = [
+            (0, field_type(own)),
+            (1, field_type(principal)),
+            (2, field_type(value)),
+        ]
+        .into();
+        if numbered {
+            names.push("number".into());
+            fields.insert(3, field_type(self.ty(TypeDef::Number)));
+        }
+        self.record_type(names, fields)
+    }
+
     pub(super) fn space_member_type(&mut self) -> TypeId {
         let role = self.ty(viewer_role_type());
         let subject = self.ty(TypeDef::Principal);
@@ -277,6 +330,20 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
+        if name == "present" {
+            let (field, query, trace) = self.presence_field(f, args[0])?;
+            let element = self.presence_type(&field);
+            self.presence_query(query, field, element);
+            return Ok(f.push(
+                self.ty(TypeDef::Array { element }),
+                Operation::Query {
+                    query,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+                trace,
+            ));
+        }
         if matches!(name, "myRole" | "members") {
             let viewer = f.context.get("viewer").filter(|_| f.pure).map(|v| v.id);
             if name == "myRole" {
@@ -602,7 +669,7 @@ impl<'a> Lower<'a, '_> {
         }
         let rows = self.expr(f, args[0])?;
         let target = self.expr(f, args[if name == "searchText" { 1 } else { 2 }])?;
-        self.rank(f, c, rows, target, false)
+        self.rank(f, c, rows, target, false).map(|(v, _)| v)
     }
 
     pub(super) fn vector_metric(&self, f: &Frame, c: &'a CallExpression<'a>) -> Result<Metric> {
@@ -627,7 +694,7 @@ impl<'a> Lower<'a, '_> {
         rows: Value,
         target: Value,
         indexed: bool,
-    ) -> Result<Value> {
+    ) -> Result<(Value, TypeId)> {
         let text = matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="searchText");
         let arg = |i: usize| c.arguments.get(i).and_then(Argument::as_expression);
         let (key, key_ty, spec) = if text {
@@ -746,12 +813,25 @@ impl<'a> Lower<'a, '_> {
         let TypeDef::Array { element: hit } = self.plan.types[result.0 as usize] else {
             return Err(f.fail("invalid search result"));
         };
+        // A structural row type in the source can denote a stored row.
+        // Keep the scan's reference type in both the ranker and its query edge.
+        let hit = if indexed
+            && text
+            && let TypeDef::Record { fields } = &self.plan.types[hit.0 as usize]
+            && fields[&0].ty != row
+        {
+            let mut fields = fields.clone();
+            fields.insert(0, field_type(row));
+            self.record_type(vec!["row".into(), "score".into(), "spans".into()], fields)
+        } else {
+            hit
+        };
         let entry = if indexed {
             self.layout(&[int, hit, number])
         } else {
             hit
         };
-        self.rank_map(f, ranks, entry, direct, |this, inner, item| {
+        let ranked = self.rank_map(f, ranks, entry, direct, |this, inner, item| {
             let pos = inner.column(&item, 0, int);
             let score = inner.column(&item, 1, number);
             let source = inner.push(
@@ -790,7 +870,8 @@ impl<'a> Lower<'a, '_> {
             } else {
                 value
             })
-        })
+        })?;
+        Ok((ranked, hit))
     }
 }
 

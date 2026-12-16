@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use commonfabric_core_kernel as kernel;
@@ -24,11 +25,11 @@ use harness_records::{
     CredentialBinding, DescribedTool, Destination, Disposition, EffectClass, EnforcementMode,
     Event, EventBody, Health, Label, Limits, LoopTool, ModelChoice, ModelView, NetworkPosture,
     Notice, Profile, ProfileChoice, ProfileName, PromptEvidence, PromptPart, PromptRole,
-    ProviderEntry, ProviderName, RunsIn, SessionId, Span, TerminalReport, Timestamp,
+    ProviderEntry, ProviderName, RunStatus, RunsIn, SessionId, Span, TerminalReport, Timestamp,
     ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind, WireFormat,
     profile::ProviderSource,
 };
-use harness_store::{Store, StoreOptions};
+use harness_store::{Faults, Store, StoreOptions};
 use serde_json::{Map, Value, json};
 use tokio::sync::{Notify, watch};
 
@@ -44,8 +45,12 @@ pub fn secret(user: &str) -> Label {
 pub enum Reply {
     Respond(Box<ModelResponse>),
     Fail(GatewayFailure),
+    /// Begins a response, and fails before its end.
+    Break(GatewayFailure),
     /// Waits until the request's run is canceled.
     Hang,
+    /// Begins a response, and waits until the request's run is canceled.
+    Stall,
 }
 
 /// A response the scripted gateway returns.
@@ -197,6 +202,9 @@ impl Gateway for Script {
             }
             self.seen.lock().unwrap().push(seen);
             let reply = self.replies.lock().unwrap().pop_front();
+            if !matches!(reply, None | Some(Reply::Fail(_) | Reply::Hang)) {
+                parts.arrived();
+            }
             match reply {
                 Some(Reply::Respond(response)) => {
                     if let Some(text) = &response.text {
@@ -204,8 +212,8 @@ impl Gateway for Script {
                     }
                     Ok(*response)
                 }
-                Some(Reply::Fail(failure)) => Err(failure),
-                Some(Reply::Hang) => {
+                Some(Reply::Fail(failure) | Reply::Break(failure)) => Err(failure),
+                Some(Reply::Hang | Reply::Stall) => {
                     request.canceled.canceled().await;
                     Err(GatewayFailure {
                         class: Class::gateway(),
@@ -342,6 +350,11 @@ pub struct Kit {
     stalled: std::sync::atomic::AtomicBool,
     pub outcome_asked: Mutex<Vec<CallId>>,
     pub canceled: Mutex<Vec<CallId>>,
+    /// An outcome that becomes available only when cancellation arrives.
+    pub on_cancel: Mutex<Option<ToolOutcome>>,
+    /// Which cleanup operations never complete.
+    pub hang_cancel: Mutex<bool>,
+    pub hang_outcome: Mutex<bool>,
     pub openings: Mutex<Vec<(SessionId, String, Option<CallId>)>>,
     /// The outcomes the provider holds by a call's identifier.
     pub outcomes: Mutex<HashMap<CallId, ToolOutcome>>,
@@ -463,7 +476,14 @@ impl Provider for KitInstance {
                         if kit.in_flight.load(Ordering::SeqCst) >= *count {
                             break;
                         }
-                        changed.await;
+                        tokio::time::timeout(LIMIT, changed)
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!(
+                                    "{} of {count} calls that may overlap were in flight",
+                                    kit.in_flight.load(Ordering::SeqCst)
+                                )
+                            });
                     }
                     // The calls that overlap all see the count before any
                     // of them ends.
@@ -516,6 +536,9 @@ impl Provider for KitInstance {
                 .lock()
                 .unwrap()
                 .push(call.context.call.clone());
+            if *kit.hang_outcome.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
             if *kit.forgetful.lock().unwrap() {
                 return Ok(None);
             }
@@ -548,6 +571,16 @@ impl Provider for KitInstance {
     fn cancel<'a>(&'a self, call: &'a CallId) -> BoxFuture<'a, ()> {
         Box::pin(async move {
             self.0.canceled.lock().unwrap().push(call.clone());
+            if let Some(outcome) = self.0.on_cancel.lock().unwrap().clone() {
+                self.0
+                    .outcomes
+                    .lock()
+                    .unwrap()
+                    .insert(call.clone(), outcome);
+            }
+            if *self.0.hang_cancel.lock().unwrap() {
+                std::future::pending::<()>().await;
+            }
         })
     }
 
@@ -565,6 +598,28 @@ pub struct Config {
     pub surfaces: Vec<String>,
     pub destinations: HashMap<String, Label>,
     pub options: Options,
+}
+
+impl Config {
+    /// Writes each kit's tools into the entries that list no tool.
+    fn allow_each_kits_tools(&mut self) {
+        for entry in self
+            .profiles
+            .values_mut()
+            .flat_map(|profile| &mut profile.providers)
+            .filter(|entry| entry.tools.is_empty())
+        {
+            if let Some(kit) = self.kits.get(entry.name.as_str()) {
+                entry.tools = kit
+                    .tools
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|tool| tool.descriptor.name.clone())
+                    .collect();
+            }
+        }
+    }
 }
 
 impl Profiles for Config {
@@ -658,12 +713,18 @@ impl Clock for TestClock {
     }
 }
 
+/// What a test does when a run gives a notice.
+pub type OnNotice = Box<dyn Fn(&Notice) + Send + Sync>;
+
 /// Collects the notices of runs.
 #[derive(Default)]
-pub struct Collected(pub Mutex<Vec<Notice>>);
+pub struct Collected(pub Mutex<Vec<Notice>>, pub Mutex<Option<OnNotice>>);
 
 impl Notices for Collected {
     fn notice(&self, notice: Notice) {
+        if let Some(act) = &*self.1.lock().unwrap() {
+            act(&notice);
+        }
         self.0.lock().unwrap().push(notice);
     }
 }
@@ -716,7 +777,9 @@ pub fn private_directory() -> tempfile::TempDir {
     builder.tempdir().unwrap()
 }
 
-/// A profile's entry for a kit provider.
+/// A profile's entry for a kit provider. It lists no tool, and a [`World`]
+/// writes the tools of the kit into the entries of its configuration that
+/// list none.
 pub fn entry(name: &str, trust: TrustKind) -> ProviderEntry {
     ProviderEntry {
         name: ProviderName::from(name),
@@ -740,6 +803,7 @@ pub fn part(role: PromptRole, text: &str) -> PromptPart {
         content: text.into(),
         label: None,
         evidence: None,
+        data: None,
     }
 }
 
@@ -774,6 +838,7 @@ pub fn command(text: &str) -> PromptPart {
         content: text.into(),
         label: None,
         evidence: Some(evidence("console", text)),
+        data: None,
     }
 }
 
@@ -820,6 +885,73 @@ pub fn message_at_next_request(
     sent
 }
 
+/// How long a test waits for something its harness does. A test that passes
+/// never waits this long, since each wait ends on what it waits for.
+pub const LIMIT: Duration = Duration::from_secs(60);
+
+/// Yields to the other tasks of the test until `done` holds of what `state`
+/// returns, and returns that. A wait that passes [`LIMIT`] fails the test
+/// with the state it last saw.
+pub async fn until<S: std::fmt::Debug>(state: impl Fn() -> S, done: impl Fn(&S) -> bool) -> S {
+    let started = Instant::now();
+    loop {
+        let seen = state();
+        if done(&seen) {
+            return seen;
+        }
+        assert!(
+            started.elapsed() < LIMIT,
+            "the test waited {LIMIT:?}, and last saw {seen:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+impl World {
+    /// Waits until the run in flight of `session` awaits a call.
+    pub async fn awaiting(&self, session: &SessionId) {
+        until(
+            || {
+                let kinds: Vec<_> = self
+                    .events(session)
+                    .iter()
+                    .map(|event| event.body.kind())
+                    .collect();
+                (self.harness.view(session), kinds)
+            },
+            |(view, _)| {
+                view.as_ref()
+                    .is_some_and(|view| matches!(view.status, RunStatus::Awaiting { .. }))
+            },
+        )
+        .await;
+    }
+
+    /// Waits until the gateway has received a request.
+    pub async fn requested(&self) {
+        until(|| self.script.seen().len(), |seen| *seen > 0).await;
+    }
+
+    /// Waits until the kit's provider has received a call of `tool`, or of
+    /// any tool where none is named.
+    pub async fn called(&self, tool: Option<&str>) {
+        until(
+            || {
+                let received = self.kit.received.lock().unwrap();
+                received
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>()
+            },
+            |names| match tool {
+                Some(tool) => names.iter().any(|name| name == tool),
+                None => !names.is_empty(),
+            },
+        )
+        .await;
+    }
+}
+
 /// A harness over a store in a directory of its own.
 pub struct World {
     pub harness: Harness,
@@ -853,6 +985,7 @@ impl World {
             options: Options::default(),
         };
         change(&mut config);
+        config.allow_each_kits_tools();
         let directory = private_directory();
         let root = directory.path().to_owned();
         let config = Arc::new(config);
@@ -916,6 +1049,7 @@ impl World {
             options: self.config.options.clone(),
         };
         change(&mut config);
+        config.allow_each_kits_tools();
         self.config = Arc::new(config);
         self.restart(None);
     }
@@ -1001,7 +1135,10 @@ fn assemble(
         root,
         StoreOptions {
             sync: false,
-            halt_after_events,
+            faults: Faults {
+                halt_after_events,
+                ..Faults::default()
+            },
             ..StoreOptions::default()
         },
     )

@@ -23,7 +23,7 @@ mod bodies;
 mod calls;
 pub(crate) mod exchange;
 mod expressions;
-mod jsx;
+pub(crate) mod jsx;
 type Result<T> = std::result::Result<T, Diagnostic>;
 pub(crate) type Key = (String, SymbolId);
 pub(crate) type Fields = Map<String, Field>;
@@ -97,6 +97,7 @@ pub(crate) enum Ty {
     Policy(Key),
     Pattern(Rc<Ty>, Rc<Ty>),
     Instance(Rc<Ty>),
+    Guest(Rc<crate::frontend::GuestDeclaration>, Rc<Ty>),
     Author(String),
     Namespace(String),
     Builtin(String),
@@ -307,6 +308,7 @@ impl Ty {
             Self::Verb(_) => "Verb",
             Self::AdmitsSender(t) | Self::RequiresOwner(t) => t.plan(),
             Self::Instance(_) => "InstanceRef",
+            Self::Guest(..) => "Guest",
             Self::View => "Template",
             Self::Vector(_) => "Vector",
             Self::Available(_) => "Available",
@@ -416,6 +418,8 @@ type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
 #[derive(Default)]
 pub(crate) struct Facts<'a> {
+    pub declarations: Map<(String, u32), Rc<crate::frontend::GuestDeclaration>>,
+    pub guests: Map<(String, u32), (Rc<crate::frontend::GuestDeclaration>, Rc<Ty>)>,
     pub expressions: Map<(String, u32, u32), Ty>,
     pub bindings: Map<Key, Ty>,
     pub calls: Map<(String, u32, u32), CheckedCall<'a>>,
@@ -431,6 +435,7 @@ pub(crate) struct Facts<'a> {
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
+    pub handler_returns: Set<(String, u32, u32)>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
 }

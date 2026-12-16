@@ -137,17 +137,27 @@ impl Attachments for Files {
     }
 }
 
-/// The parts of a response, as a follower receives them.
+/// The parts of a response, as a follower receives them, and how often the
+/// adapter said that a response had begun.
 #[derive(Default)]
-pub struct Heard(pub Mutex<Vec<String>>);
+pub struct Heard(pub Mutex<Vec<String>>, pub std::sync::atomic::AtomicUsize);
 
 impl Parts for Heard {
+    fn arrived(&self) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn text(&self, text: &str) {
         self.0.lock().unwrap().push(text.to_owned());
     }
 }
 
 impl Heard {
+    /// How often the adapter said that a response had begun.
+    pub fn arrived(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn parts(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }
@@ -599,4 +609,25 @@ pub async fn sign_in(gateways: &ModelGateways, owner: &str) {
         .store_sign_in(GATEWAY, owner, tokens)
         .await
         .unwrap();
+}
+
+/// How long a test waits for something an adapter does. Each wait ends on
+/// what it waits for.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// Waits until `state` returns at least `count`. A wait that passes its
+/// bound fails the test with what it last saw.
+pub async fn until_at_least(count: usize, state: impl Fn() -> usize) {
+    let started = std::time::Instant::now();
+    loop {
+        let seen = state();
+        if seen >= count {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "the test waited {WAIT:?} for {count}, and last saw {seen}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
 }

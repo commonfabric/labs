@@ -738,7 +738,8 @@ async function openPersonal(
         );
       },
       invoke(name, args, id) {
-        const handler = lock.handlers.active["model.ts#" + name];
+        const handler = lock.handlers.active["model.ts#" + name] ??
+          lock.handlers.active["inbox.ts#" + name];
         return driver.invoke(
           driver.event(handler, args, id, {
             instance,
@@ -840,7 +841,7 @@ describe("row-shell-live", () => {
       const lock = JSON.parse(await Deno.readTextFile(join(out, "root.lock")));
 
       expect(await checkSender(out)).toBe(
-        lock.handlers.active["model.ts#offer"],
+        lock.handlers.active["inbox.ts#offer"],
       );
       expect(lock.exports.active["output:entry#Home.verbRoles"])
         .toBeUndefined();
@@ -947,7 +948,12 @@ describe("row-shell-live", () => {
           expect(await personal.spaces()).toEqual([]);
         }
         const [delivery] = await personal.offers();
-        expect(delivery).toMatchObject({ note: "Invitation", did: room.did });
+        expect(delivery).toMatchObject({
+          note: "Invitation",
+          did: room.did,
+          fromName: "",
+          fromPrincipal: principal.did,
+        });
         await expect(acceptRowOffer(
           {
             ...room,

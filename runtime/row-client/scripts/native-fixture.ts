@@ -20,16 +20,20 @@ async function run(cmd: string, args: string[]) {
 }
 
 /** Links the loopback fixture loader against the server build. */
-export async function buildFixture(dir: string, source: string) {
+export async function buildFixture(
+  dir: string,
+  source: string,
+  binary: "commonfabric-row-server" | "cf" = "commonfabric-row-server",
+) {
   const fixture = join(dir, "fixture");
   const release = Deno.env.get("ROW_FIXTURE_RELEASE") === "1";
   const server = await linkTool(
     source,
     fixture,
-    "commonfabric-row-server",
+    binary,
     [
       "-p",
-      "commonfabric-core-server",
+      binary === "cf" ? "commonfabric-core-cf" : "commonfabric-core-server",
       "-p",
       "commonfabric-core-compiler",
     ],

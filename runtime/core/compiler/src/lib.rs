@@ -23,13 +23,43 @@ use {oxc_ast as ast_lib, oxc_span as spans};
 pub mod isolated;
 mod limits;
 pub mod lock;
-pub mod table;
+#[path = "table.rs"]
+mod vocabulary;
+
+/// The authoring vocabulary and ephemeral field operations.
+pub mod table {
+    pub use super::vocabulary::*;
+
+    pub fn language() -> Table {
+        let mut table = super::vocabulary::language();
+        for (name, kind, arities) in [
+            ("TITLE", "const", &[0][..]),
+            ("open", "function", &[1][..]),
+            ("Opened", "type", &[1][..]),
+            ("RowRef", "type", &[0][..]),
+            ("guest", "function", &[1][..]),
+            ("Presence", "type", &[1][..]),
+            ("Profile", "interface", &[0][..]),
+            ("present", "function", &[1][..]),
+        ] {
+            table.exports.insert(
+                name,
+                Export {
+                    kind,
+                    type_only: !matches!(kind, "function" | "const"),
+                    arities,
+                },
+            );
+        }
+        table
+    }
+}
 mod types;
 
 pub use bundle::{SourceBundle, WireError};
 pub use frontend::{
     Analysis, AuthoringReference, ExchangeAnalysis, ModuleAnalysis, PolicyManifest,
-    PolicyReference, collect_modules,
+    PolicyReference, collect_guest_files, collect_modules, collect_test_modules,
 };
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};

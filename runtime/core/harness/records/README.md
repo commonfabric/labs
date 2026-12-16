@@ -101,6 +101,11 @@ reaches a record that an export alone holds, or a label in a place the test does
 not list (T-RUN-6). A new member of a stored record that a caller may see is
 added to the sent type as well, and the same test file fails until it is.
 
+## An image of a prompt part
+
+A prompt part that is an image carries the image's bytes in `data`, as base64,
+unless the session holds the file already. A `RecordedPart` has no such member.
+
 ## Schema names and revisions
 
 Every top-level type implements `Record`, which gives it a name and a revision.

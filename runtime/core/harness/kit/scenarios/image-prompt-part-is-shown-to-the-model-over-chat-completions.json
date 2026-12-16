@@ -17,6 +17,15 @@
     "merge": {
       "model": {
         "model": "kit-chat"
+      },
+      "attachments": {
+        "media_types": [
+          "image/png",
+          "image/jpeg",
+          "image/gif",
+          "image/webp"
+        ],
+        "max_bytes": 20971520
       }
     }
   },
@@ -74,7 +83,19 @@
               "role": "user",
               "contains": [
                 "What is this?"
-              ],
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 1,
+        "holds": [
+          {
+            "message": {
+              "role": "user",
               "images": [
                 "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
               ]

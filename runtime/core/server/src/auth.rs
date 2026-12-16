@@ -1,7 +1,8 @@
-//! Deployment signing key, challenge budget and exact development origins.
+//! Deployment signing key, challenge budget, and the exact browser origins a
+//! deployment admits besides its own.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
@@ -18,6 +19,8 @@ pub use commonfabric_core_protocol::lifecycle::PROTOCOL;
 /// resolves access independently through its current member relation.
 pub struct Auth {
     pub(crate) dev_origins: BTreeMap<String, Authority>,
+    /// Pages on these origins reach the server directly from another origin.
+    pub(crate) host_origins: BTreeSet<String>,
     pub(crate) deployment: Deployment,
     pub(crate) dev_reload: bool,
     pending: Semaphore,
@@ -28,6 +31,7 @@ impl Auth {
     pub fn new(key: SigningKey, config: SessionConfig) -> crate::HostResult<Self> {
         Ok(Self {
             dev_origins: BTreeMap::new(),
+            host_origins: BTreeSet::new(),
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
             pending: Semaphore::new(1024),
@@ -76,7 +80,42 @@ impl Auth {
                     index + 1
                 )
             })?;
+            if self.host_origins.contains(&origin) {
+                return Err(
+                    format!("Development origin #{} is also a host origin", index + 1).into(),
+                );
+            }
             self.dev_origins.insert(origin, authority);
+        }
+        Ok(self)
+    }
+
+    /// Adds the exact origins of pages that serve their own document and open
+    /// sessions with this server from there, on a listener of any address.
+    /// An origin is compared as a browser sends it, so an entry a browser
+    /// never sends, such as one in uppercase or with the scheme's default
+    /// port, is refused here rather than matching nothing.
+    pub fn with_host_origins(mut self, origins: Vec<String>) -> crate::HostResult<Self> {
+        for (index, origin) in origins.into_iter().enumerate() {
+            let number = index + 1;
+            if !dev_authority(&origin).is_some_and(|a| as_browsers_send(&origin, &a)) {
+                return Err(format!(
+                    "Invalid host origin #{number} in host_origins. Expected http://host \
+                     or https://host as a browser sends it: in lowercase, with a port only \
+                     when it is not the scheme's default, and with no wildcard, \
+                     credentials, path, query or fragment"
+                )
+                .into());
+            }
+            if self.dev_origins.contains_key(&origin) {
+                return Err(format!(
+                    "Host origin #{number} is also a development origin. A development \
+                     origin is a proxy for this server, and a host origin is another \
+                     server's page, so one origin cannot be both"
+                )
+                .into());
+            }
+            self.host_origins.insert(origin);
         }
         Ok(self)
     }
@@ -131,6 +170,73 @@ fn dev_authority(origin: &str) -> Option<Authority> {
         }
     }
     Some(authority)
+}
+
+/// Whether a page can have this origin, written as the URL standard
+/// serializes it: a lowercase scheme and host, a port in decimal without
+/// leading zeros that is neither zero nor the scheme's default, an IPv6
+/// address in the standard's hexadecimal form, and a name that ends in a
+/// number only as a dotted IPv4 address.
+fn as_browsers_send(origin: &str, authority: &Authority) -> bool {
+    let default = if origin.starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let host = authority.host();
+    let canonical = if let Some(ip) = host.strip_prefix('[') {
+        ip.strip_suffix(']')
+            .and_then(|ip| ip.parse::<Ipv6Addr>().ok())
+            .is_some_and(|a| format!("[{}]", ipv6_text(a)) == host)
+    } else {
+        let name = host.strip_suffix('.').unwrap_or(host);
+        let last = name.rsplit('.').next().unwrap_or(name);
+        let hex = last.strip_prefix("0x").or_else(|| last.strip_prefix("0X"));
+        let numeric = last.bytes().all(|b| b.is_ascii_digit())
+            || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+        !numeric
+            || host
+                .parse::<Ipv4Addr>()
+                .is_ok_and(|a| a.to_string() == host)
+    };
+    canonical
+        && !origin.bytes().any(|b| b.is_ascii_uppercase())
+        && authority.port().is_none_or(|p| {
+            ![0, default].contains(&p.as_u16()) && p.as_str() == p.as_u16().to_string()
+        })
+}
+
+/// Writes an IPv6 address as the URL standard serializes one: lowercase hex
+/// pieces, the first longest run of two or more zero pieces as `::`, and no
+/// embedded IPv4 form.
+fn ipv6_text(address: Ipv6Addr) -> String {
+    let pieces = address.segments();
+    let (mut compress, mut longest, mut index) = (None, 1, 0);
+    while index < pieces.len() {
+        let start = index;
+        while index < pieces.len() && pieces[index] == 0 {
+            index += 1;
+        }
+        if index - start > longest {
+            (compress, longest) = (Some(start), index - start);
+        }
+        index = index.max(start + 1);
+    }
+    let mut text = String::new();
+    let mut index = 0;
+    while index < pieces.len() {
+        if compress == Some(index) {
+            text.push_str(if index == 0 { "::" } else { ":" });
+            index += longest;
+            continue;
+        }
+        text.push_str(&format!("{:x}", pieces[index]));
+        if index + 1 < pieces.len() {
+            text.push(':');
+        }
+        index += 1;
+    }
+    text
 }
 
 /// One pending authentication attempt and its bounded handshake slot.

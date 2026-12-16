@@ -47,11 +47,14 @@ pub struct Work {
     pub read_steps: u64,
     /// Sort operations reported by SQLite for read statements.
     pub read_sorts: u64,
+    /// Combined orders built after a class walk reached its budget.
+    pub combined_builds: u64,
     /// SQLite transactions that committed on this connection.
     pub transactions: u64,
 }
 
 pub(crate) struct Database {
+    pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
     pub(super) db: Connection,
     pub(super) memory: bool,
     work: Cell<Work>,
@@ -135,6 +138,7 @@ impl Database {
             Authorization::Allow
         }));
         Ok(Self {
+            changed_groups: Default::default(),
             db,
             memory: flags.contains(OpenFlags::SQLITE_OPEN_MEMORY),
             work: Cell::new(Work {
@@ -197,6 +201,7 @@ impl Database {
             work.pages_read += other.pages_read;
             work.bytes_read += other.bytes_read;
             work.wal_validation_bytes += other.wal_validation_bytes;
+            work.combined_builds += other.combined_builds;
             work.transactions += other.transactions;
             work.rows_decoded += other.rows_decoded;
             work.rows_written += other.rows_written;
@@ -214,6 +219,12 @@ impl Database {
 
     pub(super) fn record_decode(&self) {
         self.update(|work| work.rows_decoded += 1);
+    }
+
+    pub(super) fn record_build(&self) {
+        let mut work = self.work.get();
+        work.combined_builds += 1;
+        self.work.set(work);
     }
 
     pub(super) fn record_commit(&self) {

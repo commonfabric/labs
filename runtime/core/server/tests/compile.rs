@@ -162,7 +162,9 @@ fn child_confinement_and_failures_leave_the_next_compile_intact() {
         workers: 1,
         cpu_seconds: 1,
         memory_bytes: 32 << 20,
-        timeout_ms: 5000,
+        // The loop must consume a full CPU second before the wall timer
+        // expires, even on a busy host. The next pool tests the wall timer.
+        timeout_ms: 60_000,
         ..Default::default()
     };
     let service = pool(config.clone());

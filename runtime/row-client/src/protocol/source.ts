@@ -58,7 +58,7 @@ export function writeBundle(w: FrameWriter, bundle: SourceBundle): void {
   w.list(modules, ([name, bytes]) => {
     w.text(path(name));
     w.blob(bytes);
-    decoder.decode(bytes);
+    if (name.endsWith(".ts") || name.endsWith(".tsx")) decoder.decode(bytes);
   });
   w.bool(bundle.lock !== undefined);
   if (bundle.lock !== undefined) w.blob(bundle.lock);
@@ -75,7 +75,7 @@ export function readBundle(r: FrameReader): SourceBundle {
     }
     previous = name;
     const bytes = r.blob();
-    decoder.decode(bytes);
+    if (name.endsWith(".ts") || name.endsWith(".tsx")) decoder.decode(bytes);
     return [name, bytes] as const;
   }, maxModules));
   const bundle = { entry, modules };
@@ -371,7 +371,7 @@ export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
     fields.push([10, branchField(m.revision)[1]]);
   }
   if (m.kind === "saved") {
-    const { bundleId, report } = m;
+    const { bundleId, report, guests } = m;
     if (bundleId !== undefined) add(11, (w) => writeHash(w, bundleId));
     if (report) {
       add(12, (w) => {
@@ -380,6 +380,9 @@ export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
         w.text(report.refusal ?? "");
         w.list(report.changes, (change) => w.text(change));
       });
+    }
+    if (guests?.length) {
+      add(15, (w) => w.list(guests, (guest) => w.text(text(guest))));
     }
   }
 }
@@ -391,6 +394,7 @@ export function readAdministration(
 ): SourceFrame {
   const seen = new Set<number>();
   let branch: bigint | undefined, revision: bigint | undefined;
+  let guests: string[] | undefined;
   let edits: SavePattern["edits"];
   let condition: SaveCondition | undefined, report: SaveReport | undefined;
   let check = false,
@@ -402,7 +406,7 @@ export function readAdministration(
         ? tag !== 10
         : m.kind === "save"
         ? tag !== 14 && (tag < 6 || tag > 9)
-        : tag < 8 || tag > 12
+        : tag !== 15 && (tag < 8 || tag > 12)
     ) return;
     if (seen.has(tag)) throw new TypeError("Duplicate administration field");
     seen.add(tag);
@@ -442,6 +446,10 @@ export function readAdministration(
       case 11:
         bundleId = f.bytes(32).toHex();
         break;
+      case 15:
+        guests = f.list(() => text(f.text()));
+        if (!guests.length) throw new TypeError("Empty guest inventory");
+        break;
       case 14:
         if (m.kind !== "save" || m.lockMode !== "update") {
           throw new TypeError("Expected lock update");
@@ -476,5 +484,6 @@ export function readAdministration(
     ...(clientEventId && { clientEventId }),
     ...(bundleId && { bundleId }),
     ...(report && { report }),
+    ...(guests && { guests }),
   };
 }

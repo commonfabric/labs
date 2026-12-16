@@ -1,5 +1,6 @@
 /** Reads the personal directory's projected lists and invokes its public verbs. */
 
+import { spaceDigest } from "@commonfabric/lib-shell/row";
 import {
   type Bytes,
   type Described,
@@ -77,6 +78,17 @@ function field<T extends "text" | "ref" | "bool">(
   const column = row.get(id);
   if (column?.kind !== kind) throw new Error("Incomplete directory row");
   return column.value as T extends "bool" ? boolean : string;
+}
+
+/** Checks the sender DID whether the projection carries text or its stored bytes. */
+function senderDid(value: ResultValue | undefined): string {
+  const did = value?.kind === "opaque"
+    ? new TextDecoder("utf-8", { fatal: true }).decode(value.value)
+    : value?.kind === "text"
+    ? value.value
+    : "";
+  spaceDigest(did);
+  return did;
 }
 
 /** Binds durable list reads and atomic completion to the same root. */
@@ -177,7 +189,7 @@ export function personalDirectory(port: DirectoryPort) {
         delivery: field(row, 0, "ref"),
         did: field(row, 1, "text"),
         fromName: field(row, 2, "text"),
-        // Field 3, `fromPrincipal`, is stored as opaque principal bytes.
+        fromPrincipal: senderDid(row.get(3)),
         id: field(row, 4, "text"),
         instance: field(row, 5, "text"),
         invitationId: field(row, 6, "text"),
@@ -203,6 +215,7 @@ export function personalDirectory(port: DirectoryPort) {
       begin("acceptOffer", payload({ relation: offers, id })),
     dismiss: (id: string) =>
       write("dismissOffer", payload({ relation: offers, id })),
+
     /** Sends this home an offer of `did`, which replaces an earlier one. */
     offer: (
       did: string,
@@ -216,6 +229,7 @@ export function personalDirectory(port: DirectoryPort) {
         payload(did, "", did, instance, invitationId, note, ""),
         id,
       ),
+
     record: (run: Run, entry: Membership, id: string) =>
       write(
         "recordSpace",

@@ -45,9 +45,11 @@ interface SpaceDirectoryEntry {
   items: Item[];
 }
 
-type ManagedSpace =
-  | { kind: "legacy"; name: string }
-  | { kind: "space"; name: string; source: SpaceDirectoryEntry };
+interface ManagedSpace {
+  kind: "legacy" | "space";
+  name: string;
+  source?: SpaceDirectoryEntry;
+}
 
 interface SharedSpace {
   source: SpaceDirectoryEntry;
@@ -57,6 +59,7 @@ interface SharedSpace {
 
 interface HomeInput {
   owner: Principal;
+  items: PerSpace<Private<Default<Item[], []>>>;
   favorites: PerSpace<Private<Default<Favorite[], []>>>;
   managed: PerSpace<Private<Default<ManagedSpace[], []>>>;
   shared: PerSpace<Private<Default<SharedSpace[], []>>>;
@@ -135,7 +138,7 @@ const registerManaged = handler<
   if (legacy !== undefined && old === undefined) {
     throw new Error("Legacy entry unavailable.");
   }
-  const label = name?.trim() || old?.name || "";
+  const label = (name ?? "").trim() || old?.name || "";
   const registered = state.managed.find((entry) =>
     entry.kind === "space" && entry.source === source
   );
@@ -193,64 +196,53 @@ const selectSpace = handler<
 });
 
 interface SummaryInput {
-  favorites: Favorite[];
-  managed: ManagedSpace[];
-  shared: SharedSpace[];
+  managedCount: number;
+  joinedCount: number;
 }
 
 /** Reads the small summary of an existing private Home. */
 export const HomeOverview = pattern(
-  ({ favorites, managed, shared }: PatternState<SummaryInput>) => {
-    const recentFavorites = favorites.slice(-5).toReversed();
-    const joined = shared.filter((entry) => entry.membership === "joined");
-    const spaces = managed.map((entry) => entry.name);
-    const joinedSpaces = joined.slice(0, 5).map((entry) => entry.title);
-    return {
-      recentFavorites,
-      managedCount: spaces.length,
-      joinedCount: joined.length,
-      [UI]: (
-        <section>
-          <p>{spaces.length} managed spaces · {joined.length} joined spaces</p>
-          <ul>{joinedSpaces.map((title) => <li>{title}</li>)}</ul>
-          <ul>
-            {recentFavorites.map((favorite) => <li>{favorite.item.title}</li>)}
-          </ul>
-        </section>
-      ),
-    };
-  },
+  ({ managedCount, joinedCount }: PatternState<SummaryInput>) => ({
+    managedCount,
+    joinedCount,
+    [UI]: <p>{managedCount} managed spaces · {joinedCount} joined spaces</p>,
+  }),
 );
 
 interface ItemShelfInput {
   title: string;
-  items: Item[];
+  items: string[];
+  details?: string[];
   showSummaries?: Writable<boolean>;
 }
 
-const toggleSummaries = handler<void, { setting: Writable<boolean> }>(
-  (_, { setting }) => setting.set(!setting.get()),
+const toggleSummaries = handler<void, Pick<ItemShelfInput, "showSummaries">>(
+  (_, state) => {
+    if (state.showSummaries !== undefined) {
+      state.showSummaries.set(!state.showSummaries.get());
+    }
+  },
 );
 
-/** Composes a provider's item-list binding into an opened space. */
+/** Displays an opened space’s item titles and optional summaries. */
 export const HomeItemShelf = pattern(
-  ({ title, items, showSummaries }: PatternState<ItemShelfInput>) => {
-    const setting = showSummaries;
+  (state: PatternState<ItemShelfInput>) => {
+    const { title, items, showSummaries: setting } = state;
     const summaries = setting === undefined ? false : setting.get();
     return {
       [UI]: (
         <section>
           <h2>{title}</h2>
           {setting !== undefined && (
-            <button type="button" onClick={toggleSummaries({ setting })}>
+            <button type="button" onClick={toggleSummaries(state)}>
               {summaries ? "Hide summaries" : "Show summaries"}
             </button>
           )}
-          <ul>
-            {items.slice(0, 20).map((item) => (
-              <li>{item.title}{summaries && <p>{item.summary}</p>}</li>
-            ))}
-          </ul>
+          <p>
+            {(summaries ? state.details ?? items : items).slice(0, 20).join(
+              " · ",
+            )}
+          </p>
         </section>
       ),
     };
@@ -260,23 +252,14 @@ export const HomeItemShelf = pattern(
 /** Composes private Home state with named space and item bindings. */
 export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
   const visible = viewer === state.owner;
-  const actions = visible
-    ? {
-      addFavorite: addFavorite(state),
-      removeFavorite: removeFavorite(state),
-      tagFavorite: tagFavorite(state),
-      addLegacy: addLegacy(state),
-      registerManaged: registerManaged(state),
-      renameManaged: renameManaged(state),
-      removeManaged: removeManaged(state),
-      selectTab: selectTab(state),
-      selectSpace: selectSpace(state),
-    }
-    : undefined;
-
-  if (actions === undefined) return { [UI]: <p>Home unavailable</p>, actions };
-
+  const tabAction = selectTab(state);
+  const spaceAction = selectSpace(state);
+  const dropFavorite = removeFavorite(state);
+  const dropManaged = removeManaged(state);
   const { favorites, managed, shared, tab, selected, defaultAppUrl } = state;
+  const joined = visible
+    ? shared.filter((entry) => entry.membership === "joined")
+    : [];
   const current = selected !== undefined &&
       (managed.some((row) => row.kind === "space" && row.source === selected) ||
         shared.some((row) =>
@@ -286,27 +269,47 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     : undefined;
   const tabs: Tab[] = ["overview", "favorites", "spaces"];
   return {
-    actions,
-    defaultAppUrl,
-    [UI]: (
+    addFavorite: addFavorite(state),
+    removeFavorite: dropFavorite,
+    tagFavorite: tagFavorite(state),
+    addLegacy: addLegacy(state),
+    registerManaged: registerManaged(state),
+    renameManaged: renameManaged(state),
+    removeManaged: dropManaged,
+    selectTab: tabAction,
+    selectSpace: spaceAction,
+    defaultAppUrl: visible ? defaultAppUrl : undefined,
+    [UI]: !visible ? <p>Home unavailable</p> : (
       <section>
         <h1>Home</h1>
         <nav>
           {tabs.map((tab) => (
             <button
               type="button"
-              onClick={() => actions.selectTab({ tab })}
+              onClick={() => tabAction({ tab })}
             >
               {tab}
             </button>
           ))}
         </nav>
         {tab === "overview" && (
-          <HomeOverview
-            favorites={favorites}
-            managed={managed}
-            shared={shared}
-          />
+          <section>
+            <HomeOverview
+              managedCount={managed.length}
+              joinedCount={joined.length}
+            />
+            <ul>
+              {shared.filter((entry) => entry.membership === "joined").slice(
+                0,
+                5,
+              ).map((entry) => <li>{entry.title}</li>)}
+            </ul>
+            <ul>
+              {favorites.slice(-5).toReversed().map((favorite) => (
+                <li>{favorite.item.title}</li>
+              ))}
+            </ul>
+          </section>
         )}
         {tab === "favorites" && (
           <ul>
@@ -315,7 +318,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                 {row.item.title}
                 <button
                   type="button"
-                  onClick={() => actions.removeFavorite({ item: row.item })}
+                  onClick={() => dropFavorite({ item: row.item })}
                 >
                   Remove favorite
                 </button>
@@ -333,14 +336,14 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                   {row.kind === "space" && (
                     <button
                       type="button"
-                      onClick={() => actions.selectSpace({ space: row.source })}
+                      onClick={() => spaceAction({ space: row.source })}
                     >
                       Open space
                     </button>
                   )}
                   <button
                     type="button"
-                    onClick={() => actions.removeManaged({ row })}
+                    onClick={() => dropManaged({ row })}
                   >
                     Remove from Home
                   </button>
@@ -355,7 +358,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                   {row.membership === "joined" && (
                     <button
                       type="button"
-                      onClick={() => actions.selectSpace({ space: row.source })}
+                      onClick={() => spaceAction({ space: row.source })}
                     >
                       Open space
                     </button>
@@ -364,7 +367,10 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
               ))}
             </ul>
             {current !== undefined && (
-              <HomeItemShelf title={current.title} items={current.items} />
+              <HomeItemShelf
+                title={current.title}
+                items={current.items.slice(0, 20).map((item) => item.title)}
+              />
             )}
           </div>
         )}

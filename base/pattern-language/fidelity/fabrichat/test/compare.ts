@@ -87,10 +87,6 @@ const refusals = new Map([
     "[PLAN-14] unsupported value type Available(String)",
   ],
   ["probes/flow.tsx", "[D18] write to publicCount"],
-  [
-    "../../survey/fabrichat/main.tsx",
-    "[Unresolved type] intersection requires records or rows",
-  ],
 ]);
 
 async function compare(entry: string) {

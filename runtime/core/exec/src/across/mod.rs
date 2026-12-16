@@ -60,10 +60,22 @@ pub fn transfer(
     from: &LabelDictionary,
     to: &mut LabelDictionary,
 ) -> Result<Datum, Refusal> {
+    transfer_observing(value, from, to, &to.public())
+}
+
+/// Carries the source audience on every independently selectable value.
+/// Observing an unchanged field preserves its value-bound evidence.
+pub fn transfer_observing(
+    value: &Datum,
+    from: &LabelDictionary,
+    to: &mut LabelDictionary,
+    audience: &TimedLabel,
+) -> Result<Datum, Refusal> {
     fn visit(
         value: &Datum,
         from: &LabelDictionary,
         to: &mut LabelDictionary,
+        audience: &TimedLabel,
         depth: u8,
         remaining: &mut usize,
     ) -> Result<Datum, Refusal> {
@@ -73,7 +85,7 @@ pub fn transfer(
         *remaining -= 1;
         let mut data = (*value.value).clone();
         let mut convert = |child: &mut Datum| -> Result<(), Refusal> {
-            *child = visit(child, from, to, depth + 1, remaining)?;
+            *child = visit(child, from, to, audience, depth + 1, remaining)?;
             Ok(())
         };
         match &mut data {
@@ -92,7 +104,11 @@ pub fn transfer(
             }
             _ => {}
         }
-        Ok(Datum::new(data, translate(&value.label, from, to)?))
+        let mut label = translate(&value.label, from, to)?;
+        if audience != &to.public() {
+            label = to.observe(&label, audience).map_err(|_| Refusal::Refused)?;
+        }
+        Ok(Datum::new(data, label))
     }
-    visit(value, from, to, 0, &mut 1_000_000)
+    visit(value, from, to, audience, 0, &mut 1_000_000)
 }

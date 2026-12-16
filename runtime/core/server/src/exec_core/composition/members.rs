@@ -12,7 +12,155 @@ pub struct Projection {
     pub(super) instance: Id,
 }
 
+/// The occurrence label guards availability even when an export is absent.
+pub struct ReferenceSite {
+    pub handle: Id,
+    pub interface: InterfaceId,
+    pub role: commonfabric_core_exec::roles::Role,
+    pub label: TimedLabel,
+}
+
 impl Frame {
+    /// Projects the verified provider under the current reader's clearance.
+    /// An event has a handle but no stored occurrence to bind it to yet.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_reference(
+        &self,
+        reader: &VerifiedPlan,
+        site: ReferenceSite,
+        provider: &Declaration,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        source_labels: Option<(&mut LabelDictionary, TimedLabel)>,
+        world: &mut World,
+        session: &Session,
+    ) -> HostResult<()> {
+        let ReferenceSite {
+            handle,
+            interface,
+            role,
+            label,
+        } = site;
+        if self.hash != provider.plan.hash() || !reader.accepts_slot(interface, &provider.plan) {
+            return Err("Mismatched instance".into());
+        }
+        if !role.can_read() {
+            return Err("Unavailable instance".into());
+        }
+        let mut projected = Vec::new();
+        let mut source_labels = source_labels;
+        let mut counters = EvalCounters::default();
+        for (&field, required) in &reader.interface.requires[&interface].outputs {
+            let slot = (handle, interface, Some(field));
+            let optional_inner = match reader.types[required.ty.ty.0 as usize] {
+                TypeDef::Optional { value } => Some(value),
+                _ => None,
+            };
+            let is_optional = required.ty.optional || optional_inner.is_some();
+            // A read does not grant a writable endpoint; an optional setter
+            // stays absent until the host supplies a grant.
+            if optional_inner.is_some_and(|inner| {
+                matches!(
+                    reader.types[inner.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::Writable { .. }
+                    }
+                )
+            }) {
+                projected.push((slot, Some(Datum::new(Value::Undefined, label.clone()))));
+                continue;
+            }
+            let output = provider
+                .plan
+                .interface
+                .outputs
+                .values()
+                .find(|out| out.name.accepts(&required.name));
+            let value = if let Some(output) = output {
+                let column = output
+                    .fields
+                    .values()
+                    .find(|f| f.name.accepts(&required.name));
+                let matched = column.filter(|c| {
+                    reader.accepts_export(required.ty.ty, &provider.plan, c.ty.ty)
+                        || optional_inner.is_some_and(|inner| {
+                            reader.accepts_export(inner, &provider.plan, c.ty.ty)
+                        })
+                });
+                if let Some(column) = matched {
+                    let wrap_some = optional_inner.is_some()
+                        && !matches!(
+                            provider.plan.types[column.ty.ty.0 as usize],
+                            TypeDef::Optional { .. }
+                        );
+                    let name = String::from_utf16(&output.name.current.to_utf16())?;
+                    let datum = if let Some((source, audience)) = source_labels.as_mut() {
+                        self.export(provider, identity, source, &name, &mut counters)
+                            .ok()
+                            .and_then(|p| {
+                                commonfabric_core_exec::across::transfer_observing(
+                                    &p.datum, source, labels, audience,
+                                )
+                                .ok()
+                            })
+                    } else {
+                        self.export(provider, identity, labels, &name, &mut counters)
+                            .ok()
+                            .map(|p| p.datum)
+                    };
+                    datum.map(|d| {
+                        if wrap_some && !matches!(*d.value, Value::Undefined | Value::Some(_)) {
+                            let l = d.label.clone();
+                            Datum::new(Value::Some(d), l)
+                        } else {
+                            d
+                        }
+                    })
+                } else if is_optional {
+                    Some(Datum::new(Value::Undefined, label.clone()))
+                } else if column.is_none() {
+                    return Err("Missing export field".into());
+                } else {
+                    return Err("Mismatched export".into());
+                }
+            } else {
+                Some(Datum::new(Value::Undefined, label.clone()))
+            };
+            projected.push((slot, value));
+        }
+        // A later field can still fail its contract. Install nothing until all
+        // fields have been checked.
+        world
+            .instance_roles
+            .insert(handle, (self.actor.principal.as_str().into(), role));
+        let view = (handle, interface, None);
+        let flag = |b| Datum::new(Value::Bool(b), label.clone());
+        world.member_unavailable.insert(view, flag(false));
+        world.member_values.insert(
+            view,
+            Datum::new(
+                if crate::http::root_view(&provider.plan).is_some() {
+                    Value::Some(flag(true))
+                } else {
+                    Value::Undefined
+                },
+                label.clone(),
+            ),
+        );
+        for (slot, value) in projected {
+            let readable = value.as_ref().is_some_and(|v| {
+                commonfabric_core_exec::cfc::readable(v, session.clearance(), labels) == Ok(true)
+            });
+            world.member_unavailable.insert(slot, flag(!readable));
+            if readable && let Some(value) = value {
+                world.member_values.insert(slot, value);
+            } else {
+                world.member_values.remove(&slot);
+            }
+        }
+        Ok(())
+    }
+
     pub fn export(
         &self,
         decl: &Declaration,

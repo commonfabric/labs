@@ -1,0 +1,119 @@
+{
+  "title": "An attempt that ended before any part of a response has no usage record, so a run that sent its request again states its whole cost",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-23"
+    ],
+    "does": "Today's harness is given its prices by its process."
+  },
+  "checks": {
+    "clauses": [
+      "AH-USAGE-5"
+    ],
+    "requirements": [
+      "AGENT-23"
+    ],
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  "profile": {
+    "base": "base"
+  },
+  "fixtures": {
+    "gateways": {
+      "kit": {
+        "prices": {
+          "name": "kit-prices",
+          "version": "7",
+          "currency": "USD",
+          "models": {
+            "gpt-kit": {
+              "input": 10,
+              "output": 20,
+              "cache_read": 1,
+              "cache_write": 10
+            }
+          }
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "status": {
+            "code": 503,
+            "body": {}
+          }
+        }
+      },
+      {
+        "respond": "drop"
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Hello.",
+            "usage": {
+              "input_tokens": 100000,
+              "output_tokens": 50000,
+              "cached_input_tokens": 0,
+              "cache_write_tokens": 0
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Say hello."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "count": [
+          {
+            "of": {
+              "kind": "model-attempt"
+            },
+            "is": 3
+          },
+          {
+            "of": {
+              "kind": "usage"
+            },
+            "is": 1
+          }
+        ],
+        "holds": [
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/usage/direct/records",
+                "equals": 1
+              },
+              {
+                "pointer": "/body/report/usage/direct/estimated_cost/total"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

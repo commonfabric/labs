@@ -23,6 +23,7 @@ pub(super) fn evaluate(
             "type": media,
             "size": bytes.len() as f64,
         }),
+        Instance(_) => return Err("expected an instance argument field".into()),
         Slot(i) => slots.get(*i).ok_or("missing expression binding")?.clone(),
         Record(fields) => Json::Object(
             fields

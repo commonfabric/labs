@@ -25,10 +25,11 @@ use harness_records::{
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
-use harness_store::{NewEvent, digest};
+use harness_store::{NewEvent, Store, StoreError, digest};
 use serde_json::Value;
 
 use crate::{
+    calls::Unsettled,
     config::Notices,
     context::Context,
     failure::{self, Step, Stop},
@@ -44,13 +45,15 @@ use crate::{
 /// What the model is told at the request after which two remain (AGENT-10).
 const LIMIT_NOTE: &str = "After this request, two model requests remain in this run.";
 
-/// What a call's outcome says where the call was not run because its run
+/// What a call's outcome says where the call was never sent because its run
 /// ended first.
 const NOT_RUN: &str = "The call was not run, because its run ended first.";
 
 /// What a child run holds from the `delegate` call that started it
 /// (AGENT-55).
 pub(crate) struct Grant {
+    /// A child must stop by its parent's deadline, even when it starts later.
+    pub(crate) deadline: Timestamp,
     /// The evidence of the direct commands of the parent's turn.
     pub(crate) evidence: Vec<PromptEvidence>,
     /// The `delegate` call.
@@ -106,6 +109,8 @@ pub(crate) struct RunState {
     pub(crate) failed_attempts: u32,
     /// The attempts to replace the context since it was last replaced.
     pub(crate) summary_attempts: u32,
+    /// The step whose attempt to replace the context failed last.
+    pub(crate) replacement_failed: Option<u64>,
     pub(crate) response: Option<Response>,
     /// How many tool calls have an outcome.
     pub(crate) calls: u64,
@@ -130,6 +135,9 @@ pub(crate) struct RunState {
     /// Whether the model was told that two requests remain.
     pub(crate) warned: bool,
     pub(crate) awaiting: Vec<Awaited>,
+    /// When the run began to wait on each call that was pending, from which
+    /// the call's deadline is counted, also after a resume (TOOL-12).
+    pub(crate) awaited_since: Vec<(CallId, Timestamp)>,
     /// Whether a request to cancel the run is stored (AGENT-18).
     pub(crate) cancel_requested: bool,
     /// The attempt whose destinations the run last recorded a decision
@@ -188,6 +196,9 @@ impl RunState {
                 let failed = matches!(attempt.result, AttemptResult::Failed { .. });
                 if of_summary(attempt.attempt.as_str()) {
                     self.summary_attempts += 1;
+                    if failed {
+                        self.replacement_failed = Some(self.step);
+                    }
                 } else if failed {
                     self.failed_attempts += 1;
                 }
@@ -264,16 +275,7 @@ impl RunState {
                 }
                 self.receipts.extend(record.receipts.iter().cloned());
                 let raw = outcome.raw.as_ref();
-                for resource in raw
-                    .and_then(|raw| raw.outcome.as_ref())
-                    .into_iter()
-                    .flat_map(|outcome| &outcome.resources)
-                {
-                    self.resources.push(CallResource {
-                        call: record.call.clone(),
-                        resource: resource.clone(),
-                    });
-                }
+                self.resources.extend(call_resources(outcome));
                 if record.outcome.disposition != Disposition::Ok {
                     return Ok(());
                 }
@@ -319,6 +321,15 @@ impl RunState {
                     RunStatus::Awaiting { awaited } => awaited.clone(),
                     _ => Vec::new(),
                 };
+                for awaited in &self.awaiting {
+                    if !self
+                        .awaited_since
+                        .iter()
+                        .any(|(call, _)| *call == awaited.call)
+                    {
+                        self.awaited_since.push((awaited.call.clone(), event.time));
+                    }
+                }
             }
             _ => {}
         }
@@ -405,6 +416,22 @@ impl Files for CallFiles<'_> {
     }
 }
 
+/// The usage records of a session's runs and of those of its children, at any
+/// depth.
+fn recorded_usage(store: &Store, session: &SessionId) -> Result<Vec<UsageRecord>, StoreError> {
+    let mut records = Vec::new();
+    let mut sessions = vec![session.clone()];
+    while let Some(session) = sessions.pop() {
+        for event in store.events(&session, 0, u64::MAX >> 1)? {
+            if let EventBody::Usage(record) = event.body {
+                records.push(record);
+            }
+        }
+        sessions.extend(store.children(&session)?);
+    }
+    Ok(records)
+}
+
 /// Sends the parts of a response in progress to the callers that follow
 /// the run (AGENT-25).
 struct AttemptParts<'a> {
@@ -412,9 +439,16 @@ struct AttemptParts<'a> {
     session: &'a SessionId,
     run: &'a harness_records::RunId,
     attempt: &'a AttemptId,
+    /// Whether some part of the response has arrived.
+    arrived: std::sync::atomic::AtomicBool,
 }
 
 impl Parts for AttemptParts<'_> {
+    fn arrived(&self) {
+        self.arrived
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     fn text(&self, text: &str) {
         self.notices.notice(Notice {
             session: self.session.clone(),
@@ -450,8 +484,18 @@ pub(crate) struct Run {
     pub(crate) deadline: Timestamp,
     /// The usage of each child that has ended, with its own children's.
     pub(crate) child_usage: HashMap<SessionId, UsageTotal>,
+    /// What each child that has ended is known to have cost, in the currency
+    /// of the profile's limit on cost.
+    child_spent: HashMap<SessionId, Option<f64>>,
+    /// The calls the run ended before recording.
+    pub(crate) unsettled: Vec<Unsettled>,
     /// The events the run has made and not yet appended.
     pending: Vec<NewEvent>,
+    /// The events of the attempt that fails the run. They are appended with
+    /// the run's terminal event, so no log holds the one without the other,
+    /// and a run that is resumed sends no request again that had failed it
+    /// (AGENT-17, AGENT-47).
+    last_attempt: Vec<NewEvent>,
     /// Whether the run was about to complete when a caller's message was
     /// found that no request had held, so that the next step is a request
     /// (AGENT-11).
@@ -495,7 +539,10 @@ impl Run {
             through: None,
             deadline: Timestamp(0),
             child_usage: HashMap::new(),
+            child_spent: HashMap::new(),
+            unsettled: Vec::new(),
             pending: Vec::new(),
+            last_attempt: Vec::new(),
             files,
             h,
             live,
@@ -519,6 +566,9 @@ impl Run {
                 .map_or(0, |started| started.0)
                 .saturating_add(run.live.profile().limits.elapsed_ms),
         );
+        if let Some(grant) = &run.grant {
+            run.deadline = run.deadline.min(grant.deadline);
+        }
         Ok(run)
     }
 
@@ -541,6 +591,11 @@ impl Run {
 
     pub(crate) fn now(&self) -> Timestamp {
         self.h.setup().clock.now()
+    }
+
+    #[cfg(feature = "faults")]
+    pub(crate) fn has(&self, defect: crate::config::Defect) -> bool {
+        self.h.setup().options.defect == Some(defect)
     }
 
     pub(crate) fn mode(&self) -> EnforcementMode {
@@ -671,7 +726,7 @@ impl Run {
                 Err(Stop::Cancel) => RunOutcome::Cancelled,
                 Err(Stop::Store(failure)) => return Err(failure),
             };
-            if let Some(report) = self.end(outcome).await? {
+            if let Some(report) = self.end(outcome, true).await? {
                 return Ok(report);
             }
             self.overtaken = true;
@@ -679,15 +734,30 @@ impl Run {
     }
 
     /// Ends the run as failed with the class `interrupted` (RUN-25).
-    pub(crate) async fn interrupt(mut self) -> Result<TerminalReport, Failure> {
-        let interrupted = RunOutcome::Failed {
-            failure: failure::failure(
-                Class::interrupted(),
-                harness_records::Boundary::Configuration,
-                "The run was in flight when its process ended, and it was not resumed.",
+    /// `differs` is the field of the session's snapshot for which the
+    /// session was refused a restore, where it was.
+    pub(crate) async fn interrupt(
+        mut self,
+        differs: Option<&'static str>,
+    ) -> Result<TerminalReport, Failure> {
+        let message = match differs {
+            None => "The run was in flight when its process ended, and it was not resumed.".into(),
+            Some(field) => format!(
+                "The run was in flight when its process ended, and its session could not be \
+                 restored: its snapshot's `{field}` differs."
             ),
         };
-        self.end(interrupted)
+        let interrupted = RunOutcome::Failed {
+            failure: Failure {
+                field: differs.map(Into::into),
+                ..failure::failure(
+                    Class::interrupted(),
+                    harness_records::Boundary::Configuration,
+                    message,
+                )
+            },
+        };
+        self.end(interrupted, differs.is_none())
             .await?
             .ok_or_else(|| failure::corrupt("a failed run did not end"))
     }
@@ -702,6 +772,11 @@ impl Run {
         loop {
             if self.flight.canceled.is_canceled() {
                 return Err(Stop::Cancel);
+            }
+            // The limit is on what the model wrote, so a run that is resumed
+            // after the response that passed it is at the limit too.
+            if self.state.output_bytes > self.live.profile().limits.output_bytes {
+                return Err(Stop::Fail(failure::limit(LimitName::OutputBytes)));
             }
             if self.state.open_calls() {
                 self.calls().await?;
@@ -830,15 +905,30 @@ impl Run {
         Ok(())
     }
 
-    /// What the run and its children have cost in `currency`, which is what
-    /// the profile's limit on cost counts: for each total, the cost the
-    /// services reported and otherwise the estimate (AGENT-10, AGENT-23).
+    /// What the run and its children are known to have cost in `currency`,
+    /// which is what the profile's limit on cost counts (AGENT-10).
     fn spent(&mut self, currency: &str) -> Step<Option<f64>> {
-        let children = self.children_usage()?;
-        Ok(usage::spent(
-            &usage::run(&self.state.usage, children).with_children,
-            currency,
-        ))
+        let mut known: Vec<f64> = usage::spent(&self.state.usage, currency)
+            .into_iter()
+            .collect();
+        for child in &self.state.children {
+            if child.state.is_none() {
+                continue;
+            }
+            let spent = match self.child_spent.get(&child.session) {
+                Some(spent) => *spent,
+                None => {
+                    let spent = usage::spent(
+                        &recorded_usage(&self.h.setup().store, &child.session)?,
+                        currency,
+                    );
+                    self.child_spent.insert(child.session.clone(), spent);
+                    spent
+                }
+            };
+            known.extend(spent);
+        }
+        Ok(known.into_iter().reduce(|sum, amount| sum + amount))
     }
 
     /// The usage of each child that has ended, read from the child's own
@@ -870,6 +960,10 @@ impl Run {
         if self.flight.canceled.is_canceled() {
             return Err(Stop::Cancel);
         }
+        #[cfg(feature = "faults")]
+        if self.has(crate::config::Defect::StepSlowed) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         self.deliver()?;
         let limits = self.live.profile().limits.clone();
         if self.state.step >= limits.model_requests {
@@ -890,11 +984,7 @@ impl Run {
         }
         self.fit().await?;
         let (attempt, number, started, response) = self.attempts().await?;
-        self.respond(attempt, number, started, response).await?;
-        if self.state.output_bytes > limits.output_bytes {
-            return Err(Stop::Fail(failure::limit(LimitName::OutputBytes)));
-        }
-        Ok(())
+        self.respond(attempt, number, started, response).await
     }
 
     /// The model's context size in tokens: the smaller of what the profile
@@ -916,6 +1006,9 @@ impl Run {
         let per_token = self.h.setup().options.bytes_per_token;
         if let ContextReplacement::AtShare { share } = self.live.profile().context_replacement
             && self.context.tokens(per_token) as f64 >= share.get() * size as f64
+            // A run that is resumed in the step whose replacement failed
+            // goes on as it would have: a later step tries again.
+            && self.state.replacement_failed != Some(self.state.step)
         {
             self.replace().await?;
         }
@@ -1030,9 +1123,12 @@ impl Run {
         Ok(())
     }
 
-    /// Sends one attempt and returns what the adapter returned.
+    /// Sends one attempt and returns what the adapter returned. An attempt
+    /// for which the service sent any part of a response has a usage, with
+    /// nothing in it where the service reported none, and so has one that
+    /// the run's end cut short (AGENT-23).
     async fn send(
-        &self,
+        &mut self,
         attempt: &AttemptId,
         number: u32,
         purpose: Purpose,
@@ -1066,8 +1162,32 @@ impl Run {
             session: &self.live.id,
             run: &self.flight.run,
             attempt,
+            arrived: std::sync::atomic::AtomicBool::new(false),
         };
-        self.attend(self.live.gateway.send(request, &parts)).await
+        let sent = self.attend(self.live.gateway.send(request, &parts)).await;
+        let arrived = parts.arrived.load(std::sync::atomic::Ordering::Acquire);
+        let unreported = || usage::unreported(&self.live.profile().model.model);
+        match sent {
+            Ok(Ok(mut response)) => {
+                response.usage.get_or_insert_with(unreported);
+                Ok(Ok(response))
+            }
+            Ok(Err(mut failed)) => {
+                if arrived {
+                    failed.usage.get_or_insert_with(|| Box::new(unreported()));
+                }
+                Ok(Err(failed))
+            }
+            Err(stop) => {
+                if arrived {
+                    let record = self.usage_of(attempt, unreported(), None);
+                    self.push(record, None);
+                    // The run ends now, and takes the record with it.
+                    self.last_attempt = std::mem::take(&mut self.pending);
+                }
+                Err(stop)
+            }
+        }
     }
 
     /// Replaces the context with a summary of it, as an event. A
@@ -1176,10 +1296,11 @@ impl Run {
                     if let Some(usage) = response.usage {
                         self.push(self.usage_of(&attempt, usage, response.model), None);
                     }
-                    self.flush()?;
                     if retried {
+                        self.flush()?;
                         continue;
                     }
+                    self.last_attempt = std::mem::take(&mut self.pending);
                     return Err(Stop::Fail(failure::failure(
                         LoopClass::EmptyResponse.into(),
                         harness_records::Boundary::Run,
@@ -1198,8 +1319,8 @@ impl Run {
             if let Some(usage) = failed.usage {
                 self.push(self.usage_of(&attempt, *usage, None), None);
             }
-            self.flush()?;
             let Some(wait) = wait else {
+                self.last_attempt = std::mem::take(&mut self.pending);
                 return Err(Stop::Fail(Failure {
                     detail: failed.detail.map(String::from),
                     ..failure::failure(
@@ -1209,6 +1330,7 @@ impl Run {
                     )
                 }));
             };
+            self.flush()?;
             let until = Timestamp(self.now().0.saturating_add(wait));
             self.attend(self.h.setup().clock.at(until)).await?;
         }
@@ -1272,6 +1394,10 @@ impl Run {
         // The context takes the service's count from the event, as a
         // context read from the log does.
         self.flush()?;
+        #[cfg(feature = "faults")]
+        if self.has(crate::config::Defect::SyncSkipped) {
+            return Ok(());
+        }
         self.sync().await
     }
 
@@ -1327,8 +1453,12 @@ impl Run {
     /// call without its result. Returns `None` where the run goes on
     /// instead, because it would have completed while a caller's message
     /// had been in no request.
-    async fn end(&mut self, outcome: RunOutcome) -> Result<Option<TerminalReport>, Failure> {
-        let ended = self.close(outcome).await;
+    async fn end(
+        &mut self,
+        outcome: RunOutcome,
+        restored: bool,
+    ) -> Result<Option<TerminalReport>, Failure> {
+        let ended = self.close(outcome, restored).await;
         match ended {
             Ok(report) => Ok(report),
             Err(Stop::Store(failure)) => Err(failure),
@@ -1337,16 +1467,33 @@ impl Run {
         }
     }
 
-    async fn close(&mut self, outcome: RunOutcome) -> Step<Option<TerminalReport>> {
+    async fn close(&mut self, outcome: RunOutcome, restored: bool) -> Step<Option<TerminalReport>> {
         // What the run had made and not appended belongs to a step that
         // did not complete.
         self.pending.clear();
+        // Commit the final outcomes with the terminal event. A restart
+        // between them could otherwise continue a failed run (AGENT-47).
+        Box::pin(self.close_started(restored)).await?;
+        self.pending.append(&mut self.last_attempt);
+        let mut resources = self.state.resources.clone();
+        let mut closed = 0;
+        for event in &self.pending {
+            if let EventBody::ToolCallOutcome(outcome) = &event.body {
+                closed += 1;
+                resources.extend(call_resources(outcome));
+            }
+        }
+        let mut spent = self.state.usage.clone();
+        spent.extend(self.pending.iter().filter_map(|event| match &event.body {
+            EventBody::Usage(record) => Some(record.clone()),
+            _ => None,
+        }));
         let open: Vec<(ResponseId, usize, ResponseCall)> = match &self.state.response {
             Some(response) => response
                 .calls
                 .iter()
                 .enumerate()
-                .skip(response.outcomes)
+                .skip(response.outcomes + closed)
                 .map(|(ordinal, call)| (response.id.clone(), ordinal, call.clone()))
                 .collect(),
             None => Vec::new(),
@@ -1396,9 +1543,9 @@ impl Run {
                 ended: self.now(),
                 mode: snapshot.profile.enforcement,
                 reduced_assurance: snapshot.reduced_assurance.clone(),
-                usage: usage::run(&self.state.usage, children),
+                usage: usage::run(&spent, children),
                 children: self.state.children.clone(),
-                resources: self.state.resources.clone(),
+                resources,
             };
             let ended = Box::new(RunEnded {
                 report: report.clone(),
@@ -1449,6 +1596,20 @@ impl SessionFiles {
             }
         }
     }
+}
+
+/// Resources a tool's raw outcome contributes to the terminal report.
+fn call_resources(outcome: &ToolCallOutcome) -> impl Iterator<Item = CallResource> {
+    outcome
+        .raw
+        .as_ref()
+        .and_then(|raw| raw.outcome.as_ref())
+        .into_iter()
+        .flat_map(|outcome| &outcome.resources)
+        .map(|resource| CallResource {
+            call: outcome.record.call.clone(),
+            resource: resource.clone(),
+        })
 }
 
 /// Whether a response holds no text and no tool call (AGENT-17).

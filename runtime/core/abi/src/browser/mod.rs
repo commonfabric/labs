@@ -20,6 +20,7 @@ use crate::{
 
 mod collaborative;
 mod evidence;
+mod presence;
 pub use commonfabric_core_protocol::payload::outcome;
 mod render;
 pub(super) mod server;
@@ -51,7 +52,8 @@ impl Core {
                 payload: named_values(&mut read)?,
             };
             read.finish()?;
-            self.browser
+            let mut output = self
+                .browser
                 .submit_with(gesture, now_ms, |result| {
                     encode_reply(|| {
                         let mut output = Writer::success();
@@ -76,7 +78,9 @@ impl Core {
                         Ok(output)
                     }
                     other => Err(refusal(other)),
-                })
+                })?;
+            presence::append(self, &mut output, None);
+            Ok(output)
         })())
     }
 
@@ -87,7 +91,8 @@ impl Core {
             let now_ms = time(&mut read)?;
             read.finish()?;
             let deadline = self.browser.next_deadline(now_ms);
-            self.browser
+            let mut output = self
+                .browser
                 .tick_with(now_ms, |mut batch| {
                     if !self.retired.is_empty() {
                         batch
@@ -105,7 +110,9 @@ impl Core {
                     })
                 })
                 .inspect(|_| self.retired.clear())
-                .map_err(refusal)
+                .map_err(refusal)?;
+            presence::append(self, &mut output, Some(deadline.is_some()));
+            Ok(output)
         })())
     }
 
@@ -134,6 +141,9 @@ impl Core {
 
     fn deliver_message(&mut self, bytes: &[u8]) -> Result<Writer> {
         let (fragment, mut read) = Reader::message(bytes)?;
+        if fragment == 0x46 {
+            return presence::receive(self, read).or_else(|_| Ok(Writer::success()));
+        }
         let tag = match fragment {
             4..=7 | 0x14 | 0x25 | 0x36 | 0x44 => fragment & 15,
             0..=3 | 8..=12 => return Err(Error::Encoding),
@@ -727,6 +737,18 @@ fn literal_tag(read: &mut Reader<'_>, depth: usize, tag: u8) -> Result<Literal> 
         8 => Literal::Array {
             elements: list(read, |read| literal(read, depth + 1))?,
         },
+        9 => {
+            let fields = list(read, |read| {
+                Ok(LiteralField {
+                    field: read.u32()?,
+                    value: literal(read, depth + 1)?,
+                })
+            })?;
+            if fields.windows(2).any(|pair| pair[0].field >= pair[1].field) {
+                return Err(Error::Encoding);
+            }
+            Literal::Record { fields }
+        }
         _ => return Err(Error::Encoding),
     })
 }
@@ -889,6 +911,11 @@ fn encode_value(
             row_target(write, row, causes)?;
             write.u32(field.0)?;
             return write.byte(u8::from(*writable));
+        }
+        Reference(commonfabric_core_exec::Reference::ExternalInstance(target)) if typed => {
+            write.byte(29)?;
+            write.bytes(&target.0)?;
+            return write.bytes(target.1.as_bytes());
         }
         Reference(commonfabric_core_exec::Reference::Handle(id)) => {
             write.byte(22)?;
@@ -1077,6 +1104,9 @@ impl Inputs<'_> {
             22 => Value::Reference(commonfabric_core_exec::Reference::Handle(id_from_bytes(
                 &read.fixed()?,
             ))),
+            29 if self.1 => Value::Reference(commonfabric_core_exec::Reference::ExternalInstance(
+                Box::new((read.fixed()?, id_from_bytes(&read.fixed()?))),
+            )),
             23 => Value::Principal(read_text(read)?),
             24 => Value::Opaque(Bytes(blob(read)?.to_vec())),
             25 => Value::Set(list(read, child)?),
@@ -1393,8 +1423,14 @@ mod tests {
             b"CRAB\x01\0\x01\0\0\0\0\0\0\0\0\0\0\0"
         );
         let tick = b"CRAB\x01\0\0\0\0\0\0\0\0";
-        assert_eq!(core.tick(tick), b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0");
+        assert_eq!(
+            core.tick(tick),
+            b"CRAB\x01\0\0\0\0\0\x01\0\0\0\x08\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+        );
         assert_eq!(core.deliver(&request)[5], 1);
-        assert_eq!(core.tick(tick), b"CRAB\x01\0\0\0\0\0\0\0\0\0");
+        assert_eq!(
+            core.tick(tick),
+            b"CRAB\x01\0\0\0\0\0\0\0\0\0\xff\xff\xff\xff\xff\xff\xff\xff\0\0\0\0"
+        );
     }
 }
