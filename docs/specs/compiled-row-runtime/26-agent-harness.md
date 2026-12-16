@@ -232,7 +232,12 @@ of a session of its own (AGENT-39).
   started has ended. The terminal state is reported after that (AH-LIFE-3). A
   request to cancel is stored when it arrives, before it is answered, so a run
   whose process ends after a cancel was accepted is canceled when it is resumed
-  and is not continued.
+  and is not continued. A call that was sent before its run ended, by a cancel
+  or by a limit, is never recorded as not run. Its provider is asked to cancel
+  it and then for its outcome, within a bound, and an outcome it gives is
+  recorded as the call's. Where it gives none, the record says that the call was
+  sent and that its effect is unknown, and the model of a later turn is told so.
+  Only a call that was never sent is recorded as not run.
 - **AGENT-19.** The loop replaces a session's context when the next
   request would pass a threshold that the snapshot states as a share of
   the model's context size, or never, where the snapshot says replacement
