@@ -237,6 +237,24 @@ async fn a_stream_that_ends_before_its_last_event_may_be_sent_again() {
 }
 
 #[tokio::test]
+async fn agent_23_an_adapter_says_that_a_response_began_where_a_part_of_one_arrived() {
+    for format in [WireFormat::Responses, WireFormat::ChatCompletions] {
+        let cut = sse(&[delta_event(format)]);
+        let overloaded = Respond::Status(StatusReply {
+            code: 503,
+            body: json!({ "error": { "message": "Too many." } }),
+        });
+        for (response, begun) in [(Respond::Drop, 0), (overloaded, 0), (cut, 1)] {
+            let kit = scripted(format, vec![(response, false)]);
+            let gateway = select(format, &kit.url(), json!({}));
+            let ask = Ask::default();
+            let failure = ask.send(&*gateway).await.unwrap_err();
+            assert_eq!(ask.heard.arrived(), begun, "{format:?}: {failure:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_body_cut_short_of_its_stated_length_may_be_sent_again() {
     let server = Server::start(|_, _| {
         vec![Act::Write(

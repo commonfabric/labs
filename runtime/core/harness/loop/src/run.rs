@@ -25,7 +25,7 @@ use harness_records::{
     run::{ComparedLabel, ModelMessageRaw},
     usage::UsageSource,
 };
-use harness_store::{NewEvent, digest};
+use harness_store::{NewEvent, Store, StoreError, digest};
 use serde_json::Value;
 
 use crate::{
@@ -422,6 +422,22 @@ impl Files for CallFiles<'_> {
     }
 }
 
+/// The usage records of a session's runs and of those of its children, at any
+/// depth.
+fn recorded_usage(store: &Store, session: &SessionId) -> Result<Vec<UsageRecord>, StoreError> {
+    let mut records = Vec::new();
+    let mut sessions = vec![session.clone()];
+    while let Some(session) = sessions.pop() {
+        for event in store.events(&session, 0, u64::MAX >> 1)? {
+            if let EventBody::Usage(record) = event.body {
+                records.push(record);
+            }
+        }
+        sessions.extend(store.children(&session)?);
+    }
+    Ok(records)
+}
+
 /// Sends the parts of a response in progress to the callers that follow
 /// the run (AGENT-25).
 struct AttemptParts<'a> {
@@ -429,9 +445,16 @@ struct AttemptParts<'a> {
     session: &'a SessionId,
     run: &'a harness_records::RunId,
     attempt: &'a AttemptId,
+    /// Whether some part of the response has arrived.
+    arrived: std::sync::atomic::AtomicBool,
 }
 
 impl Parts for AttemptParts<'_> {
+    fn arrived(&self) {
+        self.arrived
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
     fn text(&self, text: &str) {
         self.notices.notice(Notice {
             session: self.session.clone(),
@@ -467,6 +490,9 @@ pub(crate) struct Run {
     pub(crate) deadline: Timestamp,
     /// The usage of each child that has ended, with its own children's.
     pub(crate) child_usage: HashMap<SessionId, UsageTotal>,
+    /// What each child that has ended is known to have cost, in the currency
+    /// of the profile's limit on cost.
+    child_spent: HashMap<SessionId, Option<f64>>,
     /// The events the run has made and not yet appended.
     pending: Vec<NewEvent>,
     /// The events of the attempt that fails the run. They are appended with
@@ -517,6 +543,7 @@ impl Run {
             through: None,
             deadline: Timestamp(0),
             child_usage: HashMap::new(),
+            child_spent: HashMap::new(),
             pending: Vec::new(),
             last_attempt: Vec::new(),
             files,
@@ -887,15 +914,30 @@ impl Run {
         Ok(())
     }
 
-    /// What the run and its children have cost in `currency`, which is what
-    /// the profile's limit on cost counts: for each total, the cost the
-    /// services reported and otherwise the estimate (AGENT-10, AGENT-23).
+    /// What the run and its children are known to have cost in `currency`,
+    /// which is what the profile's limit on cost counts (AGENT-10).
     fn spent(&mut self, currency: &str) -> Step<Option<f64>> {
-        let children = self.children_usage()?;
-        Ok(usage::spent(
-            &usage::run(&self.state.usage, children).with_children,
-            currency,
-        ))
+        let mut known: Vec<f64> = usage::spent(&self.state.usage, currency)
+            .into_iter()
+            .collect();
+        for child in &self.state.children {
+            if child.state.is_none() {
+                continue;
+            }
+            let spent = match self.child_spent.get(&child.session) {
+                Some(spent) => *spent,
+                None => {
+                    let spent = usage::spent(
+                        &recorded_usage(&self.h.setup().store, &child.session)?,
+                        currency,
+                    );
+                    self.child_spent.insert(child.session.clone(), spent);
+                    spent
+                }
+            };
+            known.extend(spent);
+        }
+        Ok(known.into_iter().reduce(|sum, amount| sum + amount))
     }
 
     /// The usage of each child that has ended, read from the child's own
@@ -1090,9 +1132,12 @@ impl Run {
         Ok(())
     }
 
-    /// Sends one attempt and returns what the adapter returned.
+    /// Sends one attempt and returns what the adapter returned. An attempt
+    /// for which the service sent any part of a response has a usage, with
+    /// nothing in it where the service reported none, and so has one that
+    /// the run's end cut short (AGENT-23).
     async fn send(
-        &self,
+        &mut self,
         attempt: &AttemptId,
         number: u32,
         purpose: Purpose,
@@ -1126,8 +1171,32 @@ impl Run {
             session: &self.live.id,
             run: &self.flight.run,
             attempt,
+            arrived: std::sync::atomic::AtomicBool::new(false),
         };
-        self.attend(self.live.gateway.send(request, &parts)).await
+        let sent = self.attend(self.live.gateway.send(request, &parts)).await;
+        let arrived = parts.arrived.load(std::sync::atomic::Ordering::Acquire);
+        let unreported = || usage::unreported(&self.live.profile().model.model);
+        match sent {
+            Ok(Ok(mut response)) => {
+                response.usage.get_or_insert_with(unreported);
+                Ok(Ok(response))
+            }
+            Ok(Err(mut failed)) => {
+                if arrived {
+                    failed.usage.get_or_insert_with(|| Box::new(unreported()));
+                }
+                Ok(Err(failed))
+            }
+            Err(stop) => {
+                if arrived {
+                    let record = self.usage_of(attempt, unreported(), None);
+                    self.push(record, None);
+                    // The run ends now, and takes the record with it.
+                    self.last_attempt = std::mem::take(&mut self.pending);
+                }
+                Err(stop)
+            }
+        }
     }
 
     /// Replaces the context with a summary of it, as an event. A

@@ -191,6 +191,10 @@ impl<'a> Held<'a> {
 }
 
 impl Parts for Held<'_> {
+    fn arrived(&self) {
+        self.parts.arrived();
+    }
+
     fn text(&self, text: &str) {
         let mut state = self.state();
         if state.repeated {
@@ -221,6 +225,8 @@ mod tests {
     struct Shown(Mutex<Vec<String>>);
 
     impl Parts for Shown {
+        fn arrived(&self) {}
+
         fn text(&self, text: &str) {
             self.0.lock().unwrap().push(text.into());
         }

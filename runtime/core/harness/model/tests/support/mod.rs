@@ -137,17 +137,27 @@ impl Attachments for Files {
     }
 }
 
-/// The parts of a response, as a follower receives them.
+/// The parts of a response, as a follower receives them, and how often the
+/// adapter said that a response had begun.
 #[derive(Default)]
-pub struct Heard(pub Mutex<Vec<String>>);
+pub struct Heard(pub Mutex<Vec<String>>, pub std::sync::atomic::AtomicUsize);
 
 impl Parts for Heard {
+    fn arrived(&self) {
+        self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn text(&self, text: &str) {
         self.0.lock().unwrap().push(text.to_owned());
     }
 }
 
 impl Heard {
+    /// How often the adapter said that a response had begun.
+    pub fn arrived(&self) -> usize {
+        self.1.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn parts(&self) -> Vec<String> {
         self.0.lock().unwrap().clone()
     }

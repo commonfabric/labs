@@ -45,8 +45,12 @@ pub fn secret(user: &str) -> Label {
 pub enum Reply {
     Respond(Box<ModelResponse>),
     Fail(GatewayFailure),
+    /// Begins a response, and fails before its end.
+    Break(GatewayFailure),
     /// Waits until the request's run is canceled.
     Hang,
+    /// Begins a response, and waits until the request's run is canceled.
+    Stall,
 }
 
 /// A response the scripted gateway returns.
@@ -198,6 +202,9 @@ impl Gateway for Script {
             }
             self.seen.lock().unwrap().push(seen);
             let reply = self.replies.lock().unwrap().pop_front();
+            if !matches!(reply, None | Some(Reply::Fail(_) | Reply::Hang)) {
+                parts.arrived();
+            }
             match reply {
                 Some(Reply::Respond(response)) => {
                     if let Some(text) = &response.text {
@@ -205,8 +212,8 @@ impl Gateway for Script {
                     }
                     Ok(*response)
                 }
-                Some(Reply::Fail(failure)) => Err(failure),
-                Some(Reply::Hang) => {
+                Some(Reply::Fail(failure) | Reply::Break(failure)) => Err(failure),
+                Some(Reply::Hang | Reply::Stall) => {
                     request.canceled.canceled().await;
                     Err(GatewayFailure {
                         class: Class::gateway(),

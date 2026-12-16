@@ -98,14 +98,17 @@ async fn agent_11_a_run_repeats_a_step_until_the_response_holds_no_call() {
             EventKind::SessionOpened,
             EventKind::TurnStarted,
             EventKind::ModelAttempt,
+            EventKind::Usage,
             EventKind::ModelMessage,
             EventKind::Decision,
             EventKind::ToolCallOutcome,
             EventKind::ModelAttempt,
+            EventKind::Usage,
             EventKind::ModelMessage,
             EventKind::Decision,
             EventKind::ToolCallOutcome,
             EventKind::ModelAttempt,
+            EventKind::Usage,
             EventKind::ModelMessage,
             EventKind::RunCompleted,
         ]
@@ -2747,7 +2750,7 @@ async fn tool_12_a_pending_calls_deadline_is_counted_from_before_a_restart() {
     );
     // The session's opening, the turn's start, the response with its
     // attempt, and the wait.
-    world.restart(Some(5));
+    world.restart(Some(6));
     world.script.push([calls(&[("ask", json!({}))])]);
     let session = world.open("one").await;
     let start = TurnStart {
@@ -3804,6 +3807,113 @@ async fn tool_1_a_provider_that_does_not_open_again_refuses_the_restore_and_ends
     // It opens later, and the run goes on.
     *world.kit.broken.lock().unwrap() = false;
     world.harness.restore(&session, None).await.unwrap();
+}
+
+/// The usage records of a session.
+fn usage_records(world: &World, session: &SessionId) -> Vec<harness_records::UsageRecord> {
+    let events = world.events(session).into_iter();
+    events
+        .filter_map(|event| match event.body {
+            EventBody::Usage(record) => Some(record),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn agent_23_an_attempt_has_a_usage_record_where_some_part_of_a_response_arrived() {
+    // A connection that fails and a refusal by a status, a response that
+    // breaks off, and one that is whole, none of which report usage.
+    let world = World::new(profile(), vec![]);
+    let session = world.open("one").await;
+    let Reply::Fail(failure) = fails(Class::gateway(), true) else {
+        unreachable!("the reply is a failure");
+    };
+    world.script.push([
+        fails(Class::gateway(), true),
+        Reply::Break(failure),
+        says("done"),
+    ]);
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    let records = usage_records(&world, &session);
+    assert_eq!(records.len(), 2);
+    for record in records {
+        assert_eq!(
+            record.usage.tokens,
+            harness_records::usage::TokenCounts::default()
+        );
+        assert_eq!(record.usage.reported_cost, None);
+    }
+    assert_eq!(report.usage.direct.records, 2);
+    assert_eq!(
+        report.usage.direct.reported_cost,
+        CostTotal::Absent(CostGap::IncompleteCoverage)
+    );
+}
+
+#[tokio::test]
+async fn agent_23_a_response_a_cancel_cut_short_has_a_usage_record() {
+    for begun in [true, false] {
+        let world = World::new(profile(), vec![]);
+        let session = world.open("one").await;
+        let reply = if begun { Reply::Stall } else { Reply::Hang };
+        world.script.push([reply]);
+        let start = TurnStart {
+            parts: vec![part(PromptRole::Context, "go")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, start).await.unwrap();
+        let (report, _) = tokio::join!(world.harness.drive(&session), async {
+            world.requested().await;
+            world.harness.cancel(&session).await
+        });
+        assert_eq!(report.unwrap().outcome, RunOutcome::Cancelled);
+        let records = usage_records(&world, &session).len();
+        assert_eq!(records, usize::from(begun));
+    }
+}
+
+#[tokio::test]
+async fn agent_10_an_attempt_with_no_usage_does_not_lift_the_limit_on_cost() {
+    let mut profile = profile();
+    profile.limits.cost = Some(harness_records::CostLimit {
+        amount: 1.0,
+        currency: "USD".into(),
+    });
+    let world = World::new(profile, vec![look()]);
+    let session = world.open("one").await;
+    let priced = |amount: Option<f64>| {
+        let Reply::Respond(mut response) = calls(&[("look", json!({}))]) else {
+            unreachable!("the reply is a response");
+        };
+        response.usage = amount.map(|amount| Usage {
+            model: "kit".into(),
+            observed_model: None,
+            tokens: harness_records::usage::TokenCounts::default(),
+            reported_cost: Some(Money {
+                amount,
+                currency: "USD".into(),
+            }),
+            estimated_cost: None,
+            estimate_gap: None,
+        });
+        Reply::Respond(response)
+    };
+    world
+        .script
+        .push([priced(None), priced(Some(1.5)), says("never sent")]);
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+
+    let RunOutcome::Failed { failure } = report.outcome else {
+        panic!("the run did not fail");
+    };
+    assert_eq!(failure.limit, Some(LimitName::Cost));
+    assert_eq!(world.script.seen().len(), 2);
 }
 
 #[tokio::test]

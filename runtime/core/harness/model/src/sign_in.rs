@@ -378,7 +378,7 @@ impl SignIn {
             })?;
         let status = reply.status;
         let body = reply
-            .collect(RESPONSE_BOUND)
+            .collect(RESPONSE_BOUND, || {})
             .await
             .map_err(|_| SignInError::Unreachable)?;
         // A body that is not JSON states nothing the protocol defines.

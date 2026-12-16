@@ -108,7 +108,7 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         let mut world = World::new(profile(), vec![wait]);
         // The session's opening, the turn's start, the response with its
         // attempt where a call is in flight, and the request to cancel.
-        let before: usize = if in_a_call { 4 } else { 2 };
+        let before: usize = if in_a_call { 5 } else { 2 };
         world.restart(Some(before as u64 + 1));
         world.script.push([if in_a_call {
             calls(&[("wait", json!({}))])
@@ -154,7 +154,11 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         assert_eq!(received, usize::from(in_a_call));
         let mut expected = vec![EventKind::SessionOpened, EventKind::TurnStarted];
         if in_a_call {
-            expected.extend([EventKind::ModelAttempt, EventKind::ModelMessage]);
+            expected.extend([
+                EventKind::ModelAttempt,
+                EventKind::Usage,
+                EventKind::ModelMessage,
+            ]);
         }
         expected.push(EventKind::CancelRequested);
         if in_a_call {
@@ -191,7 +195,7 @@ async fn agent_18_a_change_of_a_canceled_run_is_recorded_where_it_took_effect_an
         world.script.push([calls(&[("place", json!({}))])]);
         // The opening, the start, the response with its attempt, and the
         // request to cancel.
-        world.restart(Some(5));
+        world.restart(Some(6));
         let session = world.open("one").await;
         let start = TurnStart {
             parts: vec![command("place it")],
@@ -238,7 +242,7 @@ async fn agent_10_a_run_killed_at_its_limit_on_output_is_at_it_after_a_resume() 
     world.script.push([says("never sent")]);
     // The opening, the start, and the response with its attempt. The input
     // of its call and its text are above the limit.
-    world.restart(Some(4));
+    world.restart(Some(5));
 
     let session = world.open("one").await;
     let start = TurnStart {
@@ -256,15 +260,17 @@ async fn agent_10_a_run_killed_at_its_limit_on_output_is_at_it_after_a_resume() 
 }
 
 /// The events of the turn that no kill interrupts.
-const WHOLE: [EventKind; 10] = [
+const WHOLE: [EventKind; 12] = [
     EventKind::SessionOpened,
     EventKind::TurnStarted,
     EventKind::ModelAttempt,
+    EventKind::Usage,
     EventKind::ModelMessage,
     EventKind::Decision,
     EventKind::Decision,
     EventKind::ToolCallOutcome,
     EventKind::ModelAttempt,
+    EventKind::Usage,
     EventKind::ModelMessage,
     EventKind::RunCompleted,
 ];
@@ -281,10 +287,10 @@ async fn t_agent_12_the_turn_no_kill_interrupts_records_these_events() {
 #[tokio::test]
 async fn t_agent_12_a_kill_after_the_response_is_durable_starts_its_call_once() {
     // The writer stops at the response: no call of it has started.
-    let (mut world, session) = started(send(Some(60_000), false), Some(4)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
     let killed = world.harness.drive(&session).await;
     assert_eq!(killed.unwrap_err().class.as_str(), "store");
-    assert_eq!(kinds(&world.events(&session)), WHOLE[..4]);
+    assert_eq!(kinds(&world.events(&session)), WHOLE[..5]);
     assert!(world.kit.received.lock().unwrap().is_empty());
 
     let outcome = resume(&mut world, &session).await;
@@ -305,10 +311,10 @@ async fn t_agent_12_a_kill_after_the_response_is_durable_starts_its_call_once() 
 async fn t_agent_12_a_call_that_took_effect_before_a_kill_is_not_sent_again() {
     // The writer stops after the response: the call reaches its tool, and
     // its outcome is never durable.
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     assert_eq!(world.kit.invoked_of("send").len(), 1);
-    assert_eq!(kinds(&world.events(&session)), WHOLE[..4]);
+    assert_eq!(kinds(&world.events(&session)), WHOLE[..5]);
 
     let outcome = resume(&mut world, &session).await;
 
@@ -338,7 +344,7 @@ async fn t_agent_12_a_repeatable_call_in_flight_at_a_kill_is_sent_again_under_it
         () = world.called(None) => {}
         _ = world.harness.drive(&session) => panic!("the call never ends"),
     }
-    assert_eq!(kinds(&world.events(&session)), WHOLE[..4]);
+    assert_eq!(kinds(&world.events(&session)), WHOLE[..5]);
 
     let outcome = resume(&mut world, &session).await;
 
@@ -599,7 +605,7 @@ async fn run_7_a_message_is_durable_before_the_call_that_delivered_it_returns() 
 
 #[tokio::test]
 async fn t_agent_12_a_repeatable_call_is_not_sent_again_after_the_time_its_descriptor_states() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     // The kit's tool has forgotten the call's identifier, and the resume
     // comes after the time the descriptor states.
@@ -622,7 +628,7 @@ async fn t_agent_12_a_repeatable_call_is_not_sent_again_after_the_time_its_descr
 
 #[tokio::test]
 async fn t_agent_12_a_repeatable_call_the_provider_forgot_is_sent_again_within_its_time() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     *world.kit.forgetful.lock().unwrap() = true;
     world.clock.advance(59_000);
@@ -641,13 +647,13 @@ async fn t_agent_12_a_repeatable_call_the_provider_forgot_is_sent_again_within_i
 
 #[tokio::test]
 async fn t_agent_12_a_kill_after_an_outcome_is_durable_runs_no_call_again() {
-    for halt in [7, 8] {
+    for halt in [8, 9] {
         // At 7 the writer stops at the call's outcome. At 8 the next request
         // is sent as well, and its response is never durable.
         let (mut world, session) = started(send(Some(60_000), false), Some(halt)).await;
         world.harness.drive(&session).await.unwrap_err();
-        assert_eq!(kinds(&world.events(&session)), WHOLE[..7]);
-        assert_eq!(world.script.seen().len(), halt as usize - 6);
+        assert_eq!(kinds(&world.events(&session)), WHOLE[..8]);
+        assert_eq!(world.script.seen().len(), halt as usize - 7);
 
         let outcome = resume(&mut world, &session).await;
 
@@ -658,7 +664,7 @@ async fn t_agent_12_a_kill_after_an_outcome_is_durable_runs_no_call_again() {
         // The request after the resume holds what the one before the kill
         // held.
         let seen = world.script.seen();
-        if halt == 8 {
+        if halt == 9 {
             assert_eq!(seen[1].shown, seen[2].shown);
         }
         assert_eq!(shown_outcomes(&seen.last().unwrap().context).len(), 1);
@@ -699,7 +705,7 @@ async fn t_agent_12_a_kill_at_every_event_of_the_turn_resumes_to_the_same_log() 
 async fn t_agent_12_a_terminal_state_that_is_durable_and_not_reported_is_read_from_the_log() {
     // The writer stops at the run's last event: the state is durable, and
     // the caller is told of a failure of the store.
-    let (mut world, session) = started(send(Some(60_000), false), Some(10)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(12)).await;
     world.harness.drive(&session).await.unwrap_err();
 
     world.restart(None);
@@ -827,7 +833,7 @@ async fn agent_46_each_record_is_durable_before_what_follows_it_starts() {
 
 #[tokio::test]
 async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapshot() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
 
     // The provider is vouched for in another way than the snapshot states.
@@ -856,7 +862,7 @@ async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapsho
     assert!(world.store.sessions_in_flight().unwrap().is_empty());
 
     // A change that bears no authority is not refused.
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     world.reconfigure(|config| {
         let profile = config.profiles.get_mut(&"main".into()).unwrap();
@@ -875,7 +881,7 @@ async fn agent_47_a_resume_refuses_a_configuration_that_differs_from_the_snapsho
 
 #[tokio::test]
 async fn agent_47_a_run_that_is_not_to_be_resumed_fails_with_the_class_interrupted() {
-    let (mut world, session) = started(send(Some(60_000), false), Some(5)).await;
+    let (mut world, session) = started(send(Some(60_000), false), Some(6)).await;
     world.harness.drive(&session).await.unwrap_err();
     world.restart(None);
     world.harness.restore(&session, None).await.unwrap();

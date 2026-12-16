@@ -106,9 +106,10 @@ async fn t_agent_18_a_context_that_passes_the_threshold_is_replaced_once_as_an_e
         .map(|event| event.body.kind())
         .collect();
     assert_eq!(
-        kinds[6..9],
+        kinds[7..11],
         [
             EventKind::ModelAttempt,
+            EventKind::Usage,
             EventKind::ContextReplaced,
             EventKind::ModelAttempt
         ]
@@ -386,7 +387,7 @@ async fn agent_19_a_process_that_resumes_reads_the_context_from_the_last_replace
 
 #[tokio::test]
 async fn agent_19_a_run_resumed_after_a_failed_replacement_tries_again_at_a_later_step() {
-    for halt in [None, Some(7)] {
+    for halt in [None, Some(8)] {
         let mut world = World::new(replacing(200, 0.25), tools());
         if halt.is_some() {
             world.restart(halt);
