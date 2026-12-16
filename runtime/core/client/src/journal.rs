@@ -3,6 +3,7 @@
 
 use std::{
     fs::{self, File},
+    io::{self, ErrorKind},
     path::PathBuf,
     time::{Duration, SystemTime},
 };
@@ -86,7 +87,7 @@ impl Journal {
             file.persist(path)?;
         } else {
             file.persist_noclobber(path).map_err(|e| {
-                if e.error.kind() == std::io::ErrorKind::AlreadyExists {
+                if e.error.kind() == ErrorKind::AlreadyExists {
                     ClientError::JournalAlreadyUsed(name.trim_end_matches(".json").into())
                 } else {
                     ClientError::Journal(e.error.to_string())
@@ -100,7 +101,7 @@ impl Journal {
 
     fn open_entry(&self, name: &str) -> ClientResult<File> {
         File::open(self.0.join(format!("{name}.json"))).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
+            if e.kind() == ErrorKind::NotFound {
                 ClientError::JournalUnknown(name.into())
             } else {
                 ClientError::Journal(e.to_string())
@@ -108,36 +109,80 @@ impl Journal {
         })
     }
 
-    fn load(&self, id: Id) -> Result<Entry> {
-        let name = hex::encode(id);
-        let file = self.open_entry(&name)?;
+    fn read_entry(name: &str, file: &File) -> ClientResult<Entry> {
         let entry: Entry =
             serde_json::from_reader(file).map_err(|e| ClientError::Journal(e.to_string()))?;
         if entry.client_event_id != name {
-            return Err(ClientError::Journal("Journal identifier mismatch".into()).into());
+            return Err(ClientError::Journal("Journal identifier mismatch".into()));
         }
         Ok(entry)
     }
 
-    // Settlement and deletion both touch the receipt. A concurrent replay
-    // must never recreate a receipt after its request has been pruned.
+    fn load(&self, id: Id) -> ClientResult<Entry> {
+        let name = hex::encode(id);
+        Self::read_entry(&name, &self.open_entry(&name)?)
+    }
+
+    /// Holds the request lock across receipt publication or removal.
     fn lock_entry(&self, name: &str) -> ClientResult<File> {
         let file = self.open_entry(name)?;
         file.lock()?;
+        self.check_locked(name, &file)?;
         Ok(file)
+    }
+
+    fn check_locked(&self, name: &str, file: &File) -> ClientResult<()> {
+        // A clear can unlink the request while we wait. Its lock gives us
+        // no rights over a replacement that reuses the same event ID.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let locked = file.metadata()?;
+            let current = match fs::metadata(self.0.join(format!("{name}.json"))) {
+                Err(e) if e.kind() == ErrorKind::NotFound => {
+                    return Err(ClientError::JournalUnknown(name.into()));
+                }
+                result => result?,
+            };
+            if (locked.dev(), locked.ino()) != (current.dev(), current.ino()) {
+                return Err(ClientError::JournalUnknown(name.into()));
+            }
+        }
+        Ok(())
     }
 
     /// Deletes a settled request and its receipt. Pending requests are retained.
     pub fn clear(&self, id: Id) -> ClientResult<()> {
         let name = hex::encode(id);
-        let _lock = self.lock_entry(&name)?;
-        self.load(id).map_err(ClientError::classify)?;
-        let receipt = self.0.join(format!("{name}.receipt"));
-        if !receipt.try_exists()? {
+        let lock = self.lock_entry(&name)?;
+        if !self.remove_settled(&name, &lock, None)? {
             return Err(ClientError::Journal("Cannot clear a pending event".into()));
         }
-        let saved: Json = serde_json::from_reader(File::open(&receipt)?)
-            .map_err(|e| ClientError::Journal(e.to_string()))?;
+        Ok(())
+    }
+
+    fn remove_settled(
+        &self,
+        name: &str,
+        lock: &File,
+        older_than: Option<Duration>,
+    ) -> ClientResult<bool> {
+        let receipt = self.0.join(format!("{name}.receipt"));
+        let file = match File::open(&receipt) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        if let Some(age) = older_than
+            && SystemTime::now()
+                .duration_since(file.metadata()?.modified()?)
+                .unwrap_or_default()
+                < age
+        {
+            return Ok(false);
+        }
+        Self::read_entry(name, lock)?;
+        let saved: Json =
+            serde_json::from_reader(file).map_err(|e| ClientError::Journal(e.to_string()))?;
         if saved["client_event_id"] != name || !saved["status"].is_string() {
             return Err(ClientError::Journal("Invalid settlement receipt".into()));
         }
@@ -146,39 +191,50 @@ impl Journal {
         fs::remove_file(self.0.join(format!("{name}.json")))?;
         #[cfg(unix)]
         File::open(&self.0)?.sync_all()?;
-        Ok(())
+        Ok(true)
     }
 
-    /// Prunes by receipt modification time. `None` selects every settled event.
-    pub fn prune_settled(&self, older_than: Option<Duration>) -> ClientResult<usize> {
-        if !self.0.try_exists()? {
-            return Ok(0);
+    fn prune_receipt(
+        &self,
+        file: io::Result<fs::DirEntry>,
+        older_than: Option<Duration>,
+    ) -> ClientResult<bool> {
+        let file = file?;
+        let path = file.path();
+        if path.extension().is_none_or(|ext| ext != "receipt") || !file.file_type()?.is_file() {
+            return Ok(false);
         }
-        let now = SystemTime::now();
+        let Some(id) = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .and_then(|s| fixed::<32>(s).ok())
+        else {
+            return Ok(false);
+        };
+        let name = hex::encode(id);
+        let lock = self.open_entry(&name)?;
+        match lock.try_lock() {
+            Ok(()) => self.check_locked(&name, &lock)?,
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        self.remove_settled(&name, &lock, older_than)
+    }
+
+    /// Prunes idle receipts by modification time. `None` selects every age.
+    pub fn prune_settled(&self, older_than: Option<Duration>) -> ClientResult<usize> {
+        let files = match fs::read_dir(&self.0) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(0),
+            result => result?,
+        };
         let mut removed = 0;
-        for file in fs::read_dir(&self.0)? {
-            let file = file?;
-            let path = file.path();
-            if path.extension().is_none_or(|ext| ext != "receipt") || !file.file_type()?.is_file() {
-                continue;
+        for file in files {
+            match self.prune_receipt(file, older_than) {
+                Ok(true) => removed += 1,
+                Ok(false) | Err(ClientError::JournalUnknown(_)) => (),
+                Err(ClientError::Io(e)) if e.kind() == ErrorKind::NotFound => (),
+                Err(e) => return Err(e),
             }
-            let Some(id) = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .and_then(|s| fixed::<32>(s).ok())
-            else {
-                continue;
-            };
-            if let Some(age) = older_than
-                && now
-                    .duration_since(file.metadata()?.modified()?)
-                    .unwrap_or_default()
-                    < age
-            {
-                continue;
-            }
-            self.clear(id)?;
-            removed += 1;
         }
         Ok(removed)
     }
@@ -421,8 +477,9 @@ impl Client {
             result["status"].as_str(),
             Some("busy" | "admitted" | "not-recorded")
         ) {
-            let _lock = journal.lock_entry(&entry.client_event_id)?;
-            let current = journal.load(fixed(&entry.client_event_id)?)?;
+            let name = &entry.client_event_id;
+            let lock = journal.lock_entry(name)?;
+            let current = Journal::read_entry(name, &lock)?;
             if current.timestamp != entry.timestamp || current.request != entry.request {
                 return Err(ClientError::Journal(
                     "Journal request changed during settlement".into(),
@@ -442,10 +499,33 @@ impl Client {
         Ok(())
     }
 
+    /// Rebinds correlation to this lease while preserving the journaled proof and payload.
+    fn reissue(&self, key: Key, bytes: Vec<u8>) -> Result<(Key, Vec<u8>)> {
+        if let Key::Event(_) = key {
+            return Ok((key, bytes));
+        }
+        let id = self.request_id()?;
+        let bytes = if let Some(mut create) = Create::decode(&bytes) {
+            create.request_id = id;
+            create.encode().ok_or("Invalid genesis")?
+        } else {
+            let (mut request, options) =
+                SourceMessage::decode_with(&bytes).ok_or("Invalid journal request")?;
+            let SourceMessage::SavePattern { request_id, .. } = &mut request else {
+                return Err("Invalid journal request".into());
+            };
+            *request_id = id;
+            request
+                .encode_with(&options)
+                .ok_or("Invalid journal save")?
+        };
+        Ok((Key::Request(id), bytes))
+    }
+
     async fn transmit(
         &mut self,
         entry: Entry,
-        mut bytes: Vec<u8>,
+        bytes: Vec<u8>,
         replay: bool,
     ) -> Result<LabeledOutcome> {
         let address = parse_lenient(&entry.target, None)?;
@@ -480,28 +560,22 @@ impl Client {
         let mut needs_edits = false;
         let create = Create::decode(&bytes);
         let is_create = create.is_some();
-        // The journal preserves the proof and payload. Correlation IDs belong
-        // to the current lease, including on replay of an older journal.
         let key = if event.is_some() || designation {
             Key::Event(id)
-        } else if let Some(mut create) = create {
+        } else if let Some(create) = create {
             if create.genesis.space_id != space_id
                 || create.genesis.first_owner != self.principal.digest()
             {
                 return Err("Invalid journal genesis".into());
             }
-            if replay {
-                create.request_id = self.request_id()?;
-                bytes = create.encode().ok_or("Invalid genesis")?;
-            }
             Key::Request(create.request_id)
         } else {
-            let Some((mut request, options)) = SourceMessage::decode_with(&bytes) else {
+            let Some((request, options)) = SourceMessage::decode_with(&bytes) else {
                 return Err("Invalid journal request".into());
             };
             let SourceMessage::SavePattern {
                 space, request_id, ..
-            } = &mut request
+            } = request
             else {
                 return Err("Invalid journal request".into());
             };
@@ -510,31 +584,29 @@ impl Client {
                 return Err("Server does not offer lock-edits".into());
             }
             if options.client_event_id.as_deref() != Some(&id)
-                || *space != space_id
+                || space != space_id
                 || options.branch != entry.branch
                 || options.check
             {
                 return Err("Invalid journal save".into());
             }
-            if replay {
-                *request_id = self.request_id()?;
-            }
-            let key = Key::Request(*request_id);
-            if replay {
-                bytes = request
-                    .encode_with(&options)
-                    .ok_or("Invalid journal save")?;
-            }
-            key
+            Key::Request(request_id)
         };
-        let reply = match self.exchange(key, bytes.clone()).await {
+        let (key, bytes) = if replay {
+            self.reissue(key, bytes)?
+        } else {
+            (key, bytes)
+        };
+        let reply = match self.exchange(key, bytes).await {
             Ok(reply) => reply,
             Err(e)
-                if e.is::<std::io::Error>()
-                    || e.is::<tokio_tungstenite::tungstenite::Error>()
-                    || e.is::<tokio::time::error::Elapsed>()
-                    || e.downcast_ref::<ClientError>()
-                        .is_some_and(ClientError::is_unreachable) =>
+                if self.auto_reconnect
+                    && (e
+                        .downcast_ref::<io::Error>()
+                        .is_some_and(|err| err.kind() != ErrorKind::TimedOut)
+                        || e.is::<tokio_tungstenite::tungstenite::Error>()
+                        || e.downcast_ref::<ClientError>()
+                            .is_some_and(ClientError::is_unreachable)) =>
             {
                 let mut next = self.reopened().await?;
                 if (needs_edits && !next.lock_edits)
@@ -545,6 +617,7 @@ impl Client {
                     return Err(e);
                 }
                 next.resolve_instances(&entry).await?;
+                let (key, bytes) = next.reissue(key, hex::decode(&entry.request)?)?;
                 let reply = next.exchange(key, bytes).await?;
                 *self = next;
                 reply
@@ -593,5 +666,78 @@ impl Client {
             self.clear_cache();
         }
         self.record(entry, result).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settled(journal: &Journal, id: Id) -> Result<()> {
+        let name = hex::encode(id);
+        let entry = Entry {
+            client_event_id: name.clone(),
+            deployment: String::new(),
+            principal: String::new(),
+            timestamp: now(),
+            target: String::new(),
+            verb: "save".into(),
+            reserved: false,
+            args: Json::Null,
+            instances: vec![],
+            branch: None,
+            request: "00".into(),
+        };
+        journal.publish(&format!("{name}.json"), &entry, false)?;
+        Client::settle(journal, &entry, &mut json!({"status":"committed"}))
+    }
+
+    #[test]
+    fn concurrent_pruners_skip_vanished_entries_and_count_each_removal_once() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        for n in 0..8 {
+            settled(&journal, [n; 32])?;
+        }
+        // Model a directory entry whose request is already gone at lock time.
+        fs::remove_file(dir.path().join(format!("{}.json", hex::encode([0; 32]))))?;
+        let busy = journal.lock_entry(&hex::encode([1; 32]))?;
+        let removed = std::thread::scope(|scope| -> ClientResult<_> {
+            let other = scope.spawn(|| journal.prune_settled(Some(Duration::ZERO)));
+            let count = journal.prune_settled(None)?;
+            Ok(count + other.join().unwrap()?)
+        })?;
+        assert_eq!(removed, 6);
+        drop(busy);
+        assert_eq!(journal.prune_settled(None)?, 1);
+        assert!(journal.list(false)?.is_empty());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_waiter_on_an_unlinked_request_cannot_lock_its_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let id = [1; 32];
+        let name = hex::encode(id);
+        settled(&journal, id)?;
+        let vanished = journal.open_entry(&name)?;
+        let stale = journal.open_entry(&name)?;
+        journal.clear(id)?;
+        vanished.lock()?;
+        assert!(matches!(
+            journal.check_locked(&name, &vanished),
+            Err(ClientError::JournalUnknown(_))
+        ));
+        drop(vanished);
+        settled(&journal, id)?;
+        stale.lock()?;
+        assert!(matches!(
+            journal.check_locked(&name, &stale),
+            Err(ClientError::JournalUnknown(_))
+        ));
+        assert_eq!(journal.prune_settled(None)?, 1);
+        Ok(())
     }
 }

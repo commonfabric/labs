@@ -348,6 +348,39 @@ async fn restart_reopens_only_the_pinned_deployment() {
 }
 
 #[tokio::test]
+async fn create_and_save_retries_reserve_ids_on_each_reopened_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let addr = server.addr;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let home = client.home_address().unwrap();
+    assert!(client.resolve(&home).await.is_err());
+    server.stop().await;
+    assert!(client.resolve(&home).await.is_err());
+
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    let created = client.create(false, None, [1; 32]).await.unwrap();
+    assert_eq!(created["status"], "committed", "{created}");
+    let base = parse_lenient(created["address"].as_str().unwrap(), None).unwrap();
+    let instance = parse_lenient(created["space_instance"].as_str().unwrap(), None).unwrap();
+    // In each fresh session the retry, resolve and describe consume IDs 1, 2 and 3.
+    assert_eq!(
+        client.describe_labeled(&instance).await.unwrap().request_id,
+        3
+    );
+    server.stop().await;
+    assert!(client.resolve(&base).await.is_err());
+
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    install(&mut client, &base, None).await;
+    assert_eq!(
+        client.describe_labeled(&instance).await.unwrap().request_id,
+        3
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn stalled_discovery_obeys_the_connect_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = ClientConfig {
@@ -407,6 +440,16 @@ async fn upload_receipt_commits_and_fetches_exact_file_bytes() {
         .await
         .unwrap();
     assert_eq!(fs::read(&dest).unwrap(), data);
+    // Reserve a unique bare name without changing the other tests' working directory.
+    let relative = tempfile::NamedTempFile::new_in(".")
+        .unwrap()
+        .into_temp_path();
+    let filename = Path::new(relative.file_name().unwrap());
+    client
+        .fetch_to_file(space, *instance, view, row.id, column, filename)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(filename).unwrap(), data);
     assert!(
         client
             .fetch_to_file(space, *instance, view, [0xff; 32], column, &dest)

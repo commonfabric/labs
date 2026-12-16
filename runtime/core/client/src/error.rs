@@ -50,6 +50,13 @@ impl ClientError {
                 .map(str::to_owned)
                 .unwrap_or_else(|| reply.to_string());
             return match reply["status"].as_str() {
+                Some("closing") => Self::Unreachable(
+                    reply["reason"]
+                        .as_str()
+                        .map(str::to_owned)
+                        .or(class)
+                        .unwrap_or(message),
+                ),
                 Some("usage") => Self::Usage(message),
                 Some("not-found") => Self::NotFound(message),
                 _ if class.as_deref() == Some("not-found") => Self::NotFound(message),
@@ -103,5 +110,24 @@ impl ClientError {
     /// Reports a refusal from the deployment.
     pub fn is_refused(&self) -> bool {
         matches!(self, Self::Refused { .. })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::json;
+
+    #[test]
+    fn closing_reports_the_lease_failure_reason() {
+        for (field, expected) in [
+            ("reason", "restart"),
+            ("reason", "expired"),
+            ("class", "shutdown"),
+        ] {
+            let reply = json!({"status":"closing", (field):expected});
+            let error = ClientError::classify(Failure(reply).into());
+            assert!(matches!(error, ClientError::Unreachable(reason) if reason == expected));
+        }
     }
 }

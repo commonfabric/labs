@@ -207,7 +207,11 @@ impl Client {
             .body(Full::new(Bytes::from(serde_json::to_vec(&body)?)))?;
         let response = http(&host, tls, &self.config, request).await?;
         let mut body = response.into_body();
-        let temp = NamedTempFile::new_in(dest.parent().unwrap_or(Path::new(".")))?;
+        let parent = dest
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let temp = NamedTempFile::new_in(parent)?;
         let (file, path) = temp.into_parts();
         let mut file = File::from_std(file);
         let mut digest = Sha256::new();
@@ -225,6 +229,7 @@ impl Client {
             return Err("Blob length or digest mismatch".into());
         }
         file.flush().await?;
+        file.sync_all().await?;
         drop(file);
         path.persist(dest).map_err(|e| e.error)?;
         Ok(())

@@ -115,6 +115,7 @@ pub struct Client {
     reads_for: Option<ReadDelegation>,
     /// Session count bound advertised by the deployment.
     pub max_sessions: Option<u32>,
+    pub(crate) auto_reconnect: bool,
     pub(crate) lock_edits: bool,
     pub(crate) system_patterns: Option<Arc<Json>>,
     pub(crate) credentials: Arc<Credentials>,
@@ -535,6 +536,7 @@ impl Client {
             retry_window_ms: ready.retry_window_ms,
             limits: ready.limits,
             max_sessions: ready.max_sessions,
+            auto_reconnect: true,
             lock_edits: ready.lock_edits,
             system_patterns: None,
         }

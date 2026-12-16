@@ -503,12 +503,13 @@ impl FollowHandle {
         let packet = self.packet().await.map_err(ClientError::classify)?;
         // A plan can change between resolution and subscription, or while
         // following. Never name a field using a different plan's interface.
+        let binding = packet
+            .dictionaries
+            .identifiers
+            .chunks_exact(73)
+            .find(|entry| entry[..4] == self.id.to_le_bytes());
         if let Some(plan) = self.plan
-            && let Some(binding) = packet
-                .dictionaries
-                .identifiers
-                .chunks_exact(73)
-                .find(|entry| entry[..4] == self.id.to_le_bytes())
+            && let Some(binding) = binding
             && binding[36..68] != plan.0
         {
             self.cache.lock().unwrap().clear();
@@ -517,7 +518,11 @@ impl FollowHandle {
                 message: "Plan changed. Reopen the subscription.".into(),
             });
         }
-        TypedDelivery::decode(packet, self.export.as_ref()).map_err(ClientError::classify)
+        let export = self
+            .export
+            .as_ref()
+            .filter(|e| binding.is_none_or(|entry| entry[68..72] == e.id.to_le_bytes()));
+        TypedDelivery::decode(packet, export).map_err(ClientError::classify)
     }
 
     /// Waits for the socket task to send the unsubscribe. The protocol has no acknowledgment.

@@ -242,7 +242,8 @@ impl Client {
         timeout(self.config.request_timeout, async {
             self.start_request(key, bytes, false).await?.receive().await
         })
-        .await?
+        .await
+        .map_err(|_| ClientError::Timeout)?
     }
 }
 

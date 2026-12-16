@@ -3,7 +3,7 @@
 use crate::{Edit, Id, Label, Result, read::Packet};
 use commonfabric_core_ir::plan::Text;
 use commonfabric_core_protocol::{
-    describe::{Export, Type},
+    describe::{Export, ExportKind, Type},
     outcome::Value,
     payload::decode_projection,
 };
@@ -123,8 +123,9 @@ impl TypedDelivery {
             decode_projection(&packet.rows, packet.delta).ok_or("Invalid view projection")?;
         let mut changes = std::collections::BTreeMap::new();
         for ((view, slot), edits) in projection {
+            // A query projects its backing view under the public query's schema.
             let schema = export
-                .filter(|e| e.id == view.0)
+                .filter(|e| slot == 0 && (e.id == view.0 || e.kind == ExportKind::Query))
                 .and_then(|e| e.rows.as_ref());
             let mut group = Vec::new();
             for edit in edits {

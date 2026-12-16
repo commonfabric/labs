@@ -5,12 +5,14 @@ use crate::{Address, Client, ClientError, ClientResult, Described, Id, Json, Rea
 /// Clones share a lease, request IDs, subscriptions, and interface cache.
 /// A handle stays on its original session when its owner reconnects.
 #[derive(Clone)]
-pub struct ClientHandle(pub(crate) Client);
+pub struct ClientHandle(Client);
 
 impl Client {
     /// Returns a handle for concurrent requests without borrowing the client.
     pub fn handle(&self) -> ClientHandle {
-        ClientHandle(self.clone())
+        let mut client = self.clone();
+        client.auto_reconnect = false;
+        ClientHandle(client)
     }
 }
 
