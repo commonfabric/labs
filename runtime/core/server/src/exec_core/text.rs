@@ -940,6 +940,20 @@ mod tests {
 
     #[test]
     fn pre_lineage_large_published_text_site_rebuilds_within_wal_bound() {
+        rebuild_published_site(None);
+    }
+
+    #[test]
+    fn large_published_root_upgrades_stale_format_within_wal_bound() {
+        rebuild_published_site(Some((2, commonfabric_core_store::search::sqlite_version())));
+    }
+
+    #[test]
+    fn large_published_root_upgrades_stale_sqlite_within_wal_bound() {
+        rebuild_published_site(Some((commonfabric_core_store::search::FORMAT, "3.44.0")));
+    }
+
+    fn rebuild_published_site(stale: Option<(i64, &str)>) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
         let plan = search_plan();
@@ -948,20 +962,46 @@ mod tests {
         std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
         let assets = PlanAssets::load(&[file]).unwrap();
         let mut store = Store::open(&path).unwrap();
-        let site = large_backfill(&mut store, &plan, 960);
+        let site = large_backfill(&mut store, &plan, 1024);
         let full = definition(plan.header.lineage, hash, QUERY);
+        let previous = if let Some((format, sqlite)) = stale {
+            let mut bytes = plan.header.lineage.0.to_vec();
+            bytes.extend(hash.0);
+            bytes.extend(QUERY.0.to_le_bytes());
+            bytes.extend(format.to_le_bytes());
+            bytes.extend(sqlite.as_bytes());
+            bytes
+        } else {
+            full[32..].to_vec()
+        };
         store
-            .write(|w| w.publish_text_site(site.index, &full[32..]))
+            .write(|w| w.publish_text_site(site.index, &previous))
             .unwrap();
         drop(store);
+        if let Some((format, sqlite)) = stale {
+            let db = rusqlite::Connection::open(&path).unwrap();
+            assert_eq!(
+                db.execute(
+                    "UPDATE search_formats SET format=?, sqlite=? WHERE idx=? AND ready=1",
+                    rusqlite::params![format, sqlite, site.index.id],
+                )
+                .unwrap(),
+                1
+            );
+        }
         let mut store = Store::open(&path).unwrap();
         let mut sites = Sites::new();
         let queries = [QUERY].into();
         install(&mut store, &assets, &mut sites, None).unwrap();
+        assert!(store.wal_budget_rollbacks() > 0);
         assert!(sites.is_empty());
         drop(store);
         let mut store = Store::open(&path).unwrap();
         install(&mut store, &assets, &mut sites, Some((hash, &queries))).unwrap();
+        assert_eq!(
+            store.read(|s| s.text_site(&full)).unwrap(),
+            Some(site.index.id)
+        );
         assert!(sites[&plan.header.lineage].contains_key(&QUERY));
         assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
         assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1000));

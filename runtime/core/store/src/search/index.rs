@@ -9,6 +9,9 @@ use super::{Document, Index, fts5, sqlite_version};
 
 pub const FORMAT: i64 = 4;
 
+const USER_MERGE: u64 = 16;
+const SEGMENT_PRESSURE: u64 = 128;
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS search_rows (
     n INTEGER PRIMARY KEY AUTOINCREMENT, relation INTEGER NOT NULL, id BLOB NOT NULL,
@@ -46,6 +49,7 @@ impl Store {
     /// Erases a retired projection without reading source rows that may have
     /// changed or disappeared. Shared row numbers survive the rebuild.
     pub fn clear_text_site(&mut self, id: u32) -> Result<()> {
+        self.cancel_text_merge(id);
         let index = Index { id, fields: 1 };
         let clear = |w: &Writer| {
             w.unpublish_text_site(index)?;
@@ -169,8 +173,7 @@ impl Writer<'_> {
                     index.append_only(connection, true)?;
                     slot.insert(index);
                 }
-                index.change(connection, old, new)?;
-                if new.is_some() {
+                if index.change(connection, old, new)? {
                     self.text_merges.borrow_mut().insert(index.id, index);
                 }
                 Ok(())
@@ -194,13 +197,62 @@ impl Writer<'_> {
     }
 }
 
+// The pinned FTS5 structure starts with a four-byte cookie, followed
+// by SQLite varints. Each level lists its merge inputs and segment count,
+// then the ID and first and last leaf of each segment.
+fn merge_eligible(block: &[u8], extra: bool) -> Option<bool> {
+    let mut bytes = block.get(4..)?.iter().copied();
+    let mut varint = || {
+        let mut n = 0_u64;
+        for _ in 0..8 {
+            let byte = bytes.next()?;
+            n = (n << 7) | u64::from(byte & 127);
+            if byte < 128 {
+                return Some(n);
+            }
+        }
+        Some((n << 8) | u64::from(bytes.next()?))
+    };
+    let levels = varint()?;
+    let total = varint()?;
+    if extra && total < SEGMENT_PRESSURE {
+        return Some(false);
+    }
+    varint()?; // Write counter.
+    for _ in 0..levels {
+        let merging = varint()?;
+        let segments = varint()?;
+        if merging != 0 || segments >= USER_MERGE {
+            return Some(true);
+        }
+        for _ in 0..segments * 3 {
+            varint()?;
+        }
+    }
+    Some(false)
+}
+
 impl Index {
-    // Positive steps resume the current level merge. A negative step would
-    // regroup every segment for a full optimization on each invocation.
-    pub(crate) fn merge(self, db: &Connection, pages: i32) -> Result<bool> {
+    // FTS5 stores its level directory in record 10. A healthy level may
+    // have USER_MERGE - 1 segments, so total count alone cannot tell us
+    // whether the merge command would do any work.
+    pub(crate) fn needs_merge(self, db: &Connection, extra: bool) -> Result<bool> {
         if self.format(db)?.is_none() {
             return Err(Error::Format("Text search index needs a rebuild"));
         }
+        let block: Vec<u8> = db
+            .prepare_cached(&format!(
+                "SELECT block FROM {}_data WHERE id=10",
+                self.table()
+            ))?
+            .query_row([], |r| r.get(0))?;
+        // Let SQLite handle unfamiliar structure records.
+        Ok(merge_eligible(&block, extra).unwrap_or(!extra))
+    }
+
+    // Positive steps resume the current level merge. A negative step would
+    // regroup every segment for a full optimization on each invocation.
+    pub(crate) fn merge(self, db: &Connection, pages: i32) -> Result<bool> {
         fts5::register(db)?;
         db.pragma_update(None, "secure_delete", true)?;
         let table = self.table();
@@ -210,23 +262,7 @@ impl Index {
             [pages],
         )?;
         // The command itself counts as one change even with no eligible level.
-        if db.total_changes() - before < 2 {
-            return Ok(false);
-        }
-        // Seek directly to each next segment in the (segid, term) key.
-        // Counting every split key would scan the entire index.
-        Ok(db.query_row(
-            &format!(
-                "WITH RECURSIVE segments(id) AS (
-                SELECT min(segid) FROM {table}_idx
-                UNION ALL
-                SELECT (SELECT min(segid) FROM {table}_idx WHERE segid > segments.id)
-                FROM segments WHERE id IS NOT NULL LIMIT 32
-             ) SELECT count(id) = 32 FROM segments"
-            ),
-            [],
-            |row| row.get(0),
-        )?)
+        Ok(db.total_changes() - before >= 2)
     }
 
     // FTS5 probes older segments for possible deletes even on pure inserts
@@ -264,7 +300,7 @@ impl Index {
                 {}, content = '', detail = 'full', tokenize = 'core'
             );
             INSERT INTO {table}({table}, rank) VALUES('automerge', 0);
-            INSERT INTO {table}({table}, rank) VALUES('usermerge', 16);
+            INSERT INTO {table}({table}, rank) VALUES('usermerge', {USER_MERGE});
             INSERT INTO {table}({table}, rank) VALUES('crisismerge', 1999);
             INSERT INTO {table}({table}, rank) VALUES('secure-delete', 1);",
             fields.join(", ")
@@ -303,14 +339,15 @@ impl Index {
         .optional()
     }
 
+    // Returns whether the change added postings that may need merging.
     fn change(
         self,
         db: &Connection,
         old: Option<&Document<'_>>,
         new: Option<&Document<'_>>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let Some(key) = old.or(new).map(|row| row.key) else {
-            return Ok(());
+            return Ok(false);
         };
         self.validate()?;
         if old
@@ -359,7 +396,7 @@ impl Index {
                     return Err(Error::Format("Prior text search membership does not match"));
                 }
             }
-            return Ok(());
+            return Ok(false);
         }
 
         fts5::register(db)?;
@@ -415,7 +452,7 @@ impl Index {
             )?
             .execute([number])?;
         }
-        Ok(())
+        Ok(new.is_some())
     }
 
     fn part(self, db: &Connection, row: &Document<'_>) -> rusqlite::Result<i64> {

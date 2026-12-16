@@ -340,6 +340,16 @@ enum OpenMode {
     Read(ReadConnection),
 }
 
+// Includes rolled-back attempts and is shared across all sites in a write.
+const TEXT_MERGE_STEPS: usize = 4;
+
+#[derive(Default)]
+struct TextMerges {
+    pending: BTreeMap<u32, crate::search::Index>,
+    cooldown: BTreeMap<u32, u8>,
+    next: u32,
+}
+
 /// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
     pub(crate) members: crate::members::Members,
@@ -351,7 +361,7 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
-    text_merges: BTreeMap<u32, crate::search::Index>,
+    text_merges: TextMerges,
     wal_budget_rollbacks: u64,
     // Weak leases distinguish live staging work from crash leftovers.
     release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
@@ -422,7 +432,7 @@ impl Store {
             idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
-            text_merges: BTreeMap::new(),
+            text_merges: TextMerges::default(),
             wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: None,
@@ -532,7 +542,7 @@ impl Store {
             idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
-            text_merges: BTreeMap::new(),
+            text_merges: TextMerges::default(),
             wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: Some(lock),
@@ -829,28 +839,65 @@ impl Store {
         })
     }
 
+    pub(crate) fn cancel_text_merge(&mut self, id: u32) {
+        self.text_merges.pending.remove(&id);
+        self.text_merges.cooldown.remove(&id);
+    }
+
     /// Advances incremental merges in independent, WAL-bounded transactions.
-    /// Extra steps keep bulk flushes below the FTS5 limit of 2,000 segments.
     pub fn merge_text_index(&mut self, index: crate::search::Index) -> Result<()> {
+        let mut remaining = TEXT_MERGE_STEPS;
+        self.advance_text_merge(index, &mut remaining)
+    }
+
+    fn advance_text_merge(
+        &mut self,
+        index: crate::search::Index,
+        remaining: &mut usize,
+    ) -> Result<()> {
+        if let Some(skip) = self.text_merges.cooldown.get_mut(&index.id) {
+            *skip -= 1;
+            if *skip == 0 {
+                self.text_merges.cooldown.remove(&index.id);
+            }
+            return Ok(());
+        }
         let mut pages = 32;
-        loop {
-            let result = self.transact(|db, _| db.run(|connection| index.merge(connection, pages)));
-            match result {
+        let mut progressed = false;
+        while *remaining > 0 {
+            if !self.db.run(|db| index.needs_merge(db, progressed))? {
+                break;
+            }
+            *remaining -= 1;
+            match self.transact(|db, _| db.run(|connection| index.merge(connection, pages))) {
+                Ok(true) => progressed = true,
+                Ok(false) => break,
                 // FTS5 finishes the current term even if it spans many leaves.
-                // Retry smaller steps, deferring an indivisible posting list.
-                Err(Error::WalBudgetExceeded) if pages > 1 => pages /= 2,
-                Err(Error::WalBudgetExceeded) | Ok(false) => return Ok(()),
-                Ok(true) => continue,
+                // Retry at 8, 2 and 1 pages, then defer an indivisible list.
+                Err(Error::WalBudgetExceeded) if pages > 1 && *remaining > 0 => {
+                    pages = (pages / 4).max(1)
+                }
+                Err(Error::WalBudgetExceeded) => {
+                    self.text_merges.cooldown.insert(index.id, 32);
+                    break;
+                }
                 Err(error) => return Err(error),
             }
         }
+        Ok(())
     }
 
-    // Run maintenance before the next batch or park so failures cannot
-    // change the outcome of a commit that is already durable.
+    // Rotate the first site so a busy low ordinal cannot starve later sites.
     fn merge_pending_text_indexes(&mut self) -> Result<()> {
-        for index in std::mem::take(&mut self.text_merges).into_values() {
-            self.merge_text_index(index)?;
+        let mut remaining = TEXT_MERGE_STEPS;
+        let mut pending = std::mem::take(&mut self.text_merges.pending);
+        let first = pending.split_off(&self.text_merges.next);
+        for (id, index) in first.into_iter().chain(pending) {
+            if remaining == 0 {
+                break;
+            }
+            self.text_merges.next = id.wrapping_add(1);
+            self.advance_text_merge(index, &mut remaining)?;
         }
         Ok(())
     }
@@ -912,7 +959,7 @@ impl Store {
             self.rebuild_aggregate(*key)?;
         }
         let (value, installed, merges) = result?;
-        self.text_merges = merges;
+        self.text_merges.pending = merges;
         if let Some(catalog) = installed {
             self.catalog = catalog;
         }
@@ -1908,15 +1955,20 @@ impl Snapshot<'_> {
         )
     }
 
-    /// A partial build or the same plan's pre-lineage publication can
-    /// be torn down in batches before publishing its replacement.
+    /// Allows bounded teardown for partial builds, incompatible indexes
+    /// and the same plan's pre-lineage publication.
     pub fn can_reset_text_site(&self, id: u32, definition: &[u8]) -> Result<bool> {
         Ok(!self
             .db
             .query(
                 "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
-             WHERE idx=? AND (ready=0 OR definition=?)",
-                params![id, definition.get(32..)],
+                 WHERE idx=? AND (ready=0 OR format!=? OR sqlite!=? OR definition=?)",
+                params![
+                    id,
+                    crate::search::FORMAT,
+                    crate::search::sqlite_version(),
+                    definition.get(32..)
+                ],
                 |_| Ok(()),
             )?
             .is_empty())

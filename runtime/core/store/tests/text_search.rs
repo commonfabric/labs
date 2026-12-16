@@ -475,6 +475,101 @@ fn segments(db: &Connection) -> usize {
 }
 
 #[test]
+fn text_merge_skips_small_indexes_and_position_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let note = Note::new(1, "message", "body");
+    seed(&mut store, FIRST, std::slice::from_ref(&note));
+    store.take_work();
+    let moved = Note {
+        position: 2,
+        ..note.clone()
+    };
+    store
+        .write(|w| change(w, FIRST, Some(&note), Some(&moved)))
+        .unwrap();
+    store.write(|_| Ok(())).unwrap();
+    assert_eq!(store.take_work().transactions, 2);
+}
+
+#[test]
+fn text_merge_limits_synchronous_work_at_multiple_levels_and_under_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let db = Connection::open(&path).unwrap();
+    let suffix = "x".repeat(3000);
+    let note = |id| {
+        let body = (0..12)
+            .map(|n| format!("t{id}x{n}{suffix} "))
+            .collect::<String>();
+        Note::new(id, "message", &body)
+    };
+    // Reopening between appends leaves the segments on disk without
+    // running the next write's pending maintenance.
+    for id in 0..=140 {
+        if id != 0 {
+            drop(store);
+            store = Store::open(&path).unwrap();
+        }
+        seed(&mut store, FIRST, &[note(id)]);
+        if id == 15 {
+            store.merge_text_index(FIRST).unwrap();
+        }
+        if id == 54 || id == 140 {
+            let count = segments(&db);
+            if id == 54 {
+                assert!((40..=60).contains(&count), "{count}");
+            } else {
+                assert!(count >= 128, "{count}");
+            }
+            store.take_work();
+            let original = note(id);
+            let moved = Note {
+                position: id + 1,
+                ..original.clone()
+            };
+            store
+                .write(|w| change(w, FIRST, Some(&original), Some(&moved)))
+                .unwrap();
+            let merges = store.take_work().transactions - 1;
+            let attempts = merges + store.wal_budget_rollbacks();
+            assert!(
+                merges > 0 && attempts <= 4,
+                "{attempts} attempts at {count} segments"
+            );
+            if count < 128 {
+                assert_eq!(merges, 1);
+            }
+            store.write(|_| Ok(())).unwrap();
+            assert_eq!(store.take_work().transactions, 1);
+        }
+    }
+}
+
+#[test]
+fn text_merge_backs_off_when_one_posting_list_exceeds_the_wal_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let body = "a ".repeat(180_000);
+    for id in 0..16 {
+        seed(&mut store, FIRST, &[Note::new(id, "", &body)]);
+    }
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    seed(&mut store, FIRST, &[Note::new(16, "last", "body")]);
+    let retries = store.wal_budget_rollbacks();
+    assert_eq!(retries, 4);
+    for id in 17..=20 {
+        seed(&mut store, FIRST, &[Note::new(id, "last", "body")]);
+    }
+    assert_eq!(store.wal_budget_rollbacks(), retries);
+    assert_eq!(ranked(&store, "last", false, 0, 5).hits.len(), 5);
+}
+
+#[test]
 fn sustained_text_appends_survive_a_backlog_of_small_segments() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.sqlite");
@@ -570,6 +665,15 @@ fn file_backed_backfill_stays_within_the_wal_budget() {
     }
     store.write(|w| w.finish_text_rebuild(FIRST)).unwrap();
     let db = Connection::open(&path).unwrap();
+    // Wide batches can add more leaves than a single merge step consumes.
+    // Explicit maintenance must still be able to compact the backlog.
+    assert!(segments(&db) < 128);
+    for _ in 0..64 {
+        if segments(&db) < 32 {
+            break;
+        }
+        store.merge_text_index(FIRST).unwrap();
+    }
     assert!(segments(&db) < 32);
     assert_eq!(store.wal_budget_rollbacks(), 0);
     assert_eq!(ranked(&store, "last", false, 0, 1).hits.len(), 1);
