@@ -19,8 +19,8 @@ interface NotificationWaiter {
 
 /**
  * Answers one request the server sends. `answered` resolves once the answer
- * has been written to the server, or dropped because the server that asked is
- * gone; it never rejects.
+ * has been written to the server, or as soon as the server that asked is gone,
+ * whether or not the handler has returned; it never rejects.
  */
 export type CodexServerRequestHandler = (
   method: string,
@@ -77,6 +77,8 @@ export class CodexJsonlClient {
   #nextId = 1;
   #pending = new Map<number, PendingRequest>();
   #waiters = new Set<NotificationWaiter>();
+  /** Resolves `answered` for each server request not yet answered. */
+  #unanswered = new Set<() => void>();
   #notifications: Record<string, unknown>[] = [];
   #listeners = new Set<CodexNotificationListener>();
   #readTask?: Promise<void>;
@@ -175,6 +177,9 @@ export class CodexJsonlClient {
     this.#rejectAll(reason);
     const writer = this.#writer;
     this.#writer = undefined;
+    // No answer reaches this server now, whatever a handler still decides.
+    for (const dropped of this.#unanswered) dropped();
+    this.#unanswered.clear();
     const stderrTask = this.#stderrTask;
     this.#stderrTask = undefined;
     const closeTask = writer?.close().catch(() => undefined);
@@ -323,6 +328,7 @@ export class CodexJsonlClient {
     // The answer belongs to the server that asked, which this writer reaches.
     const writer = this.#writer;
     const answered = Promise.withResolvers<void>();
+    this.#unanswered.add(answered.resolve);
     let answer: Record<string, unknown>;
     if (!this.#handleServerRequest) {
       answer = {
@@ -365,6 +371,7 @@ export class CodexJsonlClient {
         if (this.#writer === writer) await this.#terminate(error);
       }
     } finally {
+      this.#unanswered.delete(answered.resolve);
       answered.resolve();
     }
   }

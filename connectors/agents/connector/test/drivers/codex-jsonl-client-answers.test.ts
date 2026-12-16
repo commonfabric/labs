@@ -89,6 +89,26 @@ describe("CodexJsonlClient", () => {
       });
     });
 
+    describe("stop()", () => {
+      it("resolves the `answered` promise of a server request whose handler has not settled", async () => {
+        const asked = Promise.withResolvers<{ answered: Promise<void> }>();
+        const never = Promise.withResolvers<unknown>();
+        const f = await setup((_method, _params, answered) => {
+          asked.resolve({ answered });
+          return never.promise;
+        });
+        try {
+          const ask = f.client.call("ask").catch(() => "rejected");
+          const { answered } = await asked.promise;
+          await f.client.stop();
+          expect(await answered).toBe(undefined);
+          expect(await ask).toBe("rejected");
+        } finally {
+          await f.stop();
+        }
+      });
+    });
+
     describe("call()", () => {
       it("answers a server request whose handler returns a value JSON cannot carry with a JSON-RPC error", async () => {
         const f = await setup(() => ({ count: 1n }));
