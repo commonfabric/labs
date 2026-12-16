@@ -494,10 +494,16 @@ export class AcpDriver implements AgentDriver {
       this.#inventorySessionIds.add(summary.nativeSessionId);
     }
     if (!result.nextCursor) {
-      for (const sessionId of this.#summaries.keys()) {
+      for (const [sessionId, summary] of this.#summaries) {
         if (this.#inventorySessionIds.has(sessionId)) continue;
-        // An agent need not list a session it has not yet persisted.
-        if (this.#startedAs.has(sessionId)) continue;
+        if (this.#startedAs.has(sessionId)) {
+          // An agent need not list a session it has not yet persisted. The
+          // session exists all the same, so the inventory's last page names
+          // it: a caller that took the inventory for complete without it
+          // would take the session for deleted.
+          sessions.push(summary);
+          continue;
+        }
         this.#summaries.delete(sessionId);
         this.#sessionModes.delete(sessionId);
         this.#sessionConfigOptions.delete(sessionId);

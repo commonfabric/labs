@@ -532,6 +532,52 @@ describe("AcpDriver", () => {
           await f.stop();
         }
       });
+
+      it("adds a started session the agent's inventory omits to the inventory's last page only", async () => {
+        const transport = {
+          setSessionUpdateSink: () => {},
+          initialize: () =>
+            Promise.resolve({
+              protocolVersion: 1,
+              agentCapabilities: { sessionCapabilities: { list: {} } },
+            }),
+          newSession: () => Promise.resolve({ sessionId: "minted" }),
+          listSessions: ({ cursor }: { cursor?: string | null }) =>
+            Promise.resolve(
+              cursor
+                ? { sessions: [{ sessionId: "second", cwd: "/work/labs" }] }
+                : {
+                  sessions: [{ sessionId: "first", cwd: "/work/labs" }],
+                  nextCursor: "more",
+                },
+            ),
+          prompt: () => Promise.resolve({ stopReason: "end_turn" }),
+          stop: () => Promise.resolve(),
+        } as unknown as AcpTransport;
+        const driver = new AcpDriver(
+          {
+            id: "acp:fake",
+            driver: "acp",
+            enabled: true,
+            command: ["fake"],
+            cwd: "/work/labs",
+          },
+          transport,
+        );
+        await driver.start();
+        await driver.startSession("chosen-id", { text: "hello" });
+        const first = await driver.listSessions();
+        const last = await driver.listSessions(first.nextCursor);
+        expect([first, last].map((page) =>
+          page.sessions.map((summary) => [
+            summary.nativeSessionId,
+            summary.startedAs,
+          ])
+        )).toEqual([
+          [["first", undefined]],
+          [["second", undefined], ["minted", "chosen-id"]],
+        ]);
+      });
     });
 
     describe("prompt()", () => {
@@ -646,7 +692,7 @@ describe("AcpDriver", () => {
         );
         await driver.start();
         await driver.startSession("chosen-id", { text: "hello" });
-        expect((await driver.listSessions()).sessions).toEqual([]);
+        await driver.listSessions();
         const result = await driver.prompt("minted", { text: "again" });
         expect(result.status).toBe("succeeded");
         expect(calls).toEqual(["prompt", "prompt"]);

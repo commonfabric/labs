@@ -786,11 +786,13 @@ a start's title is kept on the summary the driver holds and is lost when the
 agent lists the session itself.
 
 A session the driver created stays open in the agent process, so later prompts
-for it call neither `resumeSession` nor `loadSession`, and an inventory that
-omits it does not remove it. The driver keeps the updates of such a session,
-preceded for each prompt by a `user_message_chunk` update holding the prompt
-text, which is how a replay reports a prompt. The driver forgets these sessions
-when it stops.
+for it call neither `resumeSession` nor `loadSession`. An agent need not list a
+session it has not yet persisted, so `listSessions()` adds each created session
+the agent's inventory omits to the inventory's last page: a complete inventory
+names every session the driver holds. The driver keeps the updates of such a
+session, preceded for each prompt by a `user_message_chunk` update holding the
+prompt text, which is how a replay reports a prompt. The driver forgets these
+sessions when it stops.
 
 For an agent without `session/list`, `listSessions()` returns the sessions the
 driver created. For an agent without `session/load`, `readSession()` returns the
