@@ -45,13 +45,6 @@
     ]
   },
   {
-    "id": "AGENT-12",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-12"
-    ]
-  },
-  {
     "id": "AGENT-13",
     "package": "H.5",
     "tests": [
@@ -104,7 +97,7 @@
       "T-AGENT-18",
       "T-AGENT-19"
     ],
-    "rest": "Every part of it. The scripted gateway has no reply for the request by which an adapter reports a model's context size, and no module states the wire form of a model service's own compaction. Today's harness drops the prompt parts before a compaction item of the Responses format, which AGENT-19 changes."
+    "rest": "The model service's own compaction: the scripted gateway has no reply for its request."
   },
   {
     "id": "AGENT-20",
@@ -157,13 +150,6 @@
     ]
   },
   {
-    "id": "AGENT-27",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-5"
-    ]
-  },
-  {
     "id": "AGENT-28",
     "package": "H.5",
     "tests": [
@@ -186,13 +172,6 @@
     "tests": [
       "T-AGENT-7",
       "T-AGENT-10"
-    ]
-  },
-  {
-    "id": "AGENT-31",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-5"
     ]
   },
   {
@@ -222,21 +201,6 @@
     ]
   },
   {
-    "id": "AGENT-35",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-8"
-    ]
-  },
-  {
-    "id": "AGENT-36",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-8",
-      "T-AGENT-10"
-    ]
-  },
-  {
     "id": "AGENT-37",
     "package": "H.5",
     "tests": [
@@ -260,14 +224,6 @@
       "T-AGENT-10",
       "T-RUN-14",
       "T-RUN-15"
-    ]
-  },
-  {
-    "id": "AGENT-40",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-10",
-      "T-AGENT-8"
     ]
   },
   {
@@ -322,7 +278,7 @@
       "T-AGENT-12",
       "T-RUN-5"
     ],
-    "rest": "A repeatable call is sent again only while the time its descriptor states for repeating has not passed, and a resume refuses a configuration that differs from the snapshot and a log that is incomplete. No action of a scenario makes the kit's endpoint forget a call, and none edits a stored snapshot or log."
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/store.rs` of `harness-binary` checks the refusal of a configuration that differs from the snapshot and of a log that is incomplete (T-RUN-5)."
   },
   {
     "id": "AGENT-48",
@@ -341,21 +297,6 @@
     ]
   },
   {
-    "id": "AGENT-50",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-19",
-      "T-AGENT-4"
-    ]
-  },
-  {
-    "id": "AGENT-51",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-17"
-    ]
-  },
-  {
     "id": "AGENT-52",
     "package": "H.6",
     "tests": [
@@ -364,26 +305,10 @@
     ]
   },
   {
-    "id": "AGENT-53",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-16"
-    ]
-  },
-  {
     "id": "AGENT-54",
     "package": "H.5",
     "tests": [
       "T-AGENT-19"
-    ]
-  },
-  {
-    "id": "AGENT-55",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-10",
-      "T-RUN-12",
-      "T-AGENT-7"
     ]
   },
   {
@@ -422,42 +347,40 @@
     "package": "H.5",
     "tests": [
       "T-RUN-5"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/store.rs` of `harness-binary` changes a stored snapshot (T-RUN-5)."
   },
   {
     "id": "AH-ART-5",
     "package": "H.5",
     "tests": [
       "T-RUN-5"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/store.rs` of `harness-binary` removes an event of a log (T-RUN-5)."
   },
   {
     "id": "AH-CAP-1",
     "package": "H.5",
     "tests": [
       "T-RUN-15"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/commands.rs` of `harness-binary` checks `describe` (T-RUN-15)."
   },
   {
     "id": "AH-CAP-2",
     "package": "H.5",
     "tests": [
       "T-RUN-15"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/commands.rs` of `harness-binary` checks `describe` for a profile, with no child profile (T-RUN-15)."
   },
   {
     "id": "AH-CAP-3",
     "package": "H.5",
     "tests": [
       "T-RUN-15"
-    ]
-  },
-  {
-    "id": "AH-CAP-4",
-    "package": "H.5",
-    "tests": [
-      "T-RUN-14"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` sends a method the description does not list (T-RUN-15)."
   },
   {
     "id": "AH-CFC-2",
@@ -468,40 +391,10 @@
     ]
   },
   {
-    "id": "AH-CFC-3",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-19"
-    ]
-  },
-  {
     "id": "AH-CFC-4",
     "package": "H.5",
     "tests": [
       "T-AGENT-7"
-    ]
-  },
-  {
-    "id": "AH-CFC-5",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-19",
-      "T-AGENT-18"
-    ]
-  },
-  {
-    "id": "AH-CFC-6",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-5"
-    ]
-  },
-  {
-    "id": "AH-CFC-7",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-5",
-      "T-AGENT-6"
     ]
   },
   {
@@ -512,25 +405,10 @@
     ]
   },
   {
-    "id": "AH-CFC-9",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-6",
-      "T-TOOL-16"
-    ]
-  },
-  {
     "id": "AH-CFC-10",
     "package": "H.6",
     "tests": [
       "T-TOOL-7"
-    ]
-  },
-  {
-    "id": "AH-CFC-11",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-7"
     ]
   },
   {
@@ -552,13 +430,6 @@
     "package": "H.5",
     "tests": [
       "T-AGENT-10"
-    ]
-  },
-  {
-    "id": "AH-CFC-14",
-    "package": "H.5",
-    "tests": [
-      "T-RUN-13"
     ]
   },
   {
@@ -670,21 +541,7 @@
     ]
   },
   {
-    "id": "AH-DEL-5",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-11"
-    ]
-  },
-  {
     "id": "AH-DIAG-1",
-    "package": "H.5",
-    "tests": [
-      "T-RUN-13"
-    ]
-  },
-  {
-    "id": "AH-DIAG-2",
     "package": "H.5",
     "tests": [
       "T-RUN-13"
@@ -703,21 +560,24 @@
     "tests": [
       "T-RUN-3",
       "T-RUN-4"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` checks identifiers across connections and restarts (T-RUN-3, T-RUN-4)."
   },
   {
     "id": "AH-INT-3",
     "package": "H.5",
     "tests": [
       "T-RUN-3"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` reconnects after 500 events (T-RUN-3)."
   },
   {
     "id": "AH-INT-4",
     "package": "H.5",
     "tests": [
       "T-RUN-5"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/store.rs` of `harness-binary` changes a stored snapshot (T-RUN-5)."
   },
   {
     "id": "AH-INT-5",
@@ -738,22 +598,6 @@
     "package": "H.5",
     "tests": [
       "T-AGENT-3"
-    ]
-  },
-  {
-    "id": "AH-INV-3",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-4",
-      "T-AGENT-19"
-    ]
-  },
-  {
-    "id": "AH-INV-4",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-3",
-      "T-RUN-14"
     ]
   },
   {
@@ -786,21 +630,6 @@
     ]
   },
   {
-    "id": "AH-LIFE-5",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-16",
-      "T-AGENT-12"
-    ]
-  },
-  {
-    "id": "AH-LIFE-6",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-18"
-    ]
-  },
-  {
     "id": "AH-LIFE-7",
     "package": "H.5",
     "tests": [
@@ -823,13 +652,6 @@
     ]
   },
   {
-    "id": "AH-REF-1",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-8"
-    ]
-  },
-  {
     "id": "AH-REF-2",
     "package": "H.5",
     "tests": [
@@ -845,48 +667,11 @@
     ]
   },
   {
-    "id": "AH-REF-4",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-8"
-    ]
-  },
-  {
     "id": "AH-TOOL-2",
     "package": "H.5",
     "tests": [
       "T-TOOL-2",
       "T-TOOL-12"
-    ]
-  },
-  {
-    "id": "AH-TOOL-3",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-17"
-    ]
-  },
-  {
-    "id": "AH-TOOL-4",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-7",
-      "T-AGENT-10"
-    ]
-  },
-  {
-    "id": "AH-TOOL-5",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-17"
-    ]
-  },
-  {
-    "id": "AH-TOOL-6",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-17",
-      "T-RUN-13"
     ]
   },
   {
@@ -899,25 +684,10 @@
     ]
   },
   {
-    "id": "AH-TOOL-8",
-    "package": "H.5",
-    "tests": [
-      "T-TOOL-13"
-    ]
-  },
-  {
     "id": "AH-TOOL-9",
     "package": "H.5",
     "tests": [
       "T-TOOL-9"
-    ]
-  },
-  {
-    "id": "AH-TOOL-10",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-8",
-      "T-AGENT-5"
     ]
   },
   {
@@ -926,13 +696,6 @@
     "tests": [
       "T-AGENT-20",
       "T-HTEST-6"
-    ]
-  },
-  {
-    "id": "AH-USAGE-2",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-11"
     ]
   },
   {
@@ -968,14 +731,16 @@
     "package": "H.5",
     "tests": [
       "T-RUN-1"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/commands.rs` of `harness-binary` compares `run` with the socket (T-RUN-1). The command `audit` is H.8's."
   },
   {
     "id": "RUN-2",
     "package": "H.5",
     "tests": [
       "T-RUN-15"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/commands.rs` of `harness-binary` checks `describe` (T-RUN-15). It describes no child profile with tools of a sandbox yet."
   },
   {
     "id": "RUN-3",
@@ -991,14 +756,16 @@
     "tests": [
       "T-RUN-4",
       "T-RUN-3"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` opens a session and starts a turn twice under one key (T-RUN-4)."
   },
   {
     "id": "RUN-5",
     "package": "H.5",
     "tests": [
       "T-RUN-5"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/store.rs` of `harness-binary` changes a stored snapshot (T-RUN-5)."
   },
   {
     "id": "RUN-6",
@@ -1020,7 +787,8 @@
     "package": "H.5",
     "tests": [
       "T-RUN-3"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` reconnects after 500 events and follows two sessions (T-RUN-3)."
   },
   {
     "id": "RUN-9",
@@ -1042,14 +810,16 @@
     "package": "H.5",
     "tests": [
       "T-RUN-7"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` checks the caller's record (T-RUN-7)."
   },
   {
     "id": "RUN-12",
     "package": "H.5",
     "tests": [
       "T-AGENT-19"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` checks the socket, its secrets, and what a connection sees (T-RUN-11). The console's WebSocket is H.14's."
   },
   {
     "id": "RUN-13",
@@ -1081,7 +851,8 @@
     "tests": [
       "T-RUN-1",
       "T-RUN-2"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/store.rs` of `harness-binary` checks that one process holds the store."
   },
   {
     "id": "RUN-18",
@@ -1110,7 +881,8 @@
     "package": "H.5",
     "tests": [
       "T-RUN-13"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/commands.rs` of `harness-binary` checks the exit status of `run` (T-RUN-13). The boundaries `sandbox` and `mediator` need their providers."
   },
   {
     "id": "RUN-24",
@@ -1125,14 +897,16 @@
     "package": "H.5",
     "tests": [
       "T-RUN-5"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs`, `tests/store.rs`, and `tests/commands.rs` of `harness-binary` check the rest (T-RUN-5)."
   },
   {
     "id": "RUN-26",
     "package": "H.5",
     "tests": [
       "T-AGENT-19"
-    ]
+    ],
+    "rest": "A scenario drives one session over one connection on standard input and output. `tests/protocol.rs` of `harness-binary` gives a command on a connection of each kind of entry. The connection's default label has no test."
   },
   {
     "id": "RUN-27",
@@ -1156,13 +930,6 @@
     ]
   },
   {
-    "id": "TOOL-3",
-    "package": "H.5",
-    "tests": [
-      "T-TOOL-2"
-    ]
-  },
-  {
     "id": "TOOL-4",
     "package": "H.5",
     "tests": [
@@ -1172,24 +939,10 @@
     ]
   },
   {
-    "id": "TOOL-5",
-    "package": "H.5",
-    "tests": [
-      "T-TOOL-1"
-    ]
-  },
-  {
     "id": "TOOL-6",
     "package": "H.5",
     "tests": [
       "T-TOOL-9"
-    ]
-  },
-  {
-    "id": "TOOL-7",
-    "package": "H.5",
-    "tests": [
-      "T-AGENT-8"
     ]
   },
   {
@@ -1209,27 +962,12 @@
     ]
   },
   {
-    "id": "TOOL-10",
-    "package": "H.5",
-    "tests": [
-      "T-RUN-14"
-    ]
-  },
-  {
     "id": "TOOL-11",
     "package": "H.9",
     "tests": [
       "T-TOOL-12",
       "T-TOOL-10",
       "T-RUN-15"
-    ]
-  },
-  {
-    "id": "TOOL-12",
-    "package": "H.5",
-    "tests": [
-      "T-TOOL-9",
-      "T-AGENT-12"
     ]
   },
   {
@@ -1417,14 +1155,6 @@
     ]
   },
   {
-    "id": "TOOL-39",
-    "package": "H.5",
-    "tests": [
-      "T-TOOL-9",
-      "T-TOOL-13"
-    ]
-  },
-  {
     "id": "TOOL-40",
     "package": "H.5",
     "tests": [
@@ -1432,24 +1162,10 @@
     ]
   },
   {
-    "id": "TOOL-41",
-    "package": "H.5",
-    "tests": [
-      "T-TOOL-10"
-    ]
-  },
-  {
     "id": "TOOL-42",
     "package": "H.5",
     "tests": [
       "T-TOOL-2"
-    ]
-  },
-  {
-    "id": "TOOL-43",
-    "package": "H.5",
-    "tests": [
-      "T-TOOL-13"
     ]
   },
   {
