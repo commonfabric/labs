@@ -569,7 +569,11 @@ fn spawn(
         .arg("-A")
         // The lock file is read and never rewritten by a run of the kit.
         .arg("--frozen")
-        .arg(today.harness.join("src/loom-local-host-main.ts"))
+        .arg(
+            today
+                .harness
+                .join(include_str!("../today-entry.txt").trim()),
+        )
         .arg("interactive")
         .arg("--chat-session-db")
         .arg(state.join("chat.sqlite"))

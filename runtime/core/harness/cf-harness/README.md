@@ -305,6 +305,15 @@ HARNESS_KIT_DUMP=dump target/debug/harness-kit run \
   --binary target/debug/cf-harness finish-ends-the-turn-with-its-message
 ```
 
+## Browsing
+
+Allow `delegate` and name a browsing task in `child_profiles`. Give the task and
+its reader or action roles their own profiles, result schemas and tool lists.
+The [browsing provider](../browsing/README.md) describes the profile entry, site
+release labels and the protocol a deployment's browser host implements. Search
+supplied by the model service is a gateway feature selected through
+`model.native_tools`.
+
 ## Knowledge
 
 To give a research child read access to a manual and a pattern index, name the

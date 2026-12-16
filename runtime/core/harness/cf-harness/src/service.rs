@@ -328,6 +328,7 @@ impl Service {
                 work: work_root.canonicalize().map_err(|e| e.to_string())?,
                 home: home.path().canonicalize().map_err(|e| e.to_string())?,
                 scripts: home.skill_scripts()?,
+                destinations: configuration.destinations.clone(),
             }),
             gateways: gateways.clone(),
             profiles: profiles.clone(),

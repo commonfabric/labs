@@ -8,6 +8,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use harness_browsing::Browsing;
 use harness_external_tools::ExternalTools;
 use harness_fabric::Fabric;
 use harness_knowledge::Knowledge;
@@ -21,7 +22,14 @@ use crate::configuration::DestinationLabels;
 
 /// The providers built into the binary, by the name a profile's entry
 /// states, which the capability description lists (RUN-2).
-pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &["fabric", "knowledge", "sandbox", "web", "skills"];
+pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &[
+    "browsing",
+    "fabric",
+    "knowledge",
+    "sandbox",
+    "web",
+    "skills",
+];
 
 /// Install pinned skills before any sandbox opens their mount sources.
 /// Apply the same order to named and inline profiles before snapshotting.
@@ -56,6 +64,7 @@ impl Destinations for LabeledDestinations {
 /// Makes the provider of a profile's entry.
 pub(crate) struct ConfiguredProviders {
     pub(crate) work: PathBuf,
+    pub(crate) destinations: DestinationLabels,
     pub(crate) home: PathBuf,
     pub(crate) scripts: BTreeMap<String, Digest>,
 }
@@ -75,7 +84,8 @@ impl Providers for ConfiguredProviders {
         child: &SnapshotProfile,
     ) -> Result<(), Fault> {
         let hidden = harness_sandbox::Sandbox::validate_child(parent, child)?;
-        Knowledge::validate_child(child, &hidden)
+        Knowledge::validate_child(child, &hidden)?;
+        Browsing::validate_child(parent, child)
     }
 
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
@@ -89,6 +99,13 @@ impl Providers for ConfiguredProviders {
             }
             ProviderSource::BuiltIn { provider, .. } if provider == "knowledge" => {
                 Ok(Arc::new(Knowledge::new(entry, &self.home, &self.work)?))
+            }
+            ProviderSource::BuiltIn { provider, .. } if provider == "browsing" => {
+                let destination = entry
+                    .destination
+                    .as_ref()
+                    .and_then(|d| self.destinations.label(d));
+                Ok(Arc::new(Browsing::new(entry, destination)?))
             }
             ProviderSource::BuiltIn { provider, .. } if provider == "web" => {
                 Ok(Arc::new(harness_web::Web::new(entry)?))

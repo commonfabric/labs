@@ -8,7 +8,7 @@ use std::{fs, path::Path};
 /// Names of products that drive the harness or supply it with tools. None
 /// of them is in a crate of the harness or in a committed schema: what a
 /// product is called travels in the `caller` object and the caller's record.
-const PRODUCTS: &[&str] = &["loom", "cfs", "weaver", "weavers"];
+const PRODUCTS: &[&str] = &["loom", "cfs", "weaver", "weavers", "estuary"];
 
 fn files(directory: &Path, found: &mut Vec<std::path::PathBuf>) {
     for entry in fs::read_dir(directory).unwrap() {
@@ -26,6 +26,7 @@ fn t_agent_1_no_crate_and_no_schema_of_the_harness_names_a_product() {
     let harness = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let mut found = Vec::new();
     for directory in [
+        "kit/src",
         "records/src",
         "audit/src",
         "records/schemas",
@@ -38,6 +39,7 @@ fn t_agent_1_no_crate_and_no_schema_of_the_harness_names_a_product() {
         "fabric/src",
         "knowledge/src",
         "web/src",
+        "browsing/src",
         "skills/src",
         "cf-harness/src",
     ] {

@@ -580,5 +580,42 @@
     "id": "AH-USAGE-3",
     "check": "T-HTEST-6 in harness-model tests/t_htest_6.rs compares all three adapter formats with their recorded counters and pairs synthetic Anthropic Messages and Gemini GenerateContent streams with compatible gateway traffic.",
     "package": "H.4"
+  },
+  {
+    "id": "AH-CFC-4",
+    "part": "Browser observations and skill text.",
+    "check": "T-AGENT-7 checks the external ingest receipt and the gate with and without direct command evidence in harness-binary/tests/browsing.rs. tests/providers.rs checks skill text.",
+    "package": "H.11"
+  },
+  {
+    "id": "AH-CFC-13",
+    "part": "A child role's observations of its own page.",
+    "check": "T-AGENT-10 checks separate connections and records, a withheld page, a typed return and the parent's subsequent destination refusal in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-29",
+    "check": "T-TOOL-11 checks the gateway request with native search enabled and disabled and its absence from function tools in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-35",
+    "check": "T-TOOL-11 inspects the kit host's site-bound operations in harness-binary/tests/browsing.rs. harness-browsing/tests/browsing.rs checks typed results, bounds and connection cleanup.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-36",
+    "check": "T-AGENT-10 and T-TOOL-11 exercise a delegated browsing task and reader with separate tools, records and typed results in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-37",
+    "check": "T-TOOL-11 compares host requests for an allowed and refused held value. T-AGENT-10 checks the reader's ceiling in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
+  },
+  {
+    "id": "TOOL-38",
+    "check": "T-TOOL-11 varies the site's configured release label for the same held value and checks the exact bytes disclosed in harness-binary/tests/browsing.rs.",
+    "package": "H.11"
   }
 ]

@@ -25,6 +25,7 @@ commonfabric-core-kernel = { path = "../../kernel", features = ["serde"] }
 futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 harness-audit = { path = "../audit" }
+harness-browsing = { path = "../browsing" }
 harness-external-tools = { path = "../external-tools" }
 harness-fabric = { path = "../fabric" }
 harness-knowledge = { path = "../knowledge" }
