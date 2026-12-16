@@ -885,6 +885,225 @@ fn backward_rebuild_recovers_every_snapshot_and_retains_shared_large_values() {
 }
 
 #[test]
+fn incomplete_wire_record_is_retained_as_one_opaque_argument() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("opaque");
+    // The first field is a complete binary value. The second is truncated.
+    let mut value = vec![2, 0, 0, 0, 1, 0, 0, 0, 5];
+    value.extend(1024u32.to_le_bytes());
+    value.extend([0xff; 1024]);
+    value.extend([2, 0, 0, 0, 4, 0xff, 0xff, 0xff, 0xff]);
+    let mut input = event(1);
+    input.arguments.push(LoggedArgument { value, label: 5 });
+    let mut store = installed(&path);
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![input.clone()],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(record(&store, 0, 1).events[0].arguments, input.arguments);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "blobs"), 1);
+    let bytes: Vec<u8> = db
+        .query_row("SELECT bytes FROM blobs WHERE refs = 1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(bytes, input.arguments[0].value);
+}
+
+#[test]
+fn logged_text_uses_the_row_byte_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("multibyte");
+    // 171 code units occupy 342 wire bytes and 513 stored bytes.
+    let text = "界".repeat(171);
+    let mut value = vec![1, 0, 0, 0, 4, 0, 0, 0, 4];
+    value.extend(171u32.to_le_bytes());
+    value.extend(text.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut input = event(1);
+    input.arguments.push(LoggedArgument { value, label: 5 });
+    let mut store = installed(&path);
+    let mut written = row(1, 0, 1);
+    written.fields.insert(4, Value::Text(text.into_bytes()));
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![input.clone()],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(put(written.clone())),
+            BatchOptions::default(),
+        )
+        .unwrap();
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(record(&store, 0, 1).events[0].arguments, input.arguments);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(count(&db, "blobs"), 1);
+    let refs: usize = db
+        .query_row(
+            "SELECT refs FROM blobs WHERE length(bytes) = 513",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(refs, 2);
+}
+
+#[test]
+fn t_store_29_argument_bytes_written_once() {
+    use commonfabric_core_oplib::text::Text;
+    use commonfabric_core_store::binding::Retention;
+
+    const MIB: usize = 1 << 20;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("space.sqlite");
+    let body = "mail".repeat(MIB / 4);
+    let hash: [u8; 32] = Sha256::digest(body.as_bytes()).into();
+
+    // One event field, ID 4, containing a length-prefixed UTF-16 string.
+    let mut prefix = vec![1, 0, 0, 0, 4, 0, 0, 0, 4];
+    prefix.extend((MIB as u32).to_le_bytes());
+    let mut value = prefix.clone();
+    value.extend(body.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut input = event(1);
+    input.plan_hash = executable_hash(&plan()).unwrap().0;
+    input.arguments.push(LoggedArgument { value, label: 5 });
+    let handler = |input: &QueuedEvent| {
+        let bytes = input.arguments[0]
+            .value
+            .strip_prefix(prefix.as_slice())
+            .unwrap();
+        assert_eq!(bytes.len(), 2 * MIB);
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let mut written = row(1, 0, 1);
+        written
+            .fields
+            .insert(4, Value::text(&Text::from_utf16(&units)));
+        Ok(put(written))
+    };
+    let check_blob = |refs: usize| {
+        let db = Connection::open(&path).unwrap();
+        assert_eq!(count(&db, "blobs"), 1);
+        let stored = db
+            .query_row("SELECT hash, length(bytes), refs FROM blobs", [], |r| {
+                Ok((
+                    r.get::<_, [u8; 32]>(0)?,
+                    r.get::<_, usize>(1)?,
+                    r.get::<_, usize>(2)?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(stored, (hash, MIB, refs));
+    };
+    let expected = {
+        let mut store = installed(&path);
+        let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+        seq.store().take_work();
+        let report = seq
+            .submit(
+                vec![input],
+                &mut |input: &QueuedEvent, _: &mut OverlayView<'_>| handler(input),
+                BatchOptions::default(),
+            )
+            .unwrap();
+        let work = seq.store().take_work();
+        assert_eq!(report.physical_row_writes, 1);
+        assert!(report.log_record_bytes < 1024, "{report:?}");
+        // Allow for WAL frames, indexes and metadata around the single payload.
+        assert!(
+            (MIB as u64..(MIB + MIB / 4) as u64).contains(&work.bytes_written),
+            "{work:?}"
+        );
+        check_blob(2);
+        let expected = rows(&store);
+        assert_eq!(
+            expected[&RELATION][&id(1)].fields[&4],
+            Value::Text(body.into_bytes())
+        );
+        expected
+    };
+    let replay = |store: &Store, name: &str| {
+        let mut copy = installed(&dir.path().join(name));
+        store
+            .read(|snapshot| {
+                Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    1,
+                    &mut |_, input, _| handler(input),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        assert_eq!(rows(&copy), expected);
+    };
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(rows(&store), expected);
+    check_blob(2);
+    replay(&store, "after restart");
+
+    // Release only the row under the batch WAL budget. A handler delete
+    // would also retain the old field for rewind in the second log record.
+    Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit(
+            vec![event(2)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(accepted()),
+            BatchOptions {
+                write_plane: Some(Box::new(|writer, _| {
+                    assert!(writer.delete(RELATION, &id(1))?);
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(rows(&store)[&RELATION].is_empty());
+    check_blob(1);
+    replay(&store, "after removal");
+
+    // Reclaim pages freed by the row removal before measuring the trim.
+    let policy = Retention {
+        keep_from: 1,
+        now_ms: 1000,
+        retry_window_ms: 100,
+        vacuum_pages: 64,
+    };
+    loop {
+        let progress = store.retain_and_reclaim(policy).unwrap();
+        assert_eq!(progress.history_floor, 1);
+        if progress.free_pages == 0 {
+            break;
+        }
+        assert!(progress.pages_reclaimed > 0);
+    }
+    check_blob(1);
+    let before = path.metadata().unwrap().len();
+    let progress = store
+        .retain_and_reclaim(Retention {
+            keep_from: 2,
+            ..policy
+        })
+        .unwrap();
+    assert_eq!(progress.history_floor, 2);
+    assert!(progress.pages_reclaimed > 0);
+    assert!(path.metadata().unwrap().len() < before);
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    assert!(reopened.read(|s| read_batch(s, 0, 1)).unwrap().is_none());
+    assert_eq!(count(&Connection::open(&path).unwrap(), "blobs"), 0);
+}
+
+#[test]
 fn large_packed_prior_values_are_retained_by_hash_after_update_and_delete() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("compound-history");

@@ -26,9 +26,12 @@ interface Item { title: string }
 interface Attachment { file: BlobRef }
 type State = { items: PerSpace<Default<Item[],[]>>; files: PerSpace<Default<Attachment[],[]>> };
 const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+const batch = handler<{messages:{body:string}[]},State>(({messages},s)=>{
+    for (const message of messages) s.items.push({title:message.body});
+});
 const attach = handler<{file:BlobRef},State>(({file},s)=>{s.files.push({file});});
 export const List = pattern((s:PatternState<State>)=>({
-    add:append(s), attach:attach(s), items:s.items.map(i=>i.title), files:s.files.map(i=>({file:i.file}))
+    add:append(s), append:batch(s), attach:attach(s), items:s.items.map(i=>i.title), files:s.files.map(i=>({file:i.file}))
 }));
 "#;
 
@@ -170,6 +173,53 @@ fn update(delivery: &TypedDelivery) -> &TypedRow {
             _ => None,
         })
         .unwrap_or_else(|| panic!("{delivery:?}"))
+}
+
+#[tokio::test]
+async fn nested_message_body_shares_one_blob_with_the_application_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup(&mut client).await;
+    let body = "mail".repeat(1 << 18);
+    // The first body contains the bytes of a binary tag and length in UTF-16.
+    let reply = client
+        .call(
+            &export(&app, "append"),
+            json!({"messages":[{"0":"\u{5}a\0"},{"0":body}]}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    server.stop().await;
+
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("spaces/data"),
+        space(&app).unwrap(),
+    );
+    let db = rusqlite::Connection::open(path.join("space.sqlite")).unwrap();
+    let blobs = db
+        .prepare("SELECT hash, length(bytes), refs FROM blobs WHERE length(bytes) >= ?")
+        .unwrap()
+        .query_map([body.len()], |row| {
+            Ok((
+                row.get::<_, [u8; 32]>(0)?,
+                row.get::<_, usize>(1)?,
+                row.get::<_, usize>(2)?,
+            ))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(blobs, [(content_hash(body.as_bytes()), body.len(), 2)]);
+    let largest: usize = db
+        .query_row("SELECT max(length(record)) FROM batch_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(largest < body.len(), "{largest}");
 }
 
 #[tokio::test]
