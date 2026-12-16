@@ -254,7 +254,7 @@ impl<'a> Checker<'a, '_> {
             if let Some(component) = c.table.components.get(tag) {
                 for (&name, &raw) in &component.attributes {
                     let text = raw.trim_start_matches('?');
-                    if let Some(t) = attribute_type(text) {
+                    if let Some(t) = attribute_type(tag, text) {
                         let field = if raw.starts_with('?') {
                             t.optional()
                         } else {
@@ -698,11 +698,20 @@ fn checkable(open: &JSXOpeningElement) -> Option<bool> {
     Some(false)
 }
 
-fn attribute_type(text: &str) -> Option<Ty> {
+impl Ty {
+    /// Only a space action can address every authenticated principal.
+    pub(crate) fn space_subject() -> Self {
+        T::Union(vec![T::Principal, T::Literal("everyone".into())].into())
+    }
+}
+
+fn attribute_type(tag: &str, text: &str) -> Option<Ty> {
     match text {
-        "readonly { role: string; subject: Principal }[]" => {
-            Some(T::record([("role", T::String), ("subject", T::Principal)]).array())
+        "readonly { role: string; subject: Principal }[]" if tag == "cf-space-act" => {
+            let member = T::record([("role", T::String), ("subject", T::space_subject())]);
+            Some(T::Array(member.into(), Mode::Readonly))
         }
+        "Principal" if tag == "cf-space-act" => Some(T::space_subject()),
         "Principal" => Some(T::Principal),
         "string[]" => Some(T::Array(T::String.into(), Mode::Readonly)),
         "boolean" | "boolean | CellLike<boolean>" => Some(T::Bool),

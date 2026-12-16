@@ -150,6 +150,13 @@ impl<'a> Lower<'a, '_> {
             if let Some((&tag, _)) = cases.iter().find(|(_, payload)| **payload == v.ty) {
                 return Ok(f.push(ty, Operation::UnionNew { tag, value: v.id }, v.trace));
             }
+            // A guard can narrow an optional field to one scalar case.
+            if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
+                && cases.values().any(|&payload| payload == value)
+            {
+                let present = self.present(f, v)?;
+                return self.cast_value(f, present, ty);
+            }
             if matches!(
                 self.plan.types[v.ty.0 as usize],
                 TypeDef::Union { .. } | TypeDef::Enum { .. }

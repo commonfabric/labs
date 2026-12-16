@@ -290,9 +290,22 @@ describe("T-LANG-20", () => {
     }
     expect(printed.standard.Array.concat.signature).toBe("c*:array");
     expect(printed.standard.RegExp.test.library).toBe(3);
-    // Pin the narrower row component declarations separately from the
-    // host's cell-aware JSX attributes. All other entries must agree exactly.
+    // The JSX checker specializes the registry's principal slots for space
+    // actions. Pin both sides of that extension.
+    const spaceAct = expected.components["cf-space-act"].attributes;
+    expect(spaceAct.subject).toBe('?Principal | "everyone"');
+    expect(spaceAct.subjects).toBe(
+      '?readonly { role: string; subject: Principal | "everyone" }[]',
+    );
     const rowComponents = {
+      "cf-space-act": {
+        element: "CFSpaceAct",
+        attributes: {
+          ...spaceAct,
+          subject: "?Principal",
+          subjects: "?readonly { role: string; subject: Principal }[]",
+        },
+      },
       "cf-avatar": {
         "element": "CFAvatar",
         "attributes": {
@@ -451,6 +464,7 @@ describe("T-LANG-20", () => {
       "cf-image-input": "CFImageInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",
+      "cf-space-act": "CFSpaceAct",
       "cf-submit-input": "CFSubmitInput",
       "cf-theme": "CFThemeProvider",
     });

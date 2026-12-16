@@ -14,6 +14,7 @@ import {
   type Bytes,
   FrameWriter,
   type Genesis,
+  readSpaceArguments,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
@@ -33,6 +34,7 @@ import {
   type Connect,
   directoryFor,
   localSpace,
+  membershipSubject,
   membershipTarget,
   ownEntry,
   singleton,
@@ -75,22 +77,55 @@ const fields = (...pairs: [number, ResultValue][]) =>
   spaceArguments(new Map(pairs));
 const rootAddress = (did: string) => `cf://${location.host}/${did}/~root`;
 
-function grant(subject: unknown, role: unknown): Grant {
-  if (
-    typeof subject !== "string" || typeof role !== "string" ||
-    !roles.includes(role)
-  ) {
-    throw new Error("Expected a principal and a membership role");
+function parseSubject(value: unknown): string {
+  if (typeof value !== "string") throw new Error("Invalid membership subject");
+  if (value !== "everyone") spaceDigest(value);
+  return value;
+}
+
+function grant(value: unknown, role: unknown): Grant {
+  const subject = parseSubject(value);
+  if (typeof role !== "string" || !roles.includes(role)) {
+    throw new Error("Invalid membership role");
   }
-  spaceDigest(subject);
+  if (subject === "everyone" && role === "owner") {
+    throw new Error("Only an individual principal can be an owner.");
+  }
   return { subject, role };
 }
 
+function subjectBytes(subject: string) {
+  return bytes(subject === "everyone" ? "" : spaceDigest(subject));
+}
+
 function grantArgs({ subject, role }: Grant) {
-  return fields([1, bytes(spaceDigest(subject))], [2, {
+  return fields([1, subjectBytes(subject)], [2, {
     kind: "enum",
     value: roles.indexOf(role),
   }]);
+}
+
+/** Derives the displayed terms from the exact record the device signs. */
+function reviewTerms(args: Bytes, revokedRole?: string): Grant {
+  const record = readSpaceArguments(args);
+  const subject = record.get(1), role = record.get(2);
+  if (subject?.kind !== "bytes") throw new Error("Invalid membership subject");
+  const name = membershipSubject(subject.value);
+  // Revoke carries only the subject. Its role comes from the members view.
+  if (role === undefined) return grant(name, revokedRole);
+  if (role.kind !== "enum") throw new Error("Invalid membership role");
+  return grant(name, roles[role.value]);
+}
+
+/** SPACE-18 includes existing data in the audience of a read grant. */
+function grantDisclosure({ subject, role }: Grant) {
+  const scope = subject === "everyone"
+    ? `Everyone (any authenticated user on this deployment) will have ${role} access to this space. `
+    : "";
+  return scope +
+    (role === "sender"
+      ? "Sender access allows sending events without granting read access."
+      : "Readers, writers and owners can read everything available to space members, including existing data.");
 }
 
 async function admin(
@@ -126,7 +161,8 @@ async function resolve(connect: Connect, address: string) {
   };
 }
 
-async function callback(connect: Connect, origin: Origin) {
+async function callback(connect: Connect, proposal: Room | Change) {
+  const { origin } = proposal;
   const { driver, api, instance } = await resolve(connect, origin.address);
   const verb = api.exports.find((e) =>
     e.name === origin.verb && e.kind === "verb"
@@ -137,12 +173,29 @@ async function callback(connect: Connect, origin: Origin) {
   ) {
     throw new Error("Space result verb unavailable");
   }
-  return async (
-    event: string,
-    change?: Grant,
-    root?: string,
-    subjects?: Grant[],
-  ) => {
+  const subjects = proposal.act === "create" ? proposal.subjects : undefined;
+  const change = proposal.act === "grant" || proposal.act === "revoke"
+    ? proposal
+    : undefined;
+  // Field 1 holds the subject in a member and the member list in a room.
+  const list = subjects && verb.event.kind === "record"
+    ? verb.event.fields.find((f) => f.id === 1)?.type
+    : undefined;
+  const memberType = subjects
+    ? (list?.kind === "array" ? list.element : undefined)
+    : verb.event;
+  const subjectType = memberType?.kind === "record"
+    ? memberType.fields.find((f) => f.id === 1)?.type
+    : undefined;
+  const asText = subjectType?.kind === "scalar" &&
+    subjectType.name === "string";
+  if (
+    !asText && (change?.subject === "everyone" ||
+      subjects?.some((g) => g.subject === "everyone"))
+  ) {
+    throw new Error("A result verb for everyone must accept a string subject.");
+  }
+  return async (event: string, root?: string) => {
     const w = new FrameWriter("payload");
     const text = (s: string, principal = false) => {
       w.u8(principal ? 23 : 4);
@@ -153,7 +206,7 @@ async function callback(connect: Connect, origin: Origin) {
       w.u32(0);
       text(g.role);
       w.u32(1);
-      text(g.subject, true);
+      text(g.subject, !asText);
     };
     if (root && subjects) {
       // Resolve on the callback session so the server knows the destination
@@ -227,7 +280,16 @@ function roomArguments(
   }
   const grants = subjects.map((row: unknown) => {
     if (!isPlainObject(row)) throw new Error("Invalid subject");
-    return grant(row.subject ?? row[1], row.role ?? row[0]);
+    let subject = row.subject ?? row[1];
+    // The compiled list uses the case order of `Ty::space_subject()`.
+    if (isPlainObject(subject)) {
+      const { tag, payload } = subject;
+      if (tag !== (payload === "everyone" ? 1 : 0)) {
+        throw new Error("Invalid membership subject");
+      }
+      subject = payload;
+    }
+    return grant(subject, row.role ?? row[0]);
   });
   if (
     new Set(grants.map((g) => g.subject)).size !== grants.length ||
@@ -315,12 +377,12 @@ async function roomProposal(
 ): Promise<Room> {
   if (typeof input.root !== "string") throw new Error("Choose a root pattern");
   const source = input.root;
-  const { driver, api: { lineage, planHash } } = await resolve(connect, source);
   const { grants, inputs } = roomArguments(
     principal,
     input.subjects,
     input.bindings,
   );
+  const { driver, api: { lineage, planHash } } = await resolve(connect, source);
   const release = await publishedRoot(
     driver,
     localSpace(source),
@@ -449,9 +511,7 @@ async function members(connection: DeviceConnection) {
     if (subject?.kind !== "bytes" || role?.kind !== "enum") {
       throw new Error("Invalid membership");
     }
-    if (subject.value.length) {
-      result.set(didFromDigest(subject.value), roles[role.value]);
-    }
+    result.set(membershipSubject(subject.value), roles[role.value]);
   }
   return result;
 }
@@ -463,6 +523,13 @@ async function confirmRoom(
   grants: Grant[],
   fresh: boolean,
 ) {
+  const actions = grants.map((g) => ({
+    space: room.genesis.space,
+    verbId: spaceVerbs.grant,
+    requestId: connection.nextRequest(),
+    arguments: grantArgs(g),
+  }));
+  const terms = actions.map((action) => reviewTerms(action.arguments));
   const details = JSON.stringify(
     {
       space: didFromDigest(Uint8Array.fromHex(room.genesis.space)),
@@ -471,21 +538,16 @@ async function confirmRoom(
       plan: room.planHash,
       release: room.release,
       bindings: room.bindings,
-      grants,
+      grants: terms,
       result: room.origin,
     },
     null,
     2,
   );
   return await device.reviewBatch(
-    grants.map((g) => ({
-      space: room.genesis.space,
-      verbId: spaceVerbs.grant,
-      requestId: connection.nextRequest(),
-      arguments: grantArgs(g),
-    })),
+    actions,
     fresh ? "Create space" : "Confirm remaining grants",
-    details + "\nRecipients can read everything available to space members.",
+    [...new Set(terms.map(grantDisclosure)), details].join("\n"),
     connection.exchange,
     fresh ? room.genesis : undefined,
   );
@@ -506,7 +568,9 @@ async function driveRoom(
   if (initial) {
     room.subjects.forEach((g, i) => proofs.set(g.subject, initial[i]));
   }
-  await createRoom(home, runId, [...grants.keys()], {
+  // Only individual principals have a Home to receive an offer.
+  const recipients = [...grants.keys()].filter((s) => s !== "everyone");
+  await createRoom(home, runId, recipients, {
     async create() {
       const connection = await connect(principal);
       const response = await connection.exchange({
@@ -575,12 +639,7 @@ async function driveRoom(
       );
     },
     async callback(root, event) {
-      await (await callback(connect, room.origin))(
-        event,
-        undefined,
-        root,
-        room.subjects,
-      );
+      await (await callback(connect, room))(event, root);
     },
   });
 }
@@ -595,6 +654,9 @@ async function changeProposal(
   if (
     act !== "leave" && act !== "grant" && act !== "revoke" && act !== "delete"
   ) throw new Error("Unknown space act");
+  const proposed = act === "grant"
+    ? grant(input.subject, input.role)
+    : undefined;
   const did = input.space === undefined
     ? localSpace(origin.address)
     : localSpace(String(input.space));
@@ -607,19 +669,20 @@ async function changeProposal(
   if (role?.kind !== "enum" || (act === "leave" ? !entry : role.value !== 3)) {
     return;
   }
-  const subject = act === "grant" || act === "revoke"
-    ? String(input.subject)
+  const subject = act === "revoke"
+    ? parseSubject(input.subject)
     : device.principal;
-  const value = act === "grant"
-    ? input.role
-    : act === "revoke"
-    ? (await members(connection)).get(subject)
-    : roles[role.value];
+  const member = proposed ?? grant(
+    subject,
+    act === "revoke"
+      ? (await members(connection)).get(subject)
+      : roles[role.value],
+  );
   return {
     act,
     origin,
     did,
-    ...grant(subject, value),
+    ...member,
     membership: entry?.membershipId,
   };
 }
@@ -629,7 +692,7 @@ async function confirmChange(
   device: DeviceIdentity,
   change: Change,
 ) {
-  const { did, act, subject, role } = change;
+  const { did, act } = change;
   const space = spaceDigest(did);
   const { driver } = connection;
   const instance = await driver.spaceInstance();
@@ -637,7 +700,23 @@ async function confirmChange(
     did,
     "Result verb " + change.origin.verb + " on " + change.origin.address,
   ];
+  const args = act === "grant"
+    ? grantArgs(change)
+    : act === "revoke"
+    ? fields([1, subjectBytes(change.subject)])
+    : fields([1, bytes(space)]);
   if (act === "grant" || act === "revoke") {
+    const { subject, role } = reviewTerms(
+      args,
+      act === "revoke" ? change.role : undefined,
+    );
+    if (act === "grant") {
+      details.unshift(grantDisclosure({ subject, role }));
+    } else if (subject === "everyone") {
+      details.unshift(
+        `Revoke ${role} access for everyone (any authenticated user on this deployment). Individual grants remain in effect.`,
+      );
+    }
     details.push(
       await reviewMembership(
         driver,
@@ -645,20 +724,11 @@ async function confirmChange(
         instance,
         subject,
         act === "grant" ? role : undefined,
+        act === "revoke" ? role : undefined,
       ),
     );
-    if (act === "grant") {
-      details.push(
-        "Recipients can read everything available to space members.",
-      );
-    }
   }
   if (act === "delete") details.push("Delete this space for all members.");
-  const args = act === "grant"
-    ? grantArgs(change)
-    : act === "delete"
-    ? fields([1, bytes(space)])
-    : fields([1, bytes(spaceDigest(subject))]);
   return await device.reviewBatch(
     act === "leave" ? [] : [{
       space,
@@ -688,11 +758,8 @@ async function driveChange(
       act === "revoke" && subject === device.principal);
   const notify = () =>
     run.once("callback", async (event) => {
-      const send = await callback(connect, origin);
-      await send(
-        event,
-        act === "grant" || act === "revoke" ? change : undefined,
-      );
+      const send = await callback(connect, change);
+      await send(event);
     });
   let proofs = initial;
   let applied = run.receipts.has("change");
@@ -777,7 +844,7 @@ export async function proposeSpaceAct(
     ? await roomProposal(connect, principal, origin, input)
     : await changeProposal(device, connect, origin, input);
   if (!proposal) return;
-  await callback(connect, origin);
+  await callback(connect, proposal);
   const home = await directoryFor(connect, principal);
   if (proposal.act === "create") {
     const proofs = await confirmRoom(
