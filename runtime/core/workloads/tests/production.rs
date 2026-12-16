@@ -93,10 +93,23 @@ async fn nested_authors_survive_reopen_and_subsequent_edits() {
                 assert_eq!(author[&2], principal);
             } else {
                 assert_eq!(author[&1], principal);
-                let Stored::Record(profile) = &author[&2] else {
-                    panic!("missing profile")
-                };
-                assert_eq!(profile[&1], principal);
+                match &author[&2] {
+                    Stored::Record(profile) => {
+                        assert_eq!(profile[&1], principal);
+                    }
+                    Stored::Ref(id) => {
+                        let (profile_rel, principal_field) = module
+                            .profile_relation_and_principal_field()
+                            .expect("missing profile relation");
+                        let profile = module
+                            .rows_by_id(profile_rel)
+                            .into_iter()
+                            .find(|row| &row.id == id)
+                            .expect("missing profile row");
+                        assert_eq!(profile.fields[&principal_field], principal);
+                    }
+                    other => panic!("missing profile: {other:?}"),
+                }
             }
         }
         tags.sort();

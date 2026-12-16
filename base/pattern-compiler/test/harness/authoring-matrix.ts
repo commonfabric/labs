@@ -451,8 +451,8 @@ export const excludedAuthoringExports = new Map<string, string>([
     "Host operations declared without a JavaScript implementation",
   ),
   ...excluded(
-    "myRole principalOf",
-    "Viewer and row label fixtures in plain-eval.test.ts",
+    "members myRole onInsert principalOf",
+    "Viewer, member list and row label fixtures in plain-eval and members tests",
   ),
   ...excluded(
     "CFC_ATOM_TYPE CFC_CANONICAL_ALIAS_NAMES CFC_CONCEPT_KIND CFC_FUSE_ATOM_CLASS CFC_RUNTIME_SUBJECT CfcCanonicalAliasName",

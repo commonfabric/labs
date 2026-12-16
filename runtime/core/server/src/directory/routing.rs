@@ -935,7 +935,7 @@ impl Shared {
                     .encode()
                 }),
             Request::Describe(m) if m.instance == live.instance => {
-                let mut description = views::describe(m.request_id, access, peer, id);
+                let mut description = views::describe(m.request_id, access, peer, live);
                 description.existence = peer.verified.entry(Default::default());
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
