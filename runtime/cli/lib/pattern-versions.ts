@@ -488,19 +488,17 @@ export function versionLine(outcome: VersionOutcome): string | undefined {
       const files = dataFileCount === 0
         ? ""
         : ` (with ${dataFileCount} data file${dataFileCount === 1 ? "" : "s"})`;
+      // The contents also reach the person's fabric space with the deploy,
+      // so this says where they are not, rather than where they are.
       const here = keptHere === 0
         ? ""
         : keptHere === dataFileCount
-        ? ` The data file${
-          keptHere === 1 ? " stays" : "s stay"
-        } on this machine: the index holds only ${
+        ? ` The pattern index holds only ${
           keptHere === 1 ? "its hash" : "their hashes"
-        }.`
-        : ` ${keptHere} of them stay${
-          keptHere === 1 ? "s" : ""
-        } on this machine: the index holds only ${
-          keptHere === 1 ? "its hash" : "their hashes"
-        }.`;
+        }, not the contents, unless you share it.`
+        : ` For ${keptHere} of them the pattern index holds only ${
+          keptHere === 1 ? "a hash" : "hashes"
+        }, not the contents, unless you share it.`;
       const kept = outcome.created
         ? `Kept as private version ${
           response.seq ?? "?"

@@ -206,6 +206,36 @@ describe("a private version's data files", () => {
     }
   });
 
+  it("are kept only in a private directory of the store, and never read back once changed", async () => {
+    const hash = dataFileSha256(NOTES);
+    await store.keepDataFile(hash, NOTES);
+    const files = join(dir, "index.test", "data-files");
+    expect((await Deno.lstat(files)).mode! & 0o777).toBe(0o700);
+
+    await Deno.writeTextFile(join(files, hash), '{"people":[]}');
+    await expect(store.readDataFile(hash)).rejects.toThrow(
+      "no longer holds the data file",
+    );
+    await expect(store.keepDataFile(hash, "not these contents")).rejects
+      .toThrow("SHA-256 of its contents");
+
+    await Deno.chmod(files, 0o755);
+    await expect(store.readDataFile(hash)).rejects.toThrow("only you can read");
+    await Deno.chmod(files, 0o700);
+
+    const elsewhere = await Deno.makeTempDir();
+    try {
+      await Deno.remove(files, { recursive: true });
+      await Deno.symlink(elsewhere, files);
+      await expect(store.keepDataFile(hash, NOTES)).rejects.toThrow(
+        "not a symbolic link",
+      );
+      expect([...Deno.readDirSync(elsewhere)]).toEqual([]);
+    } finally {
+      await Deno.remove(elsewhere, { recursive: true });
+    }
+  });
+
   it("go to the index with a share, inside the share request", async () => {
     const { fetchFn, sent } = recording(() => ({ changed: true }));
     const client = new PatternIndexClient({

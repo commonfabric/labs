@@ -521,6 +521,12 @@ describe("pattern-history", () => {
       expect(rollbacks).toEqual([]);
       expect(await Deno.readTextFile(entry)).toBe(V2);
       expect(await Deno.readTextFile(notes)).toBe('{"mine":1}');
+
+      // Said first, even over an edit no version keeps.
+      await Deno.writeTextFile(notes, '{"edited":1}');
+      await expect(rollbackEntry(entry, "1", {}, deps)).rejects.toThrow(
+        "v1's notes.json was kept only on the machine that deployed it",
+      );
     });
 
     it("takes a withheld data file matching its hash on disk as restored, and restores the rest", async () => {

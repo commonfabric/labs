@@ -197,7 +197,9 @@ describe("PatternIndexClient", () => {
       patternId: "pat-1",
       includeSource: true,
     });
-    expect(pattern.program?.files[0].contents).toBe("export default 1;");
+    expect(pattern.program?.files[0]).toMatchObject({
+      contents: "export default 1;",
+    });
   });
 
   it("asks getPattern for no source when the caller omits the flag", async () => {

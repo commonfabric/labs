@@ -394,6 +394,18 @@ export async function rollbackEntry(
       `v${target.seq} is already the current version of ${entry}, and the files match it.`,
     );
   }
+  // A data file the version kept on the machine that made it, which is not
+  // this one: nothing is restored rather than a mix of versions.
+  const elsewhere = changed.flatMap((file) =>
+    "contents" in file ? [] : [file.name.replace(/^\//, "")]
+  );
+  if (elsewhere.length > 0) {
+    throw new PatternHistoryError(
+      `v${target.seq}'s ${elsewhere.join(", ")} ${
+        elsewhere.length === 1 ? "was" : "were"
+      } kept only on the machine that deployed it, not this one; nothing was restored.`,
+    );
+  }
   if (!options.force) {
     const head = versions.find((v) => v.head);
     const current = head === undefined || head.versionId === target.versionId
@@ -420,18 +432,6 @@ export async function rollbackEntry(
         } edits that no version keeps; deploy first so they are kept (cf piece setsrc), or pass --force to lose them.`,
       );
     }
-  }
-  // A data file the version kept on the machine that made it, which is not
-  // this one: nothing is restored rather than a mix of versions.
-  const elsewhere = changed.flatMap((file) =>
-    "contents" in file ? [] : [file.name.replace(/^\//, "")]
-  );
-  if (elsewhere.length > 0) {
-    throw new PatternHistoryError(
-      `v${target.seq}'s ${elsewhere.join(", ")} ${
-        elsewhere.length === 1 ? "was" : "were"
-      } kept only on the machine that deployed it, not this one; nothing was restored.`,
-    );
   }
   const writes = changed.flatMap((file) => "contents" in file ? [file] : []);
   // Every file is encoded before the first is written, so a version holding a

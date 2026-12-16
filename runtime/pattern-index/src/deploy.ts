@@ -36,7 +36,7 @@ import {
   PatternIndexError,
   type PatternIndexProgram,
 } from "./client.ts";
-import { completeProgram } from "./data-files.ts";
+import { completeProgram, WithheldDataFilesError } from "./data-files.ts";
 
 /**
  * Supplies the index client a deploy reads through. A factory rather than a
@@ -308,7 +308,15 @@ export const materializeComposedPatterns = async (
         `the pattern index returned no program for the imported pattern "${patternId}"`,
       );
     }
-    const program = runtimeProgramFromIndex(record.program);
+    let program;
+    try {
+      program = runtimeProgramFromIndex(record.program);
+    } catch (error) {
+      if (!(error instanceof WithheldDataFilesError)) throw error;
+      throw new PatternCompositionError(
+        `the imported pattern "${patternId}" cannot be composed here: ${error.message}`,
+      );
+    }
     // Depth first: what this pattern imports has to be durable in the space
     // before it compiles, because its compile is what resolves those imports.
     for (const dependency of composedPatternIds(program, record.dependencies)) {
@@ -490,7 +498,16 @@ export const prepareIndexedProgram = async (
       `the pattern index returned no program for "${patternId}"`,
     );
   }
-  const program = runtimeProgramFromIndex(indexed.program);
+  let program;
+  try {
+    program = runtimeProgramFromIndex(indexed.program);
+  } catch (error) {
+    if (!(error instanceof WithheldDataFilesError)) throw error;
+    throw new IndexedPatternError(
+      "lookup",
+      `"${patternId}" cannot be deployed here: ${error.message}`,
+    );
+  }
   await composeProgram({
     runtime,
     space,

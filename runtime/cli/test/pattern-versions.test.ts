@@ -244,10 +244,10 @@ describe("pattern-versions", () => {
       expect(published[0].program.files).toEqual(WITH_NOTES.files);
       expect(versionLine(outcome)).toBe(
         "Kept as private version 3 (with 2 data files); cf pattern history " +
-          "lists them. 1 of them stays on this machine: the index holds " +
-          "only its hash. It is not shared automatically, since notes.json " +
-          "may hold your own data; cf pattern share runs the privacy check " +
-          "and shares it.",
+          "lists them. For 1 of them the pattern index holds only a hash, " +
+          "not the contents, unless you share it. It is not shared " +
+          "automatically, since notes.json may hold your own data; cf " +
+          "pattern share runs the privacy check and shares it.",
       );
     });
 
