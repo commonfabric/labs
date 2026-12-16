@@ -1,8 +1,10 @@
 /**
  * Serves the verified build from a host on another origin than the row
- * server, as a local service does, and drives its page in Chrome: the page
- * makes a device key, the host signs its delegation, and the page mounts the
- * same address twice in elements of its own document.
+ * server, as a local service does, and drives its page in Chrome and in
+ * WebKit: the page makes a device key, the host signs its delegation, and
+ * the page mounts the same address twice in elements of its own document.
+ * Every session socket of the page passes through a route the test holds,
+ * which drops connections and delivers the server's notice of a restart.
  */
 
 import { expect } from "@std/expect";
@@ -12,20 +14,32 @@ import {
   type Bytes,
   type Control,
   decodeControl,
+  encodeControl,
+  spaceArguments,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { chrome } from "../../row-client/integration/browser.ts";
-import { newestBuild } from "../../row-client/src/boot/reload.ts";
 import {
+  chrome,
+  type Page,
+  playwrightInstalled,
+  webkit,
+  type WebSocketRoute,
+} from "../../row-client/integration/browser.ts";
+import { createSpace } from "../../row-client/integration/directory.ts";
+import { newestBuild } from "../../row-client/src/boot/reload.ts";
+import { RowDriver } from "../../row-client/src/driver/mod.ts";
+import {
+  didFromDigest,
   encodeDelegation,
+  encodeRevocation,
   fullScope,
   issueDelegation,
   SigningKey,
+  signRevocation,
 } from "../../row-client/src/identity/mod.ts";
 import {
   installBuild,
-  invite,
   seedCounter,
   withDirectory,
 } from "./row-shell-directory.ts";
@@ -80,16 +94,17 @@ globalThis.host = {
     return device && describe(device);
   },
   async mount(id, address) {
+    const element = document.getElementById(id);
+    delete element.dataset.ended;
     const mount = await row.mountAddress(
-      document.getElementById(id),
+      element,
       address,
       { deployment, device, assets, onError: (e) => host.errors.push(String(e)) },
     );
     mounts.set(id, mount);
     mount.ended.then((end) => {
       const reason = end.message?.reason;
-      document.getElementById(id).dataset.ended = end.kind +
-        (reason ? " " + reason : "");
+      element.dataset.ended = end.kind + (reason ? " " + reason : "");
     });
   },
   async failure(id, address) {
@@ -173,224 +188,365 @@ function delegation(person: SigningKey, delegate: string, lifetimeMs: bigint) {
   })).toHex();
 }
 
+/** One session socket of the page, as its route saw it. */
+interface Session {
+  /** `row` for a directory session, `engine` for a pattern's. */
+  kind: string;
+
+  /** The hex of the delegation the session opened with. */
+  chain: string;
+
+  /** Whether neither side has closed the socket. */
+  open: boolean;
+
+  /** The page's side of the socket. */
+  page: WebSocketRoute;
+}
+
+/**
+ * Passes every session socket of the page to the server through a route,
+ * recording how each opened, and marks `body[data-closed]` with the number
+ * of sessions that have closed, so a wait on the page sees each close.
+ */
+async function routeSessions(page: Page, server: string) {
+  const sessions: Session[] = [];
+  const socket = new URL("/ws", server);
+  socket.protocol = "ws:";
+  await page.routeWebSocket(socket.href, (route) => {
+    const upstream = route.connectToServer();
+    const session: Session = { kind: "", chain: "", open: true, page: route };
+    sessions.push(session);
+    const closed = () => {
+      if (!session.open) return;
+      session.open = false;
+      const count = sessions.filter((s) => !s.open).length;
+      page.evaluate((n) => {
+        document.body.dataset.closed = String(n);
+      }, count).catch(() => {});
+    };
+    route.onMessage((message) => {
+      if (typeof message !== "string" && !session.kind) {
+        let control: Control | undefined;
+        try {
+          control = decodeControl(new Uint8Array(message));
+        } catch {
+          control = undefined;
+        }
+        if (control?.kind === "open") {
+          session.kind = control.clientKind;
+          session.chain = control.chain[0]?.toHex() ?? "";
+        }
+      }
+      upstream.send(message);
+    });
+    upstream.onMessage((message) => route.send(message));
+    route.onClose(() => {
+      closed();
+      upstream.close();
+    });
+    upstream.onClose(() => {
+      closed();
+      route.close();
+    });
+  });
+  return sessions;
+}
+
+/** Records the person's revocation of every delegation to `delegate`. */
+async function revoke(
+  deployment: { url: string; identity: string },
+  person: SigningKey,
+  home: { space: string; instance: string },
+  delegate: string,
+) {
+  const driver = await RowDriver.connectDirectory(
+    deployment.url,
+    person,
+    deployment.identity,
+    home.space,
+  );
+  try {
+    const api = await driver.describe(home.instance);
+    const verb = api.exports.find((e) =>
+      e.kind === "verb" && e.name === "revoke-delegation"
+    );
+    if (!verb) throw new Error("The home space records no revocation");
+    const statement = encodeRevocation(
+      signRevocation(person, person.did, delegate),
+    );
+    const outcome = await driver.call(
+      verb.id,
+      spaceArguments(new Map([[1, { kind: "bytes", value: statement }]])),
+      { instance: home.instance },
+    );
+    expect(outcome.kind).toBe("committed");
+  } finally {
+    await driver.close();
+  }
+}
+
+/** Runs the host page through every case in one browser. */
+async function drive(page: Page) {
+  const owner = new SigningKey();
+  const listed = hostServer();
+  const unlisted = hostServer();
+  try {
+    await withDirectory(
+      owner,
+      owner.did,
+      async (deployment) => {
+        const address = "cf://" + new URL(deployment.url).host + "/" +
+          didFromDigest(Uint8Array.fromHex(deployment.space)) + "/~root";
+        await seedCounter(deployment, owner, address);
+        // The person's home space records revocations.
+        const home = await createSpace(
+          deployment.url,
+          deployment.identity,
+          owner,
+          undefined,
+          undefined,
+          owner,
+        );
+        // The host verifies the build against the pinned deployment and
+        // serves its files from its own origin.
+        const build = await newestBuild(
+          new URL(deployment.url),
+          deployment.identity,
+        );
+        const served = new Map<string, Bytes>();
+        for (const file of build.manifest.files) {
+          served.set(
+            file.path,
+            new Uint8Array(
+              await (await build.file(file.name).blob()).arrayBuffer(),
+            ),
+          );
+        }
+        listed.publish(build, deployment, served);
+        unlisted.publish(build, deployment, served);
+        const sessions = await routeSessions(page, deployment.url);
+        const ready = () =>
+          page.locator("body[data-ready=true]").waitFor({ state: "attached" });
+        const closedAt = (count: number) =>
+          page.locator(`body[data-closed="${count}"]`).waitFor({
+            state: "attached",
+          });
+        const endedAs = (id: string, end: string) =>
+          page.locator(`#${id}[data-ended="${end}"]`).waitFor({
+            state: "attached",
+          });
+        const counter = (id: string, count: number) =>
+          page.locator("#" + id).getByRole("button", {
+            name: String(count),
+            exact: true,
+          });
+        const both = (count: number) =>
+          Promise.all(
+            ["first", "second"].map((id) => counter(id, count).waitFor()),
+          );
+        // Waits for both views drawn again, then marks what they drew.
+        const redrawn = async (count: number) => {
+          await Promise.all(
+            ["first", "second"].map((id) =>
+              counter(id, count).and(page.locator(":not([data-stale])"))
+                .waitFor()
+            ),
+          );
+          await stale(count);
+        };
+        const stale = async (count: number) => {
+          for (const id of ["first", "second"]) {
+            await counter(id, count).evaluate((button) => {
+              button.dataset.stale = "true";
+            });
+          }
+        };
+        const mount = (id: string) =>
+          page.evaluate(([i, a]) => host.mount(i, a), [id, address]);
+        const engines = (chain: string) =>
+          sessions.filter((s) => s.kind === "engine" && s.chain === chain);
+
+        expect((await page.goto(listed.origin + "/"))?.status()).toBe(200);
+        await ready();
+        const before = await page.evaluate(
+          () => [location.href, String(history.length), document.title],
+        );
+
+        // The page gives out only its key's identifier, and the host signs
+        // for it where the person's key is.
+        const did = await page.evaluate(() => host.request());
+        const first = delegation(owner, did, 600_000n);
+        expect(
+          await page.evaluate(
+            ([s, p]) => host.accept(s, p),
+            [first, owner.did],
+          ),
+        ).toEqual([owner.did, did, expect.any(String)]);
+        await mount("first");
+        await mount("second");
+        await both(1);
+        await counter("first", 1).click();
+        await both(2);
+        expect(
+          await page.evaluate(
+            () => [location.href, String(history.length), document.title],
+          ),
+        ).toEqual(before);
+        expect(
+          await page.evaluate(() =>
+            [...document.body.children].map((e) => e.localName)
+          ),
+        ).toEqual(["section", "section", "section", "script"]);
+        const elsewhere = address.replace(
+          /^cf:\/\/[^/]+/,
+          "cf://other.example",
+        );
+        expect(
+          await page.evaluate(
+            ([i, a]) => host.failure(i, a),
+            ["third", elsewhere],
+          ),
+        ).toBe("The address is not on this deployment");
+        for (
+          const path of [
+            "/.well-known/cf-server",
+            "/build-manifest.json",
+            build.manifest.files[0].path,
+          ]
+        ) {
+          expect(await page.evaluate((p) => host.readable(p), path))
+            .toBe(200);
+        }
+
+        // A renewal moves both views onto sessions under the newer
+        // statement without drawing them again: the elements, and the focus
+        // in one of them, stay.
+        await stale(2);
+        await counter("first", 2).focus();
+        const closedBefore = sessions.filter((s) => !s.open).length;
+        const newer = delegation(owner, did, 1_200_000n);
+        await page.evaluate((s) => host.renew(s), newer);
+        await closedAt(closedBefore + 2);
+        expect(engines(newer)).toHaveLength(2);
+        expect(engines(first).map((s) => s.open)).toEqual([false, false]);
+        expect(
+          sessions.filter((s) => s.kind === "row" && s.chain === newer),
+        ).toEqual([]);
+        expect(
+          await page.evaluate(() =>
+            document.activeElement instanceof HTMLElement
+              ? document.activeElement.dataset.stale
+              : undefined
+          ),
+        ).toBe("true");
+        await counter("second", 2).click();
+        await both(3);
+
+        // A lost connection opens the address again and draws it again.
+        await stale(3);
+        const lost = sessions.filter((s) => s.open);
+        expect(lost.map((s) => s.kind)).toEqual(["engine", "engine"]);
+        for (const session of lost) session.page.close();
+        await redrawn(3);
+        await counter("first", 3).click();
+        await both(4);
+        await stale(4);
+
+        // So does the server's notice of a restart, after the interval it
+        // states.
+        for (const session of sessions.filter((s) => s.open)) {
+          session.page.send(Buffer.from(encodeControl({
+            kind: "closing",
+            reason: "restart",
+            retryAfterMs: 200,
+          })));
+          session.page.close();
+        }
+        await redrawn(4);
+        await counter("second", 4).click();
+        await both(5);
+
+        // After a reload the page restores the renewed device.
+        await page.reload();
+        await ready();
+        const restored = await page.evaluate(() => host.restore());
+        expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
+        await mount("first");
+        await counter("first", 5).waitFor();
+
+        // A revocation ends the mount, and the host learns why.
+        await revoke(deployment, owner, home, did);
+        await endedAs("first", "ended authority");
+        expect(await page.locator("#first").innerHTML()).toBe("");
+
+        // A delegation that is not renewed ends the mount when it expires.
+        const brief = await page.evaluate(() => host.request());
+        await page.evaluate(
+          ([s, p]) => host.accept(s, p),
+          [delegation(owner, brief, 15_000n), owner.did],
+        );
+        await mount("third");
+        await counter("third", 5).waitFor();
+        await endedAs("third", "ended authority");
+        expect(await page.locator("#third").innerHTML()).toBe("");
+        expect(await page.evaluate(() => host.errors)).toEqual([]);
+
+        // The same page on an origin the server does not list can read
+        // neither the description nor the build, and cannot mount.
+        await page.goto(unlisted.origin + "/");
+        await ready();
+        const stranger = await page.evaluate(() => host.request());
+        await page.evaluate(
+          ([s, p]) => host.accept(s, p),
+          [delegation(owner, stranger, 600_000n), owner.did],
+        );
+        for (
+          const path of ["/.well-known/cf-server", "/build-manifest.json"]
+        ) {
+          expect(await page.evaluate((p) => host.readable(p), path))
+            .toBe("blocked");
+        }
+        expect(
+          await page.evaluate(
+            ([i, a]) => host.failure(i, a),
+            ["first", address],
+          ),
+        ).not.toBe("mounted");
+      },
+      installBuild("../shell/src/row/start.ts"),
+      false,
+      {
+        host_origins: [listed.origin],
+        creation: {
+          creators: { [owner.did]: 2 },
+          invitation_lifetime_ms: 120000,
+          invitation_by_secret: true,
+        },
+      },
+    );
+  } finally {
+    await Promise.all([listed.shutdown(), unlisted.shutdown()]);
+  }
+}
+
 // Playwright's stable Chrome channel on headless Linux images.
-const unavailable = Deno.build.os === "linux" &&
+const noChrome = Deno.build.os === "linux" &&
   !existsSync("/opt/google/chrome/chrome");
 
-describe("row-host-browser", { ignore: unavailable }, () => {
-  it("mounts twice in a page on a listed host origin, renews the delegation, and refuses an unlisted origin", async () => {
-    const owner = new SigningKey();
-    const listed = hostServer();
-    const unlisted = hostServer();
-    try {
-      await chrome(async (page) => {
-        await withDirectory(
-          owner,
-          owner.did,
-          async (deployment) => {
-            const link = await invite(deployment, owner);
-            const address = link.searchParams.get("address")!.replace(
-              /~space$/,
-              "~root",
-            );
-            await seedCounter(deployment, owner, address);
-            // The host verifies the build against the pinned deployment and
-            // serves its files from its own origin.
-            const build = await newestBuild(
-              new URL(deployment.url),
-              deployment.identity,
-            );
-            const served = new Map<string, Bytes>();
-            for (const file of build.manifest.files) {
-              served.set(
-                file.path,
-                new Uint8Array(
-                  await (await build.file(file.name).blob())
-                    .arrayBuffer(),
-                ),
-              );
-            }
-            listed.publish(build, deployment, served);
-            unlisted.publish(build, deployment, served);
+describe("row-host-browser", () => {
+  it(
+    "drives a host page in Chrome through renewal, a lost connection, a restart, revocation and expiry",
+    {
+      ignore: noChrome,
+    },
+    () => chrome(drive, ["--disable-updater-scheduler"]),
+  );
 
-            const sent: {
-              kind: string;
-              chain: string;
-              closed: () => boolean;
-            }[] = [];
-            page.on("websocket", (socket) => {
-              socket.on("framesent", ({ payload }) => {
-                if (typeof payload === "string") return;
-                let control: Control;
-                try {
-                  control = decodeControl(new Uint8Array(payload));
-                } catch {
-                  return;
-                }
-                if (control.kind !== "open") return;
-                sent.push({
-                  kind: control.clientKind,
-                  chain: control.chain[0]?.toHex() ?? "",
-                  closed: () => socket.isClosed(),
-                });
-              });
-            });
-            expect((await page.goto(listed.origin + "/"))?.status()).toBe(200);
-            await page.locator("body[data-ready=true]").waitFor({
-              state: "attached",
-            });
-            const before = await page.evaluate(
-              () => [location.href, String(history.length), document.title],
-            );
-
-            // The page gives out only its key's identifier, and the host
-            // signs for it where the person's key is.
-            const did = await page.evaluate(() => host.request());
-            const first = delegation(owner, did, 600_000n);
-            expect(
-              await page.evaluate(
-                ([s, p]) => host.accept(s, p),
-                [first, owner.did],
-              ),
-            ).toEqual([owner.did, did, expect.any(String)]);
-
-            const counter = (id: string, count: number) =>
-              page.locator("#" + id).getByRole("button", {
-                name: String(count),
-                exact: true,
-              });
-            for (const id of ["first", "second"]) {
-              await page.evaluate(([i, a]) => host.mount(i, a), [id, address]);
-            }
-            await Promise.all([counter("first", 1), counter("second", 1)]
-              .map((c) => c.waitFor()));
-            await counter("first", 1).click();
-            await Promise.all([counter("first", 2), counter("second", 2)]
-              .map((c) => c.waitFor()));
-            expect(
-              await page.evaluate(
-                () => [location.href, String(history.length), document.title],
-              ),
-            ).toEqual(before);
-            expect(
-              await page.evaluate(() =>
-                [...document.body.children].map((e) => e.localName)
-              ),
-            ).toEqual(["section", "section", "section", "script"]);
-            const elsewhere = address.replace(
-              /^cf:\/\/[^/]+/,
-              "cf://other.example",
-            );
-            expect(
-              await page.evaluate(
-                ([i, a]) => host.failure(i, a),
-                ["third", elsewhere],
-              ),
-            ).toBe("The address is not on this deployment");
-            for (
-              const path of [
-                "/.well-known/cf-server",
-                "/build-manifest.json",
-                build.manifest.files[0].path,
-              ]
-            ) {
-              expect(await page.evaluate((p) => host.readable(p), path))
-                .toBe(200);
-            }
-
-            // A renewal moves both mounts to sessions under the newer
-            // statement, and they stay live.
-            const newer = delegation(owner, did, 1_200_000n);
-            for (const id of ["first", "second"]) {
-              await counter(id, 2).evaluate((button) => {
-                button.dataset.stale = "true";
-              });
-            }
-            await page.evaluate((s) => host.renew(s), newer);
-            await Promise.all(
-              ["first", "second"].map((id) =>
-                counter(id, 2).and(page.locator(":not([data-stale])")).waitFor()
-              ),
-            );
-            for (const kind of ["row", "engine"]) {
-              expect(sent.filter((s) => s.chain === newer && s.kind === kind))
-                .toHaveLength(2);
-            }
-            // Every session under the older statement has closed.
-            expect(
-              sent.filter((s) => s.chain === first).map((s) => s.closed()),
-            ).toEqual([true, true, true, true]);
-            await counter("second", 2).click();
-            await Promise.all([counter("first", 3), counter("second", 3)]
-              .map((c) => c.waitFor()));
-
-            // After a reload the page restores the renewed device.
-            await page.reload();
-            await page.locator("body[data-ready=true]").waitFor({
-              state: "attached",
-            });
-            const restored = await page.evaluate(() => host.restore());
-            expect(restored?.slice(0, 2)).toEqual([owner.did, did]);
-            await page.evaluate(([i, a]) => host.mount(i, a), [
-              "first",
-              address,
-            ]);
-            await counter("first", 3).waitFor();
-            await page.evaluate(() => host.close("first"));
-            await page.locator('#first[data-ended="closed"]').waitFor({
-              state: "attached",
-            });
-            expect(await page.locator("#first").innerHTML()).toBe("");
-
-            // A delegation that is not renewed ends the mount when it
-            // expires, and the host learns why.
-            const brief = await page.evaluate(() => host.request());
-            await page.evaluate(
-              ([s, p]) => host.accept(s, p),
-              [delegation(owner, brief, 15_000n), owner.did],
-            );
-            await page.evaluate(([i, a]) => host.mount(i, a), [
-              "third",
-              address,
-            ]);
-            await counter("third", 3).waitFor();
-            await page.locator('#third[data-ended="ended authority"]').waitFor(
-              { state: "attached" },
-            );
-            expect(await page.locator("#third").innerHTML()).toBe("");
-            expect(await page.evaluate(() => host.errors)).toEqual([]);
-
-            // The same page on an origin the server does not list can read
-            // neither the description nor the build, and cannot mount.
-            await page.goto(unlisted.origin + "/");
-            await page.locator("body[data-ready=true]").waitFor({
-              state: "attached",
-            });
-            const stranger = await page.evaluate(() => host.request());
-            await page.evaluate(
-              ([s, p]) => host.accept(s, p),
-              [delegation(owner, stranger, 600_000n), owner.did],
-            );
-            for (
-              const path of ["/.well-known/cf-server", "/build-manifest.json"]
-            ) {
-              expect(await page.evaluate((p) => host.readable(p), path))
-                .toBe("blocked");
-            }
-            expect(
-              await page.evaluate(
-                ([i, a]) => host.failure(i, a),
-                ["first", address],
-              ),
-            ).toBe("Failed to fetch");
-          },
-          installBuild("../shell/src/row/start.ts"),
-          false,
-          { host_origins: [listed.origin] },
-        );
-      }, ["--disable-updater-scheduler"]);
-    } finally {
-      await Promise.all([listed.shutdown(), unlisted.shutdown()]);
-    }
-  });
+  it(
+    "drives a host page in WebKit through renewal, a lost connection, a restart, revocation and expiry",
+    {
+      ignore: !playwrightInstalled("webkit"),
+    },
+    () => webkit(drive),
+  );
 });

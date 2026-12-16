@@ -140,6 +140,10 @@ jobs:
             deno run -A --frozen playwright-core install --with-deps chrome
           fi
           test -x /opt/google/chrome/chrome
+          # The native client's web views run WebKit. Deno's Node layer
+          # stops while Playwright unpacks WebKit, so Node installs the
+          # version the package pins.
+          npx -y "$(grep -o 'playwright-core@[0-9.]*' deno.jsonc)" install --with-deps webkit
 
       - &download
         name: Download the binary
