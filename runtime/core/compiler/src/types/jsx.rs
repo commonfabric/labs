@@ -554,6 +554,17 @@ fn sent_data(tag: &str, attribute: &str) -> Option<Ty> {
         ("cf-chip", "oncf-click" | "oncf-remove") => Some(T::record([])),
         ("cf-list-item", "oncf-click") => Some(T::record([("label", T::String)])),
         ("cf-list-item", "oncf-expand") => Some(T::record([("expanded", T::Bool)])),
+        ("cf-collapsible", "oncf-toggle") => Some(T::record([("open", T::Bool)])),
+        ("cf-keybind", "oncf-keybind") => Some(T::record([
+            ("name", T::String.optional()),
+            ("code", T::String),
+            ("key", T::String),
+            ("alt", T::Bool),
+            ("ctrl", T::Bool),
+            ("meta", T::Bool),
+            ("shift", T::Bool),
+            ("repeat", T::Bool),
+        ])),
         _ => None,
     }
 }

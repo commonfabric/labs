@@ -63,6 +63,10 @@ const TEXT_CHANGE: &str = "?EventHandler< { value: string; oldValue: string; nam
 const TEXT_KEYDOWN: &str = "?EventHandler<{ key: string; value: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean; name: string; }>";
 const TIMING: &str = "?\"immediate\" | \"debounce\" | \"throttle\" | \"blur\"";
 const NO_DATA_EVENT: &str = "?((event: Record<string, never>) => void) | (() => void)";
+const KEYBIND_EVENT: &str = concat!(
+    "?(event: { name?: string; code: string; key: string; alt: boolean; ",
+    "ctrl: boolean; meta: boolean; shift: boolean; repeat: boolean; }) => void"
+);
 const TEXT_VARIANT: &str = concat!(
     r#"?| "caption" | "body-compact" | "body" | "body-large" | "heading-sm" "#,
     r#"| "heading-md" | "heading-lg""#
@@ -762,6 +766,56 @@ pub fn language() -> Table {
                 ("oncf-click", "?(event: { label: string }) => void"),
                 ("oncf-expand", "?(event: { expanded: boolean }) => void"),
             ],
+        ),
+        (
+            "cf-keybind",
+            "CFKeybind",
+            vec![
+                ("name", "?string"),
+                ("code", "?string"),
+                ("ctrl", "?boolean"),
+                ("meta", "?boolean"),
+                ("alt", "?boolean"),
+                ("shift", "?boolean"),
+                ("ignoreEditable", "?boolean"),
+                ("preventDefault", "?boolean"),
+                ("stopPropagation", "?boolean"),
+                ("allowRepeat", "?boolean"),
+                ("oncf-keybind", KEYBIND_EVENT),
+            ],
+        ),
+        (
+            "cf-collapsible",
+            "CFCollapsible",
+            vec![
+                ("open", "?boolean"),
+                ("disabled", "?boolean"),
+                ("oncf-toggle", "?(event: { open: boolean }) => void"),
+            ],
+        ),
+        (
+            "cf-resizable-panel-group",
+            "CFResizablePanelGroup",
+            vec![
+                ("direction", r#"?"horizontal" | "vertical""#),
+                ("stackBelow", "?number"),
+            ],
+        ),
+        (
+            "cf-resizable-panel",
+            "CFResizablePanel",
+            vec![
+                ("minSize", "?number"),
+                ("defaultSize", "?number"),
+                ("maxSize", "?number"),
+                ("collapsible", "?boolean"),
+                ("hideWhenStacked", "?boolean"),
+            ],
+        ),
+        (
+            "cf-resizable-handle",
+            "CFResizableHandle",
+            vec![("withHandle", "?boolean")],
         ),
         (
             "cf-card",

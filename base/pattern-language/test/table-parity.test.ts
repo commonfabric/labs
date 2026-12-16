@@ -203,6 +203,11 @@ function declarations(ts: typeof TS) {
     "cf-separator",
     "cf-chip",
     "cf-list-item",
+    "cf-keybind",
+    "cf-collapsible",
+    "cf-resizable-panel-group",
+    "cf-resizable-panel",
+    "cf-resizable-handle",
   ];
   function rowControls(n: TS.Node) {
     if (
