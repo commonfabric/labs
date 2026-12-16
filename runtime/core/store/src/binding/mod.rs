@@ -1692,8 +1692,7 @@ impl Writer<'_> {
         })
     }
 
-    /// Retires a published site for bounded member drainage without dropping
-    /// its FTS table in a single transaction.
+    /// Makes a site unavailable before its bounded teardown starts.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
         self.write_op(|db| {
             if !db
@@ -1720,7 +1719,7 @@ impl Writer<'_> {
         })
     }
 
-    /// Clears stale class mappings once every member of a site has been removed.
+    /// Clears stale class mappings during teardown.
     pub fn clear_text_classes(&self, index: crate::search::Index) -> Result<()> {
         self.write_op(|db| {
             if !db
@@ -1752,7 +1751,9 @@ impl Writer<'_> {
                 [index.id],
                 |r| r.get::<_, Vec<u8>>(0),
             )?;
-            if existing.first().is_some_and(|d| d == definition) {
+            if existing.first().is_some_and(|d| d == definition)
+                && db.query("SELECT ready FROM search_formats WHERE idx=?", [index.id], |r| r.get::<_, bool>(0))? == [true]
+            {
                 return Ok(true);
             }
             db.execute("DELETE FROM text_sites WHERE idx=?", [index.id])?;
@@ -1797,6 +1798,38 @@ impl Writer<'_> {
 }
 
 impl Snapshot<'_> {
+    /// Finds interrupted builds and retirements even when the current plan
+    /// no longer uses those directory ordinals.
+    pub fn unfinished_directory_text_sites(&self, lineage: &[u8; 32]) -> Result<Vec<u32>> {
+        if self.db.query(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('directory_text_sites','search_formats')",
+            [],
+            |r| r.get::<_, usize>(0),
+        )? != [2] {
+            return Ok(Vec::new());
+        }
+        self.db.query(
+            "SELECT idx FROM search_formats JOIN directory_text_sites USING(idx)
+             WHERE ready=0 AND substr(definition,1,32)=?",
+            [lineage],
+            |r| r.get(0),
+        )
+    }
+
+    /// A partial build or the same plan's pre-lineage publication can
+    /// be torn down in batches before publishing its replacement.
+    pub fn can_reset_text_site(&self, id: u32, definition: &[u8]) -> Result<bool> {
+        Ok(!self
+            .db
+            .query(
+                "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
+             WHERE idx=? AND (ready=0 OR definition=?)",
+                params![id, definition.get(32..)],
+                |_| Ok(()),
+            )?
+            .is_empty())
+    }
+
     /// Includes installed roots so a directory write retires any root
     /// publication that did not participate in the write.
     pub fn published_text_sites(
@@ -1817,7 +1850,8 @@ impl Snapshot<'_> {
         Ok(self
             .db
             .query(
-                "SELECT definition,idx FROM text_sites WHERE substr(definition,1,32)=?",
+                "SELECT definition,idx FROM text_sites JOIN search_formats USING(idx)
+                 WHERE ready=1 AND substr(definition,1,32)=?",
                 [lineage],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?
@@ -1841,7 +1875,8 @@ impl Snapshot<'_> {
         Ok(self
             .db
             .query(
-                "SELECT idx FROM text_sites WHERE definition=?",
+                "SELECT idx FROM text_sites JOIN search_formats USING(idx)
+                 WHERE ready=1 AND definition=?",
                 [definition],
                 |r| r.get(0),
             )?

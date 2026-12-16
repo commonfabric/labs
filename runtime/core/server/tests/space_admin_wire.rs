@@ -1275,6 +1275,110 @@ async fn fresh_root_shared_note() {
     .await;
 }
 
+const SEARCH_MAP: &str = r#"
+import {pattern,handler,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {items:Default<{title:string}[],[]>; suffix:Default<string,"bound">};
+const add = handler<{},State>((_,s)=>{s.items.push({title:"alpha"});});
+export const List = pattern((s:PatternState<State>)=>({
+  add:add(s),
+  scores:searchText(s.items,"alpha",{fields:r=>[r.title]}).map(hit=>hit.score),
+  hits:searchText(s.items,"alpha",{fields:r=>[r.title]}).map(hit=>s.suffix),
+  empty:searchText(s.items,"alpha",{fields:r=>[r.title]}).slice(0,0).map(hit=>s.suffix)
+}));
+"#;
+
+#[test]
+fn search_map_with_external_reads_requires_full_evaluation() {
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    use commonfabric_core_exec::eval::postings::Site;
+    use commonfabric_core_ir::plan::{FieldUse, Operator, ViewId, decode_executable};
+
+    let compiled = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), SEARCH_MAP.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(plan),
+        ..
+    } = compiled
+    else {
+        panic!("{compiled:?}")
+    };
+    let mut executable = decode_executable(&plan.plan_bytes).unwrap();
+    for name in ["hits", "empty"] {
+        let view = ViewId(plan.updated_lock.views.active[&format!("entry#List.{name}")]);
+        let query = &executable.queries[&executable.views[&view].query];
+        assert!(Site::windowed(&executable, query).is_none(), "{query:?}");
+    }
+    // Isolate each effect on an otherwise eligible trailing Map. A captured
+    // binding can also lower to a Project with explicit arguments.
+    let view = ViewId(plan.updated_lock.views.active["entry#List.scores"]);
+    let query = &executable.queries[&executable.views[&view].query];
+    let site = Site::windowed(&executable, query).expect("score-only map");
+    let Operator::Map { function, .. } = query.nodes.last().unwrap().operator else {
+        panic!("{query:?}")
+    };
+    let i = function.0 as usize;
+    let input = *executable.inputs.keys().next().unwrap();
+    executable.functions[i].effects.reads.inputs.insert(input);
+    assert!(Site::windowed(&executable, query).is_none());
+    executable.functions[i].effects.reads.inputs.clear();
+    executable.functions[i]
+        .effects
+        .reads
+        .fields
+        .insert(FieldUse {
+            relation: site.relation,
+            field: site.fields[0],
+        });
+    assert!(Site::windowed(&executable, query).is_none());
+}
+
+#[tokio::test]
+async fn search_map_reads_a_binding_on_truncated_pages() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (frame, lock) = instantiate_root(&server, "main.tsx", &[("main.tsx", SEARCH_MAP)]).await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (id(10), instance.as_slice().try_into().unwrap());
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "add", 5).await;
+    invoke_unit(&mut owner, app, "add", 6).await;
+    for (name, count, expected) in [("hits", 0, 0), ("hits", 1, 1), ("empty", 2, 0)] {
+        let view = lock.views.active[&format!("entry#List.{name}")];
+        let ClientMessage::Subscribe(mut m) =
+            ClientMessage::decode(&subscription(app.0, app.1, view)).unwrap()
+        else {
+            panic!()
+        };
+        m.window.count = count;
+        let bytes = m
+            .encode_scoped(
+                &ReadOptions {
+                    once: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let response = ServerMessage::decode(&exchange(&mut owner, bytes).await).unwrap();
+        let ServerMessage::First(first) = response else {
+            panic!("{response:?}")
+        };
+        assert_eq!(ids(&first.rows).len(), expected);
+        if expected > 0 {
+            assert_value(&first.rows, Value::text(&"bound".into()));
+        }
+    }
+    server.stop().await;
+}
+
 #[tokio::test]
 async fn fresh_root_reads_undefined_and_defaults_after_restart() {
     let dir = tempfile::tempdir().unwrap();

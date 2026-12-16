@@ -3,7 +3,7 @@
 use commonfabric_core_oplib::{Fuel, tokenize};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
-use crate::binding::{Error, Result, Writer};
+use crate::binding::{Error, Result, Store, Writer};
 
 use super::{Document, Index, fts5, sqlite_version};
 
@@ -41,6 +41,74 @@ CREATE TABLE IF NOT EXISTS search_formats (
     idx INTEGER PRIMARY KEY, fields INTEGER NOT NULL, format INTEGER NOT NULL,
     sqlite TEXT NOT NULL, ready INTEGER NOT NULL
 );";
+
+impl Store {
+    /// Erases a retired projection without reading source rows that may have
+    /// changed or disappeared. Shared row numbers survive the rebuild.
+    pub fn clear_text_site(&mut self, id: u32) -> Result<()> {
+        let index = Index { id, fields: 1 };
+        let clear = |w: &Writer| {
+            w.unpublish_text_site(index)?;
+            w.clear_text_classes(index)?;
+            w.write_op(|db| {
+                db.run(|connection| {
+                    fts5::register(connection)?;
+                    index.clear(connection)
+                })
+            })
+        };
+        match self.write(clear) {
+            Err(Error::WalBudgetExceeded) => self.write(|w| w.unpublish_text_site(index))?,
+            result => return result,
+        }
+
+        // Secure deletion dirties every freed page. Once unpublished, the
+        // contentless table can only be dropped. Empty its bulk storage in
+        // batches, keeping the FTS5 configuration and structure records so
+        // DROP can reopen it even after a crash midway through teardown.
+        let table = index.table();
+        for (name, keys, predicate) in [
+            (format!("{table}_data"), "id", "id > 10"),
+            (format!("{table}_idx"), "segid,term", "1"),
+            (format!("{table}_docsize"), "id", "1"),
+            ("search_members".into(), "idx,n", "idx=?1"),
+            (
+                "search_presence".into(),
+                "idx,vals,existence,conf",
+                "idx=?1",
+            ),
+            (
+                "search_term_stats".into(),
+                "part,term",
+                "part IN (SELECT part FROM search_parts WHERE idx=?1)",
+            ),
+            (
+                "search_stats".into(),
+                "part,field",
+                "part IN (SELECT part FROM search_parts WHERE idx=?1)",
+            ),
+            ("search_parts".into(), "part", "idx=?1"),
+            ("text_classes".into(), "n", "idx=?1"),
+        ] {
+            let sql = format!(
+                "DELETE FROM {name} WHERE ({keys}) IN
+                 (SELECT {keys} FROM {name} WHERE {predicate} LIMIT ?2)"
+            );
+            let mut limit = 256;
+            loop {
+                match self.write(|w| w.write_op(|db| db.execute(&sql, params![id, limit]))) {
+                    Err(Error::WalBudgetExceeded) if limit > 1 => limit /= 2,
+                    Ok(removed) if removed == limit => continue,
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+        }
+        self.write(clear)
+    }
+}
 
 impl Writer<'_> {
     /// Creates an empty ready index in the current batch.

@@ -48,7 +48,10 @@ impl Site {
                             ..
                         } => {
                             let reads = &plan.functions[function.0 as usize].effects.reads;
-                            reads.queries.is_empty() && reads.relations.is_empty()
+                            reads.queries.is_empty()
+                                && reads.relations.is_empty()
+                                && reads.inputs.is_empty()
+                                && reads.fields.is_empty()
                         }
                         Operator::Apply { .. } => counts(plan, query),
                         _ => false,
