@@ -88,6 +88,7 @@ impl Run {
         let workspace = TempDir::new("work")?;
         let state = TempDir::new("state")?;
         let session = binary.start(&Setup {
+            tier: harness_kit::scenario::Tier::First,
             profile,
             profiles: &Default::default(),
             gateway: &gateway.url(),
