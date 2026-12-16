@@ -273,7 +273,10 @@ and this section is built on its proposal.
   path](../../plans/compiled-row-runtime/launch-path.md#the-agent-harness)
   names, with the same names. A gateway's entry may instead name an environment
   variable that holds an API key. A credential is written under a lock and never
-  appears in a record.
+  appears in a record. A model service's response that repeats the credential it
+  was sent fails its attempt, is not sent again, and is neither stored nor
+  shown. A credential shorter than 16 bytes is a placeholder and is not looked
+  for in a response.
 
 ### The console
 
