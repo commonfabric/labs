@@ -249,17 +249,20 @@ impl Client {
             );
         };
         let parameters = values::preview(id, secret)?;
-        self.subscribe_labeled(
-            address,
-            *instance,
-            5,
-            Read {
-                parameters,
-                ..Default::default()
-            },
-            true,
-        )
-        .await
+        let mut delivery = self
+            .subscribe_labeled(
+                address,
+                *instance,
+                5,
+                Read {
+                    parameters,
+                    ..Default::default()
+                },
+                true,
+            )
+            .await?;
+        delivery.json["preview"] = preview_terms(&delivery.changes)?;
+        Ok(delivery)
     }
 
     pub(crate) async fn subscribe(
@@ -392,6 +395,48 @@ impl Client {
             }
         }
     }
+}
+
+/// Decodes the fixed SHARE-11 projection without a member-only description.
+fn preview_terms(changes: &Changes<Field>) -> Result<Json> {
+    use commonfabric_core_identity::MlDsa65Did;
+    use commonfabric_core_protocol::outcome::Value;
+
+    let mut rows = changes.values().flatten().filter_map(|edit| match edit {
+        Edit::Update { fields, .. } => Some(fields),
+        _ => None,
+    });
+    let (Some(fields), None) = (rows.next(), rows.next()) else {
+        return Err("Expected one invitation".into());
+    };
+    let field = |id| fields.get(&id)?.as_ref()?.value.as_ref();
+    let (
+        Some(Value::Bytes(note)),
+        Some(Value::Enum(role)),
+        Some(Value::Int(expires)),
+        Some(Value::Bytes(issuer)),
+    ) = (field(1), field(2), field(3), field(4))
+    else {
+        return Err("Invalid invitation".into());
+    };
+    let role = match role {
+        1 => "reader",
+        2 => "writer",
+        _ => return Err("Invalid invitation role".into()),
+    };
+    let mut terms = json!({
+        "issuer": MlDsa65Did::from_digest(issuer.as_slice().try_into()?).as_str(),
+        "role":role, "expires_at_ms":expires, "note":std::str::from_utf8(note)?,
+    });
+    for (id, name) in [(5, "root_lineage"), (6, "space_name"), (7, "inviter_name")] {
+        match field(id) {
+            None => (),
+            Some(Value::Bytes(bytes)) if id == 5 => terms[name] = json!(hex::encode(bytes)),
+            Some(Value::Bytes(bytes)) => terms[name] = json!(std::str::from_utf8(bytes)?),
+            _ => return Err("Invalid invitation field".into()),
+        }
+    }
+    Ok(terms)
 }
 
 /// Keeps the order of placements, removals and partial field updates on the wire.

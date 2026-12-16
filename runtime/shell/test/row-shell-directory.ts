@@ -224,6 +224,8 @@ export async function invite(deployment: Installed, key: SigningKey) {
     uses: 1,
     role: 2,
     note: "Join as writer",
+    spaceName: "Café",
+    inviterName: "Renée",
     expiresAtMs: BigInt(Date.now() + 60000),
   });
   const signed = spaceReviewSigningBytes({

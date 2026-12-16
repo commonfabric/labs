@@ -297,7 +297,36 @@ mod tests {
         else {
             panic!("Expected invite")
         };
+        assert_eq!((invite.space_name, invite.inviter_name), (None, None));
         assert_eq!(invite.args_digest().as_slice(), bytes(&v["inviteDigest"]));
+        let named = bytes(&v["namedInvite"]);
+        let commonfabric_core_store::schema::admin::SpaceVerb::Invite(terms) =
+            space_verb(5, &named).unwrap()
+        else {
+            panic!("Expected named invite")
+        };
+        assert_eq!(
+            (terms.space_name, terms.inviter_name),
+            (Some("Café"), Some("Renée"))
+        );
+        assert_eq!(
+            terms.args_digest().as_slice(),
+            bytes(&v["namedInviteDigest"])
+        );
+        for (space_name, inviter_name) in [(Some(""), None), (None, Some("Renée"))] {
+            use commonfabric_core_store::schema::admin::{Invite, SpaceVerb};
+            let partial = SpaceVerb::Invite(Invite {
+                space_name,
+                inviter_name,
+                ..invite
+            });
+            let wire = invitation_arguments(partial).unwrap();
+            assert_eq!(space_verb(5, &wire), Some(partial));
+            assert_ne!(partial.args_digest(), invite.args_digest());
+        }
+        let mut invalid = named;
+        *invalid.last_mut().unwrap() = 0xff;
+        assert!(space_verb(5, &invalid).is_none());
         assert_eq!(
             invitation_arguments(space_verb(5, &args).unwrap()).unwrap(),
             args

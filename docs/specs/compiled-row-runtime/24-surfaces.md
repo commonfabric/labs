@@ -251,7 +251,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | End a removed member's reading | SPACE-15 | The role is checked at each use, and the member's subscriptions receive a `refusal` in the frame of the batch that changed it. |
 | Invite a person by a link | SHARE-3, SHARE-4, SHARE-5, SHARE-6 | An owner sends `invite` as a reviewed action for an open invitation with a role, uses, and an expiry, and the secret travels only in the link's fragment. |
 | Join, and retry a join | SHARE-8, SHARE-9, SHARE-10, SHARE-13 | `redeem`, sent from a session with no `acts-for` link, grants and records in one transaction, a second one by the same principal spends no use, and neither a retry nor a restore adds a removed member again. |
-| Preview before joining | SHARE-11 | The view `invitation` returns the note, the role, the expiry, the issuer, and the root lineage, and consumes nothing. |
+| Preview before joining | SHARE-11 | The view `invitation` returns the note, the role, the expiry, the issuer with any claimed space and inviter names, and the root lineage, and consumes nothing. |
 | Withdraw an invitation and keep its members | SHARE-7, SHARE-12 | `withdraw` stops later redemptions and removes no entry, and an issuer's invitations end when the issuer stops being an owner. |
 | Tell "joined" from "ready to show" | SHARE-9, SHARE-18 | A committed `redeem` returns the role and the root's address, and opening the root is a separate step that redeems nothing. |
 | Keep the list of a person's spaces | SPACE-24, SHARE-18, SHARE-2 | The list is rows in the home space, written after `create` and after `redeem` with client event identifiers derived from the space or the invitation. |
@@ -268,7 +268,7 @@ engine holds no relation, verb, or route for it (SHARE-2).
 | Bring a fix to the spaces that nobody opens | FOLLOW-54 | An operator's command wakes each space on its server that follows a publication, and each installs the release under its own follow. |
 | Replace a pattern by another and keep what was granted to it | FOLLOW-56 to FOLLOW-58 | The publisher deprecates the pattern with a replacement map, and a following space installs the replacement with the sink bindings, the verbs in delegations, and the owners' statements of the first. No instance moves. |
 | Learn a deployment's invitation limits before issuing | Not served | The server description states features and no limits (CONN-3), so an `invite` over a bound is refused when it is sent. |
-| Carry a suggested profile and picture in an invitation | Not served | SHARE-3 gives an invitation a note of text and no other field for display. |
+| Carry a suggested profile and picture in an invitation | Not served | SHARE-3 limits display text to a note and optional space and inviter names. |
 | Ask the person whose data is shared again when the audience grows | Not served | SPACE-18 reviews a grant with the owner who makes it, and whether adding a member is a new release is a ruling module 21 lists. |
 | Tell a deleted space from a removed access | Not served | SPACE-23 returns the refusal of a missing space for both. |
 | Find the deployment that holds a space that moved | Not served | ADDR-19 keeps no forwarding, and a product that moves a space writes the new address where members read it. |

@@ -23,6 +23,7 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
             max_uses INTEGER NOT NULL CHECK(max_uses BETWEEN 1 AND 4294967295),
             uses_spent INTEGER NOT NULL DEFAULT 0 CHECK(uses_spent BETWEEN 0 AND max_uses),
             expires_at_ms INTEGER NOT NULL, note TEXT NOT NULL,
+            space_name TEXT, inviter_name TEXT,
             issuer BLOB NOT NULL CHECK(length(issuer)=32),
             created_at_position INTEGER NOT NULL, withdrawn_at_position INTEGER,
             CHECK((addressee IS NOT NULL AND length(addressee)=32 AND max_uses=1 AND secret_digest IS NULL)
@@ -36,7 +37,21 @@ pub(crate) fn prepare(db: &Database) -> Result<()> {
             role_before INTEGER, role_granted INTEGER NOT NULL, root BLOB,
             PRIMARY KEY(invitation_id,principal)
          ) WITHOUT ROWID;",
-    )
+    )?;
+    if db
+        .query(
+            "SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.batch(
+            "ALTER TABLE invitations ADD COLUMN space_name TEXT;
+                  ALTER TABLE invitations ADD COLUMN inviter_name TEXT;",
+        )?;
+    }
+    Ok(())
 }
 
 pub(super) fn exists(db: &ReadOnlyDb<'_>, table: &str) -> Result<bool> {
@@ -86,13 +101,16 @@ pub(super) struct Invitation {
     uses_spent: u32,
     pub expires_at_ms: i64,
     pub note: String,
+    pub space_name: Option<String>,
+    pub inviter_name: Option<String>,
     pub issuer: PrincipalId,
     created_at_position: u64,
     withdrawn_at_position: Option<u64>,
 }
 
 const SELECT: &str = "SELECT id,space,role,addressee,secret_digest,max_uses,uses_spent,
-    expires_at_ms,note,issuer,created_at_position,withdrawn_at_position FROM invitations";
+    expires_at_ms,note,issuer,created_at_position,withdrawn_at_position,
+    space_name,inviter_name FROM invitations";
 
 impl Invitation {
     fn read(row: &rusqlite::Row<'_>) -> Result<Self> {
@@ -110,6 +128,8 @@ impl Invitation {
             issuer: PrincipalId(row.get(9)?),
             created_at_position: row.get(10)?,
             withdrawn_at_position: row.get(11)?,
+            space_name: row.get(12)?,
+            inviter_name: row.get(13)?,
         })
     }
 
@@ -168,6 +188,8 @@ pub(super) fn summaries(store: &Store, now_ms: i64) -> Result<Vec<InvitationSumm
                     role: i.role,
                     addressee: i.addressee,
                     note: i.note,
+                    space_name: i.space_name,
+                    inviter_name: i.inviter_name,
                     expires_at_ms: i.expires_at_ms,
                     issuer: i.issuer,
                     created_at_position: i.created_at_position,
@@ -258,11 +280,12 @@ impl Event {
                 max_uses,
                 expires_at_ms,
                 note,
+                names,
                 issuer,
             } => db.execute(
                 "INSERT INTO invitations
                  (id,space,role,addressee,secret_digest,max_uses,expires_at_ms,
-                  note,issuer,created_at_position) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                  note,issuer,created_at_position,space_name,inviter_name) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 params![
                     id,
                     space,
@@ -274,6 +297,8 @@ impl Event {
                     note,
                     issuer,
                     position,
+                    names.0,
+                    names.1,
                 ],
             )?,
             Self::Withdraw { id } => db.execute(

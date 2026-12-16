@@ -720,6 +720,8 @@ async fn reject_mismatched_evidence(surface: ReviewSurface) {
                     max_uses: 1,
                     expires_at_ms: now() as i64 + 30000,
                     note: "join",
+                    space_name: None,
+                    inviter_name: None,
                     secret: None,
                 }),
             )
