@@ -4,6 +4,8 @@ import {
   connectDevice,
   type Deployment,
   type DeviceConnection,
+  mountPattern,
+  type PatternAssets,
   type RecordStatement,
   type RowSession,
   spaceDigest,
@@ -18,7 +20,7 @@ import {
 } from "@commonfabric/row-client/protocol";
 
 import {
-  consumeDeviceLinkFragment,
+  type DeviceLinkFragment,
   looksLikeDeviceLink,
 } from "../lib/device-link.ts";
 import { action, element } from "./controls.ts";
@@ -28,7 +30,6 @@ import { readLocation, rowLocation } from "./location.ts";
 import { committed, previewInvitation } from "./members.ts";
 import { membershipTarget } from "./membership.ts";
 import { directoryFor, displayPanels, localSpace } from "./panels.ts";
-import { mountPattern, type PatternAssets } from "./pattern.ts";
 import { deviceLogin, promptRoot } from "./sign-in.ts";
 import { proposeSpaceAct } from "./space-act.ts";
 import {
@@ -39,8 +40,6 @@ import {
 
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
-
-const initialDeviceLink = consumeDeviceLinkFragment();
 
 /** Pins a same-origin deployment before sending a device proof. */
 async function deployment(): Promise<Deployment> {
@@ -400,10 +399,16 @@ function report(error: unknown) {
   );
 }
 
-/** Opens invitations lazily so the fragment is gone before any network request. */
+/**
+ * Opens invitations lazily so the fragment is gone before any network
+ * request. The page's entry consumes a device link before it calls this. An
+ * earlier build that loads this one passes no link, since it consumed the
+ * fragment itself.
+ */
 export async function startRowShell(
   initialUrl = location.href,
   assets?: PatternAssets,
+  initialDeviceLink: DeviceLinkFragment = { kind: "absent" },
 ) {
   // The HTML bootstrap captures the URL before importing this module.
   if (looksLikeDeviceLink(new URL(initialUrl).hash)) initialUrl = location.href;
@@ -437,7 +442,10 @@ export async function startRowShell(
       try {
         const module = await import(url);
         if (typeof module.startRowShell === "function") {
-          await module.startRowShell(initialUrl, resources(build));
+          // This build consumed the device link before it loaded the next.
+          await module.startRowShell(initialUrl, resources(build), {
+            kind: "absent",
+          });
         }
       } finally {
         URL.revokeObjectURL(url);
