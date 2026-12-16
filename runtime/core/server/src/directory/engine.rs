@@ -55,6 +55,11 @@ pub(super) struct Engine {
 }
 
 impl Engine {
+    /// The directory owns the writer between engine turns.
+    pub(super) fn paused(&mut self) -> &mut Paused {
+        self.paused.as_mut().expect("paused engine")
+    }
+
     pub(super) fn plan(
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
@@ -88,7 +93,7 @@ impl Engine {
 }
 
 // Browser prediction needs whole singleton rows. When the viewer cannot
-// read a user column, let the directory send only the checked projection.
+// read a row or column, let the directory send only the checked projection.
 // Viewer-only preferences can still use local prediction.
 fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
     use commonfabric_core_kernel::{Atom, can_access, make_principal};
@@ -98,9 +103,11 @@ fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
         .filter(|relation| relation.scope == Scope::PerUser)
         .flat_map(|relation| {
             relation
-                .fields
-                .values()
-                .filter_map(|field| field.floor.or(relation.policies.declared_floor))
+                .policies
+                .existence
+                .into_iter()
+                .chain(relation.policies.declared_floor)
+                .chain(relation.fields.values().filter_map(|field| field.floor))
         })
         .map(|id| &plan.policies[&id])
         .filter(|policy| !policy.confidentiality.clauses.is_empty())

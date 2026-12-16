@@ -1291,23 +1291,121 @@ export const Profile = pattern((s: PatternState<State>) => ({
 }
 
 #[tokio::test]
+async fn browser_keeps_user_drafts_separate_after_a_directory_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Confidential,
+    type CurrentPrincipal, type PerUser, UI} from '@commonfabric/pattern-language';
+type Draft = {body: Confidential<string, readonly [{
+    type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal;
+}]>};
+type State = {title: Default<string,"Drafts">; drafts: PerUser<Default<Draft[],[]>>};
+const edit = handler<void,State>((_,s)=>{s.drafts.push({body:"unpublished"});});
+export const Profile = pattern((s: PatternState<State>) => ({
+    edit: edit(s), draft: s.drafts.map(d => d.body), [UI]: <p>{s.title}{s.drafts.length}</p>
+}));
+"#;
+    let (frame, lock, target) =
+        instantiate_bound_root(&server, "main.tsx", &[("main.tsx", source)], |_| {
+            Default::default()
+        })
+        .await;
+    let Value::Bytes(instance) = result(&frame) else {
+        panic!("{frame:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let draft = lock.views.active["entry#Profile.draft"];
+    let view = lock.views.active["entry#Profile.[UI]"];
+    // Only named members get their principal labels at engine startup.
+    commit(
+        &mut server.connect(1).await,
+        target,
+        4,
+        SpaceVerb::Grant(Subject::Everyone, Role::Reader),
+    )
+    .await;
+    let browser = |actor| socket::authenticate_url(format!("ws://{}/ws", server.addr), actor);
+    let (mut owner, first) = socket::subscription(
+        browser(1).await,
+        app.0.to_vec(),
+        instance.clone(),
+        true,
+        view,
+    )
+    .await;
+    assert_value(&first.rows, Value::text(&"Drafts".into()));
+    let database = sharded_path(&dir.path().join("directory/data"), app.0).join("space.sqlite");
+    let db =
+        rusqlite::Connection::open_with_flags(database, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let classes = || {
+        db.query_row("SELECT count(*) FROM label_dict", [], |row| {
+            row.get::<_, u32>(0)
+        })
+        .unwrap()
+    };
+    let before = classes();
+    let mut reader = server.connect(3).await;
+    assert!(ids(&rows(&mut reader, app, draft, None).await).is_empty());
+    assert!(classes() > before);
+    let mut edit = event(app, 5, SpaceVerbId::Leave, vec![0; 4], None);
+    edit.plan = Some(first.dictionaries.plans[4..36].try_into().unwrap());
+    assert_eq!(lock.handlers.active.len(), 1);
+    edit.handler = *lock.handlers.active.values().next().unwrap();
+    let frame = invoke(&mut owner, edit).await;
+    assert_eq!(result(&frame), &Value::Unit);
+    assert_value(&frame.deltas[0].delta, Value::Number(1f64.to_bits()));
+    let (_, first) = socket::subscription(
+        browser(3).await,
+        app.0.to_vec(),
+        instance.clone(),
+        false,
+        view,
+    )
+    .await;
+    assert_value(&first.rows, Value::Number(0));
+    assert!(ids(&rows(&mut reader, app, draft, None).await).is_empty());
+    assert_value(
+        &rows(&mut server.connect(1).await, app, draft, None).await,
+        Value::text(&"unpublished".into()),
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn sole_representation_policy_attests_the_issuer() {
+    representation_policy("RepresentsCurrentUser<Principal>", false).await;
+}
+
+#[tokio::test]
+async fn representation_floor_requires_the_readers_own_principal() {
+    representation_policy(
+        r#"RequiresIntegrity<RepresentsCurrentUser<Principal>, readonly [{
+            kind: "represents-principal"; subject: CurrentPrincipal
+        }]>"#,
+        true,
+    )
+    .await;
+}
+
+async fn representation_policy(field: &str, requires_reader: bool) {
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let source = r#"
 import {pattern, handler, type PatternState, type Default, type Principal,
-    type RepresentsCurrentUser} from '@commonfabric/pattern-language';
-type State = {profiles: Default<{principal: RepresentsCurrentUser<Principal>}[], []>};
+    type RepresentsCurrentUser, type RequiresIntegrity, type CurrentPrincipal} from '@commonfabric/pattern-language';
+type State = {profiles: Default<{principal: FIELD}[], []>};
 const add = handler<void,State>((_,s,{issuer})=>{s.profiles.push({principal:issuer});});
 export const Profile = pattern((s: PatternState<State>) => ({
     add: add(s), people: s.profiles.map(p => p.principal)
 }));
-"#;
+"#.replace("FIELD", field);
     let (frame, lock, _) = install_instance(
         &server,
         10,
         "main.tsx",
-        &[("main.tsx", source)],
+        &[("main.tsx", &source)],
         |_| Default::default(),
         false,
     )
@@ -1321,6 +1419,14 @@ export const Profile = pattern((s: PatternState<State>) => ({
     assert!(ids(&rows(&mut owner, app, people, None).await).is_empty());
     invoke_unit(&mut owner, app, "add", 5).await;
     assert_value(&rows(&mut owner, app, people, None).await, principal(1));
+    if requires_reader {
+        assert_hidden(&mut server.connect(2).await, app, people).await;
+    } else {
+        assert_value(
+            &rows(&mut server.connect(2).await, app, people, None).await,
+            principal(1),
+        );
+    }
     let mut stranger = server.connect(3).await;
     assert_hidden(&mut stranger, app, people).await;
     let start = now() / 1000 * 1000;

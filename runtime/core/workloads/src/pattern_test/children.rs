@@ -149,14 +149,24 @@ impl Instance<'_> {
                     .instance_roles
                     .insert(child.state.id, (actor.principal.as_str().into(), role));
             }
-            for export in parent.plan.interface.requires[&interface].outputs.values() {
-                let name = text(&export.name.current);
-                if let Ok(value) =
+            for (&export, required) in &parent.plan.interface.requires[&interface].outputs {
+                let name = text(&required.name.current);
+                let Ok(value) =
                     frame.export(&provider, &snap.identity, labels, &name, &mut counters)
-                {
-                    host.project(&parent, &key, field, &provider, &value, labels)
+                else {
+                    let row = &host.world.rows[&key];
+                    let mark = labels
+                        .join_ids(&row.existence, &row.fields[&field].label)
                         .map_err(debug)?;
-                }
+                    let slot = (child.state.id, interface, Some(export));
+                    host.world.member_values.remove(&slot);
+                    host.world
+                        .member_unavailable
+                        .insert(slot, Datum::new(Value::Bool(true), mark));
+                    continue;
+                };
+                host.project(&parent, &key, field, &provider, &value, labels)
+                    .map_err(debug)?;
             }
         }
         snap.world = host.world;

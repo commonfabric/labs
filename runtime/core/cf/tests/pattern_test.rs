@@ -1277,12 +1277,11 @@ export const membership = test("room roles", t => {
 
 #[test]
 fn members_reads_the_grants_for_distinct_test_principals() {
-    let dir = scenario(
-        r#"import {members, pattern, type PatternState} from "@commonfabric/pattern-language";
+    let pattern = r#"import {members, pattern, type PatternState} from "@commonfabric/pattern-language";
         export default pattern((s: PatternState<{}>) => ({
             roles: members().map(m => m.role), count: members().length
-        }));"#,
-        r#"import {test} from "@commonfabric/pattern-language/test";
+        }));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
         import Room from "./main.tsx";
         export const roster = test("roster", t => {
             const owner = t.owner("Ada");
@@ -1295,11 +1294,18 @@ fn members_reads_the_grants_for_distinct_test_principals() {
                 owner.sees(room.count, 3),
                 writer.sees(room.roles, ["owner", "writer", "reader"]),
                 reader.sees(room.count, 3),
-                again.sees(room.count, 3)
+                again.sees(room.count, 3),
             ];
-        });"#,
-    );
+        });"#;
+    let dir = scenario(pattern, test);
     assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS roster"));
+    let denied = test.replace("again.sees(room.count, 3)", "stranger.sees(room.count, 3)");
+    let dir = scenario(pattern, &denied);
+    let failure = run(dir.path(), &["main.test.ts"], 1);
+    assert!(
+        failure.contains("stranger.sees(room.count, 3)\nread refused: not-found"),
+        "{failure}"
+    );
 }
 
 #[test]
@@ -1308,11 +1314,24 @@ fn handler_creates_a_linked_child_with_its_inputs() {
     use commonfabric_core_store::{instances::Source, schema::Value as Stored, space::AdminChange};
 
     let dir = scenario(
-        r#"import {handler, members, pattern, type Default, type PerUser, type InstanceRef, type PatternState, UI}
-            from "@commonfabric/pattern-language";
-        interface Card {preference: string; title: string; people: number}
-        export const Note = pattern((s: PatternState<{title: string; preference: PerUser<Default<string, "Fresh">>}>) => ({
-            title: s.title, preference: s.preference, people: members().length, [UI]: <p>{s.title}</p>
+        r#"import {
+            handler, isUnavailable, members, pattern, UI, type JSX, type Confidential,
+            type Default, type PerUser, type InstanceRef, type PatternState
+        } from "@commonfabric/pattern-language";
+        type Private<T> = Confidential<T, readonly [{
+            type: "https://commonfabric.org/cfc/atom/User"; subject: "alice"
+        }]>;
+        interface Card {preference: string; title: string; people: number; draft: string}
+        type NoteState = {
+            title: string;
+            preference: PerUser<Default<string, "Fresh">>;
+            secret: Private<Default<string, "secret">>;
+        };
+        export const Note = pattern((s: PatternState<NoteState>): {
+            title: string; preference: string; people: number; draft: Private<string>; [UI]: JSX.Element;
+        } => ({
+            title: s.title, preference: s.preference, people: members().length,
+            draft: s.secret, [UI]: <p>{s.title}</p>
         }));
         type State = {cards: Default<{item: InstanceRef<Card>}[], []>};
         const add = handler<{title: string}, State>(({title}, s) => {
@@ -1322,7 +1341,8 @@ fn handler_creates_a_linked_child_with_its_inputs() {
         });
         export default pattern((s: PatternState<State>) => ({
             add: add(s), count: s.cards.length, titles: s.cards.map(c => c.item.title),
-            preferences: s.cards.map(c => c.item.preference), sizes: s.cards.map(c => c.item.people)
+            preferences: s.cards.map(c => c.item.preference), sizes: s.cards.map(c => c.item.people),
+            drafts: s.cards.map(c => isUnavailable(c.item.draft) ? "hidden" : c.item.draft)
         }));"#,
         r#"import {test} from "@commonfabric/pattern-language/test";
         import Board from "./main.tsx";
@@ -1337,7 +1357,8 @@ fn handler_creates_a_linked_child_with_its_inputs() {
                 owner.sees(board.count, 1),
                 reader.sees(board.titles, ["One"]),
                 reader.sees(board.preferences, ["Fresh"]),
-                reader.sees(board.sizes, [2])
+                reader.sees(board.sizes, [2]),
+                reader.sees(board.drafts, ["hidden"])
             ];
         });"#,
     );
