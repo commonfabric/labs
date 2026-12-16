@@ -23,12 +23,15 @@ import {
   didFromDigest,
   encodeDelegation,
   encodeRevocation,
+  encodeScope,
   fullScope,
   issueDelegation,
   parseDid,
+  type Scope,
   SigningKey,
   signRevocation,
   verifyChain,
+  verifyDelegation,
   verifyPrincipalSignature,
 } from "../../../row-client/src/identity/mod.ts";
 import {
@@ -113,19 +116,132 @@ export function hostProofBytes(
   );
 }
 
+/**
+ * Checks every part of a `represents` statement for `key` that another
+ * program signed, and returns it decoded.
+ *
+ * @throws Error naming the first part that does not hold.
+ */
+function hostStatement(
+  statement: Bytes,
+  key: SigningKey,
+  principal: string,
+  scope: Scope,
+  time: bigint,
+) {
+  const link = decodeDelegation(statement);
+  const { expires } = link;
+  const problem = link.kind !== "represents"
+    ? "is not a `represents` delegation"
+    : link.delegate !== key.did
+    ? "names another device key"
+    : link.issuer !== principal || principal === key.did
+    ? "is not from the expected principal"
+    : encodeScope(link.scope).toHex() !== encodeScope(scope).toHex()
+    ? "has another scope"
+    : time < link.notBefore
+    ? "is not valid yet"
+    : expires !== undefined && time >= expires
+    ? "has expired"
+    : !verifyDelegation(link, time)
+    ? "has an invalid signature"
+    : undefined;
+  if (expires === undefined) {
+    throw new Error("The device delegation does not expire");
+  }
+  if (problem) throw new Error("The device delegation " + problem);
+  return { link, expires };
+}
+
+/** Choices a page states about the delegation it waits for. */
+export interface AcceptOptions {
+  /** The scope the host was asked for. It defaults to the full scope. */
+  scope?: Scope;
+
+  /** The clock that tests the statement's times. */
+  now?: () => bigint;
+}
+
+/**
+ * A key this page made for a host to delegate to. The host reads `did`,
+ * has a `represents` statement signed for it wherever the person's key is,
+ * and passes the statement to `accept`. The private key never leaves this
+ * object, and nothing is stored until a statement is accepted.
+ */
+export class DeviceRequest {
+  readonly #storage: StoragePort;
+  readonly #seed = crypto.getRandomValues(new Uint8Array(32));
+  readonly #key = new SigningKey(this.#seed);
+  #accepted = false;
+
+  /** Makes a key whose device record `accept` writes to `storage`. */
+  constructor(storage: StoragePort) {
+    this.#storage = storage;
+  }
+
+  /** The key's identifier, which the host names as the delegate. */
+  get did() {
+    return this.#key.did;
+  }
+
+  /**
+   * Verifies `statement` in full and stores the device with it, for
+   * `DeviceIdentity.restore` after a reload.
+   *
+   * @throws Error when the statement is not a current `represents`
+   * delegation from `principal` to this key with the expected scope, or when
+   * this request has already accepted one.
+   */
+  async accept(
+    statement: Bytes,
+    principal: string,
+    { scope = fullScope, now = () => BigInt(Date.now()) }: AcceptOptions = {},
+  ) {
+    if (this.#accepted) {
+      throw new Error("This device request has already accepted a statement");
+    }
+    const copy = statement.slice();
+    hostStatement(copy, this.#key, principal, scope, now());
+    this.#accepted = true;
+    const device = new DeviceIdentity(
+      this.#key,
+      copy,
+      principal,
+      now,
+      this.#storage,
+    );
+    await binaryRecords(this.#storage).write(storageKey, {
+      principal,
+      deviceSeed: this.#seed,
+      chain: [copy],
+    });
+    this.#storage.removeItem(storageKey);
+    this.#seed.fill(0);
+    return device;
+  }
+}
+
 /** Loads and verifies a single device link before using its key. */
 export class DeviceIdentity {
   readonly #key: SigningKey;
-  readonly #statement: Bytes;
   readonly #principal: string;
-  readonly #expires: bigint;
+  readonly #storage?: StoragePort;
+  readonly #renewed = new Set<() => void>();
+  #statement: Bytes;
+  #scope: Scope;
+  #expires: bigint;
   #now: () => bigint;
 
-  private constructor(
+  /**
+   * Verifies `statement` for `key` before the key signs anything. `link`,
+   * `restore` and `DeviceRequest.accept` construct one.
+   */
+  constructor(
     key: SigningKey,
     statement: Bytes,
     principal: string,
     now: () => bigint,
+    storage?: StoragePort,
   ) {
     const link = decodeDelegation(statement);
     if (
@@ -133,11 +249,13 @@ export class DeviceIdentity {
       link.issuer !== principal || principal === key.did
     ) throw new Error("Invalid device identity");
     verifyChain([link], key.did, undefined, now(), () => false);
+    this.#scope = link.scope;
     this.#expires = link.expires;
     this.#now = now;
     this.#key = key;
     this.#statement = statement;
     this.#principal = principal;
+    this.#storage = storage;
   }
 
   /** Public identifier of the person represented by this device. */
@@ -145,9 +263,75 @@ export class DeviceIdentity {
     return this.#principal;
   }
 
+  /** The device key's identifier, which a renewal names as its delegate. */
+  get did() {
+    return this.#key.did;
+  }
+
+  /** When the current statement stops holding, in Unix milliseconds. */
+  get expires() {
+    return this.#expires;
+  }
+
   /** Whether the device has at most one session left before expiry. */
   get needsRenewal() {
     return this.#expires - this.#now() <= 3_600_000n;
+  }
+
+  /**
+   * Replaces the statement with a newer one before the current one expires.
+   * The newer one must hold now, come from the same principal for this key
+   * with the same scope, and expire later. A session open under the old
+   * statement keeps it, and the server ends that session when the old
+   * statement expires, so every listener `onRenewed` registered is told to
+   * open its sessions again under the new one.
+   *
+   * @throws Error when the current statement has expired or the new one
+   * does not hold.
+   */
+  async accept(statement: Bytes) {
+    const time = this.#now();
+    if (time >= this.#expires) throw new Error("Device access expired");
+    const copy = statement.slice();
+    const { expires } = hostStatement(
+      copy,
+      this.#key,
+      this.#principal,
+      this.#scope,
+      time,
+    );
+    if (expires <= this.#expires) {
+      throw new Error("The device delegation does not expire later");
+    }
+    // Of two renewals in flight, the one that expires later is kept.
+    const did = this.#key.did;
+    const earlier = ({ chain }: Record<string, unknown>) => {
+      if (!Array.isArray(chain) || !recordBytes(chain[0])) return false;
+      const saved = decodeDelegation(chain[0]);
+      return saved.delegate === did && saved.expires !== undefined &&
+        saved.expires < expires;
+    };
+    if (this.#storage) {
+      await binaryRecords(this.#storage).update(
+        storageKey,
+        (current) =>
+          isPlainObject(current) && earlier(current)
+            ? { ...current, chain: [copy] }
+            : current,
+      );
+    }
+    if (expires <= this.#expires) return;
+    this.#statement = copy;
+    this.#expires = expires;
+    for (const listener of [...this.#renewed]) listener();
+  }
+
+  /** Calls `listener` after each renewal, until the returned function runs. */
+  onRenewed(listener: () => void) {
+    this.#renewed.add(listener);
+    return () => {
+      this.#renewed.delete(listener);
+    };
   }
 
   /** Binds an authenticated socket without exposing the device signing key. */
@@ -409,7 +593,13 @@ export class DeviceIdentity {
         expires,
       });
       const statement = encodeDelegation(link);
-      const device = new DeviceIdentity(key, statement, link.issuer, now);
+      const device = new DeviceIdentity(
+        key,
+        statement,
+        link.issuer,
+        now,
+        storage,
+      );
       await record("record-delegation", statement.slice());
       await binaryRecords(storage).write(storageKey, {
         principal: link.issuer,
@@ -463,6 +653,7 @@ export class DeviceIdentity {
         statement,
         data.principal,
         now,
+        storage,
       );
       if (saved === undefined) {
         await records.update(storageKey, (current) =>

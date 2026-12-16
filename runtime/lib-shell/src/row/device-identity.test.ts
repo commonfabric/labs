@@ -2,8 +2,47 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { SigningKey } from "../../../row-client/src/identity/mod.ts";
-import { DeviceIdentity } from "./device-identity.ts";
+import { binaryRecords } from "@commonfabric/row-client/host";
+
+import {
+  decodeDelegation,
+  encodeDelegation,
+  fullScope,
+  issueDelegation,
+  type Scope,
+  SigningKey,
+} from "../../../row-client/src/identity/mod.ts";
+import { savedDevice } from "../../test/device.fixture.ts";
+import { DeviceIdentity, DeviceRequest } from "./device-identity.ts";
+
+const hour = 3_600_000n;
+
+/** A storage port with nothing in the legacy text store. */
+function storage() {
+  return { getItem: () => null, removeItem: () => {} };
+}
+
+/** Signs a statement for `delegate` with `issuer`, overriding any part. */
+function statement(
+  issuer: SigningKey,
+  delegate: string,
+  start: bigint,
+  parts: {
+    kind?: "represents" | "acts-for";
+    scope?: Scope;
+    notBefore?: bigint;
+    expires?: bigint | undefined;
+  } = {},
+) {
+  return encodeDelegation(issueDelegation(issuer, {
+    kind: "represents",
+    delegate,
+    scope: fullScope,
+    notBefore: start,
+    expires: start + hour,
+    ...parts,
+  }));
+}
 
 describe("DeviceIdentity", () => {
   it("applies server time to renewal and review deadlines only after welcome verification", async () => {
@@ -64,5 +103,210 @@ describe("DeviceIdentity", () => {
           expiresAtMs: time,
         }),
     )).rejects.toThrow("Invalid review challenge");
+  });
+
+  describe("statements a host signs elsewhere", () => {
+    it("makes a key, accepts a statement for it, and restores the device after a reload", async () => {
+      const person = new SigningKey();
+      const port = storage();
+      const start = BigInt(Date.now());
+      const request = new DeviceRequest(port);
+      expect(request.did).toMatch(/^did:/);
+      expect(request.did).not.toBe(person.did);
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toBeUndefined();
+      const signed = statement(person, request.did, start);
+      const device = await request.accept(signed, person.did, {
+        now: () => start,
+      });
+      expect([device.principal, device.did, device.expires])
+        .toEqual([person.did, request.did, start + hour]);
+      expect((await savedDevice(port)).chain).toEqual([signed]);
+      // The handshake presents the host's statement as the chain.
+      const server = new SigningKey();
+      const handshake = device.open(
+        new URL("https://example.org"),
+        server.did,
+        {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time: start,
+          offers: ["base"],
+          requires: [],
+        },
+      );
+      expect(handshake.message.chain).toEqual([signed]);
+      expect(handshake.message.signingKey).toBe(request.did);
+      // Neither object exposes its key.
+      expect([JSON.stringify(request), JSON.stringify(device)])
+        .toEqual(["{}", "{}"]);
+      const restored = await DeviceIdentity.restore(port, () => start);
+      expect([restored?.principal, restored?.did, restored?.expires])
+        .toEqual([person.did, request.did, start + hour]);
+      await expect(request.accept(signed, person.did, { now: () => start }))
+        .rejects.toThrow("already accepted");
+    });
+
+    it("refuses a statement whose kind, delegate, issuer, scope, times or signature differ", async () => {
+      const person = new SigningKey();
+      const other = new SigningKey();
+      const start = BigInt(Date.now());
+      const port = storage();
+      const request = new DeviceRequest(port);
+      const narrow: Scope = { ...fullScope, role: "reader" };
+      const tampered = statement(person, request.did, start);
+      tampered[tampered.length - 1] ^= 1;
+      const cases: [Uint8Array, string, string][] = [
+        [
+          statement(person, request.did, start, { kind: "acts-for" }),
+          person.did,
+          "is not a `represents` delegation",
+        ],
+        [
+          statement(person, other.did, start),
+          person.did,
+          "names another device key",
+        ],
+        [
+          statement(other, request.did, start),
+          person.did,
+          "is not from the expected principal",
+        ],
+        [
+          statement(person, request.did, start),
+          other.did,
+          "is not from the expected principal",
+        ],
+        [
+          statement(person, request.did, start, { scope: narrow }),
+          person.did,
+          "has another scope",
+        ],
+        [
+          statement(person, request.did, start, { notBefore: start + 1n }),
+          person.did,
+          "is not valid yet",
+        ],
+        [
+          statement(person, request.did, start - hour, {
+            expires: start,
+          }),
+          person.did,
+          "has expired",
+        ],
+        [
+          statement(person, request.did, start, { expires: undefined }),
+          person.did,
+          "does not expire",
+        ],
+        [tampered, person.did, "has an invalid signature"],
+      ];
+      for (const [bytes, principal, problem] of cases) {
+        await expect(
+          request.accept(bytes, principal, { now: () => start }),
+        ).rejects.toThrow("The device delegation " + problem);
+      }
+      expect(await binaryRecords(port).read("cf.row.device.v1"))
+        .toBeUndefined();
+      // A refusal leaves the request usable, and a caller that asked for a
+      // narrower scope accepts exactly that scope.
+      const device = await request.accept(
+        statement(person, request.did, start, { scope: narrow }),
+        person.did,
+        { scope: narrow, now: () => start },
+      );
+      expect(device.principal).toBe(person.did);
+    });
+
+    it("accepts a newer statement before expiry and tells each listener once", async () => {
+      const person = new SigningKey();
+      const port = storage();
+      const start = BigInt(Date.now());
+      let time = start;
+      const request = new DeviceRequest(port);
+      const device = await request.accept(
+        statement(person, request.did, start),
+        person.did,
+        { now: () => time },
+      );
+      let renewals = 0;
+      const stop = device.onRenewed(() => renewals++);
+      const newer = statement(person, request.did, start + hour / 2n);
+      time = start + hour / 2n;
+      await device.accept(newer);
+      expect([device.expires, renewals]).toEqual([start + hour * 3n / 2n, 1]);
+      expect((await savedDevice(port)).chain).toEqual([newer]);
+      const restored = await DeviceIdentity.restore(port, () => time);
+      expect(restored?.expires).toBe(start + hour * 3n / 2n);
+      const server = new SigningKey();
+      expect(
+        device.open(new URL("https://example.org"), server.did, {
+          kind: "challenge",
+          nonce: new Uint8Array(16),
+          identity: server.did,
+          time,
+          offers: ["base"],
+          requires: [],
+        }).message.chain,
+      ).toEqual([newer]);
+
+      // Neither an earlier statement, another principal's, nor another
+      // scope replaces it.
+      for (
+        const [bytes, problem] of [
+          [statement(person, request.did, start), "does not expire later"],
+          [
+            statement(new SigningKey(), request.did, time),
+            "is not from the expected principal",
+          ],
+          [
+            statement(person, request.did, time, {
+              scope: { ...fullScope, further: false },
+            }),
+            "has another scope",
+          ],
+        ] as const
+      ) {
+        await expect(device.accept(bytes)).rejects.toThrow(problem);
+      }
+      expect([device.expires, renewals]).toEqual([start + hour * 3n / 2n, 1]);
+
+      stop();
+      await device.accept(
+        statement(person, request.did, time, { expires: time + hour + 1n }),
+      );
+      expect(renewals).toBe(1);
+
+      // A statement that has expired is not renewed: the host starts again
+      // with a new key.
+      time = device.expires;
+      await expect(
+        device.accept(statement(person, request.did, time)),
+      ).rejects.toThrow("Device access expired");
+      expect(await DeviceIdentity.restore(port, () => time)).toBeUndefined();
+    });
+
+    it("keeps the later of two renewals that overlap", async () => {
+      const person = new SigningKey();
+      const port = storage();
+      const start = BigInt(Date.now());
+      const request = new DeviceRequest(port);
+      const device = await request.accept(
+        statement(person, request.did, start),
+        person.did,
+        { now: () => start },
+      );
+      const later = statement(person, request.did, start, {
+        expires: start + 3n * hour,
+      });
+      const sooner = statement(person, request.did, start, {
+        expires: start + 2n * hour,
+      });
+      await Promise.all([device.accept(later), device.accept(sooner)]);
+      expect(device.expires).toBe(start + 3n * hour);
+      expect(decodeDelegation((await savedDevice(port)).chain[0]).expires)
+        .toBe(start + 3n * hour);
+    });
   });
 });
