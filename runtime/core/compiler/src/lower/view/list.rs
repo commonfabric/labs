@@ -805,6 +805,11 @@ impl<'a> Lower<'a, '_> {
                     // Preserve the field IDs until verification can prove
                     // the exact comparison from the lowered function.
                     equality = self.graph.callback(&f.file, call).is_ok_and(|body| {
+                        let Some(BindingPattern::BindingIdentifier(param)) =
+                            body.params.items.first().map(|item| &item.pattern)
+                        else {
+                            return false;
+                        };
                         let Some(Expression::BinaryExpression(test)) =
                             body.returned().map(Expression::get_inner_expression)
                         else {
@@ -814,7 +819,11 @@ impl<'a> Lower<'a, '_> {
                             && [&test.left, &test.right].iter().any(|side| {
                                 matches!(
                                     side.get_inner_expression(),
-                                    Expression::StaticMemberExpression(_)
+                                    Expression::StaticMemberExpression(member)
+                                        if matches!(
+                                            member.object.get_inner_expression(),
+                                            Expression::Identifier(id) if id.name == param.name
+                                        )
                                 )
                             })
                             && [&test.left, &test.right].iter().all(|side| {

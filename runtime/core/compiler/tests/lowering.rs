@@ -5357,6 +5357,40 @@ fn assert_separate_equality_index(plan: &ExecutablePlan) {
     assert_eq!(lengths, [2, 4]);
 }
 
+#[test]
+fn filter_on_state_field_without_row_parameter_is_not_an_equality_index() {
+    use commonfabric_core_ir::plan::TypeDef;
+
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState,type Default,type PerSpace,type Principal,type Confidential,type CurrentPrincipal} from "@commonfabric/pattern-language";
+        type Private<T>=Confidential<T,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>;
+        type Row={runId:string,step:string};
+        type State={owner:Principal,receipts:PerSpace<Private<Default<Row[],[]>>>};
+        export default pattern((s:PatternState<State>,{viewer})=>{
+            const n=s.receipts.length;
+            return {
+                count:n,
+                spaceActReceipts:s.receipts.filter(()=>viewer===s.owner).map(row=>({runId:row.runId,step:row.step})),
+            };
+        });"#,
+    ));
+    let view = plan
+        .views
+        .values()
+        .find(|view| {
+            matches!(
+                &plan.types[view.row_type.0 as usize],
+                TypeDef::Row { fields } if fields.values().any(|f| matches!(&plan.types[f.ty.0 as usize], TypeDef::Array { .. }))
+            )
+        })
+        .expect("expected spaceActReceipts singleton array export");
+    let TypeDef::Row { fields } = &plan.types[view.row_type.0 as usize] else {
+        panic!("expected row type");
+    };
+    assert_eq!(fields.len(), 1);
+    assert!(plan.interface.index_reads.is_empty());
+}
+
 // T-LANG-27
 #[test]
 fn keyed_handlers_and_first_rows_use_declared_keys() {
