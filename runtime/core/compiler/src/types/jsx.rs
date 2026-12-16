@@ -125,6 +125,12 @@ impl<'a> Checker<'a, '_> {
             if let (Some(sent), T::Verb(event)) = (sent_data(tag, attribute), ty.present())
                 && !matches!(event.present(), T::Void | T::Undefined)
             {
+                let sent_fields = sent.fields().cloned().unwrap_or_default();
+                if let Some(read) = event.fields()
+                    && let Some(name) = read.keys().find(|name| !sent_fields.contains_key(*name))
+                {
+                    return Err(c.error(expr.span(), &format!("the event sends no {name}")));
+                }
                 c.require(&sent, &event, expr.span())?;
             }
             if !matches!(
@@ -551,8 +557,11 @@ impl<'a> Checker<'a, '_> {
 /// the handler bound to it.
 fn sent_data(tag: &str, attribute: &str) -> Option<Ty> {
     match (tag, attribute) {
-        ("cf-chip", "oncf-click" | "oncf-remove") => Some(T::record([])),
-        ("cf-list-item", "oncf-click") => Some(T::record([("label", T::String)])),
+        // A control's own properties came from the pattern, so an event
+        // carries only what the person entered (CLIENT-30).
+        ("cf-chip", "oncf-click" | "oncf-remove") | ("cf-list-item", "oncf-click") => {
+            Some(T::record([]))
+        }
         ("cf-list-item", "oncf-expand") => Some(T::record([("expanded", T::Bool)])),
         _ => None,
     }

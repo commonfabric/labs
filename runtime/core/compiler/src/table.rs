@@ -759,7 +759,7 @@ pub fn language() -> Table {
                 ("expandable", "?boolean"),
                 ("expanded", "?boolean"),
                 ("disabled", "?boolean"),
-                ("oncf-click", "?ControlEvent<{ label: string }>"),
+                ("oncf-click", NO_DATA_EVENT),
                 ("oncf-expand", "?ControlEvent<{ expanded: boolean }>"),
             ],
         ),

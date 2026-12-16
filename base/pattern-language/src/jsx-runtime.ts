@@ -176,7 +176,7 @@ export declare namespace JSX {
         expandable?: boolean;
         expanded?: boolean;
         disabled?: boolean;
-        "oncf-click"?: ControlEvent<{ label: string }>;
+        "oncf-click"?: ControlEvent<Record<string, never>>;
         "oncf-expand"?: ControlEvent<{ expanded: boolean }>;
       };
     "cf-code-editor":
