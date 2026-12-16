@@ -541,7 +541,7 @@ fn generated_views_match_recomputation_for_each_class_after_every_edit() {
                 .unwrap();
             let live: Vec<_> = stored
                 .values()
-                .filter(|r| r.expiry.is_none_or(|end| end > step))
+                .filter(|r| r.expiry.is_none_or(|end| end >= step))
                 .collect();
             let mut current = world(&labels, []);
             for row in live {

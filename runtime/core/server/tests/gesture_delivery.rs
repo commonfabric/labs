@@ -1303,9 +1303,7 @@ mod connectors;
 async fn compiled_fetch_subscribes_to_the_author_output() {
     use commonfabric_core_exec::outbox::derived::Site;
     use commonfabric_core_kernel::Atom;
-    use commonfabric_core_server::{
-        auth::Auth, directory::Directory, http::serve, protocol::ServerMessage,
-    };
+    use commonfabric_core_server::{launch, protocol::ServerMessage};
     use commonfabric_core_store::{
         binding::Store,
         labels::{Grant, LabelStore},
@@ -1374,6 +1372,7 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
     store.park().unwrap();
     let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = json!([{
+        "space":key(7).did().as_str(), "credential_file":"http.json",
         "url":format!("http://{}/",service.local_addr().unwrap()), "sink_id":hex(&sink),
         "connector":{"http":{"methods":["GET"]}}, "timeout_ms":5000, "max_response_bytes":4096,
         "idempotent":true, "repeatable":true,
@@ -1381,28 +1380,24 @@ export default pattern((s:PatternState<{path:Default<string,"/read">}>)=>{
             "site":hex(&site.call_site.0),"grant":hex(&grant),"lifetime_ms":60000,
             "demand_installer":key(1).did().to_string()}]
     }]);
-    let registry = connectors::registry(serde_json::from_value(config).unwrap())
-        .unwrap()
-        .unwrap();
-    let directory = Directory::with_effects(
-        &root.join("spaces"),
-        Default::default(),
-        std::sync::Arc::new(registry),
-    )
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let (stop, done) = tokio::sync::oneshot::channel();
-    let task = tokio::spawn(serve(
-        listener,
-        root.join("public"),
-        Auth::new(key(99), Default::default()).unwrap(),
-        directory,
-        Default::default(),
-        async {
-            let _ = done.await;
-        },
+    connectors::credential(
+        root,
+        "http.json",
+        &format!("http://{}", service.local_addr().unwrap()),
+        "fetch-token",
+    );
+    let options = connectors::deployment(root, config);
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(launch::serve(
+        root.join("server.json"),
+        options,
+        Some(ready),
     ));
+    let launch::Ready {
+        address: addr,
+        stop,
+        ..
+    } = started.await.unwrap();
     timeout(Duration::from_secs(10), async {
         use commonfabric_core_server::protocol::{ClientMessage, SubscribeMessage, ViewWindow};
         use futures_util::SinkExt;
@@ -1724,5 +1719,116 @@ fn t_space_13_ten_rooms_and_copy_to_an_outside_field() {
                 Value::Reason(UnavailableReason::Refused)
             }
         );
+    }
+}
+
+#[test]
+fn participant_input_relabels_the_same_compiled_instance_after_committed_edits() {
+    use commonfabric_core_exec::{Datum, client::BrowserSession};
+    use commonfabric_core_ir::identity::{Id, SpaceIdentity};
+    use commonfabric_core_server::exec_core::composition::{Declaration, State};
+
+    let compiled = compile(
+        r#"
+import {handler, pattern, type PatternState, type Confidential, type Principal, type UserRole} from "@commonfabric/pattern-language";
+type State = {
+  participants: Principal[];
+  content: Confidential<string, readonly [UserRole<"participants">]>;
+};
+const replace = handler<{ members: Principal[] }, State>((e, s) => { s.participants = e.members; });
+export const App = pattern((s: PatternState<State>) => ({ content: s.content, replace: replace(s) }));
+"#,
+    );
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let decl = Declaration {
+        plan: commonfabric_core_verify::verify_plan(&plan).unwrap(),
+        lock: &compiled.updated_lock,
+        name: &compiled.root,
+    };
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let roster = |names: &[&str]| {
+        Datum::new(
+            Value::Array(
+                names
+                    .iter()
+                    .map(|name| Datum::new(Value::Principal((*name).into()), public.clone()))
+                    .collect(),
+            ),
+            public.clone(),
+        )
+    };
+    let content = decl.input("content").unwrap();
+    let inputs = [
+        (decl.input("participants").unwrap(), roster(&["ada", "bea"])),
+        (
+            content,
+            Datum::new(Value::Text("private".into()), public.clone()),
+        ),
+    ]
+    .into();
+    let mut state = State::new(&decl, Id::from_bytes([1; 32]), inputs, &labels).unwrap();
+    let identity = SpaceIdentity::new(&[50; 32]);
+    let actor = |name: &str| BrowserSession {
+        principal: name.into(),
+        id: vec![1],
+    };
+    let verb = plan.interface.verbs.values().next().unwrap();
+    let commonfabric_core_ir::plan::TypeDef::Row { fields } =
+        &plan.types[verb.argument_row_type.0 as usize]
+    else {
+        panic!("Expected a roster event");
+    };
+    let members = fields.keys().next().unwrap().0;
+    for (revision, names) in [&["ada", "bea"][..], &["ada", "bea", "cy"], &["ada", "cy"]]
+        .into_iter()
+        .enumerate()
+    {
+        if revision > 0 {
+            let frame = state
+                .snapshot(&decl, &actor("ada"), 0, Default::default(), &mut labels)
+                .unwrap();
+            let run = frame
+                .run(
+                    &decl,
+                    &identity,
+                    &mut labels,
+                    verb.handler,
+                    Datum::new(
+                        Value::Record([(members, roster(names))].into()),
+                        public.clone(),
+                    ),
+                    revision as u64,
+                )
+                .unwrap();
+            state.commit(&decl, frame, &run).unwrap();
+        }
+        for viewer in ["ada", "bea", "cy", "dee"] {
+            let frame = state
+                .snapshot(&decl, &actor(viewer), 0, Default::default(), &mut labels)
+                .unwrap();
+            let result = frame.query(
+                &decl,
+                &identity,
+                &mut labels,
+                plan.views[&decl.output("content").unwrap()].query,
+                &mut Default::default(),
+            );
+            assert_eq!(
+                result.is_ok(),
+                names.contains(&viewer),
+                "{viewer} at {revision}"
+            );
+            if let Ok(output) = result {
+                assert_eq!(output.rows.len(), 1);
+                let value = output.rows[0].fields().unwrap().values().next().unwrap();
+                assert_eq!(*value.value, Value::Text("private".into()));
+                assert!(
+                    labels
+                        .can_access_id(frame.session.clearance(), &value.label)
+                        .unwrap()
+                );
+            }
+        }
     }
 }

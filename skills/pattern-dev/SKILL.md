@@ -1,24 +1,39 @@
 ---
 name: pattern-dev
-description: Develop, check and test compiled Common Fabric patterns in TypeScript and TSX.
+description: Write a new compiled Common Fabric pattern from scratch, change its views or policy, test the result and install a lineage.
 ---
 
-# Developing a pattern
+# Developing a compiled pattern
 
-Read `patterns/README.md`, `base/pattern-language/README.md` and
-`docs/specs/compiled-row-runtime/02-pattern-language.md`. Use the declarations
-in `@commonfabric/pattern-language`. Start with a small example such as
-`patterns/examples/counter/main.tsx`. For a port, use
-`skills/pattern-rewrite/SKILL.md` and keep `patterns-legacy/` read-only.
+Start with `docs/common/patterns/compiled.md` for a complete entry and the
+commands to run it. Read `patterns/README.md` for the source layout and
+`base/pattern-language/README.md` for the authoring surface. Check language
+questions against `docs/specs/compiled-row-runtime/02-pattern-language.md`. For
+a port, also use `skills/pattern-rewrite/SKILL.md` and keep `patterns-legacy/`
+read-only.
 
-Choose a category in `tasks/package-layout.ts`. Keep imports within it or an
-earlier category. Define the state each actor can read, the operations they can
-invoke, and which updates must persist. Exercise those boundaries with tests
-alongside the entry. `docs/development/pattern-tests.md` covers the test
-language and ways to inspect failures.
+## Start with one observable change
 
-Run `deno task check-row-patterns` to check authoring types, compile entries and
-verify plans and locks. Run `bin/cf test patterns/` or select the changed
-directory. For UI changes, exercise the delivered controls in a browser,
-including a reload and any relevant second viewer. See `skills/cf/SKILL.md` for
-local setup and `skills/pattern-deploy/SKILL.md` for installation.
+Choose a category in `tasks/package-layout.ts`. Import only from that category
+or earlier ones. In a new directory write `main.tsx` using
+`@commonfabric/pattern-language`, extract shared types into `schemas.ts` as
+needed and put the first actor scenario in `main.test.tsx`. A file named
+`test.tsx` needs an explicit path in the test command.
+
+Decide what survives a reload, what other people can see and who may act. Choose
+scopes and labels separately. Bind a synchronous handler to a control, return a
+view that shows the change and expose only intended verbs. Check the same
+operation as a second viewer. For reviewed writes, test a refusal without the
+required evidence. Trace a link or title all the way to the host.
+`patterns/examples/counter/main.tsx` shows a small entry and
+`patterns/system/fabrichat/rows.tsx` shows reviewed writes.
+
+## Verify and install
+
+Use `docs/development/pattern-tests.md` for actor steps. Run `bin/cf test` with
+the directory, then `deno task check-row-patterns` for authoring types, plans
+and locks. Exercise changed controls in a browser across a reload and with
+another viewer. See `skills/cf/SKILL.md` for setup and
+`skills/pattern-deploy/SKILL.md` for installation. Preview with `cf check`
+before `cf save`. Preserve the lineage lock and resolve each rename or
+retirement explicitly.

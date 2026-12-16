@@ -479,7 +479,7 @@ impl Binding<'_> {
         let mut evidence = BTreeMap::new();
         let existence = translate(&existence, &local, reader)?;
         for row in selected {
-            if row.expiry.is_some_and(|t| t.0 <= now) {
+            if row.expiry.is_some_and(|t| t.0 < now) {
                 continue;
             }
             let id = Id::from_bytes(row.id);

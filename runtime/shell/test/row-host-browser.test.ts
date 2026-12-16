@@ -705,7 +705,6 @@ addEventListener("message",function listen(event) {
           "https://tile.openstreetmap.org/**",
           (route) => route.abort(),
         );
-        await mount();
         if (links) {
           const client = await RowDriver.connectDirectory(
             url,
@@ -720,6 +719,7 @@ addEventListener("message",function listen(event) {
           }
           return;
         }
+        await mount();
         const frame = page.locator("#first cf-iframe iframe");
         const button = frame.contentFrame().locator("button");
         await button.filter({ hasText: /^0$/ }).waitFor();
@@ -850,6 +850,17 @@ async function exerciseLinks(
   const initial = await page.evaluate(
     () => [location.href, history.length, document.title],
   );
+  const requests: string[] = [];
+  const referrers: string[] = [];
+  await page.context().route(
+    /^https:\/\/(?:private\.)?example\.test\//,
+    async (route) => {
+      requests.push(route.request().url());
+      referrers.push(route.request().headers().referer ?? "");
+      await route.fulfill({ contentType: "text/html", body: "Opened" });
+    },
+  );
+  await page.evaluate((a) => host.mount("first", a), address);
   const constant = page.getByRole("link", { name: "Constant" });
   await constant.waitFor();
   const email = page.getByRole("link", { name: "Email" });
@@ -910,14 +921,8 @@ async function exerciseLinks(
   expect(
     await page.evaluate(() => [location.href, history.length, document.title]),
   ).toEqual(initial);
+  expect(requests).toEqual([]);
   await page.evaluate(() => host.close("first"));
-  const requests: string[] = [];
-  const referrers: string[] = [];
-  await page.context().route("https://example.test/**", async (route) => {
-    requests.push(route.request().url());
-    referrers.push(route.request().headers().referer ?? "");
-    await route.fulfill({ contentType: "text/html", body: "Opened" });
-  });
   const deliveries: string[] = [];
   page.on("websocket", (socket) => {
     socket.on("framereceived", ({ payload }) => {

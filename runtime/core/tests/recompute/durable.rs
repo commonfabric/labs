@@ -475,6 +475,10 @@ fn stable_equal_scores_resume_and_expire_without_a_write() {
                 assert_eq!(snapshot.next_expiry(SOURCE, 0)?, Some(5));
                 window.after = None;
                 window.now = 5;
+                assert_eq!(snapshot.live_classes(SOURCE, INDEX, 5)?, [1, 2]);
+                assert_eq!(window.read(source(), &[1, 2]).unwrap()[0].id, first[0].id);
+                window.now = 6;
+                assert_eq!(snapshot.live_classes(SOURCE, INDEX, 6)?, [1]);
                 assert_eq!(window.read(source(), &[1, 2]).unwrap()[0].id, id(1));
                 assert_eq!(snapshot.next_expiry(SOURCE, 5)?, None);
                 Ok(())
@@ -722,7 +726,8 @@ fn parked_window_reuses_only_current_ranges_and_refills_after_trim_and_expiry() 
         (4, 100, vec![4, 1], 3),
         (5, 2, vec![4, 1], 4),
         (6, 200, vec![6, 4], 5),
-        (7, 0, vec![4, 1], 6),
+        (7, 0, vec![6, 4], 5),
+        (8, 0, vec![4, 1], 6),
     ] {
         if step < 6 {
             events(&mut store, step, 1, |_| score);

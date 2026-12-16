@@ -59,6 +59,57 @@ for syntax. Most commands write one JSON result to stdout. `follow VIEW` writes 
 JSON object per line. Prompts, pending event notices and argument errors go
 to stderr.
 
+### Bind a space to a connector
+
+`cf serve` reads the optional `sinks` array in `server.json` at startup.
+Without a binding the server has no destination for the effect. Each entry
+selects a space DID, an immutable sink ID and a connector. Use a new sink ID
+for a different destination. The HTTP transport connects to a loopback IP.
+For an external provider run a local TLS proxy that fixes the upstream.
+
+For example, put the following entry in the array, substituting the actual
+space, digests and effect information. All digests are 64 lowercase hex
+digits. Bind the verified plan hash, effect ID, declared sink name and site
+to an existing `send` grant for this sink in this space. The writer must
+also have a live write role. Startup creates no grants. The `cf grant`
+membership command cannot provision an outbox grant.
+
+```json
+{
+  "space": "SPACE_DID",
+  "sink_id": "SINK_DIGEST",
+  "url": "http://127.0.0.1:8100/",
+  "credential_file": "private/orders.json",
+  "connector": { "http": { "methods": ["POST"] } },
+  "timeout_ms": 5000,
+  "max_response_bytes": 65536,
+  "bindings": [{
+    "plan_hash": "PLAN_DIGEST",
+    "effect": 1,
+    "name": "orders",
+    "site": "SITE_DIGEST",
+    "grant": "GRANT_DIGEST",
+    "lifetime_ms": 30000
+  }]
+}
+```
+
+Keep the credential file outside the served asset tree, readable only by
+the server account. Paths resolve relative to the configuration file.
+The file contains `{"origin":"http://127.0.0.1:8100","bearer":"TOKEN"}`.
+The origin must match exactly, including the port and excluding the path.
+The connector adds the bearer authorization header. An unreadable file,
+empty token or mismatched origin stops startup.
+
+For model requests give `url` the complete endpoint path and set
+`connector` to `{"model":{"default":"small","allowed":["small"]}}`.
+Only listed models are accepted. For a raw body at a fixed HTTP path use
+`{"post":{"path":"/orders"}}` with an origin URL. For a demand rule,
+set `repeatable` to `true` and supply the sponsoring principal DID as
+`demand_installer` on the binding. The sponsor needs the send grant.
+The default ceiling accepts public data. Restart after changing the
+configuration or rotating credentials.
+
 ## Test a pattern locally
 
 `cf test PATH... [--root DIR] [--seed N] [--json] [--store-dir DIR]` compiles

@@ -29,7 +29,11 @@ impl Positions {
         if let Some(deadline) = self.inputs.get_mut(&ViewInput::NextExpiry {
             relation: key.relation,
         }) {
-            *deadline = snapshot.next_expiry(key, now)?.unwrap_or(0).max(0) as u64;
+            // T-LABEL-17 includes the expiry second. Invalidate on the next tick.
+            *deadline = snapshot
+                .next_expiry(key, now.saturating_sub(1))?
+                .and_then(|end| u64::try_from(end).ok())
+                .map_or(0, |end| end + 1);
         }
         Ok(())
     }
