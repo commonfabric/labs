@@ -12,6 +12,7 @@ import {
   encodeControl,
   encodeMessage,
   type EndSession,
+  type FileSession,
   fileSession,
   firstTransport,
   FrameReader,
@@ -152,6 +153,10 @@ async function baseline(socket: WebSocket, sub: ViewSubscription) {
  * keeping pattern gestures in the session's journal through reconnect and
  * replacement. Returns nothing when `root` left the document or the session
  * asked for a fresh subscription before the first screen.
+ *
+ * `reconnect` opens another engine session under the device's current
+ * statement and moves the view onto it without drawing it again: the view
+ * subscribes from the positions it holds, and the old session closes.
  */
 export async function mountPattern(
   root: HTMLElement,
@@ -167,12 +172,15 @@ export async function mountPattern(
     planHash: string,
   ) => Promise<void>,
 ) {
-  const { socket, token } = await engine(server, device, end);
+  const { socket, token: first } = await engine(server, device, end);
   const live = new WebSocketRowTransport();
+  let current = socket;
+  let token = first;
+  let closed = false;
   let worker: ReturnType<typeof openWorkerCore> | undefined;
   try {
-    const { first, bytes, request } = await baseline(socket, sub);
-    const identifiers = new FrameReader(first.identifiers, "payload");
+    const { first: screen, bytes, request } = await baseline(socket, sub);
+    const identifiers = new FrameReader(screen.identifiers, "payload");
     const sessionId = identifiers.identifier();
     if (
       identifiers.text() !== device.principal ||
@@ -181,7 +189,7 @@ export async function mountPattern(
     ) {
       throw new Error("Unexpected pattern subscription target");
     }
-    if (!root.isConnected || !await session.receive(sub.space, first)) {
+    if (!root.isConnected || !await session.receive(sub.space, screen)) {
       socket.close();
       return;
     }
@@ -192,6 +200,19 @@ export async function mountPattern(
       new URL(assets.wasm, location.origin),
       new URL(assets.worker, location.origin),
     );
+    // Each request carries the token of the session the view is on now.
+    const currentFiles = (instance: string): FileSession => ({
+      upload: (file, signal) =>
+        fileSession(server.base, token, sub.space, instance).upload(
+          file,
+          signal,
+        ),
+      read: (location, signal) =>
+        fileSession(server.base, token, sub.space, instance).read(
+          location,
+          signal,
+        ),
+    });
     const alert = document.createElement("p");
     alert.setAttribute("role", "alert");
     const refused = (reason: Reason) => {
@@ -215,7 +236,7 @@ export async function mountPattern(
         onSpaceAct,
         components: componentBindings,
         files: sub.instance && sub.branch === undefined
-          ? fileSession(server.base, token, sub.space, sub.instance)
+          ? currentFiles(sub.instance)
           : undefined,
         // Reconciled events carry only a rollback marker in the render
         // stream. Their caller-visible reason arrives in the receipt.
@@ -264,10 +285,30 @@ export async function mountPattern(
     });
     host.subscribe(sub);
     return {
-      socket,
+      /** The socket of the session the view is on now. */
+      get socket() {
+        return current;
+      },
       whenSettled: () => host.whenSettled(),
-      close: () => host.close(),
+      close: () => {
+        closed = true;
+        return host.close();
+      },
       send: live.send.bind(live),
+      async reconnect() {
+        const next = await engine(server, device, end);
+        if (closed) {
+          next.socket.close();
+          throw new Error("Row session closed");
+        }
+        current = next.socket;
+        token = next.token;
+        // The transport closes the previous socket and the host subscribes
+        // again from its positions.
+        live.connect(next.socket);
+        session.reconnected();
+        return next.socket;
+      },
     };
   } catch (error) {
     worker?.close();
@@ -275,6 +316,9 @@ export async function mountPattern(
     throw error;
   }
 }
+
+/** A view `mountPattern` drew. */
+type Mounted = NonNullable<Awaited<ReturnType<typeof mountPattern>>>;
 
 /** A resolved address's target, as the directory returns it. */
 export type ResolvedTarget = Extract<
@@ -387,11 +431,13 @@ export interface Mount {
  * draw with, unless the page has, and shows a pattern's review in a dialog
  * on the page. Several mounts can share a page.
  *
- * A lost connection, a session the server did not renew, a server restart,
- * and a renewed delegation each open the address again on new sessions: the
- * view subscribes afresh and the journal sends every unconfirmed action
- * again under its identifier. Any other end of a session ends the mount, and
- * `ended` says why, also when the server refused the first session.
+ * A renewed delegation moves the view onto a session under the new statement
+ * and keeps what it has drawn, focus and text not yet committed included. A
+ * lost connection, a session the server did not renew, and a server restart
+ * each open the address again on new sessions and draw it again. Either way
+ * the journal sends every unconfirmed action again under its identifier. Any
+ * other end of a session ends the mount, and `ended` says why, also when the
+ * server refused the first session.
  *
  * @throws Error when the address is on another deployment, the element is
  * not in a page, the server cannot be reached, or the address resolves to
@@ -415,10 +461,11 @@ export async function mountAddress(
     ? address
     : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
   const ended = Promise.withResolvers<MountEnd>();
-  let pattern: Awaited<ReturnType<typeof mountPattern>>;
+  let pattern: Mounted | undefined;
   // The number of renewals the current pattern's session opened after.
   let chain = 0;
   let renewals = 0;
+  let renewing = false;
   let done = false;
   let ending = false;
   let restartDelay: number | undefined;
@@ -486,6 +533,40 @@ export async function mountAddress(
     open().catch((error) => finish({ kind: "failed", error }));
   }
 
+  /** Opens the address again when the socket the view is on closes. */
+  function watch(active: Mounted, socket: WebSocket) {
+    socket.addEventListener("close", () => {
+      if (
+        pattern === active && active.socket === socket && !done && !ending
+      ) reopen();
+    }, { once: true });
+  }
+
+  /**
+   * Moves the view onto a session under the device's newest statement and
+   * keeps what it has drawn. When that session cannot open, the view opens
+   * the address again from the start.
+   */
+  function renew(active: Mounted) {
+    const renewal = renewals;
+    renewing = true;
+    active.reconnect().then(
+      (socket) => {
+        renewing = false;
+        if (pattern !== active || done || ending) return;
+        chain = renewal;
+        watch(active, socket);
+        if (renewal !== renewals) renew(active);
+      },
+      (error) => {
+        renewing = false;
+        if (pattern !== active || done || ending) return;
+        report(error);
+        active.socket.close();
+      },
+    );
+  }
+
   const session = new RowSession(
     deployment,
     device.principal,
@@ -539,11 +620,9 @@ export async function mountAddress(
         }
         pattern = active;
         chain = renewal;
-        active.socket.addEventListener("close", () => {
-          if (pattern === active && !done && !ending) reopen();
-        }, { once: true });
+        watch(active, active.socket);
         // A renewal during the handshake left this session on the old chain.
-        if (renewal !== renewals) active.socket.close();
+        if (renewal !== renewals) renew(active);
       },
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {
@@ -563,7 +642,7 @@ export async function mountAddress(
   // a renewal moves the view to a session under the new statement.
   const stopRenewals = device.onRenewed(() => {
     renewals++;
-    if (!done && !ending) pattern?.socket.close();
+    if (pattern && !renewing && !done && !ending) renew(pattern);
   });
   try {
     await open();

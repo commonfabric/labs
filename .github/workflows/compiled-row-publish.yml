@@ -106,6 +106,8 @@ jobs:
             deno run -A --frozen playwright-core install --with-deps chrome
           fi
           test -x /opt/google/chrome/chrome
+          # The native client's web views run WebKit.
+          deno run -A --frozen playwright-core install --with-deps webkit
 
       - &download
         name: Download the binary
