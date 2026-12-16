@@ -1101,6 +1101,71 @@ async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_child_it_had_starte
 }
 
 #[tokio::test]
+async fn agent_18_cancel_recovery_reports_a_started_child_whose_restore_fails() {
+    for profile_changed in [false, true] {
+        let mut slow = tool("slow", ToolEffect::Change, "");
+        slow.behavior = Behavior::Hang;
+        let mut world = world(parent(), helper(&["slow"]), vec![slow]);
+        world
+            .script
+            .push([delegate("make a change"), calls(&[("slow", json!({}))])]);
+        let session = world.open("one").await;
+        // Stop driving while the child's change is outstanding, then persist
+        // the cancellation so the next process has to close the delegate.
+        tokio::select! {
+            biased;
+            () = world.called(Some("slow")) => {}
+            _ = world.turn(&session, vec![command("delegate it")]) => panic!("the change hangs"),
+        }
+        let child = child_of(&world, &session).unwrap();
+        world.harness.cancel(&session).await.unwrap();
+        if profile_changed {
+            world.reconfigure(|config| {
+                config.profiles.remove(&ProfileName::from("helper"));
+            });
+        } else {
+            world.restart(None);
+        }
+        world.harness.restore(&session, None).await.unwrap();
+        *world.kit.broken.lock().unwrap() = !profile_changed;
+
+        let report = world.harness.drive(&session).await.unwrap();
+
+        assert_eq!(report.outcome, RunOutcome::Cancelled);
+        let (class, text) = if profile_changed {
+            assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+            assert_eq!(
+                world.events(&child).last().unwrap().body.kind(),
+                EventKind::RunFailed
+            );
+            (
+                LoopClass::Child.into(),
+                "The child run failed with the class `interrupted`.",
+            )
+        } else {
+            assert!(world.store.session(&child).unwrap().unwrap().in_flight);
+            (
+                Class::interrupted(),
+                "The call was sent and interrupted. Its effect is unknown.",
+            )
+        };
+        let expected = Disposition::Failed {
+            class,
+            correctable: false,
+        };
+        let recorded = &world.outcomes(&session)[0].record.outcome;
+        assert_eq!(recorded.view.as_ref().unwrap().text, text);
+        assert_eq!(recorded.disposition, expected);
+
+        world.script.push([says("done")]);
+        world.turn(&session, vec![command("what happened?")]).await;
+        let next = world.script.seen().pop().unwrap();
+        assert_eq!(next.session, session);
+        assert_eq!(shown_outcomes(&next.context), [(expected, text.into())]);
+    }
+}
+
+#[tokio::test]
 async fn agent_55_a_child_makes_no_call_of_a_class_wider_than_its_delegate_call_passed_as() {
     // The child's one tool is a read when the child is started, and its
     // provider describes it again as a change during the child's run.

@@ -131,7 +131,7 @@ pub(crate) enum Performed {
     },
 }
 
-fn unknown_effect() -> Performed {
+pub(crate) fn unknown_effect() -> Performed {
     Performed::Shown(Shown::failed(Class::interrupted(), false, SENT_UNKNOWN))
 }
 

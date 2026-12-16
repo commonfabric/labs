@@ -17,7 +17,7 @@ use harness_records::{
 use harness_store::digest_bytes;
 
 use crate::{
-    calls::{Head, Performed, Prepared, Shown},
+    calls::{Head, Performed, Prepared, Shown, unknown_effect},
     failure::{self, Step, Stop},
     handles::Handles,
     labels,
@@ -34,8 +34,7 @@ const NOT_STARTED: &str = "The child run could not be started.";
 const TOO_LARGE: &str = "What the child run returned is larger than its bound.";
 const NO_MATCH: &str = "What the child run returned does not match the schema of its return.";
 
-/// A child run that a `delegate` call has passed its checks for, and that
-/// has not started.
+/// A child run that a `delegate` call has passed its checks to start or resume.
 pub(crate) struct ChildPlan {
     pub(crate) session: SessionId,
     pub(crate) profile: ProfileName,
@@ -433,7 +432,11 @@ impl Run {
         plan: ChildPlan,
         closing: bool,
     ) -> Step<Performed> {
-        let failed = || {
+        let may_have_started = closing || plan.draft.is_none();
+        let open_failed = || {
+            if may_have_started {
+                return Ok(unknown_effect());
+            }
             Ok(Performed::Shown(Shown::failed(
                 LoopClass::Child.into(),
                 false,
@@ -444,7 +447,7 @@ impl Run {
         let call = prepared.call.call.clone();
         let session = plan.session.clone();
         let class = plan.class;
-        let opened = match plan.draft {
+        let open_error = match plan.draft {
             Some(draft) => self
                 .h
                 .commit(draft, Some(self.parent_ref(prepared)))
@@ -456,35 +459,40 @@ impl Run {
                 .await
                 .err(),
         };
-        if let Some(failure) = opened {
-            if of_store(&failure) {
-                return Err(Stop::Store(failure));
-            }
-            return failed();
-        }
-        let Some(stored) = store.session(&session)? else {
-            return failed();
+        let opened = match open_error {
+            Some(failure) if of_store(&failure) => return Err(Stop::Store(failure)),
+            Some(_) if !may_have_started => return open_failed(),
+            Some(_) => false,
+            None => true,
         };
-
-        // The child holds the handles its parent named and no other. Each
-        // is a handle of the child's own table, and the goal names it by
-        // the child's token.
-        let mut table = Handles::new(store.clone(), session.clone(), stored.salt);
-        let mut goal = plan.goal;
-        let mut held = String::new();
-        for (token, reference) in plan.handles {
-            let handle = table.mint(
-                reference.referent.clone(),
-                HandleSource::Parent(call.clone()),
-                reference.held,
-            )?;
-            goal = goal.replace(&token, handle.as_str());
-            held.push_str(&format!(
-                "\n- {handle}: {} ({})",
-                reference.referent.shape, reference.referent.kind
-            ));
+        let Some(stored) = store.session(&session)? else {
+            return open_failed();
+        };
+        // A refused restore can end the child with an interrupted report.
+        // Only a terminal child can supply an outcome without reopening.
+        if !opened && (stored.in_flight || stored.turns == 0) {
+            return Ok(unknown_effect());
         }
+
         if stored.turns == 0 {
+            // The child holds the handles its parent named and no other. Each
+            // is a handle of the child's own table, and the goal names it by
+            // the child's token.
+            let mut table = Handles::new(store.clone(), session.clone(), stored.salt);
+            let mut goal = plan.goal;
+            let mut held = String::new();
+            for (token, reference) in plan.handles {
+                let handle = table.mint(
+                    reference.referent.clone(),
+                    HandleSource::Parent(call.clone()),
+                    reference.held,
+                )?;
+                goal = goal.replace(&token, handle.as_str());
+                held.push_str(&format!(
+                    "\n- {handle}: {} ({})",
+                    reference.referent.shape, reference.referent.kind
+                ));
+            }
             // The child's prompt is its parent model's output: context, with
             // the parent's conversation label (AGENT-55).
             let mut parts = vec![PromptPart {
@@ -519,9 +527,9 @@ impl Run {
                 if of_store(&failure) {
                     return Err(Stop::Store(failure));
                 }
-                return failed();
+                return open_failed();
             }
-        } else {
+        } else if stored.in_flight {
             // A parent ending at a limit or on an error must also stop an
             // existing child. Keep that signal local to the child so the
             // parent's own failure is preserved.
@@ -534,13 +542,13 @@ impl Run {
             };
             self.h.adopt(&session, signal);
         }
+        prepared.sent = true;
         let Some(stored) = store.session(&session)? else {
-            return failed();
+            return Ok(unknown_effect());
         };
         let Some(run) = stored.run.clone() else {
-            return failed();
+            return Ok(unknown_effect());
         };
-        prepared.sent = true;
         let mut record = ChildRecord {
             call: call.clone(),
             session: session.clone(),
@@ -578,7 +586,7 @@ impl Run {
         }
         self.h.forget(&session).await;
         let Some((report, conversation)) = last_report(&store, &session)? else {
-            return failed();
+            return Ok(unknown_effect());
         };
         record.state = Some(terminal(&report.outcome));
         self.child_usage
