@@ -17,7 +17,7 @@ use std::{
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
 use harness_records::{
     Boundary, CallId, Class, DescribedTool, EffectClass, Health, NetworkPosture, ProviderEntry,
-    ProviderSource, ToolName, ToolOutcome, TrustKind,
+    ProviderSource, SnapshotProfile, ToolName, ToolOutcome, TrustKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -53,6 +53,34 @@ struct Settings {
     hidden: Vec<String>,
 }
 
+impl Settings {
+    /// Checks the runtime and trust required for a sandbox entry.
+    fn parse<S>(entry: &ProviderEntry<S>) -> Result<Self, Fault> {
+        let ProviderSource::BuiltIn { settings, .. } = &entry.source else {
+            return Err(config("Expected a built-in sandbox."));
+        };
+        let settings: Settings = serde_json::from_value(Value::Object(settings.clone()))
+            .map_err(|_| config("The sandbox settings must name runtime runsc."))?;
+        if settings.runtime != "runsc" || entry.trust != TrustKind::Mediator {
+            return Err(config("The sandbox must name runsc and be a mediator."));
+        }
+        Ok(settings)
+    }
+}
+
+/// Each sandbox provider independently exposes the profile's mounts.
+fn sandboxes(profile: &SnapshotProfile) -> impl Iterator<Item = Result<Settings, Fault>> {
+    profile
+        .providers
+        .iter()
+        .filter_map(|entry| match &entry.source {
+            ProviderSource::BuiltIn { provider, .. } if provider == "sandbox" => {
+                Some(Settings::parse(entry))
+            }
+            _ => None,
+        })
+}
+
 #[derive(Clone, Default)]
 struct Flight {
     stop: Canceled,
@@ -61,8 +89,14 @@ struct Flight {
 
 #[derive(Default)]
 struct Session {
-    driver: Option<Arc<tokio::sync::Mutex<Driver>>>,
+    opened: Option<Arc<Opened>>,
     calls: BTreeMap<CallId, Flight>,
+}
+
+/// Health checks share the runtime while a call owns the driver.
+struct Opened {
+    runtime: Arc<Runtime>,
+    driver: tokio::sync::Mutex<Driver>,
 }
 
 /// A new instance, with its own terminals, for each opened provider.
@@ -73,17 +107,52 @@ pub struct Sandbox {
 }
 
 impl Sandbox {
+    /// Checks that every child view masks the portion of its host tree
+    /// hidden by the parent, even when the guest targets differ (TOOL-24).
+    pub fn validate_child(parent: &SnapshotProfile, child: &SnapshotProfile) -> Result<(), Fault> {
+        let mut hidden = Vec::new();
+        for settings in sandboxes(parent) {
+            hidden.extend(mounts::masks(&parent.mounts, &settings?.hidden)?);
+        }
+        if hidden.is_empty() || child.mounts.is_empty() {
+            return Ok(());
+        }
+        let exposed = config("A child mount exposes a path hidden by its parent.");
+        let mut required = Vec::new();
+        for mount in &child.mounts {
+            let source = Path::new(&mount.source).canonicalize().map_err(fault)?;
+            for path in &hidden {
+                if source.starts_with(path) {
+                    return Err(exposed);
+                }
+                if path.starts_with(&source) {
+                    required.push(path);
+                }
+            }
+        }
+        if required.is_empty() {
+            return Ok(());
+        }
+        let mut views = sandboxes(child).peekable();
+        if views.peek().is_none() {
+            return Err(exposed);
+        }
+        for settings in views {
+            let masks = mounts::masks(&child.mounts, &settings?.hidden)?;
+            if required
+                .iter()
+                .any(|path| !masks.iter().any(|mask| path.starts_with(mask)))
+            {
+                return Err(exposed);
+            }
+        }
+        Ok(())
+    }
+
     /// Only the operator's environment selects executables and policy. The
     /// profile must name the driver, even where the host has only one.
     pub fn new(entry: &ProviderEntry, work: &Path) -> Result<Self, Fault> {
-        let ProviderSource::BuiltIn { settings, .. } = &entry.source else {
-            return Err(config("Expected a built-in sandbox."));
-        };
-        let settings: Settings = serde_json::from_value(Value::Object(settings.clone()))
-            .map_err(|_| config("The sandbox settings must name runtime runsc."))?;
-        if settings.runtime != "runsc" || entry.trust != TrustKind::Mediator {
-            return Err(config("The sandbox must name runsc and be a mediator."));
-        }
+        let settings = Settings::parse(entry)?;
         Ok(Self {
             work: work.into(),
             settings,
@@ -117,8 +186,12 @@ impl Provider for Sandbox {
                     harness_records::EnforcementMode::Disabled
                         | harness_records::EnforcementMode::Observe
                 );
-            let driver = Driver::new(runtime, mounts, profile.enforcement, &self.work)?;
-            self.session.lock().unwrap().driver = Some(Arc::new(tokio::sync::Mutex::new(driver)));
+            let runtime = Arc::new(runtime);
+            let driver = Driver::new(runtime.clone(), mounts, profile.enforcement, &self.work)?;
+            self.session.lock().unwrap().opened = Some(Arc::new(Opened {
+                runtime,
+                driver: tokio::sync::Mutex::new(driver),
+            }));
             let network = !matches!(profile.network, NetworkPosture::None {});
             Ok(opening
                 .entry
@@ -131,15 +204,9 @@ impl Provider for Sandbox {
 
     fn health(&self) -> BoxFuture<'_, Health> {
         Box::pin(async move {
-            let driver = self.session.lock().unwrap().driver.clone();
-            let detail = match driver {
-                Some(driver) => driver
-                    .lock()
-                    .await
-                    .runtime
-                    .check()
-                    .err()
-                    .and_then(|error| error.detail),
+            let opened = self.session.lock().unwrap().opened.clone();
+            let detail = match opened {
+                Some(opened) => opened.runtime.check().err().and_then(|error| error.detail),
                 None => Some("The sandbox has not opened.".into()),
             };
             Health {
@@ -164,16 +231,16 @@ impl Provider for Sandbox {
     fn invoke<'a>(&'a self, call: Call<'a>) -> BoxFuture<'a, Result<ToolOutcome, Fault>> {
         Box::pin(async move {
             let flight = Flight::default();
-            let driver = {
+            let opened = {
                 let mut session = self.session.lock().unwrap();
-                let driver = session
-                    .driver
+                let opened = session
+                    .opened
                     .clone()
                     .ok_or_else(|| fault("The sandbox is closed."))?;
                 session
                     .calls
                     .insert(call.context.call.clone(), flight.clone());
-                driver
+                opened
             };
             let _cancel = StopOnDrop(flight.stop.clone());
             let context = call.context.clone();
@@ -184,9 +251,13 @@ impl Provider for Sandbox {
             let result = tokio::spawn(async move {
                 let id = context.call.clone();
                 let run = async {
-                    let mut driver = driver.lock().await;
+                    let mut driver = tokio::select! {
+                        biased;
+                        () = flight.stop.canceled() => return Err(fault("Sandbox call canceled.")),
+                        driver = opened.driver.lock() => driver,
+                    };
                     if flight.stop.is_canceled() {
-                        return Ok(None);
+                        return Err(fault("Sandbox call canceled."));
                     }
                     let Some(request) = Request::new(&tool, &input, &context, &driver.mounts)
                     else {
@@ -246,9 +317,12 @@ impl Provider for Sandbox {
             for flight in session.calls.values() {
                 flight.ended.canceled().await;
             }
-            if let Some(driver) = session.driver {
-                driver.lock().await.close().await;
+            if let Some(opened) = session.opened {
+                opened.driver.lock().await.close().await;
             }
         })
     }
 }
+
+#[cfg(test)]
+mod tests;

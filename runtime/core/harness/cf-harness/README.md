@@ -222,10 +222,17 @@ For example, this entry offers all five tools.
 }
 ```
 
-The profile supplies the mounts, working directory and network posture.
-`settings.hidden` can list absolute paths under the mounts. A hidden directory
-and the work root are omitted from the guest's directory listings. Their parents
-expose only the existing regular files and directories, with no creation of
+The profile supplies the mounts, working directory and network posture. Mount
+sources must be disjoint host directories. To give two subtrees different labels
+or write permissions, mount them separately and omit their common parent.
+
+`settings.hidden` lists absolute guest paths below mount roots. No component
+below the root may be a symbolic link. A child that mounts a directory
+containing a hidden path must hide that path or an ancestor under its own guest
+target. It cannot mount the hidden path or anything below it.
+
+The guest's directory listings omit hidden paths and the work root. Their
+parents expose only existing regular files and directories, with no creation of
 siblings there. Use a separate writable directory for new files.
 
 The harness uses the CFC fork of `runsc` and the kitchen-sink image. On Linux

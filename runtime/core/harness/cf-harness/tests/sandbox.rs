@@ -26,6 +26,61 @@ fn script(world: &World, body: &str) -> Command {
 }
 
 #[test]
+fn agent_39_children_preserve_hidden_host_paths_across_target_changes() {
+    let world = World::new(vec![], profile());
+    let mut parent = world.profile.clone();
+    parent.child_profiles.push("helper".into());
+    parent.loop_tools.push(harness_records::LoopTool::Delegate);
+    let harness_records::ProviderSource::BuiltIn { settings, .. } = &mut parent.providers[0].source
+    else {
+        unreachable!()
+    };
+    settings.insert("hidden".into(), json!(["/workspace/docs/private"]));
+    let root = Path::new(&parent.mounts[0].source);
+    fs::create_dir_all(root.join("docs/private/notes")).unwrap();
+    fs::create_dir(root.join("public")).unwrap();
+
+    let mut cases = vec![
+        ("", vec![], false),
+        ("", vec!["/work/docs/private/notes"], false),
+        ("docs", vec!["/work/other"], false),
+        ("docs/private/notes", vec![], false),
+        ("docs", vec!["/work/private"], true),
+        ("", vec!["/work/docs"], true),
+        ("public", vec![], true),
+    ];
+    if root.join("docs/PRIVATE").is_dir() {
+        cases.push(("docs/PRIVATE", vec![], false));
+    }
+    for (source, masks, allowed) in cases {
+        let mut child = world.profile.clone();
+        child.mounts[0].source = root.join(source).display().to_string();
+        child.mounts[0].target = "/work".into();
+        child.working_directory = "/work".into();
+        let harness_records::ProviderSource::BuiltIn { settings, .. } =
+            &mut child.providers[0].source
+        else {
+            unreachable!()
+        };
+        settings.insert("hidden".into(), json!(masks));
+        world.write_named(&[("main", &parent), ("helper", &child)]);
+        let mut serving = world.serve();
+        let result = serving.client.open(None);
+        assert!(serving.end().success());
+        if allowed {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err();
+            assert_eq!(error.class.as_str(), "configuration");
+            assert_eq!(
+                error.field.as_deref(),
+                Some("child_profiles.helper.providers")
+            );
+        }
+    }
+}
+
+#[test]
 fn t_run_15_reports_sandbox_tools_separately_in_both_profiles() {
     let world = World::new(vec![], profile());
     let mut parent = world.profile.clone();

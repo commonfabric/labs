@@ -6,6 +6,7 @@ use std::{
     fs::{self, File},
     path::{Path, PathBuf},
     process::{Output as Status, Stdio},
+    sync::Arc,
     time::Duration,
 };
 
@@ -35,7 +36,7 @@ struct Terminal {
 }
 
 pub(super) struct Driver {
-    pub runtime: Runtime,
+    runtime: Arc<Runtime>,
     pub mounts: Mounts,
     mode: EnforcementMode,
     scratch: TempDir,
@@ -45,7 +46,7 @@ pub(super) struct Driver {
 
 impl Driver {
     pub fn new(
-        runtime: Runtime,
+        runtime: Arc<Runtime>,
         mounts: Mounts,
         mode: EnforcementMode,
         work: &Path,

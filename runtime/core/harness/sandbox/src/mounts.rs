@@ -19,7 +19,7 @@ use super::{config, fault};
 pub(super) struct Mounts {
     pub cwd: String,
     pub entries: Vec<Mount>,
-    hidden: Vec<PathBuf>,
+    hidden: Vec<String>,
     work: PathBuf,
 }
 
@@ -27,9 +27,62 @@ fn clean(path: &Path) -> bool {
     path.is_absolute() && !path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-/// Identity on the volume covers every spelling the file system accepts.
-fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
-    a.dev() == b.dev() && a.ino() == b.ino()
+/// Rejects shared host subtrees before either the shell or a file tool
+/// can see them. Directory identities also cover case-insensitive volumes.
+fn disjoint(entries: &[Mount]) -> Result<(), Fault> {
+    if entries.len() < 2 {
+        return Ok(());
+    }
+    let mut roots = BTreeSet::new();
+    let identity = |path: &Path| {
+        fs::metadata(path)
+            .map(|m| (m.dev(), m.ino()))
+            .map_err(fault)
+    };
+    for mount in entries {
+        if !roots.insert(identity(Path::new(&mount.source))?) {
+            return Err(config("Sandbox mount sources overlap."));
+        }
+    }
+    for mount in entries {
+        for ancestor in Path::new(&mount.source).ancestors().skip(1) {
+            if roots.contains(&identity(ancestor)?) {
+                return Err(config("Sandbox mount sources overlap."));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Maps guest masks to the host paths they protect. An absent suffix can
+/// appear between calls, so every bind checks the components again.
+pub(super) fn masks(entries: &[Mount], hidden: &[String]) -> Result<Vec<PathBuf>, Fault> {
+    let mut masked = Vec::new();
+    for name in hidden {
+        let (mount, rest) = locate(entries, Path::new(name))
+            .ok_or_else(|| config("A mask must be inside a mount."))?;
+        if rest == Path::new("") {
+            return Err(config("A mask covers a mount."));
+        }
+        let mut path = Path::new(&mount.source).canonicalize().map_err(fault)?;
+        let mut components = rest.components();
+        while let Some(component) = components.next() {
+            path.push(component);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_symlink() => {
+                    return Err(config("A mask names a symbolic link."));
+                }
+                Ok(_) => path = path.canonicalize().map_err(fault)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    path.push(components.as_path());
+                    break;
+                }
+                Err(error) => return Err(fault(error)),
+            }
+        }
+        masked.push(path);
+    }
+    Ok(masked)
 }
 
 impl Mounts {
@@ -69,23 +122,16 @@ impl Mounts {
                 .ok_or_else(|| config("Invalid mount source."))?
                 .into();
         }
+        disjoint(&entries)?;
         entries.sort_by_key(|m| Path::new(&m.target).components().count());
-        let mut masked = vec![work.clone()];
-        for name in hidden {
-            let path = Path::new(name);
-            let (mount, rest) =
-                locate(&entries, path).ok_or_else(|| config("A mask must be inside a mount."))?;
-            if rest == Path::new("") {
-                return Err(config("A mask covers a mount."));
-            }
-            masked.push(Path::new(&mount.source).join(rest));
-        }
+        let masked = masks(&entries, hidden)?;
         let cwd = profile.working_directory.clone();
         let (mount, rest) = locate(&entries, Path::new(&cwd))
             .ok_or_else(|| config("The working directory must be inside a mount."))?;
         let host = Path::new(&mount.source).join(rest);
         if !host.is_dir()
             || host.canonicalize().map_err(fault)? != host
+            || host.starts_with(&work)
             || masked.iter().any(|p| host.starts_with(p))
         {
             return Err(config("The working directory is unavailable."));
@@ -93,7 +139,7 @@ impl Mounts {
         let mounts = Self {
             cwd,
             entries,
-            hidden: masked,
+            hidden: hidden.to_vec(),
             work,
         };
         mounts.binds()?;
@@ -117,26 +163,11 @@ impl Mounts {
     /// through which it can ask the host for another spelling of the name.
     pub fn binds(&self) -> Result<Vec<Value>, Fault> {
         let mut binds = vec![];
-        let mut hidden = Vec::new();
-        for path in &self.hidden {
-            match path.canonicalize() {
-                Ok(real) => {
-                    if real != *path
-                        && !same(
-                            &fs::symlink_metadata(path).map_err(fault)?,
-                            &fs::metadata(&real).map_err(fault)?,
-                        )
-                    {
-                        return Err(config("A mask names a symbolic link."));
-                    }
-                    hidden.push(real);
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound && path != &self.work => {
-                    hidden.push(path.clone())
-                }
-                Err(error) => return Err(fault(error)),
-            }
+        let mut hidden = masks(&self.entries, &self.hidden)?;
+        if self.work.canonicalize().map_err(fault)? != self.work {
+            return Err(fault("The work root changed."));
         }
+        hidden.push(self.work.clone());
         for m in &self.entries {
             let source = Path::new(&m.source);
             if source.canonicalize().map_err(fault)? != source
@@ -164,8 +195,8 @@ fn locate<'a, 'b>(entries: &'a [Mount], path: &'b Path) -> Option<(&'a Mount, &'
     }
     entries
         .iter()
-        .rev()
-        .find_map(|m| path.strip_prefix(&m.target).ok().map(|rest| (m, rest)))
+        .filter_map(|m| path.strip_prefix(&m.target).ok().map(|rest| (m, rest)))
+        .max_by_key(|(m, _)| Path::new(&m.target).components().count())
 }
 
 fn project(
@@ -179,7 +210,7 @@ fn project(
         binds.push(json!({"destination":target,"source":source,"type":"bind","options":["rbind",if writable {"rw"} else {"ro"}]}));
         return Ok(());
     }
-    binds.push(json!({"destination":target,"source":"tmpfs","type":"tmpfs","options":["ro","nosuid","nodev","noexec","mode=755","size=4k"]}));
+    binds.push(json!({"destination":target,"source":"tmpfs","type":"tmpfs","options":["ro","nosuid","nodev","noexec","mode=755","size=1m"]}));
     for entry in fs::read_dir(source).map_err(fault)? {
         let entry = entry.map_err(fault)?;
         let path = entry.path();

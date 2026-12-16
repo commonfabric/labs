@@ -309,8 +309,13 @@ pub fn command(path: &Path, place: &Place, name: &str) -> Command {
     } else {
         // Tier one checks descriptors and refusals. A call that reaches
         // the driver must fail, even on a machine with runsc installed.
+        let stub = if Path::new("/usr/bin/false").is_file() {
+            "/usr/bin/false"
+        } else {
+            "/bin/false"
+        };
         command
-            .env("CF_HARNESS_RUNSC_BINARY", "/usr/bin/false")
+            .env("CF_HARNESS_RUNSC_BINARY", stub)
             .env("CF_HARNESS_SANDBOX_ROOTFS", &place.exports)
             .env(
                 "CF_HARNESS_RUNSC_CFC_POLICY",

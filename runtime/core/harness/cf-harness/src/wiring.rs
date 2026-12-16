@@ -11,7 +11,7 @@ use harness_external_tools::ExternalTools;
 use harness_loop::{BoxFuture, Clock, Destinations, Fault, Profiles, Provider, Providers};
 use harness_records::{
     Boundary, Class, Destination, Label, Profile, ProfileName, ProviderEntry, ProviderSource,
-    Timestamp,
+    SnapshotProfile, Timestamp,
 };
 
 use crate::configuration::DestinationLabels;
@@ -48,6 +48,14 @@ impl Providers for ConfiguredProviders {
             harness_sandbox::Sandbox::new(entry, &self.0)?;
         }
         Ok(())
+    }
+
+    fn validate_child(
+        &self,
+        parent: &SnapshotProfile,
+        child: &SnapshotProfile,
+    ) -> Result<(), Fault> {
+        harness_sandbox::Sandbox::validate_child(parent, child)
     }
 
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {

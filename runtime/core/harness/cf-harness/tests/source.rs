@@ -32,6 +32,7 @@ fn t_agent_1_no_crate_and_no_schema_of_the_harness_names_a_product() {
         "loop/src",
         "model/src",
         "external-tools/src",
+        "sandbox/src",
         "cf-harness/src",
     ] {
         files(&harness.join(directory), &mut found);
