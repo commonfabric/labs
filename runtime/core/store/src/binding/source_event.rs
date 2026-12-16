@@ -72,7 +72,7 @@ impl<'a> SourceInstall<'a> {
                 .map(|(path, bytes)| {
                     Ok((
                         path.clone(),
-                        String::from_utf8(bytes.clone())
+                        commonfabric_core_ir::bundle::source_text(path, bytes)
                             .map_err(|_| Error::Format("Invalid source text"))?,
                     ))
                 })
@@ -158,8 +158,8 @@ impl Sequencer<'_> {
             modules: bundle
                 .modules
                 .into_iter()
-                .map(|(path, text)| (path, text.into_bytes()))
-                .collect(),
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()?,
             lock: bundle.lock.ok_or_else(invalid)?,
         };
         let source = files.record(saved.compiler_version)?;

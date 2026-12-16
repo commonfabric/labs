@@ -1,5 +1,6 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
+import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import type { Review, SignedGesture } from "../trusted/review.ts";
@@ -77,7 +78,7 @@ export interface RowClientHostOptions {
   readonly entryCounter: EntryCounter;
   readonly clock?: Clock;
   readonly scheduler?: FrameScheduler;
-  readonly renderer?: Omit<RendererOptions, "onEvent" | "onReview">;
+  readonly renderer?: Omit<RendererOptions, "onEvent" | "onReview" | "onGuest">;
   readonly confirmReview?: (review: Review) => Promise<SignedGesture>;
   /** Reports the number of changes applied at the end of a frame. */
   readonly onTick?: (changes: number) => void;
@@ -178,6 +179,10 @@ function copyWindow(window: ViewWindow): ViewWindow {
 export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
+  readonly #guestCalls = new Map<
+    string,
+    (reply: Awaited<ReturnType<SubmitGuest>>) => void
+  >();
   readonly #clock: Clock;
   readonly #scheduler: FrameScheduler;
   readonly #pending = new PendingEvents();
@@ -244,6 +249,34 @@ export class RowClientHost {
       ...options.renderer,
       onReview: (target) => this.#review(target),
       onEvent: (event) => this.submit(event),
+      onGuest: (event, signal) =>
+        new Promise((resolve) => {
+          const close = () => resolve({ kind: "fault" });
+          if (signal.aborted || this.#closing) return close();
+          let id: string | undefined;
+          const finish = (reply: Awaited<ReturnType<SubmitGuest>>) => {
+            if (id) this.#guestCalls.delete(id);
+            signal.removeEventListener("abort", abort);
+            resolve(reply);
+          };
+          const abort = () => finish({ kind: "fault" });
+          signal.addEventListener("abort", abort, { once: true });
+          this.#submit(event, undefined, (result) => {
+            if (signal.aborted) return;
+            if (result?.event) {
+              id = result.event.clientEventId;
+              this.#guestCalls.set(id, finish);
+            } else if (
+              !result || result.changes.some((c) => c.kind === "Refused")
+            ) {
+              finish({
+                kind: "refused",
+                class: "policy",
+                reason: "Guest call refused",
+              });
+            } else finish({ kind: "committed" });
+          }, signal);
+        }),
     });
     this.#removeTransportListener = options.transport.listen({
       connected: (connected) => this.#connectionChanged(connected),
@@ -443,14 +476,25 @@ export class RowClientHost {
 
   /** Enters the core once for a gesture and applies its result on return. */
   submit(event: RenderEvent, evidence?: Bytes): void {
+    this.#submit(event, evidence);
+  }
+
+  #submit(
+    event: RenderEvent,
+    evidence?: Bytes,
+    submitted?: (result?: ReturnType<HostCoreCodec["decodeSubmit"]>) => void,
+    signal?: AbortSignal,
+  ): void {
     if (this.#closing) return;
     this.#enqueue(() => {
       const { core, codec } = this.#options;
+      if (signal?.aborted) return;
       let bytes: Bytes;
       try {
         bytes = codec.encodeGesture(event);
       } catch (error) {
         if (!(error instanceof RangeError)) throw error;
+        submitted?.();
         this.#apply({
           changes: [{
             kind: "Refused",
@@ -464,12 +508,13 @@ export class RowClientHost {
       return this.#enter("submit", () => core.submit(bytes, now), (payload) => {
         const result = codec.decodeSubmit(payload);
         if (result.event) {
-          if (!this.#subscriptions.has(result.subId)) return;
+          if (!this.#subscriptions.has(result.subId)) return submitted?.();
           this.#pending.add(
             result.subId,
             evidence ? { ...result.event, evidence } : result.event,
           );
         }
+        submitted?.(result);
         trackEditReply(event, result.changes);
         this.#apply(result);
         this.#flushEvents();
@@ -954,7 +999,7 @@ export class RowClientHost {
         ...codec.decodeDelivery(
           payload,
           ordinal,
-          (id) => this.#pending.cancel(id),
+          (id) => this.#cancel(id),
         ),
       ];
       this.#applied = ordinal;
@@ -1138,6 +1183,20 @@ export class RowClientHost {
         );
         this.#reloadPlans(reloads);
         for (const reply of message.outcomes) {
+          const finish = this.#guestCalls.get(reply.clientEventId);
+          if (finish && reply.kind !== "busy") {
+            finish(
+              reply.kind === "committed"
+                ? { kind: "committed" }
+                : reply.kind === "refused" || reply.kind === "rejected"
+                ? {
+                  kind: "refused",
+                  class: reply.reason.class,
+                  reason: "Guest call refused",
+                }
+                : { kind: "fault" },
+            );
+          }
           for (const editor of this.#editors) editor.settle(reply);
           this.#options.onOutcome?.(reply);
         }
@@ -1169,6 +1228,7 @@ export class RowClientHost {
 
   /** Helper for completing recovery, which releases a view from the fences. */
   #finishBaseline(sub: Subscription): void {
+    this.#options.renderer?.guests?.resume();
     const subId = sub.view.subId;
     for (const [space, waiting] of this.#reloadingSpaces) {
       if (waiting.delete(subId) && waiting.size === 0) {
@@ -1444,11 +1504,18 @@ export class RowClientHost {
     }
     for (const change of batch.changes) {
       if (change.kind === "Refused" && typeof change.event === "string") {
-        this.#pending.cancel(change.event);
+        this.#cancel(change.event);
       }
     }
     const issues = this.#renderer.apply(batch.changes);
     if (issues.length) this.#options.onRenderIssues?.(issues);
+  }
+
+  #cancel(id: string): void {
+    this.#pending.cancel(id);
+    if (!this.#deliveringOutcomes.some((reply) => reply.clientEventId === id)) {
+      this.#guestCalls.get(id)?.({ kind: "fault" });
+    }
   }
 
   #enter(

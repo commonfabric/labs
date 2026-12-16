@@ -398,6 +398,26 @@ impl<'a> Checker<'a, '_> {
 
     fn author(&mut self, n: &str, ts: &[Ty], args: &Args<'a>, s: Span) -> Result<Ty> {
         Ok(match (n, ts, args) {
+            ("guest", [contract], [files]) => {
+                let declaration = crate::frontend::GuestDeclaration::parse(&self.file, files)?;
+                let sections = contract
+                    .fields()
+                    .ok_or_else(|| self.error(s, "expected a guest contract"))?;
+                for (name, section) in sections {
+                    if !matches!(
+                        name.as_str(),
+                        "inputs" | "presence" | "verbs" | "self" | "participants"
+                    ) || section.ty.fields().is_none()
+                    {
+                        return Err(self.error(s, "invalid guest contract section"));
+                    }
+                }
+                let declaration = Rc::new(declaration);
+                self.facts
+                    .declarations
+                    .insert((self.file.clone(), s.start), declaration.clone());
+                T::Guest(declaration, contract.clone().into())
+            }
             ("handler", [event, state], [cb]) => {
                 self.stored(event, s, "event")?;
                 let context = self.named(Origin::Author("HandlerContext".into()), &[], s)?;

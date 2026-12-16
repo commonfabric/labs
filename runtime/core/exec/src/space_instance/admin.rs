@@ -1015,7 +1015,8 @@ impl SpaceInstance {
                     .map(|(path, text)| {
                         Ok((
                             path.clone(),
-                            String::from_utf8(text.clone()).map_err(|_| ReasonClass::Invalid)?,
+                            commonfabric_core_ir::bundle::source_text(path, text)
+                                .map_err(|_| ReasonClass::Invalid)?,
                         ))
                     })
                     .collect::<Result<_>>()?,

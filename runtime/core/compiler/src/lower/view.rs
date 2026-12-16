@@ -2,6 +2,7 @@
 //! The template and event bindings refer only to fields of that projection.
 use super::*;
 mod application;
+mod guest;
 mod list;
 mod selection;
 mod style;
@@ -299,7 +300,13 @@ impl<'a> Lower<'a, '_> {
     }
 
     /// A direct event binding uses the same local write path as a handler.
-    fn presence_event(&mut self, f: &Frame, name: &str, span: Span) -> Result<EventBinding> {
+    fn presence_event(
+        &mut self,
+        f: &Frame,
+        name: &str,
+        span: Span,
+        clear: bool,
+    ) -> Result<EventBinding> {
         let slot = &self.state[name];
         let input = slot
             .writable
@@ -312,12 +319,14 @@ impl<'a> Lower<'a, '_> {
             .find(|(_, id)| **id == slot.relation.0)
             .ok_or_else(|| f.fail("unknown presence relation"))?
             .0;
-        let handler = HandlerId(self.lock.handlers.active[&format!("presence:{path}.{name}")]);
+        let prefix = if clear { "clear-presence" } else { "presence" };
+        let handler = HandlerId(self.lock.handlers.active[&format!("{prefix}:{path}.{name}")]);
         let ty = self.plan.relations[&slot.relation].fields[&slot.field.unwrap()]
             .ty
             .ty;
         let record = matches!(self.plan.types[ty.0 as usize], TypeDef::Record { .. });
         let fields: Map<_, _> = match &self.plan.types[ty.0 as usize] {
+            _ if clear => Map::new(),
             TypeDef::Record { fields } => fields
                 .iter()
                 // Native events supply scalars. An optional row reference
@@ -362,7 +371,9 @@ impl<'a> Lower<'a, '_> {
                     inner.push(argument, Operation::RowGet { row: row.id, field }, trace),
                 );
             }
-            let value = if record {
+            let value = if clear {
+                inner.push(self.optional(ty), Operation::OptionalNone, Trace::new())
+            } else if record {
                 self.event_record(&mut inner, ty, values)
             } else {
                 values.remove(&FieldId(0)).unwrap()
@@ -431,7 +442,7 @@ impl<'a> Lower<'a, '_> {
                 && let Some(slot) = self.state.get(&name)
                 && self.plan.relations[&slot.relation].presence()
             {
-                return self.presence_event(f, &name, callee.span());
+                return self.presence_event(f, &name, callee.span(), false);
             }
             if let Some(Binding::Field(name)) = self.binding(f, callee)
                 && let Some(slot) = self.state.get(&name)
@@ -616,31 +627,32 @@ impl<'a> Lower<'a, '_> {
 
     // A button can precede the holes its handler updates in the same template.
     fn prediction_holes(&self, node: &mut TemplateNode, affected: &Map<InputId, Set<HoleId>>) {
-        let children = match node {
+        let (events, children): (_, &mut [TemplateNode]) = match node {
             TemplateNode::Element {
                 events, children, ..
             }
             | TemplateNode::Component {
                 events, children, ..
-            } => {
-                for event in events.values_mut() {
-                    let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
-                        (&event.target, &mut event.prediction)
-                    else {
-                        continue;
-                    };
-                    let h = &self.plan.handlers[handler];
-                    for param in h.effects.writes_through_parameters.keys() {
-                        if let Some(ids) = affected.get(&h.state[param]) {
-                            holes.extend(ids);
-                        }
-                    }
-                }
-                children
-            }
-            TemplateNode::Fragment { children } => children,
+            } => (Some(events), children),
+            TemplateNode::Guest { events, .. } => (Some(events), &mut []),
+            TemplateNode::Fragment { children } => (None, children),
             _ => return,
         };
+        if let Some(events) = events {
+            for event in events.values_mut() {
+                let (EventBindingTarget::Handler { handler }, Prediction::Predict { holes }) =
+                    (&event.target, &mut event.prediction)
+                else {
+                    continue;
+                };
+                let h = &self.plan.handlers[handler];
+                for param in h.effects.writes_through_parameters.keys() {
+                    if let Some(ids) = affected.get(&h.state[param]) {
+                        holes.extend(ids);
+                    }
+                }
+            }
+        }
         for child in children {
             self.prediction_holes(child, affected);
         }
@@ -1101,6 +1113,21 @@ impl<'a> Lower<'a, '_> {
         x: &'a JSXElement<'a>,
     ) -> Result<TemplateNode> {
         let open = &x.opening_element;
+        if let Some((declaration, contract)) = self
+            .graph
+            .facts
+            .guests
+            .get(&(f.file.clone(), open.span.start))
+            .cloned()
+        {
+            return self.guest(
+                f,
+                p,
+                x,
+                declaration.frame(&self.graph.request.modules)?,
+                &contract,
+            );
+        }
         if let Some(symbol) = self.graph.sources[f.file.as_str()]
             .refs
             .get(&open.name.span().start)
@@ -1636,6 +1663,7 @@ impl<'a> Lower<'a, '_> {
         }
         // A role read implicitly uses the viewer. Compaction removes unused parameters.
         if body.params.items.len() > 1
+            || !self.graph.facts.guests.is_empty()
             || self.graph.facts.calls.values().any(
                 |(_, t, _)| matches!(t, Ty::Author(name) if name == "myRole" || name == "members"),
             )
@@ -2311,6 +2339,11 @@ impl<'a> Lower<'a, '_> {
             );
             if template.is_some() {
                 let def = &self.plan.queries[&query];
+                // A room projection belongs only to the live view. It cannot
+                // also be exported as a durable query.
+                if !def.presence_fields(&self.plan).is_empty() {
+                    continue;
+                }
                 self.plan.interface.queries.insert(
                     ExportQueryId(view.0),
                     ExportQuery {

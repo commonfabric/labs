@@ -348,6 +348,10 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                     }
                     nodes.extend(children);
                 }
+                TemplateNode::Guest { frame, events } => {
+                    pending.extend(frame.bindings.iter().map(|b| b.ty));
+                    pending.extend(events.values().map(|e| e.argument_row_type));
+                }
                 TemplateNode::Fragment { children } => nodes.extend(children),
                 TemplateNode::Text { .. }
                 | TemplateNode::Hole { .. }

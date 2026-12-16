@@ -1556,6 +1556,38 @@ export const policyClause = record({
 /** Policy clause. */
 export type PolicyClause = Value<typeof policyClause>;
 
+/** Bridge field names and verified wire types in projection order. */
+type GuestShape = { name: string; kind: string; fields: readonly GuestShape[] };
+
+const guestShape: Codec<GuestShape> = record({
+  name: text,
+  kind: text,
+  fields: list(lazy<GuestShape>(() => guestShape)),
+});
+const guestFile = record({
+  specifier: text,
+  path: text,
+  hash: digest,
+  size: u32,
+  mediaType: text,
+});
+const guestFrame = record({
+  version: u32,
+  document: guestFile,
+  script: guestFile,
+  assets: list(guestFile),
+  grants: list(text),
+  bindings: list(
+    record({
+      kind: text,
+      name: text,
+      hole: option(u32),
+      ty: u32,
+      shape: guestShape,
+    }),
+  ),
+});
+
 const templateDef = record({
   view: u32,
   root: lazy<TemplateNode>(() => templateNode),
@@ -1603,6 +1635,11 @@ export type TemplateNode =
     readonly children: readonly TemplateNode[];
   }
   | {
+    readonly variant: "Guest";
+    readonly frame: Value<typeof guestFrame>;
+    readonly events: ReadonlyMap<string, EventBinding>;
+  }
+  | {
     readonly variant: "MemberView";
     readonly member: HoleId;
     readonly interface: InterfaceId;
@@ -1631,6 +1668,7 @@ const templateNode: Codec<TemplateNode> = tagged({
     events: map(text, eventBinding),
     children: list(lazy<TemplateNode>(() => templateNode)),
   }],
+  Guest: [9, { frame: guestFrame, events: map(text, eventBinding) }],
   MemberView: [8, { member: u32, interface: u32, view: u32 }],
 });
 

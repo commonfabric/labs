@@ -127,7 +127,9 @@ impl Demand {
                     TemplateNode::MemberView { interface, .. } => {
                         member_interfaces.insert(*interface);
                     }
-                    TemplateNode::Text { .. } | TemplateNode::Hole { .. } => {}
+                    TemplateNode::Guest { .. }
+                    | TemplateNode::Text { .. }
+                    | TemplateNode::Hole { .. } => {}
                 }
             }
         }

@@ -59,6 +59,48 @@ pub fn valid_path(path: &str) -> bool {
         && path.split('/').all(|p| !matches!(p, "" | "." | ".."))
 }
 
+/// Keeps binary assets in the compiler's string map. Only non-module files
+/// use this reversible escape. Wire frames and the store carry the raw bytes.
+pub fn source_text(path: &str, bytes: &[u8]) -> Result<String> {
+    let text = str::from_utf8(bytes);
+    if path.ends_with(".ts") || path.ends_with(".tsx") {
+        return text
+            .map(str::to_owned)
+            .map_err(|_| BundleError::InvalidText);
+    }
+    if let Ok(s) = text
+        && !s.starts_with('\0')
+    {
+        return Ok(s.to_owned());
+    }
+    Ok(std::iter::once('\0')
+        .chain(bytes.iter().copied().map(char::from))
+        .collect())
+}
+
+/// Recovers the exact bytes used to compute a file's digest.
+pub fn source_bytes(path: &str, text: &str) -> Result<Vec<u8>> {
+    if !path.ends_with(".ts")
+        && !path.ends_with(".tsx")
+        && let Some(payload) = text.strip_prefix('\0')
+    {
+        let bytes = payload
+            .chars()
+            .map(|c| u8::try_from(c).map_err(|_| BundleError::InvalidText))
+            .collect::<Result<Vec<_>>>()?;
+        if str::from_utf8(&bytes).is_ok_and(|s| !s.starts_with('\0')) {
+            return Err(BundleError::InvalidEncoding);
+        }
+        return Ok(bytes);
+    }
+    Ok(text.as_bytes().to_vec())
+}
+
+pub fn file_bytes((path, text): (String, String)) -> Result<(String, Vec<u8>)> {
+    let bytes = source_bytes(&path, &text)?;
+    Ok((path, bytes))
+}
+
 /// The content addresses shared by every plan from the same compile.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SourceManifest {
@@ -90,6 +132,18 @@ fn check_paths<T>(entry: &str, modules: &BTreeMap<String, T>) -> Result<()> {
 }
 
 impl SourceManifest {
+    pub fn from_sources(
+        entry: &str,
+        sources: &BTreeMap<String, String>,
+        lock: Option<&[u8]>,
+    ) -> Result<Self> {
+        let files = sources
+            .iter()
+            .map(|(k, v)| Ok((k.clone(), source_bytes(k, v)?)))
+            .collect::<Result<BTreeMap<_, _>>>()?;
+        Self::from_files(entry, &files, lock)
+    }
+
     /// Hashes borrowed UTF-8 sources and an optional binary lock byte for byte.
     pub fn from_files(
         entry: &str,
@@ -100,7 +154,9 @@ impl SourceManifest {
         let mut hashes = BTreeMap::new();
         for (path, source) in modules {
             let bytes = source.as_ref();
-            str::from_utf8(bytes).map_err(|_| BundleError::InvalidText)?;
+            if path == entry || path.ends_with(".ts") || path.ends_with(".tsx") {
+                str::from_utf8(bytes).map_err(|_| BundleError::InvalidText)?;
+            }
             hashes.insert(path.clone(), content_hash(bytes));
         }
         Ok(Self {
@@ -158,7 +214,7 @@ impl SourceManifest {
 impl SourceBundle {
     /// Derives the manifest from the unmodified module and lock bytes.
     pub fn manifest(&self) -> Result<SourceManifest> {
-        SourceManifest::from_files(&self.entry, &self.modules, self.lock.as_deref())
+        SourceManifest::from_sources(&self.entry, &self.modules, self.lock.as_deref())
     }
 
     /// Computes the same identity as a store holding the files separately.
@@ -170,8 +226,8 @@ impl SourceBundle {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut bytes = MAGIC.to_vec();
         bytes.extend_from_slice(&self.manifest()?.encode()?);
-        for source in self.modules.values() {
-            write_payload(&mut bytes, source.as_bytes())?;
+        for (path, source) in &self.modules {
+            write_payload(&mut bytes, &source_bytes(path, source)?)?;
         }
         if let Some(lock) = &self.lock {
             write_payload(&mut bytes, lock)?;
@@ -193,9 +249,12 @@ impl SourceBundle {
         let manifest = reader.manifest()?;
         let mut modules = BTreeMap::new();
         for (path, hash) in manifest.modules {
-            let text =
-                str::from_utf8(reader.payload(hash)?).map_err(|_| BundleError::InvalidText)?;
-            modules.insert(path, text.to_owned());
+            let bytes = reader.payload(hash)?;
+            if path == manifest.entry {
+                str::from_utf8(bytes).map_err(|_| BundleError::InvalidText)?;
+            }
+            let text = source_text(&path, bytes)?;
+            modules.insert(path, text);
         }
         let lock = manifest
             .lock_hash
@@ -449,13 +508,23 @@ mod tests {
             Err(BundleError::InvalidText)
         );
 
-        // Even a source with the correct digest must be text.
+        let mut mixed = bundle();
+        mixed.modules.insert(
+            "assets/icon.png".into(),
+            source_text("assets/icon.png", &[0xff, 0]).unwrap(),
+        );
+        assert_eq!(
+            SourceBundle::decode(&mixed.encode().unwrap()).unwrap(),
+            mixed
+        );
+
+        // Even an entry with the correct digest must be text.
         let mut manifest = bundle().manifest().unwrap();
-        manifest.modules.insert("a".into(), content_hash(&[0xff]));
+        manifest.modules.insert("b".into(), content_hash(&[0xff]));
         let bad = [
             MAGIC,
             &manifest.encode().unwrap(),
-            b"\x01\xff\x01B\x01\xff\x00",
+            b"\x02\r\n\x01\xff\x01\xff\x00",
         ]
         .concat();
         assert_eq!(SourceBundle::decode(&bad), Err(BundleError::InvalidText));

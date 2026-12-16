@@ -3,6 +3,7 @@
 import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
+import type { GuestContract, GuestGrant, Profile } from "../guest/contract.ts";
 import {
   checkPlainEvalIntegrity,
   readPlainMembers,
@@ -54,6 +55,36 @@ export type PerSession<T extends NonNullValue> = Scope<T, "session">;
 
 /** A session's ephemeral publication, cleared by assigning `undefined`. */
 export type Presence<T extends NonNullValue> = Scope<T, "presence"> | undefined;
+
+/** Required component attributes for a guest declaration (LANG-134). */
+type GuestProps<C extends GuestContract> =
+  & C["inputs"]
+  & {
+    [K in keyof C["verbs"] as K extends string ? `on${Capitalize<K>}` : never]:
+      | ((event: C["verbs"][K]) => void)
+      | C["verbs"][K];
+  }
+  & {
+    [K in keyof C["presence"]]: Presence<C["presence"][K] & NonNullValue>;
+  }
+  & {
+    [K in keyof C as K extends "self" | "participants" ? K : never]:
+      | true
+      | (K extends "self" ? Profile & C[K] : readonly (Profile & C[K])[]);
+  }
+  & {
+    title?: string;
+    "aria-label"?: string;
+    "aria-describedby"?: string;
+  };
+
+/** Declares a sandboxed component from files relative to this module. */
+export declare function guest<C extends GuestContract>(files: {
+  document: string;
+  script: string;
+  assets?: string;
+  grants?: readonly GuestGrant[];
+}): (props: GuestProps<C>) => JSXElement;
 
 /** All current entries of this field, including the viewer's own tab. */
 export function present<T extends NonNullValue>(field: Presence<T>): readonly {

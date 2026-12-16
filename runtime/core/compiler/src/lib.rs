@@ -33,6 +33,7 @@ pub mod table {
     pub fn language() -> Table {
         let mut table = super::vocabulary::language();
         for (name, kind, arities) in [
+            ("guest", "function", &[1][..]),
             ("Presence", "type", &[1][..]),
             ("Profile", "interface", &[0][..]),
             ("present", "function", &[1][..]),
@@ -54,7 +55,7 @@ mod types;
 pub use bundle::{SourceBundle, WireError};
 pub use frontend::{
     Analysis, AuthoringReference, ExchangeAnalysis, ModuleAnalysis, PolicyManifest,
-    PolicyReference, collect_modules, collect_test_modules,
+    PolicyReference, collect_guest_files, collect_modules, collect_test_modules,
 };
 pub use isolated::{SubprocessCompiler, compile_isolated};
 pub use limits::{Limits, MAX_MODULE_BYTES};

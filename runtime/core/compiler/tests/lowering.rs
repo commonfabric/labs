@@ -4815,3 +4815,188 @@ fn windowed_record_with_optional_blob_preserves_export_field_type() {
     ));
     commonfabric_core_verify::verify_plan(&plan).unwrap();
 }
+
+const GUEST: &str = r#"
+import { guest,handler,pattern,UI,type Default } from "@commonfabric/pattern-language";
+import type { Contract } from "./contract.ts";
+interface State { count:Default<number,0> }
+const Board=guest<Contract>({document:"./index.html",script:"./guest.js",assets:"./assets",grants:["gamepad"]});
+const increment=handler<{by:number},State>((e,s)=>{s.count=s.count+e.by;});
+export default pattern<State,{}>((s)=>({[UI]:<Board count={s.count} onIncrement={increment(s)} self title="Board"/>}));
+"#;
+
+fn guest_request() -> CompileRequest {
+    let mut req = request(GUEST);
+    req.modules.extend([
+        ("contract.ts".into(),"export interface Contract { inputs:{count:number};verbs:{increment:{by:number}};self:{} }".into()),
+        ("index.html".into(),"<main></main>".into()),
+        ("guest.js".into(),"// guest".into()),
+        ("assets/a.png".into(),commonfabric_core_ir::bundle::source_text("assets/a.png",&[255,0,1]).unwrap()),
+    ]);
+    req
+}
+
+#[test]
+fn guest_contract_and_files_are_verified() {
+    use commonfabric_core_ir::plan::TemplateNode;
+    let mut req = guest_request();
+    let (artifact, plan) = accepted(&req);
+    let TemplateNode::Guest { frame, .. } = &plan.templates.values().next().unwrap().root else {
+        panic!()
+    };
+    assert_eq!(
+        frame.assets[0].hash,
+        commonfabric_core_ir::bundle::content_hash(&[255, 0, 1])
+    );
+    assert_eq!(frame.bindings.len(), 4);
+    for case in 0..5 {
+        let mut bad = plan.clone();
+        let TemplateNode::Guest { frame, events } =
+            &mut bad.templates.values_mut().next().unwrap().root
+        else {
+            panic!()
+        };
+        match case {
+            0 => frame.document = frame.script.clone(),
+            1 => frame.script.hash = [0; 32],
+            2 => frame.grants.push("fullscreen".into()),
+            3 => frame.bindings[0].shape.kind = "string".into(),
+            _ => events.clear(),
+        }
+        assert!(verify_plan(&bad).is_err());
+    }
+    req.modules.insert("assets/a.png".into(), "other".into());
+    assert_ne!(accepted(&req).0.plan_hash, artifact.plan_hash);
+}
+
+#[test]
+fn guest_collection_retains_row_identity_and_projects_only_requested_fields() {
+    let mut req = guest_request();
+    req.modules.insert(req.entry.clone(),GUEST.replace("interface State {", "interface Item {label:string;hidden:string} interface State {cards:Default<Item[],[]>;").replace("<Board ", "<Board cards={s.cards} "));
+    req.modules.insert(
+        "contract.ts".into(),
+        req.modules["contract.ts"].replace(
+            "count:number",
+            "count:number;cards:readonly {label:string}[]",
+        ),
+    );
+    let (_, plan) = accepted(&req);
+    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, .. } =
+        &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    assert_eq!(frame.bindings[0].kind.index_key(), b"collection");
+    assert_eq!(frame.bindings[0].shape.fields.len(), 1);
+    assert_eq!(frame.bindings[0].shape.fields[0].name.index_key(), b"label");
+}
+
+#[test]
+fn guest_arrow_captures_its_arguments_in_the_template() {
+    let mut req = guest_request();
+    req.modules.insert(
+        req.entry.clone(),
+        GUEST.replace("increment(s)", "()=>increment(s)({by:1})"),
+    );
+    req.modules.insert(
+        "contract.ts".into(),
+        req.modules["contract.ts"].replace("{by:number}", "void"),
+    );
+    accepted(&req);
+}
+
+#[test]
+fn invalid_guest_declarations_are_refused() {
+    for (from, to) in [
+        ("gamepad", "fullscreen"),
+        ("guest.js", "index.html"),
+        ("guest.js", "missing.js"),
+        ("self title", "extra title"),
+        ("count={s.count}", ""),
+        ("count={s.count}", "count=\"no\""),
+        ("by:number", "by:string"),
+        ("<Board ", "<cf-iframe "),
+    ] {
+        let mut req = guest_request();
+        req.modules
+            .insert(req.entry.clone(), GUEST.replace(from, to));
+        assert!(
+            matches!(compile_in_process(&req), CompileResponse::Rejected(_)),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_29_guest_board() {
+    let mut req = guest_request();
+    let source = GUEST
+        .replace("type Default", "type Default, type Presence")
+        .replace(
+            "count:Default<number,0>",
+            "count:Default<number,0>; note:Default<string,\"\">; cursor:Presence<number>",
+        )
+        .replace(
+            "self title",
+            "note={s.note} cursor={s.cursor} onRename={s.note} self participants title",
+        );
+    let contract = "export interface Contract { inputs:{count:number;note:string};verbs:{increment:{by:number};rename:string};presence:{cursor:number};self:{};participants:{} }";
+    req.modules.insert(req.entry.clone(), source.clone());
+    req.modules.insert("contract.ts".into(), contract.into());
+    let (_, plan) = accepted(&req);
+    let commonfabric_core_ir::plan::TemplateNode::Guest { frame, events } =
+        &plan.templates.values().next().unwrap().root
+    else {
+        panic!()
+    };
+    assert_eq!(frame.bindings.len(), 8);
+    assert_eq!(events.len(), 4);
+    assert_eq!(frame.grants[0].index_key(), b"gamepad");
+    for (from, to) in [
+        ("by:number", "by:string"),
+        ("cursor:number", "cursor:string"),
+        ("self:{};", ""),
+        ("note:string", "self:string"),
+    ] {
+        req.modules
+            .insert("contract.ts".into(), contract.replace(from, to));
+        assert!(
+            matches!(compile_in_process(&req), CompileResponse::Rejected(_)),
+            "{from}"
+        );
+    }
+    req.modules.insert("contract.ts".into(), contract.into());
+    req.modules.insert(
+        req.entry.clone(),
+        source.replace(
+            " self participants",
+            " self={{displayName:s.note}} participants",
+        ),
+    );
+    assert!(matches!(
+        compile_in_process(&req),
+        CompileResponse::Rejected(_)
+    ));
+}
+
+#[test]
+fn guest_private_input_cannot_drive_a_public_write() {
+    for (binding, verb) in [("increment(s)", "{by:number}"), ("s.count", "number")] {
+        let mut req = guest_request();
+        let source = GUEST.replace("type Default", "type Confidential,type CurrentPrincipal,type Default")
+            .replace("count:Default<number,0>",r#"count:Default<number,0>; note:Confidential<Default<number,0>,readonly [{type:"https://commonfabric.org/cfc/atom/User";subject:CurrentPrincipal}]>"#)
+            .replace("count={s.count}", "count={s.note}").replace("increment(s)",binding);
+        req.modules.insert(req.entry.clone(), source);
+        let contract = req.modules["contract.ts"].replace("{by:number}", verb);
+        req.modules.insert("contract.ts".into(), contract);
+        let CompileResponse::Rejected(errors) = compile_in_process(&req) else {
+            panic!("accepted {binding}")
+        };
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.message.contains("note") && e.message.contains("count")),
+            "{errors:?}"
+        );
+    }
+}

@@ -72,14 +72,27 @@ fn label(policy: &PolicyDef) -> Option<kernel::Label> {
 }
 
 fn confidentiality(policy: &PolicyDef) -> Option<kernel::Label> {
+    lower_bound(policy, false)
+}
+
+fn lower_bound(policy: &PolicyDef, public_guest_write: bool) -> Option<kernel::Label> {
     let mut confidentiality = vec![];
     for clause in &policy.confidentiality.clauses {
         let mut alternatives = vec![];
         for atom in &clause.alternatives {
-            let [AtomParameter::Principal { value }] = atom.parameters.as_slice() else {
-                return None;
+            let name = match atom.parameters.as_slice() {
+                [AtomParameter::Principal { value }] => {
+                    std::str::from_utf8(value.index_key()).ok()?.to_owned()
+                }
+                // For a public destination the choice of viewer cannot affect
+                // the kernel's verdict. A concrete identity is unnecessary.
+                [
+                    AtomParameter::Context {
+                        value: ContextValue::Principal,
+                    },
+                ] if public_guest_write => "viewer".to_owned(),
+                _ => return None,
             };
-            let name = std::str::from_utf8(value.index_key()).ok()?.to_owned();
             alternatives.push(match atom.kind {
                 atom_kind::USER => kernel::Atom::User(name),
                 atom_kind::SERVICE => kernel::Atom::Service(name),
@@ -143,6 +156,7 @@ pub(crate) fn expand(
 pub(crate) fn check(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     sinks: Vec<Sink>,
+    guest: bool,
     bindings: &BTreeMap<InputId, Trace>,
     budget: &mut crate::limits::Budget,
 ) -> Result<Vec<Verdict>, Error> {
@@ -159,12 +173,12 @@ pub(crate) fn check(
             });
         if linked {
             // A dynamic argument must never mask a forbidden local flow.
-            verdict(definitions, sink.clone(), budget)?;
+            verdict(definitions, sink.clone(), guest, budget)?;
             for trace in [&mut sink.value, &mut sink.branch, &mut sink.destination] {
                 expand(trace, bindings, budget)?;
             }
         }
-        out.push(verdict(definitions, sink, budget)?);
+        out.push(verdict(definitions, sink, guest, budget)?);
     }
     Ok(out)
 }
@@ -172,6 +186,7 @@ pub(crate) fn check(
 fn verdict(
     definitions: &PlanTable<PolicyId, PolicyDef>,
     sink: Sink,
+    guest: bool,
     budget: &mut crate::limits::Budget,
 ) -> Result<Verdict, Error> {
     let mut at = sink.at;
@@ -226,7 +241,16 @@ fn verdict(
         && inputs
             .clone()
             .filter_map(|read| read.policy)
-            .filter_map(|id| confidentiality(&definitions[&PolicyId(id)]))
+            .filter_map(|id| {
+                lower_bound(
+                    &definitions[&PolicyId(id)],
+                    guest
+                        && labels[src.len()..]
+                            .iter()
+                            .flatten()
+                            .all(|l| l.confidentiality.is_empty()),
+                )
+            })
             .any(|lower| {
                 let ceiling = labels[src.len()..]
                     .iter()

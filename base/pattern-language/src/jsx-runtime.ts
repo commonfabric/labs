@@ -68,6 +68,7 @@ export declare namespace JSX {
       NativeIntrinsic,
       | "input"
       | "div"
+      | "cf-iframe"
       | "cf-chip"
       | "cf-code-editor"
       | "cf-file"

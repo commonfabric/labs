@@ -240,6 +240,7 @@ export interface SavePatternResult extends Session {
   readonly check?: boolean;
   readonly clientEventId?: string;
   readonly report?: SaveReport;
+  readonly guests?: readonly string[];
   readonly kind: "saved";
   readonly seq: bigint;
   readonly requestId: number;

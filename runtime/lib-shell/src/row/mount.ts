@@ -21,6 +21,7 @@ import {
   RowClientHost,
   type ViewSubscription,
   WebSocketRowTransport,
+  type Welcome,
 } from "@commonfabric/row-client";
 import {
   formatAddress,
@@ -33,6 +34,7 @@ import type {
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { registerComponents } from "../../../row-client/src/boot/components.ts";
+import { guestSession } from "../../../row-client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../row-client/src/host/pending-events.ts";
 import { connectDevice } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
@@ -60,7 +62,7 @@ async function engine(
 ) {
   const socket = await sessionSocket(server.base.href, server.identity);
   socket.binaryType = "arraybuffer";
-  const ready = Promise.withResolvers<string>();
+  const ready = Promise.withResolvers<Welcome>();
   let proof: ReturnType<DeviceIdentity["open"]> | undefined;
   let active = false;
   let started = 0;
@@ -90,6 +92,7 @@ async function engine(
           server.identity,
           control,
           browserSupport,
+          ["base", "presence"],
         );
         socket.send(encodeControl(proof.message));
         return;
@@ -111,13 +114,13 @@ async function engine(
           socket.send(encodeControl(device.renew(control.renewalNonce)));
         }
       }, remaining / 2);
-      if (control.kind === "welcome") ready.resolve(control.token.toHex());
+      if (control.kind === "welcome") ready.resolve(control);
     } catch (error) {
       ready.reject(error);
       socket.close();
     }
   });
-  return { socket, token: await ready.promise };
+  return { socket, welcome: await ready.promise };
 }
 
 /** Waits for the session identifier before creating the worker and renderer. */
@@ -184,10 +187,14 @@ export async function mountPattern(
     };
   };
   let reporting = forward();
-  const { socket, token: first } = await engine(server, device, reporting.end);
+  const { socket, welcome: first } = await engine(
+    server,
+    device,
+    reporting.end,
+  );
   const live = new WebSocketRowTransport();
   let current = socket;
-  let token = first;
+  let welcome = first;
   let closed = false;
   let worker: ReturnType<typeof openWorkerCore> | undefined;
   try {
@@ -215,15 +222,17 @@ export async function mountPattern(
     // Each request carries the token of the session the view is on now.
     const currentFiles = (instance: string): FileSession => ({
       upload: (file, signal) =>
-        fileSession(server.base, token, sub.space, instance).upload(
-          file,
-          signal,
-        ),
+        fileSession(server.base, welcome.token.toHex(), sub.space, instance)
+          .upload(
+            file,
+            signal,
+          ),
       read: (location, signal) =>
-        fileSession(server.base, token, sub.space, instance).read(
-          location,
-          signal,
-        ),
+        fileSession(server.base, welcome.token.toHex(), sub.space, instance)
+          .read(
+            location,
+            signal,
+          ),
     });
     const alert = document.createElement("p");
     alert.setAttribute("role", "alert");
@@ -235,6 +244,13 @@ export async function mountPattern(
         : "The action could not be completed (" + reason.class + ").";
       root.prepend(alert);
     };
+    const guests = guestSession(
+      server.base,
+      sub.space,
+      device.principal,
+      () => welcome,
+      report,
+    );
     const host = new RowClientHost({
       document,
       root,
@@ -247,6 +263,7 @@ export async function mountPattern(
       renderer: {
         onSpaceAct,
         components: componentBindings,
+        guests,
         files: sub.instance && sub.branch === undefined
           ? currentFiles(sub.instance)
           : undefined,
@@ -264,6 +281,9 @@ export async function mountPattern(
       },
       transport: {
         ...transport,
+        get welcome() {
+          return welcome;
+        },
         send(bytes) {
           const message = decodeClientMessage(bytes);
           if (message.kind !== "event") return transport.send(bytes);
@@ -317,7 +337,8 @@ export async function mountPattern(
         reporting.retire();
         reporting = replacing;
         current = next.socket;
-        token = next.token;
+        guests.retire();
+        welcome = next.welcome;
         // The transport closes the previous socket and the host subscribes
         // again from its positions.
         live.connect(next.socket);

@@ -469,7 +469,11 @@ impl SourceBundle {
         for (path, source) in &self.modules {
             check_path(path)?;
             write_string(w, path)?;
-            blob_out(w, source.as_bytes())?;
+            blob_out(
+                w,
+                &commonfabric_core_ir::bundle::source_bytes(path, source)
+                    .map_err(|_| Error::Encoding)?,
+            )?;
         }
         write_blob(w, self.lock.as_deref())
     }
@@ -486,8 +490,9 @@ impl SourceBundle {
             {
                 return Err(Error::Encoding);
             }
-            let source = str::from_utf8(blob(r)?).map_err(|_| Error::Encoding)?;
-            modules.insert(path, source.to_owned());
+            let source = commonfabric_core_ir::bundle::source_text(&path, blob(r)?)
+                .map_err(|_| Error::Encoding)?;
+            modules.insert(path, source);
         }
         let bundle = Self {
             entry,

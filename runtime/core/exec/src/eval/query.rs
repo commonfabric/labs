@@ -559,7 +559,13 @@ impl Read<'_, '_> {
                 }
                 Ok(rows)
             }
-            Operator::Present { field } => self.present(field),
+            Operator::Present { field } => self.present(
+                field,
+                matches!(
+                    &self.evaluator.plan.types[node.row_type.0 as usize],
+                    TypeDef::Record { fields } if fields.len() == 4
+                ),
+            ),
             Operator::Scan { relation } => self.scan(
                 *relation,
                 matches!(
@@ -1009,7 +1015,7 @@ impl Read<'_, '_> {
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
-    fn present(&mut self, field: &FieldUse) -> Result<Rows, Refusal> {
+    fn present(&mut self, field: &FieldUse, numbered: bool) -> Result<Rows, Refusal> {
         let world = self.evaluator.world;
         let label = world
             .field_labels
@@ -1026,12 +1032,18 @@ impl Read<'_, '_> {
             let mut bytes = [0; 32];
             bytes[24..].copy_from_slice(&number.to_be_bytes());
             let id = Id::from_bytes(bytes);
-            let fields = [
+            let mut fields: PlanTable<_, _> = [
                 (0, Datum::new(Value::Bool(number == 0), label.clone())),
                 (1, Datum::new(Value::Principal(principal), label.clone())),
                 (2, value.clone()),
             ]
             .into();
+            if numbered {
+                fields.insert(
+                    3,
+                    Datum::new(Value::Number(Number::new(number as f64)), label.clone()),
+                );
+            }
             self.push_row(
                 &mut rows,
                 OutputRow {

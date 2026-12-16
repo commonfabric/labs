@@ -257,8 +257,8 @@ impl SpaceInstance {
             modules: bundle
                 .modules
                 .into_iter()
-                .map(|(k, v)| (k, v.into_bytes()))
-                .collect(),
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()?,
             lock: bundle.lock.ok_or(INVALID)?,
         };
         let record = files.record("release")?;
