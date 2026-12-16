@@ -117,14 +117,9 @@ jobs:
           cargo clippy --locked --workspace --target wasm32-unknown-unknown --all-targets -- -D warnings
           cargo clippy --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --all-targets -- -D warnings
 
-      - name: 🏗️ Compile Topics scale fixtures
-        if: *build
-        working-directory: .
-        run: deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare
-
       - name: 🧪 Run native tests
         if: *build
-        run: cargo test --locked --workspace
+        run: cargo test --locked --workspace --exclude commonfabric-core-workloads
 
       - name: 🧪 Check native pattern language table parity
         if: *build
@@ -140,6 +135,35 @@ jobs:
         run: |
           cargo test --locked --package commonfabric-core-abi --no-default-features --target wasm32-unknown-unknown --lib
           cargo test --locked --workspace --target wasm32-unknown-unknown --lib
+
+  rust-workloads:
+    timeout-minutes: 60
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: runtime/core
+    steps:
+      - *checkout
+
+      - name: 🔧 Set up Deno for compiled workload tests
+        uses: ./.github/actions/deno-setup
+        with:
+          cache: "false"
+
+      - *core-changes
+
+      - name: 🔧 Install the workspace toolchain
+        if: *build
+        run: rustup show
+
+      - name: 🏗️ Compile Topics scale fixtures
+        if: *build
+        working-directory: .
+        run: deno run -A --frozen base/pattern-compiler/test/harness/topics-scale.ts --prepare
+
+      - name: 🧪 Run native workload tests
+        if: *build
+        run: cargo test --locked -p commonfabric-core-workloads
 
   # The harness kit's scenarios of kept behavior run against today's harness,
   # which Deno runs (T-HTEST-7). The job has its own check for changes, since
