@@ -536,6 +536,9 @@ export function versionJson(outcome: VersionOutcome): Record<string, unknown> {
       return {
         status: outcome.created ? "recorded" : "unchanged",
         ...(response.seq === undefined ? {} : { version: response.seq }),
+        ...(response.versionId === undefined
+          ? {}
+          : { versionId: response.versionId }),
         ...(response.visibility === undefined
           ? {}
           : { visibility: response.visibility }),

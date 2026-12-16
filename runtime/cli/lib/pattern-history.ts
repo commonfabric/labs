@@ -605,7 +605,7 @@ export async function deleteKept(
   const target = findVersion(versions, request.version);
   const gone = await client.deleteVersion({ versionId: target.versionId })
     .catch(changedMeanwhile);
-  const newest = gone.head === undefined
+  const newest = gone.head === undefined || !target.head
     ? undefined
     : versions.find((version) => version.versionId === gone.head)?.seq;
   return {

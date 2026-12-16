@@ -120,6 +120,17 @@ on stdout, and exits. Its operations are:
   "receivesAnonymous":true,"updatedAt":null}}`,
   as the index answered it.
 
+- Kept versions: `{"op":"listLineages"}` lists the patterns the index keeps
+  private versions of for the signer's member (`{"lineages":[...]}`), and
+  `{"op":"listVersions","lineageId":"..."}` one pattern's versions
+  (`{"lineageId":"...","versions":[...]}`), both newest first.
+  `{"op":"deleteVersion","versionId":"..."}` deletes one version, and
+  `{"op":"deleteLineage","lineageId":"..."}` a pattern's whole history. Each
+  result is the index's answer to the client method of the same name. A deletion
+  is for good, and what was shared stays readable by id. Status 404 is for an id
+  that names nothing of the member's, and 409 for `deleteVersion` on a history
+  that changed meanwhile.
+
 Membership operations (`whoami`, `admit`, `join`, `chain`) are described under
 "Membership" below.
 

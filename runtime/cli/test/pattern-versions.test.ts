@@ -830,7 +830,7 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
           dataFileCount: 0,
           personalDataFiles: [],
         }),
-      ).toEqual({ status: "unchanged" });
+      ).toEqual({ status: "unchanged", versionId: "ver-1" });
       expect(
         versionJson({
           status: "recorded",
@@ -842,6 +842,7 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
       ).toEqual({
         status: "recorded",
         version: 3,
+        versionId: RECORDED.versionId,
         visibility: "private",
         autoShare: "sharing_off",
         dataFileCount: 2,
@@ -1253,6 +1254,7 @@ await gitCheckoutOf(${JSON.stringify(here)});`,
         version: {
           status: "recorded",
           version: 3,
+          versionId: "ver-1",
           visibility: "private",
           autoShare: "sharing_off",
           dataFileCount: 1,
