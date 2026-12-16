@@ -50,16 +50,16 @@ A configuration:
 ```json
 {
   "gateways": {},
-  "surfaces": { "weaver": ["did:key:z6MkAda"] },
-  "command_line": { "surface": "weaver", "subject": "did:key:z6MkAda" },
+  "surfaces": { "desktop": ["did:key:z6MkAda"] },
+  "command_line": { "surface": "desktop", "subject": "did:key:z6MkAda" },
   "destinations": {
     "open_internet": { "confidentiality": [], "integrity": [] }
   },
   "connections": {
     "standard_io": { "inline_profiles": true },
     "socket": {
-      "weaver": {
-        "commands": { "weaver": ["did:key:z6MkAda"] },
+      "desktop": {
+        "commands": { "desktop": ["did:key:z6MkAda"] },
         "export_roots": ["/var/harness/exports"]
       },
       "viewer": {}

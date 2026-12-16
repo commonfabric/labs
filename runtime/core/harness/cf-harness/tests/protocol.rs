@@ -603,7 +603,7 @@ fn t_agent_14_two_sessions_of_one_process_each_send_their_own_attribution() {
     };
     let long = open("long", json!({ "invoker": "x".repeat(49) }));
     assert_eq!(long["error"]["class"], "invalid");
-    let sessions: Vec<SessionId> = [("one", "cfs"), ("two", "console")]
+    let sessions: Vec<SessionId> = [("one", "desktop"), ("two", "console")]
         .iter()
         .map(|(id, invoker)| {
             open(id, json!({ "invoker": invoker }))["result"]["session"]["session"]
@@ -639,7 +639,7 @@ fn t_agent_14_two_sessions_of_one_process_each_send_their_own_attribution() {
         values
     };
     for (place, values) in sent.iter().enumerate() {
-        let (invoker, session) = [("cfs", &sessions[0]), ("console", &sessions[1])][place % 2];
+        let (invoker, session) = [("desktop", &sessions[0]), ("console", &sessions[1])][place % 2];
         assert_eq!(*values, expected(invoker, session));
     }
     // The snapshot says who supplied each field.

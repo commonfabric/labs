@@ -112,10 +112,10 @@ fn t_run_1_run_and_the_protocol_on_a_socket_give_the_same_log_and_the_same_expor
     assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
 
     let two = World::with_bakery(steps());
-    two.configure(&json!({ "connections": { "socket": { "cfs": {
+    two.configure(&json!({ "connections": { "socket": { "desktop": {
         "commands": kit_commands(), "export_roots": [two.export_directory("")] } } } }));
     let serving = two.listen();
-    let mut client = serving.connect("cfs");
+    let mut client = serving.connect("desktop");
     let session = client.open(None).unwrap().session;
     let part = json!({ "role": "direct-command", "text": "Order two loaves.",
                        "evidence": { "kit": { "subject": SUBJECT } } });

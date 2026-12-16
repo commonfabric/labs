@@ -101,10 +101,20 @@ fn read<T: DeserializeOwned + Default>(path: &Path, exposure: Exposure) -> Resul
 }
 
 /// Reads `bytes`, the content of the file at `path`. The failure names the
-/// member at fault and the place in the file.
+/// member at fault or the place in the file, and no value of the file: a
+/// profile holds secrets, and one written where another type belongs is a
+/// value too.
 pub fn parse<T: DeserializeOwned>(path: &Path, bytes: &[u8]) -> Result<T, String> {
-    serde_json::from_slice(bytes)
-        .map_err(|error| format!("The file {} cannot be used: {error}.", path.display()))
+    serde_json::from_slice(bytes).map_err(|error| {
+        let said = error.to_string();
+        let shown = match said.split_once(", expected ") {
+            Some((found, expected)) if found.starts_with("invalid ") => {
+                format!("a value is not what belongs there, which is {expected}")
+            }
+            _ => said,
+        };
+        format!("The file {} cannot be used: {shown}.", path.display())
+    })
 }
 
 #[cfg(test)]
@@ -133,6 +143,22 @@ mod tests {
         let refused = home.profiles().unwrap_err();
         assert!(refused.contains("celing"), "{refused}");
         assert!(refused.contains("profiles.json"), "{refused}");
+    }
+
+    #[test]
+    fn a_failure_to_read_the_profiles_shows_no_value_of_theirs() {
+        let root = TempDir::new("home").unwrap();
+        let home = Home::open(Some(root.path().to_owned())).unwrap();
+        let mut profile =
+            serde_json::to_value(harness_kit::scenario::kit_base_profile().unwrap()).unwrap();
+        profile["providers"] = serde_json::json!([{ "name": "bakery", "source": {
+            "tool_endpoint": { "connect": { "loopback": "127.0.0.1:1" },
+                               "secret": "a-secret-in-the-wrong-place" } } }]);
+        let set = serde_json::json!({ "profiles": { "main": profile } });
+        private::write(&home.profiles_file(), set.to_string().as_bytes()).unwrap();
+        let refused = home.profiles().unwrap_err();
+        assert!(!refused.contains("a-secret-in"), "{refused}");
+        assert!(refused.contains("line 1"), "{refused}");
     }
 
     #[test]

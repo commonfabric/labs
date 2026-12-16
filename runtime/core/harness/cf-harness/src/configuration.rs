@@ -228,8 +228,8 @@ mod tests {
         for document in [
             json!({ "gateway": {} }),
             json!({ "connections": { "standard_io": { "inline": true } } }),
-            json!({ "connections": { "socket": { "weaver": { "secret": "x" } } } }),
-            json!({ "connections": { "socket": { "../weaver": {} } } }),
+            json!({ "connections": { "socket": { "desktop": { "secret": "x" } } } }),
+            json!({ "connections": { "socket": { "../desktop": {} } } }),
             json!({ "connections": { "standard_io": { "commands": {} } } }),
         ] {
             assert!(
@@ -253,7 +253,7 @@ mod tests {
         let check = |commands: serde_json::Value, line: serde_json::Value| {
             let configuration: Configuration = serde_json::from_value(json!({
                 "surfaces": { "console": ["did:key:z6MkAda"] },
-                "connections": { "socket": { "loom": { "commands": commands } } },
+                "connections": { "socket": { "desktop": { "commands": commands } } },
                 "command_line": line,
             }))
             .unwrap();
@@ -264,7 +264,7 @@ mod tests {
         let bea = json!({ "console": ["did:key:z6MkAda", "did:key:z6MkBea"] });
         assert!(check(bea, json!(null)).unwrap_err().contains("z6MkBea"));
         let other = json!({ "other": ["did:key:z6MkAda"] });
-        assert!(check(other, json!(null)).unwrap_err().contains("`loom`"));
+        assert!(check(other, json!(null)).unwrap_err().contains("`desktop`"));
         let line = json!({ "surface": "console", "subject": "did:key:z6MkBea" });
         assert!(check(ada, line).unwrap_err().contains("command line"));
     }
