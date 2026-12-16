@@ -19,6 +19,28 @@ native pattern may hold one guest frame that draws a chart with D3. Each use of
 a guest frame because something is missing from the language is recorded, since
 it says what to add.
 
+## What a pattern has to give
+
+These come from Berni's ratings of generated patterns. They apply to the idea,
+the build, and the situations themselves.
+
+- **It brings something before anyone types.** It arrives with content: what an
+  agent researched, what the person's own data holds, a map of the place,
+  pictures. An empty form that people fill in for each other is the failure to
+  look for first.
+- **It does the work.** Where an `agent` can look something up, compare it,
+  arrange it, or act on it, the pattern uses one, for each person from their
+  own data.
+- **It adds to what people do together, and more than it takes.** A
+  conversation that works in person needs no pattern.
+- **It looks and feels like its occasion.** A holiday exchange is festive, and
+  something about music plays music from the first touch. Neutral controls
+  in a list of cards are right for few of these.
+- **People make something together.** Proposing, hiding, and approving are used
+  only where the occasion calls for them.
+- **It starts inside its situation.** The group is already known, so one
+  instance serves one group and nobody has to set up or manage groups.
+
 ## Situations
 
 [`situations/`](situations/) holds one JSON file for each situation. All of
@@ -62,12 +84,15 @@ patterns that are safe and alike.
    The test of secrecy compares two runs that differ only in the secret.
 2. **Goals.** An agent plays each person and pursues the goals through the
    rendered pattern.
-3. **Specificity.** With names removed, a judge says which of several
+3. **First minute.** A judge is shown what each person sees on opening the
+   pattern, before any input, and says what it already gives them. A pattern
+   that shows only empty fields fails.
+4. **Specificity.** With names removed, a judge says which of several
    situations the pattern was made for.
-4. **Taste.** A judge compares two patterns for one situation without knowing
+5. **Taste.** A judge compares two patterns for one situation without knowing
    which is which, in both orders. It is trusted as far as it agrees with the
    human rater. At first there is one rater, Berni.
-5. **Changes.** The five changes are applied in turn, and goals and taste are
+6. **Changes.** The five changes are applied in turn, and goals and taste are
    scored again after the last one.
 
 A failure of the sandbox, the provider, or the runner is recorded as
