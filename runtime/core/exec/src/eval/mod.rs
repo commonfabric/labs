@@ -132,6 +132,15 @@ pub struct Evaluator<'a> {
 }
 
 impl<'a> Evaluator<'a> {
+    /// Borrow the posting snapshot only while evaluating the mounted views.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_postings<'b>(&'b self, postings: &'b postings::Postings<'b>) -> Evaluator<'b> {
+        Evaluator {
+            postings: Some(postings),
+            ..*self
+        }
+    }
+
     /// Returns the optional host read capability. Browser execution has
     /// only the rows and views supplied by delivery.
     pub(crate) fn snapshot_reader(&self) -> Option<&'a dyn SnapshotReader> {

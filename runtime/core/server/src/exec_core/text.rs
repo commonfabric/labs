@@ -1024,6 +1024,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn mounted_directory_search_ranks_all_authors_as_one_collection() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("mounted")).unwrap();
+        let plan = search_plan();
+        store.install_plan(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let indexes = store.indexes(relation).unwrap();
+        store
+            .write(|w| {
+                for (id, author) in [(1, 2), (2, 1)] {
+                    let mut row = empty([id; 32], [author; 32], 0, &indexes);
+                    row.occurrence = Some(u64::from(id).to_be_bytes().to_vec());
+                    row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+                    w.upsert(relation, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let hash = executable_hash(&plan).unwrap();
+        ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let site = store
+            .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))
+            .unwrap()
+            .unwrap();
+        let site = site.for_owners([[1; 32], [2; 32]].into());
+        assert_matches_scan(&store, &plan, &[(QUERY, site)].into(), Some(2));
+    }
+
     fn assert_matches_scan(
         store: &Store,
         plan: &ExecutablePlan,

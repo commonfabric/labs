@@ -132,7 +132,7 @@ impl Groups<'_> {
         let mut filter =
             format!("v_{index}=? AND owner=? AND part=0 AND (expiry IS NULL OR expiry>=?)");
         let mut source = format!(
-            "{table} INDEXED BY {}",
+            "{table} INDEXED BY {}_scoped",
             physical_index(&table, &index, false)
         );
         let mut suffix = format!(" ORDER BY {}", schema.order(order, false, 0));

@@ -637,3 +637,18 @@ fn t_tgt_14_mail_text_search_uses_declared_columns() {
             .is_empty()
     );
 }
+
+#[test]
+fn thread_list_subscribers_have_a_bounded_first_delivery() {
+    // A scan of the complete conversation list would refuse the baseline
+    // once the message count exceeds the language's array bound.
+    let plan = compile_pattern(include_str!("main.ts"));
+    let grouped = plan
+        .views
+        .values()
+        .filter_map(|view| commonfabric_core_exec::eval::indexed::sorted_window(&plan, view.query))
+        .filter(|window| window.first.is_some())
+        .map(|window| window.rows)
+        .collect::<Vec<_>>();
+    assert_eq!(grouped, [Some(50)]);
+}

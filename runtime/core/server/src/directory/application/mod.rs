@@ -217,7 +217,14 @@ struct TextRead {
     classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
+#[derive(Default)]
+struct MountedSearch {
+    sites: BTreeMap<QueryId, commonfabric_core_exec::eval::postings::Site>,
+    classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
+}
+
 struct Projection {
+    mounted: MountedSearch,
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
     configured: bool,
@@ -275,7 +282,7 @@ impl Live {
             let relations = s.relations();
             for (&id, query) in &plan.plan.queries {
                 if let Some(site) =
-                    commonfabric_core_exec::eval::postings::Site::windowed(&plan.plan, query)
+                    commonfabric_core_exec::eval::postings::Site::new(&plan.plan, query, 0)
                     && relations.contains(&RelationKey {
                         lineage: plan.plan.header.lineage,
                         relation: site.relation,
@@ -1146,6 +1153,57 @@ impl Execution<'_> {
         } else {
             vec![]
         };
+        // A mounted template can use text search in several nested
+        // views. Only complete, unmodified stored collections can use the
+        // head's postings and corpus statistics.
+        let mut mounted = MountedSearch::default();
+        if skip && installed.ui.is_some() && installed.branch.is_none() {
+            for (&query, def) in &plan.queries {
+                let Some(candidate) =
+                    commonfabric_core_exec::eval::postings::Site::new(plan, def, 0)
+                else {
+                    continue;
+                };
+                let relation = candidate.relation;
+                let source = &plan.relations[&relation];
+                if !matches!(source.source, RelationSource::Stored)
+                    || source.allow_skip
+                    || borrowed.contains(&relation)
+                    || !reads::local_fields(plan, relation)
+                    || external_fields
+                        .iter()
+                        .any(|field| field.relation == relation)
+                {
+                    continue;
+                }
+                let owners = rows
+                    .iter()
+                    .filter(|r| r.relation == relation)
+                    .map(|r| r.row.owner)
+                    .collect::<std::collections::BTreeSet<_>>();
+                if owners.is_empty() {
+                    continue;
+                }
+                let key = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation,
+                };
+                if let Some(site) = reader
+                    .read(|snapshot| {
+                        if snapshot
+                            .next_expiry(key, i64::MIN)?
+                            .is_some_and(|end| end < time as i64)
+                        {
+                            return Ok(None);
+                        }
+                        ExecSpaceCore::directory_site(snapshot, plan, installed.hash, query)
+                    })
+                    .ok()?
+                {
+                    mounted.sites.insert(query, site.for_owners(owners));
+                }
+            }
+        }
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         for (relation, id) in grouped_labels {
             let value = labels
@@ -1307,7 +1365,11 @@ impl Execution<'_> {
             policy.access.facts.push(fact.clone());
             policy.access.display.push(fact);
         }
+        if !mounted.sites.is_empty() {
+            mounted.classes = std::mem::take(&mut classes);
+        }
         Some(Projection {
+            mounted,
             search: pending_search.map(|site| TextRead { site, classes }),
             seeks,
             configured,

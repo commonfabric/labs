@@ -544,17 +544,20 @@ impl Schema {
         })
     }
 
-    /// A missing field has no class. Use a sentinel outside the class ID
-    /// range so that a tuple comparison never stops at SQL NULL.
-    pub(crate) fn projection_labels(&self) -> Vec<String> {
-        let mut labels = vec![String::from("exist"), String::from("deriv")];
-        labels.extend(self.fields.keys().map(|id| format!("coalesce(l_{id},-1)")));
-        labels
-    }
-
-    pub(crate) fn admission_index(&self, table: &str) -> String {
-        let labels = self.projection_labels().join(",");
-        format!("CREATE INDEX {table}_admission ON {table} (owner, part, {labels})")
+    /// Each projection class must be checked even when only one field of
+    /// one row carries it. Keep field indexes sparse for inherited labels.
+    pub(crate) fn projection_labels(&self) -> impl Iterator<Item = (String, String)> + '_ {
+        [
+            ("exist".to_owned(), "part=0".to_owned()),
+            ("deriv".to_owned(), "part=0 AND deriv<>exist".to_owned()),
+        ]
+        .into_iter()
+        .chain(self.fields.keys().map(|id| {
+            (
+                format!("l_{id}"),
+                format!("part=0 AND l_{id}<>exist AND l_{id}<>deriv"),
+            )
+        }))
     }
 
     pub(crate) fn create_indexes(&self, table: &str) -> Vec<String> {
@@ -563,7 +566,6 @@ impl Schema {
         )];
         // A handler can append on a miss without loading the prefix.
         if self.has_lookup() {
-            indexes.push(self.admission_index(table));
             indexes.push(format!(
                 "CREATE INDEX {table}_positions ON {table} (owner, part, occurrence)"
             ));

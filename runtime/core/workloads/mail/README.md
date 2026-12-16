@@ -52,8 +52,11 @@ and a call also syncs the client's journal, so `median` includes those.
 entry into the directory to its outcome, which the server records for each
 request when `CF_WORK_LOG` is set
 ([the server's settings](../../server/README.md)). The driver sets it. A target
-is a server figure, so `status` compares `server_median` with the target, and
-`judged_on` says which of the two it compared. The first read after a restart
+is a server figure. The driver uses server times when every sample has one and
+client times otherwise. `judged_on` identifies that choice. A figure is `met`
+only when its median and every required 95th percentile meet their targets. With
+fewer than 300 samples a passing median and a required 95th percentile give
+`measured` until the percentile is available. The first read after a restart
 counts every request since the restart, so that it includes waking the space.
 
 | Figure                                              | What it times                                                                                                    |

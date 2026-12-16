@@ -84,7 +84,7 @@ pub(super) fn bounded(
     !mounted && !configured && granted == Some(false) && admits()
 }
 
-fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool {
+pub(super) fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool {
     plan.interface
         .field_scopes
         .keys()
@@ -271,8 +271,7 @@ pub(super) struct Viewer<'a> {
 
 impl Viewer<'_> {
     /// A read bound applies to every stored label before evaluation.
-    /// Check headers only when a class in the dictionary could refuse
-    /// the projection, even on a row outside the requested range.
+    /// Admission includes labels on rows outside the requested range.
     pub(super) fn admits_projection_class(&self, id: u32) -> bool {
         if self.has_read_grant {
             self.allows(id)
@@ -287,17 +286,7 @@ impl Viewer<'_> {
         key: RelationKey,
         owner: &[u8; 32],
     ) -> commonfabric_core_store::binding::Result<bool> {
-        let allowed = (0..)
-            .map_while(|id| {
-                self.store
-                    .class_shape(id)
-                    .map(|_| self.admits_projection_class(id))
-            })
-            .collect::<Vec<_>>();
-        if allowed.iter().all(|&ok| ok) {
-            return Ok(true);
-        }
-        snapshot.projection_admitted(key, owner, |id| allowed.get(id as usize) == Some(&true))
+        snapshot.projection_admitted(key, owner, |id| self.admits_projection_class(id))
     }
 
     pub(super) fn withheld_membership(
