@@ -13,6 +13,7 @@ package of the repository already.
 | The sessions of one store, and every method on them           | `src/service.rs`       |
 | One connection of the control protocol, its bounds            | `src/connection.rs`    |
 | The Unix socket, its lock, and the secrets beside it (RUN-12) | `src/socket.rs`        |
+| The static console and control WebSocket (RUN-22)             | `src/console.rs`       |
 | `run`, a client of the protocol                               | `src/run.rs`           |
 | Who may give a command (RUN-26)                               | `src/surfaces.rs`      |
 | The capability description (RUN-2)                            | `src/describe.rs`      |
@@ -110,11 +111,25 @@ passed it.
 presents a secret of its own, which lies beside the others, and may do what
 `serve --stdio` lets its caller do. It also sees every session of the store.
 
+## The console
+
+`cf-harness serve --console` serves the Unix socket and prints the console's
+loopback URL on standard error. Open that URL and enter the secret from
+`serve.sock.<entry>.secret` beside the socket. With no entries configured, the
+file is `serve.sock.default.secret`. The operator secret in `serve.sock.secret`
+works only on the Unix socket.
+
+The binary embeds the [static pages](../../../harness-console/README.md). The
+page connects to `/control` on the same origin and presents the entry secret and
+any session keys in its first request. A page has the same rights as a Unix
+socket caller of that entry.
+
 ## A connection
 
-A message is one JSON object on a line. The requests that name one session are
-handled in the order they arrived, and those of different sessions at the same
-time. What one connection can make the process hold is bounded:
+A message is one JSON object on a line or in one WebSocket text message. The
+requests that name one session are handled in the order they arrived, and those
+of different sessions at the same time. What one connection can make the process
+hold is bounded:
 
 | Bound                                        | Value               |
 | -------------------------------------------- | ------------------- |
@@ -125,7 +140,7 @@ time. What one connection can make the process hold is bounded:
 | Messages that wait to be written             | 4 MiB               |
 | Notices that wait for one follow             | 256                 |
 | Events one response of `events.read` holds   | About 1 MiB         |
-| Connections of the socket served at a time   | 128                 |
+| Connections served at a time per listener    | 128                 |
 
 A caller that reads slowly slows its own connection and no run. It loses notices
 and no event.

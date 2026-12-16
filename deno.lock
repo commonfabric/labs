@@ -1229,6 +1229,11 @@
           "npm:typescript@6.0.3"
         ]
       },
+      "runtime/harness-console": {
+        "dependencies": [
+          "npm:playwright-core@1.56.1"
+        ]
+      },
       "runtime/html": {
         "dependencies": [
           "npm:dom-serializer@3.1.1",

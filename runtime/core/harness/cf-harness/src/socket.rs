@@ -42,7 +42,7 @@ pub const CONNECTIONS: usize = 128;
 
 /// The wait after an accept that failed for want of something of the
 /// system's, such as a free descriptor.
-const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
+pub(crate) const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
 /// The file beside the socket at `socket` that holds the secret of the entry
 /// `entry`.
@@ -98,6 +98,7 @@ pub struct Socket {
     listener: UnixListener,
     files: Vec<PathBuf>,
     admits: Arc<[(Digest, Grant)]>,
+    entries: Admission,
     /// Held until the files are gone.
     lock: File,
 }
@@ -166,6 +167,7 @@ impl Socket {
             listener,
             files: vec![path.to_owned()],
             admits: Arc::new([]),
+            entries: Admission::Secret(Arc::new([])),
             lock,
         };
         let bound = fs::symlink_metadata(path).map_err(unreadable)?;
@@ -180,16 +182,30 @@ impl Socket {
         let mut admits = Vec::new();
         let admitted = entries(configuration)
             .into_iter()
-            .map(|(name, entry)| (secret_file(path, &name), Grant::socket(&entry)))
-            .chain([(run_file(path), Grant::operator(configuration))]);
+            .map(|(name, entry)| (secret_file(path, &name), Grant::socket(&entry)));
         for (file, grant) in admitted {
             let secret = private::random_hexadecimal::<32>()?;
             private::write(&file, secret.as_bytes())?;
             socket.files.push(file);
             admits.push((Digest::of(secret.as_bytes()), grant));
         }
+        socket.entries = Admission::Secret(admits.clone().into());
+        let file = run_file(path);
+        let secret = private::random_hexadecimal::<32>()?;
+        private::write(&file, secret.as_bytes())?;
+        socket.files.push(file);
+        admits.push((
+            Digest::of(secret.as_bytes()),
+            Grant::operator(configuration),
+        ));
         socket.admits = admits.into();
         Ok(socket)
+    }
+
+    /// Only configured entries may connect from a page. The operator
+    /// secret of `run` belongs to the Unix socket alone.
+    pub(crate) fn console_admission(&self) -> Admission {
+        self.entries.clone()
     }
 
     /// Serves connections until the returned future is dropped.

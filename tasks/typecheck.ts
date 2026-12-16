@@ -48,6 +48,7 @@ const DIRS = [
   "base/github-webhooks",
   "runtime/fuse",
   "runtime/generated-patterns",
+  "runtime/harness-console",
   "base/home-schemas",
   "runtime/html",
   "base/identity",
