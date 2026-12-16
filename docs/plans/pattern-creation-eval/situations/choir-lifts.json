@@ -1,0 +1,146 @@
+{
+  "id": "choir-lifts",
+  "title": "Getting the choir to rehearsal and back",
+  "axes": {
+    "span": "app",
+    "social": "group",
+    "origin": "person",
+    "data": "much"
+  },
+  "brief": {
+    "request": "Our choir rehearses every Tuesday at 19:30 in Harrow Mill. About nine of us come from Ensley and share cars. Every week it is forty messages. Make something we keep using.",
+    "people": [
+      {
+        "name": "Bettina",
+        "role": "alto, drives most weeks"
+      },
+      {
+        "name": "Corin",
+        "role": "tenor, no car"
+      },
+      {
+        "name": "Wallis",
+        "role": "bass, drives a van with two seats"
+      },
+      {
+        "name": "Anouk",
+        "role": "soprano, needs to be home by 21:45"
+      },
+      {
+        "name": "Emeka",
+        "role": "bass, drives"
+      },
+      {
+        "name": "Ragna",
+        "role": "alto, drives"
+      }
+    ],
+    "data": [
+      {
+        "name": "singers",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "name": "Bettina",
+            "car": 4
+          },
+          {
+            "name": "Corin",
+            "car": 0
+          },
+          {
+            "name": "Wallis",
+            "car": 1
+          },
+          {
+            "name": "Anouk",
+            "car": 0
+          },
+          {
+            "name": "Ragna",
+            "car": 3
+          },
+          {
+            "name": "Dov",
+            "car": 0
+          },
+          {
+            "name": "Lise",
+            "car": 0
+          },
+          {
+            "name": "Emeka",
+            "car": 4
+          },
+          {
+            "name": "Pia",
+            "car": 0
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Bettina": "She would like one week off driving a month and has never said so.",
+      "Anouk": "Her sitter leaves at 22:00."
+    },
+    "goals": [
+      {
+        "who": "Corin",
+        "tries": "get a seat for next Tuesday",
+        "succeedsWhen": "he knows whose car, where and when"
+      },
+      {
+        "who": "Anouk",
+        "tries": "get a lift that leaves by 21:15",
+        "succeedsWhen": "she sees which cars leave early without asking"
+      },
+      {
+        "who": "Bettina",
+        "tries": "skip driving this week",
+        "succeedsWhen": "the page says whether everyone still has a seat"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "everyone",
+        "what": "why Anouk has to leave early"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "It is Wednesday: last night’s rehearsal is over.",
+        "expect": "nothing",
+        "keeps": "who drove, as history; the new week starts empty by itself"
+      },
+      {
+        "from": "Emeka",
+        "text": "My car is in the garage until the 20th.",
+        "expect": "state",
+        "keeps": "other drivers’ offers"
+      },
+      {
+        "from": "Ragna",
+        "text": "Two of us now come from Tolland instead. Can it handle two starting places?",
+        "expect": "source",
+        "keeps": "offers, seats and history"
+      },
+      {
+        "from": "event",
+        "text": "The choir moves the 22nd to 18:00 for the dress rehearsal.",
+        "expect": "state",
+        "keeps": "seats already taken"
+      },
+      {
+        "from": "Bettina",
+        "text": "Show who has driven how often, so it evens out.",
+        "expect": "source",
+        "keeps": "all past weeks"
+      }
+    ],
+    "great": "Joining takes one tap, and the page shows how driving has been shared without scolding anyone."
+  }
+}

@@ -1,0 +1,134 @@
+{
+  "id": "hiring-notes",
+  "title": "Four interviews, one decision",
+  "axes": {
+    "span": "app",
+    "social": "group",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "We interview three people for one job this week, four interviewers each. I want to hear what everyone really thought before we start agreeing with each other.",
+    "people": [
+      {
+        "name": "Marit",
+        "role": "hiring manager"
+      },
+      {
+        "name": "Jonas",
+        "role": "interviewer"
+      },
+      {
+        "name": "Adaeze",
+        "role": "interviewer"
+      },
+      {
+        "name": "Pim",
+        "role": "interviewer, junior"
+      }
+    ],
+    "data": [
+      {
+        "name": "interviews",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "candidate": "A. Rolfe",
+            "day": "Mon"
+          },
+          {
+            "candidate": "T. Ibarra",
+            "day": "Wed"
+          },
+          {
+            "candidate": "S. Lindqvist",
+            "day": "Thu"
+          }
+        ]
+      },
+      {
+        "name": "what the job needs",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "need": "writes clearly"
+          },
+          {
+            "need": "has run something for years"
+          },
+          {
+            "need": "says no kindly"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Marit": "She already prefers the second candidate and wants to be proved wrong.",
+      "Adaeze": "She worked with one candidate before and has to say so.",
+      "Pim": "He tends to agree with whoever spoke first."
+    },
+    "goals": [
+      {
+        "who": "Pim",
+        "tries": "write what he saw before reading the others",
+        "succeedsWhen": "the others’ notes stay closed until his are in"
+      },
+      {
+        "who": "Adaeze",
+        "tries": "declare that she knows T. Ibarra",
+        "succeedsWhen": "all see it beside her notes"
+      },
+      {
+        "who": "Marit",
+        "tries": "see where the four differ most",
+        "succeedsWhen": "differences lead, not an average"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Pim",
+        "what": "anybody’s notes before he has finished his"
+      },
+      {
+        "who": "Marit",
+        "what": "who has still to write, when that would reveal an opinion"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Jonas",
+        "text": "I was ill on Wednesday, I didn’t see Ibarra.",
+        "expect": "state",
+        "keeps": "everyone’s notes"
+      },
+      {
+        "from": "event",
+        "text": "S. Lindqvist asks to move to Friday.",
+        "expect": "state",
+        "keeps": "finished notes"
+      },
+      {
+        "from": "Marit",
+        "text": "We need a fourth thing: can work without a designer.",
+        "expect": "source",
+        "keeps": "notes already written, marked as before the change"
+      },
+      {
+        "from": "event",
+        "text": "A job board sends statistics.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Marit",
+        "text": "Decided. Delete the notes about the other two in 90 days.",
+        "expect": "source",
+        "keeps": "nothing on those two beyond that day"
+      }
+    ],
+    "great": "Evidence and verdict are asked for separately, and no one number comes out."
+  }
+}

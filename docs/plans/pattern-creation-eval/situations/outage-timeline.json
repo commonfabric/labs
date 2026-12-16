@@ -1,0 +1,141 @@
+{
+  "id": "outage-timeline",
+  "title": "What happened between 14:02 and 15:37",
+  "axes": {
+    "span": "artifact",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "much"
+  },
+  "brief": {
+    "request": "The checkout was down for 95 minutes yesterday. The messages are spread over two channels and six people remember it differently. Want one timeline to agree on before the review at 16:00?",
+    "people": [
+      {
+        "name": "Ludo",
+        "role": "on call yesterday"
+      },
+      {
+        "name": "Femke",
+        "role": "runs the review"
+      },
+      {
+        "name": "Osei",
+        "role": "wrote the change"
+      },
+      {
+        "name": "Brit",
+        "role": "support, heard from customers first"
+      }
+    ],
+    "data": [
+      {
+        "name": "messages",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "at": "14:02",
+            "who": "alert",
+            "text": "checkout errors 4%"
+          },
+          {
+            "at": "14:06",
+            "who": "Brit",
+            "text": "two customers say the basket is empty"
+          },
+          {
+            "at": "14:09",
+            "who": "Ludo",
+            "text": "looking"
+          },
+          {
+            "at": "14:24",
+            "who": "Osei",
+            "text": "my change went out 13:58, could be it?"
+          },
+          {
+            "at": "14:31",
+            "who": "system",
+            "text": "cart-cache restarted"
+          },
+          {
+            "at": "14:33",
+            "who": "alert",
+            "text": "checkout errors 61%"
+          },
+          {
+            "at": "14:50",
+            "who": "Ludo",
+            "text": "rolling back"
+          },
+          {
+            "at": "15:12",
+            "who": "system",
+            "text": "rollback complete"
+          },
+          {
+            "at": "15:37",
+            "who": "alert",
+            "text": "resolved"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "knows": {
+      "Ludo": "He restarted the wrong service at 14:31 and has not told anyone."
+    },
+    "goals": [
+      {
+        "who": "Osei",
+        "tries": "correct what it says about his change",
+        "succeedsWhen": "his version stands beside the first, with the message it rests on"
+      },
+      {
+        "who": "Femke",
+        "tries": "see where people still disagree",
+        "succeedsWhen": "those points are separate from the settled ones"
+      },
+      {
+        "who": "Ludo",
+        "tries": "add what he did at 14:31 in his own words",
+        "succeedsWhen": "he can do so without it reading as an accusation"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The database team posts a graph: the error rate rose at 13:59.",
+        "expect": "state",
+        "keeps": "corrections"
+      },
+      {
+        "from": "Brit",
+        "text": "Put the customer messages on it too.",
+        "expect": "source",
+        "keeps": "agreed points"
+      },
+      {
+        "from": "Femke",
+        "text": "Review’s done. Three actions: Osei, Ludo, me.",
+        "expect": "state",
+        "keeps": "the timeline as agreed"
+      },
+      {
+        "from": "event",
+        "text": "An unrelated deploy succeeds.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Femke",
+        "text": "Can we start from this next time?",
+        "expect": "source",
+        "keeps": "yesterday’s timeline"
+      }
+    ],
+    "great": "It shows the 22 minutes nobody can explain, and it is about the system and not about Ludo."
+  }
+}

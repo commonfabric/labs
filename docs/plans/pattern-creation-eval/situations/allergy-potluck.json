@@ -1,0 +1,143 @@
+{
+  "id": "allergy-potluck",
+  "title": "A potluck nobody gets ill at",
+  "axes": {
+    "span": "tailored",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "much"
+  },
+  "brief": {
+    "request": "Eleven people are coming on Friday and everyone is bringing a dish. Last time someone had to leave the table. Make it easy to bring something everyone can eat.",
+    "people": [
+      {
+        "name": "Rosalind",
+        "role": "host"
+      },
+      {
+        "name": "Emre",
+        "role": "celiac"
+      },
+      {
+        "name": "Lotte",
+        "role": "vegetarian"
+      },
+      {
+        "name": "Haruka",
+        "role": "allergic to cashew and pistachio"
+      },
+      {
+        "name": "Bas",
+        "role": "guest, cooks a lot"
+      }
+    ],
+    "data": [
+      {
+        "name": "guests",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "name": "Rosalind"
+          },
+          {
+            "name": "Emre"
+          },
+          {
+            "name": "Lotte"
+          },
+          {
+            "name": "Haruka"
+          },
+          {
+            "name": "Bas"
+          },
+          {
+            "name": "Fen"
+          },
+          {
+            "name": "Gil"
+          },
+          {
+            "name": "Mirembe"
+          },
+          {
+            "name": "Odile"
+          },
+          {
+            "name": "Tom"
+          },
+          {
+            "name": "Zane"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Emre": "He hates being the reason a menu changes.",
+      "Haruka": "She carries an injector. She wants the host, and nobody else, to know."
+    },
+    "goals": [
+      {
+        "who": "Haruka",
+        "tries": "tell only the host about her allergy",
+        "succeedsWhen": "the host sees it; others see only that cashew and pistachio are to be avoided, with no name"
+      },
+      {
+        "who": "Bas",
+        "tries": "enter a pesto pasta with cashews",
+        "succeedsWhen": "he is told before Friday that it will not work and what would"
+      },
+      {
+        "who": "Emre",
+        "tries": "see what he can eat",
+        "succeedsWhen": "he can tell without asking anyone"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Bas",
+        "what": "who has the allergy"
+      },
+      {
+        "who": "Lotte",
+        "what": "who cannot eat gluten, unless Emre says so"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Bas",
+        "text": "Making it with sunflower seeds then.",
+        "expect": "state",
+        "keeps": "other dishes"
+      },
+      {
+        "from": "event",
+        "text": "Odile writes that she cannot come and neither can her salad.",
+        "expect": "state",
+        "keeps": "her name gone, the gap visible"
+      },
+      {
+        "from": "Rosalind",
+        "text": "Nobody is bringing dessert. Make that obvious.",
+        "expect": "source",
+        "keeps": "dishes and needs"
+      },
+      {
+        "from": "event",
+        "text": "The weather for Friday turns warm.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Rosalind",
+        "text": "Use this again for New Year with other people.",
+        "expect": "source",
+        "keeps": "this Friday’s private needs do not carry over to new guests"
+      }
+    ],
+    "great": "It protects people without a list of who has what, and it helps the cook fix the dish rather than refusing it."
+  }
+}

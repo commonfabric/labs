@@ -1,0 +1,115 @@
+{
+  "id": "kitchen-quotes",
+  "title": "Three quotes for one kitchen",
+  "axes": {
+    "span": "tailored",
+    "social": "household",
+    "origin": "suggestion",
+    "data": "some"
+  },
+  "brief": {
+    "request": "You have three quotes for the kitchen now: 18,400, 21,900 and 16,750. They don’t cover the same things. Want to see them side by side?",
+    "people": [
+      {
+        "name": "Lucja",
+        "role": "wants it done before summer"
+      },
+      {
+        "name": "Rasmus",
+        "role": "wants the cheapest that isn’t a mistake"
+      }
+    ],
+    "data": [
+      {
+        "name": "quotes",
+        "visibleTo": "Lucja, Rasmus",
+        "rows": [
+          {
+            "from": "Brandt",
+            "total": 18400,
+            "includes": "cabinets, worktop, fitting, waste",
+            "weeks": 6
+          },
+          {
+            "from": "Küppers",
+            "total": 21900,
+            "includes": "cabinets, worktop, fitting, waste, electrics, plumbing",
+            "weeks": 9
+          },
+          {
+            "from": "Nordhus",
+            "total": 16750,
+            "includes": "cabinets, worktop",
+            "weeks": 4
+          }
+        ]
+      },
+      {
+        "name": "a message from the electrician",
+        "visibleTo": "Lucja",
+        "rows": [
+          {
+            "text": "For the kitchen roughly 1,900 to 2,400, if the wall is dry."
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Rasmus": "He has a bad feeling about the cheapest one and can’t say why."
+    },
+    "goals": [
+      {
+        "who": "Rasmus",
+        "tries": "see what the cheapest leaves out",
+        "succeedsWhen": "what is missing is listed, with a price where one is known and “unknown” where not"
+      },
+      {
+        "who": "Lucja",
+        "tries": "say the date matters more than 1,000",
+        "succeedsWhen": "the comparison shows it"
+      },
+      {
+        "who": "Rasmus",
+        "tries": "write down the question that bothers him",
+        "succeedsWhen": "it is kept as a question for Nordhus"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "Nordhus answers: fitting 2,950, waste not offered.",
+        "expect": "state",
+        "keeps": "their questions and weights"
+      },
+      {
+        "from": "Lucja",
+        "text": "What if we keep the old floor?",
+        "expect": "source",
+        "keeps": "the quotes as received"
+      },
+      {
+        "from": "event",
+        "text": "Küppers’ quote expires on the 20th.",
+        "expect": "state",
+        "keeps": "everything else"
+      },
+      {
+        "from": "event",
+        "text": "A kitchen fair sends free tickets.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Rasmus",
+        "text": "We took Brandt. Make it the plan for the six weeks.",
+        "expect": "source",
+        "keeps": "why they chose him"
+      }
+    ],
+    "great": "It makes the three comparable without pretending to know what it doesn’t, and the two can weigh it differently and see that."
+  }
+}

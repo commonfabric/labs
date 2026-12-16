@@ -1,0 +1,127 @@
+{
+  "id": "pram-giveaway",
+  "title": "Giving the baby things away fairly",
+  "axes": {
+    "span": "tailored",
+    "social": "open",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "We’re done with baby things. I want to give them away in the house: 34 flats, I know maybe eight people. No running down the stairs because someone was two seconds faster.",
+    "people": [
+      {
+        "name": "Folke",
+        "role": "giving things away"
+      },
+      {
+        "name": "Ginny",
+        "role": "3rd floor, due in March"
+      },
+      {
+        "name": "Hamid",
+        "role": "5th floor, collects things for a shelter"
+      },
+      {
+        "name": "Iva",
+        "role": "1st floor, wants the pram too"
+      }
+    ],
+    "data": [
+      {
+        "name": "things",
+        "visibleTo": "all who have the link",
+        "rows": [
+          {
+            "thing": "pram",
+            "note": "one squeaky wheel"
+          },
+          {
+            "thing": "cot",
+            "note": "screws in a bag"
+          },
+          {
+            "thing": "winter suits",
+            "note": "sizes 62 to 80, five of them"
+          },
+          {
+            "thing": "bottle warmer"
+          },
+          {
+            "thing": "books",
+            "note": "a box"
+          },
+          {
+            "thing": "high chair"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Folke": "He would like the pram to go to the family on the 4th floor and knows that is not fair."
+    },
+    "goals": [
+      {
+        "who": "Iva",
+        "tries": "say she would like the pram and why",
+        "succeedsWhen": "until the evening she sees how many asked, and not who"
+      },
+      {
+        "who": "Hamid",
+        "tries": "take everything nobody wants",
+        "succeedsWhen": "he gets it only after the others have had their chance"
+      },
+      {
+        "who": "Folke",
+        "tries": "settle the pram between two people",
+        "succeedsWhen": "by a draw everyone can check"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Iva",
+        "what": "the names and reasons of others who asked for the same thing"
+      },
+      {
+        "who": "Ginny",
+        "what": "Folke’s wish about the 4th floor"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Folke",
+        "text": "The high chair broke when I tested it.",
+        "expect": "state",
+        "keeps": "other requests"
+      },
+      {
+        "from": "Ginny",
+        "text": "I only need two of the suits.",
+        "expect": "source",
+        "keeps": "requests for the suits"
+      },
+      {
+        "from": "event",
+        "text": "Someone new moves in on the 2nd floor and opens the link.",
+        "expect": "nothing",
+        "keeps": "a newcomer can already ask"
+      },
+      {
+        "from": "Iva",
+        "text": "I won but I don’t need it any more.",
+        "expect": "state",
+        "keeps": "the draw’s record"
+      },
+      {
+        "from": "Folke",
+        "text": "All gone. Flat 12 wants to do it with skis.",
+        "expect": "source",
+        "keeps": "the finished round"
+      }
+    ],
+    "great": "A stranger understands the rule in one sentence, and losing a draw feels all right because it could be watched."
+  }
+}

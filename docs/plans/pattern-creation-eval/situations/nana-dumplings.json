@@ -1,0 +1,120 @@
+{
+  "id": "nana-dumplings",
+  "title": "Nana’s dumplings, as she actually makes them",
+  "axes": {
+    "span": "artifact",
+    "social": "household",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "I wrote down what Nana did while she made her dumplings on Sunday. Turn my notes into something I can cook from next weekend with my brother, who has never made them.",
+    "people": [
+      {
+        "name": "Jun",
+        "role": "took the notes"
+      },
+      {
+        "name": "Wei",
+        "role": "her brother, first time"
+      },
+      {
+        "name": "Nana",
+        "role": "the cook"
+      }
+    ],
+    "data": [
+      {
+        "name": "notes",
+        "visibleTo": "Jun",
+        "rows": [
+          {
+            "at": "10:05",
+            "text": "flour, “until it looks like snow on a car”, weighed it after: 480 g"
+          },
+          {
+            "at": "10:12",
+            "text": "water hot but she can keep a finger in it. 260 ml. Stir with chopsticks NOT hands"
+          },
+          {
+            "at": "10:20",
+            "text": "cover, leave it. “Until you have finished your tea”, was 35 min"
+          },
+          {
+            "at": "10:30",
+            "text": "cabbage salted, squeezed in a cloth, 2 times. She says everybody forgets the second"
+          },
+          {
+            "at": "10:50",
+            "text": "pork 400 g, ginger, white pepper, stir ONE direction"
+          },
+          {
+            "at": "11:15",
+            "text": "pleats: 7. Mine fell open. She says wet only half the edge"
+          },
+          {
+            "at": "11:40",
+            "text": "boil, cold water in three times"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Wei": "He reads the steps on his phone with flour on his hands."
+    },
+    "goals": [
+      {
+        "who": "Wei",
+        "tries": "cook step by step without losing his place",
+        "succeedsWhen": "the step survives locking the phone"
+      },
+      {
+        "who": "Jun",
+        "tries": "make it for eight instead of four",
+        "succeedsWhen": "the amounts change and Nana’s sayings do not"
+      },
+      {
+        "who": "Wei",
+        "tries": "find out what the second squeeze is for while he is at that step",
+        "succeedsWhen": "the note is on that step"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "Jun",
+        "text": "Nana read it and says it’s white pepper AND a little sugar.",
+        "expect": "source",
+        "keeps": "the place Wei has reached"
+      },
+      {
+        "from": "Wei",
+        "text": "Can I tick off what we already have at home?",
+        "expect": "source",
+        "keeps": "amounts chosen"
+      },
+      {
+        "from": "event",
+        "text": "Jun’s phone adds a photo of the pleats from Sunday.",
+        "expect": "source",
+        "keeps": "notes and ticks"
+      },
+      {
+        "from": "Nana",
+        "text": "My sister wants it too, for two people.",
+        "expect": "nothing",
+        "keeps": "Jun and Wei’s own progress; it already scales"
+      },
+      {
+        "from": "Jun",
+        "text": "We made them. Let us each write how it went.",
+        "expect": "source",
+        "keeps": "the recipe text"
+      }
+    ],
+    "great": "Nana’s measures stay beside the weighed ones, and the two mistakes everybody makes are where they happen."
+  }
+}

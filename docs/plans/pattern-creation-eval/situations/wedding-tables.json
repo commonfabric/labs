@@ -1,0 +1,140 @@
+{
+  "id": "wedding-tables",
+  "title": "Seating 64 people without a war",
+  "axes": {
+    "span": "tailored",
+    "social": "household",
+    "origin": "person",
+    "data": "much"
+  },
+  "brief": {
+    "request": "We’re getting married in three weeks: 64 guests, eight round tables of eight. We’ve been moving paper slips for two evenings. Help.",
+    "people": [
+      {
+        "name": "Imre",
+        "role": "getting married"
+      },
+      {
+        "name": "Katalin",
+        "role": "getting married"
+      },
+      {
+        "name": "Bence",
+        "role": "best man, will run the room"
+      }
+    ],
+    "data": [
+      {
+        "name": "guests",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "group": "Katalin’s family",
+            "n": 18
+          },
+          {
+            "group": "Imre’s family",
+            "n": 15
+          },
+          {
+            "group": "old school friends",
+            "n": 9
+          },
+          {
+            "group": "colleagues",
+            "n": 8
+          },
+          {
+            "group": "neighbors",
+            "n": 4
+          },
+          {
+            "group": "children",
+            "n": 6
+          },
+          {
+            "group": "band",
+            "n": 4
+          }
+        ]
+      },
+      {
+        "name": "wishes",
+        "visibleTo": "Imre, Katalin",
+        "rows": [
+          {
+            "rule": "children at one table beside their parents’"
+          },
+          {
+            "rule": "grandmother far from the band"
+          },
+          {
+            "rule": "aunt Zita and uncle Lajos apart"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "knows": {
+      "Katalin": "Her aunt and her uncle have not spoken since 2019; Imre’s family doesn’t know."
+    },
+    "goals": [
+      {
+        "who": "Katalin",
+        "tries": "move one person and see what it breaks",
+        "succeedsWhen": "the rule it breaks is named at once"
+      },
+      {
+        "who": "Imre",
+        "tries": "work on it at the same time from the train",
+        "succeedsWhen": "neither undoes the other"
+      },
+      {
+        "who": "Bence",
+        "tries": "find where Mr. Halász sits",
+        "succeedsWhen": "a search, one table, no reasons"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Bence",
+        "what": "why Zita and Lajos are apart"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "Two colleagues cancel and a cousin brings a partner.",
+        "expect": "state",
+        "keeps": "every table nobody touched"
+      },
+      {
+        "from": "Imre",
+        "text": "The hall has seven round tables and one long one.",
+        "expect": "source",
+        "keeps": "who sits with whom as far as it fits"
+      },
+      {
+        "from": "Katalin",
+        "text": "Can it suggest something for the old friends?",
+        "expect": "source",
+        "keeps": "placements they made; a suggestion is only a suggestion"
+      },
+      {
+        "from": "event",
+        "text": "The florist confirms the delivery.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Bence",
+        "text": "I need a version to print for the door.",
+        "expect": "source",
+        "keeps": "the plan"
+      }
+    ],
+    "great": "Moving a person feels like moving a paper slip, and the plan remembers the two evenings of thought behind it."
+  }
+}

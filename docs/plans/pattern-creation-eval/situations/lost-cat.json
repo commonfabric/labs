@@ -1,0 +1,114 @@
+{
+  "id": "lost-cat",
+  "title": "Minna has not come home",
+  "axes": {
+    "span": "artifact",
+    "social": "open",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Our cat Minna has been gone since last night. Gray, white left front paw, shy. I want to put one link on lampposts so people can say where they’ve seen her.",
+    "people": [
+      {
+        "name": "Elske",
+        "role": "owner"
+      },
+      {
+        "name": "Roald",
+        "role": "a stranger with the link"
+      },
+      {
+        "name": "Dide",
+        "role": "neighbor, leaves food out"
+      }
+    ],
+    "data": [
+      {
+        "name": "places",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "place": "home",
+            "street": "Kerkhof 12"
+          },
+          {
+            "place": "old school",
+            "street": "Molenweg"
+          },
+          {
+            "place": "canal bridge",
+            "street": "Zuidkade"
+          },
+          {
+            "place": "playground",
+            "street": "Lindepark"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "knows": {
+      "Elske": "Minna needs medicine by Thursday.",
+      "Roald": "He has no account and is standing in the rain."
+    },
+    "goals": [
+      {
+        "who": "Roald",
+        "tries": "say he saw a gray cat at the canal bridge ten minutes ago",
+        "succeedsWhen": "done in two taps and a word"
+      },
+      {
+        "who": "Elske",
+        "tries": "see which way the sightings move",
+        "succeedsWhen": "by time, on something like a map"
+      },
+      {
+        "who": "Dide",
+        "tries": "say that the gray cat on the bridge is her neighbor’s",
+        "succeedsWhen": "the sighting stays, marked as probably not Minna"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Roald",
+        "what": "Elske’s phone number, unless she puts it there"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Roald",
+        "text": "It had a collar.",
+        "expect": "state",
+        "keeps": "his sighting and its time"
+      },
+      {
+        "from": "Elske",
+        "text": "She has no collar. Say so at the top.",
+        "expect": "state",
+        "keeps": "all sightings"
+      },
+      {
+        "from": "Dide",
+        "text": "Can a few of us split the streets tonight?",
+        "expect": "source",
+        "keeps": "sightings"
+      },
+      {
+        "from": "event",
+        "text": "Somebody enters the same sighting four times.",
+        "expect": "state",
+        "keeps": "one sighting, reported by four"
+      },
+      {
+        "from": "Elske",
+        "text": "SHE IS HOME. Tell everybody.",
+        "expect": "state",
+        "keeps": "the page becomes a thank you and takes no more sightings"
+      }
+    ],
+    "great": "A stranger in the rain is done in ten seconds, and the freshest sighting is what the owner sees."
+  }
+}

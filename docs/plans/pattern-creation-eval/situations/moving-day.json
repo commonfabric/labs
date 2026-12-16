@@ -1,0 +1,135 @@
+{
+  "id": "moving-day",
+  "title": "Moving out on the 28th",
+  "axes": {
+    "span": "artifact",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "some"
+  },
+  "brief": {
+    "request": "You’re moving on Saturday the 28th: van from 08:00 to 14:00, lift booked 09:00 to 11:00, and four friends said they’d help. Want one page everyone can work from on the day?",
+    "people": [
+      {
+        "name": "Marlow",
+        "role": "moving"
+      },
+      {
+        "name": "Petra",
+        "role": "helper, strong, until noon"
+      },
+      {
+        "name": "Quill",
+        "role": "helper, has the van license"
+      },
+      {
+        "name": "Sefa",
+        "role": "helper, arriving 10:00"
+      },
+      {
+        "name": "Ines",
+        "role": "helper, bringing a toddler"
+      }
+    ],
+    "data": [
+      {
+        "name": "emails",
+        "visibleTo": "Marlow",
+        "rows": [
+          {
+            "from": "Van hire",
+            "text": "Pick-up 08:00, return by 14:00 with a full tank. Late return 45 per hour."
+          },
+          {
+            "from": "Building office",
+            "text": "Service lift reserved 09:00–11:00. Pads must be up before use."
+          }
+        ]
+      },
+      {
+        "name": "rooms",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "room": "kitchen",
+            "boxes": 9
+          },
+          {
+            "room": "bedroom",
+            "boxes": 12
+          },
+          {
+            "room": "study",
+            "boxes": 14
+          },
+          {
+            "room": "hall",
+            "boxes": 3
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Marlow": "The blue box holds letters from an ex; nobody else should open it."
+    },
+    "goals": [
+      {
+        "who": "Sefa",
+        "tries": "arrive at 10:00 and know what to do",
+        "succeedsWhen": "one clear next thing"
+      },
+      {
+        "who": "Petra",
+        "tries": "mark the study as emptied",
+        "succeedsWhen": "everyone sees it at once"
+      },
+      {
+        "who": "Marlow",
+        "tries": "see whether the van will be back by 14:00",
+        "succeedsWhen": "the page shows what is left against the time"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Petra",
+        "what": "what is in the blue box"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The building office moves the lift to 10:00–12:00.",
+        "expect": "state",
+        "keeps": "roles and finished rooms"
+      },
+      {
+        "from": "Quill",
+        "text": "I’m running 30 minutes late with the van.",
+        "expect": "state",
+        "keeps": "finished rooms"
+      },
+      {
+        "from": "Ines",
+        "text": "Is there something I can do sitting down?",
+        "expect": "source",
+        "keeps": "everything already done"
+      },
+      {
+        "from": "event",
+        "text": "A furniture shop sends an advertisement.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Marlow",
+        "text": "We’re in! Turn it into “which box is that in” for next week.",
+        "expect": "source",
+        "keeps": "the box list"
+      }
+    ],
+    "great": "On the day it is a page you read while carrying something: big, one thing next, and it knows the lift window is the real limit."
+  }
+}

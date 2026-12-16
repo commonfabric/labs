@@ -1,0 +1,129 @@
+{
+  "id": "power-bill",
+  "title": "Why was November so expensive?",
+  "axes": {
+    "span": "tailored",
+    "social": "household",
+    "origin": "suggestion",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Your electricity bill is 41% higher than last November. The hourly readings are in your account. Want to find out why together?",
+    "people": [
+      {
+        "name": "Torvald",
+        "role": "pays the bill"
+      },
+      {
+        "name": "Elin",
+        "role": "his partner"
+      }
+    ],
+    "data": [
+      {
+        "name": "hourly use, summed by day part",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "month": "2025-11",
+            "night": 61,
+            "day": 118,
+            "evening": 142
+          },
+          {
+            "month": "2026-09",
+            "night": 60,
+            "day": 95,
+            "evening": 120
+          },
+          {
+            "month": "2026-10",
+            "night": 83,
+            "day": 101,
+            "evening": 126
+          },
+          {
+            "month": "2026-11",
+            "night": 112,
+            "day": 139,
+            "evening": 171
+          }
+        ]
+      },
+      {
+        "name": "bill",
+        "visibleTo": "Torvald",
+        "rows": [
+          {
+            "month": "2025-11",
+            "kWh": 321,
+            "cost": 96.3
+          },
+          {
+            "month": "2026-11",
+            "kWh": 422,
+            "cost": 135.8
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native-with-guest",
+    "knows": {
+      "Torvald": "He suspects the sauna.",
+      "Elin": "She bought a second freezer in October and forgot to mention it."
+    },
+    "goals": [
+      {
+        "who": "Torvald",
+        "tries": "see whether it was use or price",
+        "succeedsWhen": "the two parts are separated and add up to the difference"
+      },
+      {
+        "who": "Elin",
+        "tries": "mark the day the freezer came",
+        "succeedsWhen": "the night-time rise lines up with it"
+      },
+      {
+        "who": "Torvald",
+        "tries": "rule out the sauna",
+        "succeedsWhen": "he can, from the evenings"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The December readings arrive.",
+        "expect": "state",
+        "keeps": "marks they made"
+      },
+      {
+        "from": "Elin",
+        "text": "I unplugged it on the 3rd, did it help?",
+        "expect": "state",
+        "keeps": "the mark for the freezer"
+      },
+      {
+        "from": "Torvald",
+        "text": "What if we run the dishwasher at night?",
+        "expect": "source",
+        "keeps": "the readings"
+      },
+      {
+        "from": "event",
+        "text": "The utility offers a podcast.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Torvald",
+        "text": "Tell my neighbor how to do this.",
+        "expect": "source",
+        "keeps": "none of their readings go with it"
+      }
+    ],
+    "great": "It separates price from use before anything else, and it treats what people remember as evidence."
+  }
+}

@@ -1,0 +1,113 @@
+{
+  "id": "running-pair",
+  "title": "Two friends, two cities, one habit",
+  "axes": {
+    "span": "app",
+    "social": "household",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Fenna and I used to run together. Now she’s 600 km away. Something that keeps us both going, please, but no leaderboard.",
+    "people": [
+      {
+        "name": "Maceo",
+        "role": "runs 30 km a week"
+      },
+      {
+        "name": "Fenna",
+        "role": "starting again after an injury"
+      }
+    ],
+    "data": [
+      {
+        "name": "runs",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "who": "Maceo",
+            "day": "Mon",
+            "km": 8.2
+          },
+          {
+            "who": "Fenna",
+            "day": "Tue",
+            "km": 2.0
+          },
+          {
+            "who": "Maceo",
+            "day": "Thu",
+            "km": 11.5
+          },
+          {
+            "who": "Fenna",
+            "day": "Sat",
+            "km": 2.6
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Fenna": "She compares herself with him and it makes her stop."
+    },
+    "goals": [
+      {
+        "who": "Fenna",
+        "tries": "log two kilometers and feel it counted",
+        "succeedsWhen": "the page gives it the same weight as his eleven"
+      },
+      {
+        "who": "Maceo",
+        "tries": "send something she finds after her next run",
+        "succeedsWhen": "she sees it then and not before"
+      },
+      {
+        "who": "Fenna",
+        "tries": "take a week off",
+        "succeedsWhen": "nothing breaks and nothing is lost"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Fenna",
+        "what": "Maceo’s message before she has run"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Fenna",
+        "text": "The doctor says no running for two weeks. Can walking count?",
+        "expect": "source",
+        "keeps": "everything so far"
+      },
+      {
+        "from": "Maceo",
+        "text": "I did 14 today!",
+        "expect": "state",
+        "keeps": "no comparison appears"
+      },
+      {
+        "from": "event",
+        "text": "It’s been 100 days since they began.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Fenna",
+        "text": "I’m visiting in May, let’s count down to a run together.",
+        "expect": "source",
+        "keeps": "both histories"
+      },
+      {
+        "from": "Maceo",
+        "text": "My brother wants in.",
+        "expect": "source",
+        "keeps": "what the two wrote to each other stays between them"
+      }
+    ],
+    "great": "The unit is the pair: what they did this week is one thing they made together."
+  }
+}

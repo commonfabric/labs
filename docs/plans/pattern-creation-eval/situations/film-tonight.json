@@ -1,0 +1,127 @@
+{
+  "id": "film-tonight",
+  "title": "Which film, in the next ten minutes",
+  "axes": {
+    "span": "app",
+    "social": "household",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Four of us on the sofa, and by the time we’ve picked a film it’s too late to watch one. Make picking take two minutes.",
+    "people": [
+      {
+        "name": "Beata",
+        "role": "wants something short"
+      },
+      {
+        "name": "Olek",
+        "role": "has seen everything"
+      },
+      {
+        "name": "Hanne",
+        "role": "13, no horror"
+      },
+      {
+        "name": "Stig",
+        "role": "does not mind"
+      }
+    ],
+    "data": [
+      {
+        "name": "the list on the fridge",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "film": "The Weather Station",
+            "min": 94
+          },
+          {
+            "film": "Larkspur",
+            "min": 141
+          },
+          {
+            "film": "Second Floor, Left",
+            "min": 88,
+            "note": "horror"
+          },
+          {
+            "film": "Two for the Ferry",
+            "min": 102
+          },
+          {
+            "film": "Paper Lions",
+            "min": 118
+          },
+          {
+            "film": "The Understudy",
+            "min": 97
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "knows": {
+      "Beata": "She has to be up at five.",
+      "Hanne": "She does not want to say out loud that she is scared of it."
+    },
+    "goals": [
+      {
+        "who": "Hanne",
+        "tries": "rule something out without saying why",
+        "succeedsWhen": "it is gone, and nobody asks who"
+      },
+      {
+        "who": "Beata",
+        "tries": "be in bed by 22:30 when it is 20:40",
+        "succeedsWhen": "films that are too long are not offered"
+      },
+      {
+        "who": "Olek",
+        "tries": "not see films again he has seen",
+        "succeedsWhen": "his say is one of four"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "everyone",
+        "what": "who ruled a film out"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Stig",
+        "text": "Phone’s dead, count me in with Olek.",
+        "expect": "state",
+        "keeps": "the others’ picks"
+      },
+      {
+        "from": "Olek",
+        "text": "Add Night Orchard, 99 minutes.",
+        "expect": "state",
+        "keeps": "what has been ruled out"
+      },
+      {
+        "from": "Beata",
+        "text": "How about a rule that whoever lost last time picks?",
+        "expect": "source",
+        "keeps": "past evenings"
+      },
+      {
+        "from": "event",
+        "text": "A streaming service changes its prices.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Hanne",
+        "text": "We fell asleep. Keep it for tomorrow.",
+        "expect": "state",
+        "keeps": "which film, and who was there"
+      }
+    ],
+    "great": "It ends by itself. Ten minutes after it was opened there is a film on."
+  }
+}
