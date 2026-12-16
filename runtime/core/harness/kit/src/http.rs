@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 
-/// The largest request body the server reads, in bytes. A model request of
+/// The largest body the kit accepts, in bytes. A model request of
 /// the largest context a scenario builds is well under it.
 const MAX_BODY_BYTES: usize = 256 * 1024 * 1024;
 
@@ -497,8 +497,20 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
         response.status,
         reason(response.status)
     );
+    let bodyless = matches!(response.status, 100..=199 | 204);
     for (name, value) in &response.headers {
+        if bodyless
+            && (name.eq_ignore_ascii_case("content-length")
+                || name.eq_ignore_ascii_case("transfer-encoding"))
+        {
+            continue;
+        }
         head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if bodyless {
+        head.push_str("\r\n");
+        writer.write_all(head.as_bytes())?;
+        return writer.flush();
     }
     match &response.body {
         Body::Whole(bytes) => {
@@ -584,14 +596,12 @@ pub fn send(
         .ok_or_else(|| invalid("the status line has no status"))?;
     let headers = read_headers(&mut reader)?;
     let chunked = header(&headers, "transfer-encoding").is_some();
-    let body = if status == 204 {
+    let body = if matches!(status, 100..=199 | 204) {
         Vec::new()
     } else if chunked || header(&headers, "content-length").is_some() {
         read_body(&mut reader, &headers)?
     } else {
-        let mut body = Vec::new();
-        reader.read_to_end(&mut body)?;
-        body
+        read_close_delimited(&mut reader, MAX_BODY_BYTES)?
     };
     Ok(Response {
         status,
@@ -600,9 +610,44 @@ pub fn send(
     })
 }
 
+/// Reads through EOF or the first byte beyond the body limit.
+fn read_close_delimited(reader: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    reader.take((limit + 1) as u64).read_to_end(&mut body)?;
+    if body.len() > limit {
+        return Err(invalid("the response body is too large"));
+    }
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn informational_and_no_content_responses_omit_content_length() {
+        for status in [100, 103, 199, 204, 200] {
+            let mut bytes = Vec::new();
+            write_response(&mut bytes, &Response::empty(status)).unwrap();
+            let mut reader = bytes.as_slice();
+            read_line(&mut reader).unwrap();
+            let headers = read_headers(&mut reader).unwrap();
+            assert_eq!(
+                header(&headers, "content-length"),
+                (status == 200).then_some("0"),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn close_delimited_bodies_stop_at_the_first_excess_byte() {
+        assert_eq!(read_close_delimited(&b"abcd"[..], 4).unwrap(), b"abcd");
+        let mut reader = &b"abcdef"[..];
+        let error = read_close_delimited(&mut reader, 4).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(reader, b"f");
+    }
 
     fn echo() -> Arc<dyn Handler> {
         Arc::new(|request: Request| {

@@ -3,7 +3,11 @@
 
 use std::{
     env,
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::Duration,
 };
 
@@ -196,6 +200,7 @@ impl Finished {
 /// count calls and cancellations and signal each request for an outcome.
 struct Observer {
     server: Server,
+    generation: Arc<AtomicU64>,
     gets: mpsc::Receiver<Option<String>>,
     requests: Arc<Requests>,
     _dir: TempDir,
@@ -203,13 +208,22 @@ struct Observer {
 
 struct Requests {
     target: Address,
-    sent: mpsc::Sender<Option<String>>,
+    generation: Arc<AtomicU64>,
+    sent: Mutex<mpsc::Sender<Option<String>>>,
     posts: Mutex<Vec<Value>>,
     deletes: Mutex<Vec<String>>,
 }
 
 impl Requests {
-    fn forward(&self, request: &Request) -> Result<Response> {
+    /// Publishes a poll or failure only while its harness is current.
+    fn signal(&self, generation: u64, id: Option<String>) {
+        let sent = self.sent.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) == generation {
+            let _ = sent.send(id);
+        }
+    }
+
+    fn forward(&self, request: &Request, generation: u64) -> Result<Response> {
         let auth = request
             .header(ENDPOINT_SECRET_HEADER)
             .ok_or("Missing authorization.")?;
@@ -225,12 +239,12 @@ impl Requests {
         if request.method == "GET"
             && let Some(id) = request.path().strip_prefix("/calls/")
         {
-            let _ = self.sent.send(Some(id.to_owned()));
+            self.signal(generation, Some(id.to_owned()));
         }
-        let headers = [
-            (ENDPOINT_SECRET_HEADER, auth),
-            ("content-type", "application/json"),
-        ];
+        let mut headers = vec![(ENDPOINT_SECRET_HEADER, auth)];
+        if !request.body.is_empty() {
+            headers.push(("content-type", "application/json"));
+        }
         let mut response = http::send(
             &self.target,
             &request.method,
@@ -254,10 +268,10 @@ impl Requests {
                 "Invalid response.",
             )?;
             if request.method == "POST" && value["disposition"]["state"] != "pending" {
-                let _ = self.sent.send(None);
+                self.signal(generation, None);
             }
         } else {
-            let _ = self.sent.send(None);
+            self.signal(generation, None);
         }
         response
             .headers
@@ -270,29 +284,43 @@ impl Observer {
     fn new(target: &Address) -> Result<Self> {
         let dir = TempDir::new("o")?;
         let (sent, gets) = mpsc::channel();
+        let generation = Arc::new(AtomicU64::new(0));
         let requests = Arc::new(Requests {
             target: target.clone(),
-            sent,
+            generation: generation.clone(),
+            sent: Mutex::new(sent),
             posts: Mutex::default(),
             deletes: Mutex::default(),
         });
         let handler = requests.clone();
         let server = Server::start(
             Bind::Unix(dir.path().join("s")),
-            Arc::new(move |request: Request| match handler.forward(&request) {
-                Ok(response) => Reply::Respond(response),
-                Err(_) => {
-                    let _ = handler.sent.send(None);
-                    Reply::Drop
+            Arc::new(move |request: Request| {
+                let generation = handler.generation.load(Ordering::SeqCst);
+                match handler.forward(&request, generation) {
+                    Ok(response) => Reply::Respond(response),
+                    Err(_) => {
+                        handler.signal(generation, None);
+                        Reply::Drop
+                    }
                 }
             }),
         )?;
         Ok(Self {
             server,
+            generation,
             gets,
             requests,
             _dir: dir,
         })
+    }
+
+    /// Discards polls from the killed harness before its replacement starts.
+    fn begin_restart(&self) {
+        // Keep the drain from racing a sender between its check and send.
+        let _sent = self.requests.sent.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        while self.gets.try_recv().is_ok() {}
     }
 
     fn wait_for_get(&self) -> Result<String> {
@@ -436,6 +464,7 @@ fn pending(target: &Address, secret: &str, decision: Decision) -> Result<()> {
     } else {
         if matches!(decision, Decision::ApproveAfterRestart) {
             run.session.kill()?;
+            observed.begin_restart();
             run.session.start_again()?;
             require(
                 observed.wait_for_get()? == id,
@@ -507,4 +536,102 @@ pub fn check(target: Address, secret: &str) -> Result<()> {
     handles(&target, secret).map_err(|e| format!("T-TOOL-13 failed: {e}"))?;
     println!("PASS T-TOOL-13");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AUTH: &[(&str, &str)] = &[(ENDPOINT_SECRET_HEADER, "Bearer test")];
+
+    fn pending_reply() -> Reply {
+        Reply::Respond(Response::json(
+            200,
+            &json!({"disposition":{"state":"pending","on":"person"}}),
+        ))
+    }
+
+    #[test]
+    fn restart_discards_buffered_polls_for_a_fast_pending_endpoint() {
+        let target = Server::start(Bind::Loopback, Arc::new(|_: Request| pending_reply())).unwrap();
+        let observed = Observer::new(target.address()).unwrap();
+        let poll = |path| {
+            let response = http::send(observed.server.address(), "GET", path, AUTH, &[]).unwrap();
+            assert_eq!(response.status, 200);
+        };
+        poll("/calls/old");
+        assert_eq!(observed.wait_for_get().unwrap(), "old");
+        poll("/calls/old");
+        poll("/calls/old");
+
+        observed.begin_restart();
+        poll("/calls/new");
+        assert_eq!(observed.wait_for_get().unwrap(), "new");
+    }
+
+    #[test]
+    fn restart_ignores_a_failed_request_still_in_flight_when_killed() {
+        let (arrived, started) = mpsc::channel();
+        let (release, held) = mpsc::channel();
+        let held = Mutex::new(held);
+        let target = Server::start(
+            Bind::Loopback,
+            Arc::new(move |request: Request| {
+                if request.path() == "/calls/old" {
+                    arrived.send(()).unwrap();
+                    held.lock().unwrap().recv().unwrap();
+                    return Reply::Drop;
+                }
+                pending_reply()
+            }),
+        )
+        .unwrap();
+        let observed = Observer::new(target.address()).unwrap();
+        let address = observed.server.address().clone();
+        let old = std::thread::spawn(move || http::send(&address, "GET", "/calls/old", AUTH, &[]));
+        assert_eq!(observed.wait_for_get().unwrap(), "old");
+        started.recv_timeout(WAIT).unwrap();
+        observed.begin_restart();
+        release.send(()).unwrap();
+        assert!(old.join().unwrap().is_err());
+
+        http::send(observed.server.address(), "GET", "/calls/new", AUTH, &[]).unwrap();
+        assert_eq!(observed.wait_for_get().unwrap(), "new");
+    }
+
+    #[test]
+    fn forwarded_requests_declare_json_only_for_a_body() {
+        let (sent, received) = mpsc::channel();
+        let target = Server::start(
+            Bind::Loopback,
+            Arc::new(move |request: Request| {
+                sent.send(request.header("content-type").map(str::to_owned))
+                    .unwrap();
+                if request.method == "DELETE" {
+                    Reply::Respond(Response::empty(204))
+                } else {
+                    pending_reply()
+                }
+            }),
+        )
+        .unwrap();
+        let observed = Observer::new(target.address()).unwrap();
+        let mut call: Value = serde_json::from_str(include_str!(
+            "../../records/examples/CallRequest.list-flavors.json"
+        ))
+        .unwrap();
+        call["caller"] = json!({"shop":"north"});
+        let body = serde_json::to_vec(&call).unwrap();
+        for (method, path, bytes) in [
+            ("POST", "/calls", body.as_slice()),
+            ("GET", "/calls/id", &[]),
+            ("DELETE", "/calls/id", &[]),
+        ] {
+            http::send(observed.server.address(), method, path, AUTH, bytes).unwrap();
+        }
+        assert_eq!(
+            received.try_iter().collect::<Vec<_>>(),
+            [Some("application/json".into()), None, None]
+        );
+    }
 }

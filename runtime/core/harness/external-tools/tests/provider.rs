@@ -562,3 +562,21 @@ async fn tool_6_settled_and_recovered_outcomes_store_the_same_attachment() {
     assert_eq!(provider.outcome(call).await.unwrap(), Some(expected));
     assert_eq!(*saved.0.lock().unwrap(), [file.clone(), file]);
 }
+
+#[tokio::test]
+async fn pending_attachments_are_rejected_before_any_file_is_written() {
+    let mut body: Value = serde_json::from_str(include_str!(
+        "../../records/examples/ToolOutcome.attachment.json"
+    ))
+    .unwrap();
+    body["disposition"] = json!({"state":"pending","on":"person"});
+    let address = answering(response("200 OK", &body.to_string())).await;
+    let provider = provider(address, SECRET).unwrap();
+    let made = Made::new("call-1", "confirm_order");
+    for fault in [
+        provider.invoke(made.call()).await.unwrap_err(),
+        provider.outcome(made.call()).await.unwrap_err(),
+    ] {
+        assert!(fault.detail.unwrap().contains("pending"));
+    }
+}

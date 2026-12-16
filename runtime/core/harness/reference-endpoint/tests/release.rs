@@ -180,3 +180,16 @@ fn tool_41_requires_a_local_address_and_a_secret() {
             .success()
     );
 }
+
+#[test]
+fn check_rejects_port_zero_before_starting_scenarios() {
+    let dir = release();
+    let result = command(dir.path())
+        .args(["check", "http://127.0.0.1:0"])
+        .env_remove("ENDPOINT_SECRET")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let error = String::from_utf8_lossy(&result.stderr);
+    assert!(error.contains("nonzero port"), "{error}");
+}

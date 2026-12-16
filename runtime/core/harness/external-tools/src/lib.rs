@@ -287,8 +287,7 @@ impl ExternalTools {
         self.read_outcome(call, what, &reply).await
     }
 
-    /// Both an initial response and an outcome recovered by identifier
-    /// carry the bytes of every attachment (TOOL-6). Validate the whole
+    /// Only settled outcomes carry attachment bytes (TOOL-6). Validate the whole
     /// set before writing any file. A digest alone cannot select a file
     /// the session holds for another provider.
     async fn read_outcome(
@@ -298,6 +297,11 @@ impl ExternalTools {
         reply: &Reply,
     ) -> Result<ToolOutcome, Fault> {
         let mut outcome: ToolOutcome = self.read(what, reply)?;
+        if matches!(outcome.disposition, Disposition::Pending { .. })
+            && !outcome.attachment_data.is_empty()
+        {
+            return Err(self.broken(what, "a pending outcome carries attachment data"));
+        }
         let attachments = outcome
             .view
             .as_ref()

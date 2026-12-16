@@ -48,6 +48,9 @@ fn run(command: &str, target: &str) -> Result<()> {
         return Ok(());
     }
     let address = address(target)?;
+    if command == "check" && matches!(&address, Address::Loopback(socket) if socket.port() == 0) {
+        return Err("Expected a nonzero port for check.".into());
+    }
     let secret = std::env::var("ENDPOINT_SECRET").unwrap_or_default();
     if secret.is_empty() || !secret.bytes().all(|b| b.is_ascii_graphic()) {
         return Err("Set ENDPOINT_SECRET to a nonempty token of visible ASCII characters.".into());
