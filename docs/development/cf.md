@@ -52,7 +52,7 @@ to stderr.
 
 ## Test a pattern locally
 
-`cf test PATH... [--seed N] [--json] [--store-dir DIR]` compiles
+`cf test PATH... [--root DIR] [--seed N] [--json] [--store-dir DIR]` compiles
 `.test.ts` and `.test.tsx` files and runs each test in an isolated space.
 A directory such as `cf test patterns/` selects tests recursively in path
 order, skipping symbolic links. An empty selection or a file without an
@@ -62,6 +62,12 @@ It needs no deployment, credentials, or browser. The human-readable report
 prints the seed (default `0`), each result, and the source and field
 differences for a failing step. Use `--json` for one report on stdout and
 `--store-dir` to keep the stores and print their paths.
+
+Use `--root DIR` when a test or its pattern imports a sibling module.
+For example, `cf test --root patterns/system patterns/system/fabrichat`
+allows imports from `patterns/system/fabrifile`. The paths still select
+the tests. Each selected file and its local imports must resolve inside
+the root, including through symbolic links.
 
 See [Testing a compiled row pattern](pattern-tests.md) for a runnable example,
 the step functions, and how to reproduce failures.
@@ -322,6 +328,20 @@ and retry once within the server's retry window.
 returns its `branch` number. `merge SPACE N` merges it and `discard SPACE N`
 drops it. `undo SPACE EVENT_ID [--sender DID]` targets an event.
 `recover SPACE POSITION` requests reviewed recovery at a history position.
+
+## Reviewed pattern actions
+
+For a `TrustedActionWrite` handler, use the control that discloses the
+reviewed values in the shell. In `creation.json`, list a plan's lowercase
+hex hash in `endorsed_plans` to let the directory derive reviewed controls
+and inputs from its verified templates. The list defaults to empty.
+
+To endorse a single binding, add a `reviewed_actions` entry naming its
+exact plan hash, verb, template hash, and action. This entry takes
+precedence even for a listed plan. If its inputs differ from the mounted
+control's inputs, the directory refuses the action. Without either form
+of endorsement, the directory refuses review and commit. Calling the
+exported verb with `cf call` cannot supply a mounted control's gesture.
 
 ## Membership and sharing
 

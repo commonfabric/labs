@@ -1,5 +1,6 @@
 /** Routes the ordered WebSocket stream to independently authenticated leases. */
 
+import { decodePresence, type PresenceMessage } from "../protocol/presence.ts";
 import {
   type Delegation,
   encodeDelegation,
@@ -107,7 +108,7 @@ class Opening {
       clientNonce: this.nonce,
       signingKey: this.key.did,
       signature: this.key.sign(signed("open", nonce, identity + authority)),
-      understands: ["base"],
+      understands: ["base", "presence"],
       requires: ["base"],
       chain: chain.map(encodeDelegation),
       scope: scope && encodeScope(scope),
@@ -132,6 +133,7 @@ interface Lease {
 
   /** Accepts the next sequenced reply. */
   receive?: (message: Delivery) => void;
+  presence?: (message: PresenceMessage) => void;
 
   /** Rejects pending readers on this session. */
   end?: (error: Error) => void;
@@ -165,6 +167,15 @@ export class Connection {
         const bytes = new Uint8Array(data);
         if (bytes[5] >= 13 && bytes[5] <= 19) {
           this.#control(bytes);
+          return;
+        }
+        if (bytes[5] === 38) {
+          try {
+            const delta = decodePresence(bytes);
+            if (delta.kind === "presence") {
+              this.#leases.get(delta.session ?? 0)?.presence?.(delta);
+            }
+          } catch { /* A transient room cannot interrupt event delivery. */ }
           return;
         }
         const message = decodeDelivery(bytes);
@@ -220,10 +231,12 @@ export class Connection {
     session: number,
     receive: (message: Delivery) => void,
     end: (error: Error) => void,
+    presence?: (message: PresenceMessage) => void,
   ) {
     const lease = this.#leases.get(session);
     if (!lease) throw this.#failure ?? new Error("Row session closed");
     lease.receive = receive;
+    lease.presence = presence;
     lease.end = end;
   }
 

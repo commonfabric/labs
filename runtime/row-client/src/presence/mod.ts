@@ -80,7 +80,11 @@ export class PresenceStore {
   }
 
   /** Replaces the rooms of one subscription after first or a window move. */
-  replaceSubscription(subId: number, rooms: readonly PresenceRoom[]): void {
+  replaceSubscription(
+    subId: number,
+    rooms: readonly PresenceRoom[],
+    onLeave: "retain" | "discard" = "retain",
+  ): void {
     if (!this.#online) return;
     const next = new Set(rooms.map((room) => this.#state(room)));
     for (const [key, s] of this.#rooms) {
@@ -89,7 +93,10 @@ export class PresenceStore {
         s.subscriptions.add(subId);
       } else if (s.subscriptions.delete(subId) && !s.subscriptions.size) {
         s.leave();
-        if (!s.pending.size && s.confirmed?.value === undefined) {
+        if (
+          onLeave === "discard" ||
+          (!s.pending.size && s.confirmed?.value === undefined)
+        ) {
           this.#rooms.delete(key);
         }
       }
@@ -134,6 +141,14 @@ export class PresenceStore {
       this.#request();
     }
     return { ok: true };
+  }
+
+  /** Cancels a scheduled write while retaining remote entries and membership. */
+  suppress(room: PresenceRoom): void {
+    const state = this.#rooms.get(encodeRoom(room).toHex());
+    if (!state) return;
+    state.dirty = false;
+    state.confirmed = undefined;
   }
 
   /** Confirms all writes of an event, superseding older predictions in each room. */

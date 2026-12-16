@@ -120,7 +120,7 @@ export function surface(host: HTMLElement) {
       name.dataset.peer = peer.principal;
       name.style.setProperty("--ink", ink);
       name.style.setProperty("--wash", ink + "1c");
-      name.textContent = peer.name || peer.principal.slice(0, 10);
+      name.textContent = peer.name;
       name.title = peer.principal;
       names.append(name);
       const selected = span(peer.from, peer.to, "span");

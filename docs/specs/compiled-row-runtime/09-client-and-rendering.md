@@ -768,9 +768,13 @@ presence.
   starts from `default-src 'none'`. It admits the one script by its hash, the
   compilation of WebAssembly, inline styles, a worker made from a `blob:`
   location, and images, fonts, and media from `data:` and `blob:` locations.
-  It admits no connection, no frame, and no form target. A guest has no
-  network access. Beyond that the frame is given only what its guest node's
-  grants state (LANG-133), each a thing a game asks for: `pointer-lock` adds
+  It admits no connection, no frame, and no form target. The shell serves its
+  own HTML with `Content-Security-Policy: frame-src 'none'`. This restricts
+  where a guest can navigate its own frame: the browser loads `about:srcdoc`
+  under this policy and blocks HTTP navigation by `location.href`, a refresh
+  directive, or a link click before sending a request, including to the
+  shell's own origin. A guest has no network access. The frame receives only
+  the grants its guest node states (LANG-133). The `pointer-lock` grant adds
   the `sandbox` token that allows it, `gamepad` lets the frame read
   controllers, and `autoplay` lets media start with no gesture. A frame whose
   node states none has none of them. No declaration grants fullscreen, which
@@ -923,12 +927,14 @@ presence.
   guest node, by a request outside the socket with the session's token in a
   header ([CONN-13](17-connection-and-compatibility.md#opening-a-session)).
   The request names the plan by its hash and the file by its specifier. The
-  server returns the bytes to a session that may receive the plan (LABEL-96),
-  and the uniform refusal to any other. The client checks each file against
-  the hash in the guest node and makes no frame from a file that differs. A
-  file's bytes never change under a plan's hash, so the client keeps them for
-  as long as it keeps the plan. No `first` and no `frame` carries a guest's
-  file (CLIENT-86).
+  server returns the bytes to a session that may receive the plan (LABEL-96)
+  through a live engine or directory UI subscription. A row-only session,
+  a session whose last qualifying subscription ended, and a missing file all
+  receive an empty `404` with `Cache-Control: no-store`. The client checks each
+  file against the hash in the guest node and makes no frame from a file that
+  differs. A file's bytes never change under a plan's hash, so the client
+  keeps them for as long as it keeps the plan. No `first` and no `frame`
+  carries a guest's file (CLIENT-86).
 - **CLIENT-106.** The authoring package ships a _guest module_, which a
   guest's source imports and its build includes. It does the handshake of
   CLIENT-98, holds the current state, and types everything from the contract.
@@ -1102,8 +1108,9 @@ process, with the registered `cf-*` components.
   runtime.
   T-CORE-16 holds the size.
 - **T-CLIENT-16. Guest frames.** In each supported browser, a guest that tries
-  to fetch a location, open a socket, submit a form, open a window, or read
-  storage is blocked. It finds no window but its parent's: not a second guest
+  to fetch a location, open a socket, submit a form, open a window, navigate
+  its own frame to a same-origin or cross-origin HTTP URL, or read storage is
+  blocked. It finds no window but its parent's: not a second guest
   of the same page, by any index or name. A message posted to a guest's window
   by another frame is ignored. A script that is not the one the guest node
   names does not run. After a value confidential to its viewer is delivered to

@@ -228,30 +228,49 @@ describe("cause-assignments-dump", () => {
       await Deno.remove(scratch, { recursive: true });
     });
 
+    /** Give the dumper this checkout's compiler and a small Cell fixture. */
+    async function checkout() {
+      for (const dir of ["runtime", "tasks"]) {
+        await Deno.symlink(join(ROOT, dir), join(scratch, dir), {
+          type: "dir",
+        });
+      }
+      const patterns = join(scratch, "patterns");
+      await Deno.mkdir(patterns);
+      for (const file of parent(["Child"]).files) {
+        await Deno.writeTextFile(join(patterns, file.name), file.contents);
+      }
+      await Deno.writeTextFile(
+        join(patterns, "helper.ts"),
+        "export const n = 1;",
+      );
+      return scratch;
+    }
+
     it("writes an assignment for a pattern, the source alone for a helper module, and an error for a file that will not compile", async () => {
       const out = join(scratch, "dump.json");
 
       await runDump([
         "--root",
-        ROOT,
+        await checkout(),
         "--out",
         out,
-        "patterns/examples/clock/main.tsx",
-        "patterns/system/social-space/short-did.ts",
-        "patterns/examples/no-such-pattern.tsx",
+        "patterns/main.tsx",
+        "patterns/helper.ts",
+        "patterns/no-such-pattern.tsx",
       ]);
 
       const dumped: DumpOutput = JSON.parse(await Deno.readTextFile(out));
       expect(dumped.assignments.map(({ pattern }) => pattern)).toEqual([
-        "examples/clock/main.tsx",
+        "main.tsx",
       ]);
       expect(dumped.assignments[0].levels.length).toBeGreaterThan(0);
       expect(dumped.unassigned).toEqual([{
-        pattern: "system/social-space/short-did.ts",
+        pattern: "helper.ts",
         source: expect.stringMatching(/^[0-9a-f]{64}$/),
       }]);
       expect(dumped.errors).toEqual([{
-        pattern: "examples/no-such-pattern.tsx",
+        pattern: "no-such-pattern.tsx",
         error: expect.any(String),
       }]);
     });
@@ -261,7 +280,7 @@ describe("cause-assignments-dump", () => {
         runDump([
           "--out",
           join(scratch, "dump.json"),
-          "patterns/examples/clock/main.tsx",
+          "patterns/main.tsx",
         ]),
       ).rejects.toThrow("usage: cause-assignments-dump.ts --root <dir>");
       expect([...Deno.readDirSync(scratch)]).toEqual([]);
@@ -270,6 +289,7 @@ describe("cause-assignments-dump", () => {
     it("runs as a program, dumping the files its command line names", async () => {
       const out = join(scratch, "dump.json");
 
+      const root = await checkout();
       const { code, stderr } = await runDenoCommandWithTemporaryLock({
         root: ROOT,
         args: (lockPath) => [
@@ -281,11 +301,11 @@ describe("cause-assignments-dump", () => {
           "-A",
           join(ROOT, "tasks/cause-assignments-dump.ts"),
           "--root",
-          ROOT,
+          root,
           "--out",
           out,
-          "patterns/system/social-space/short-did.ts",
-          "patterns/examples/no-such-pattern.tsx",
+          "patterns/helper.ts",
+          "patterns/no-such-pattern.tsx",
         ],
         env: { LOG_LEVEL: "error" },
       });
@@ -294,11 +314,11 @@ describe("cause-assignments-dump", () => {
       const dumped: DumpOutput = JSON.parse(await Deno.readTextFile(out));
       expect(dumped.assignments).toEqual([]);
       expect(dumped.unassigned).toEqual([{
-        pattern: "system/social-space/short-did.ts",
+        pattern: "helper.ts",
         source: expect.stringMatching(/^[0-9a-f]{64}$/),
       }]);
       expect(dumped.errors).toEqual([{
-        pattern: "examples/no-such-pattern.tsx",
+        pattern: "no-such-pattern.tsx",
         error: expect.any(String),
       }]);
     });

@@ -203,6 +203,8 @@ export type RowKind = Value<typeof rowKind>;
 const storageClass = tagged({
   Packed: [0],
   Column: [1],
+  CollaborativeText: [2],
+  Presence: [3],
 });
 
 /** Storage class. */
@@ -1805,6 +1807,7 @@ const operator = tagged({
     first: bool,
   }],
   Sort: [22, { from: queryEdge, compare: u32 }],
+  Present: [23, { field: fieldUse }],
   RecomputedSearch: [20, {
     from: queryEdge,
     target: queryArgument,

@@ -970,7 +970,7 @@ pub(crate) fn bind_inputs(
         let Some((root, scope)) = path.rsplit_once('/') else {
             continue;
         };
-        if scope != format!("{:?}", def.scope) {
+        if scope != def.scope_name() {
             continue;
         }
         let mut seed = commonfabric_core_store::image::Row::default();

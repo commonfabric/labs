@@ -311,6 +311,7 @@ tagged! {
         0 => Packed,
         1 => Column,
         2 => CollaborativeText,
+        3 => Presence,
     }
 }
 
@@ -355,6 +356,26 @@ record! {
 }
 
 impl RelationDef {
+    /// Scope suffix used by the schema lock and singleton input bindings.
+    pub fn scope_name(&self) -> &'static str {
+        match self.scope {
+            Scope::PerSpace => "PerSpace",
+            Scope::PerUser => "PerUser",
+            Scope::PerSession if self.presence() => "Presence",
+            Scope::PerSession => "PerSession",
+        }
+    }
+
+    /// Physical session partitions carry ephemeral fields in the client only.
+    pub fn presence(&self) -> bool {
+        self.scope == Scope::PerSession
+            && !self.fields.is_empty()
+            && self
+                .fields
+                .values()
+                .all(|f| f.storage == StorageClass::Presence)
+    }
+
     /// A local event has no server to establish authority or attest writes,
     /// while pure confidentiality floors are enforced locally against the
     /// server-delivered browser policy.
@@ -375,16 +396,17 @@ impl RelationDef {
                 })
             })
         };
-        self.scope == Scope::PerSession
-            && self.policies.write_ceiling.is_none()
-            && self.policies.authorized_writers.is_none()
-            && local_floor(self.policies.declared_floor)
-            && local_floor(self.policies.existence)
-            && self.fields.values().all(|field| {
-                local_floor(field.floor)
-                    && field.write_ceiling.is_none()
-                    && field.ty.requires_integrity.is_none()
-            })
+        self.presence()
+            || self.scope == Scope::PerSession
+                && self.policies.write_ceiling.is_none()
+                && self.policies.authorized_writers.is_none()
+                && local_floor(self.policies.declared_floor)
+                && local_floor(self.policies.existence)
+                && self.fields.values().all(|field| {
+                    local_floor(field.floor)
+                        && field.write_ceiling.is_none()
+                        && field.ty.requires_integrity.is_none()
+                })
     }
 }
 

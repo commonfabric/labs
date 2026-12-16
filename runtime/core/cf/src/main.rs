@@ -311,12 +311,13 @@ fn main() -> ExitCode {
     }
     if let Command::Test {
         paths,
+        root,
         seed,
         json,
         store_dir,
     } = cli.command
     {
-        return tests_command::run(&paths, seed, json, store_dir.as_deref());
+        return tests_command::run(&paths, root.as_deref(), seed, json, store_dir.as_deref());
     }
     if matches!(cli.command, Command::Serve(_) | Command::Dev(_)) {
         return tokio::runtime::Runtime::new()

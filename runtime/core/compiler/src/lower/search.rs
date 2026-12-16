@@ -251,6 +251,52 @@ impl<'a> Lower<'a, '_> {
         Ok(out)
     }
 
+    pub(super) fn presence_field(
+        &self,
+        f: &Frame,
+        e: &Expression,
+    ) -> Result<(FieldUse, QueryId, Trace)> {
+        let Some(Binding::Field(name)) = self.binding(f, e) else {
+            return Err(f.fail("expected a presence field"));
+        };
+        let slot = self
+            .state
+            .get(&name)
+            .ok_or_else(|| f.fail("unknown presence field"))?;
+        let field = slot
+            .field
+            .ok_or_else(|| f.fail("expected a presence field"))?;
+        let def = &self.plan.relations[&slot.relation].fields[&field];
+        if def.storage != StorageClass::Presence {
+            return Err(f.fail("expected a presence field"));
+        }
+        Ok((
+            FieldUse {
+                relation: slot.relation,
+                field,
+            },
+            QueryId(slot.input.0),
+            [self.influence(f, &name, e.span(), def.floor, true)].into(),
+        ))
+    }
+
+    pub(super) fn presence_type(&mut self, field: &FieldUse) -> TypeId {
+        let value = self.plan.relations[&field.relation].fields[&field.field]
+            .ty
+            .ty;
+        let own = self.ty(TypeDef::Bool);
+        let principal = self.ty(TypeDef::Principal);
+        self.record_type(
+            vec!["own".into(), "principal".into(), "value".into()],
+            [
+                (0, field_type(own)),
+                (1, field_type(principal)),
+                (2, field_type(value)),
+            ]
+            .into(),
+        )
+    }
+
     pub(super) fn space_member_type(&mut self) -> TypeId {
         let role = self.ty(viewer_role_type());
         let subject = self.ty(TypeDef::Principal);
@@ -277,6 +323,20 @@ impl<'a> Lower<'a, '_> {
         args: &[&'a Expression<'a>],
         name: &str,
     ) -> Result<Value> {
+        if name == "present" {
+            let (field, query, trace) = self.presence_field(f, args[0])?;
+            let element = self.presence_type(&field);
+            self.presence_query(query, field, element);
+            return Ok(f.push(
+                self.ty(TypeDef::Array { element }),
+                Operation::Query {
+                    query,
+                    arguments: vec![],
+                    cardinality: Cardinality::Many,
+                },
+                trace,
+            ));
+        }
         if matches!(name, "myRole" | "members") {
             let viewer = f.context.get("viewer").filter(|_| f.pure).map(|v| v.id);
             if name == "myRole" {

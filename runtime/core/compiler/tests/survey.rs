@@ -56,18 +56,13 @@ fn compile(req: &CompileRequest, expected: &CompileResponse) {
     assert_eq!(&local, expected);
 }
 
-fn survey(name: &str, entry: &str, expected: CompileResponse, fixture: Option<&str>) {
-    let mut req = request(name, entry);
+fn survey(name: &str, entry: &str, expected: CompileResponse) {
+    let req = request(name, entry);
     resolve_bindings(&req).unwrap();
     let worker = SubprocessCompiler::new(env!("CARGO_BIN_EXE_commonfabric-compiler"));
     assert_eq!(check_types(&req), expected);
     assert_eq!(worker.check_types(&req, TIMEOUT, MEMORY).unwrap(), expected);
     compile(&req, &expected);
-    if let Some(lock) = fixture {
-        req.lock = Some(PlanLock::parse(lock).unwrap());
-        req.lock_mode = LockMode::Check;
-        compile(&req, &expected);
-    }
 }
 
 fn verified(req: &CompileRequest) -> Box<CompiledPlan> {
@@ -104,7 +99,17 @@ fn verified(req: &CompileRequest) -> Box<CompiledPlan> {
         .filter(|l| matches!(l, commonfabric_core_ir::plan::LabelTarget::SinkValue { .. }))
         .count();
     assert_eq!(plan.flows.len(), writes + decoded.views.len());
-    assert_eq!(decoded.views.len(), decoded.queries.len());
+    // A guarded collection read can have a private query with no mounted view.
+    let mut queries = decoded
+        .views
+        .values()
+        .map(|view| view.query)
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(queries.len(), decoded.views.len());
+    for function in &decoded.functions {
+        queries.extend(function.effects.reads.queries.iter().copied());
+    }
+    assert_eq!(queries, decoded.queries.keys().copied().collect());
     for handler in decoded.handlers.values() {
         // A handler can delegate its only write to a helper.
         let mut pending = vec![handler.function];
@@ -120,8 +125,21 @@ fn verified(req: &CompileRequest) -> Box<CompiledPlan> {
     }
     assert_eq!(full.debug.unwrap().influences.len(), plan.flows.len());
     assert_eq!(hash.0, plan.plan_hash);
+    let mut library = Vec::new();
+    for link in &plan.links {
+        let imports = library.iter().collect::<Vec<_>>();
+        library.push(
+            commonfabric_core_verify::InstalledPlan::install_with_imports(
+                &link.plan_bytes,
+                commonfabric_core_ir::plan::PlanHash(link.plan_hash),
+                &imports,
+            )
+            .unwrap(),
+        );
+    }
+    let imports = library.iter().collect::<Vec<_>>();
     assert_eq!(
-        commonfabric_core_verify::verify_plan(&decoded)
+        commonfabric_core_verify::verify_plan_with_imports(&decoded, &imports)
             .unwrap()
             .hash(),
         hash
@@ -166,34 +184,12 @@ fn topics_ui() {
 
 #[test]
 fn home() {
-    survey(
-        "home",
-        "main.tsx",
-        diagnostic(
-            "main.tsx",
-            261,
-            77,
-            "Unresolved type",
-            "give each record a distinct literal tag",
-        ),
-        Some(include_str!("fixtures/home.plan.lock")),
-    );
+    executable("home", "main.tsx")
 }
 
 #[test]
 fn fabrichat() {
-    survey(
-        "fabrichat",
-        "main.tsx",
-        diagnostic(
-            "main.tsx",
-            65,
-            5,
-            "Unresolved type",
-            "intersection requires records or rows",
-        ),
-        Some(include_str!("fixtures/fabrichat.plan.lock")),
-    );
+    executable("fabrichat", "main.tsx")
 }
 
 const OBJECT: &str = "object is outside LANG-100, write a record type or JSX.Element";
@@ -204,7 +200,6 @@ fn mixed_list() {
         "mixed-list",
         "main.tsx",
         diagnostic("main.tsx", 196, 36, "Unresolved type", OBJECT),
-        None,
     );
 }
 #[test]
@@ -213,13 +208,18 @@ fn mixed_board() {
         "mixed-board",
         "main.tsx",
         diagnostic("main.tsx", 399, 32, "Unresolved type", OBJECT),
-        None,
     );
 }
 
 #[test]
 fn differing_fixture_declarations_require_explicit_migration() {
     for (name, entry, lock) in [
+        ("home", "main.tsx", include_str!("fixtures/home.plan.lock")),
+        (
+            "fabrichat",
+            "main.tsx",
+            include_str!("fixtures/fabrichat.plan.lock"),
+        ),
         (
             "lunch-poll",
             "main.tsx",

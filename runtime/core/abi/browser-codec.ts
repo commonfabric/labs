@@ -471,6 +471,14 @@ function hole(read: FrameReader): Hole {
   return { field: read.u32(), ty: read.u32(), sink: sink(read) };
 }
 
+/** The first image authenticates only the render batch. Deadlines and
+ * presence publications belong to the client that performed the tick. */
+export function initialChanges(payload: Bytes): Bytes {
+  const reader = new FrameReader(payload, "payload");
+  batch(reader);
+  return payload.subarray(0, payload.length - reader.rest().length);
+}
+
 function batch(read: FrameReader): RenderBatch {
   const templates = read.list(() => {
     const key = { planHash: rowId(read), templateId: read.u32() };
@@ -540,6 +548,27 @@ function gestures(
   });
 }
 
+function publications(render: RenderBatch, tail: Bytes): RenderBatch {
+  if (!tail.length) return render;
+  const r = new FrameReader(tail, "payload");
+  const publications = r.list(() => {
+    const subId = r.u32();
+    const room = {
+      space: r.bytes(32).toHex(),
+      ownerKind: "instance" as const,
+      owner: r.bytes(32).toHex(),
+      field: r.u32(),
+      channel: r.bool() ? "caret" as const : "field" as const,
+    };
+    const label = r.blob();
+    const value = r.bool() ? r.blob() : undefined;
+    const membership = { kind: "present" as const, subId, room };
+    return label.length ? { ...membership, label, value } : membership;
+  });
+  r.end();
+  return { ...render, publications };
+}
+
 /** Encodes and decodes the browser core's v1 payloads for RowClientHost. */
 export const browserCoreCodec: HostCoreCodec = {
   encodeGesture(event: RenderEvent): Bytes {
@@ -556,14 +585,12 @@ export const browserCoreCodec: HostCoreCodec = {
     const read = new FrameReader(payload, "payload");
     const render = batch(read);
     if (!read.bool()) {
-      read.end();
-      return render;
+      return publications(render, read.rest());
     }
     const subId = read.u32();
     const event = decodeClientMessage(read.blob());
-    read.end();
     if (event.kind !== "event") throw new TypeError("Expected core event");
-    return { ...render, subId, event };
+    return { ...publications(render, read.rest()), subId, event };
   },
 
   decodeChanges(payload: Bytes): RenderBatch {
@@ -572,9 +599,11 @@ export const browserCoreCodec: HostCoreCodec = {
     const tail = read.rest();
     if (!tail.length) return render;
     const deadline = new FrameReader(tail, "payload");
-    const deadlineMs = Number(deadline.u64()) * 1000;
-    deadline.end();
-    return { ...render, deadlineMs };
+    const time = deadline.u64();
+    const deadlineMs = time === 0xffffffffffffffffn
+      ? undefined
+      : Number(time) * 1000;
+    return publications({ ...render, deadlineMs }, deadline.rest());
   },
 
   encodeDelivery(bytes, ordinal, mode) {

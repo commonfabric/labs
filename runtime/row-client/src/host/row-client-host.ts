@@ -1,5 +1,6 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
+import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
 import type { Review, SignedGesture } from "../trusted/review.ts";
 import { CollaborativeEditor } from "../bindings/collaborative.ts";
@@ -180,6 +181,7 @@ export class RowClientHost {
   readonly #clock: Clock;
   readonly #scheduler: FrameScheduler;
   readonly #pending = new PendingEvents();
+  #presence?: PresenceBridge;
   readonly #editors = new Set<CollaborativeEditor>();
   readonly #sourceRequests = new Map<number, PendingSource>();
   readonly #subscriptions = new Map<number, Subscription>();
@@ -481,6 +483,7 @@ export class RowClientHost {
     const sub = this.#subscriptions.get(subId);
     if (!sub) return;
     this.#subscriptions.delete(subId);
+    this.#presence?.remove(subId);
     this.#cancelRequest(sub);
     this.#pending.retire(subId);
     this.#cancelEventRetry?.();
@@ -608,7 +611,7 @@ export class RowClientHost {
           this.#checkSettlement();
         }, (error) => this.#fail(error));
       },
-      send: (message) => this.#send(message),
+      send: (message) => this.#presence?.editor(message) || this.#send(message),
       submit: (edit) => {
         const event: EventMessage = {
           kind: "event",
@@ -638,6 +641,27 @@ export class RowClientHost {
   #connectionChanged(connected: boolean): void {
     if (this.#closing || connected === this.#connected) return;
     this.#connected = connected;
+    const { transport, core } = this.#options;
+    this.#presence?.disconnect();
+    this.#presence = undefined;
+    const welcome = transport.welcome;
+    if (connected && welcome?.limits.presence) {
+      this.#presence = new PresenceBridge(
+        welcome,
+        (bytes) => transport.send(bytes),
+        (bytes) => {
+          this.#enqueue(() =>
+            this.#enter("deliver", () => core.deliver(bytes), () => {
+              this.#dirty = true;
+              this.#requestPaint();
+            })
+          );
+        },
+        (sub, peers) => {
+          for (const editor of this.#editors) editor.carets(sub, peers);
+        },
+      );
+    }
     this.#restoringConnection = connected;
     this.#lastSeq = 0n;
     this.#recoveryEpoch++;
@@ -675,6 +699,10 @@ export class RowClientHost {
 
   #receive(bytes: Bytes): void {
     if (this.#closing || !this.#connected) return;
+    if (bytes[5] === 38) {
+      this.#presence?.receive(bytes);
+      return;
+    }
     let message: KnownServerMessage | Extract<SpaceReply, { kind: "nonce" }>;
     try {
       const decoded = decodeRowDelivery(bytes);
@@ -1406,6 +1434,7 @@ export class RowClientHost {
   }
 
   #apply(batch: RenderBatch): void {
+    if (batch.publications) this.#presence?.update(batch.publications);
     for (const template of batch.templates ?? []) {
       this.#renderer.registerTemplate(
         template.key,
