@@ -1607,7 +1607,9 @@ describe("row-assets", () => {
           expect(await page.getByRole("link", { name: "Inspector" }).count())
             .toBe(1);
           for (const file of manifest.files) {
-            if (file.name !== "index.html") {
+            if (file.name === "map.js") {
+              expect(requests.has(origin + file.path)).toBe(false);
+            } else if (file.name !== "index.html") {
               expect(requests.has(origin + file.path)).toBe(true);
             }
           }
