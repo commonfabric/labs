@@ -433,7 +433,13 @@ impl Shared {
             peer.refuse(&request);
             return Ok(());
         }
-        slot.wake(self, id)?;
+        if let Err(error) = slot.wake(self, id) {
+            eprintln!(
+                "Directory wake failed for {}: {error}",
+                crate::auth::did(&id)
+            );
+            return Err(error);
+        }
         let admission = if admission.deferred {
             let Some(admission) = self.admit(peer, &mut request, false) else {
                 return Ok(());

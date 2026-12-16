@@ -621,7 +621,14 @@ async fn authority_is_rechecked_for_every_directory_request() {
             .await;
         assert!(matches!(control, Control::Welcome { .. }));
         subscribe(&mut s, target, 1).await;
-        subscribe(&mut s, target, 3).await;
+        if scope.reads.is_some() {
+            assert!(matches!(
+                read(&mut s, target, 3, vec![], None).await,
+                ServerMessage::Refusal(_)
+            ));
+        } else {
+            subscribe(&mut s, target, 3).await;
+        }
         assert!(matches!(
             read(&mut s, target, 4, vec![], None).await,
             ServerMessage::Refusal(_)
