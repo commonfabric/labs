@@ -280,23 +280,24 @@ word _provider_ alone always means a tool provider.
   not stored, and one that names none is taken as the stored account's, since
   only that account's renewal token was sent. The owner of the credential a
   session uses, and where the credential came from, are in the snapshot.
-- **AGENT-23.** Usage is recorded for each attempt, with the model, the
-  adapter, and the attempt's identifier, as the model service reported it.
-  A counter the service did not report is absent and is never zero
-  (AH-USAGE-1). A counter keeps the meaning its service documents, and the
-  harness adds or subtracts no two counters unless the adapter states that
-  the service defines them so (AH-USAGE-3). A cost the service reported and
-  a cost the harness estimated are separate fields, and an estimate names
-  its currency, its price table, and the table's version (AH-USAGE-4). A
-  total cost is absent when any record under it lacks a cost it can be
-  added to, with a class that says why (AH-USAGE-5). A run's usage has
-  three totals: its own attempts; the model calls its tool providers
-  reported (TOOL-6); and both with its children's, each record counted
-  once. A total over no record states no cost, with a class that says so,
-  and a total gives one count for each adapter or provider and adds no
-  counters of two. The terminal report
-  holds what the caller was shown (AH-USAGE-6). The price table is
-  configuration.
+- **AGENT-23.** Usage is recorded for each attempt, with the model, the adapter,
+  and the attempt's identifier, as the model service reported it. A counter the
+  service did not report is absent and is never zero (AH-USAGE-1). An attempt
+  for which the service sent any part of a response and no usage has a record
+  with every counter absent, so that a total over it does not look complete. An
+  attempt that ended before any part of a response has none. A counter keeps the
+  meaning its service documents, and the harness adds or subtracts no two
+  counters unless the adapter states that the service defines them so
+  (AH-USAGE-3). A cost the service reported and a cost the harness estimated are
+  separate fields, and an estimate names its currency, its price table, and the
+  table's version (AH-USAGE-4). A total cost is absent when any record under it
+  lacks a cost it can be added to, with a class that says why (AH-USAGE-5). A
+  run's usage has three totals: its own attempts; the model calls its tool
+  providers reported (TOOL-6); and both with its children's, each record counted
+  once. A total over no record states no cost, with a class that says so, and a
+  total gives one count for each adapter or provider and adds no counters of
+  two. The terminal report holds what the caller was shown (AH-USAGE-6). The
+  price table is configuration.
 - **AGENT-24.** The attribution a request carries to a gateway is passed with
   the request. No process-wide variable holds it. Its fields are listed in the
   records crate, are bounded, and hold no prompt text, no tool content, no
