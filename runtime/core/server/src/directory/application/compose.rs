@@ -335,6 +335,9 @@ pub(super) struct Effects {
     pub edits: Vec<(commonfabric_core_store::sequencer::text::Field, Staged, u32)>,
     pub patterns: Vec<(LineageId, pattern::Configuration)>,
     pub destination: Option<([u8; 32], InstancePlan)>,
+    /// The first free position of each relation the event appended to and
+    /// did not load, by the owner of its rows.
+    pub positions: Vec<((RelationKey, [u8; 32]), u64)>,
     flags: Vec<(LineageId, SiteId, Id, Labeled)>,
 }
 

@@ -1399,6 +1399,21 @@ impl Execution<'_> {
                 .filter(|(k, v)| previous.get(k).map(|p| p.0) != Some(v.0))
                 .map(|(k, _)| k.clone()),
         );
+        for &relation in world.append_positions.keys() {
+            let next = changed
+                .iter()
+                .filter(|key| key.relation == relation)
+                .filter_map(|key| world.row_order.get(key)?.0.checked_add(1))
+                .max();
+            if let Some(next) = next {
+                let key = RelationKey {
+                    lineage: plan.header.lineage,
+                    relation,
+                };
+                let owner = owner(instance, actor.0, plan.relations[&relation].scope);
+                effects.positions.push(((key, owner), next));
+            }
+        }
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         let mut space = false;
         let mut user = false;
@@ -1964,7 +1979,7 @@ fn invocation(
 /// registry can also change independently between evaluation and commit.
 fn commit(
     store: &mut Store,
-    sequencing: &mut Option<SequencerState>,
+    sequencing: &mut super::Sequencing,
     registry: &Registry,
     plan: Option<&ExecutablePlan>,
     queued: QueuedEvent,
@@ -2018,11 +2033,14 @@ fn commit(
     // The writer claims an epoch when it first commits to the space and
     // again once another sequencer has written to it. In between it resumes
     // the claim, which every transaction still verifies (STORE-27).
-    let state = match sequencing.take() {
+    let state = match sequencing.state.take() {
         Some(state) if state.holds(store)? => state,
-        _ => SequencerState::open(store, limits)?,
+        _ => {
+            sequencing.positions.clear();
+            SequencerState::open(store, limits)?
+        }
     };
-    let mut sequencer = Sequencer::resume(store, sequencing.insert(state));
+    let mut sequencer = Sequencer::resume(store, sequencing.state.insert(state));
     let time = time.max(sequencer.coarse_time_ms());
     let text = ExecSpaceCore::directory_text(
         sequencer.store(),
@@ -2115,6 +2133,19 @@ fn commit(
         && let Ok(mut reviews) = peer.reviews.lock()
     {
         reviews.remove(&crate::auth::hex(&id));
+    }
+    match &report {
+        Ok(batch) => {
+            let changed = |relation| batch.changed.iter().any(|row| row.0 == relation);
+            sequencing
+                .positions
+                .retain(|&(relation, _), _| !changed(relation));
+            let appended = effects.positions.iter().copied();
+            sequencing
+                .positions
+                .extend(appended.filter(|((relation, _), _)| changed(*relation)));
+        }
+        Err(_) => sequencing.positions.clear(),
     }
     // Only the WAL guard confirms rollback. Retire the projections so a
     // retried event can commit before the next demand rebuilds them.

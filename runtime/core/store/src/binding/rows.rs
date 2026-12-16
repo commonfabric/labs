@@ -1307,6 +1307,34 @@ impl Snapshot<'_> {
         Ok(classes)
     }
 
+    /// Returns the first free position after the rows that `owner` holds in a
+    /// partition of the relation, or `None` where one of them has no position
+    /// or can expire. The pass over the table reads no field of a row.
+    pub fn append_position(
+        &self,
+        relation: RelationKey,
+        owner: &[u8; 32],
+        partition: u32,
+    ) -> Result<Option<u64>> {
+        let table = self.catalog.schema(relation)?.table(relation);
+        let sql = format!(
+            "SELECT MAX(occurrence), COUNT(*) = COUNT(occurrence) AND COUNT(expiry) = 0
+             FROM {table} WHERE owner = ? AND part = ?"
+        );
+        let (last, plain) = self
+            .db
+            .query(&sql, params![owner, partition], |row| {
+                Ok((row.get::<_, Option<[u8; 8]>>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .pop()
+            .ok_or(Error::Format("Missing relation positions"))?;
+        Ok(match last {
+            _ if !plain => None,
+            Some(last) => u64::from_be_bytes(last).checked_add(1),
+            None => Some(0),
+        })
+    }
+
     /// Returns the first live deadline through the engine's partial index.
     pub fn next_expiry(&self, relation: RelationKey, after: i64) -> Result<Option<i64>> {
         let schema = self.catalog.schema(relation)?;

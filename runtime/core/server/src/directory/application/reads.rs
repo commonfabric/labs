@@ -33,6 +33,9 @@ use crate::{
 pub(in crate::directory) struct Named {
     relations: BTreeSet<RelationId>,
     window: Option<SortedWindow>,
+    /// The relations an event appends to. It creates rows in them and has no
+    /// other effect on them, where a move counts as a removal.
+    appends: BTreeSet<RelationId>,
 }
 
 /// The relations a read of `view` names. A view with a template mounts
@@ -50,6 +53,7 @@ pub(super) fn view(plan: &ExecutablePlan, view: ViewId) -> Option<Named> {
     view.template.is_none().then(|| Named {
         relations: collections(plan, view.inputs.iter().cloned()),
         window,
+        appends: BTreeSet::new(),
     })
 }
 
@@ -66,7 +70,6 @@ pub(super) fn handler(plan: &ExecutablePlan, handler: HandlerId) -> Option<Named
         .reads
         .relations
         .iter()
-        .chain(&effects.creates)
         .chain(&effects.removes)
         .copied()
         .collect::<BTreeSet<_>>();
@@ -86,10 +89,20 @@ pub(super) fn handler(plan: &ExecutablePlan, handler: HandlerId) -> Option<Named
     }
     let mut parameters = vec![handler.argument_row_type];
     for input in handler.state.values() {
-        parameters.push(plan.inputs.get(input)?.ty);
+        // A collection the handler is given is not read by being given. A
+        // read of its rows is in the effects.
+        let ty = plan.inputs.get(input)?.ty;
+        let collection = matches!(plan.types.get(ty.0 as usize)?, TypeDef::Array { element }
+        if matches!(plan.types.get(element.0 as usize), Some(TypeDef::Reference {
+            kind: RefKind::RowRef { .. },
+        })));
+        if !collection {
+            parameters.push(ty);
+        }
     }
     include_type_targets(plan, parameters, &mut relations);
     Some(Named {
+        appends: effects.creates.difference(&relations).copied().collect(),
         relations,
         window: None,
     })
@@ -114,6 +127,7 @@ pub(super) fn singletons<'a>(
 pub(super) struct Loaded {
     pub scanned: BTreeSet<RelationId>,
     pub window: Option<SortedWindow>,
+    pub appends: BTreeSet<RelationId>,
 }
 
 /// The relations to scan for a request that names `named`: those, the input
@@ -126,6 +140,7 @@ pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -
     let Named {
         mut relations,
         window,
+        appends,
     } = named;
     if let Some(window) = &window {
         relations.remove(&window.relation);
@@ -133,6 +148,7 @@ pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -
     let scanned = scanned(plan, lock, relations)?;
     Some(Loaded {
         window: window.filter(|window| !scanned.contains(&window.relation)),
+        appends: appends.difference(&scanned).copied().collect(),
         scanned,
     })
 }
@@ -154,7 +170,10 @@ pub(super) fn window_rows(
     time: i64,
     keep: impl Fn(&Row) -> bool,
 ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
-    let classes = snapshot.live_classes(key, window.index, time)?;
+    // A projection keeps a row through the second it expires in, and the
+    // store's seek counts that row as expired, so the seek starts a second
+    // earlier.
+    let classes = snapshot.live_classes(key, window.index, time.saturating_sub(1))?;
     let readable = |class: &u32| {
         store
             .label(*class)

@@ -743,6 +743,50 @@ fn t_store_17_a_new_index_puts_rows_with_default_labels_in_the_default_class() {
     assert!(store.install_plan(&plan).is_err());
 }
 
+/// The first free position counts only one owner's rows of one partition. A
+/// row with no position, or one that can expire, leaves it unknown.
+#[test]
+fn an_append_position_follows_the_rows_of_its_owner_and_partition() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("space")).unwrap();
+    store.install_plan(&plan()).unwrap();
+    let at = |number: u64, owner: u64, partition: u32, position: Option<u64>| Row {
+        owner: id(owner),
+        partition,
+        occurrence: position.map(|position| position.to_be_bytes().to_vec()),
+        ..row(number, 0)
+    };
+    let mut expiring = at(5, 12, 0, Some(3));
+    expiring.expiry = Some(commonfabric_core_store::TimestampSecs(63));
+    let rows = [
+        at(0, 10, 0, Some(4)),
+        at(1, 10, 0, Some(300)),
+        at(2, 10, 7, Some(9)),
+        at(3, 11, 0, Some(1)),
+        at(4, 11, 0, None),
+        expiring,
+    ];
+    store
+        .write(|write| {
+            for row in &rows {
+                write.upsert(RELATION, row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let mut reader = store.reader().unwrap();
+    let mut next = |owner, partition| {
+        reader
+            .read(|read| read.append_position(RELATION, &id(owner), partition))
+            .unwrap()
+    };
+    assert_eq!(next(10, 0), Some(301));
+    assert_eq!(next(10, 7), Some(10));
+    assert_eq!(next(13, 0), Some(0), "an owner with no rows");
+    assert_eq!(next(11, 0), None, "a row has no position");
+    assert_eq!(next(12, 0), None, "a row can expire");
+}
+
 #[test]
 fn t_store_23_repeated_edits_do_not_rewrite_large_payloads() {
     let dir = tempfile::tempdir().unwrap();

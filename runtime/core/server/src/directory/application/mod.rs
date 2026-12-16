@@ -62,12 +62,31 @@ pub(super) struct Worker {
     admission: Option<ReadAdmission>,
     /// The writer epoch and head of the last application commit, resumed
     /// by the next one while the store still holds them (STORE-49).
-    sequencing: Option<commonfabric_core_store::sequencer::SequencerState>,
+    sequencing: Sequencing,
     public: u32,
     pub effects: std::sync::Arc<crate::connectors::Registry>,
     pub receipts: Receipts,
     pub pending: bool,
     composition: super::CompositionPolicy,
+}
+
+/// What one application commit leaves for the next while no other writer
+/// has been in the space.
+#[derive(Default)]
+struct Sequencing {
+    state: Option<commonfabric_core_store::sequencer::SequencerState>,
+    /// The first free position among the rows one owner holds in a relation.
+    /// A commit that does anything but append to the relation drops it.
+    positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
+}
+
+impl Sequencing {
+    /// The position an earlier commit left, if the store is as it left it.
+    fn position(&self, store: &Store, relation: RelationKey, owner: [u8; 32]) -> Option<u64> {
+        let position = *self.positions.get(&(relation, owner))?;
+        let held = self.state.as_ref()?.holds(store).unwrap_or(false);
+        held.then_some(position)
+    }
 }
 
 struct Executable {
@@ -164,7 +183,7 @@ impl Worker {
             effects: Default::default(),
             // Do not hold a retry reader for an empty ingress block.
             admission: None,
-            sequencing: None,
+            sequencing: Sequencing::default(),
             public,
         })
     }
@@ -412,6 +431,7 @@ impl Execution<'_> {
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
         let mut contextual = context::Rows::new();
+        let mut append_positions = BTreeMap::new();
         let (mut bindings, positions) = if let Some((view, image)) = &installed.branch {
             // The store offers checked point reads on a branch. Enumerate
             // candidates from the retained base and the staged overlay keys.
@@ -592,15 +612,41 @@ impl Execution<'_> {
                         {
                             // A window reads the rows at the start of its
                             // index, where those answer as the relation does.
-                            let Some(window) =
-                                loaded.window.as_ref().filter(|w| w.relation == relation)
-                            else {
+                            let window = loaded.window.as_ref().filter(|w| w.relation == relation);
+                            let Some(window) = window else {
+                                if !loaded.appends.contains(&relation) {
+                                    continue;
+                                }
+                                // An event that only appends reads the first
+                                // free position. Rows that have no position,
+                                // or that expire, are loaded to find it.
+                                let owner = owner(instance, principal, def.scope);
+                                let kept = self.core.and_then(|core| {
+                                    let sequencing = &self.application.sequencing;
+                                    sequencing.position(core.store(), key, owner)
+                                });
+                                let partition = if def.scope == Scope::PerSpace {
+                                    0
+                                } else {
+                                    partition
+                                };
+                                let position = match kept {
+                                    Some(position) => Some(position),
+                                    None => snapshot.append_position(key, &owner, partition)?,
+                                };
+                                if let Some(position) = position {
+                                    append_positions.insert(relation, position);
+                                    continue;
+                                }
+                                for row in snapshot.scan_relation(key)? {
+                                    collect(key, row);
+                                }
                                 continue;
                             };
                             let live = |row: &commonfabric_core_store::binding::Row| {
                                 owns(relation, row.owner)
                                     && row.partition == 0
-                                    && row.expiry.is_none_or(|end| end.0 > time as i64)
+                                    && row.expiry.is_none_or(|end| end.0 >= time as i64)
                             };
                             if let Some(rows) = reads::window_rows(
                                 snapshot,
@@ -861,6 +907,7 @@ impl Execution<'_> {
             vec![]
         };
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        world.append_positions = append_positions.into_iter().collect();
         let mut origins = BTreeMap::new();
         for item in patterns {
             item.restore(self.live?, &mut world, &mut origins, &store, &mut labels)?;

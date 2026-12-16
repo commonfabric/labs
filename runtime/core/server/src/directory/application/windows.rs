@@ -454,6 +454,7 @@ fn captured_world(parent: &World, relations: &std::collections::BTreeSet<Relatio
         existence: parent.existence.clone(),
         existence_ceilings: parent.existence_ceilings.clone(),
         row_order: Default::default(),
+        append_positions: Default::default(),
         cursors: parent.cursors.clone(),
         query_parameters: Default::default(),
         field_labels: parent.field_labels.clone(),

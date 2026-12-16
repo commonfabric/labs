@@ -2299,6 +2299,77 @@ fn an_upgrade_that_adds_a_window_answers_as_the_whole_relation() {
     upgraded_window(&Server::checking_loads());
 }
 
+const APPENDED: &str = r#"import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item = {key:string};
+type State = {items:Default<Item[],[]>};
+const fill = handler<{keys:string[]},State>(({keys},s)=>{
+  for (const key of keys) s.items.push({key});
+});
+const drop = handler<{key:string},State>(({key},s)=>{
+  const stored = s.items.find((item)=>item.key === key);
+  if (stored !== undefined) s.items.remove(stored);
+});
+export const List = pattern((s:PatternState<State>)=>({
+  fill:fill(s),
+  drop:drop(s),
+  keys:s.items.map((item)=>item.key),
+}));
+"#;
+
+/// An event that only appends to a collection reads the same rows whatever
+/// the collection holds, and its rows follow those stored before them, also
+/// after a row was removed and after the space was opened again.
+#[test]
+fn an_append_reads_the_same_at_any_store_size_and_keeps_the_order() {
+    let mut s = Server::counting_loads();
+    let (space, app, _) = install_newest(&s, APPENDED);
+    let name = app.rsplit('/').next().unwrap().to_owned();
+    let address = |s: &Server| {
+        let host = s.origin.strip_prefix("ws://").unwrap();
+        let space = space.rsplit('/').next().unwrap();
+        format!("cf://{host}/{space}/{name}")
+    };
+    let keys = |from: usize, to: usize| (from..to).map(|n| format!("k{n}")).collect::<Vec<_>>();
+    let committed = |s: &Server, verb: &str, arguments: Value| {
+        let reply = call(s, &format!("{}/{verb}", address(s)), arguments);
+        assert_eq!(reply["status"], "committed", "{reply}");
+    };
+    let mut stored = vec![];
+    let mut measured = vec![];
+    for size in [500, 3_000] {
+        while stored.len() < size {
+            let next = keys(stored.len(), stored.len() + 500);
+            committed(&s, "fill", json!({"0": next}));
+            stored.extend(next);
+        }
+        let last = vec![format!("at{size}")];
+        measured.push(rows_read(&s, "event", || {
+            committed(&s, "fill", json!({"0": last}))
+        }));
+        stored.extend(last);
+    }
+    assert_eq!(
+        measured[0], measured[1],
+        "rows read for an append at 500 and at 3,000 rows"
+    );
+
+    // The last row goes, and the next append takes its place in the order.
+    committed(&s, "drop", json!({"0": stored.pop().unwrap()}));
+    committed(&s, "fill", json!({"0": ["after a removal"]}));
+    stored.push("after a removal".into());
+    s._process.0.kill().unwrap();
+    s._process.0.wait().unwrap();
+    let s = Server::launch(s.dir, 9);
+    committed(
+        &s,
+        "fill",
+        json!({"0": ["after a restart", "and one more"]}),
+    );
+    stored.extend(["after a restart".into(), "and one more".into()]);
+    let read = s.ok(&["read", &format!("{}/keys", address(&s)), "--count", "4000"]);
+    assert_eq!(column(&read), stored, "the collection's order");
+}
+
 /// With `CF_CHECK_LOADS` a read is computed from the relations its view
 /// reads and again from every relation, and the server panics where the two
 /// differ.
