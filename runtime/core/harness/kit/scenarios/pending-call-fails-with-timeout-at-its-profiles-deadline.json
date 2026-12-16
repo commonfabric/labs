@@ -11,7 +11,8 @@
   "checks": {
     "clauses": [],
     "requirements": [
-      "TOOL-12"
+      "TOOL-12",
+      "AGENT-9"
     ],
     "tests": [
       "T-TOOL-9"
@@ -186,6 +187,14 @@
                 "equals": "timeout"
               }
             ]
+          }
+        ],
+        "count": [
+          {
+            "of": {
+              "kind": "run-completed"
+            },
+            "is": 1
           }
         ]
       }

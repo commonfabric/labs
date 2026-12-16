@@ -167,19 +167,26 @@ turn an expectation off.
   of the configuration, each written as `profile` is; `sandbox`, the files of
   the workspace, each with its `text` or, for a file that is not text, its bytes
   as `base64`; and `rows`, the fixture of the row server, which no driver can be
-  given yet. Each child profile the session's profile names has to be among
-  `profiles`. An outcome with `"repeats_input": true` has the call's input, as
-  JSON, added to the end of its text. An outcome with `"hold": true` is not
-  given to the first request of its call: the endpoint holds that request with
-  no outcome decided until the harness's process ends, and then closes its
-  connection. The call took no effect, the endpoint holds nothing under its
-  identifier, and a request of the call that arrives afterwards gets the
-  outcome. An outcome with `"fails": true` is not returned: the endpoint refuses
-  the call's request with the status 500, and the outcome's text is what it says
-  to an operator (AGENT-14). For each endpoint the kit writes the address and
-  the secret into the provider entry of the same name, in the session's profile
-  and in each named one. The secret reaches the endpoint in an `Authorization`
-  header of the `Bearer` scheme (TOOL-41).
+  given yet; and `gateways`, for a gateway by its name, a merge patch of what
+  the configuration says of it, such as a table of `prices`, or `null` for one
+  the configuration does not name. Each child profile the session's profile
+  names has to be among `profiles`. An outcome with `"repeats_input": true` has
+  the call's input, as JSON, added to the end of its text. An outcome with
+  `"hold": true` is not given to the first request of its call: the endpoint
+  holds that request with no outcome decided until the harness's process ends,
+  and then closes its connection. The call took no effect, the endpoint holds
+  nothing under its identifier, and a request of the call that arrives
+  afterwards gets the outcome. An outcome with `"fails": true` is not returned:
+  the endpoint refuses the call's request with the status 500, and the outcome's
+  text is what it says to an operator (AGENT-14). Such an entry stays the next
+  one of its tool. An outcome with `takes_ms` is returned after the endpoint
+  worked on it for that time, so that calls sent together overlap. An endpoint's
+  `tools_body` is what it returns in place of its descriptors, for a list no
+  harness can use. An endpoint whose provider entry connects to a `unix` socket
+  is served on one. For each endpoint the kit writes the address and the secret
+  into the provider entry of the same name, in the session's profile and in each
+  named one. The secret reaches the endpoint in an `Authorization` header of the
+  `Bearer` scheme (TOOL-41).
 - **`gateway`** is the script: the wire format the session's configuration
   states, and one step for each request, in turn. A step responds with a
   `message` (text, tool calls, and usage, written in the request's format), a
@@ -217,7 +224,9 @@ turn an expectation off.
 - **`expect`** is the list of expectations, described below.
 
 Every wait ends on the event it waits for: a request arriving at the gateway, a
-call arriving at an endpoint, or the end of a run. No scenario states a time.
+call arriving at an endpoint, or the end of a run. No scenario waits for a time
+of its own. Two things are times by nature: an outcome's `takes_ms`, and a limit
+on elapsed time.
 
 ### What a model is shown
 
@@ -232,17 +241,17 @@ scenario for each. Tool names are this design's. The table in `src/names.rs`
 lists each name today's harness writes another way, and the kit applies it to
 the script's calls and to the requests it reads.
 
-| Expectation     | States                                                                                                                                                                                                                                 |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `requests`      | How many requests the gateway received                                                                                                                                                                                                 |
-| `request`       | For request `number`: `model`, `tools` (`exactly`, `offers`, `omits`), items it `holds` in order, items it `ends_with`, items it `lacks`, texts it `lacks_text`, and `body` conditions                                                 |
-| `every_request` | The same conditions, for each request                                                                                                                                                                                                  |
-| `events`        | Events the harness sent, in order, by `kind` and JSON Pointer conditions, events it did not send, and the `last` event                                                                                                                 |
-| `run`           | How a run ended: `state`, `message`, `limit`, `class`                                                                                                                                                                                  |
-| `endpoint`      | What an endpoint received: `effects` for each tool, `requests` in order, as `GET /health`, `calls`, `sends` (how many requests of each call arrived), `all_authorized`, `canceled` (how many calls the harness canceled), `lacks_text` |
-| `export`        | Files of the export, and texts it holds or lacks                                                                                                                                                                                       |
-| `processes`     | How many processes the harness `left` once it was stopped                                                                                                                                                                              |
-| `cursor`        | That a read of the events `after` the first N returns each later event once, in order: none, where N is the number of events                                                                                                           |
+| Expectation     | States                                                                                                                                                                                                                                                                                                            |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `requests`      | How many requests the gateway received                                                                                                                                                                                                                                                                            |
+| `request`       | For request `number`: `model`, `tools` (`exactly`, `offers`, `omits`), items it `holds` in order, items it `ends_with`, items it `lacks`, texts it `lacks_text`, and `body` conditions                                                                                                                            |
+| `every_request` | The same conditions, for each request                                                                                                                                                                                                                                                                             |
+| `events`        | Events the harness sent, in order, by `kind` and JSON Pointer conditions, events it did not send, how many there are that meet a condition (`count`, with `of` and `is`), and the `last` event                                                                                                                    |
+| `run`           | How a run ended: `state`, `message`, `limit`, `class`                                                                                                                                                                                                                                                             |
+| `endpoint`      | What an endpoint received: `effects` for each tool, `requests` in order, as `GET /health`, `calls`, `sends` (how many requests of each call arrived), `all_authorized`, `canceled` (how many calls the harness canceled), `overlaps` (whether a call was sent while the endpoint worked on another), `lacks_text` |
+| `export`        | Files of the export, texts it holds or lacks, and `records`: conditions that the document of a `file`, or one of its lines, meets                                                                                                                                                                                 |
+| `processes`     | How many processes the harness `left` once it was stopped                                                                                                                                                                                                                                                         |
+| `cursor`        | That a read of the events `after` the first N returns each later event once, in order: none, where N is the number of events                                                                                                                                                                                      |
 
 A message item states its `role`, its text (`equals`, `contains`, `lacks`), and
 its `images`, each as the URL the request holds: for an image sent with the
@@ -340,6 +349,10 @@ repeated, missing, or out of order fails the run (RUN-8). It reports each
 identifier the harness minted, which it takes from the events and from an
 export.
 
+Every message the driver sends or receives, every call an endpoint receives, and
+every file of an export is checked against the committed schemas
+(`src/schema.rs`), and one outside its schema fails the run (T-RUN-8).
+
 A scenario whose profile names a built-in provider that `describe` does not list
 is `unsupported`. Today that is each scenario with the provider `sandbox`.
 
@@ -390,16 +403,27 @@ it are left out, in its session and in each child's, and the tool took effect at
 most as often. The rows of the engine's server are compared once a driver can be
 given a row server.
 
+Where the uninterrupted run canceled the call that the other marks as
+interrupted, the call no longer keeps the run waiting, and the request to cancel
+finds the run elsewhere. The two are compared up to the cancellation or the
+call, whichever comes first, and the run has to have ended.
+
 A message that arrived while a request was in flight is in the request a resumed
 run sends, where the uninterrupted run sent it with the request after. At such a
-boundary the sweep checks that the run ends, and compares nothing (RUN-7). An
-endpoint with `later_tools` counts the requests for its list from the start
+boundary the events up to the message, the number of responses, which may be one
+less, the effects of the tools, and how the run ended are compared (HTEST-15).
+An endpoint with `later_tools` counts the requests for its list from the start
 again with each process, since a harness that finds other tools when it opens a
 provider again refuses the session (TOOL-1). A run that does not end ends the
 scenario's sweep at that boundary.
 
-The times a record states are left out of every comparison, and so are the
-addresses the kit served its endpoints at.
+A resumed run may repeat a request whose attempt was not stored, and the script
+serves it by the same step. Where more than one request before it may be the one
+it repeats, the run fails.
+
+The times of events, of their records, of reports, and of the snapshot are left
+out of every comparison, at the places that hold them and nowhere else, and so
+are the addresses the kit served its endpoints at.
 
 A scenario of two worlds is swept in each. At each boundary the two interrupted
 runs are also compared with each other, as `run` compares the two worlds

@@ -13,7 +13,8 @@
       "AH-LIFE-4"
     ],
     "requirements": [
-      "AGENT-10"
+      "AGENT-10",
+      "AGENT-9"
     ],
     "tests": [
       "T-AGENT-16"

@@ -831,4 +831,115 @@ mod tests {
         assert!(added.contains("has nothing, and"), "{added}");
         assert_eq!(compare_lines("the events", &whole, &whole), None);
     }
+
+    /// A run with these events and no export.
+    fn ran(events: Vec<Value>) -> Ran {
+        Ran {
+            observed: crate::expect::Observed {
+                requests: Vec::new(),
+                names: crate::names::NameTable::same(),
+                events,
+                endpoints: Vec::new(),
+                export: None,
+                cursors: std::collections::BTreeMap::new(),
+                processes: None,
+            },
+            failures: Vec::new(),
+            unmet: Vec::new(),
+            identifiers: Vec::new(),
+            addresses: Vec::new(),
+            minted_headers: &[],
+            errors: String::new(),
+            time: crate::clock::harness_time(
+                crate::clock::Span {
+                    from: std::time::Duration::ZERO,
+                    to: std::time::Duration::ZERO,
+                },
+                &[],
+            ),
+            span: crate::clock::Span {
+                from: std::time::Duration::ZERO,
+                to: std::time::Duration::ZERO,
+            },
+            restarts: 1,
+            stored: None,
+        }
+    }
+
+    fn of(kind: &str) -> Value {
+        json!({ "kind": kind, "body": {} })
+    }
+
+    fn ended(message: &str) -> Value {
+        json!({ "kind": "run-completed", "body": { "report": { "outcome": {
+            "state": "completed", "message": message } } } })
+    }
+
+    #[test]
+    fn htest_15_a_canceled_run_is_compared_up_to_its_interrupted_call() {
+        let canceled = json!({ "state": "failed", "class": "cancelled", "correctable": false });
+        let whole = ran(vec![
+            of("turn-started"),
+            of("model-message"),
+            of("cancel-requested"),
+            outcome("call_1", "confirm_order", canceled),
+            of("run-cancelled"),
+        ]);
+        let resumed = |second: &str, last: Value| {
+            ran(vec![
+                of("turn-started"),
+                of(second),
+                outcome("call_1", "confirm_order", interrupted()),
+                last,
+            ])
+        };
+        let same = resumed("model-message", of("run-cancelled"));
+        assert_eq!(compare_interrupted(&whole, &same), Vec::<String>::new());
+        // What differs before the call is found, and so is a run that did
+        // not end.
+        let earlier = resumed("model-attempt", of("run-cancelled"));
+        assert_eq!(compare_interrupted(&whole, &earlier).len(), 1);
+        let open = resumed("model-message", of("model-attempt"));
+        assert_eq!(compare_interrupted(&whole, &open).len(), 1);
+    }
+
+    #[test]
+    fn htest_15_a_run_whose_message_waited_differs_in_one_response_alone() {
+        let message = json!({ "kind": "turn-message", "body": { "source": "caller" } });
+        let steps = |count: usize, first: &str, last: &str| {
+            let mut events = vec![of(first), message.clone()];
+            for _ in 0..count {
+                events.extend([of("model-attempt"), of("model-message")]);
+            }
+            events.push(ended(last));
+            ran(events)
+        };
+        let whole = steps(2, "turn-started", "Done.");
+        assert_eq!(message_waited(&whole, 2), Some(1));
+        assert_eq!(message_waited(&whole, 3), None);
+        for count in [1, 2] {
+            let resumed = steps(count, "turn-started", "Done.");
+            assert_eq!(compare_waited(&whole, &resumed, 1), Vec::<String>::new());
+        }
+        for other in [
+            steps(3, "turn-started", "Done."),
+            steps(1, "session-opened", "Done."),
+            steps(1, "turn-started", "Nothing."),
+        ] {
+            assert_eq!(compare_waited(&whole, &other, 1).len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_time_is_left_out_where_a_record_has_one_and_nowhere_else() {
+        let event = json!({ "time": 1, "body": { "record": {
+            "started": 2, "input": { "deadline": 3, "time": 4 } } } });
+        let left = timeless(event.to_string().as_bytes());
+        let left: Value = serde_json::from_slice(&left).unwrap();
+        assert_eq!(
+            left,
+            json!({ "time": "<time>", "body": { "record": {
+                "started": "<time>", "input": { "deadline": 3, "time": 4 } } } })
+        );
+    }
 }

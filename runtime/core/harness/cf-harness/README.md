@@ -7,24 +7,25 @@ providers
 The package has another name than the binary, since `runtime/cf-harness` is a
 package of the repository already.
 
-| Part                                                | File                   |
-| --------------------------------------------------- | ---------------------- |
-| The commands (RUN-1)                                | `src/commands.rs`      |
-| The sessions of one store, and every method on them | `src/service.rs`       |
-| One connection of the control protocol, its bounds  | `src/connection.rs`    |
-| The Unix socket and the secrets beside it (RUN-12)  | `src/socket.rs`        |
-| `run`, a client of the protocol                     | `src/run.rs`           |
-| Who may give a command (RUN-26)                     | `src/surfaces.rs`      |
-| The capability description (RUN-2)                  | `src/describe.rs`      |
-| The export (RUN-18)                                 | `src/export.rs`        |
-| The configuration                                   | `src/configuration.rs` |
-| The harness's home (RUN-21)                         | `src/home.rs`          |
-| Files that only the harness's user may reach        | `src/private.rs`       |
-| The profiles that callers sent (RUN-13)             | `src/inline.rs`        |
-| The model sign-in and API keys                      | `src/sign_in.rs`       |
-| Notices on their way to follows (RUN-8)             | `src/hub.rs`           |
-| Profiles, destinations, providers, and the clock    | `src/wiring.rs`        |
-| Defects and faults, with the feature `faults` alone | `src/faults.rs`        |
+| Part                                                          | File                   |
+| ------------------------------------------------------------- | ---------------------- |
+| The commands (RUN-1)                                          | `src/commands.rs`      |
+| The sessions of one store, and every method on them           | `src/service.rs`       |
+| One connection of the control protocol, its bounds            | `src/connection.rs`    |
+| The Unix socket, its lock, and the secrets beside it (RUN-12) | `src/socket.rs`        |
+| `run`, a client of the protocol                               | `src/run.rs`           |
+| Who may give a command (RUN-26)                               | `src/surfaces.rs`      |
+| The capability description (RUN-2)                            | `src/describe.rs`      |
+| The export (RUN-18)                                           | `src/export.rs`        |
+| The configuration                                             | `src/configuration.rs` |
+| The harness's home (RUN-21)                                   | `src/home.rs`          |
+| What is said of a document that cannot be read                | `src/unread.rs`        |
+| Files that only the harness's user may reach                  | `src/private.rs`       |
+| The profiles that callers sent (RUN-13)                       | `src/inline.rs`        |
+| The model sign-in and API keys                                | `src/sign_in.rs`       |
+| Notices on their way to follows (RUN-8)                       | `src/hub.rs`           |
+| Profiles, destinations, providers, and the clock              | `src/wiring.rs`        |
+| Defects and faults, with the feature `faults` alone           | `src/faults.rs`        |
 
 `cf-harness help` prints the commands.
 
@@ -44,6 +45,8 @@ start otherwise.
 | `sent-profiles/`            | The profile a caller sent, for each open session that has one. It can hold secrets |
 | `serve.sock`                | The socket, where `serve` is given no other                                        |
 | `serve.sock.<entry>.secret` | The secret of one entry of the socket, made anew by each `serve`                   |
+| `serve.sock.secret`         | The secret of the command `run`, made in the same way                              |
+| `serve.sock.lock`           | Which socket the last `serve` bound. The process that listens holds its lock       |
 
 A configuration:
 
@@ -60,6 +63,7 @@ A configuration:
     "socket": {
       "desktop": {
         "commands": { "desktop": ["did:key:z6MkAda"] },
+        "credential_owners": ["ada"],
         "export_roots": ["/var/harness/exports"]
       },
       "viewer": {}
@@ -88,8 +92,23 @@ A part whose evidence names any other surface or subject is context, and the
 turn runs. So is a part whose evidence holds the digest of other bytes, and one
 whose capture another turn used (AGENT-50).
 
-An entry also says whether a connection may send a profile with `session.open`,
-where it may export a session, and which label is joined with its prompt parts.
+An entry also says whose stored model credentials the connection's sessions may
+use, in `credential_owners`. With none listed they use no stored credential: a
+session is refused when it is opened if it names another owner, if it names none
+and its gateway's entry would give it another's, or if a child of it would use
+another's. A key that a gateway takes from a variable is the deployment's, and
+every session at that gateway uses it. An entry also says whether a connection
+may send a profile with `session.open`, where it may export a session, and which
+label is joined with its prompt parts.
+
+A connection sees the sessions it opened, those whose keys it presents, and the
+children of both. It can read a child, follow it, and export it. It cannot
+start, add to, cancel, or close one: a child acts under what its parent's turn
+passed it.
+
+`run` is started by the user who owns the home and can read all of it. It
+presents a secret of its own, which lies beside the others, and may do what
+`serve --stdio` lets its caller do. It also sees every session of the store.
 
 ## A connection
 
@@ -125,6 +144,28 @@ its idle time, and the next request that needs it restores it. When the process
 is asked to end, or its standard input ends, runs in flight stay in flight in
 the store, and the next process resumes them. A process whose store has failed
 ends with the status 1.
+
+A session is restored only under what it was opened with (RUN-5). Where its
+profile, its gateway, its credential's owner, or its providers' tools differ
+from its snapshot, it is refused, and a run it had in flight fails with the
+class `interrupted` and the name of what differs. A provider that cannot be
+reached is no difference: the run stays in flight, and the next request that
+names the session tries again.
+
+## `run`
+
+`cf-harness run --profile NAME PROMPT` opens a session, runs one turn, prints
+the result, and closes the session, however the turn came out. `--keep-open`
+leaves it open, and so does `--session SESSION`, which resumes that session's
+run or starts its next turn. An interrupt of the terminal cancels the run and
+waits for its end, and a second one ends the wait.
+
+| Status | Means                                                                                                  |
+| ------ | ------------------------------------------------------------------------------------------------------ |
+| 0      | The run completed                                                                                      |
+| 1      | The run failed, or the harness could not go on                                                         |
+| 2      | The arguments could not be used, or the harness refused the session or the turn, so no run was started |
+| 3      | The run was canceled, or the command was interrupted before its run started                            |
 
 ## Tests
 
