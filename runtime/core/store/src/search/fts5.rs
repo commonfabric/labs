@@ -8,14 +8,14 @@ use std::{
     slice, str,
 };
 
-use commonfabric_core_oplib::{Fuel, text::Text, tokenize};
+use commonfabric_core_oplib::{Fuel, search::MAX_TERM_BYTES, text::Text, tokenize};
 use libsqlite3_sys as ffi;
 use rusqlite::{Connection, Error, Result};
 
 const HEADER_LEN: usize = 17;
 // Leave one byte beyond the longest accepted query. A longer document
 // token shares every searchable prefix but cannot equal an exact query.
-pub(super) const MAX_TERM_BYTES: usize = 32_768 - HEADER_LEN - 1;
+const _: () = assert!(HEADER_LEN + MAX_TERM_BYTES < 32_768);
 
 pub(super) fn header(part: i64) -> String {
     format!("~{part:016x}")

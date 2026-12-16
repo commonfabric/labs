@@ -125,8 +125,8 @@ impl DirectoryText {
         Prepare(self.sites.clone(), &self.pending)
     }
 
-    pub(crate) fn write(&self, writer: &Writer, compact: bool) -> binding::Result<()> {
-        self.pending.write(writer, compact)
+    pub(crate) fn write(&self, writer: &Writer) -> binding::Result<()> {
+        self.pending.write(writer)
     }
 }
 
@@ -166,7 +166,6 @@ fn fill(
     site: &Site,
     definition: &[u8],
 ) -> binding::Result<()> {
-    let mut compact = true;
     let mut cursor = Vec::new();
     let mut reader = store.reader()?;
     loop {
@@ -178,12 +177,6 @@ fn fill(
         }
         if rows.len() < 64 {
             break;
-        }
-        if compact {
-            match store.write(|w| w.merge_text_index(site.index)) {
-                Err(Error::WalBudgetExceeded) => compact = false,
-                result => result?,
-            }
         }
     }
     store.write(|w| w.publish_text_site(site.index, definition))
@@ -382,17 +375,8 @@ impl DeriveHook for Prepare<'_> {
 }
 
 impl Batch {
-    pub fn write(&self, w: &Writer, compact: bool) -> binding::Result<()> {
-        let changes = self.0.take();
-        if compact {
-            let mut seen = BTreeSet::new();
-            for (site, old, new) in &changes {
-                if (old.is_none() || new.is_none()) && seen.insert(site.index.id) {
-                    w.merge_text_index(site.index)?;
-                }
-            }
-        }
-        let mut changes = changes;
+    pub fn write(&self, w: &Writer) -> binding::Result<()> {
+        let mut changes = self.0.take();
         // The sequencer coalesces a batch by identity. Restore append
         // order within that batch before assigning fresh entry numbers.
         changes.sort_by_key(|(_, old, new)| {
@@ -652,7 +636,7 @@ mod tests {
         let batch =
             ExecSpaceCore::directory_text(&mut store, Some(&plan), PlanHash([7; 32]), &overlay)
                 .unwrap();
-        store.write(|w| batch.write(w, false)).unwrap();
+        store.write(|w| batch.write(w)).unwrap();
         let count: usize = db
             .query_row(
                 "SELECT count(*) FROM search_members WHERE idx=?",
@@ -727,7 +711,7 @@ mod tests {
         };
         store
             .write(|w| {
-                other.write(w, false)?;
+                other.write(w)?;
                 change(
                     w,
                     &other.sites[&plan.header.lineage][&QUERY],

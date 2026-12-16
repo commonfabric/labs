@@ -351,6 +351,8 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
+    text_merges: BTreeMap<u32, crate::search::Index>,
+    wal_budget_rollbacks: u64,
     // Weak leases distinguish live staging work from crash leftovers.
     release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
     pub(crate) retry_limits: crate::events::RetryLimits,
@@ -420,6 +422,8 @@ impl Store {
             idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
+            text_merges: BTreeMap::new(),
+            wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: None,
         };
@@ -528,6 +532,8 @@ impl Store {
             idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
+            text_merges: BTreeMap::new(),
+            wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: Some(lock),
         };
@@ -823,6 +829,32 @@ impl Store {
         })
     }
 
+    /// Advances incremental merges in independent, WAL-bounded transactions.
+    /// Extra steps keep bulk flushes below the FTS5 limit of 2,000 segments.
+    pub fn merge_text_index(&mut self, index: crate::search::Index) -> Result<()> {
+        let mut pages = 32;
+        loop {
+            let result = self.transact(|db, _| db.run(|connection| index.merge(connection, pages)));
+            match result {
+                // FTS5 finishes the current term even if it spans many leaves.
+                // Retry smaller steps, deferring an indivisible posting list.
+                Err(Error::WalBudgetExceeded) if pages > 1 => pages /= 2,
+                Err(Error::WalBudgetExceeded) | Ok(false) => return Ok(()),
+                Ok(true) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    // Run maintenance before the next batch or park so failures cannot
+    // change the outcome of a commit that is already durable.
+    fn merge_pending_text_indexes(&mut self) -> Result<()> {
+        for index in std::mem::take(&mut self.text_merges).into_values() {
+            self.merge_text_index(index)?;
+        }
+        Ok(())
+    }
+
     /// Commits a batch of relation writes atomically.
     pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
         self.write_bounded(WAL_BATCH_FRAMES, write)
@@ -841,6 +873,7 @@ impl Store {
         frames: i32,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.merge_pending_text_indexes()?;
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
         let mut publication = None;
@@ -850,6 +883,7 @@ impl Store {
                 catalog,
                 installed: OnceCell::new(),
                 text_appends: RefCell::default(),
+                text_merges: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
                 release: Cell::new(None),
@@ -865,7 +899,11 @@ impl Store {
             if !changes.is_empty() {
                 publication = Some(members.stage(changes)?);
             }
-            Ok((value, writer.installed.into_inner()))
+            Ok((
+                value,
+                writer.installed.into_inner(),
+                writer.text_merges.into_inner(),
+            ))
         });
         if let Some(publication) = publication {
             publication.finish(&result);
@@ -873,7 +911,8 @@ impl Store {
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
         }
-        let (value, installed) = result?;
+        let (value, installed, merges) = result?;
+        self.text_merges = merges;
         if let Some(catalog) = installed {
             self.catalog = catalog;
         }
@@ -931,14 +970,21 @@ impl Store {
         }
     }
 
+    /// Counts writer batches rolled back for exceeding the WAL budget since
+    /// this store opened, including maintenance steps retried at a smaller size.
+    pub fn wal_budget_rollbacks(&self) -> u64 {
+        self.wal_budget_rollbacks
+    }
+
     /// Returns the WAL test bound in bytes for this file's SQLite page size.
     pub fn wal_bound_bytes(&self) -> u64 {
         wal_bound_bytes(self.page_size)
     }
 
     /// Parks the space after checkpointing its WAL. All readers must be dropped first.
-    pub fn park(self) -> Result<()> {
+    pub fn park(mut self) -> Result<()> {
         self.require_closed_readers()?;
+        self.merge_pending_text_indexes()?;
         self.truncate_wal()
     }
 
@@ -956,6 +1002,7 @@ impl Store {
     /// Even a lease with no writes may have recovered an uncheckpointed WAL.
     pub(crate) fn park_lease(&mut self) -> Result<()> {
         self.ensure_writable_connection()?;
+        self.merge_pending_text_indexes()?;
         self.checkpoint_for_park()
     }
 
@@ -1084,6 +1131,9 @@ impl Store {
         let result =
             bounded_transaction(&self.db, self.page_size, frames, |db| f(db, &self.catalog));
         combined.finish(&self.db);
+        if matches!(result, Err(Error::WalBudgetExceeded)) {
+            self.wal_budget_rollbacks += 1;
+        }
         if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
                 .as_mut()
@@ -1173,6 +1223,7 @@ pub struct Writer<'a> {
     catalog: &'a Catalog,
     // A schema change becomes visible only after its transaction commits.
     installed: OnceCell<Catalog>,
+    pub(crate) text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,

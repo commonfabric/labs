@@ -1,13 +1,13 @@
 //! Keeps the search tables in the same transaction as their source rows.
 
-use commonfabric_core_oplib::{Fuel, tokenize};
+use commonfabric_core_oplib::{Fuel, search::MAX_TERM_BYTES, tokenize};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
 use crate::binding::{Error, Result, Store, Writer};
 
 use super::{Document, Index, fts5, sqlite_version};
 
-pub const FORMAT: i64 = 3;
+pub const FORMAT: i64 = 4;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS search_rows (
@@ -149,27 +149,6 @@ impl Writer<'_> {
         })
     }
 
-    /// Compacts posting segments in a separate maintenance batch. Run this
-    /// periodically during backfill and while the index is active.
-    pub fn merge_text_index(&self, index: Index) -> Result<()> {
-        self.finish_text_appends()?;
-        self.write_op(|db| {
-            db.run(|connection| {
-                if index.format(connection)?.is_none() {
-                    return Err(Error::Format("Text search index needs a rebuild"));
-                }
-                fts5::register(connection)?;
-                connection.pragma_update(None, "secure_delete", true)?;
-                let table = index.table();
-                connection.execute(
-                    &format!("INSERT INTO {table}({table}, rank) VALUES('merge', 32)"),
-                    [],
-                )?;
-                Ok(())
-            })
-        })
-    }
-
     /// Applies a projected source-row transition (None means filtered out or absent).
     pub fn change_text_index(
         &self,
@@ -190,7 +169,11 @@ impl Writer<'_> {
                     index.append_only(connection, true)?;
                     slot.insert(index);
                 }
-                index.change(connection, old, new)
+                index.change(connection, old, new)?;
+                if new.is_some() {
+                    self.text_merges.borrow_mut().insert(index.id, index);
+                }
+                Ok(())
             })
         })
     }
@@ -212,6 +195,40 @@ impl Writer<'_> {
 }
 
 impl Index {
+    // Positive steps resume the current level merge. A negative step would
+    // regroup every segment for a full optimization on each invocation.
+    pub(crate) fn merge(self, db: &Connection, pages: i32) -> Result<bool> {
+        if self.format(db)?.is_none() {
+            return Err(Error::Format("Text search index needs a rebuild"));
+        }
+        fts5::register(db)?;
+        db.pragma_update(None, "secure_delete", true)?;
+        let table = self.table();
+        let before = db.total_changes();
+        db.execute(
+            &format!("INSERT INTO {table}({table}, rank) VALUES('merge', ?)"),
+            [pages],
+        )?;
+        // The command itself counts as one change even with no eligible level.
+        if db.total_changes() - before < 2 {
+            return Ok(false);
+        }
+        // Seek directly to each next segment in the (segid, term) key.
+        // Counting every split key would scan the entire index.
+        Ok(db.query_row(
+            &format!(
+                "WITH RECURSIVE segments(id) AS (
+                SELECT min(segid) FROM {table}_idx
+                UNION ALL
+                SELECT (SELECT min(segid) FROM {table}_idx WHERE segid > segments.id)
+                FROM segments WHERE id IS NOT NULL LIMIT 32
+             ) SELECT count(id) = 32 FROM segments"
+            ),
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     // FTS5 probes older segments for possible deletes even on pure inserts
     // with long position lists. A fresh membership has no postings to erase.
     // Changing the setting flushes the previous mode's pending postings.
@@ -239,16 +256,14 @@ impl Index {
             "INSERT INTO search_formats VALUES (?, ?, ?, ?, ?)",
             params![self.id, self.fields, FORMAT, sqlite_version(), ready],
         )?;
-        // A single bulk write can flush several segments. A fixed number
-        // of maintenance pages per commit can fall behind until FTS5 runs
-        // out of segment IDs (SQLITE_FULL at 2,000). Scale incremental
-        // merges with the pages flushed, using the same fan-in as explicit
-        // maintenance. The store still bounds the whole transaction.
+        // Automatic merge work scales with both the flush size and the
+        // number of levels. Secure deletion also dirties consumed pages.
+        // Reserve the row transaction's WAL budget for the rows themselves.
         db.execute_batch(&format!(
             "CREATE VIRTUAL TABLE {table} USING fts5(
                 {}, content = '', detail = 'full', tokenize = 'core'
             );
-            INSERT INTO {table}({table}, rank) VALUES('automerge', 16);
+            INSERT INTO {table}({table}, rank) VALUES('automerge', 0);
             INSERT INTO {table}({table}, rank) VALUES('usermerge', 16);
             INSERT INTO {table}({table}, rank) VALUES('crisismerge', 1999);
             INSERT INTO {table}({table}, rank) VALUES('secure-delete', 1);",
@@ -458,7 +473,7 @@ impl Index {
                 tokens
                     .into_iter()
                     .map(|token| token.term)
-                    .filter(|term| term.len() <= fts5::MAX_TERM_BYTES),
+                    .filter(|term| term.len() <= MAX_TERM_BYTES),
             );
             if stats.execute(params![part, field, length])? != 1 {
                 return Err(Error::Format(

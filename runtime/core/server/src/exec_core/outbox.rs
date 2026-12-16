@@ -597,10 +597,9 @@ impl ExecSpaceCore {
             coarse_time_ms: event.admitted_at_ms,
             ..Default::default()
         };
-        let compact = seq.durable().batch.is_multiple_of(4);
         if !prepare.0.is_empty() {
             options.derive = Some(&mut prepare);
-            options.write_plane = Some(Box::new(|w, _| pending.write(w, compact)));
+            options.write_plane = Some(Box::new(|w, _| pending.write(w)));
         }
         let report = check.submit(seq, vec![event], options, |event, overlay| {
             call.run(&self.bindings, &verified, resources.labels, event, overlay)

@@ -14,10 +14,12 @@ use commonfabric_core_kernel::{Atom, FactoredLabel, Label, LabelDictionary, Time
 use commonfabric_core_oplib::{Fault, Fuel, search as reference, text::Text};
 use commonfabric_core_store::{
     binding::{self, Reader, Row, RowLabels, Snapshot, Store, Writer},
+    log::EventOutcome,
     schema::{RelationKey, Value},
     search::{
         self, Access, Document, Index, Results, RowKey, RowMode, SearchError, Source, Window,
     },
+    sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
 use rusqlite::Connection;
 
@@ -150,34 +152,35 @@ impl Note {
     }
 
     fn write(&self, writer: &Writer<'_>) -> binding::Result<()> {
-        writer.upsert(
-            self.relation(),
-            &Row {
-                id: self.key.id.as_slice().try_into().unwrap(),
-                partition: 0,
-                owner: [0; 32],
-                issuer: None,
-                labels: RowLabels {
-                    existence: self.existence,
-                    ..RowLabels::default()
-                },
-                expiry: None,
-                version: 0,
-                occurrence: None,
-                fields: self
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .map(|(number, text)| (number as u32, Value::text(text)))
-                    .collect(),
-                field_labels: BTreeMap::new(),
-                reference_labels: BTreeMap::new(),
-                visibility: BTreeMap::from([(
-                    commonfabric_core_store::schema::Index::Owner,
-                    self.existence,
-                )]),
+        writer.upsert(self.relation(), &self.row())
+    }
+
+    fn row(&self) -> Row {
+        Row {
+            id: self.key.id.as_slice().try_into().unwrap(),
+            partition: 0,
+            owner: [0; 32],
+            issuer: None,
+            labels: RowLabels {
+                existence: self.existence,
+                ..RowLabels::default()
             },
-        )
+            expiry: None,
+            version: 0,
+            occurrence: None,
+            fields: self
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(number, text)| (number as u32, Value::text(text)))
+                .collect(),
+            field_labels: BTreeMap::new(),
+            reference_labels: BTreeMap::new(),
+            visibility: BTreeMap::from([(
+                commonfabric_core_store::schema::Index::Owner,
+                self.existence,
+            )]),
+        }
     }
 }
 
@@ -462,31 +465,114 @@ fn indexed_windows_agree_with_reference_and_keep_cursor_order() {
     }
 }
 
+fn segments(db: &Connection) -> usize {
+    db.query_row(
+        "SELECT count(DISTINCT segid) FROM search_00000001_idx",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
 #[test]
 fn sustained_text_appends_survive_a_backlog_of_small_segments() {
-    let mut store = Store::open_in_memory().unwrap();
-    store.install_plan(&plan()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
     create(&mut store, FIRST);
-    // Leave a segment at the next level while the writer keeps adding
-    // small segments at level zero.
+    let db = Connection::open(&path).unwrap();
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
     let large = "word ".repeat(1024);
-    for n in 0..2050 {
-        let note = Note::new(
-            n,
-            if n == 2049 { "last" } else { "message" },
-            if n < 16 { &large } else { "body" },
-        );
-        store
-            .write(|writer| {
-                if n == 16 {
-                    writer.merge_text_index(FIRST)?;
-                }
-                change(writer, FIRST, None, Some(&note))
-            })
-            .unwrap_or_else(|error| panic!("append {n}: {error}"));
+    for ingress in 1..=2500 {
+        let notes = [
+            Note::new(
+                2 * ingress,
+                "message",
+                if ingress <= 16 { &large } else { "body" },
+            ),
+            Note::new(
+                2 * ingress + 1,
+                if ingress == 2500 { "last" } else { "message" },
+                "body",
+            ),
+        ];
+        let event = QueuedEvent {
+            ingress,
+            principal: [3; 32],
+            target: b"append".to_vec(),
+            retry_key: None,
+            plan_hash: [2; 32],
+            arguments: Vec::new(),
+            evidence: None,
+            admitted_at_ms: 0,
+            random_seed: [4; 32],
+        };
+        let report = seq
+            .submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                    overlay
+                        .upserts
+                        .extend(notes.iter().map(|note| (NOTES, note.row())));
+                    Ok(overlay)
+                },
+                BatchOptions {
+                    write_plane: Some(Box::new(|w, _| {
+                        for note in &notes {
+                            w.change_text_index(FIRST, None, note.project().as_ref())?;
+                        }
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("append {ingress}: {error:?}"));
+        assert_eq!(report.accepted, 1);
+        if ingress % 100 == 0 {
+            let count = segments(&db);
+            assert!(count < 128, "{count} segments at append {ingress}");
+        }
     }
-    let result = ranked(&store, "last", false, 0, 1);
-    assert_eq!(result.hits.len(), 1);
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert_eq!(ranked(&store, "last", false, 0, 1).hits.len(), 1);
+}
+
+#[test]
+fn file_backed_backfill_stays_within_the_wal_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    // Wide tokens cross multiple 64-leaf boundaries in a single flush.
+    let suffix = "a".repeat(3800);
+    let notes = (0..320)
+        .map(|id| {
+            let body = (0..12)
+                .map(|n| format!("t{id}x{n}{suffix} "))
+                .collect::<String>();
+            Note::new(id, if id == 319 { "last" } else { "message" }, &body)
+        })
+        .collect::<Vec<_>>();
+    for batch in notes.chunks(8) {
+        store
+            .write(|w| batch.iter().try_for_each(|note| note.write(w)))
+            .unwrap();
+    }
+    store.write(|w| w.begin_text_rebuild(FIRST)).unwrap();
+    for (chunk, batch) in notes.chunks(8).enumerate() {
+        store
+            .write(|w| {
+                batch
+                    .iter()
+                    .try_for_each(|note| w.change_text_index(FIRST, None, note.project().as_ref()))
+            })
+            .unwrap_or_else(|error| panic!("backfill chunk {chunk}: {error:?}"));
+    }
+    store.write(|w| w.finish_text_rebuild(FIRST)).unwrap();
+    let db = Connection::open(&path).unwrap();
+    assert!(segments(&db) < 32);
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert_eq!(ranked(&store, "last", false, 0, 1).hits.len(), 1);
 }
 
 #[test]
@@ -494,9 +580,10 @@ fn long_words_preserve_prefixes_exact_matches_and_field_lengths() {
     let dir = tempfile::tempdir().unwrap();
     let mut store = store(&dir.path().join("text.sqlite"));
     create(&mut store, FIRST);
-    let boundary = "a".repeat(32_768 - 18);
+    let boundary = "a".repeat(reference::MAX_TERM_BYTES);
+    // The extra posting byte falls inside the two-byte Cyrillic letter.
     let notes = [
-        Note::new(1, "first", &format!("{boundary}more tail")),
+        Note::new(1, "first", &format!("{boundary}жmore tail")),
         Note::new(2, "second", &boundary),
     ];
     seed(&mut store, FIRST, &notes);
@@ -524,12 +611,25 @@ fn long_words_preserve_prefixes_exact_matches_and_field_lengths() {
         .unwrap();
         assert_reference(&indexed, &[&notes[0], &notes[1]], query, &options, 0, 10);
     }
+    let oversized = format!("{boundary}x");
+    for rows in [&[notes[0].fields.clone()][..], &[]] {
+        assert!(matches!(
+            reference::search_numbered(
+                rows,
+                &Text::from(oversized.as_str()),
+                &reference::Options::default(),
+                &[],
+                &mut Fuel::new(u64::MAX),
+            ),
+            Err(Fault::Range)
+        ));
+    }
     assert!(matches!(
         search(
             &mut reader,
             &source(FIRST),
             &mut viewer,
-            &format!("{boundary}x"),
+            &oversized,
             &reference::Options::default(),
             window(10),
             RowMode::Strict
@@ -653,9 +753,7 @@ fn withheld_part_postings_and_rows_are_never_read() {
             })
             .collect::<Vec<_>>();
         seed(&mut store, FIRST, &hidden);
-        store
-            .write(|writer| writer.merge_text_index(FIRST))
-            .unwrap();
+        store.merge_text_index(FIRST).unwrap();
     }
     let after = run(&store, &mut viewer);
     assert_eq!(result_bits(&baseline), result_bits(&after));
@@ -948,7 +1046,8 @@ fn removal_erases_old_tokens_from_database_and_wal() {
     const FIRST_TOKEN: &str = "orchidplainswoodpeckerjanuary";
     const NEXT_TOKEN: &str = "basaltmountainsalamanderseptember";
     let first = Note::new(1, FIRST_TOKEN, "");
-    let second = Note::new(1, NEXT_TOKEN, "");
+    let oversized = format!("{NEXT_TOKEN}{}", "z".repeat(reference::MAX_TERM_BYTES));
+    let second = Note::new(1, &oversized, "");
     store
         .write(|writer| change(writer, FIRST, None, Some(&first)))
         .unwrap();
@@ -1220,9 +1319,7 @@ fn benchmark_10_000_topics() {
             .collect::<Vec<_>>();
         seed(&mut store, FIRST, &notes);
         if low % (32 * 8) == 0 {
-            store
-                .write(|writer| writer.merge_text_index(FIRST))
-                .unwrap();
+            store.merge_text_index(FIRST).unwrap();
         }
     }
     let mut viewer = Viewer::new(&[0]);
@@ -1328,7 +1425,6 @@ fn check_text_reads(large: u64) {
     create(&mut store, FIRST);
     let mut start = 0;
     let mut pages = vec![];
-    let mut compact = true;
     for size in [1_000, large] {
         for low in (start..size).step_by(256) {
             let notes = (low..size.min(low + 256))
@@ -1347,14 +1443,6 @@ fn check_text_reads(large: u64) {
                 })
                 .collect::<Vec<_>>();
             seed(&mut store, FIRST, &notes);
-            // Backfill defers optional segment compaction when the store
-            // rolls it back. Every row and posting must still commit.
-            if compact && low % 2048 == start % 2048 {
-                match store.write(|w| w.merge_text_index(FIRST)) {
-                    Err(binding::Error::WalBudgetExceeded) => compact = false,
-                    result => result.unwrap(),
-                }
-            }
         }
         start = size;
         let mut reader = store.reader().unwrap();

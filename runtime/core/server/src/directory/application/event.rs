@@ -2462,7 +2462,6 @@ fn commit(
     let ingress = queued.ingress;
     let proof = caller.and_then(|(peer, _, _)| peer.provenance());
     let mut prepare = text.prepare();
-    let compact = sequencer.durable().batch.is_multiple_of(4);
     let report = check.submit(
         &mut sequencer,
         vec![queued],
@@ -2492,7 +2491,7 @@ fn commit(
                         peer.creator_delegate(),
                     )?;
                 }
-                text.write(writer, compact)
+                text.write(writer)
             })),
             coarse_time_ms: time,
             ..Default::default()

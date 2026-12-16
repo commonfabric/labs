@@ -124,12 +124,6 @@ impl Query<'_> {
     fn rank(&self, db: &Connection, access: &mut Access<'_>) -> Result<Ranked, SearchError> {
         let mut fuel = Fuel::new(u64::MAX);
         let terms = search::query_terms(self.query, self.options.prefix, &mut fuel)?;
-        if terms
-            .iter()
-            .any(|term| term.text.len() > fts5::MAX_TERM_BYTES)
-        {
-            return Err(Fault::Range.into());
-        }
         let fields = self.sources.first().map_or(0, |source| source.index.fields);
         let mut output = Results {
             hits: Vec::new(),

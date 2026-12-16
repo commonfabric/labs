@@ -104,9 +104,20 @@ impl Term {
     }
 }
 
+/// Maximum UTF-8 length of a normalized query term in both search paths.
+pub const MAX_TERM_BYTES: usize = 32_750;
+
+fn query_tokens(query: &Text, fuel: &mut Fuel) -> Result<Vec<tokenize::Token>, Fault> {
+    let tokens = tokenize::tokenize(query, fuel)?;
+    if tokens.iter().any(|token| token.term.len() > MAX_TERM_BYTES) {
+        return Err(Fault::Range);
+    }
+    Ok(tokens)
+}
+
 /// Tokenizes and deduplicates exact terms, preserving the trailing prefix.
 pub fn query_terms(query: &Text, prefix: bool, fuel: &mut Fuel) -> Result<Vec<Term>, Fault> {
-    collect_terms(tokenize::tokenize(query, fuel)?, prefix, fuel)
+    collect_terms(query_tokens(query, fuel)?, prefix, fuel)
 }
 
 fn collect_terms(
@@ -159,7 +170,7 @@ pub fn search_numbered(
     if !numbers.is_empty() && numbers.len() != rows.len() {
         return Err(Fault::Range);
     }
-    let query = tokenize::tokenize(query, fuel)?;
+    let query = query_tokens(query, fuel)?;
     if query.is_empty() || rows.is_empty() {
         return Ok(Vec::new());
     }
