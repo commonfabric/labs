@@ -119,15 +119,6 @@ impl<'a> Checker<'a, '_> {
                 return Ok(result);
             }
         }
-        if let Expression::StaticMemberExpression(m) = &call.callee
-            && m.property.name == "stringify"
-            && matches!(&m.object, Expression::Identifier(id) if id.name == "JSON" && self.symbol(id).is_none())
-        {
-            return Err(self.error(
-                s,
-                "JSON.stringify is unavailable. Use cf-principal to display a principal",
-            ));
-        }
         let mut callee = self.expr(&call.callee, None)?;
         let outer = std::mem::take(&mut self.attributes);
         let mut ts = Vec::new();
@@ -875,6 +866,12 @@ impl<'a> Checker<'a, '_> {
                             break;
                         }
                         let t = self.expr(x, None)?;
+                        if obj.owner() == "JSON" && n == "stringify" && !json_value(&t) {
+                            return Err(self.error(
+                                s,
+                                "JSON.stringify requires plain data without references. Use cf-principal to display a principal",
+                            ));
+                        }
                         if n == "from" {
                             item = Some(
                                 t.item()
@@ -1165,6 +1162,21 @@ impl<'a> Checker<'a, '_> {
             }
             Ok(())
         })
+    }
+}
+
+// Decoding can construct a row. Stringifying one would expose its reference.
+fn json_value(t: &Ty) -> bool {
+    match t {
+        T::Null => true,
+        T::Record(fields) => fields
+            .values()
+            .all(|f| f.attributes.is_empty() && json_value(&f.ty)),
+        T::Tuple(items) | T::Union(items) => items.iter().all(json_value),
+        T::Optional(t) | T::Nullable(t) | T::Array(t, Mode::Mutable | Mode::Readonly) => {
+            json_value(t)
+        }
+        _ => t.printable() && !matches!(t, T::Int | T::Text),
     }
 }
 

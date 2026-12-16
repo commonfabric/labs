@@ -146,7 +146,7 @@ impl BrowserBindings {
             } else {
                 vec![]
             };
-            let current = Installation {
+            let mut current = Installation {
                 imports,
                 owner,
                 bindings: self
@@ -217,6 +217,33 @@ impl BrowserBindings {
                 }
                 if inputs.insert(InputId(input), binding).is_some() {
                     return Err("Ambiguous state binding".into());
+                }
+            }
+            // A same-lineage child has no installation of its own. Retain
+            // its input addresses for bind_slots after a restart, without
+            // adding its columns to the root instance's state.
+            if root && !current.imports.is_empty() {
+                for child in self.assets.delivery_hashes([*hash])? {
+                    if self.assets.installed_plan(child).is_some() {
+                        continue;
+                    }
+                    let verified = self.assets.entries[&child].installed.verified();
+                    let child = verified.executable();
+                    if child.header.lineage != lineage {
+                        continue;
+                    }
+                    for &[i, r, f] in &self.seed.inputs {
+                        let input = InputId(i);
+                        if !plan.inputs.contains_key(&input)
+                            && child.inputs.contains_key(&input)
+                            && child
+                                .relations
+                                .get(&RelationId(r))
+                                .is_some_and(|relation| relation.fields.contains_key(&FieldId(f)))
+                        {
+                            current.bindings.insert([i, r, f]);
+                        }
+                    }
                 }
             }
             if previous.as_ref().is_some_and(|old| old != &current) {

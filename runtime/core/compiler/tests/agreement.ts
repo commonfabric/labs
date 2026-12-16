@@ -83,6 +83,7 @@ function valueType(t: ts.Type): ts.Type {
   const values = t.types.filter((member) =>
     !member.getProperties().some((p) =>
       p.name === "__ct_cfc__" || p.name.startsWith("__@scope@") ||
+      p.name.startsWith("__@wish@") ||
       p.name.startsWith("__@defaultValue@")
     )
   );
@@ -97,7 +98,9 @@ function shape(
 ): string {
   t = valueType(t);
   const kind = planKind(c, t);
-  if (seen.has(t)) return kind;
+  // A recursive row can recur through the same optional wrapper. Preserve
+  // that wrapper and stop at the row, as the native shape does.
+  if (seen.has(t) && kind !== "Optional") return kind;
   const part = (child: ts.Type) => shape(c, child, new Set(seen).add(t));
   if (c.isTupleType(t)) {
     const fields = c.getTypeArguments(t as ts.TypeReference).map((item, i) =>

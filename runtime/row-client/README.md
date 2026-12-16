@@ -81,11 +81,19 @@ Lunch Poll, Topics, FabriChat and Home. Pass one or more names (`lunch-poll`,
 `topics`, `fabrichat`, `home`) to limit the check. It uses the survey sources
 for Lunch Poll and Topics and the system patterns for FabriChat and Home.
 
-The `fabrichat-browser.ts` and `home-browser.ts` launchers exercise the original
-surveys. Native compilation stops before loading their fixtures. FabriChat uses
-an unsupported intersection and Home needs distinct literal tags on its record
-variants. To check the linked plans of the native variants, run the cold browser
-suite in `runtime/row-client/integration/screen.browser.test.ts`.
+The `fabrichat-browser.ts` and `home-browser.ts` launchers compile the survey
+entries and exercise their linked plans in Chrome with two viewers. FabriChat
+checks the conversation window, quote visibility and thread panel. Home checks
+the owner's overview and the unavailable view for the other viewer.
+
+```sh
+deno run -A --frozen runtime/row-client/scripts/fabrichat-browser.ts --verify --cache-assets --port 0
+deno run -A --frozen runtime/row-client/scripts/home-browser.ts --verify --cache-assets --port 0 --extended
+```
+
+The cold browser suite in
+`runtime/row-client/integration/screen.browser.test.ts` exercises the system
+patterns.
 
 ## Mixed List and Mixed Board
 
