@@ -963,3 +963,87 @@ fn t_view_26_withheld_groups_spend_the_order_walk_budget() {
     assert_eq!(work.rows_decoded, 2);
     assert!(work.rows_read < 100 && work.read_steps < 5000, "{work:?}");
 }
+
+#[test]
+fn windows_and_projection_admission_are_bounded_by_the_request() {
+    let data = tempfile::tempdir().unwrap();
+    let (mut store, key, labels) =
+        install_ordered(Store::open(data.path().join("siblings.sqlite")).unwrap());
+    let indexes = store.indexes(key).unwrap();
+    let clearance = Clearance::new(&make_principal(42, &[]), &[], labels.position());
+    let viewer = Viewer {
+        store: &labels,
+        clearance: &clearance,
+        has_read_grant: false,
+        grant: None,
+        admits: &|label| label.confidentiality.is_empty(),
+        delegated: &|_| false,
+    };
+    assert!(!viewer.admits_projection_class(1));
+    let cold = |store: &Store| {
+        let mut reader = store.reader().unwrap();
+        reader.read(|_| Ok(())).unwrap();
+        reader.take_work();
+        reader
+    };
+    let mut start = 0;
+    for size in [1_000, 10_000, 100_000] {
+        // Every sibling row has the requested key and sorts ahead of this page.
+        for first in (start..size).step_by(512) {
+            store
+                .write(|w| {
+                    for n in first..size.min(first + 512) {
+                        let mut row = ordered_row(&indexes, n, 1e9 + n as f64);
+                        row.owner = [2; 32];
+                        w.upsert(key, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        start = size;
+        let mut reader = cold(&store);
+        assert!(
+            reader
+                .read(|s| viewer.projection_admitted(s, key, &[2; 32]))
+                .unwrap()
+        );
+        let work = reader.take_work();
+        eprintln!("{size} admission {work:?}");
+        assert!(
+            work.rows_read <= 4 && work.pages_read <= 16 && work.read_steps < 500,
+            "{work:?}"
+        );
+        for own in [0, 60] {
+            store
+                .write(|w| {
+                    for n in 0..own {
+                        w.upsert(key, &ordered_row(&indexes, 100_000 + n, n as f64))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let mut reader = cold(&store);
+            let found = reader_page(&mut reader, key, &viewer, 50).unwrap();
+            let work = reader.take_work();
+            eprintln!("{size} own {own} {work:?}");
+            assert_eq!(found.len(), own.min(50) as usize);
+            assert!(found.iter().all(|r| r.owner == [1; 32]));
+            assert!(
+                work.rows_read <= own.min(50) + 4
+                    && work.pages_read <= 110
+                    && work.read_steps < 6000,
+                "{work:?}"
+            );
+            assert_eq!(work.read_sorts, 0);
+            store
+                .write(|w| {
+                    for n in 0..own {
+                        w.delete(key, &ordered_row(&indexes, 100_000 + n, n as f64).id)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}

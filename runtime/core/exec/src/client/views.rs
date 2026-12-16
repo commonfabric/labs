@@ -337,16 +337,19 @@ fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool 
     let Exit::Return { value: Some(slot) } = body.exit else {
         return false;
     };
-    // A nested return can bypass the record constructed for the outer exit.
-    if body.instructions.iter().any(|i| {
-        matches!(
-            i.operation,
-            Operation::If { .. }
-                | Operation::Switch { .. }
-                | Operation::Block { .. }
-                | Operation::Loop { .. }
-        )
-    }) {
+    // A nested return can bypass the record constructed for the outer
+    // exit. An unrelated conditional (for example, an array index) cannot
+    // do that if both arms and all their nested conditionals only yield.
+    fn reaches_exit(block: &Block) -> bool {
+        block.instructions.iter().all(|i| match &i.operation {
+            Operation::If { yes, no, .. } => [yes, no]
+                .into_iter()
+                .all(|arm| matches!(arm.body.exit, Exit::Yield { .. }) && reaches_exit(&arm.body)),
+            Operation::Switch { .. } | Operation::Block { .. } | Operation::Loop { .. } => false,
+            _ => true,
+        })
+    }
+    if !reaches_exit(body) {
         return false;
     }
     let op = |v| producer(body, v).map(|(_, op)| op);
@@ -1597,7 +1600,14 @@ pub(super) fn overlay(
         }
         if !copies.is_empty() {
             for row in &mut output.rows {
-                replace(body, root, &mut row.record, &copies, labels)?;
+                replace(
+                    &plan.constants,
+                    body,
+                    root,
+                    &mut row.record,
+                    &copies,
+                    labels,
+                )?;
             }
         }
     }
@@ -1605,6 +1615,7 @@ pub(super) fn overlay(
 }
 
 fn replace(
+    constants: &[Constant],
     body: &Block,
     slot: ValueId,
     datum: &mut Datum,
@@ -1622,7 +1633,7 @@ fn replace(
         } else {
             datum
         };
-        return replace(body, copy, value, copies, labels);
+        return replace(constants, body, copy, value, copies, labels);
     }
     if let Some(input) = copies.get(&slot) {
         let label = labels
@@ -1638,10 +1649,24 @@ fn replace(
         return Ok(());
     };
     match (&instruction.operation, Rc::make_mut(&mut datum.value)) {
+        (Operation::RecordGet { record, field }, Value::Array(items)) if !items.is_empty() => {
+            // A conditional region can capture an array of records in a
+            // button argument. Only the nonempty arm can have supplied
+            // these items. Leave the guard and all computed values intact.
+            if let Some((arm, slot)) = captured_array(constants, body, *record, *field) {
+                let local = arm
+                    .arguments
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, id)| Some((ValueId(i as u32), copies.get(id)?.clone())))
+                    .collect();
+                replace(constants, &arm.body, slot, datum, &local, labels)?;
+            }
+        }
         (Operation::RecordNew { fields }, Value::Record(record)) => {
             for entry in fields {
                 if let Some(child) = record.get_mut(&entry.field) {
-                    replace(body, entry.value, child, copies, labels)?;
+                    replace(constants, body, entry.value, child, copies, labels)?;
                 }
             }
         }
@@ -1649,12 +1674,47 @@ fn replace(
             if items.len() == elements.len() =>
         {
             for (&slot, child) in elements.iter().zip(items) {
-                replace(body, slot, child, copies, labels)?;
+                replace(constants, body, slot, child, copies, labels)?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+fn captured_array<'a>(
+    constants: &[Constant],
+    body: &'a Block,
+    record: ValueId,
+    field: u32,
+) -> Option<(&'a Arm, ValueId)> {
+    let (_, Operation::If { yes, no, .. }) = producer(body, record)? else {
+        return None;
+    };
+    let column = |arm: &Arm| {
+        let Exit::Yield { value: Some(slot) } = arm.body.exit else {
+            return None;
+        };
+        let (_, Operation::RecordNew { fields }) = producer(&arm.body, slot)? else {
+            return None;
+        };
+        Some(fields.iter().find(|entry| entry.field == field)?.value)
+    };
+    for (present, absent) in [(yes, no), (no, yes)] {
+        let slot = column(present)?;
+        if let Some((_, Operation::ArrayNew { .. })) = producer(&present.body, slot)
+            && let Some((_, Operation::Constant { constant })) =
+                producer(&absent.body, column(absent)?)
+            && let Constant::Value {
+                value: Literal::Array { elements },
+                ..
+            } = &constants[constant.0 as usize]
+            && elements.is_empty()
+        {
+            return Some((present, slot));
+        }
+    }
+    None
 }
 
 impl From<commonfabric_core_store::schema::projection::Field> for Field {

@@ -113,7 +113,7 @@ impl Live {
                 return Ok((self, rejected(ReasonClass::NotFound), false));
             };
             let Some((edits, position)) =
-                self.refresh_controls(peer, message, instance, &installed)
+                self.refresh_controls(peer, message, instance, &installed, branch)
             else {
                 return Ok((self, rejected(ReasonClass::Invalid), false));
             };
@@ -2729,16 +2729,30 @@ impl Live {
         message: &EventMessage,
         instance: [u8; 32],
         installed: &InstancePlan,
+        branch: Option<u64>,
     ) -> Option<(super::ui::Controls, u64)> {
         if message.evidence.is_some() || message.owning_row.is_some() {
             return None;
         }
         let projection = self.projection(peer, instance, installed, false)?;
         let plan = &installed.plan;
+        let controllers = self
+            .subscribers
+            .get(&peer.id)?
+            .demands
+            .iter()
+            .filter(|(_, demand)| demand.branch == branch)
+            .filter_map(|(&sub, demand)| {
+                demand
+                    .application
+                    .as_ref()?
+                    .controllers(sub, instance, installed)
+            })
+            .flatten();
         let fields = client::views::session_fields(
             plan,
             &projection.policy,
-            std::iter::once(crate::http::root_view(plan)?),
+            std::iter::once(crate::http::root_view(plan)?).chain(controllers),
         );
         let values = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,

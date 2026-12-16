@@ -1443,3 +1443,47 @@ fn t_search_20_last_entries_across_classes_and_early_rare_matches() {
     assert_eq!(result.hits[0].cursor.position, 100_000);
     assert_eq!(result.hits[1].cursor.position, 90_001);
 }
+
+#[test]
+fn mounted_authors_share_the_collection_candidate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("authors.sqlite"));
+    create(&mut store, FIRST);
+    let notes = (0..=10_000)
+        .map(|n| {
+            let mut note = Note::new(n, "one", "two");
+            note.room = vec![(n % 2) as u8];
+            note
+        })
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &notes);
+    let mut viewer = Viewer::new(&[0]);
+    let mut access = Access {
+        known_existence: &viewer.existence,
+        readable: &viewer.readable,
+        dictionary: &mut viewer.dictionary,
+        mode: RowMode::Strict,
+    };
+    let ranked = store
+        .read(|snapshot| {
+            Ok(snapshot.rank_partitions(
+                &[
+                    Source {
+                        index: FIRST,
+                        equality: &[0],
+                    },
+                    Source {
+                        index: FIRST,
+                        equality: &[1],
+                    },
+                ],
+                &mut access,
+                &Text::from("one"),
+                &reference::Options::default(),
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(ranked.output.work.rows_scored, 10_000);
+    assert_eq!(ranked.output.hits[0].cursor.position, 1);
+}

@@ -607,15 +607,14 @@ impl Live {
         if let Some(members) = &members {
             eval.query_bindings = Some(members);
         }
-        let image = ui::view_image(
-            plan,
+        let image = projection.mounted.image(
+            self,
             &request,
             &eval,
             &display,
             labels,
             ui::is_directory(&installed),
-        )
-        .ok()?;
+        )?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;
         let mut selected = owners.iter().filter(|(tid, row)| {
             *tid == id

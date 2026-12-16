@@ -47,15 +47,40 @@ impl Snapshot<'_> {
     ) -> Result<Ranked, SearchError> {
         let query = Query {
             sources,
+            partitions: false,
             query,
             options,
             window,
         };
         self.db().run(|db| Ok(query.rank(db, access)))?
     }
+
+    /// Rank partitions of one collection together. Ties follow the row's
+    /// position across all owners, including at the language result bound.
+    pub fn rank_partitions(
+        &self,
+        sources: &[Source<'_>],
+        access: &mut Access<'_>,
+        query: &Text,
+        options: &search::Options,
+    ) -> Result<Ranked, SearchError> {
+        let query = Query {
+            sources,
+            partitions: true,
+            query,
+            options,
+            window: Window {
+                limit: usize::MAX,
+                offset: 0,
+                after: None,
+            },
+        };
+        self.db().run(|db| Ok(query.rank(db, access)))?
+    }
 }
 
 struct Query<'a> {
+    partitions: bool,
     sources: &'a [Source<'a>],
     query: &'a Text,
     options: &'a search::Options,
@@ -141,7 +166,7 @@ impl Query<'_> {
         let mut totals = vec![0usize; fields];
         let mut documents = vec![0usize; terms.len()];
         let mut population = 0usize;
-        let mut branches = Vec::new();
+        let mut branches = Vec::<Branch>::new();
         let mut counted_classes = BTreeSet::new();
         for (branch, source) in self.sources.iter().enumerate() {
             let mut parts = Vec::new();
@@ -198,11 +223,20 @@ impl Query<'_> {
                 }
                 parts.push(Part { id: part, counts });
             }
-            branches.push(Branch {
-                branch,
-                source,
-                parts,
-            });
+            if self.partitions && branch > 0 {
+                // Select the newest candidates across all owners before
+                // applying the per-collection scoring bound.
+                if source.index != branches[0].source.index {
+                    return Err(Fault::Range.into());
+                }
+                branches[0].parts.extend(parts);
+            } else {
+                branches.push(Branch {
+                    branch,
+                    source,
+                    parts,
+                });
+            }
         }
 
         if population != 0 && !terms.is_empty() {

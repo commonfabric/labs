@@ -535,7 +535,9 @@ impl Browser {
         if let Some(members) = &members {
             eval.query_bindings = Some(members);
         }
-        let mut image = view_image(plan, &request, &eval, &display, labels, project).ok()?;
+        let mut image = projection
+            .mounted
+            .image(live, &request, &eval, &display, labels, project)?;
         windows.origins = projection.origins;
         if project {
             let collected =
@@ -786,6 +788,37 @@ pub(super) struct ReadFailure {
     pub bound: Option<(crate::protocol::call::Limit, u64)>,
 }
 
+impl MountedSearch {
+    pub(super) fn image(
+        &self,
+        live: &Live,
+        request: &BrowserSubscription,
+        eval: &Evaluator,
+        display: &commonfabric_core_kernel::Clearance,
+        labels: &mut LabelDictionary,
+        directory: bool,
+    ) -> Option<views::Image> {
+        let mut render = |evaluator: &Evaluator| {
+            view_image(eval.plan(), request, evaluator, display, labels, directory).ok()
+        };
+        if self.sites.is_empty() {
+            return render(eval);
+        }
+        live.reader
+            .borrow_mut()
+            .read(|snapshot| {
+                let postings = commonfabric_core_exec::eval::postings::Postings {
+                    snapshot,
+                    sites: &self.sites,
+                    expired: &Default::default(),
+                    classes: &self.classes,
+                };
+                Ok(render(&eval.with_postings(&postings)))
+            })
+            .ok()?
+    }
+}
+
 /// Check every window selected by the template, even when a row client
 /// requests only the outer view. Delivery filters the result to that slot.
 ///
@@ -984,6 +1017,16 @@ mod tests {
         ] {
             check_link_copy(write, destination, false, LinkOutcome::Direct);
         }
+    }
+
+    #[test]
+    fn t_label_42_unrelated_conditional_preserves_literal_links() {
+        check_link_copy(
+            "s.bookmark=e.value;",
+            r#"<span>{s.flag ? "Open" : "Closed"}</span><a href={s.bookmark}>Bookmark</a>"#,
+            false,
+            LinkOutcome::Direct,
+        );
     }
 
     #[test]

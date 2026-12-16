@@ -88,6 +88,26 @@ fn occurrence<'a>(
 }
 
 impl Read {
+    /// The browser can echo controls used by a nested view it received
+    /// under this exact mount, including conditional list controllers.
+    pub(super) fn controllers(
+        &self,
+        sub: u32,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+    ) -> Option<commonfabric_core_ir::plan::PlanKeys<ViewId>> {
+        self.browser.as_ref()?;
+        if self.instance != instance || self.hash != installed.hash {
+            return None;
+        }
+        let image = self.recipient.views(sub)?;
+        Some(views::controllers(
+            &installed.plan,
+            self.slot,
+            image.keys().map(|key| key.0),
+        ))
+    }
+
     /// Returns only an actual delivered column of the named subscription.
     pub(in crate::directory) fn file(
         &self,

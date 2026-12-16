@@ -325,10 +325,9 @@ impl Snapshot<'_> {
         scope: Option<(&[u8; 32], i64)>,
     ) -> Result<Vec<Row>> {
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_query(relation, schema, &window)? else {
+        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
             return Ok(Vec::new());
         };
-        let query = query.scoped(scope);
         if window.limit == 0 {
             return Ok(Vec::new());
         }
@@ -400,9 +399,41 @@ impl Seek {
     }
 }
 
-/// Covers forward stored windows with the encoded row after the complete
-/// order key. All columns participate in the same atomic SQLite row update.
-/// Large fields use the same external blob slots as the primary table.
+/// Directory reads fix the owner and partition. The reverse index also
+/// lets class discovery jump to the next class within this owner, even
+/// when the owner has no rows and siblings have many distinct classes.
+pub(super) fn projection_indexes(relation: RelationKey, schema: &Schema) -> Vec<String> {
+    let mut indexes = Vec::new();
+    let table = schema.table(relation);
+    for (column, condition) in schema.projection_labels() {
+        indexes.push(format!(
+            "CREATE INDEX IF NOT EXISTS {table}_admit_{column} ON {table} (owner, {column}) WHERE {condition}"
+        ));
+    }
+    for (name, access) in &schema.indexes {
+        let by_owner = access.keys == [(Column::Owner, false)];
+        for reverse in [false, true] {
+            if by_owner && !reverse {
+                // The global index already starts with visibility and owner.
+                continue;
+            }
+            let physical = physical_index(&table, name, reverse);
+            let prefix = if reverse {
+                format!("owner, v_{name}")
+            } else {
+                format!("v_{name}, owner")
+            };
+            let order = schema.order(access, reverse, usize::from(by_owner));
+            indexes.push(format!(
+                "CREATE INDEX IF NOT EXISTS {physical}_scoped ON {table} ({prefix}, {order}) WHERE part=0"
+            ));
+        }
+    }
+    indexes
+}
+
+/// Global windows need key order across owners. Directory windows fix
+/// both the visibility class and owner before the first order component.
 pub(super) fn cover_windows(
     db: &Database,
     plan: &commonfabric_core_ir::plan::ExecutablePlan,
@@ -411,6 +442,9 @@ pub(super) fn cover_windows(
 ) -> Result<()> {
     use commonfabric_core_ir::plan::{IndexDef, Operator};
     let table = schema.table(relation);
+    for ddl in projection_indexes(relation, schema) {
+        db.batch(&ddl)?;
+    }
     for (&id, definition) in &plan.relations[&relation.relation].indexes {
         let IndexDef::Ordered { keys } = definition else {
             continue;
@@ -431,13 +465,14 @@ pub(super) fn cover_windows(
             continue;
         }
         let name = index_name(Index::Declared(id.0));
-        let physical = physical_index(&table, &name, false);
+        let physical = format!("{}_scoped", physical_index(&table, &name, false));
         let access = &schema.indexes[&name];
         let order = schema.order(access, false, 0);
         let visibility = format!("v_{name}");
         let mut payload = schema.value_columns();
         payload.retain(|column| {
             column != "id"
+                && column != "owner"
                 && column != &visibility
                 && !access
                     .keys
@@ -445,7 +480,7 @@ pub(super) fn cover_windows(
                     .any(|&(key, _)| schema.column(key).1 == *column)
         });
         let ddl = format!(
-            "CREATE INDEX {physical} ON {table} (v_{name}, {order}, {})",
+            "CREATE INDEX {physical} ON {table} (v_{name}, owner, {order}, {}) WHERE part=0",
             payload.join(", ")
         );
         let current = db.query(
@@ -464,6 +499,7 @@ fn window_query<'a>(
     relation: RelationKey,
     schema: &'a Schema,
     window: &Window<'_>,
+    scope: Option<(&[u8; 32], i64)>,
 ) -> Result<Option<(Seek, &'a Access)>> {
     let table = schema.table(relation);
     let name = index_name(window.index);
@@ -500,13 +536,17 @@ fn window_query<'a>(
             filters.push(format!("{order} IS NULL"));
         }
     }
-    let physical = physical_index(&table, &name, window.reverse);
+    let mut physical = physical_index(&table, &name, window.reverse);
+    if scope.is_some() && (window.reverse || access.keys != [(Column::Owner, false)]) {
+        physical.push_str("_scoped");
+    }
     Ok(Some((
         Seek {
             source: format!("{table} INDEXED BY {physical}"),
             filters: filters.join(" AND "),
             parameters,
-        },
+        }
+        .scoped(scope),
         access,
     )))
 }
@@ -1030,6 +1070,16 @@ fn write_values(
     // appear in SET. Skip unchanged keys when updating a packed field.
     let mut unchanged = BTreeSet::new();
     if let Some(prior) = &prior {
+        // Partial indexes also depend on columns used by their predicates.
+        if prior.row.partition == row.partition {
+            unchanged.insert("part".to_owned());
+        }
+        if prior.row.labels.existence == row.labels.existence {
+            unchanged.insert("exist".to_owned());
+        }
+        if prior.row.labels.derived == row.labels.derived {
+            unchanged.insert("deriv".to_owned());
+        }
         if prior.row.owner == row.owner {
             unchanged.insert("owner".to_owned());
         }
@@ -1072,6 +1122,12 @@ fn write_values(
                 unchanged.insert(format!("f_{id}"));
             }
             values.push(stored.map_or(Sql::Null, Sql::Blob));
+        }
+        if prior
+            .as_ref()
+            .is_some_and(|prior| prior.row.field_labels.get(&id) == row.field_labels.get(&id))
+        {
+            unchanged.insert(format!("l_{id}"));
         }
         values.push(
             row.field_labels
@@ -1392,59 +1448,25 @@ impl Snapshot<'_> {
     ) -> Result<bool> {
         let schema = self.catalog.schema(relation)?;
         let table = schema.table(relation);
-        let columns = schema.projection_labels();
-        if schema.has_lookup() {
-            let projection = columns.join(",");
-            let bound = vec!["?"; columns.len()].join(",");
+        let mut checked = BTreeSet::new();
+        for (column, condition) in schema.projection_labels() {
             let sql = format!(
-                "SELECT {projection} FROM {table} WHERE owner=? AND part=0 AND ({projection})>({bound}) ORDER BY {projection} LIMIT 1"
+                "SELECT {column} FROM {table} WHERE owner=? AND {condition}
+                 AND {column}>? ORDER BY {column} LIMIT 1"
             );
-            let mut last = vec![-1i64; columns.len()];
-            loop {
-                let params = std::iter::once(Sql::Blob(owner.to_vec()))
-                    .chain(last.iter().copied().map(Sql::Integer));
-                let next = self
-                    .db
-                    .query(&sql, params_from_iter(params), |row| {
-                        (0..columns.len())
-                            .map(|i| row.get::<_, i64>(i))
-                            .collect::<rusqlite::Result<Vec<_>>>()
-                    })?
-                    .pop();
-                let Some(tuple) = next else { return Ok(true) };
-                for &id in &tuple {
-                    if id != -1
-                        && !admits(
-                            u32::try_from(id)
-                                .map_err(|_| Error::Format("Invalid projection class"))?,
-                        )
-                    {
-                        return Ok(false);
-                    }
+            let mut previous = -1i64;
+            while let Some(class) = self
+                .db
+                .query(&sql, params![owner, previous], |r| r.get::<_, u32>(0))?
+                .pop()
+            {
+                if checked.insert(class) && !admits(class) {
+                    return Ok(false);
                 }
-                last = tuple;
+                previous = class.into();
             }
         }
-        let mut columns = vec![String::from("exist"), String::from("deriv")];
-        columns.extend(schema.fields.keys().map(|id| format!("l_{id}")));
-        let sql = format!(
-            "SELECT {} FROM {table} WHERE owner=? AND part=0",
-            columns.join(", ")
-        );
-        let mut allowed = true;
-        self.db.scan(&sql, params![owner], |row| {
-            for i in 0..columns.len() {
-                if row
-                    .get::<_, Option<u32>>(i)?
-                    .is_some_and(|class| !admits(class))
-                {
-                    allowed = false;
-                    break;
-                }
-            }
-            Ok(allowed)
-        })?;
-        Ok(allowed)
+        Ok(true)
     }
 
     /// The classes contributing to a projection, including rows whose
@@ -1472,7 +1494,11 @@ impl Snapshot<'_> {
             return Err(Error::Format("Unknown index"));
         }
         let table = schema.table(relation);
-        let physical = physical_index(&table, &name, false);
+        let physical = if owner.is_some() {
+            format!("{}_scoped", physical_index(&table, &name, true))
+        } else {
+            physical_index(&table, &name, false)
+        };
         let scope = if owner.is_some() {
             "(expiry IS NULL OR expiry>=?2) AND part=0 AND owner=?3"
         } else {
@@ -1589,7 +1615,7 @@ impl Snapshot<'_> {
     ) -> Result<Vec<(Vec<u8>, crate::image::Cursor, Row)>> {
         use crate::image::Cursor;
         let schema = self.catalog.schema(relation)?;
-        let Some((query, access)) = window_query(relation, schema, &window)? else {
+        let Some((query, access)) = window_query(relation, schema, &window, scope)? else {
             return Ok(vec![]);
         };
         let encode = |cursor: &Cursor| {
@@ -1616,7 +1642,7 @@ impl Snapshot<'_> {
         if let Some(cursor) = after {
             read.resume(relation, &window, cursor, scope)?;
         } else {
-            read.seek(&query.scoped(scope), window.prefix.len())?;
+            read.seek(&query, window.prefix.len())?;
         }
         let table = schema.table(relation);
         let mut result = Vec::new();
@@ -1683,11 +1709,11 @@ impl WindowRead<'_> {
                     prefix: &cursor.values[..pos],
                     ..*window
                 },
+                scope,
             )?
             else {
                 continue;
             };
-            let seek = seek.scoped(scope);
             let Some(&(column, desc)) = self.access.keys.get(pos) else {
                 self.seek(
                     &seek.constrain("id > ?", [Sql::Blob(cursor.id.to_vec())]),
@@ -1815,6 +1841,7 @@ mod tests {
                         reverse,
                         limit: 50,
                     },
+                    None,
                 )
                 .unwrap()
                 .unwrap();

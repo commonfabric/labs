@@ -209,6 +209,24 @@ struct Sample {
     reply: std::result::Result<Value, Value>,
 }
 
+fn refusal(error: Box<dyn std::error::Error + Send + Sync>) -> Value {
+    match error.downcast::<Failure>() {
+        Ok(failure) => failure.0,
+        Err(error) => json!({"status": "error", "message": error.to_string()}),
+    }
+}
+
+async fn arrival(
+    arrivals: &mut tokio::sync::mpsc::UnboundedReceiver<Result<Instant>>,
+    missing: &str,
+) -> std::result::Result<Instant, Value> {
+    match tokio::time::timeout(Duration::from_secs(30), arrivals.recv()).await {
+        Ok(Some(result)) => result.map_err(refusal),
+        Ok(None) => Err(json!({"status": "closed", "message": missing})),
+        Err(_) => Err(json!({"status": "timeout", "message": missing})),
+    }
+}
+
 impl Sample {
     /// Times one request. A request that ends without a reply, as when the
     /// server closes the session, counts as refused with the error's text.
@@ -216,10 +234,7 @@ impl Sample {
         let start = Instant::now();
         let outcome = work.await;
         let ms = start.elapsed().as_secs_f64() * 1000.0;
-        let reply = outcome.map_err(|error| match error.downcast::<Failure>() {
-            Ok(failure) => failure.0,
-            Err(error) => json!({"status": "error", "message": error.to_string()}),
-        });
+        let reply = outcome.map_err(refusal);
         Self {
             ms,
             server_ms: None,
@@ -284,6 +299,16 @@ fn percentile(ms: &[f64], fraction: f64) -> Option<f64> {
 struct Target(Option<f64>, Option<f64>);
 
 fn report(figure: &str, rows: u64, series: &Series, target: Target, floor: Option<&Series>) {
+    println!("{}", figure_record(figure, rows, series, target, floor));
+}
+
+fn figure_record(
+    figure: &str,
+    rows: u64,
+    series: &Series,
+    target: Target,
+    floor: Option<&Series>,
+) -> Value {
     let round = |v: Option<f64>| v.map(|v| (v * 1000.0).round() / 1000.0);
     let median = series.percentile(0.5);
     // A 95th percentile from fewer than 300 samples is not one.
@@ -303,33 +328,32 @@ fn report(figure: &str, rows: u64, series: &Series, target: Target, floor: Optio
     } else if series.wrong.is_some() {
         "wrong"
     } else {
-        match (judged, target.0) {
-            (Some(found), Some(wanted)) if found <= wanted => "met",
-            (Some(_), Some(_)) => "missed",
+        match (judged, target.0, server_p95.or(p95), target.1) {
+            (Some(found), Some(wanted), _, _) if found > wanted => "missed",
+            (Some(_), Some(_), Some(found), Some(wanted)) if found > wanted => "missed",
+            (Some(_), Some(_), None, Some(_)) => "measured",
+            (Some(_), Some(_), _, _) => "met",
             _ => "measured",
         }
     };
-    println!(
-        "{}",
-        json!({
-            "figure": figure,
-            "rows": rows,
-            "unit": "ms",
-            "samples": series.ms.len(),
-            "median": round(median),
-            "p95": round(p95),
-            "max": round(series.percentile(1.0)),
-            "server_median": round(server_median),
-            "server_p95": round(server_p95),
-            "judged_on": if server_median.is_some() { "server" } else { "client" },
-            "target_median": target.0,
-            "target_p95": target.1,
-            "floor_median": floor.and_then(|f| round(f.percentile(0.5))),
-            "status": status,
-            "refusal": series.refusal,
-            "wrong": series.wrong,
-        })
-    );
+    json!({
+        "figure": figure,
+        "rows": rows,
+        "unit": "ms",
+        "samples": series.ms.len(),
+        "median": round(median),
+        "p95": round(p95),
+        "max": round(series.percentile(1.0)),
+        "server_median": round(server_median),
+        "server_p95": round(server_p95),
+        "judged_on": if server_median.is_some() { "server" } else { "client" },
+        "target_median": target.0,
+        "target_p95": target.1,
+        "floor_median": floor.and_then(|f| round(f.percentile(0.5))),
+        "status": status,
+        "refusal": series.refusal,
+        "wrong": series.wrong,
+    })
 }
 
 fn note(figure: &str, rows: u64, value: Value) {
@@ -864,7 +888,7 @@ impl Mail {
             .await?;
         let address = self.address("threads")?;
         let task = tokio::task::spawn_local(async move {
-            let _ = follower
+            let result = follower
                 .follow(
                     &address,
                     Read {
@@ -872,21 +896,19 @@ impl Mail {
                         ..Read::default()
                     },
                     |_| {
-                        let _ = seen.send(Instant::now());
+                        let _ = seen.send(Ok(Instant::now()));
                         Ok(())
                     },
                 )
                 .await;
+            if let Err(error) = result {
+                let _ = seen.send(Err(error));
+            }
         });
         let mut series = Series::default();
         // The first delivery is the baseline.
-        if tokio::time::timeout(Duration::from_secs(30), arrivals.recv())
-            .await
-            .ok()
-            .flatten()
-            .is_none()
-        {
-            series.refusal = Some(json!({"status": "no baseline"}));
+        if let Err(failure) = arrival(&mut arrivals, "no baseline").await {
+            series.refusal = Some(failure);
         } else {
             for _ in 0..self.options.samples {
                 let message = self.fresh();
@@ -898,12 +920,12 @@ impl Mail {
                     series.add(&sample);
                     break;
                 }
-                match tokio::time::timeout(Duration::from_secs(30), arrivals.recv()).await {
-                    Ok(Some(at)) => series
+                match arrival(&mut arrivals, "no delivery").await {
+                    Ok(at) => series
                         .ms
                         .push(at.duration_since(start).as_secs_f64() * 1000.0),
-                    _ => {
-                        series.refusal = Some(json!({"status": "no delivery"}));
+                    Err(failure) => {
+                        series.refusal = Some(failure);
                         break;
                     }
                 }
@@ -1329,4 +1351,35 @@ pub fn main() -> Result<()> {
         .enable_all()
         .build()?;
     tokio::task::LocalSet::new().block_on(&runtime, measure(options))
+}
+
+#[test]
+fn a_target_requires_both_percentiles_on_the_judged_clock() {
+    let mut series = Series {
+        ms: vec![1.; 300],
+        ..Default::default()
+    };
+    let status = |series: &Series| {
+        figure_record("test", 1, series, Target(Some(1.), Some(2.)), None)["status"].clone()
+    };
+    assert_eq!(status(&series), "met");
+    series.server_ms = vec![1.; 300];
+    series.server_ms[280..].fill(3.);
+    assert_eq!(status(&series), "missed");
+    series.server_ms[280..].fill(2.);
+    assert_eq!(status(&series), "met");
+    series.ms.pop();
+    assert_eq!(status(&series), "measured");
+    assert_eq!(
+        figure_record("test", 1, &series, Target(Some(1.), None), None)["status"],
+        "met"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_thread_list_reports_the_bound_instead_of_a_missing_baseline() {
+    let refusal = json!({"status":"refused","class":"budget","detail":{"Limit":{"limit":"elements","value":4096}}});
+    let (seen, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    seen.send(Err(Failure(refusal.clone()).into())).unwrap();
+    assert_eq!(arrival(&mut arrivals, "no baseline").await, Err(refusal));
 }

@@ -1952,3 +1952,54 @@ fn paired_projections_keep_one_snapshot_and_expiry_time_across_a_commit() {
     assert_eq!(reader.borrow().snapshot_time(), None);
     assert_eq!(count(), 1);
 }
+
+#[test]
+fn projection_seeks_skip_sibling_classes_after_a_store_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("upgrade");
+    let mut store = Store::open(&path).unwrap();
+    store.install_plan(&plan()).unwrap();
+    for start in (0..10_000).step_by(250) {
+        store
+            .write(|w| {
+                for n in start..start + 250 {
+                    let mut sibling = row(n, n as u32);
+                    sibling.owner = id(101);
+                    w.upsert(RELATION, &sibling)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
+    store
+        .write(|w| w.upsert(RELATION, &row(10_001, GRANTED)))
+        .unwrap();
+    store.park().unwrap();
+    // A catalog written without scoped indexes still has all the row labels.
+    let db = Connection::open(&path).unwrap();
+    let table = relation_table(&db);
+    db.execute("DELETE FROM meta WHERE k='projection_indexes'", [])
+        .unwrap();
+    let names = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND tbl_name=? AND (name GLOB '*_scoped' OR name GLOB '*_admit_*')")
+        .unwrap().query_map([table], |row| row.get::<_, String>(0)).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+    for name in names {
+        db.execute_batch(&format!("DROP INDEX {name}")).unwrap();
+    }
+    drop(db);
+    let store = Store::open(&path).unwrap();
+    let mut reader = store.reader().unwrap();
+    reader.read(|_| Ok(())).unwrap();
+    reader.take_work();
+    let classes = reader
+        .read(|s| {
+            assert!(s.projection_admitted(RELATION, &id(99), |class| class != WITHHELD)?);
+            s.projection_classes(RELATION, ORDERED, 0, &id(99))
+        })
+        .unwrap();
+    assert_eq!(classes, [GRANTED]);
+    let work = reader.take_work();
+    assert!(
+        work.rows_read < 10 && work.read_steps < 500 && work.read_sorts == 0,
+        "{work:?}"
+    );
+}

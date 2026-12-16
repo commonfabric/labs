@@ -531,8 +531,43 @@ impl Store {
             reference_publisher: None,
             lock: Some(lock),
         };
+        if store.checkpointer.is_some() {
+            store.ensure_projection_indexes()?;
+        }
         store.open_members()?;
         Ok((store, head))
+    }
+
+    // Only mark the catalog ready once every index is durable. A restart
+    // skips completed indexes. Each build gets its own bounded WAL turn.
+    fn ensure_projection_indexes(&mut self) -> Result<()> {
+        if !self
+            .db
+            .query(
+                "SELECT 1 FROM meta WHERE k='projection_indexes'",
+                [],
+                |_| Ok(()),
+            )?
+            .is_empty()
+        {
+            return Ok(());
+        }
+        let indexes = self
+            .catalog
+            .schemas
+            .iter()
+            .flat_map(|(&key, schema)| rows::projection_indexes(key, schema))
+            .collect::<Vec<_>>();
+        for ddl in indexes {
+            self.transact_bounded(COMMIT_PAGES, |db, _| db.batch(&ddl))?;
+        }
+        self.transact(|db, _| {
+            db.execute(
+                "INSERT INTO meta (k,v) VALUES ('projection_indexes', X'01')",
+                [],
+            )?;
+            Ok(())
+        })
     }
 
     fn prepare_metadata(
@@ -1089,6 +1124,7 @@ fn current_metadata(db: &Database) -> Result<bool> {
     let ready = db.query(
         "SELECT v FROM meta WHERE k='format'
          AND EXISTS (SELECT 1 FROM meta WHERE k='store_instance_id')
+         AND EXISTS (SELECT 1 FROM meta WHERE k='projection_indexes')
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
@@ -1584,10 +1620,6 @@ fn migrate(
             if def.reference {
                 db.batch(&format!("ALTER TABLE {table} ADD COLUMN k_{field} BLOB"))?;
             }
-        }
-        if schema.has_lookup() && previous.fields.len() != schema.fields.len() {
-            db.batch(&format!("DROP INDEX {table}_admission"))?;
-            db.batch(&schema.admission_index(table))?;
         }
         return Ok(());
     }

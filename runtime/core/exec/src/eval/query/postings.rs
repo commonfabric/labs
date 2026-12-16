@@ -16,6 +16,7 @@ pub struct Site {
     spec: SearchSpec,
     target: QueryArgument,
     ranked: bool,
+    owners: BTreeSet<[u8; 32]>,
 }
 
 pub struct Postings<'a> {
@@ -26,6 +27,13 @@ pub struct Postings<'a> {
 }
 
 impl Site {
+    /// A mounted directory collection can contain rows from several
+    /// authors. Search only the owner partitions in the projection.
+    pub fn for_owners(mut self, owners: BTreeSet<[u8; 32]>) -> Self {
+        self.owners = owners;
+        self
+    }
+
     /// A directory view can load just the winning rows if later operators
     /// cannot inspect other rows or change which hits belong to the page.
     pub fn windowed(plan: &ExecutablePlan, query: &QueryDef) -> Option<Self> {
@@ -179,6 +187,7 @@ impl Site {
             spec,
             target: target.clone(),
             ranked,
+            owners: BTreeSet::new(),
         })
     }
 }
@@ -306,7 +315,6 @@ impl Read<'_, '_> {
         page: Option<Page>,
     ) -> Result<Prepared, Refusal> {
         let query = &self.evaluator.plan.queries[&id];
-        let equality = page.as_ref().map_or(&[][..], |p| p.owner.as_slice());
         self.existence(site.relation)?;
         let text = self.argument(&site.target, params)?;
         self.value(&text)?;
@@ -424,11 +432,35 @@ impl Read<'_, '_> {
         }
         let mut readable = BTreeMap::new();
         let mut known = BTreeSet::new();
-        for (class, components) in source
-            .snapshot
-            .text_classes_for(site.index, equality)
-            .map_err(|_| Refusal::Missing)?
-        {
+        let sources = if let Some(page) = &page {
+            vec![fts::Source {
+                index: site.index,
+                equality: page.owner,
+            }]
+        } else if site.owners.is_empty() {
+            vec![fts::Source {
+                index: site.index,
+                equality: &[],
+            }]
+        } else {
+            site.owners
+                .iter()
+                .map(|owner| fts::Source {
+                    index: site.index,
+                    equality: owner,
+                })
+                .collect()
+        };
+        let mut classes = BTreeMap::new();
+        for part in &sources {
+            classes.extend(
+                source
+                    .snapshot
+                    .text_classes_for(site.index, part.equality)
+                    .map_err(|_| Refusal::Missing)?,
+            );
+        }
+        for (class, components) in classes {
             let mut label = self.labels.public();
             for (i, c) in components.into_iter().enumerate() {
                 if i == 0 {
@@ -465,11 +497,8 @@ impl Read<'_, '_> {
         };
         let mut ranked = source
             .snapshot
-            .rank_text(
-                &[fts::Source {
-                    index: site.index,
-                    equality,
-                }],
+            .rank_partitions(
+                &sources,
                 &mut fts::Access {
                     known_existence: &known,
                     readable: &readable,
@@ -478,11 +507,6 @@ impl Read<'_, '_> {
                 },
                 text,
                 &options,
-                fts::Window {
-                    limit: usize::MAX,
-                    offset: 0,
-                    after: None,
-                },
             )
             .map_err(|e| match e {
                 fts::SearchError::Operation(op) => search::fault(op),
