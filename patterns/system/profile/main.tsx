@@ -9,6 +9,8 @@
 
 import {
   type BlobRef,
+  type Confidential,
+  type CurrentPrincipal,
   type Default,
   handler,
   myRole,
@@ -41,9 +43,18 @@ interface Stored {
   picture?: BlobRef;
 }
 
+/** Confidential to the session's own principal, as Home's drafts are. */
+type Private<T> = Confidential<
+  T,
+  readonly [{
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: CurrentPrincipal;
+  }]
+>;
+
 interface ProfileState {
   records: Default<Stored[], []>;
-  draft: PerSession<Default<string, "">>;
+  draft: PerSession<Private<Default<string, "">>>;
 }
 
 type Records = Pick<ProfileState, "records">;
