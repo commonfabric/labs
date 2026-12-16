@@ -19,6 +19,7 @@ pub enum Target {
 /// Resolves one event record in binding order, preserving capture reads.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn arguments(
+    browser: &BrowserSession,
     gesture: &Gesture,
     binding: &EventBinding,
     row: Option<&OutputRow>,
@@ -27,6 +28,7 @@ pub(super) fn arguments(
     observed: &mut Observations,
 ) -> Result<PlanTable<u32, Datum>, Refusal> {
     let mut fields = PlanTable::new();
+    let mut supplied = None;
     let owner = row.and_then(|row| evaluator.world.rows.keys().find(|key| key.id == row.id));
     for (&field, argument) in &binding.arguments {
         let value = match argument {
@@ -55,9 +57,19 @@ pub(super) fn arguments(
             }
             EventArgument::Payload { name } => {
                 let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
-                let wrap = |v| Datum::new(v, labels.public());
+                // RULING-PENDING(LABEL-92) Only the host payload carries the
+                // supplier's integrity. Captures retain their own labels.
+                let label = match &supplied {
+                    Some(label) => label,
+                    None => supplied.insert(
+                        labels
+                            .intern(supplied_label(browser.principal.clone()))
+                            .map_err(|_| Refusal::Refused)?,
+                    ),
+                };
+                let wrap = |v| Datum::new(v, label.clone());
                 let datum = match value {
-                    GesturePayload::Literal(v) => crate::eval::constant_datum(v, &labels.public()),
+                    GesturePayload::Literal(v) => crate::eval::constant_datum(v, label),
                     GesturePayload::Files(files) => wrap(Value::Array(
                         files
                             .iter()
@@ -85,7 +97,7 @@ pub(super) fn arguments(
                     let text = String::from_utf16(&did.to_utf16()).map_err(|_| Refusal::Refused)?;
                     commonfabric_core_identity::parse_mldsa65_did(&text)
                         .map_err(|_| Refusal::Refused)?;
-                    Datum::new(Value::Principal(did.clone()), labels.public())
+                    wrap(Value::Principal(did.clone()))
                 } else if let TypeDef::Row { fields } =
                     &plan.types[binding.argument_row_type.0 as usize]
                     && let Some(input) = fields.get(&field)
@@ -93,10 +105,10 @@ pub(super) fn arguments(
                     && fields.len() == 1
                     && !matches!(*datum.value, Value::Record(_))
                 {
-                    Datum::new(
-                        Value::Record(PlanTable::from([(*fields.keys().next().unwrap(), datum)])),
-                        labels.public(),
-                    )
+                    wrap(Value::Record(PlanTable::from([(
+                        *fields.keys().next().unwrap(),
+                        datum,
+                    )])))
                 } else {
                     datum
                 }

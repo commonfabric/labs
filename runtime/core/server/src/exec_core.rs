@@ -152,7 +152,7 @@ pub struct BrowserBindings {
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<LineageId, install::State>,
     root: Option<image::Root>,
-    supplied: BTreeMap<[u8; 32], u32>,
+    supplied: Arc<std::sync::RwLock<BTreeMap<PrincipalId, u32>>>,
 }
 
 fn subject(principal: PrincipalId) -> String {
@@ -287,10 +287,7 @@ fn private(name: &str) -> Label {
 pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 5] {
     let name = subject(principal);
     let owner = private(&name);
-    let authored = claim(IntegrityAtom::AuthoredBy {
-        sender: name.clone(),
-        message_id: None,
-    });
+    let authored = client::supplied_label(name.clone());
     let represented = claim(IntegrityAtom::RepresentsPrincipal { subject: name });
     // LANG-123 and LABEL-104 apply to private fields as well. The witness
     // belongs to the same label as the field's confidentiality.
@@ -419,41 +416,50 @@ impl BrowserBindings {
         Ok(())
     }
 
-    fn prepare_labels(&mut self, store: &mut Store) -> HostResult<LabelStore> {
+    fn prepare_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
+        let mut labels = LabelStore::open(store)?;
+        self.register_principals(store, &mut labels, &self.principals)?;
+        Ok(labels)
+    }
+
+    fn register_principals(
+        &self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        principals: &[PrincipalId],
+    ) -> HostResult<()> {
         let mut initial = Vec::new();
         for (_, asset) in self.assets.installed_plans() {
-            for &principal in &self.principals {
+            for &principal in principals {
                 for def in asset.installed.verified().executable().policies.values() {
                     initial.push(confidentiality(def, &subject(principal))?);
                 }
             }
         }
-        let mut labels = LabelStore::open(store)?;
         labels.write(store, |tx| {
             tx.intern_class(Label::default())?;
             for label in initial {
                 tx.intern_class(label)?;
             }
-            for &principal in &self.principals {
+            for &principal in principals {
                 for label in principal_labels(principal) {
                     tx.intern_class(label)?;
                 }
             }
             Ok(())
         })?;
-        for &principal in &self.principals {
-            self.supplied.insert(
-                principal.0,
-                class(
-                    &labels,
-                    claim(IntegrityAtom::AuthoredBy {
-                        sender: subject(principal),
-                        message_id: None,
-                    }),
-                )?,
+        // Admission can use a supplier class only after the dictionary commits.
+        let mut supplied = self
+            .supplied
+            .write()
+            .map_err(|_| "Supplier lock poisoned")?;
+        for &principal in principals {
+            supplied.insert(
+                principal,
+                class(labels, client::supplied_label(subject(principal)))?,
             );
         }
-        Ok(labels)
+        Ok(())
     }
 
     fn initial_rows(
@@ -883,10 +889,11 @@ impl BrowserBindings {
         } else {
             None
         };
+        let supplied = dictionary.intern(client::supplied_label(subject(actor.principal)))?;
         let argument = if rule.is_none() {
             let Some(event) = commonfabric_core_abi::Core::resolved_arguments(
                 &message.arguments,
-                &dictionary.public(),
+                &supplied,
                 &resolved,
             ) else {
                 return decline(ReasonClass::Invalid);
@@ -895,10 +902,6 @@ impl BrowserBindings {
         } else {
             None
         };
-        let supplied = dictionary.intern(claim(IntegrityAtom::AuthoredBy {
-            sender: subject(actor.principal),
-            message_id: None,
-        }))?;
         let Some(values) = commonfabric_core_abi::Core::session_inputs(
             &message.session_values,
             &supplied,
@@ -1968,9 +1971,12 @@ impl Bindings for BrowserBindings {
                 .ok_or(ReasonClass::NotFound)?;
             let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let verified = asset.installed.verified();
-            if assets.root(hash).is_none()
-                && (!supplied.contains_key(&actor.principal.0) || is_refresh(message))
-            {
+            let supplier = supplied
+                .read()
+                .map_err(|_| ReasonClass::Unavailable)?
+                .get(&actor.principal)
+                .copied();
+            if assets.root(hash).is_none() && (supplier.is_none() || is_refresh(message)) {
                 return Err(ReasonClass::NotFound);
             }
             if is_refresh(message) {
@@ -2010,16 +2016,21 @@ impl Bindings for BrowserBindings {
                     return Err(ReasonClass::Policy);
                 }
             }
+            // Editor operations carry a separate submission, without an
+            // event argument row. Ordinary inputs share the supplier class.
+            let label = if message.handler == EDIT {
+                0
+            } else {
+                supplier.ok_or(ReasonClass::NotFound)?
+            };
             let mut arguments = vec![LoggedArgument {
                 value: message.arguments.clone(),
-                label: 0,
+                label,
             }];
             if !message.session_values.is_empty() {
                 arguments.push(LoggedArgument {
                     value: message.session_values.clone(),
-                    label: *supplied
-                        .get(&actor.principal.0)
-                        .ok_or(ReasonClass::NotFound)?,
+                    label,
                 });
             }
             Ok(EventInput {
@@ -2473,6 +2484,25 @@ impl ExecSpaceCore {
         &mut self,
     ) -> &mut BTreeMap<SessionId, crate::lifecycle::chain::Verified> {
         &mut self.bindings.roots.sessions
+    }
+
+    /// Writers covered by `Everyone` can first appear after admission starts.
+    pub(crate) fn prepare_writer(
+        &self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        actor: PrincipalId,
+    ) -> HostResult<()> {
+        let known = self
+            .bindings
+            .supplied
+            .read()
+            .map_err(|_| "Supplier lock poisoned")?
+            .contains_key(&actor);
+        if !known && role(actor, &self.bindings.roots.roles) >= Some(Role::Writer) {
+            self.bindings.register_principals(store, labels, &[actor])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {

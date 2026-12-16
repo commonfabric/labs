@@ -36,33 +36,29 @@ type Report = (
 ) => void;
 type Fault = "unknown-target" | "invalid-change";
 
-/** What a text control's events carry: the text, and on a key, the key. */
 const TEXT_EVENTS = new Map<string, readonly string[]>([
-  ...["cf-input", "cf-change", "cf-submit", "cf-focus", "cf-blur"].map((
-    type,
-  ) => [type, ["value"]] as const),
-  [
-    "cf-keydown",
-    ["value", "key", "shiftKey", "ctrlKey", "metaKey", "altKey"],
-  ],
+  ["cf-input", ["value"]],
+  ["cf-change", ["value"]],
+  ["cf-submit", ["value"]],
+  ["cf-keydown", ["key", "shiftKey", "ctrlKey", "metaKey", "altKey"]],
 ]);
 
+const SELECTION = ["from", "to", "version", "hasUnconfirmedBefore"];
+
 /**
- * The data each of these controls' events carries to a handler. A control's
- * own properties came from the pattern, so its events carry only what the
- * person did (CLIENT-30): a text field's previous value and name, a tab's
- * previous value and the text a copy button copied stay behind.
+ * Scalar fields a control can supply under CLIENT-30. Keep this in step with
+ * the compiler's `sent_data`. Omitted events carry no data. In particular,
+ * focus, blur and key presses can echo text the pattern put in the editor.
  */
 const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
-  ["cf-chip", new Map([["cf-click", []], ["cf-remove", []]])],
-  ["cf-collapsible", new Map([["cf-toggle", ["open"]]])],
+  ["cf-checkbox", new Map([["cf-change", ["checked"]]])],
   [
-    "cf-copy-button",
-    new Map([["cf-copy-success", []], ["cf-copy-error", []]]),
+    "cf-code-editor",
+    new Map([["cf-change", SELECTION], ["cf-selection-change", SELECTION]]),
   ],
+  ["cf-collapsible", new Map([["cf-toggle", ["open"]]])],
+  ["cf-image-input", new Map([["cf-change", ["value"]]])],
   ["cf-input", TEXT_EVENTS],
-  ["cf-tabs", new Map([["cf-change", ["value"]]])],
-  ["cf-textarea", TEXT_EVENTS],
   [
     "cf-keybind",
     new Map([[
@@ -70,14 +66,14 @@ const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
       ["code", "key", "alt", "ctrl", "meta", "shift", "repeat"],
     ]]),
   ],
-  ["cf-list-item", new Map([["cf-click", []], ["cf-expand", ["expanded"]]])],
-]);
-
-/** The events each control's binding accepts only from the control itself. */
-const OWN_EVENTS = new Map([
-  ["cf-chip", ["cf-click", "cf-remove"]],
-  ["cf-list-item", ["cf-click", "cf-expand"]],
-  ["cf-tabs", ["cf-change"]],
+  ["cf-list-item", new Map([["cf-expand", ["expanded"]]])],
+  ["cf-markdown", new Map([["cf-checkbox-change", ["checked", "index"]]])],
+  ["cf-message-input", new Map([["cf-send", ["message"]]])],
+  ["cf-principal-input", new Map([["cf-change", ["value"]]])],
+  ["cf-select", new Map([["cf-change", ["value"]], ["change", ["value"]]])],
+  ["cf-submit-input", new Map([["submit", ["text", "value"]]])],
+  ["cf-tabs", new Map([["cf-change", ["value"]]])],
+  ["cf-textarea", TEXT_EVENTS],
 ]);
 
 const EDITING_EVENTS = new Set([
@@ -1039,12 +1035,12 @@ export class Renderer {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
     }
-    // These events describe the control that sends them. The same event from
-    // a control nested inside, such as a tab panel's cf-change or a chip in a
-    // list item, belongs to that control's own binding.
+    // A nested control owns its edits. Ordinary clicks can still activate
+    // a button through a child such as an icon.
     if (
-      OWN_EVENTS.get(element.localName)?.includes(event.type) &&
-      !Object.is(event.target, element)
+      !Object.is(event.target, element) &&
+      (event.type.startsWith("cf-") || event.type === "input" ||
+        event.type === "change" || event.type === "submit")
     ) return;
     if (event.type === "submit") event.preventDefault();
     if (
@@ -1068,15 +1064,11 @@ export class Renderer {
         result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
-    const detail: unknown = payloadNames.length
-      ? Reflect.get(event, "detail")
-      : undefined;
     const payload = Object.fromEntries(payloadNames.flatMap((name) => {
       const value = payloadValue(
         this.#options.components,
         element,
         event,
-        detail,
         name,
       );
       return value === undefined ? [] : [[name, value] as const];
@@ -1220,51 +1212,70 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
   }
 }
 
-/**
- * Reads what a person entered: a component's own event data, or the value of
- * a native form control. An element's other properties and the event's own
- * fields are the page's, not the person's, so a handler never receives them
- * (CLIENT-30).
- */
+/** Reads a declared event argument without consulting other DOM properties. */
 function payloadValue(
   components: ComponentBindingRegistry | undefined,
   element: DomElement,
   event: Event,
-  detail: unknown,
   name: string,
 ) {
-  // A compiled `detail` argument carries the scalar from `detail.value`.
+  if (!element.localName.includes("-")) {
+    if (
+      event.type === "pointermove" && (name === "x" || name === "y") &&
+      typeof PointerEvent !== "undefined" && event instanceof PointerEvent
+    ) return event[name];
+    return enteredValue(element, event, name);
+  }
+  if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {
+    return;
+  }
+  // The core wraps a scalar for a handler taking { detail: { value } }.
   const field = name === "detail" ? "value" : name;
-  const declared = EVENT_DATA.get(element.localName)?.get(event.type);
-  if (declared && !declared.includes(field)) return;
+  if (!EVENT_DATA.get(element.localName)?.get(event.type)?.includes(field)) {
+    return;
+  }
   const supplied = components?.readPayload?.(element, event, field);
   if (supplied !== undefined) return scalarEventValue(supplied);
+  const detail: unknown = event.detail;
   if (detail !== null && typeof detail === "object") {
-    const property = Object.getOwnPropertyDescriptor(detail, field);
-    if (property || name === "detail") return scalarEventValue(property?.value);
+    return scalarEventValue(
+      Object.getOwnPropertyDescriptor(detail, field)?.value,
+    );
   }
-  return enteredValue(element, event, field);
 }
 
-/**
- * Reads the value a person entered into a native form control, and the type
- * of the event that reports it, which names the event and nothing on the page.
- */
+/** Reads only a native control's own edit. DOM adapters have no HTML classes. */
 function enteredValue(element: DomElement, event: Event, name: string) {
-  const tag = element.localName;
-  const control = tag === "input" || tag === "textarea" || tag === "select";
-  if (control && name === "type") return event.type;
   if (
-    (control && name === "value") || (tag === "input" && name === "checked")
-  ) return scalarEventValue(Reflect.get(element, name));
+    (event.type !== "input" && event.type !== "change") ||
+    !Object.is(event.target, element)
+  ) return;
+  const tag = element.localName;
+  if (tag !== "input" && tag !== "textarea" && tag !== "select") return;
+  if (
+    typeof HTMLInputElement !== "undefined" &&
+    !(element instanceof HTMLInputElement ||
+      element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLSelectElement)
+  ) return;
+  if (name === "type") return event.type;
+  const type = element.getAttribute("type")?.toLowerCase();
+  const checkable = tag === "input" &&
+    (type === "checkbox" || type === "radio");
+  if (name === (checkable ? "checked" : "value")) {
+    return scalarEventValue(Reflect.get(element, name));
+  }
 }
 
-/** Reads a declared value from the event or its bound element. */
+/** Uses the same native edit boundary for unregistered scalar handles. */
 function handleValue(element: DomElement, event: Event, name: string) {
-  for (const source of [event, element]) {
-    const value = scalarEventValue(Reflect.get(source, name));
-    if (value !== undefined) return value;
+  if (
+    name === "key" &&
+    ["keydown", "keypress", "cf-keydown", "cf-keypress"].includes(event.type)
+  ) {
+    return scalarEventValue(Reflect.get(event, name));
   }
+  return enteredValue(element, event, name);
 }
 
 /** Copies only scalar data into an event argument. */

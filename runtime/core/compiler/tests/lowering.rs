@@ -3464,6 +3464,73 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
 }
 
 #[test]
+fn event_fields_follow_the_control_and_gesture() {
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface State {text:string}
+const typed=handler<{value:string},State>((e,s)=>{s.text=e.value;});
+interface Change {detail:{value:string}}
+const nested=handler<Change,State>((e,s)=>{s.text=e.detail.value;});
+const ticked=handler<{checked:boolean},State>((e,s)=>{s.text=e.checked?"yes":"no";});
+const kind=handler<{type:string},State>((e,s)=>{s.text=e.type;});
+const moved=handler<{x:number;y:number},State>((e,s)=>{s.text=`${e.x},${e.y}`;});
+const key=handler<{key:string;shiftKey:boolean},State>((e,s)=>{s.text=e.key;});
+const copy=handler<{textContent:string},State>((e,s)=>{s.text=e.textContent;});
+const echo=handler<{oldValue?:string},State>((e,s)=>{s.text=e.oldValue??"";});
+export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved(s)}>
+<input type={"radio"} onChange={ticked(s)}/>
+<input type={s.text} onInput={kind(s)}/>
+<cf-input oncf-input={nested(s)} oncf-keydown={key(s)}/>
+<cf-textarea oncf-change={typed(s)}/>
+<cf-checkbox oncf-change={ticked(s)}/>
+<cf-tabs oncf-change={typed(s)}/>
+</div>}));"#;
+    accepted(&request(source));
+    for binding in [
+        r#"<input value={s.text} onClick={typed(s)}/>"#,
+        r#"<input type="text" onInput={ticked(s)}/>"#,
+        r#"<input type="checkbox" value={s.text} onChange={typed(s)}/>"#,
+        r#"<input type={"RADIO"} value={s.text} onInput={typed(s)}/>"#,
+        r#"<input type={s.text} onInput={typed(s)}/>"#,
+        r#"<input type={s.text} onChange={ticked(s)}/>"#,
+        "<div onPointerMove={copy(s)}/>",
+        "<div onInput={typed(s)}/>",
+        "<cf-card onClick={copy(s)}/>",
+        "<cf-button onClick={copy(s)}/>",
+        "<cf-input onInput={typed(s)}/>",
+        "<cf-input oncf-focus={typed(s)}/>",
+        "<cf-input oncf-keydown={typed(s)}/>",
+        "<cf-textarea oncf-blur={nested(s)}/>",
+        "<cf-input oncf-input={echo(s)}/>",
+        "<cf-tabs oncf-change={echo(s)}/>",
+        "<cf-checkbox onChange={ticked(s)}/>",
+        "<cf-checkbox oncf-change={typed(s)}/>",
+        "<cf-copy-button text={s.text} oncf-copy-success={typed(s)}/>",
+    ] {
+        let bad = source.replace("</div>", &format!("{binding}</div>"));
+        let diagnostic = refused(&request(&bad), "Type error");
+        assert!(
+            diagnostic.message.contains("event sends no"),
+            "{binding}: {diagnostic:?}"
+        );
+    }
+    for name in [
+        "onFocus",
+        "onBlur",
+        "onKeyDown",
+        "onPointerDown",
+        "onPointerUp",
+    ] {
+        let bad = source.replace("</div>", &format!("<input {name}={{typed(s)}}/></div>"));
+        let diagnostic = refused(&request(&bad), "Type error");
+        assert!(
+            diagnostic
+                .message
+                .contains(&format!("invalid attribute {name}"))
+        );
+    }
+}
+
+#[test]
 fn display_components_take_exact_values_and_bind_their_own_events() {
     use commonfabric_core_ir::plan::TemplateNode;
     let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
@@ -4858,15 +4925,21 @@ fn t_lang_28_presence_is_local_until_a_stored_drop() {
 
 #[test]
 fn t_lang_28_presence_event_reference_sets_the_field() {
-    accepted(&request(
-        r#"
+    let source = r#"
         import {pattern,present,type Presence,type PatternState,UI} from '@commonfabric/pattern-language';
         interface State { pointer:Presence<{x:number;y:number}>; name:Presence<string> }
         export const Board=pattern((s:PatternState<State>)=>({
             [UI]:<div onPointerMove={s.pointer}><input onInput={s.name}/>{present(s.pointer).map(e=><span>{e.value.x}</span>)}</div>
         }));
-    "#,
-    ));
+    "#;
+    accepted(&request(source));
+    for bad in [
+        source.replace("y:number", "y:number;value?:string"),
+        source.replace("onInput", "onClick"),
+    ] {
+        let diagnostic = refused(&request(&bad), "Type error");
+        assert!(diagnostic.message.contains("event sends no value"));
+    }
 }
 
 #[test]
