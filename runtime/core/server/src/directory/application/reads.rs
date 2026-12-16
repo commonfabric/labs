@@ -19,7 +19,7 @@ use std::collections::BTreeSet;
 use commonfabric_core_compiler::PlanLock;
 use commonfabric_core_exec::eval::indexed::{Bound, SortedWindow, sorted_window_for};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::{Clearance, Label};
+use commonfabric_core_kernel::{Clearance, FactoredLabel, Label};
 use commonfabric_core_store::{
     binding::{Row, Snapshot},
     labels::LabelStore,
@@ -223,6 +223,7 @@ pub(super) fn loaded(plan: &ExecutablePlan, lock: Option<&[u8]>, named: Named) -
 pub(super) struct Viewer<'a> {
     pub store: &'a LabelStore,
     pub clearance: &'a Clearance,
+    pub has_read_grant: bool,
     pub grant: Option<Clearance>,
     pub admits: &'a dyn Fn(&Label) -> bool,
     pub delegated: &'a dyn Fn(&Label) -> bool,
@@ -239,10 +240,10 @@ impl Viewer<'_> {
         owner: &[u8; 32],
     ) -> commonfabric_core_store::binding::Result<bool> {
         let permits = |id| {
-            if self.grant.is_some() {
+            if self.has_read_grant {
                 self.allows(id)
             } else {
-                admits_class(id, self.store.class_shape(id), self.admits)
+                admits_class(id, resolved_class(self.store, id), self.admits)
             }
         };
         let allowed = (0..)
@@ -269,10 +270,7 @@ impl Viewer<'_> {
     }
 
     fn allows(&self, id: u32) -> bool {
-        let shape = self
-            .store
-            .label(id)
-            .and_then(|l| self.store.dictionary().resolve(l).ok());
+        let shape = resolved_class(self.store, id);
         admits_class(id, shape, |label| {
             let Some(shape) = shape else { return false };
             (self.admits)(label)
@@ -401,16 +399,20 @@ pub(super) fn admits_every_class(store: &LabelStore, peer: &Peer) -> bool {
     (0..)
         .map_while(|id| store.class_shape(id).map(|_| id))
         .all(|id| {
-            let shape = store
-                .label(id)
-                .and_then(|label| store.dictionary().resolve(label).ok());
-            admits_class(id, shape, |label| peer.verified.admits_label(label))
+            admits_class(id, resolved_class(store, id), |label| {
+                peer.verified.admits_label(label)
+            })
         })
+}
+
+/// A class with unbound expiry slots has no label for projection admission.
+pub(super) fn resolved_class(store: &LabelStore, id: u32) -> Option<&FactoredLabel> {
+    store.dictionary().resolve(store.label(id)?).ok()
 }
 
 fn admits_class(
     id: u32,
-    shape: Option<&commonfabric_core_kernel::FactoredLabel>,
+    shape: Option<&FactoredLabel>,
     admits: impl FnOnce(&Label) -> bool,
 ) -> bool {
     let Some(shape) = shape else { return false };

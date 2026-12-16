@@ -5201,6 +5201,18 @@ fn t_plan_25_equality_indexes() {
         .unwrap()
         .index = SearchIndexId(0);
     assert!(verify_plan(&invalid).is_err());
+
+    // A ceiling on the sort field can restrict visibility of the longer key.
+    let (_, plan) = accepted(&request(
+        r#"import {pattern,type PatternState,type Default,type MaxConfidentiality} from "@commonfabric/pattern-language";
+        type Team=readonly [{type:'https://commonfabric.org/cfc/atom/User';subject:'alice'}];
+        type Item={key:string,at:MaxConfidentiality<number,Team>};
+        export default pattern((s:PatternState<{items:Default<Item[],[]>}>)=>({
+            matches:s.items.filter(r=>r.key==="one"),
+            page:s.items.filter(r=>r.key==="one").toSorted((a,b)=>a.at-b.at).slice(0,50),
+        }));"#,
+    ));
+    assert_separate_equality_index(&plan);
 }
 
 #[test]
@@ -5250,7 +5262,24 @@ fn t_plan_25_a_separate_sort_label_requires_a_separate_index() {
             page:s.items.filter(r=>r.key==="one").toSorted((a,b)=>a.at-b.at).slice(0,50),
         }));"#,
     ));
+    assert_separate_equality_index(&plan);
+}
+
+fn assert_separate_equality_index(plan: &ExecutablePlan) {
+    use commonfabric_core_ir::plan::IndexDef;
+
     let reads = plan.interface.index_reads.values().collect::<Vec<_>>();
     assert_eq!(reads.len(), 2);
     assert_ne!(reads[0].index, reads[1].index);
+    assert_eq!(reads[0].relation, reads[1].relation);
+    let indexes = &plan.relations[&reads[0].relation].indexes;
+    assert_eq!(indexes.len(), 2);
+    let mut lengths = [reads[0], reads[1]].map(|read| {
+        let IndexDef::Ordered { keys } = &indexes[&read.index] else {
+            panic!("expected an ordered index")
+        };
+        keys.len()
+    });
+    lengths.sort();
+    assert_eq!(lengths, [2, 4]);
 }

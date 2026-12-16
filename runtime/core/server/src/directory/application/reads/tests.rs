@@ -273,6 +273,7 @@ fn seek(number: f64, private: bool, skipped: u8) -> Option<Vec<Row>> {
             let viewer = Viewer {
                 store: &labels,
                 clearance: &clearance,
+                has_read_grant: false,
                 grant: None,
                 admits: &|_| true,
                 delegated: &|_| false,
@@ -504,6 +505,7 @@ fn t_view_26_expiry_in_the_current_second_and_ties_in_input_order() {
     let viewer = Viewer {
         store: &labels,
         clearance: &clearance,
+        has_read_grant: false,
         grant: None,
         admits: &|_| true,
         delegated: &|_| false,
@@ -539,6 +541,7 @@ fn t_view_26_clearance_and_read_bound_both_apply_to_each_index_class() {
     let mut viewer = Viewer {
         store: &labels,
         clearance: &public,
+        has_read_grant: false,
         grant: None,
         admits: &|_| true,
         delegated: &|_| false,
@@ -547,6 +550,7 @@ fn t_view_26_clearance_and_read_bound_both_apply_to_each_index_class() {
     connection.take_work();
     assert!(reader_page(&mut connection, key, &viewer, 2).is_none());
     assert_eq!(connection.take_work().rows_decoded, 0);
+    viewer.has_read_grant = true;
     viewer.grant = Some(reader.clone());
     assert!(page(&store, key, &viewer, 2).is_none());
     viewer.delegated = &|_| true;
@@ -609,6 +613,7 @@ fn check_work(store: Store, sizes: &[u64]) {
             let viewer = Viewer {
                 store: &labels,
                 clearance: &clearance,
+                has_read_grant: false,
                 grant: None,
                 admits: &|_| true,
                 delegated: &|_| false,
@@ -674,6 +679,7 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
     let viewer = Viewer {
         store: &labels,
         clearance: &reader,
+        has_read_grant: false,
         grant: None,
         admits: &|_| true,
         delegated: &|_| false,

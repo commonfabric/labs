@@ -1163,33 +1163,8 @@ export const Threads=pattern((s:PatternState<State>)=>({
     }
     // A separate read delegation supplies the owner's clearance only
     // within the delegation's own ceiling.
-    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
     for restricted in [false, true] {
-        let grant = ReadDelegation::issue(
-            &key(1),
-            key(2).did().clone(),
-            ReadsFor,
-            Scope {
-                spaces: Covered::Only(vec![key(10).did().clone()]),
-                role: Ceiling::Reader,
-                further: false,
-                verbs: Covered::Only(vec![]),
-                reads: restricted.then(Vec::new),
-            },
-            now() - 1000,
-            Some(now() + 60000),
-        )
-        .unwrap()
-        .encode()
-        .unwrap();
-        let (session, welcome) = multiplex::further_at(
-            &mut owner,
-            server.addr,
-            vec![multiplex::control()],
-            Some(&grant),
-        )
-        .await;
-        assert!(matches!(welcome, Control::Welcome { .. }), "{welcome:?}");
+        let session = read_session(&server, &mut owner, 10, restricted).await;
         let reply = multiplex::routed(
             &mut owner,
             session,
@@ -1202,5 +1177,149 @@ export const Threads=pattern((s:PatternState<State>)=>({
             other => panic!("unexpected delegated read {other:?}"),
         }
     }
+    server.stop().await;
+}
+
+async fn read_session(server: &Server, owner: &mut Socket, space: u8, restricted: bool) -> u32 {
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor};
+    let grant = ReadDelegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        ReadsFor,
+        Scope {
+            spaces: Covered::Only(vec![key(space).did().clone()]),
+            role: Ceiling::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: restricted.then(Vec::new),
+        },
+        now() - 1000,
+        Some(now() + 60000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let (session, welcome) =
+        multiplex::further_at(owner, server.addr, vec![multiplex::control()], Some(&grant)).await;
+    assert!(matches!(welcome, Control::Welcome { .. }), "{welcome:?}");
+    session
+}
+
+async fn indexed_with_unmatched_note(
+    dir: &Path,
+    label: Label,
+    expiry: Option<u64>,
+) -> (Space, u32) {
+    use commonfabric_core_ir::plan::{LineageId, RelationId};
+    use commonfabric_core_store::{TimestampSecs, schema::RelationKey};
+
+    let server = Server::start(dir, 99).await;
+    let source = r#"
+import {pattern,handler,type PatternState,type Default,type Wish} from "@commonfabric/pattern-language";
+type State={items:Default<{key:string,note:string}[],[]>; count?:Wish<number,"home","count">};
+const seed=handler<void,State>((_,s)=>{
+    for (const key of ["a","b"]) s.items.push({key,note:key});
+});
+export const List=pattern((s:PatternState<State>)=>({
+    seed:seed(s), count:s.count, matches:s.items.filter(r=>r.key==="a")
+}));
+"#;
+    let (frame, lock, target) = install_instance(
+        &server,
+        10,
+        "main.tsx",
+        &[("main.tsx", source)],
+        |_| Default::default(),
+        false,
+    )
+    .await;
+    let app = (target.0, created(&frame));
+    let view = lock.views.active["entry#List.matches"];
+    let mut owner = server.connect(1).await;
+    invoke_unit(&mut owner, app, "seed", 7).await;
+    assert_eq!(ids(&rows(&mut owner, app, view, None).await).len(), 1);
+    server.stop().await;
+
+    let mut store =
+        Store::open(sharded_path(&dir.join("directory/data"), target.0).join("space.sqlite"))
+            .unwrap();
+    let number = lock.relations.active["entry#List.items"];
+    let relation = RelationKey {
+        lineage: LineageId(hex::decode(&lock.lineage).unwrap().try_into().unwrap()),
+        relation: RelationId(number),
+    };
+    let mut row = store
+        .read(|s| s.scan_relation(relation))
+        .unwrap()
+        .into_iter()
+        .find(|row| {
+            row.fields[&lock.fields[&number].active["key"]]
+                == commonfabric_core_store::schema::Value::text(&"b".into())
+        })
+        .unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let class = labels
+        .write(&mut store, |tx| {
+            let class = tx.intern_class(label)?;
+            row.field_labels
+                .insert(lock.fields[&number].active["note"], class);
+            row.expiry = expiry.map(|t| TimestampSecs(t as i64));
+            tx.upsert_row(relation, &row)?;
+            Ok(class)
+        })
+        .unwrap();
+    assert_eq!(labels.label(class).is_none(), expiry.is_some());
+    (app, view)
+}
+
+#[tokio::test]
+async fn t_view_26_unloaded_field_requires_an_expiry_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let deadline = now() / 1000 + 3600;
+    let label = Label {
+        confidentiality: vec![vec![Atom::Expires(deadline)]],
+        ..Default::default()
+    };
+    let (app, view) = indexed_with_unmatched_note(dir.path(), label, Some(deadline)).await;
+    let server = Server::start(dir.path(), 99).await;
+    assert_hidden(&mut server.connect(1).await, app, view).await;
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn t_view_26_home_grant_checks_clearance_on_unloaded_fields() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, view) = indexed_with_unmatched_note(dir.path(), private(), None).await;
+    let server = Server::start(dir.path(), 99).await;
+    // Without a Home fallback, the grant contributes no clearance check.
+    let mut owner = server.connect(1).await;
+    let session = read_session(&server, &mut owner, 1, false).await;
+    let reply = multiplex::routed(&mut owner, session, subscription(app.0, app.1, view)).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
+        panic!("expected the public match")
+    };
+    assert_eq!(ids(&first.rows).len(), 1);
+    drop(owner);
+
+    let (home, _, _) = install_instance(
+        &server,
+        1,
+        "main.tsx",
+        &[("main.tsx", SOURCE)],
+        |_| Default::default(),
+        true,
+    )
+    .await;
+    assert!(matches!(result(&home), Value::Bytes(_)));
+    let mut owner = server.connect(1).await;
+    let session = read_session(&server, &mut owner, 1, false).await;
+    let reply = multiplex::routed(&mut owner, session, subscription(app.0, app.1, view)).await;
+    assert!(matches!(
+        ServerMessage::decode(&reply).unwrap(),
+        ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
     server.stop().await;
 }

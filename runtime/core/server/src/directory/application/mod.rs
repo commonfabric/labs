@@ -895,6 +895,7 @@ impl Execution<'_> {
             let viewer = reads::Viewer {
                 store: &store,
                 clearance: &clearance,
+                has_read_grant: peer.verified.has_read_grant(),
                 grant: delegated.map(|p| crate::describe::clearance_at(p, &store, time)),
                 admits: &|label| peer.verified.admits_label(label),
                 delegated: &|label| peer.verified.admits_read_label(label),
@@ -903,6 +904,11 @@ impl Execution<'_> {
             let selected = reader
                 .read(|snapshot| {
                     if !viewer.projection_admitted(snapshot, key, &instance)? {
+                        // A grant outside this space requires actor clearance only
+                        // if Home supplies a fallback. Let the full load decide.
+                        if viewer.has_read_grant && viewer.grant.is_none() {
+                            return snapshot.scan_relation(key).map(Some);
+                        }
                         return Ok(None);
                     }
                     if let Some(prefix) = prefix
@@ -953,7 +959,7 @@ impl Execution<'_> {
             .values()
             .chain(withheld_membership.as_ref().map(|(_, id)| id))
         {
-            let shape = store.class_shape(id)?;
+            let shape = reads::resolved_class(&store, id)?;
             classes.insert(id, labels.intern(ui::portable(shape)?).ok()?);
         }
         for row in &rows {
@@ -964,7 +970,7 @@ impl Execution<'_> {
                 .chain([&row.labels.existence, &row.labels.derived])
             {
                 if let std::collections::btree_map::Entry::Vacant(slot) = classes.entry(id) {
-                    let shape = store.dictionary().resolve(store.label(id)?).ok()?;
+                    let shape = reads::resolved_class(&store, id)?;
                     if !shape.exchange_units().is_empty() {
                         return None;
                     }
