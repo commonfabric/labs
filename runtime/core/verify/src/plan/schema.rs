@@ -51,6 +51,7 @@ pub(super) fn contract(plan: &ExecutablePlan, id: InterfaceId) -> Check<&Minimum
 }
 
 pub(super) struct Schema<'a> {
+    pub predecessor: bool,
     pub budget: &'a Budget,
     pub callers: Vec<Vec<FunctionId>>,
     pub member_reads: Vec<bool>,
@@ -111,6 +112,7 @@ impl<'a> Schema<'a> {
             imported.push((plan.hash, &plan.plan));
         }
         let mut schema = Self {
+            predecessor: false,
             budget,
             callers: vec![Vec::new(); plan.functions.len()],
             member_reads: vec![false; plan.functions.len()],

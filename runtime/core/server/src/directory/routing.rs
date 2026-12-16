@@ -504,7 +504,7 @@ impl Shared {
         if home && write {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
-                    self.homes.load(live.core.store(), id)?;
+                    self.homes.load(&live.core, id)?;
                 }
             } else {
                 self.homes.remove(id);
@@ -518,7 +518,7 @@ impl Shared {
         result
     }
 
-    fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
+    pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
         let targets = {
             let mut watchers = self.watchers.lock().unwrap();
             let Some(entries) = watchers.get_mut(&home) else {

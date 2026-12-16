@@ -143,6 +143,27 @@ fn release(row: &Json, options: &Publish) -> Result<Action> {
 }
 
 impl Client {
+    /// Resolves a system publication at this session's signed deployment.
+    pub fn system_source(&self, name: &str, lineage: Id) -> Option<Source> {
+        let listing = self.system_patterns.as_ref()?;
+        if listing[name] != hex::encode(lineage) || listing["publisher"] != self.deployment.as_str()
+        {
+            return None;
+        }
+        let space: MlDsa65Did = listing["space"].as_str()?.parse().ok()?;
+        Some(Source {
+            address: Address::new(
+                self.authority.clone(),
+                Some(space.to_string()),
+                None,
+                vec![],
+            )
+            .ok()?,
+            lineage,
+            publisher: self.deployment.clone(),
+        })
+    }
+
     async fn owner_call(&mut self, base: &Address, verb: &str, args: Json, id: Id) -> Result<Json> {
         self.call(&export(base, verb)?, args, id, &mut |_| {
             Err("Unexpected review challenge".into())
@@ -247,6 +268,21 @@ impl Client {
         name: &str,
         lineage: Id,
     ) -> Result<Option<Json>> {
+        self.find_catalog_row(base, name, lineage, |_| true).await
+    }
+
+    pub async fn root_instance(&mut self, base: &Address, lineage: Id) -> Result<Option<Json>> {
+        self.find_catalog_row(base, "instances", lineage, |row| row["6"] == true)
+            .await
+    }
+
+    async fn find_catalog_row(
+        &mut self,
+        base: &Address,
+        name: &str,
+        lineage: Id,
+        accept: impl Fn(&Json) -> bool,
+    ) -> Result<Option<Json>> {
         let address = export(base, name)?;
         let count = self.limits.window.min(100);
         let mut after = None;
@@ -264,8 +300,12 @@ impl Client {
             let mut placed = Vec::new();
             for edit in page["edits"].as_array().ok_or("Missing catalog edits")? {
                 if edit["op"] == "update"
-                    && edit["fields"][if name == "instances" { "2" } else { "1" }]
-                        == hex::encode(lineage)
+                    && edit["fields"][match name {
+                        "instances" => "2",
+                        "follows" => "4",
+                        _ => "1",
+                    }] == hex::encode(lineage)
+                    && accept(&edit["fields"])
                 {
                     return Ok(Some(edit["fields"].clone()));
                 }

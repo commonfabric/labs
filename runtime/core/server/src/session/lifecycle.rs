@@ -195,6 +195,7 @@ impl Registry {
 }
 
 pub(crate) struct Deployment {
+    pub(crate) system_patterns: bool,
     pub(crate) key: Arc<SigningKey>,
     pub config: SessionConfig,
     pub sessions: Sessions,
@@ -234,6 +235,7 @@ impl Deployment {
         })));
         Ok(Self {
             key: Arc::new(key),
+            system_patterns: false,
             config,
             sessions,
         })
@@ -262,6 +264,15 @@ impl Deployment {
             "builds":self.config.builds,"serverBuild":self.config.server_build,
             "validFor":self.config.valid_for_ms,
         });
+        if self.system_patterns {
+            use crate::directory::system::{HOME, PROPOSALS};
+            body["system_patterns"] = json!({
+                "publisher":self.key.did().as_str(),
+                "space":self.key.did().as_str(),
+                "home":HOME.compiled.updated_lock.lineage,
+                "proposals":PROPOSALS.compiled.updated_lock.lineage,
+            });
+        }
         let proof = self
             .key
             .try_sign(&description_bytes(authority, &body))

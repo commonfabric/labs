@@ -244,9 +244,16 @@ impl Error for PlanRejection {}
 /// A checked executable plan and its verified label derivations.
 #[derive(Debug)]
 pub struct VerifiedPlan<'a> {
+    schema: PlanSchema<'a>,
+    checks: Checks<'a>,
+}
+
+/// The content identity and declarations needed for migration. Only
+/// VerifiedPlan carries the checks required to execute code.
+#[derive(Debug)]
+pub struct PlanSchema<'a> {
     plan: &'a ExecutablePlan,
     hash: PlanHash,
-    checks: Checks<'a>,
 }
 
 type RegexSearch = dyn Fn(
@@ -292,7 +299,15 @@ impl fmt::Debug for Checks<'_> {
     }
 }
 
-impl std::ops::Deref for VerifiedPlan<'_> {
+impl<'a> std::ops::Deref for VerifiedPlan<'a> {
+    type Target = PlanSchema<'a>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.schema
+    }
+}
+
+impl std::ops::Deref for PlanSchema<'_> {
     type Target = ExecutablePlan;
 
     fn deref(&self) -> &Self::Target {
@@ -300,23 +315,50 @@ impl std::ops::Deref for VerifiedPlan<'_> {
     }
 }
 
-impl<'a> VerifiedPlan<'a> {
+impl<'a> PlanSchema<'a> {
+    /// Checks a retained predecessor against its durable identity. Prediction
+    /// eligibility has no role in row carry. All schema, binding and flow
+    /// checks still run, and no execution artifacts escape this path.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stored(plan: &'a ExecutablePlan, expected: PlanHash) -> Admission<Self> {
+        with_imports(plan, |imports| {
+            Self::stored_with_imports(plan, expected, imports)
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn stored_with_imports(
+        plan: &'a ExecutablePlan,
+        expected: PlanHash,
+        imports: &[&InstalledPlan],
+    ) -> Admission<Self> {
+        let hash = executable_hash(plan)?;
+        if hash != expected {
+            return Err(PlanRejection::HashMismatch);
+        }
+        let budget = schema::Budget::default();
+        check_sections(plan, imports, &budget, true)
+            .map_err(|failure| budget.rejection(failure))?;
+        Ok(Self { plan, hash })
+    }
+
+    pub fn hash(&self) -> PlanHash {
+        self.hash
+    }
+
     /// Returns the checked executable sections.
     pub fn executable(&self) -> &'a ExecutablePlan {
         self.plan
     }
+}
 
+impl<'a> VerifiedPlan<'a> {
     /// Resolves the handlers a session may submit to (CORE-108).
     pub fn session_handler(&self, id: HandlerId) -> Option<&'a HandlerDef> {
         self.plan
             .handlers
             .get(&id)
             .filter(|h| h.bound || h.exported_verb.is_some())
-    }
-
-    /// Returns the hash of the canonical executable sections.
-    pub fn hash(&self) -> PlanHash {
-        self.hash
     }
 
     /// Resolves a verified operation only after independent installation endorsement.
@@ -463,8 +505,10 @@ impl InstalledPlan {
     /// Borrows the checked executable and its verified classifications.
     pub fn verified(&self) -> VerifiedPlan<'_> {
         VerifiedPlan {
-            plan: &self.plan,
-            hash: self.hash,
+            schema: PlanSchema {
+                plan: &self.plan,
+                hash: self.hash,
+            },
             checks: Checks::Borrowed(self.checks.get()),
         }
     }
@@ -496,6 +540,12 @@ pub fn with_plan_imports<T>(imports: &mut Imports, turn: impl FnOnce() -> T) -> 
 
 /// Checks canonical bounds, types, references, and declared observations.
 pub fn verify_plan(plan: &ExecutablePlan) -> Admission<VerifiedPlan<'_>> {
+    with_imports(plan, |imports| verify_plan_with_imports(plan, imports))
+}
+
+fn with_imports<T>(_plan: &ExecutablePlan, run: impl FnOnce(&[&InstalledPlan]) -> T) -> T {
+    #[cfg(not(target_arch = "wasm32"))]
+    let plan = _plan;
     #[cfg(not(target_arch = "wasm32"))]
     if !plan.sub_plans.is_empty() {
         return IMPORTS.with_borrow(|installed| {
@@ -511,10 +561,10 @@ pub fn verify_plan(plan: &ExecutablePlan) -> Admission<VerifiedPlan<'_>> {
                 .iter()
                 .filter_map(|hash| installed.get(hash))
                 .collect::<Vec<_>>();
-            verify_plan_with_imports(plan, &imports)
+            run(&imports)
         });
     }
-    verify_plan_with_imports(plan, &[])
+    run(&[])
 }
 
 /// Verifies a plan whose named sub-plans resolve against installed imports.
@@ -524,12 +574,15 @@ pub fn verify_plan_with_imports<'a>(
 ) -> Admission<VerifiedPlan<'a>> {
     let hash = executable_hash(plan)?;
     let checks = Checks::Owned(check_plan(plan, imports)?);
-    Ok(VerifiedPlan { plan, hash, checks })
+    Ok(VerifiedPlan {
+        schema: PlanSchema { plan, hash },
+        checks,
+    })
 }
 
 fn check_plan(plan: &ExecutablePlan, imports: &[&InstalledPlan]) -> Admission<Artifacts> {
     let budget = schema::Budget::default();
-    check_sections(plan, imports, &budget).map_err(|failure| budget.rejection(failure))
+    check_sections(plan, imports, &budget, false).map_err(|failure| budget.rejection(failure))
 }
 
 /// Checks the schema and its dependent sections against one shared work budget.
@@ -537,12 +590,14 @@ fn check_sections(
     plan: &ExecutablePlan,
     imports: &[&InstalledPlan],
     budget: &schema::Budget,
+    predecessor: bool,
 ) -> Check<Artifacts> {
     require(
         plan.header.execution_profile == BOOTSTRAP_EXECUTION_PROFILE,
         reasons::UnsupportedExecutionProfile(plan.header.execution_profile),
     )?;
     let mut schema = Schema::new(plan, imports, budget)?;
+    schema.predecessor = predecessor;
     let regexes = schema.constants()?;
     schema.relations_and_inputs()?;
     schema.declarations()?;

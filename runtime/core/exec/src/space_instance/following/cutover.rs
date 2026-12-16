@@ -25,7 +25,7 @@ pub struct Cutover<'a> {
     pub number: u64,
     pub evidence: Option<commonfabric_core_kernel::succession::Evidence>,
     pub migration: Option<binding::ReleaseMigration>,
-    pub previous: Option<&'a VerifiedPlan<'a>>,
+    pub previous: Option<&'a commonfabric_core_verify::PlanSchema<'a>>,
     pub plan: &'a VerifiedPlan<'a>,
     pub imports: &'a [(Hash, Vec<u8>)],
     pub lock: &'a [u8],

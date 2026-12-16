@@ -76,8 +76,10 @@ following space has none in the publisher's.
   The chain holds `represents` links only
   ([IDENT-9](22-identity-and-delegation.md#representing-a-principal)), and
   its first issuer is the publisher. The statement holds no time. The
-  client builds and signs it. The server builds no part of a statement and
-  signs none, as it builds no evidence it then verifies
+  publishing client builds and signs it. At startup the deployment acts as
+  that client for its own system patterns (CONN-3). It publishes each changed
+  plan with source to everyone. The receiving space checks these statements
+  like any other. It builds and signs no evidence it then verifies
   ([LABEL-25](08-labels-and-policy.md#the-acting-principal-and-evidence)).
 - **FOLLOW-4.** The verb `publish` of the source's space instance takes a
   release statement and, the first time, the audience. It is admitted from
