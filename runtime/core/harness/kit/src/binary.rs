@@ -43,6 +43,7 @@ use crate::{
     expect::Export,
     names::NameTable,
     scenario::{Evidence, Part},
+    schema,
     wire::WireFormat,
 };
 
@@ -342,6 +343,8 @@ pub fn exit(child: &mut Child, limit: Duration) -> Result<ExitStatus, DriverErro
 struct Lines {
     /// Each message the harness sent, as it was sent.
     received: Vec<Value>,
+    /// Each line that was no JSON.
+    malformed: Vec<String>,
     /// Whether the harness's standard output has ended.
     ended: bool,
 }
@@ -373,6 +376,10 @@ pub struct Connection {
     writer: Option<Box<dyn Write + Send>>,
     shared: Arc<Shared>,
     requests: u64,
+    /// The method of each request sent, by its identifier.
+    methods: BTreeMap<String, &'static str>,
+    /// How a request the kit sent breaks the committed schema.
+    breaches: Vec<String>,
 }
 
 impl Connection {
@@ -388,10 +395,11 @@ impl Connection {
             move || {
                 for line in BufReader::new(reader).lines() {
                     let Ok(line) = line else { break };
-                    if let Ok(value) = serde_json::from_str(&line) {
-                        shared.lock().received.push(value);
-                        shared.changed.notify_all();
+                    match serde_json::from_str(&line) {
+                        Ok(value) => shared.lock().received.push(value),
+                        Err(_) => shared.lock().malformed.push(line),
                     }
+                    shared.changed.notify_all();
                 }
                 shared.lock().ended = true;
                 shared.changed.notify_all();
@@ -401,6 +409,8 @@ impl Connection {
             writer: Some(Box::new(writer)),
             shared,
             requests: 0,
+            methods: BTreeMap::new(),
+            breaches: Vec::new(),
         }
     }
 
@@ -454,8 +464,30 @@ impl Connection {
         self.requests += 1;
         let id = RequestId(format!("kit-{}", self.requests));
         let request = Request::new(id.clone(), call).map_err(failed)?;
-        self.send_line(&serde_json::to_string(&request).map_err(failed)?)?;
+        let line = serde_json::to_string(&request).map_err(failed)?;
+        let sent = serde_json::from_str(&line).map_err(failed)?;
+        self.breaches.extend(schema::message_breach(&sent, None));
+        self.methods.insert(id.to_string(), call.method());
+        self.send_line(&line)?;
         Ok(id)
+    }
+
+    /// Each way a message of this connection, sent or received, breaks its
+    /// committed schema (T-RUN-8). A line sent as text is not among them.
+    pub fn breaches(&self) -> Vec<String> {
+        let lines = self.shared.lock();
+        let mut breaches = self.breaches.clone();
+        breaches.extend(
+            lines
+                .malformed
+                .iter()
+                .map(|line| format!("the harness sent a line that is no JSON: {line}")),
+        );
+        breaches.extend(lines.received.iter().filter_map(|message| {
+            let method = message["id"].as_str().and_then(|id| self.methods.get(id));
+            schema::message_breach(message, method.copied())
+        }));
+        breaches
     }
 
     /// Waits for the response to the request `id`.
@@ -647,6 +679,7 @@ impl Driver for Binary {
             exports: 0,
             turns: 0,
             canceled: false,
+            breaches: Vec::new(),
             held: Vec::new(),
         };
         let child_profiles = setup
@@ -715,6 +748,9 @@ struct BinarySession {
     turns: usize,
     /// Whether the run in flight was canceled.
     canceled: bool,
+    /// What broke a committed schema, in the processes that have ended and
+    /// in the exports.
+    breaches: Vec<String>,
     /// The events the processes that ended sent. A process that is started
     /// again is followed from the position after them (RUN-8).
     held: Vec<Value>,
@@ -832,6 +868,7 @@ impl BinarySession {
         let mut files = Export::new();
         read_files(&directory, "", &mut files)
             .map_err(|error| failed(format!("the export: {error}")))?;
+        self.breaches.extend(schema::export_breaches(&files));
         Ok(files)
     }
 }
@@ -991,6 +1028,7 @@ impl Session for BinarySession {
 
     fn start_again(&mut self) -> Result<(), DriverError> {
         self.process.ended();
+        self.breaches.extend(self.process.connection.breaches());
         let received = self.process.connection.received();
         self.held.extend(events_of(&received).cloned());
         for message in received {
@@ -1047,6 +1085,12 @@ impl Session for BinarySession {
             }
         }
         self.identifiers.iter().cloned().collect()
+    }
+
+    fn breaches(&mut self) -> Vec<String> {
+        let mut breaches = std::mem::take(&mut self.breaches);
+        breaches.extend(self.process.connection.breaches());
+        breaches
     }
 
     fn stop(&mut self) -> String {

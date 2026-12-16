@@ -264,6 +264,12 @@ pub trait Session {
     /// appearance before it compares the requests of two worlds (HTEST-12).
     fn identifiers(&mut self) -> Vec<String>;
 
+    /// Each way a message or a file the harness wrote breaks its committed
+    /// schema (T-RUN-8). A harness whose messages have none says nothing.
+    fn breaches(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Stops the harness and returns what it wrote to its standard error,
     /// for the message of a scenario that failed.
     fn stop(&mut self) -> String;

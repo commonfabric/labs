@@ -835,6 +835,7 @@ pub fn run_world_with(
     let identifiers = session.session.identifiers();
     let (restarts, stored) = (session.restarts, session.stored);
     failures.append(&mut session.failures);
+    failures.extend(session.session.breaches());
     let errors = session.session.stop();
     let processes = scenario
         .expect

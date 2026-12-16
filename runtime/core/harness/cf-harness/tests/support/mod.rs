@@ -316,6 +316,15 @@ pub struct Client {
     pub connection: Connection,
 }
 
+impl Drop for Client {
+    /// Every message of every test is of its committed schema (T-RUN-8).
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            assert_eq!(self.connection.breaches(), Vec::<String>::new());
+        }
+    }
+}
+
 impl Client {
     pub fn connect(
         &mut self,

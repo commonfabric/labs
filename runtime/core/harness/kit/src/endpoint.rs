@@ -21,6 +21,7 @@ use serde_json::Value;
 
 use crate::clock::{self, Wait, WaitedOn};
 use crate::http::{Address, Bind, Delayed, Handler, Peer, Reply, Request, Response, Server};
+use crate::schema;
 
 /// How long `GET /calls/{id}` waits for a pending call before it returns
 /// the pending outcome again.
@@ -516,7 +517,18 @@ impl Endpoint {
     /// Each request the scenario did not expect, as a sentence. A scenario
     /// with any has failed.
     pub fn problems(&self) -> Vec<String> {
-        self.shared.lock().problems.clone()
+        let state = self.shared.lock();
+        let mut problems = state.problems.clone();
+        // Each call it was sent is of the committed schema (T-RUN-8).
+        for received in &state.received {
+            if received.method == "POST" && received.target == "/calls" {
+                problems.extend(match serde_json::from_slice(&received.body) {
+                    Ok(call) => schema::breach("CallRequest", &call),
+                    Err(error) => Some(format!("a call is not JSON: {error}")),
+                });
+            }
+        }
+        problems
     }
 
     /// The identifier of each call the endpoint was sent, in the order their
