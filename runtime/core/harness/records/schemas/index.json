@@ -158,11 +158,11 @@
   "records": [
     {
       "name": "Message",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "Request",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "Response",
@@ -186,7 +186,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "CapabilityDescription",
@@ -214,11 +214,11 @@
     },
     {
       "name": "TurnStartParams",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "TurnMessageParams",
-      "revision": 2
+      "revision": 3
     },
     {
       "name": "TurnResult",
@@ -290,7 +290,7 @@
     },
     {
       "name": "TranscriptEntry",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "SessionRemoval",
@@ -326,7 +326,7 @@
     },
     {
       "name": "CallRequest",
-      "revision": 1
+      "revision": 2
     },
     {
       "name": "EndpointError",

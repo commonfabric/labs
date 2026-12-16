@@ -7,10 +7,10 @@ use std::{
     collections::BTreeMap,
     fs,
     path::PathBuf,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use harness_records::{EndpointAddress, ProviderSource, SecretValue};
+use harness_records::{CallId, EndpointAddress, ProviderSource, SecretValue};
 use serde_json::Value;
 
 use crate::{
@@ -18,7 +18,7 @@ use crate::{
     driver::{Accepted, Driver, DriverError, Session, Setup},
     endpoint::Endpoint,
     expect::{EndpointObserved, Expectation, Export, Observed, check},
-    gateway::{Gateway, Recorded, Respond},
+    gateway::{Gateway, Respond},
     http::{Address, Bind},
     scenario::{Action, CallRef, Loaded, Paired, Part, Prompt, RequestCount, Scenario, StepRef},
     temp::TempDir,
@@ -29,6 +29,12 @@ use crate::{
 /// run, or the arrival of a request. A scenario that passes never waits this
 /// long, since each wait ends on the event it waits for.
 pub const WAIT_LIMIT: Duration = Duration::from_secs(120);
+
+/// The message of a refusal that was stored and whose response was lost.
+const LOST_REFUSAL: &str = "The store holds the decision.";
+
+/// The failure of a run that did not end within [`WAIT_LIMIT`].
+pub const RUN_DID_NOT_END: &str = "a run did not end";
 
 /// How often a wait for a call to a tool endpoint looks for the end of the
 /// run that was to send it.
@@ -52,9 +58,16 @@ pub struct Ran {
     pub observed: Observed,
     /// Each thing that did not hold.
     pub failures: Vec<String>,
+    /// Those of [`Self::failures`] that are an expectation of the scenario
+    /// the run did not meet, or a request its script has no step for. The
+    /// rest hold of every run, whatever its scenario expects.
+    pub unmet: Vec<String>,
     /// Each identifier the harness minted for the run, in every process of
     /// the session.
     pub identifiers: Vec<String>,
+    /// The address the kit served each endpoint at, which differs from run to
+    /// run.
+    pub addresses: Vec<String>,
     /// The request headers whose values the harness mints for each run.
     pub minted_headers: &'static [&'static str],
     /// What the harness wrote to its standard error.
@@ -68,6 +81,10 @@ pub struct Ran {
     /// How many times the kit started the harness again after its process
     /// had ended itself.
     pub restarts: usize,
+    /// How many events of the session the store held when the kit first
+    /// started the harness again. An append of several events that would
+    /// pass the count a process ends at is not written, so it can be fewer.
+    pub stored: Option<usize>,
 }
 
 /// The two directories a run of a scenario uses. Both worlds of a scenario
@@ -129,6 +146,81 @@ pub struct Options {
     /// command is the wrapper ([`clock::wrap`]). Each command it records is
     /// a wait of the run (HTEST-1).
     pub runsc_record: Option<PathBuf>,
+    /// For how long the gateway and each endpoint hold every reply
+    /// (T-HTEST-1).
+    pub delay: Duration,
+    /// How long the kit waits before each of the scenario's actions, and
+    /// after it has started the harness again. With it and [`Self::delay`]
+    /// either of the two can be made the later one, where what a scenario
+    /// does next and what the harness does next have no order of their own.
+    pub pause: Duration,
+}
+
+/// What the store of a process that ended held, read from an export of the
+/// process that was started again: the events from before that start.
+#[derive(Debug, Default)]
+struct Stored {
+    /// How many events of the session it held.
+    events: usize,
+    /// How many attempts of model requests it held, of the session and its
+    /// children.
+    attempts: usize,
+    /// The tool calls of the responses it held.
+    calls: Vec<CallId>,
+    /// Whether the harness's events are the control protocol's, which name
+    /// the calls of a response.
+    names_calls: bool,
+}
+
+impl Stored {
+    fn before(export: &Export, ended: u64) -> Self {
+        let mut stored = Self::default();
+        let events = export
+            .iter()
+            .filter(|(path, _)| path.ends_with("events.jsonl"))
+            .flat_map(|(path, bytes)| {
+                let own = path == "events.jsonl";
+                bytes
+                    .split(|byte| *byte == b'\n')
+                    .map(move |line| (own, line))
+            })
+            .filter_map(|(own, line)| Some((own, serde_json::from_slice::<Value>(line).ok()?)));
+        for (own, event) in events {
+            let Some(time) = event["time"].as_u64() else {
+                continue;
+            };
+            stored.names_calls = true;
+            if time > ended {
+                continue;
+            }
+            stored.events += usize::from(own);
+            match event["kind"].as_str() {
+                Some("model-attempt") => stored.attempts += 1,
+                Some("model-message") => stored.calls.extend(
+                    event["body"]["calls"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|call| call["call"].as_str().map(CallId::from)),
+                ),
+                _ => {}
+            }
+        }
+        stored
+    }
+}
+
+/// What the runner is doing for the scenario.
+#[derive(Clone, Copy)]
+enum Doing<'a> {
+    /// An action that waits for nothing of the harness's but its answer.
+    Act,
+    /// Waiting for a number of requests at the gateway.
+    AwaitRequests(usize),
+    /// Waiting for a call to an endpoint, counted from 1.
+    AwaitCall(&'a Endpoint, usize),
+    /// Waiting for something else, or done.
+    Wait,
 }
 
 /// The session of a run, as the runner acts on it. For a run whose harness
@@ -140,10 +232,39 @@ struct Acting<'a> {
     gateway: &'a Gateway,
     endpoints: &'a [Endpoint],
     resumes: bool,
+    /// As [`Options::pause`].
+    pause: Duration,
     restarts: usize,
+    /// As [`Ran::stored`].
+    stored: Option<usize>,
+    /// What the kit saw go wrong where it started the harness again.
+    failures: Vec<String>,
+    doing: Doing<'a>,
 }
 
-impl Acting<'_> {
+impl<'a> Acting<'a> {
+    /// Takes up the scenario's next action. The gateway answers a harness
+    /// that was started again only while the runner waits for something that
+    /// has not come. Until then the scenario's own actions come first, in
+    /// each run, and not where the harness happened to be slower.
+    fn take_up(&mut self, doing: Doing<'a>) {
+        self.doing = doing;
+        if !self.acts() {
+            self.gateway.acting(false);
+        }
+    }
+
+    /// Whether the runner goes on to the scenario's next action without
+    /// anything more from the harness.
+    fn acts(&self) -> bool {
+        match self.doing {
+            Doing::Act => true,
+            Doing::AwaitRequests(count) => self.gateway.wait_for_requests(count, Duration::ZERO),
+            Doing::AwaitCall(endpoint, call) => endpoint.calls().len() >= call,
+            Doing::Wait => false,
+        }
+    }
+
     /// Starts the harness again when its process ended itself, and returns
     /// whether it had. A request that was in flight at a held step of the
     /// gateway's script is expected a second time, and a call an endpoint
@@ -152,11 +273,49 @@ impl Acting<'_> {
         if !self.resumes || !self.session.halted()? {
             return Ok(false);
         }
-        self.gateway.abandon_held();
-        self.abandon_calls();
-        self.session.start_again()?;
+        self.gateway.acting(self.acts());
+        self.gateway.interrupted();
+        self.reopened();
+        let called: Vec<CallId> = self.endpoints.iter().flat_map(Endpoint::calls).collect();
+        let ended = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_millis() as u64);
+        let stored = self
+            .session
+            .start_again()
+            .and_then(|()| self.session.export())
+            .map(|export| Stored::before(&export, ended));
+        self.gateway
+            .resumed(stored.as_ref().map_or(0, |stored| stored.attempts));
+        let stored = stored?;
+        // A harness that has stored no response yet, or that writes no
+        // call into its export, is one the kit cannot tell this of.
+        if stored.names_calls {
+            self.failures.extend(
+                called
+                    .iter()
+                    .filter(|call| !stored.calls.contains(call))
+                    .map(|call| {
+                        format!(
+                            "the harness sent the call {call} before the response that made it \
+                             was durable (AGENT-46)"
+                        )
+                    }),
+            );
+        }
+        self.stored.get_or_insert(stored.events);
         self.restarts += 1;
+        std::thread::sleep(self.pause);
         Ok(true)
+    }
+
+    /// Has each endpoint take the end of the harness's process into
+    /// account: the next process opens its providers again.
+    fn reopened(&self) {
+        self.abandon_calls();
+        for endpoint in self.endpoints {
+            endpoint.reopened();
+        }
     }
 
     /// Abandons each call an endpoint holds, for a harness whose process
@@ -206,8 +365,42 @@ impl Acting<'_> {
     /// Sends prompt parts. A harness that ended its process in the request
     /// has taken the parts when its store holds their event, and is sent
     /// them again when it does not.
-    fn prompt(&mut self, parts: &[Part], message: bool) -> Result<Accepted, DriverError> {
-        if message {
+    ///
+    /// Parts that are refused store the decision that refused them, where
+    /// `refused` says that the scenario expects it.
+    fn prompt(
+        &mut self,
+        parts: &[Part],
+        message: bool,
+        refused: bool,
+    ) -> Result<Accepted, DriverError> {
+        if refused {
+            // The response was lost with the process, so the refusal's class
+            // is the one its stored decision has, which may be none.
+            let made = Accepted::Refused {
+                class: String::new(),
+                message: LOST_REFUSAL.into(),
+            };
+            let accepted = self.stored_once("decision", made, |session| match message {
+                true => session.message(parts),
+                false => session.start_turn(parts),
+            })?;
+            let Accepted::Refused { class, message } = accepted else {
+                return Ok(accepted);
+            };
+            let class = if message == LOST_REFUSAL {
+                let events = self.request(|session| session.events())?;
+                let decided = events
+                    .iter()
+                    .rev()
+                    .find(|event| event["kind"] == "decision")
+                    .and_then(|event| event["body"]["class"].as_str());
+                decided.unwrap_or_default().to_owned()
+            } else {
+                class
+            };
+            Ok(Accepted::Refused { class, message })
+        } else if message {
             self.stored_once("turn-message", Accepted::Accepted, |session| {
                 session.message(parts)
             })
@@ -281,7 +474,7 @@ fn prompt(
     message: bool,
     failures: &mut Vec<String>,
 ) -> Result<bool, DriverError> {
-    let accepted = session.prompt(&prompt.parts, message)?;
+    let accepted = session.prompt(&prompt.parts, message, prompt.refused)?;
     match (&accepted, prompt.refused) {
         (Accepted::Accepted, true) => {
             failures
@@ -304,20 +497,11 @@ fn prompt(
     Ok(accepted == Accepted::Accepted)
 }
 
+/// Waits until the request of the script's step `step`, counted from 0, has
+/// arrived. Returns whether it did.
 fn await_step(session: &mut Acting<'_>, step: usize) -> Result<bool, DriverError> {
-    // Each request advances the script by at most one step, so the request
-    // of step N is among the first requests once enough have arrived. The
-    // kit waits on arrivals, one at a time, until that request is there.
     let gateway = session.gateway;
-    let arrived = |recorded: &[Recorded]| recorded.iter().any(|request| request.step == Some(step));
-    let mut count = gateway.recorded().len();
-    while !arrived(&gateway.recorded()) {
-        count += 1;
-        if !session.until(|limit| gateway.wait_for_requests(count, limit))? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    session.until(|limit| gateway.wait_for_step(step, limit))
 }
 
 /// Waits until call `call` of `endpoint`, counted from 1, has arrived.
@@ -339,6 +523,61 @@ fn await_call(
     Ok(true)
 }
 
+/// Whether the `call`th call of `endpoint`, counted from 1, did not arrive
+/// because the harness recorded it as interrupted: the calls that arrived
+/// and those of the endpoint's tools that did not and are marked so are at
+/// least as many. A call that is missing for another reason is a failure.
+fn interrupted_before(
+    session: &mut Acting<'_>,
+    endpoint: &Endpoint,
+    call: usize,
+) -> Result<bool, DriverError> {
+    if session.restarts == 0 {
+        return Ok(false);
+    }
+    let arrived = endpoint.calls();
+    let events = session.request(|session| session.events())?;
+    let marked = events
+        .iter()
+        .filter(|event| {
+            let record = &event["body"]["record"];
+            let tool = record["tool"].as_str().unwrap_or_default();
+            record["outcome"]["disposition"]["class"] == "interrupted"
+                && endpoint.has_tool(tool)
+                && !arrived
+                    .iter()
+                    .any(|arrived| record["call"] == arrived.as_str())
+        })
+        .count();
+    Ok(arrived.len() + marked >= call)
+}
+
+/// Waits until the harness has stored that its run waits on `call`, or what
+/// the call came to. The call reaches its endpoint before the harness has
+/// the outcome `pending`, and what a scenario does next would otherwise
+/// arrive on either side of it.
+fn await_pending(session: &mut Acting<'_>, call: &CallId) -> Result<(), DriverError> {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    loop {
+        let events = session.request(|session| session.events())?;
+        let stored = events.iter().any(|event| {
+            event["body"]["record"]["call"] == call.as_str()
+                || event
+                    .pointer("/body/status/awaited")
+                    .and_then(Value::as_array)
+                    .is_some_and(|awaited| {
+                        awaited
+                            .iter()
+                            .any(|awaited| awaited["call"] == call.as_str())
+                    })
+        });
+        if stored || Instant::now() >= deadline || session.await_run_end(Duration::ZERO)? {
+            return Ok(());
+        }
+        std::thread::sleep(RUN_END_INTERVAL);
+    }
+}
+
 fn act(
     scenario: &Scenario,
     session: &mut Acting<'_>,
@@ -353,10 +592,31 @@ fn act(
             .expect("a scenario's actions name its own endpoints")
     };
     for action in &scenario.actions {
+        std::thread::sleep(session.pause);
+        session.take_up(match action {
+            Action::Message(_)
+            | Action::Start(_)
+            | Action::Cancel(_)
+            | Action::Close(_)
+            | Action::Release(_) => Doing::Act,
+            Action::AwaitRequest(RequestCount { count }) => Doing::AwaitRequests(*count),
+            Action::AwaitCall(CallRef { endpoint, call }) => {
+                Doing::AwaitCall(endpoint_named(endpoint), *call)
+            }
+            _ => Doing::Wait,
+        });
+        // The next turn is of another run, and a process that is killed takes
+        // its requests with it.
+        if matches!(
+            action,
+            Action::Turn(_) | Action::Start(_) | Action::Restart(_) | Action::Kill(_)
+        ) {
+            gateway.run_ended();
+        }
         match action {
             Action::Turn(parts) => {
                 if prompt(session, parts, false, failures)? && !session.await_run_end(WAIT_LIMIT)? {
-                    failures.push("a run did not end".into());
+                    failures.push(RUN_DID_NOT_END.into());
                     return Ok(());
                 }
             }
@@ -366,8 +626,14 @@ fn act(
             Action::Message(parts) => {
                 prompt(session, parts, true, failures)?;
             }
-            Action::Cancel(_) => session.request(|session| session.cancel())?,
-            Action::Close(_) => session.close()?,
+            Action::Cancel(_) => {
+                session.request(|session| session.cancel())?;
+                gateway.canceled();
+            }
+            Action::Close(_) => {
+                session.close()?;
+                gateway.canceled();
+            }
             Action::AwaitRequest(RequestCount { count }) => {
                 if !session.until(|limit| gateway.wait_for_requests(*count, limit))? {
                     failures.push(format!(
@@ -379,9 +645,10 @@ fn act(
             }
             Action::AwaitRunEnd(_) => {
                 if !session.await_run_end(WAIT_LIMIT)? {
-                    failures.push("a run did not end".into());
+                    failures.push(RUN_DID_NOT_END.into());
                     return Ok(());
                 }
+                gateway.run_ended();
             }
             Action::AwaitClose(StepRef { step }) => {
                 if !session.until(|limit| gateway.wait_for_close(step - 1, limit))? {
@@ -400,22 +667,30 @@ fn act(
                 }
                 session.session.kill()?;
                 gateway.abandon(step - 1);
-                session.abandon_calls();
+                session.reopened();
                 session.session.start_again()?;
             }
             Action::Kill(_) => {
                 session.session.kill()?;
-                session.abandon_calls();
+                session.reopened();
                 session.session.start_again()?;
             }
             Action::AwaitCall(CallRef { endpoint, call }) => {
                 let endpoint = endpoint_named(endpoint);
                 if !await_call(session, endpoint, *call)? {
+                    if interrupted_before(session, endpoint, *call)? {
+                        // The harness tells its model that the call was
+                        // interrupted and does not send it (AGENT-47).
+                        continue;
+                    }
                     failures.push(format!(
                         "call {call} of the endpoint `{}` did not arrive",
                         endpoint.name()
                     ));
                     return Ok(());
+                }
+                if endpoint.returns_pending(*call) {
+                    await_pending(session, &endpoint.calls()[call - 1])?;
                 }
             }
             Action::Resolve(CallRef { endpoint, call }) => {
@@ -423,6 +698,9 @@ fn act(
                 // The call's request has to have arrived before it can be
                 // resolved.
                 if !await_call(session, endpoint, *call)? {
+                    if interrupted_before(session, endpoint, *call)? {
+                        continue;
+                    }
                     failures.push(format!(
                         "call {call} of the endpoint `{}` did not arrive",
                         endpoint.name()
@@ -486,37 +764,66 @@ pub fn run_world_with(
             }
         }
     }
-    let gateway =
-        Gateway::start(script, driver.names()).map_err(|error| failed("the gateway", error))?;
+    let gateway = Gateway::start_delayed(script, driver.names(), options.delay)
+        .map_err(|error| failed("the gateway", error))?;
 
     let mut profile = scenario.profile.clone();
+    let mut profiles = scenario.profiles.clone();
     let mut endpoints = Vec::new();
-    for script in &scenario.fixtures.endpoints {
-        let endpoint = Endpoint::start(script.clone(), Bind::Loopback)
+    for (place, script) in scenario.fixtures.endpoints.iter().enumerate() {
+        // The endpoint listens on what its provider's entry names: a Unix
+        // socket or a loopback address (TOOL-41).
+        let on_socket = std::iter::once(&profile)
+            .chain(profiles.values())
+            .flat_map(|profile| &profile.providers)
+            .filter(|provider| provider.name.as_str() == script.name)
+            .any(|provider| {
+                matches!(&provider.source, ProviderSource::ToolEndpoint(entry)
+                    if matches!(entry.connect, EndpointAddress::Unix(_)))
+            });
+        let bind = if on_socket {
+            Bind::Unix(state.path().join(format!("e{place}.sock")))
+        } else {
+            Bind::Loopback
+        };
+        let endpoint = Endpoint::start_delayed(script.clone(), bind, options.delay)
             .map_err(|error| failed("a tool endpoint", error))?;
-        let Address::Loopback(address) = endpoint.address() else {
-            unreachable!("the endpoint was bound to a loopback address");
+        let connect = match endpoint.address() {
+            Address::Loopback(address) => EndpointAddress::Loopback(address.to_string()),
+            Address::Unix(path) => EndpointAddress::Unix(path.to_string_lossy().into_owned()),
         };
-        let entry = profile
-            .providers
-            .iter_mut()
-            .find(|provider| provider.name.as_str() == script.name)
-            .and_then(|provider| match &mut provider.source {
-                ProviderSource::ToolEndpoint(endpoint) => Some(endpoint),
-                ProviderSource::BuiltIn { .. } => None,
-            })
-            .ok_or_else(|| {
-                DriverError::Failed(format!(
-                    "the profile has no tool endpoint provider named `{}`",
-                    script.name
-                ))
-            })?;
-        entry.connect = EndpointAddress::Loopback(address.to_string());
-        entry.secret = SecretValue {
-            value: script.secret.clone(),
-        };
+        // Each profile that has the endpoint reaches it, the session's and
+        // those of its children.
+        let mut named = false;
+        for provider in std::iter::once(&mut profile)
+            .chain(profiles.values_mut())
+            .flat_map(|profile| &mut profile.providers)
+            .filter(|provider| provider.name.as_str() == script.name)
+        {
+            if let ProviderSource::ToolEndpoint(entry) = &mut provider.source {
+                entry.connect = connect.clone();
+                entry.secret = SecretValue {
+                    value: script.secret.clone(),
+                };
+                named = true;
+            }
+        }
+        if !named {
+            return Err(DriverError::Failed(format!(
+                "no profile has a tool endpoint provider named `{}`",
+                script.name
+            )));
+        }
         endpoints.push(endpoint);
     }
+
+    let addresses: Vec<String> = endpoints
+        .iter()
+        .filter_map(|endpoint| match endpoint.address() {
+            Address::Loopback(address) => Some(address.to_string()),
+            Address::Unix(_) => None,
+        })
+        .collect();
 
     // What the run produced, from what the harness returned and what the
     // kit's servers recorded.
@@ -526,7 +833,7 @@ pub fn run_world_with(
                    failures: &mut Vec<String>| {
         failures.extend(gateway.problems());
         Observed {
-            requests: gateway.recorded(),
+            requests: gateway.recorded_once(),
             names: driver.names(),
             events,
             endpoints: endpoints
@@ -542,6 +849,11 @@ pub fn run_world_with(
                     }
                     EndpointObserved {
                         name: endpoint.name().to_owned(),
+                        canceled: endpoint
+                            .calls()
+                            .iter()
+                            .filter(|call| endpoint.canceled(call))
+                            .count(),
                         received,
                         effects,
                     }
@@ -549,6 +861,7 @@ pub fn run_world_with(
                 .collect(),
             export,
             cursors,
+            processes: None,
         }
     };
     // The span of the run's time starts before the harness is started and
@@ -568,21 +881,25 @@ pub fn run_world_with(
         Ran {
             observed,
             failures,
+            unmet: Vec::new(),
             identifiers: Vec::new(),
+            addresses: addresses.clone(),
             minted_headers: driver.minted_headers(),
             errors,
             time: clock::harness_time(span, &waits),
             span,
             restarts: 0,
+            stored: None,
         }
     };
 
     let url = gateway.url();
     let started = driver.start(&Setup {
         profile: &profile,
-        profiles: &scenario.profiles,
+        profiles: &profiles,
         gateway: url.trim_end_matches('/'),
         format: scenario.gateway.format,
+        gateways: &scenario.fixtures.gateways,
         workspace: workspace.path(),
         state: state.path(),
         halt_after_events: options.halt_after_events,
@@ -594,10 +911,21 @@ pub fn run_world_with(
         (Ok(mut session), true) => {
             let errors = session.stop();
             failures.push("the harness opened a session the scenario expects it to refuse".into());
+            let unmet = failures.clone();
             let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
-            return Ok(ran(observed, failures, errors, opened));
+            return Ok(Ran {
+                unmet,
+                ..ran(observed, failures, errors, opened)
+            });
         }
-        (Err(DriverError::Refused { class, message }), refused) => {
+        (
+            Err(DriverError::Refused {
+                class,
+                message,
+                field,
+            }),
+            refused,
+        ) => {
             if !refused {
                 failures.push(format!(
                     "the harness refused the session: {class}: {message}"
@@ -606,7 +934,10 @@ pub fn run_world_with(
                 failures.push(format!(
                     "the harness refused the session with no class: {message}"
                 ));
+            } else {
+                failures.extend(scenario.open.mismatch(&class, field.as_deref()));
             }
+            let mut unmet = failures.clone();
             let observed = observe(Vec::new(), None, BTreeMap::new(), &mut failures);
             if refused && !observed.requests.is_empty() {
                 failures.push(format!(
@@ -614,8 +945,13 @@ pub fn run_world_with(
                     observed.requests.len()
                 ));
             }
-            failures.extend(check(&scenario.expect, &observed));
-            return Ok(ran(observed, failures, String::new(), opened));
+            let checked = check(&scenario.expect, &observed);
+            failures.extend(checked.iter().cloned());
+            unmet.extend(checked);
+            return Ok(Ran {
+                unmet,
+                ..ran(observed, failures, String::new(), opened)
+            });
         }
         (Err(error), _) => return Err(error),
     };
@@ -624,9 +960,14 @@ pub fn run_world_with(
         gateway: &gateway,
         endpoints: &endpoints,
         resumes: options.halt_after_events.is_some(),
+        pause: options.pause,
         restarts: 0,
+        stored: None,
+        failures: Vec::new(),
+        doing: Doing::Wait,
     };
     let acted = act(scenario, &mut session, &mut failures);
+    session.take_up(Doing::Wait);
     let acted_until = clock::now();
     let events = session.request(|session| session.events());
     let export = if options.export
@@ -650,8 +991,16 @@ pub fn run_world_with(
         }
     }
     let identifiers = session.session.identifiers();
-    let restarts = session.restarts;
+    let (restarts, stored) = (session.restarts, session.stored);
+    failures.append(&mut session.failures);
+    failures.extend(session.session.breaches());
     let errors = session.session.stop();
+    let processes = scenario
+        .expect
+        .iter()
+        .any(Expectation::reads_processes)
+        .then(|| session.session.left_running())
+        .transpose()?;
     acted?;
     if let Some(error) = unread {
         return Err(error);
@@ -659,13 +1008,16 @@ pub fn run_world_with(
 
     let left = gateway.steps_left();
     let mut observed = observe(events?, export.transpose()?, cursors, &mut failures);
+    observed.processes = processes;
     if left > 0 && failures.is_empty() {
         failures.push(format!(
             "{left} of the script's {} steps were not reached",
             scenario.gateway.steps.len()
         ));
     }
-    failures.extend(check(&scenario.expect, &observed));
+    let mut unmet = check(&scenario.expect, &observed);
+    failures.extend(unmet.iter().cloned());
+    unmet.extend(gateway.problems());
     if let Some(directory) = std::env::var_os("HARNESS_KIT_DUMP") {
         dump(scenario, world, &observed, std::path::Path::new(&directory));
     }
@@ -678,9 +1030,11 @@ pub fn run_world_with(
         observed.export = None;
     }
     Ok(Ran {
+        unmet,
         identifiers,
         errors,
         restarts,
+        stored,
         ..ran(observed, failures, String::new(), acted_until)
     })
 }

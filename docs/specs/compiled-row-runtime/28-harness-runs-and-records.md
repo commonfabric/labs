@@ -71,10 +71,13 @@ agent's work
   difference refuses the restore (AH-INT-4, AH-ART-4).
 - **RUN-25.** When `serve` starts, and when `run` is given a session's
   identifier, each stored session concerned that has a run in flight is
-  restored, and its run is resumed as AGENT-47 says or, where
-  the configuration says a run is not to be resumed, fails with the class
-  `interrupted`. A session whose log cannot be read is marked failed and
-  is not resumed (AH-ART-5).
+  restored, and its run is resumed as AGENT-47 says or, where the configuration
+  says a run is not to be resumed, fails with the class `interrupted`. A session
+  whose log cannot be read is marked failed and is not resumed (AH-ART-5). A run
+  in flight whose session is refused a restore (RUN-5) fails with the class
+  `interrupted`, and the failure names what differs. A provider that cannot be
+  reached is no difference: the run stays in flight, and the next request that
+  names the session tries the restore again.
 
 ### The control protocol
 
@@ -126,15 +129,16 @@ agent's work
 - **RUN-10.** An event shows a caller what the model was shown, and never the
   raw record of a tool's output, an address, or the handle table (AH-CFC-19). An
   event's _label_ is the label of the prompt part or of the model view it holds,
-  and an event that holds neither has none. A caller that follows may state a
-  ceiling of its own, and an event whose label is above it is sent with its
-  content withheld. An event of a decision says what was decided and not what it
-  was decided on (AGENT-34). A terminal report as a caller is sent it names each
-  resource of TOOL-6 by its kind, how long it is kept, and how it is removed,
-  and not how it is found, and it holds a failure's class, boundary, and message
-  and not the operator's detail (AGENT-14). A session's state as `session.get`
-  returns it holds the session's ceiling, which the profile states, and no other
-  label. Raw records are reached by `export` alone.
+  and an event that holds neither has none of its own and is tested by the
+  conversation's label. A caller that follows may state a ceiling of its own,
+  and an event whose label is above it is sent with its content withheld. An
+  event of a decision says what was decided and not what it was decided on
+  (AGENT-34). A terminal report as a caller is sent it names each resource of
+  TOOL-6 by its kind, how long it is kept, and how it is removed, and not how it
+  is found, and it holds a failure's class, boundary, and message and not the
+  operator's detail (AGENT-14). A session's state as `session.get` returns it
+  holds the session's ceiling, which the profile states, and no other label. Raw
+  records are reached by `export` alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
   never reads. A caller puts its own identifiers there. The
@@ -145,21 +149,29 @@ agent's work
 ### Who may connect
 
 - **RUN-12.** `serve` on a Unix socket creates the socket readable and writable
-  by its owner alone, and requires on every connection a secret it wrote to a
-  file beside the socket with the same mode, presented by `connect` (RUN-7). On
-  standard input and output the caller is the process that started the harness.
-  The console's WebSocket is served on a loopback address and requires the same
-  secret, presented the same way. A connection sees the sessions it opened and
-  those opened with a key it presents.
-- **RUN-26.** Holding the secret lets a caller open sessions. It does not
-  let a caller give a command authority. Evidence of a direct command is
-  accepted from a surface the configuration names, by the key the
-  configuration gives for it (AGENT-50). `cf-harness run` is such a
-  surface only where the configuration names it, and it then binds the
-  prompt it was given on its command line to the person whose key the
-  configuration names for it. A label a caller states for a prompt part is
-  joined with the default label the configuration gives the connection, so
-  a caller can raise a part's label and cannot lower it.
+  by its owner alone, and requires on every connection a secret, presented by
+  `connect` (RUN-7). The harness makes one secret for each connection entry of
+  its configuration (RUN-26) and writes each to a file of its own beside the
+  socket, with the same mode. On standard input and output the caller is the
+  process that started the harness. The console's WebSocket is served on a
+  loopback address and requires the secret of an entry, presented the same way.
+  A connection sees the sessions it opened those opened with a key it presents,
+  and the children of both.
+- **RUN-26.** Whether a caller may give a direct command is a property of its
+  connection. The process that starts the harness gives it the agent's key and
+  its configuration, so it is trusted: on standard input and output, and through
+  `cf-harness run`, evidence is accepted for each surface and subject the
+  configuration names. On the socket, a connection's secret (RUN-12) belongs to
+  an entry of the configuration, and the entry lists the surfaces and subjects
+  the connection may give commands for. The list is empty where the entry states
+  none, so a secret alone lets a caller open sessions and nothing more. The
+  entry also lists the owners whose stored model credentials its sessions may
+  use, none where it states none, and a session that names another owner is
+  refused when it is opened. Evidence for a surface or a subject the connection
+  may not speak for is not accepted, and its part is context (AGENT-50). A label
+  a caller states for a prompt part is joined with the default label the
+  configuration gives the connection, so a caller can raise a part's label and
+  cannot lower it.
 
 ### Profiles
 
@@ -195,11 +207,13 @@ that view is a row of
 [What this asks of the engine](26-agent-harness.md#what-this-asks-of-the-engine),
 and this section is built on its proposal.
 
-- **RUN-15.** With `serve --requests ADDRESS`, the harness holds a chain of
-  delegations for each person it serves, opens an engine session for each,
-  and follows the view that lists that person's requests
-  ([READ-14](19-interface-and-reads.md)). It takes no request of a person
-  it holds no chain for. For each request it takes:
+- **RUN-15.** With `serve --requests`, the harness holds a chain of
+  delegations for each person it serves, opens an engine session for each, and
+  follows the notices in that person's home space
+  ([EFFECT-64](10-effects-and-agents.md)), which it finds from the person's
+  principal. It reaches each request through its notice's reference
+  ([READ-14](19-interface-and-reads.md)). It takes no request of a person it
+  holds no chain for. For each request it takes:
 
   1. It claims the request by a verb whose guard on the row's version
      admits one claimant ([STORE-22](06-store-and-commit.md)). The claim
@@ -235,6 +249,14 @@ and this section is built on its proposal.
   one's log. The effects of the interrupted run stand, the request's row records
   each claimant, and the new run's first prompt says, as context, that an
   earlier run may have acted.
+- **RUN-28.** Where a request asks for progress
+  ([EFFECT-63](10-effects-and-agents.md)), the worker writes each message
+  that the run reports with `report_progress` to the request's row, by a
+  verb whose guard admits only the claimant the row names. It sends at
+  most one such event in each interval its configuration states, always
+  with the latest message, so a run that reports often writes few rows.
+  A write of progress that is refused cancels nothing: the run goes on,
+  and the next renewal decides whether the claim still holds.
 
 ### Records
 
@@ -434,17 +456,6 @@ Each test runs through
 - **A page's sign-in.** RUN-12 gives the console the socket's secret. A
   console that several people use needs each of them to be a principal, and
   a ceiling per person (RUN-10) needs to come from who they are.
-- **The pattern that holds requests.** RUN-15 needs a pattern with a view
-  of requests, a verb that claims, and a verb that records a result. Which
-  pattern that is, and whether it ships with the engine, is for M9 to
-  state.
-- **Where a worker's chains come from.** RUN-15 has a harness hold a chain
-  for each person it serves. How a person gives a worker one, and how a
-  worker learns of a new person, is not specified.
 - **One store for several harness processes.** RUN-16 gives one process
   the store. Two harnesses on one machine use two work roots. Whether they
   should share one is open, and RUN-27 would change with it.
-- **Requests across spaces.** A person's requests in several spaces are
-  listed through their home space
-  ([XSPACE-9](12-across-spaces-and-servers.md)). Whether a worker follows
-  one view there or one view in each space is open.

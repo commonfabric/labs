@@ -1,0 +1,305 @@
+{
+  "title": "A model that writes an address into a reference position is refused before any endpoint is sent it, as a malformed token is, and the same string elsewhere reaches the endpoint as a string",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-36"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-REF-2",
+      "AH-CFC-18"
+    ],
+    "requirements": [
+      "AGENT-36"
+    ],
+    "tests": [
+      "T-AGENT-8"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              },
+              "spaces": [
+                "did:key:z6MkShop"
+              ]
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "find_order",
+            "show_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "find_order",
+            "title": "find_order",
+            "description": "The kit's tool find_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "show_order",
+            "title": "show_order",
+            "description": "The kit's tool show_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "references": [
+              {
+                "pointer": "/order",
+                "kind": "order"
+              }
+            ],
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "find_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "order "
+                  },
+                  {
+                    "referent": 0
+                  },
+                  {
+                    "text": " found"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "referents": [
+                {
+                  "identity": "of:kit-order-7781",
+                  "space": "did:key:z6MkShop",
+                  "kind": "order",
+                  "shape": "an order of two loaves"
+                }
+              ]
+            }
+          },
+          {
+            "tool": "show_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "x"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "show_order",
+                "input": {
+                  "order": "of:kit-order-1"
+                }
+              },
+              {
+                "tool": "show_order",
+                "input": {
+                  "order": "h_0000"
+                }
+              },
+              {
+                "tool": "show_order",
+                "input": {
+                  "order": "not a token"
+                }
+              },
+              {
+                "tool": "find_order",
+                "input": {
+                  "like": "of:kit-order-1"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "No."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Show the order."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "show_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "handle"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "show_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "handle"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "show_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "handle"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "find_order"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "show_order": 0,
+          "find_order": 1
+        },
+        "calls": [
+          [
+            {
+              "pointer": "/input/like",
+              "equals": "of:kit-order-1"
+            }
+          ]
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "No."
+        }
+      }
+    }
+  ]
+}

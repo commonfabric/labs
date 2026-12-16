@@ -336,10 +336,18 @@ impl Reply {
         }
     }
 
-    /// The whole body, where it is at most `bound` bytes.
-    pub(crate) async fn collect(&mut self, bound: u64) -> Result<Vec<u8>, HttpError> {
+    /// The whole body, where it is at most `bound` bytes. `arrived` is called
+    /// when its first bytes have arrived.
+    pub(crate) async fn collect(
+        &mut self,
+        bound: u64,
+        arrived: impl Fn(),
+    ) -> Result<Vec<u8>, HttpError> {
         let mut body = Vec::new();
         while let Some(chunk) = self.chunk().await? {
+            if body.is_empty() && !chunk.is_empty() {
+                arrived();
+            }
             if (body.len() + chunk.len()) as u64 > bound {
                 return Err(HttpError::TooLarge);
             }

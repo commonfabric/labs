@@ -583,6 +583,13 @@
         "tool": {
           "$ref": "#/$defs/ToolName",
           "description": "The tool's name."
+        },
+        "values": {
+          "description": "The values the call passes by handle.",
+          "items": {
+            "$ref": "#/$defs/PassedValue"
+          },
+          "type": "array"
         }
       },
       "required": [
@@ -1185,7 +1192,7 @@
       "description": "The credential a session uses for its model service (AGENT-22). The credential itself never appears in a record (RUN-21).",
       "properties": {
         "account": {
-          "description": "A mark the gateway adapter derives from the account the credential belongs to, where it knows the account. The mark tells two accounts apart and is never the account's identifier itself (RUN-21).",
+          "description": "A mark the gateway adapter derives from the account the credential belongs to or, for a stored key, makes for its owner. The mark tells two apart, so a snapshot changed to name another owner is refused a restore (RUN-5). It is never the account's identifier itself (RUN-21).",
           "type": [
             "string",
             "null"
@@ -1321,6 +1328,13 @@
     "DescribeParams": {
       "description": "The parameters of `describe`.",
       "properties": {
+        "child_profiles": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Profile"
+          },
+          "description": "Where the profile is sent with the request: every child profile it names that the configuration's profiles do not hold, by name, as `session.open` takes them (RUN-13).",
+          "type": "object"
+        },
         "profile": {
           "anyOf": [
             {
@@ -2958,6 +2972,10 @@
       "description": "A key a caller states so that a request delivered twice starts one session or one turn (RUN-4).",
       "type": "string"
     },
+    "ImageData": {
+      "description": "The bytes of an image a prompt part carries, in the standard base64 alphabet with padding. The harness stores them as the file the part's `image` names, and no record holds them.",
+      "type": "string"
+    },
     "IngestSource": {
       "description": "Where content came from, as a provider states it: the origin the kernel reads for an external ingest (TOOL-8).",
       "oneOf": [
@@ -4189,6 +4207,32 @@
       ],
       "type": "object"
     },
+    "PassedValue": {
+      "description": "A value the session holds and its model may not be shown, which a call passes by its handle (AGENT-38). A referent of the value is written `[reference]` in its text.",
+      "properties": {
+        "fields": {
+          "description": "The value's typed fields."
+        },
+        "label": {
+          "$ref": "#/$defs/Label",
+          "description": "The value's label. An endpoint that changes something with the value attaches it (TOOL-9, AH-CFC-18)."
+        },
+        "pointer": {
+          "description": "The reference position of the input the value stands at, as a JSON Pointer. The input holds the handle's identity there.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The value's text.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "pointer",
+        "label",
+        "text"
+      ],
+      "type": "object"
+    },
     "PendingOn": {
       "description": "On whom a pending call waits (TOOL-6).",
       "oneOf": [
@@ -4579,6 +4623,17 @@
         }
       ],
       "properties": {
+        "data": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageData"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "For a part that is an image: the image's bytes. A sender leaves them out where the session already holds the file `image` names."
+        },
         "evidence": {
           "anyOf": [
             {
@@ -4994,7 +5049,7 @@
               "type": "null"
             }
           ],
-          "description": "The evidence the part arrived with, whether or not it was accepted. Its `influence` is the `PromptSlotInfluence` atom of AGENT-54."
+          "description": "The evidence the part arrived with, where it was accepted. A part whose evidence was not has none. Its `influence` is the `PromptSlotInfluence` atom of AGENT-54."
         },
         "label": {
           "$ref": "#/$defs/Label",
@@ -8428,19 +8483,41 @@
           "description": "A prompt part the model was shown.",
           "properties": {
             "body": {
+              "description": "What a part of a prompt holds: text, or an image (AGENT-50). The alternative is a member of the part itself, `text` or `image`.",
+              "oneOf": [
+                {
+                  "description": "Text. Its bytes are the text's UTF-8 encoding, and their type is plain text.",
+                  "properties": {
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "description": "An image: a file of the session named by the digest of its bytes, with its media type and its size. It is an attachment, and is tested against the profile's bounds before a model is shown it (AGENT-48).",
+                  "properties": {
+                    "image": {
+                      "$ref": "#/$defs/Attachment"
+                    }
+                  },
+                  "required": [
+                    "image"
+                  ],
+                  "type": "object"
+                }
+              ],
               "properties": {
                 "role": {
                   "$ref": "#/$defs/PromptRole",
                   "description": "The role the loop gave the part."
-                },
-                "text": {
-                  "description": "The part's text.",
-                  "type": "string"
                 }
               },
               "required": [
-                "role",
-                "text"
+                "role"
               ],
               "type": "object"
             },

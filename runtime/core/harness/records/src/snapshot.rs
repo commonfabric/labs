@@ -65,8 +65,10 @@ pub struct CredentialBinding {
     /// Where the credential came from.
     pub source: String,
     /// A mark the gateway adapter derives from the account the credential
-    /// belongs to, where it knows the account. The mark tells two accounts
-    /// apart and is never the account's identifier itself (RUN-21).
+    /// belongs to or, for a stored key, makes for its owner. The mark tells
+    /// two apart, so a snapshot changed to name another owner is refused a
+    /// restore (RUN-5). It is never the account's identifier itself
+    /// (RUN-21).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
 }

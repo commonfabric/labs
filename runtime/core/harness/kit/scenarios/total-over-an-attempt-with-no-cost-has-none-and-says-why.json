@@ -1,0 +1,234 @@
+{
+  "title": "A total over two attempts, one of which lacks the counters a cost is made from, has no cost and a class that says why, with the model calls of a tool provider counted apart",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-23"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-USAGE-5",
+      "AH-USAGE-1"
+    ],
+    "requirements": [
+      "AGENT-23",
+      "TOOL-6"
+    ],
+    "tests": [
+      "T-AGENT-20"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "providers": [
+        {
+          "name": "bakery",
+          "source": {
+            "tool_endpoint": {
+              "connect": {
+                "loopback": "127.0.0.1:0"
+              },
+              "secret": {
+                "value": "placed-by-the-kit"
+              }
+            }
+          },
+          "trust": "mediator",
+          "required": true,
+          "tools": [
+            "list_flavors",
+            "place_order"
+          ]
+        }
+      ]
+    }
+  },
+  "fixtures": {
+    "gateways": {
+      "kit": {
+        "prices": {
+          "name": "kit-prices",
+          "version": "7",
+          "currency": "USD",
+          "models": {
+            "gpt-kit": {
+              "input": 10,
+              "output": 20,
+              "cache_read": 1,
+              "cache_write": 10
+            }
+          }
+        }
+      }
+    },
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "list_flavors",
+            "title": "list_flavors",
+            "description": "The kit's tool list_flavors.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "read",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          },
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "list_flavors",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "rye"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              },
+              "usage": {
+                "model": "a-model-of-the-bakery",
+                "tokens": {
+                  "input": 7
+                }
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "list_flavors",
+                "input": {}
+              }
+            ],
+            "usage": {
+              "input_tokens": 1000,
+              "output_tokens": 10,
+              "cached_input_tokens": 0,
+              "cache_write_tokens": 0
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Rye.",
+            "usage": {
+              "input_tokens": 5,
+              "output_tokens": 1
+            }
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Which flavors are there?"
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "usage",
+            "where": [
+              {
+                "pointer": "/body/usage/estimated_cost/amount"
+              }
+            ]
+          },
+          {
+            "kind": "usage",
+            "where": [
+              {
+                "pointer": "/body/usage/estimate_gap",
+                "equals": "missing-detail"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/usage/direct/estimated_cost/absent",
+                "equals": "missing-detail"
+              },
+              {
+                "pointer": "/body/report/usage/direct/records",
+                "equals": 2
+              },
+              {
+                "pointer": "/body/report/usage/direct/tokens/0/tokens/input",
+                "equals": 1005
+              },
+              {
+                "pointer": "/body/report/usage/tool_calls/records",
+                "equals": 1
+              },
+              {
+                "pointer": "/body/report/usage/tool_calls/tokens/0/tokens/input",
+                "equals": 7
+              },
+              {
+                "pointer": "/body/report/usage/with_children/records",
+                "equals": 3
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
