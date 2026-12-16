@@ -22,6 +22,7 @@ use crate::{
 };
 
 pub use codec::CodecError;
+pub(crate) use history::rebuild_with_senders;
 pub use history::{RebuiltState, history_floor, read_batch, rebuild_at_batch, trim_batch_log};
 
 /// The identity and positions assigned to a committed batch.
@@ -227,6 +228,13 @@ pub enum PriorRowState {
     Existed(Box<PriorRow>),
 }
 
+/// A row lifetime boundary that changes the sender charged for the key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SenderChange {
+    pub before: Option<crate::schema::admin::PrincipalId>,
+    pub after: Option<crate::schema::admin::PrincipalId>,
+}
+
 /// One reversal entry, keyed by a relation and row identifier.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PriorRowChange {
@@ -235,6 +243,8 @@ pub struct PriorRowChange {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 32],
     pub prior: PriorRowState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SenderChange>,
 }
 
 /// A durable change to the policy or authority plane. The owning plane

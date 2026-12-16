@@ -1820,7 +1820,11 @@ struct Inbox {
 
 impl Inbox {
     async fn install(owner: &mut Socket, target: Space) -> Self {
-        let (saved, o) = save(owner, target, INBOX, None, options(1, Condition::First)).await;
+        Self::install_source(owner, target, INBOX).await
+    }
+
+    async fn install_source(owner: &mut Socket, target: Space, source: &str) -> Self {
+        let (saved, o) = save(owner, target, source, None, options(1, Condition::First)).await;
         let SaveResult::Accepted { lock, .. } = saved else {
             panic!("{saved:?} {o:?}")
         };
@@ -2964,6 +2968,107 @@ async fn lookup_address(s: &mut Socket, address: String) -> Resolved {
     ResolvedMessage::decode(&exchange(s, request).await)
         .unwrap()
         .result
+}
+
+#[test]
+fn t_share_10_creation_policy_accepts_zero_and_rejects_invalid_sender_bounds() {
+    use serde_json::json;
+
+    let policy: CreationPolicy = serde_json::from_value(json!({
+        "sender_rows":0, "sender_rows_per_principal":0,
+        "sender_bytes":0, "sender_bytes_per_principal":0,
+    }))
+    .unwrap();
+    assert_eq!(policy.sender_rows, Some(0));
+    assert_eq!(policy.sender_rows_per_principal, Some(0));
+    assert_eq!(policy.sender_bytes, Some(0));
+    assert_eq!(policy.sender_bytes_per_principal, Some(0));
+    for key in [
+        "sender_rows",
+        "sender_rows_per_principal",
+        "sender_bytes",
+        "sender_bytes_per_principal",
+    ] {
+        for invalid in [json!(-1), json!(0.5), json!("64")] {
+            assert!(serde_json::from_value::<CreationPolicy>(json!({(key):invalid})).is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn t_share_10_sender_storage_survives_restart_and_owner_pruning_returns_capacity() {
+    use serde_json::json;
+
+    // A constant payload larger than the blob threshold makes the byte
+    // limit independent of request size and physical blob deduplication.
+    let source = r#"
+import {pattern, handler, type PatternState, type Default, type Principal,
+  type AdmitsSender} from '@commonfabric/pattern-language';
+type State = {owner:Principal; items:Default<{title:string}[],[]>};
+const deliver = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"FIRST"});});
+const other = handler<AdmitsSender<{}>,State>((_,s)=>{s.items.push({title:"SECOND"});});
+const prune = handler<{},State>((_,s)=>{
+  for (const item of s.items.filter((item)=>item.title==="FIRST")) s.items.remove(item);
+});
+const record = handler<{},State>((_,s)=>{s.items.push({title:"recorded"});});
+export const Inbox = pattern((s:PatternState<State>,{viewer})=>{
+  const items = s.items.filter((_)=>viewer===s.owner);
+  return {summary:items.length,deliver:deliver(s),other:other(s),prune:prune(s),record:record(s)};
+});
+"#
+    .replace("FIRST", &"a".repeat(1024))
+    .replace("SECOND", &"b".repeat(1024));
+    let budget = |frame: FrameMessage| {
+        assert!(
+            matches!(&frame.replies[0].kind, Outcome::Receipt(r)
+            if matches!(&r.disposition, Disposition::Refused {reason} if reason.class()==ReasonClass::Budget)),
+            "{frame:?}"
+        );
+    };
+    let accepted = |frame: FrameMessage| assert_eq!(result(&frame), &Value::Unit);
+    for policy in [
+        json!({"sender_rows_per_principal":2,"sender_rows":3}),
+        json!({"sender_bytes_per_principal":2500,"sender_bytes":3700}),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Binary::launch(dir.path(), policy.clone());
+        let mut owner = server.socket(1).await;
+        let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+        let app = Inbox::install_source(&mut owner, target, &source).await;
+        for n in [2, 3] {
+            commit(
+                &mut owner,
+                target,
+                n + 2,
+                SpaceVerb::Grant(person(n), Role::Sender),
+            )
+            .await;
+        }
+        let mut first = server.socket(2).await;
+        let mut second = server.socket(3).await;
+        accepted(invoke(&mut first, app.call(10, "deliver")).await);
+        accepted(invoke(&mut first, app.call(11, "deliver")).await);
+        budget(invoke(&mut first, app.call(12, "deliver")).await);
+        accepted(invoke(&mut second, app.call(13, "other")).await);
+        budget(invoke(&mut second, app.call(14, "other")).await);
+        accepted(invoke(&mut owner, app.call(15, "record")).await);
+        drop(server);
+
+        let server = Binary::launch(dir.path(), policy);
+        let mut owner = server.socket(1).await;
+        let mut first = server.socket(2).await;
+        let mut second = server.socket(3).await;
+        budget(invoke(&mut second, app.call(16, "other")).await);
+        let summary = rows(&mut owner, app.app, app.export("summary"), None).await;
+        assert_value(&summary, Value::Number(4f64.to_bits()));
+        accepted(invoke(&mut owner, app.call(17, "prune")).await);
+        accepted(invoke(&mut first, app.call(18, "deliver")).await);
+        accepted(invoke(&mut second, app.call(19, "other")).await);
+        budget(invoke(&mut first, app.call(20, "deliver")).await);
+        accepted(invoke(&mut owner, app.call(21, "deliver")).await);
+        let summary = rows(&mut owner, app.app, app.export("summary"), None).await;
+        assert_value(&summary, Value::Number(5f64.to_bits()));
+    }
 }
 
 #[tokio::test]

@@ -136,7 +136,16 @@ impl PreparedBatch {
             let old_keys = change_index::keys(relation, schema, before.as_ref())?;
             let new_keys = change_index::keys(relation, schema, after.as_ref())?;
             let new = before.is_none();
-            prior_rows.push(capture(writer, relation, id, before, after.as_ref())?);
+            let mut prior = capture(writer, relation, id, before, after.as_ref())?;
+            prior.sender = crate::binding::sender::transition(
+                writer.db(),
+                (relation, id),
+                schema,
+                new,
+                after.as_ref(),
+                &self.rows.sender_origins,
+            )?;
+            prior_rows.push(prior);
             match after {
                 Some(row) if new => {
                     writer.insert_new(relation, &row, inserts.entry(relation).or_default())?

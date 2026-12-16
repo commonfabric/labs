@@ -125,6 +125,9 @@ pub struct RuleFiring {
 #[derive(Clone)]
 pub struct EventOverlay {
     text: Vec<text::Operation>,
+    /// Set only when the acting principal holds the sender role alone.
+    pub sender_limits: Option<crate::binding::SenderLimits>,
+    pub(crate) sender_origins: crate::binding::sender::Origins,
     pub upserts: Vec<(RelationKey, Row)>,
     pub deletes: Vec<(RelationKey, RowId)>,
     /// Asserts a client-observed pre-batch durable version or absence (`None`).
@@ -141,6 +144,8 @@ impl EventOverlay {
     pub fn new(commit_decision: EventOutcome) -> Self {
         Self {
             text: Vec::new(),
+            sender_limits: None,
+            sender_origins: Default::default(),
             upserts: Vec::new(),
             deletes: Vec::new(),
             version_guards: Vec::new(),
@@ -482,7 +487,12 @@ impl<'a> Sequencer<'a> {
                 if !logged.outcome.applied() {
                     return Ok(EventOverlay::new(logged.outcome.clone()));
                 }
-                handler(&plans[&event.plan_hash].executable, event, view)
+                let mut overlay = handler(&plans[&event.plan_hash].executable, event, view)?;
+                // Replay uses the logged attribution and verdict, even if
+                // the deployment has since changed its storage limits.
+                overlay.sender_limits = None;
+                overlay.sender_origins.clear();
+                Ok(overlay)
             },
             options,
             BatchMode::Replay(&record, &plans),
@@ -561,6 +571,14 @@ impl<'a> Sequencer<'a> {
                 return Err(Error::Format(
                     "Replay text operations differ from the batch log",
                 ));
+            }
+            for change in &record.prior_rows {
+                if let Some(sender) = change.sender {
+                    prepared
+                        .rows
+                        .sender_origins
+                        .insert((change.relation, change.id), sender.after);
+                }
             }
             prepared.plane_records = plane;
         }
@@ -790,6 +808,20 @@ impl<'a> Sequencer<'a> {
                 derived: BTreeMap::new(),
             };
             let mut overlay = handler.run(&event, &mut view)?;
+            if overlay.commit_decision.applied()
+                && let Some(limits) = overlay.sender_limits
+                && !snapshot.fits_sender(
+                    limits,
+                    crate::schema::admin::PrincipalId(event.principal),
+                    &pending.rows.changes,
+                    &pending.rows.sender_origins,
+                    &mut overlay,
+                )?
+            {
+                overlay
+                    .commit_decision
+                    .refuse(RefusalReason::class(ReasonClass::Budget));
+            }
             let verdict = decide(&event, &view, &overlay, &mut options.check)?;
             if let Some(reason) = verdict {
                 overlay.commit_decision.refuse(reason);
@@ -804,6 +836,7 @@ impl<'a> Sequencer<'a> {
                 });
             }
             if overlay.commit_decision.applied() {
+                pending.rows.sender_origins.extend(overlay.sender_origins);
                 pending.handler_row_writes += overlay.upserts.len() + overlay.deletes.len();
                 pending.rows.merge(
                     snapshot,
