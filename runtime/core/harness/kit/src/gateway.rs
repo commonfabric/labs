@@ -453,15 +453,18 @@ impl Handler for Shared {
             );
         }
         // The first request of a process that was started again is the first
-        // one of the process before whose attempt was lost with it. Those
-        // after it are sent again in their turn.
+        // one like it that the process before lost the attempt of. Those
+        // after it are sent again in their turn. A request of a run that was
+        // canceled has no attempt either, and is not sent again.
         let unstored = std::mem::take(&mut state.unstored);
-        if let Some(&earlier) = unstored.first()
-            && state.recorded[earlier].body == state.recorded[index].body
-            && let Some(step) = state.recorded[earlier].step
+        let resent = unstored
+            .iter()
+            .position(|earlier| state.recorded[*earlier].body == state.recorded[index].body);
+        if let Some(place) = resent
+            && let Some(step) = state.recorded[unstored[place]].step
         {
             state.next = step;
-            state.repeated.extend(unstored);
+            state.repeated.extend(&unstored[place..]);
         }
         let step = state.next;
         let Some(expected) = self.script.steps.get(step) else {
@@ -1131,6 +1134,24 @@ mod tests {
         gateway.resumed(1);
         assert_eq!(codes(2), [502, 200]);
         assert_eq!(gateway.recorded_once().len(), 3);
+        assert!(gateway.problems().is_empty());
+    }
+
+    #[test]
+    fn htest_15_a_canceled_request_is_not_taken_for_one_that_is_sent_again() {
+        let steps = vec![message("Too late."), message("Second turn.")];
+        let gateway = gateway(WireFormat::Responses, steps);
+        let ask = |input: &str| {
+            let body = json!({ "model": "m", "input": input });
+            post(&gateway, "/v1/responses", &body).status
+        };
+        assert_eq!([ask("one"), ask("two")], [200, 200]);
+        // The store holds neither attempt, and the first one's run was
+        // canceled.
+        gateway.interrupted();
+        gateway.resumed(0);
+        assert_eq!(ask("two"), 200);
+        assert_eq!(gateway.recorded_once().len(), 2);
         assert!(gateway.problems().is_empty());
     }
 
