@@ -935,7 +935,7 @@ impl Shared {
                     .encode()
                 }),
             Request::Describe(m) if m.instance == live.instance => {
-                let mut description = views::describe(m.request_id, access, peer, id);
+                let mut description = views::describe(m.request_id, access, peer, live);
                 description.existence = peer.verified.entry(Default::default());
                 if let Some(merge) = description.exports.iter_mut().find(|e| e.name == "merge") {
                     merge.result = Some(super::admin::merge_result());
@@ -1228,6 +1228,7 @@ impl Shared {
                     );
                 }
                 let previous = live.position;
+                let membership_position = live.core.membership_position();
                 let mut result = match live.settle(peer, m, branch, &compiled, verb, presented) {
                     Ok(result) => result,
                     Err(error) => {
@@ -1297,6 +1298,14 @@ impl Shared {
                 {
                     engine.retire();
                 }
+                if committed
+                    && changed
+                    && matches!(verb, SpaceVerbId::Grant | SpaceVerbId::Redeem)
+                    && let Some(member) = live.core.inserted_member(membership_position)
+                {
+                    slot.update(|live| live.member_inserted(member.id, &self.policy))?;
+                }
+                let live = slot.live.as_mut().expect("live directory entry");
                 let event = EventOutcome {
                     client_event_id: m.client_event_id.clone(),
                     kind: result,
@@ -1553,7 +1562,7 @@ impl Live {
                         (Some(read), Publication::Space)
                             if read
                                 .current(self, &peer, demand.branch)
-                                .is_some_and(|p| p.plan.reads_viewer_role()) => {}
+                                .is_some_and(|p| p.plan.reads_membership()) => {}
                         (Some(_), Publication::Merge) => {}
                         (Some(read), _) => {
                             if read.current(self, &peer, demand.branch).is_some() {

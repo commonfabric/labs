@@ -104,8 +104,6 @@ async function exercise(
       "127.0.0.1:0",
       seed,
       true,
-      undefined,
-      "rust",
     );
     await withShell([
       "runtime/row-client/integration/source-shell.ts",

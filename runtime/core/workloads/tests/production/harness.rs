@@ -1,5 +1,8 @@
 use crate::support::{LIMIT, SPACE, Server, Wire, installed};
 use commonfabric_core_abi::Core;
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, collect_modules, compile_in_process,
+};
 use commonfabric_core_exec::{Datum, Reference, RowKey, Value, client::Event};
 use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::{identity::Id, plan::*};
@@ -79,23 +82,37 @@ impl Module {
         let source = root().join("base/pattern-language/survey").join(entry);
         let dir = tempfile::tempdir().unwrap();
         let lock_path = dir.path().join("instance.lock");
-        let path = dir.path().join("instance.plan");
-        assert!(
-            Command::new("deno")
-                .current_dir(root())
-                .args(["run", "-A", "base/pattern-compiler/src/cli/compile.ts"])
-                .arg(&source)
-                .arg("--out-plan")
-                .arg(&path)
-                .arg("--init-lock")
-                .arg(&lock_path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let lock: serde_json::Value =
-            serde_json::from_slice(&fs::read(lock_path).unwrap()).unwrap();
-        let plan = decode_executable(&fs::read(path).unwrap()).unwrap();
+        let base = source.parent().unwrap();
+        let entry_name = source.file_name().unwrap().to_str().unwrap();
+        let modules = collect_modules(entry_name, |name| {
+            let path = base.join(name);
+            if path.is_file() {
+                fs::read_to_string(path).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        let request = CompileRequest {
+            entry: entry_name.to_owned(),
+            modules,
+            lock: None,
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+            edits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(output),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("failed to compile {entry}");
+        };
+        let lock_json = output.updated_lock.to_json().unwrap();
+        fs::write(&lock_path, &lock_json).unwrap();
+        fs::write(dir.path().join("instance.plan"), &output.plan_bytes).unwrap();
+        let lock: serde_json::Value = serde_json::from_str(&lock_json).unwrap();
+        let plan = decode_executable(&output.plan_bytes).unwrap();
         let hash = executable_hash(&plan).unwrap();
         installed::create(dir.path(), SPACE, &signer(1), &plan);
         let store = Store::open(installed::path(dir.path(), SPACE)).unwrap();
@@ -124,23 +141,41 @@ impl Module {
     pub fn recompile(&mut self, from: &str, to: &str) {
         let source = fs::read_to_string(&self.source).unwrap();
         assert!(source.contains(from));
-        let edited = self.dir.path().join(self.source.file_name().unwrap());
-        fs::write(&edited, source.replace(from, to)).unwrap();
-        let path = self.dir.path().join("instance.plan");
-        assert!(
-            Command::new("deno")
-                .current_dir(root())
-                .args(["run", "-A", "base/pattern-compiler/src/cli/compile.ts"])
-                .arg(edited)
-                .arg("--lock")
-                .arg(self.dir.path().join("instance.lock"))
-                .arg("--out-plan")
-                .arg(&path)
-                .status()
-                .unwrap()
-                .success()
-        );
-        let plan = decode_executable(&fs::read(path).unwrap()).unwrap();
+        let base = self.source.parent().unwrap();
+        let entry_name = self.source.file_name().unwrap().to_str().unwrap();
+        let replaced = source.replace(from, to);
+        let modules = collect_modules(entry_name, |name| {
+            if name == entry_name {
+                return Ok(Some(replaced.clone()));
+            }
+            let path = base.join(name);
+            if path.is_file() {
+                fs::read_to_string(path).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .unwrap();
+        let previous =
+            PlanLock::parse(&fs::read_to_string(self.dir.path().join("instance.lock")).unwrap())
+                .unwrap();
+        let request = CompileRequest {
+            entry: entry_name.to_owned(),
+            modules,
+            lock: Some(previous),
+            lock_mode: LockMode::Check,
+            limits: Default::default(),
+            edits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(output),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("failed to recompile {}", self.source.display());
+        };
+        fs::write(self.dir.path().join("instance.plan"), &output.plan_bytes).unwrap();
+        let plan = decode_executable(&output.plan_bytes).unwrap();
         assert_eq!(plan.header.lineage, self.plan.header.lineage);
         self.plan = plan;
         let hash = executable_hash(&self.plan).unwrap();
@@ -148,8 +183,12 @@ impl Module {
         self.hash = hash;
     }
     pub fn output(&self, name: &str) -> u32 {
-        self.lock["exports"]["active"][format!("output:{}.{}", self.prefix, name)]
-            .as_u64()
+        self.lock["views"]["active"]
+            .get(format!("{}.{}", self.prefix, name))
+            .or_else(|| {
+                self.lock["exports"]["active"].get(format!("output:{}.{}", self.prefix, name))
+            })
+            .and_then(|v| v.as_u64())
             .unwrap() as u32
     }
     pub fn relation(&self, name: &str) -> u32 {
@@ -196,31 +235,139 @@ impl Module {
         store.park().unwrap();
         rows
     }
+    pub fn rows_by_id(&self, relation: u32) -> Vec<Row> {
+        let store = Store::open(self.database()).unwrap();
+        let rows = store
+            .reader()
+            .unwrap()
+            .read(|s| {
+                s.scan_relation(RelationKey {
+                    lineage: self.plan.header.lineage,
+                    relation: RelationId(relation),
+                })
+            })
+            .unwrap();
+        store.park().unwrap();
+        rows
+    }
+    pub fn profile_relation_and_principal_field(&self) -> Option<(u32, u32)> {
+        let per_space = self.relation("/PerSpace");
+        let f = self.field("/PerSpace", "profile");
+        let mut ty = self.plan.relations[&RelationId(per_space)].fields[&FieldId(f)]
+            .ty
+            .ty;
+        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+            ty = value;
+        }
+        let TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        } = self.plan.types[ty.0 as usize]
+        else {
+            return None;
+        };
+        let profile_rel = *self
+            .plan
+            .relations
+            .iter()
+            .find(|(_, rel)| rel.row_type == row_type)?
+            .0;
+        let principal_field =
+            self.lock["fields"][profile_rel.0.to_string()]["active"]["principal"].as_u64()? as u32;
+        Some((profile_rel.0, principal_field))
+    }
     fn bootstrap(&self) -> Bootstrap {
         let mut seed: Bootstrap = serde_json::from_value(if self.prefix.ends_with("Topics") {
+            let per_space = self.relation("/PerSpace");
             let f = self.field("/PerSpace", "profile");
-            serde_json::json!({"rows":[{
-                "relation": self.relation("/PerSpace"),
-                "subject": subject(1),
-                "fields": { (f.to_string()): {
-                    "1": { "context": "principal" },
-                    "0": { "context": "subject" }
-                }},
-                "attest": [f]
-            }]})
+            let mut ty = self.plan.relations[&RelationId(per_space)].fields[&FieldId(f)]
+                .ty
+                .ty;
+            if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+                ty = value;
+            }
+            if let TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } = self.plan.types[ty.0 as usize]
+            {
+                let profile_rel = *self
+                    .plan
+                    .relations
+                    .iter()
+                    .find(|(_, rel)| rel.row_type == row_type)
+                    .expect("missing topics profile relation")
+                    .0;
+                let fields = &self.lock["fields"][profile_rel.0.to_string()]["active"];
+                let principal_field = fields["principal"].as_u64().unwrap().to_string();
+                let name_field = fields
+                    .get("displayName")
+                    .or_else(|| fields.get("name"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap()
+                    .to_string();
+                serde_json::json!({"rows":[
+                    {
+                        "relation": per_space,
+                        "subject": subject(1),
+                        "fields": { (f.to_string()): { "row": profile_rel.0 } },
+                        "attest": [f]
+                    },
+                    {
+                        "relation": profile_rel.0,
+                        "subject": subject(1),
+                        "fields": {
+                            (principal_field): { "context": "principal" },
+                            (name_field): { "context": "subject" }
+                        }
+                    }
+                ]})
+            } else {
+                serde_json::json!({"rows":[{
+                    "relation": per_space,
+                    "subject": subject(1),
+                    "fields": { (f.to_string()): {
+                        "1": { "context": "principal" },
+                        "0": { "context": "subject" }
+                    }},
+                    "attest": [f]
+                }]})
+            }
         } else {
+            let per_user = self.relation("/PerUser");
+            let profile_field = self.field("/PerUser", "profile");
+            let mut ty = self.plan.relations[&RelationId(per_user)].fields[&FieldId(profile_field)]
+                .ty
+                .ty;
+            if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+                ty = value;
+            }
+            let TypeDef::Reference {
+                kind: RefKind::RowRef { row_type },
+            } = self.plan.types[ty.0 as usize]
+            else {
+                panic!("expected row reference for lunch-poll profile field");
+            };
+            let profile_rel = *self
+                .plan
+                .relations
+                .iter()
+                .find(|(_, rel)| rel.row_type == row_type)
+                .expect("missing profile relation")
+                .0;
+            let fields = &self.lock["fields"][profile_rel.0.to_string()]["active"];
+            let principal_field = fields["principal"].as_u64().unwrap().to_string();
+            let name_field = fields["name"].as_u64().unwrap().to_string();
             serde_json::json!({"rows":[
                 {
-                    "relation": 3474901655_u32,
-                    "fields": { "603295149": { "row": 540002363_u32 } },
-                    "attest": [603295149_u32]
+                    "relation": per_user,
+                    "fields": { (profile_field.to_string()): { "row": profile_rel.0 } },
+                    "attest": [profile_field]
                 },
                 {
-                    "relation": 540002363_u32,
+                    "relation": profile_rel.0,
                     "each_principal": true,
                     "fields": {
-                        "393587729": { "context": "principal" },
-                        "419965849": { "context": "subject" }
+                        (principal_field): { "context": "principal" },
+                        (name_field): { "context": "subject" }
                     }
                 }
             ]})
@@ -285,12 +432,35 @@ impl Module {
         Service {
             server: Server::start(root).await,
             instance: self.instance,
-            view: self
-                .plan
-                .views
-                .iter()
-                .find(|(_, v)| v.template.is_some())
-                .map(|(id, _)| id.0)
+            view: self.lock["views"]["active"]
+                .get(format!("{}.[UI]", self.prefix))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| {
+                    self.plan
+                        .interface
+                        .outputs
+                        .iter()
+                        .find(|(id, out)| {
+                            out.name.current.index_key() == b"[UI]"
+                                && self
+                                    .plan
+                                    .views
+                                    .get(id)
+                                    .is_some_and(|v| v.template.is_some())
+                        })
+                        .map(|(id, _)| id.0)
+                })
+                .or_else(|| {
+                    self.plan
+                        .views
+                        .iter()
+                        .find(|(_, v)| {
+                            v.template.is_some()
+                                && self.plan.queries[&v.query].parameters.is_empty()
+                        })
+                        .map(|(id, _)| id.0)
+                })
                 .unwrap_or_else(|| self.output("filedCount")),
         }
     }

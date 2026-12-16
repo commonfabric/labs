@@ -358,8 +358,10 @@ async fn t_space_6_revocation_ends_only_affected_demand_and_regrant_reuses_the_s
     )
     .await;
     let (batch, ended) = FrameMessage::decode_batch(&receive(&mut reader).await).unwrap();
-    assert_eq!(ended[0].sub_id, 3);
-    assert_eq!(batch.deltas[0].sub_id, 1);
+    assert!(ended.is_empty());
+    assert_eq!(batch.deltas.len(), 2);
+    assert!(batch.deltas.iter().any(|d| d.sub_id == 3));
+    assert!(batch.deltas.iter().any(|d| d.sub_id == 1));
     commit(
         &mut owner,
         target,
@@ -369,7 +371,8 @@ async fn t_space_6_revocation_ends_only_affected_demand_and_regrant_reuses_the_s
     .await;
     // A sender keeps the personal me view across the role change.
     let (batch, ended) = FrameMessage::decode_batch(&receive(&mut reader).await).unwrap();
-    assert!(ended.is_empty());
+    assert_eq!(ended.len(), 1);
+    assert_eq!(ended[0].sub_id, 3);
     assert_eq!(batch.deltas.len(), 1);
     assert_eq!(batch.deltas[0].sub_id, 1);
     server.stop().await;

@@ -62,8 +62,6 @@ try {
       undefined,
       file(`../demo/${app}.json`),
       args["cache-assets"],
-      undefined,
-      "rust",
     );
     instances.push({ slug, directory, fixture: true });
   }

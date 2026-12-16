@@ -81,10 +81,6 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       fromFileUrl(new URL("patterns/system/fabrifile/main.tsx", root)),
       dir,
       "127.0.0.1:0",
-      undefined,
-      false,
-      undefined,
-      "rust",
     );
     const { child, ids, signers } = await provision(
       resources,

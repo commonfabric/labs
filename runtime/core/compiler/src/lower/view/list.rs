@@ -475,8 +475,10 @@ impl<'a> Lower<'a, '_> {
                 !inputs.is_empty()
             }
             Expression::CallExpression(c) => {
-                let Ty::Method(_, method) = self.graph.operation(&f.file, c)? else {
-                    return Ok(None);
+                let method = match self.graph.operation(&f.file, c)? {
+                    Ty::Author(name) if name == "members" => return Ok(Some(true)),
+                    Ty::Method(_, method) => method,
+                    _ => return Ok(None),
                 };
                 let Some(m) = c.callee.as_member_expression() else {
                     return Ok(None);
@@ -1051,6 +1053,24 @@ impl<'a> Lower<'a, '_> {
                     }
                     _ => Err(Error::error(&file, "PLAN-61", "unsupported list stage")),
                 }
+            }
+            Ty::Author(name) if name == "members" => {
+                pipe.inputs.insert(ViewInput::Viewer);
+                pipe.trace
+                    .insert(self.influence(base, "members", c.span, None, true));
+                let reference = if let Some(e) = args.first() {
+                    let arg = self.list_argument(pipe, e)?;
+                    let QueryArgument::Parameter { id } = arg else {
+                        return Err(Error::error(&file, "LANG-129", "expected a reference"));
+                    };
+                    let ty = pipe.parameters.iter().find(|p| p.id == id).unwrap().ty;
+                    Some((arg, ty))
+                } else {
+                    None
+                };
+                let element = self.space_member_type();
+                let operator = self.member_scan(&file, element, reference)?;
+                Ok(pipe.add(element, operator))
             }
             Ty::Author(name) if name == "listWithSkip" => {
                 let edge = self.list_source(pipe, args[0], depth + 1)?;

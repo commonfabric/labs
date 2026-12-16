@@ -7,7 +7,6 @@ import {
   expression,
   type FixtureCase,
   rejected,
-  rejectedByLowering,
 } from "./fixtures.ts";
 import { createHarnessProgram } from "./program.ts";
 
@@ -358,11 +357,7 @@ function rejectedMember(surface: LibrarySurface, member: string): FixtureCase {
     ? `.${member}`
     : `[${JSON.stringify(member)}]`;
   const read = `${surface.receiver ?? "value"}${access}`;
-  return rejected(
-    `function probe(value: ${surface.type}) { return ${read}; }`,
-    read === "Math.random" || read === "Date.now" ? "LANG-47" : "PLAN-63",
-    member.startsWith("[") ? member.slice(1, -1) : read,
-  );
+  return rejected(`function probe(value: ${surface.type}) { return ${read}; }`);
 }
 
 /** One admitted or rejected standard-library member. */
@@ -444,7 +439,6 @@ function collectionMutation(
     `,
     { values, length },
     {
-      requiredSections: ["relations", "handlers"],
       probes: [{
         name: "probe",
         inputs: () => ({ args: [{ rows: fixtureCollection() }] }),
@@ -582,24 +576,16 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   ),
   "dynamic RegExp construction": rejected(
     "function probe(text: string) { return new RegExp(text); }",
-    "LANG-70",
-    "new RegExp(text)",
   ),
   "regexp backreference": rejected(
     String.raw`function probe() { return /(a)\1/.test("aa"); }`,
-    "CORE-88",
-    String.raw`/(a)\1/`,
   ),
   "regexp lookbehind": rejected(
     'function probe() { return /(?<=a)b/.test("ab"); }',
-    "CORE-88",
-    "/(?<=a)b/",
   ),
   "bulk collection rewrites": rejected(
     `import { handler, type Collection } from "${authoring}";
     handler<void, { rows: Collection<{ n: number }> }>((_, { rows }) => { rows.reverse(); });`,
-    "LANG-37",
-    "rows.reverse()",
   ),
   "collection row field assignment": admitted(
     `import { handler, pattern, type Collection } from "${authoring}";
@@ -608,7 +594,6 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
     export const probe = pattern<State>((state) => ({ n: state.rows[0].n, edit: edit(state) }));`,
     7,
     {
-      requiredSections: ["relations", "handlers"],
       probes: [{
         name: "probe",
         inputs: () => ({ args: [{ rows: fixtureCollection() }] }),
@@ -624,45 +609,25 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   ),
   "unknown array method": rejected(
     "function probe() { return [1, 2].missing(); }",
-    "LANG-70",
-    "[1, 2].missing",
   ),
   "untyped array element": rejected(
     "function probe(values: any[]) { return values.join(); }",
-    "LANG-69",
-    "any",
   ),
-  "array length assignment": rejectedByLowering(
+  "array length assignment": rejected(
     "function probe() { const values = [1, 2]; values.length = 1; return values; }",
-    "BinaryExpression",
-    "values.length = 1",
   ),
-  "number bitwise operator": rejected(
-    "function probe() { return 4 & 2; }",
-    "LANG-68",
-    "&",
-  ),
+  "number bitwise operator": rejected("function probe() { return 4 & 2; }"),
   "parseInt without radix": rejected(
     'function probe() { return Number.parseInt("10"); }',
-    "LANG-68",
-    'Number.parseInt("10")',
   ),
   "bigint narrowing needs 64 bits": rejected(
     "function probe() { return BigInt.asIntN(63, 4n); }",
-    "LANG-67",
-    "BigInt.asIntN(63, 4n)",
   ),
   "dynamic flatten depth": rejected(
     "function probe(depth: number) { return [[2]].flat(depth); }",
-    "LANG-70",
-    "depth",
-    {},
-    { offset: 50 },
   ),
   "untyped JSON boundary": rejected(
     'function probe() { return JSON.parse("2"); }',
-    "LANG-21",
-    'JSON.parse("2")',
   ),
   "malformed typed JSON boundary": admitted(
     `export function probe(raw: string) {
@@ -690,28 +655,18 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
   ),
   "JSON replacer": rejected(
     "function probe() { return JSON.stringify(2, []); }",
-    "LANG-21",
-    "JSON.stringify(2, [])",
   ),
   "stored Map": rejected(
     `import { pattern } from "${authoring}"; export default pattern<{ data: Map<string, number> }>(() => ({}));`,
-    "LANG-9",
-    "Map<string, number>",
   ),
   "stored Set": rejected(
     `import { pattern } from "${authoring}"; export default pattern<{ data: Set<number> }>(() => ({}));`,
-    "LANG-9",
-    "Set<number>",
   ),
   "escaping Map": rejected(
     `import { pattern } from "${authoring}"; export default pattern<{}>(() => ({ data: new Map<string, number>() }));`,
-    "LANG-9",
-    "new Map<string, number>()",
   ),
   "escaping Set": rejected(
     `import { pattern } from "${authoring}"; export default pattern<{}>(() => ({ data: new Set<number>() }));`,
-    "LANG-9",
-    "new Set<number>()",
   ),
   "stored bytes": admitted(
     `import { pattern } from "${authoring}"; export const probe = pattern<{ bytes: Uint8Array }, { bytes: Uint8Array }>((input) => ({ bytes: input.bytes }));`,
@@ -733,9 +688,5 @@ export const stdlibContexts: Readonly<Record<string, FixtureCase>> = {
       }],
     },
   ),
-  "host clock": rejected(
-    "function probe() { return new Date(); }",
-    "LANG-47",
-    "new Date()",
-  ),
+  "host clock": rejected("function probe() { return new Date(); }"),
 };

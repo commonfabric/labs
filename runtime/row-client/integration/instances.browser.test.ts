@@ -22,9 +22,6 @@ async function install(dir: string, name: string, entry: string) {
     join(dir, name),
     "127.0.0.1:0",
     fromFileUrl(new URL(`runtime/row-client/demo/${name}.json`, root)),
-    false,
-    undefined,
-    "rust",
   );
 }
 

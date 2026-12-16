@@ -179,8 +179,7 @@ counts a compiled plan has to match.
 - **Rules.** The analysis is written in the `compiler` crate from PLAN-76
   to PLAN-85. It calls `check_flows` of the `kernel` crate as one
   function and holds no rule about which label flows to which (PLAN-79,
-  PLAN-95). On T-PLAN-19's three handlers it gives the verdicts the
-  transition checker of [L.8](language-lane.md) gives.
+  PLAN-95).
 - **Tests.** T-PLAN-19 against the reference interpreter and the executor
   in both builds. T-PLAN-20, T-PLAN-21, and T-PLAN-22. T-LABEL-28. A plan
   compiled with the analysis off gives the same outcome for every event

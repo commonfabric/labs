@@ -115,7 +115,7 @@ async function composition(page: Page) {
   const editor = page.locator("cf-input input");
   const before = await page.evaluate(() => document.rowProbe.submissions);
   await editor.fill("initial");
-  await page.locator("output").getByText("initial", { exact: true }).waitFor();
+  await page.locator(".draft").getByText("initial", { exact: true }).waitFor();
   expect(await page.evaluate(() => document.rowProbe.submissions)).toBe(
     before + 1,
   );
@@ -150,7 +150,7 @@ async function composition(page: Page) {
       submits,
       composing,
       input.value,
-      document.querySelector("output")!.textContent,
+      document.querySelector(".draft")!.textContent,
     ];
   });
   expect(values).toEqual([before + 1, "日本", "", ""]);
@@ -166,7 +166,7 @@ async function composition(page: Page) {
     input.dispatchEvent(new CompositionEvent("compositionend", options));
     return [
       document.rowProbe.submissions - count,
-      document.querySelector("output")!.textContent,
+      document.querySelector(".draft")!.textContent,
     ];
   });
   expect(completed).toEqual([1, "京都"]);
@@ -192,11 +192,11 @@ async function isolation(
   const draft = crypto.randomUUID();
   const input = a.page.locator("cf-input input");
   await input.fill(note);
-  await a.page.locator("output").getByText(note, { exact: true }).waitFor();
+  await a.page.locator(".draft").getByText(note, { exact: true }).waitFor();
   await input.press("Enter");
   await a.page.locator("p").getByText(note, { exact: true }).waitFor();
   await input.fill(draft);
-  await a.page.locator("output").getByText(draft, { exact: true }).waitFor();
+  await a.page.locator(".draft").getByText(draft, { exact: true }).waitFor();
   // A subsequent shared update closes the observation interval on the live peer.
   await a.page.getByText("Increment", { exact: true }).click();
   await b.page.locator("strong").getByText("3", { exact: true }).waitFor();
@@ -206,7 +206,7 @@ async function isolation(
   expect(same.received.some((frame) => contains(frame, note))).toBe(true);
   for (const session of [same, b, other]) {
     expect(session.textFrames.join("")).not.toContain(draft);
-    expect(await session.page.locator("output").textContent()).toBe("");
+    expect(await session.page.locator(".draft").textContent()).toBe("");
     expect(await session.page.locator("cf-input input").inputValue()).toBe("");
     expect(session.received.some((frame) => contains(frame, draft))).toBe(
       false,

@@ -29,6 +29,7 @@ use crate::{Datum, Refusal, Value, World};
 /// Facts supplied by the authenticated host for one execution or delivery.
 #[derive(Clone)]
 pub struct Session {
+    pub(crate) members: Option<crate::runtime::MemberSnapshot>,
     pub(crate) viewer_role: Option<commonfabric_core_store::schema::Role>,
     principal: Datum,
     session_key: Text,
@@ -54,6 +55,7 @@ impl Session {
         time: i64,
     ) -> Self {
         Self {
+            members: None,
             viewer_role: None,
             session_key: principal.clone(),
             principal: Datum::new(Value::Principal(principal), principal_label),
@@ -72,6 +74,21 @@ impl Session {
     /// RULING-PENDING(IDENT-4) A delegated session authenticates a separate signing key.
     pub fn bind_session_key(&mut self, key: Text) {
         self.session_key = key;
+    }
+
+    pub(crate) fn with_members(
+        mut self,
+        entries: &[crate::runtime::SpaceMember],
+        label: TimedLabel,
+    ) -> Self {
+        if !entries.is_empty()
+            && self
+                .viewer_role
+                .is_some_and(|role| role >= commonfabric_core_store::schema::Role::Reader)
+        {
+            self.members = Some(crate::runtime::MemberSnapshot::new(entries, label));
+        }
+        self
     }
 
     pub(crate) fn with_role(mut self, role: Option<commonfabric_core_store::schema::Role>) -> Self {

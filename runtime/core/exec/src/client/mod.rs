@@ -35,6 +35,8 @@ pub use image::{
 /// Authenticated evidence for a subscription, refreshed with its delivered rows.
 #[derive(Default, Clone, Eq, PartialEq)]
 pub struct BrowserPolicy {
+    /// SPACE-21 rows, supplied only to a reader of a plan that consumes them.
+    pub space_members: Vec<crate::runtime::SpaceMember>,
     /// Authenticated effective role for this viewer and space.
     pub viewer_role: Option<commonfabric_core_store::schema::Role>,
     /// Owning space authenticated by the host when resolving module policies.
@@ -2012,7 +2014,10 @@ impl BrowserPolicy {
                 browser.id.clone(),
                 now.try_into().map_err(|_| Refusal::InvalidInput)?,
             )
-            .with_role(self.viewer_role),
+            .with_role(self.viewer_role)
+            // D38 uses the ambient space boundary for local data. Foreign
+            // projections carry an explicit source reader clause instead.
+            .with_members(&self.space_members, labels.public()),
             display,
         ))
     }

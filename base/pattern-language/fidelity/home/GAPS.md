@@ -4,7 +4,7 @@
 
 | Surface                    | Verdict          | Evidence                                                                                                                                                                                                                                                |
 | -------------------------- | ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Native plans               | Pass             | Home, InboxNotice, NoteCard, SpaceDetails and TaskCard verify. The stock shell installs all five with `--compiler=rust`.                                                                                                                                |
+| Native plans               | Pass             | Home, InboxNotice, NoteCard, SpaceDetails and TaskCard verify. The stock shell installs all five.                                                                                                                                                       |
 | Open `InstanceRef<Piece>`  | Partial          | Three probe plans verify and Preview resolves Note's dynamic view. Native first delivery fails. Home uses the linked NoteCard and TaskCard previews.                                                                                                    |
 | Bound UI actions           | Pass             | Six service verbs remain public. The verifier checks that `toggleTask` and `createPiece` are bound and absent from the verb table. A second owner session sees task completion, reopening and note creation live.                                       |
 | Owner and visitor          | Pass             | HTTP 200 in five sessions for two signers. The visitor sees only “Home unavailable” during edits and on return.                                                                                                                                         |
@@ -76,7 +76,7 @@ work="$PWD/$chat/.work"
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work" PATH="$work/bin:$PATH"
 bash "$h/test/verify.sh"
 deno run -A --frozen runtime/row-client/scripts/build-browser.ts \
-  "$PWD/$h/main.tsx" "$work/home" --compiler=rust \
+  "$PWD/$h/main.tsx" "$work/home" \
   --bootstrap "$PWD/$h/test/fixture.json"
 deno run -A --frozen "$h/test/browser.ts" "$work/home"
 ```
@@ -87,7 +87,7 @@ directory after testing.
 
 ```sh
 deno run -A --frozen runtime/row-client/scripts/build-browser.ts \
-  "$PWD/$h/test/open.tsx" "$work/open" --compiler=rust
+  "$PWD/$h/test/open.tsx" "$work/open"
 deno run -A --frozen "$h/test/delivery.ts" "$work/open" \
   "$CARGO_TARGET_DIR/debug/commonfabric-row-server"
 ```

@@ -487,10 +487,13 @@ name = "commonfabric-core-workloads"
 version = "0.0.0"
 dependencies = [
  "commonfabric-core-abi",
+ "commonfabric-core-client",
+ "commonfabric-core-compiler",
  "commonfabric-core-exec",
  "commonfabric-core-identity",
  "commonfabric-core-ir",
  "commonfabric-core-kernel",
+ "commonfabric-core-protocol",
  "commonfabric-core-reference",
  "commonfabric-core-server",
  "commonfabric-core-store",
@@ -763,6 +766,28 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+]
+
+[[package]]
+name = "harness-model"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "getrandom 0.4.4",
+ "harness-kit",
+ "harness-loop",
+ "harness-records",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

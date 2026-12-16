@@ -9,24 +9,21 @@ serves the output. Keep the database, descriptor and lock outside the public
 subdirectory.
 
 ```sh
-deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --compiler=rust --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
-deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --compiler=rust --bootstrap runtime/row-client/demo/topics.json --cache-assets
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/lunch-poll/main.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/lunch-poll.json --cache-assets
+deno run -A runtime/row-client/scripts/build-browser.ts base/pattern-language/survey/topics/ui.tsx "$(mktemp -d)" --bootstrap runtime/row-client/demo/topics.json --cache-assets
 deno test -A runtime/row-client/integration/rust-compiled.browser.test.ts
-deno run -A runtime/row-client/scripts/two-browser.ts --compiler=rust
-deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify
-deno run -A runtime/row-client/scripts/home-browser.ts --verify
+deno run -A runtime/row-client/scripts/two-browser.ts
+deno run -A runtime/row-client/scripts/check-flows.ts
 ```
 
-Use `--compiler=rust` in `build-browser.ts` or `two-browser.ts` for a native
-build without a TypeScript compiler dependency. Cargo needs the locked crates in
-its offline cache. The native `commonfabric-compiler --compile` CLI collects
+The browser scripts compile every entry with Rust. Cargo needs the locked crates
+in its offline cache. The native `commonfabric-compiler --compile` CLI collects
 imports inside the entry directory. The builder installs each executable against
 its manifest hash and verified imports in dependency order. The root files are
 `instance.plan`, `instance.debug` and `instance.lock`. Linked plans and debug
 attachments live under `plans/`, named by executable hash. The shell uses the
 root's explicit `[UI]` view from the lock, recorded in `manifest.json` alongside
-the import edges and per-plan bindings. The default `--compiler=ts` uses the
-TypeScript compiler.
+the import edges and per-plan bindings.
 
 The Rust browser suite checks both the static build graph and the modules
 executed by the builder for TypeScript compiler dependencies. It checks the
@@ -45,8 +42,7 @@ Computed controls and durable actions still go to the server. Overriding
 boot paths bind those fields to the subscribed instance.
 
 The native server descriptor lists the root and its code imports in `plans`.
-They share one lineage. The TypeScript build lists separately installed
-libraries in `libraries`. Pass `--bootstrap FILE` to supply a JSON object like
+They share one lineage. Pass `--bootstrap FILE` to supply a JSON object like
 [`demo/lunch-poll.json`](demo/lunch-poll.json). Use `{"rows":[]}` for plan
 defaults.
 
@@ -78,35 +74,24 @@ reload. The remaining transfer depends on the size of the filled view.
 command to start the server. You can also add or remove the flag on the command
 without rebuilding.
 
-The FabriChat and Home launchers compile the source module and start a loopback
-server. The fixture loader resolves signer indices and loads ordered rows and
-tagged values against the compiled schema. With `--verify`, Chrome checks two
-viewers, including message windows, quotes and thread children in FabriChat, and
-owner tabs, the overview child and visitor redaction in Home. Add `--extended`
-to also exercise the private conversation editor or favorite removal. These
-checks fail if the server refuses the corresponding projection or write.
+## Checking survey and system plans
 
-### Verifying an out-of-window quote
+`check-flows.ts` reports the flow count and executable hash for each plan in
+Lunch Poll, Topics, FabriChat and Home. Pass one or more names (`lunch-poll`,
+`topics`, `fabrichat`, `home`) to limit the check. It uses the survey sources
+for Lunch Poll and Topics and the system patterns for FabriChat and Home.
 
-Run the focused Chrome check in either asset mode.
-
-```sh
-deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify --quote-first
-deno run -A runtime/row-client/scripts/fabrichat-browser.ts --verify --quote-first --cache-assets
-```
-
-This check clicks **Show quote** before **Show earlier messages** and verifies
-that the quote renders and closes cleanly while both viewers still show only 30
-articles, backed by bounded, clearance-checked transitive application support
-projection in `runtime/core/exec/src/client/views.rs`.
+The `fabrichat-browser.ts` and `home-browser.ts` launchers exercise the original
+surveys. Native compilation stops before loading their fixtures. FabriChat uses
+an unsupported intersection and Home needs distinct literal tags on its record
+variants. To check the linked plans of the native variants, run the cold browser
+suite in `runtime/row-client/integration/screen.browser.test.ts`.
 
 ## Mixed List and Mixed Board
 
-These launchers select the named consumer from a survey module that also exports
-providers. Both currently stop at compilation, before fixture loading or Chrome
-startup. Mixed List reports `LANG-27` for the `StoredTitle` and
-`PolicyCertified` atoms. Mixed Board reports `PLAN-61` for the reference target
-of `Writable<Status>`.
+Both survey modules export a consumer and providers. The native compiler rejects
+the `object` type in each module before fixture loading or Chrome startup. Use a
+record type or `JSX.Element` for these declarations.
 
 ```sh
 deno run -A runtime/row-client/scripts/mixed-list-browser.ts --cache-assets
@@ -137,24 +122,19 @@ shares the three immutable URLs with `--cache-assets`. Each live socket uses a
 one-use cookie scoped to `/<space>/<slug>/live/<session>`.
 
 Run from the repository root. Set `snapshot` to a public board export containing
-at least 4,222 consecutively numbered topics. Use `--compiler=rust` for this
-board size. The default TypeScript build can exceed the native projection limit
-when opening the first view. To start with an empty board, replace the import
-command with
-`deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/topics/ui.tsx "$d/topics" --compiler=rust --bootstrap "$r/demo/topics.json"`.
+at least 4,222 consecutively numbered topics. To start with an empty board,
+replace the import command with
+`deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/topics/ui.tsx "$d/topics" --bootstrap "$r/demo/topics.json"`.
 
 ```sh
 r=runtime/row-client
 d=$(mktemp -d)
 snapshot="$HOME/cf-snapshots/topics-board-snapshot.json"
-deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/lunch-poll/main.tsx "$d/lunch" --compiler=rust --bootstrap "$r/demo/lunch-poll.json"
-deno run -A "$r/scripts/import-topics-snapshot.ts" --compiler=rust --snapshot "$snapshot" --limit 4222 --out "$d/topics"
-deno run -A "$r/scripts/fabrichat-browser.ts" --out "$d/chat"
-deno run -A "$r/scripts/home-browser.ts" --out "$d/home"
+deno run -A "$r/scripts/build-browser.ts" base/pattern-language/survey/lunch-poll/main.tsx "$d/lunch" --bootstrap "$r/demo/lunch-poll.json"
+deno run -A "$r/scripts/import-topics-snapshot.ts" --snapshot "$snapshot" --limit 4222 --out "$d/topics"
 deno run -A "$r/scripts/space-demo.ts" --space demo --port 8096 --cache-assets \
   --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8096 \
-  --fixture chat --fixture home \
-  lunch="$d/lunch" topics="$d/topics" chat="$d/chat" home="$d/home"
+  lunch="$d/lunch" topics="$d/topics"
 ```
 
 Open `http://127.0.0.1:8096/` or configure one trusted tailnet route in another
@@ -196,37 +176,7 @@ manifest owns `listen` and optional `dev_origins`. The shell accepts the same
 Run `deno test -A runtime/row-client/integration/instances.browser.test.ts` to
 check direct native editing and two simultaneous routes in one Chrome profile.
 
-## Live FabriChat and Home demos
-
-Run each launcher from the repository root in its own terminal. The examples use
-`bernis-macbook-pro.saga-castor.ts.net`. Substitute your machine's full tailnet
-name when running elsewhere.
-
-```sh
-deno run -A runtime/row-client/scripts/fabrichat-browser.ts --serve --port 8092 --cache-assets \
-  --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8092
-deno run -A runtime/row-client/scripts/home-browser.ts --serve --port 8093 --cache-assets \
-  --dev-origin https://bernis-macbook-pro.saga-castor.ts.net:8093
-```
-
-Open `http://127.0.0.1:8092/` for the Garden club conversation or
-`http://127.0.0.1:8093/` for the Home owner's overview, spaces and favorites.
-Append `?viewer=1` for a second participant or the Home visitor. Each launcher
-keeps its seeded database and signers alive until you stop it with Ctrl+C.
-Restarting creates a fresh fixture. Both launchers also accept `--cache-assets`
-with `--verify`.
-
-Restrict the proxy to trusted tailnet users. Anyone who can reach a demo can
-select either development signer. To enable HTTPS, run these commands in another
-terminal and open the HTTPS URLs given to `--dev-origin`.
-
-```sh
-tailscale serve --bg --https=8092 http://127.0.0.1:8092
-tailscale serve --bg --https=8093 http://127.0.0.1:8093
-```
-
-The background proxies outlive the launchers. Remove these routes with
-`tailscale serve --https=8092 off` and `tailscale serve --https=8093 off`.
+## Development origins
 
 The shell binds only to `127.0.0.1`. Each `--dev-origin ORIGIN` adds to the
 optional `dev_origins` array in `server.json`. Supply an exact HTTP or HTTPS
@@ -420,7 +370,7 @@ display renders headings, emphasis, code, lists, quotes and HTTP(S) links
 through DOM constructors. Raw HTML remains text. The display wrappers
 `cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar` and
 `cf-profile-badge` provide default styling and slots. The renderer's vocabulary
-is independent of the elements accepted by each compiler.
+is independent of the elements accepted by the native compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
 to a text or checked attribute destination. Only the core ABI or boundary

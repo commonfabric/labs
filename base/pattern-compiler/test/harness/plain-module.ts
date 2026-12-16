@@ -6,9 +6,9 @@ import * as language from "@commonfabric/pattern-language";
 import { createEmbedForTestingOnly } from "@commonfabric/pattern-language/for-testing-only";
 import type { PlainEvalIntegrityGuard } from "@commonfabric/pattern-language/plain-eval";
 
-import { resolveValue, symbolAt, Symbols } from "../../src/check/symbols.ts";
 import { evaluatePlain, evaluatePlainSource } from "../../src/mod.ts";
 import { decodeBoundary, jsonBoundaryType } from "./json-boundary.ts";
+import { callTarget, integrityGuardSymbol } from "./symbols.ts";
 
 type Exports = Readonly<Record<string, unknown>>;
 type FixtureRecord = Record<PropertyKey, unknown>;
@@ -80,12 +80,16 @@ const jsxRuntime = { jsx, jsxs: jsx, Fragment: fragment };
  * Prepares typed boundaries while the authored type information is available.
  * TypeScript's module emitter preserves the imported bindings for later reads.
  */
-function prepareModule(file: ts.SourceFile, symbols: Symbols): {
+function prepareModule(
+  file: ts.SourceFile,
+  program: ts.Program,
+  integrityGuard: ts.Symbol | undefined,
+): {
   readonly source: string;
   readonly bindings: Exports;
 } {
   const decoders: ((value: string) => unknown)[] = [];
-  const { checker } = symbols;
+  const checker = program.getTypeChecker();
   const transform: ts.TransformerFactory<ts.SourceFile> = (context) => {
     const { factory } = context;
     const helpers = factory.createUniqueName("__fixtureOracle");
@@ -96,7 +100,8 @@ function prepareModule(file: ts.SourceFile, symbols: Symbols): {
       if (!ts.isCallExpression(node) || !ts.isCallExpression(visited)) {
         return visited;
       }
-      const boundary = jsonBoundaryType(node, symbols);
+      const target = callTarget(checker, node);
+      const boundary = jsonBoundaryType(node, program, target);
       if (boundary) {
         const index = decoders.length;
         decoders.push((value) =>
@@ -109,10 +114,7 @@ function prepareModule(file: ts.SourceFile, symbols: Symbols): {
         );
       }
       if (
-        symbols.isNamed(
-          symbolAt(checker, resolveValue(checker, node.expression)),
-          "hasIntegrity",
-        )
+        target && target === integrityGuard
       ) {
         // The plain evaluator captures a field's origin at calls to the guard.
         needsGuard = true;
@@ -197,14 +199,14 @@ function loadModules(
       ),
   };
   const evaluated = new Map<string, Record<string, unknown>>();
-  const symbols = new Symbols(program);
-  const { checker } = symbols;
+  const guardSymbol = integrityGuardSymbol(program);
+  const checker = program.getTypeChecker();
   const load = (file: ts.SourceFile): Exports => {
     const previous = evaluated.get(file.fileName);
     if (previous) return previous;
     const exports: Record<string, unknown> = {};
     evaluated.set(file.fileName, exports);
-    const prepared = prepareModule(file, symbols);
+    const prepared = prepareModule(file, program, guardSymbol);
     const require = (specifier: string): Exports => {
       if (specifier === "fixture:oracle") return prepared.bindings;
       if (specifier === "@commonfabric/pattern-language") {

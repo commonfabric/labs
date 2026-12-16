@@ -476,22 +476,45 @@ impl<'a> Checker<'a, '_> {
                 self.expr(x, None)?;
                 T::Bool
             }
-            ("myRole", [], [] | [_]) => {
+            ("onInsert", [], [rows, handler]) => {
+                let source = self.expr(rows, None)?;
+                let T::Verb(event) = self.expr(handler, None)? else {
+                    return Err(self.error(s, "bind the member handler to state"));
+                };
+                let Some(row) = source.item() else {
+                    return Err(self.error(s, "expected members()"));
+                };
+                self.require(&row, &event, s)?;
+                self.require(&event, &row, s)?;
+                T::Void
+            }
+            ("myRole" | "members", [], [] | [_]) => {
                 if let [reference] = args
                     && !matches!(
                         self.expr(reference, None)?,
                         T::Instance(_) | T::Ref(_) | T::Row(..)
                     )
                 {
-                    return Err(self.error(s, "myRole expects a row or instance reference"));
+                    return Err(self.error(s, &format!("{n} expects a row or instance reference")));
                 }
-                self.union(
+                let role = self.union(
                     ["sender", "reader", "writer", "owner"]
                         .into_iter()
                         .map(|r| T::Literal(r.into()))
                         .collect(),
                     s,
-                )?
+                )?;
+                if n == "myRole" {
+                    role
+                } else {
+                    let mut row = T::record([("role", role), ("subject", T::Principal.optional())]);
+                    if let T::Record(fields) = &mut row {
+                        for field in Rc::make_mut(fields).values_mut() {
+                            field.readonly = true;
+                        }
+                    }
+                    T::Array(row.into(), Mode::Readonly)
+                }
             }
             ("principalOf", [], [value, kind]) => {
                 self.expr(value, None)?;

@@ -1466,9 +1466,9 @@ implementation plan sets out.
 - **LANG-78.** Each rewritten pattern passes the tests of the pattern it
   replaces, including the tests of who may act and who may see
   ([Lifecycle and migration](13-lifecycle-and-migration.md)).
-- **LANG-79.** The transition checker (PLAN-86) is run over every existing
-  pattern, and the result says, per module, what a rewrite has to change
-  ([Compiler and plan](03-compiler-and-plan.md#the-census)).
+- **LANG-79.** For each existing pattern, inventory the changes a rewrite
+  requires per module. Count compiled rewrites in the
+  [language census](03-compiler-and-plan.md#the-census).
 
 ## Failure modes this design rules out
 

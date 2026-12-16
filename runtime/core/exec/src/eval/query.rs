@@ -527,6 +527,38 @@ impl Read<'_, '_> {
                     },
                 ))
             }
+            op if self.evaluator.plan().member_scan(op).is_some() => {
+                let args = self.evaluator.plan().member_scan(op).unwrap();
+                let target = args
+                    .first()
+                    .map(|arg| self.argument(arg, params))
+                    .transpose()?;
+                if let Some(value) = &target {
+                    self.value(value)?;
+                }
+                let list = self
+                    .evaluator
+                    .world
+                    .space_members(
+                        self.evaluator.session,
+                        target.as_ref().map(|d| d.value.as_ref()),
+                    )
+                    .map_err(|_| Refusal::Refused)?;
+                self.observe(&list.label)?;
+                self.charge(list.rows.len())?;
+                let mut rows = vec![];
+                for (i, (id, row)) in list.rows.iter().enumerate() {
+                    self.push_row(
+                        &mut rows,
+                        OutputRow {
+                            id: *id,
+                            record: row.clone(),
+                            order: ordinal(i),
+                        },
+                    )?;
+                }
+                Ok(rows)
+            }
             Operator::Scan { relation } => self.scan(
                 *relation,
                 matches!(

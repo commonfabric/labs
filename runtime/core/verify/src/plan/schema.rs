@@ -53,6 +53,7 @@ pub(super) fn contract(plan: &ExecutablePlan, id: InterfaceId) -> Check<&Minimum
 pub(super) struct Schema<'a> {
     pub budget: &'a Budget,
     pub callers: Vec<Vec<FunctionId>>,
+    pub member_reads: Vec<bool>,
     pub role_reads: Vec<bool>,
     pub role_query: Cell<bool>,
     pub runtime_reads: Vec<Cell<bool>>,
@@ -69,6 +70,27 @@ pub(super) struct Schema<'a> {
 }
 
 impl<'a> Schema<'a> {
+    pub(super) fn member_record(&self, id: TypeId) -> Check {
+        let (role, subject) = match self.ty(id)? {
+            TypeDef::Record { fields } if fields.len() == 2 => (fields.get(&0), fields.get(&1)),
+            TypeDef::Row { fields } if fields.len() == 2 => {
+                (fields.get(&FieldId(0)), fields.get(&FieldId(1)))
+            }
+            _ => return Err(InvalidBinding),
+        };
+        let role = role.ok_or(InvalidBinding)?;
+        let subject = subject.ok_or(InvalidBinding)?;
+        require(
+            !role.optional
+                && subject.optional
+                && role.requires_integrity.is_none()
+                && subject.requires_integrity.is_none()
+                && *self.ty(role.ty)? == viewer_role_type()
+                && matches!(self.ty(subject.ty)?, TypeDef::Principal),
+            InvalidBinding,
+        )
+    }
+
     pub fn new(
         plan: &'a ExecutablePlan,
         imports: &[&'a InstalledPlan],
@@ -91,6 +113,7 @@ impl<'a> Schema<'a> {
         let mut schema = Self {
             budget,
             callers: vec![Vec::new(); plan.functions.len()],
+            member_reads: vec![false; plan.functions.len()],
             role_reads: vec![false; plan.functions.len()],
             role_query: Cell::new(false),
             runtime_reads: vec![Cell::new(false); plan.functions.len()],
