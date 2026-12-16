@@ -263,3 +263,43 @@ the last tenth ran at 196: it misses 400 and slows as the store grows. No run
 compares it under the same load with and without the index, so the index's cost
 to a write is not known. The server held 323 MB at 40,000 messages with one
 subscriber, over the 200 MB target.
+
+### At `f4e7dc26d6`, an append does not load the collection
+
+[Header-only rows](figures/f4e7dc26d6-headers.jsonl) to 40,000 messages in calls
+of 40 rows, and [to 100,000](figures/f4e7dc26d6-headers-1000-row-calls.jsonl) in
+calls of 1,000. The runs before it,
+[in calls of 40](figures/c28242f7a4-headers.jsonl) and
+[of 1,000](figures/c28242f7a4-headers-1000-row-calls.jsonl), are on
+`c28242f7a4`, which merged the bulk-write, memory, and text-value packages. The
+one-minute load average was 23 to 69 in the earlier runs and 36 to 110 in the
+later ones, so a time here is an upper bound at best.
+
+| Bulk write, rows per second           | First tenth | Last tenth | All  |
+| ------------------------------------- | ----------- | ---------- | ---- |
+| Calls of 40, 10,000 to 40,000, before | 265         | 85         | 146  |
+| Calls of 40, 10,000 to 40,000         | 560         | 576        | 392  |
+| Calls of 1,000, to 10,000, before     | 1488        | 1354       | 1394 |
+| Calls of 1,000, to 10,000             | 1896        | 1783       | 1763 |
+| Calls of 1,000, 10,000 to 100,000     | 889         | 768        | 491  |
+
+The rate no longer falls as the store grows. In both longer runs the middle was
+slower than either end, for a reason not yet known. The rows have no bodies, so
+the target of 400 messages with 3 MB of text each second is not measured.
+
+Server medians at 100,000 messages, from 10 samples: one number 1.3 ms, the 50
+newest messages 4.4, one durable event that writes an unrelated value 10.9, the
+first read after a restart 9.7 for one number and 16.2 for the window. The
+window, the event, and the first read of the window miss their targets of 0.1,
+1.5, and 15.
+
+The server held 328 MB at 40,000 messages and 697 MB at 100,000, where the
+target is 200. These are taken after reads that load every message before they
+are refused. The newest row for each key, the search, and the writes by key are
+refused from 10,000 messages, and the rows with one key from 40,000. The
+freshness figure has no result, because its subscriber receives no first
+delivery.
+
+One text value of 1 MiB is accepted at every size. Its read back is refused with
+`value-bytes` at 40,000 messages. The first append after a wake, or after
+another change to the relation, passes over the table once.
