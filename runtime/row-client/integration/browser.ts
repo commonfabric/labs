@@ -56,14 +56,19 @@ export async function webkit(run: (page: Page) => Promise<void>) {
 
 /**
  * Whether Playwright has finished installing a browser whose directory
- * starts with `name`, in its default cache or in `PLAYWRIGHT_BROWSERS_PATH`.
+ * starts with `name`, in its platform's cache or in
+ * `PLAYWRIGHT_BROWSERS_PATH`.
  */
 export function playwrightInstalled(name: string) {
+  // Playwright's own choice of cache for each platform.
   const home = Deno.env.get("HOME") ?? "";
   const cache = Deno.env.get("PLAYWRIGHT_BROWSERS_PATH") ??
     (Deno.build.os === "darwin"
       ? home + "/Library/Caches/ms-playwright"
-      : home + "/.cache/ms-playwright");
+      : Deno.build.os === "windows"
+      ? (Deno.env.get("LOCALAPPDATA") ?? "") + "/ms-playwright"
+      : (Deno.env.get("XDG_CACHE_HOME") ?? home + "/.cache") +
+        "/ms-playwright");
   try {
     return [...Deno.readDirSync(cache)].some((entry) =>
       entry.isDirectory && entry.name.startsWith(name + "-") &&
