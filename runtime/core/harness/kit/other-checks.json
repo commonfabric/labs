@@ -279,21 +279,9 @@
     "package": "H.7"
   },
   {
-    "id": "AH-DIAG-1",
-    "part": "The mediator boundary.",
-    "check": "T-RUN-13 checks that the public failure omits the mediator's detail (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
-    "package": "H.7"
-  },
-  {
     "id": "RUN-9",
     "part": "The event of a tool described again.",
     "check": "T-RUN-9 checks the replacement schema and subsequent call after a plan change (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
-    "package": "H.7"
-  },
-  {
-    "id": "RUN-23",
-    "part": "A failure of the server mediator during a run.",
-    "check": "T-RUN-13 checks the mediator boundary and authority class at reconnect (harness-binary, tests/fabric/peer.rs and tests/fabric.rs).",
     "package": "H.7"
   },
   {
