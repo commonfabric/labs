@@ -203,6 +203,11 @@ struct State {
     /// Whether the harness's process has ended and the kit has not said yet
     /// what its store holds. A request waits for that.
     undecided: bool,
+    /// How many requests wait for that.
+    arriving: usize,
+    /// Whether a process of the harness has ended. One of its requests may
+    /// be read from the connection it left afterwards.
+    ended: bool,
     /// The last request of a process that ended, by its place in
     /// `recorded`, where the harness's store holds no attempt for it, so
     /// that the harness may send it again.
@@ -425,11 +430,21 @@ impl Handler for Shared {
             }
         };
 
+        state.arriving += 1;
         let (held, waited) = self
             .changed
             .wait_timeout_while(state, DECISION_LIMIT, |state| state.undecided)
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state = held;
+        state.arriving -= 1;
+        if state.ended && peer.closed() {
+            // A process that has ended sent it. It is at no step, and the
+            // harness sends it again.
+            state.repeated.insert(index);
+            state.recorded[index].dropped = Some(clock::now());
+            self.changed.notify_all();
+            return Reply::Drop;
+        }
         if waited.timed_out() {
             return refuse(
                 state,
@@ -632,7 +647,7 @@ impl Gateway {
             .shared
             .changed
             .wait_timeout_while(state, limit, |state| {
-                state.recorded.len() - state.repeated.len() < count
+                state.recorded.len() - state.repeated.len() - state.arriving < count
             })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         !waited.timed_out()
@@ -698,6 +713,7 @@ impl Gateway {
         let held = state.waiting.clone();
         state.abandoned.extend(held);
         state.undecided = true;
+        state.ended = true;
         self.shared.changed.notify_all();
     }
 

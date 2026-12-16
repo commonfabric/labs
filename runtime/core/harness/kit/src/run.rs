@@ -56,8 +56,8 @@ pub struct Ran {
     /// Each thing that did not hold.
     pub failures: Vec<String>,
     /// Those of [`Self::failures`] that are an expectation of the scenario
-    /// the run did not meet. The rest hold of every run, whatever its
-    /// scenario expects.
+    /// the run did not meet, or a request its script has no step for. The
+    /// rest hold of every run, whatever its scenario expects.
     pub unmet: Vec<String>,
     /// Each identifier the harness minted for the run, in every process of
     /// the session.
@@ -311,8 +311,25 @@ impl Acting<'_> {
     /// Sends prompt parts. A harness that ended its process in the request
     /// has taken the parts when its store holds their event, and is sent
     /// them again when it does not.
-    fn prompt(&mut self, parts: &[Part], message: bool) -> Result<Accepted, DriverError> {
-        if message {
+    ///
+    /// Parts that are refused store the decision that refused them, where
+    /// `refused` says that the scenario expects it.
+    fn prompt(
+        &mut self,
+        parts: &[Part],
+        message: bool,
+        refused: bool,
+    ) -> Result<Accepted, DriverError> {
+        if refused {
+            let made = Accepted::Refused {
+                class: "refused".into(),
+                message: "The store holds the decision.".into(),
+            };
+            self.stored_once("decision", made, |session| match message {
+                true => session.message(parts),
+                false => session.start_turn(parts),
+            })
+        } else if message {
             self.stored_once("turn-message", Accepted::Accepted, |session| {
                 session.message(parts)
             })
@@ -386,7 +403,7 @@ fn prompt(
     message: bool,
     failures: &mut Vec<String>,
 ) -> Result<bool, DriverError> {
-    let accepted = session.prompt(&prompt.parts, message)?;
+    let accepted = session.prompt(&prompt.parts, message, prompt.refused)?;
     match (&accepted, prompt.refused) {
         (Accepted::Accepted, true) => {
             failures
@@ -433,6 +450,32 @@ fn await_call(
         }
     }
     Ok(true)
+}
+
+/// Waits until the harness has stored that its run waits on `call`, or what
+/// the call came to. The call reaches its endpoint before the harness has
+/// the outcome `pending`, and what a scenario does next would otherwise
+/// arrive on either side of it.
+fn await_pending(session: &mut Acting<'_>, call: &CallId) -> Result<(), DriverError> {
+    let deadline = Instant::now() + WAIT_LIMIT;
+    loop {
+        let events = session.request(|session| session.events())?;
+        let stored = events.iter().any(|event| {
+            event["body"]["record"]["call"] == call.as_str()
+                || event
+                    .pointer("/body/status/awaited")
+                    .and_then(Value::as_array)
+                    .is_some_and(|awaited| {
+                        awaited
+                            .iter()
+                            .any(|awaited| awaited["call"] == call.as_str())
+                    })
+        });
+        if stored || Instant::now() >= deadline || session.await_run_end(Duration::ZERO)? {
+            return Ok(());
+        }
+        std::thread::sleep(RUN_END_INTERVAL);
+    }
 }
 
 fn act(
@@ -517,6 +560,9 @@ fn act(
                         endpoint.name()
                     ));
                     return Ok(());
+                }
+                if endpoint.returns_pending(*call) {
+                    await_pending(session, &endpoint.calls()[call - 1])?;
                 }
             }
             Action::Resolve(CallRef { endpoint, call }) => {
@@ -810,8 +856,9 @@ pub fn run_world_with(
             scenario.gateway.steps.len()
         ));
     }
-    let unmet = check(&scenario.expect, &observed);
+    let mut unmet = check(&scenario.expect, &observed);
     failures.extend(unmet.iter().cloned());
+    unmet.extend(gateway.problems());
     if let Some(directory) = std::env::var_os("HARNESS_KIT_DUMP") {
         dump(scenario, world, &observed, std::path::Path::new(&directory));
     }

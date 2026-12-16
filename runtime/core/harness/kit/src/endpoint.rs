@@ -575,6 +575,16 @@ impl Endpoint {
         self.shared.changed.notify_all();
     }
 
+    /// Whether the `call`th call, counted from 1, was answered `pending`.
+    pub fn returns_pending(&self, call: usize) -> bool {
+        let state = self.shared.lock();
+        state
+            .order
+            .get(call - 1)
+            .and_then(|id| state.calls.get(id))
+            .is_some_and(|started| is_pending(&started.outcome))
+    }
+
     /// Counts the requests for the list of tools from the start again, for
     /// a harness that the sweep started again.
     pub fn reopened(&self) {

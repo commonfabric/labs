@@ -355,8 +355,28 @@ fn interrupted_calls(of: &[Vec<Value>], interrupted: &[Vec<Value>]) -> Vec<Value
 /// tested either, and the outcome names no resource for the report to list.
 /// The events after it have other positions. The events are compared without
 /// all of these. The tool took effect at most as often (AGENT-47).
+///
+/// Where the call was canceled in the run that was not interrupted, the two
+/// runs have nothing in common after it: the interrupted call no longer
+/// keeps its run waiting, so the request to cancel finds the run elsewhere,
+/// or ended. The run has to have ended.
 fn compare_interrupted(whole: &Ran, interrupted: &Ran) -> Vec<String> {
     let marked = sessions_events(interrupted);
+    let unmarked = sessions_events(whole);
+    let canceled = interrupted_calls(&unmarked, &marked).iter().any(|call| {
+        unmarked.iter().flatten().any(|event| {
+            event["body"]["record"]["call"] == *call
+                && event["body"]["record"]["outcome"]["disposition"]["class"] == "cancelled"
+        })
+    });
+    if canceled {
+        let ended = interrupted.observed.events.iter().any(is_end);
+        return if ended {
+            Vec::new()
+        } else {
+            vec!["the resumed run did not end".into()]
+        };
+    }
     let events = |ran: &Ran| -> Vec<Vec<Vec<u8>>> {
         let sessions = sessions_events(ran);
         let calls = interrupted_calls(&sessions, &marked);

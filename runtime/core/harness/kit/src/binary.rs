@@ -646,6 +646,7 @@ impl Driver for Binary {
             identifiers: BTreeSet::new(),
             exports: 0,
             turns: 0,
+            canceled: false,
             held: Vec::new(),
         };
         let child_profiles = setup
@@ -712,6 +713,8 @@ struct BinarySession {
     exports: usize,
     /// How many turns the harness has accepted.
     turns: usize,
+    /// Whether the run in flight was canceled.
+    canceled: bool,
     /// The events the processes that ended sent. A process that is started
     /// again is followed from the position after them (RUN-8).
     held: Vec<Value>,
@@ -850,6 +853,11 @@ pub fn read_files(directory: &Path, prefix: &str, files: &mut Export) -> std::io
 
 impl Session for BinarySession {
     fn start_turn(&mut self, parts: &[Part]) -> Result<Accepted, DriverError> {
+        // Turns are serial, and a request to cancel is answered before its
+        // run has ended, also by a process that resumes the run (RUN-7).
+        if std::mem::take(&mut self.canceled) && !self.await_run_end(RESPONSE_LIMIT)? {
+            return Err(failed("the canceled run did not end"));
+        }
         let start = Call::TurnStart(TurnStartParams {
             session: self.session.clone(),
             parts: self.parts(parts)?,
@@ -874,6 +882,7 @@ impl Session for BinarySession {
         let cancel = Call::TurnCancel(SessionParams {
             session: self.session.clone(),
         });
+        self.canceled = true;
         match self.process.connection.request::<TurnResult>(&cancel)? {
             Ok(_) => Ok(()),
             // The run ended before the request arrived, as it does where the
