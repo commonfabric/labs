@@ -582,10 +582,10 @@ Label identifiers are local to a space
   derive exports from $C$ and $A$ joins both. A commit in $C$ that changes
   its export evaluates $A$ once and delivers one glitch-free frame to $A$'s
   subscriber; a commit in $C$ to an unrelated relation advances no
-  `export_rev` and runs neither $B_1$, $B_2$, nor $A$. Updating a reference
-  to form a cycle $A \to C$ or a 17-hop chain marks that input
-  `Unavailable` with reason `Error` without hanging, and retargeting it to
-  valid space $D$ restores a value with $D$'s labels. Tightening a row's
+  `export_rev` and runs neither $B_1$, $B_2$, nor $A$. Updating a dynamic
+  wish or stored reference to form a cycle $A \to C$ or a 17-hop chain marks
+  that input `Unavailable` with reason `Error` without hanging, and
+  retargeting it to valid space $D$ restores a value with $D$'s labels. Tightening a row's
   label or revoking the viewer's role in $C$ propagates through $B_1$ and
   $B_2$ to $A$, removing withheld rows from $A$'s open subscription in one
   wave.

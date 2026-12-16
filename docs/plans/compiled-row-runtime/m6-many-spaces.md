@@ -81,8 +81,9 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 - **Rules.** The contract is checked when the binding is made. Parameters
   and requested fields are sent to the source. Identifiers of one space's
   dictionary are never compared with another's.
-- **Tests.** T-XSPACE-16, the non-wish read cases of T-XSPACE-17, and
-  T-LABEL-43's cross-space membership cases.
+- **Tests.** T-XSPACE-16's derived-read and stored-reference cases,
+  T-XSPACE-17's derived-read cases, and T-LABEL-43's cross-space membership
+  cases.
 
 ### M6.3 Rules across spaces, and two commits
 
@@ -151,8 +152,8 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   Until the compiler lowers `Wish`, the tests state wishes in
   hand-written plans.
 - **Tests.** T-DATA-24 and T-LABEL-33, written first, the second case of
-  T-SERVER-11, the wish cases of T-XSPACE-16 and T-XSPACE-17, and
-  T-VIEW-28's unified wish and link cases.
+  T-SERVER-11, T-XSPACE-16's dynamic-wish cases, and T-VIEW-28's unified
+  wish and link cases.
 
 ### M6.6 The figures, and Gate A's record
 
