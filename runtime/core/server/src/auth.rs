@@ -172,11 +172,11 @@ fn dev_authority(origin: &str) -> Option<Authority> {
     Some(authority)
 }
 
-/// Whether a browser serializes this origin exactly as written, as the URL
-/// standard's serializer does: a lowercase scheme and host, a port in decimal
-/// without leading zeros and only where the scheme's default does not apply,
-/// an IPv6 address in the standard's hexadecimal form, and a name that ends
-/// in a number only as a dotted IPv4 address.
+/// Whether a page can have this origin, written as the URL standard
+/// serializes it: a lowercase scheme and host, a port in decimal without
+/// leading zeros that is neither zero nor the scheme's default, an IPv6
+/// address in the standard's hexadecimal form, and a name that ends in a
+/// number only as a dotted IPv4 address.
 fn as_browsers_send(origin: &str, authority: &Authority) -> bool {
     let default = if origin.starts_with("https://") {
         443
@@ -201,9 +201,9 @@ fn as_browsers_send(origin: &str, authority: &Authority) -> bool {
     };
     canonical
         && !origin.bytes().any(|b| b.is_ascii_uppercase())
-        && authority
-            .port()
-            .is_none_or(|p| p.as_u16() != default && p.as_str() == p.as_u16().to_string())
+        && authority.port().is_none_or(|p| {
+            ![0, default].contains(&p.as_u16()) && p.as_str() == p.as_u16().to_string()
+        })
 }
 
 /// Writes an IPv6 address as the URL standard serializes one: lowercase hex

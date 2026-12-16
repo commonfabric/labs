@@ -535,6 +535,7 @@ fn rejects_host_origins_a_browser_never_sends_before_opening_the_server() {
         "http://0x7f.1:8080",
         "http://127.0.0.1.:8080",
         "http://host:08080",
+        "http://host:0",
         "ftp://host",
         "null",
         "",
