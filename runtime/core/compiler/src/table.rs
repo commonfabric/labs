@@ -64,7 +64,7 @@ const TEXT_KEYDOWN: &str = "?EventHandler<{ key: string; value: string; shiftKey
 const TIMING: &str = "?\"immediate\" | \"debounce\" | \"throttle\" | \"blur\"";
 const NO_DATA_EVENT: &str = "?ControlEvent<Record<string, never>>";
 const KEYBIND_EVENT: &str = concat!(
-    "?ControlEvent<{ name?: string; code: string; key: string; alt: boolean; ",
+    "?ControlEvent<{ code: string; key: string; alt: boolean; ",
     "ctrl: boolean; meta: boolean; shift: boolean; repeat: boolean; }>"
 );
 const TEXT_VARIANT: &str = concat!(
@@ -763,7 +763,7 @@ pub fn language() -> Table {
                 ("expandable", "?boolean"),
                 ("expanded", "?boolean"),
                 ("disabled", "?boolean"),
-                ("oncf-click", "?ControlEvent<{ label: string }>"),
+                ("oncf-click", NO_DATA_EVENT),
                 ("oncf-expand", "?ControlEvent<{ expanded: boolean }>"),
             ],
         ),

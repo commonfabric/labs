@@ -181,7 +181,7 @@ export declare namespace JSX {
         expandable?: boolean;
         expanded?: boolean;
         disabled?: boolean;
-        "oncf-click"?: ControlEvent<{ label: string }>;
+        "oncf-click"?: ControlEvent<Record<string, never>>;
         "oncf-expand"?: ControlEvent<{ expanded: boolean }>;
       };
     "cf-keybind":
@@ -211,7 +211,6 @@ export declare namespace JSX {
         stopPropagation?: boolean;
         allowRepeat?: boolean;
         "oncf-keybind"?: ControlEvent<{
-          name?: string;
           code: string;
           key: string;
           alt: boolean;

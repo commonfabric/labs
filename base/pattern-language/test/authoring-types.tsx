@@ -775,7 +775,7 @@ export const displayControls = (state: Picked) => {
         label="Settings"
         description="Preferences"
         expandable
-        oncf-click={pickLabel(state)}
+        oncf-click={() => pickLabel(state)({ label: "Settings" })}
       />
       {/* @ts-expect-error A text tone is one of the declared names. */}
       <cf-text tone="loud" />
@@ -785,8 +785,10 @@ export const displayControls = (state: Picked) => {
       <cf-chip variant="primary" />
       {/* @ts-expect-error A heading level is a number. */}
       <cf-heading level="2" />
-      {/* @ts-expect-error A list item's click carries its label, not a value. */}
+      {/* @ts-expect-error A list item's click carries no value. */}
       <cf-list-item oncf-click={needsValue(state)} />
+      {/* @ts-expect-error The pattern set the label, so the click does not echo it. */}
+      <cf-list-item label="Settings" oncf-click={pickLabel(state)} />
       {/* @ts-expect-error A chip's click carries no label. */}
       <cf-chip oncf-click={pickLabel(state)} />
       {/* @ts-expect-error A list item's expansion carries no label. */}
@@ -795,10 +797,10 @@ export const displayControls = (state: Picked) => {
   );
 };
 
-const pressKey = handler<
-  { code: string; ctrl: boolean; name?: string },
-  Picked
->((event, state) => {
+const pressKey = handler<{ code: string; ctrl: boolean }, Picked>((
+  event,
+  state,
+) => {
   state.picked = event.code;
 });
 const toggleOpen = handler<{ open: boolean }, Picked>((event, state) => {

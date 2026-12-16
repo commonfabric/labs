@@ -370,13 +370,13 @@ display renders headings, emphasis, code, lists, quotes and HTTP(S) links
 through DOM constructors. Raw HTML remains text. The display wrappers
 `cf-theme`, `cf-screen`, `cf-card`, `cf-badge`, `cf-avatar`, `cf-profile-badge`,
 `cf-text` and `cf-heading` provide default styling and slots, and `cf-separator`
-draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` without data,
-and `cf-list-item` sends its `label` property with `cf-click` and its `expanded`
-state with `cf-expand`. `cf-keybind` listens on the document and sends its match
-as scalars, `cf-collapsible` sends `open` with `cf-toggle`, and a resizable
-panel group lays out the panels and handles that joined it before it connected.
-The renderer's vocabulary is independent of the elements accepted by the native
-compiler.
+draws a styled divider. `cf-chip` sends `cf-click` and `cf-remove` and
+`cf-list-item` sends `cf-click` without data a compiled handler reads, and a
+list item sends its `expanded` state with `cf-expand`. `cf-keybind` listens on
+the document and sends the key that matched, `cf-collapsible` sends `open` with
+`cf-toggle`, and a resizable panel group lays out the panels and handles that
+joined it before it connected. The renderer's vocabulary is independent of the
+elements accepted by the native compiler.
 
 A trusted sink checks the policy on a `TrustedValue` before writing its string
 to a text or checked attribute destination. Only the core ABI or boundary

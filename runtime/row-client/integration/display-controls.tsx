@@ -74,7 +74,7 @@ export const Controls = pattern((state: PatternState<State>) => ({
       <cf-list-item
         label="Settings"
         description={state.picked}
-        oncf-click={pick(state)}
+        oncf-click={() => pick(state)({ label: "Settings" })}
       />
       <cf-list-item
         label="Details"
