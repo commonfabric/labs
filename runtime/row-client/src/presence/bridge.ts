@@ -113,8 +113,8 @@ export class PresenceBridge {
     );
     if (carets.length !== 1) return false;
     const m = carets[0]!;
-    if (!("label" in m)) return true;
     if (message.action === "join") this.#snapshot(message.subId, m);
+    if (!("label" in m)) return true;
     if (message.action === "leave") {
       this.#store.write(m.room, undefined, m.label);
     }

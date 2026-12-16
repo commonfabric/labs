@@ -85,7 +85,7 @@ impl Schema<'_> {
                     .inputs
                     .get(&ExportFieldId(input.0))
                     .ok_or(InvalidBinding)?;
-                let h = self.handler(capture.handler)?;
+                let h = self.durable_handler(capture.handler)?;
                 require(
                     h.state.values().any(|&i| i == capture.input)
                         && matches!(
@@ -104,7 +104,7 @@ impl Schema<'_> {
             let row = match sub.mode {
                 SubPlanMode::Once => None,
                 SubPlanMode::PerRow { query } => {
-                    let query = self.query(query)?;
+                    let query = self.durable_query(query)?;
                     require(query.identity != ElementIdentity::Untraced, QueryIdentity)?;
                     Some(query.output.row_type)
                 }
@@ -138,6 +138,9 @@ impl Schema<'_> {
                 handler.bound == bound.contains(&id),
                 InvalidBoundHandler(id),
             )?;
+            if !handler.bound {
+                self.durable_handler(id)?;
+            }
         }
         editors.finish();
         Ok(editors)
@@ -365,26 +368,17 @@ impl Schema<'_> {
             self.work(&export.work)?;
         }
         for &handler in &interface.owner_handlers {
-            self.handler(handler)?;
+            self.durable_handler(handler)?;
             require(
                 !interface.sender_handlers.contains(&handler),
                 FunctionSignature,
             )?;
         }
         for &handler in &interface.sender_handlers {
-            self.handler(handler)?;
+            self.durable_handler(handler)?;
         }
         for (&id, verb) in &interface.verbs {
-            let handler = self.handler(verb.handler)?;
-            require(
-                !handler.effects.reads.queries.iter().any(|q| {
-                    self.plan
-                        .queries
-                        .get(q)
-                        .is_some_and(|query| !query.presence_fields(self.plan).is_empty())
-                }),
-                InvalidBinding,
-            )?;
+            let handler = self.durable_handler(verb.handler)?;
             require(
                 handler.exported_verb == Some(id)
                     && handler.argument_row_type == verb.argument_row_type
@@ -542,7 +536,7 @@ impl Schema<'_> {
             Binding::Input { input } => self.input(*input)?.ty,
             Binding::Constant { constant } => self.value_constant(*constant)?,
             Binding::Compute { function } => {
-                let (parameters, result) = self.pure(*function)?;
+                let (parameters, result) = self.durable_pure(*function)?;
                 require(parameters == row.as_slice(), FunctionSignature)?;
                 result
             }
@@ -576,7 +570,7 @@ impl Schema<'_> {
                 })?
             }
             Binding::Query { query, captured } => {
-                let query = self.query(*query)?;
+                let query = self.durable_query(*query)?;
                 let mut unbound = Vec::new();
                 for parameter in &query.parameters {
                     if let Some(binding) = captured.get(&parameter.id) {
@@ -599,7 +593,7 @@ impl Schema<'_> {
             }
             Binding::Verb { handler, state } => {
                 bound.insert(*handler);
-                let handler = self.handler(*handler)?;
+                let handler = self.durable_handler(*handler)?;
                 require(state.len() == handler.state.len(), InvalidBinding)?;
                 for (&parameter, binding) in state {
                     let input = *handler
@@ -1484,7 +1478,7 @@ impl Schema<'_> {
             require(lookups == effects.reads.queries, EventLookups)?;
             require(
                 event.prediction == Prediction::SessionLocal
-                    || !lookups.iter().any(|id| {
+                    || !handler.effects.reads.queries.iter().any(|id| {
                         self.plan
                             .queries
                             .get(id)

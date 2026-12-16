@@ -65,25 +65,34 @@ record! {
 }
 
 impl QueryDef {
-    /// Include room reads inside a scalar projection, such as a count
-    /// computed by the projection function rather than the list source.
+    /// Collects room reads through operators, computed arguments and nested queries.
     pub fn presence_fields(&self, plan: &ExecutablePlan) -> PlanKeys<FieldUse> {
         let mut fields = PlanKeys::new();
         let mut pending = vec![self];
+        let mut seen_queries = PlanKeys::new();
         let mut seen = PlanKeys::new();
+        let mut functions = Vec::new();
         while let Some(query) = pending.pop() {
+            let mut enqueue = |id: &QueryId| {
+                if seen_queries.insert(*id)
+                    && let Some(def) = plan.queries.get(id)
+                {
+                    pending.push(def);
+                }
+            };
             for node in &query.nodes {
-                let function = match &node.operator {
+                match &node.operator {
                     Operator::Present { field } => {
                         fields.insert(field.clone());
-                        continue;
                     }
-                    Operator::ApplyWithArguments { function, .. }
-                    | Operator::Apply { function, .. }
-                    | Operator::Project { function, .. }
-                    | Operator::Map { function, .. }
-                    | Operator::IndexedSearch { function, .. }
-                    | Operator::RecomputedSearch { function, .. }
+                    Operator::Scan { .. }
+                    | Operator::Lookup { .. }
+                    | Operator::Join { .. }
+                    | Operator::Union { .. }
+                    | Operator::PerRow { .. }
+                    | Operator::PerRowRef { .. }
+                    | Operator::Members { .. } => {}
+                    Operator::Apply { function, .. }
                     | Operator::Filter {
                         predicate: function,
                         ..
@@ -91,21 +100,89 @@ impl QueryDef {
                     | Operator::Sort {
                         compare: function, ..
                     }
-                    | Operator::Group { key: function, .. }
-                    | Operator::Distinct { key: function, .. } => function,
-                    _ => continue,
-                };
-                if !seen.insert(*function) {
-                    continue;
+                    | Operator::Distinct { key: function, .. } => functions.push(*function),
+                    Operator::Map {
+                        function, sub_key, ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(sub_key.iter().map(|sub| sub.key));
+                    }
+                    Operator::Group {
+                        key, aggregates, ..
+                    } => {
+                        functions.push(*key);
+                        for aggregate in aggregates.values() {
+                            functions.extend(aggregate.value);
+                            functions.extend(aggregate.predicate);
+                        }
+                    }
+                    Operator::Input { arguments, .. } => {
+                        functions.extend(arguments.values().filter_map(QueryArgument::computation));
+                    }
+                    Operator::Window { spec, .. } => {
+                        match &spec.anchor {
+                            WindowAnchor::Cursor { value } => functions.extend(value.computation()),
+                            WindowAnchor::Start | WindowAnchor::End | WindowAnchor::Slice => {}
+                        }
+                        functions.extend(spec.offset.as_ref().and_then(QueryArgument::computation));
+                        functions.extend(spec.count.computation());
+                    }
+                    Operator::TextSearch { text: arg, .. }
+                    | Operator::Nearest { target: arg, .. }
+                    | Operator::PointRead { reference: arg, .. } => {
+                        functions.extend(arg.computation())
+                    }
+                    Operator::CollectionPointRead {
+                        collection,
+                        reference,
+                    } => {
+                        if let CollectionSource::Query { query } = collection {
+                            enqueue(query);
+                        }
+                        functions.extend(reference.computation());
+                    }
+                    Operator::ApplyWithArguments {
+                        function,
+                        arguments,
+                        ..
+                    }
+                    | Operator::Project {
+                        function,
+                        arguments,
+                        ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(arguments.iter().filter_map(QueryArgument::computation));
+                    }
+                    Operator::IndexedSearch {
+                        sources,
+                        target,
+                        function,
+                        ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(target.computation());
+                        for source in sources {
+                            functions.extend(source.project);
+                            functions
+                                .extend(source.parts.iter().filter_map(QueryArgument::computation));
+                        }
+                    }
+                    Operator::RecomputedSearch {
+                        function, target, ..
+                    } => {
+                        functions.push(*function);
+                        functions.extend(target.computation());
+                    }
                 }
-                if let Some(def) = plan.functions.get(function.0 as usize) {
-                    pending.extend(
-                        def.effects
-                            .reads
-                            .queries
-                            .iter()
-                            .filter_map(|id| plan.queries.get(id)),
-                    );
+                for function in functions.drain(..) {
+                    if seen.insert(function)
+                        && let Some(def) = plan.functions.get(function.0 as usize)
+                    {
+                        for id in &def.effects.reads.queries {
+                            enqueue(id);
+                        }
+                    }
                 }
             }
         }
@@ -215,6 +292,20 @@ tagged! {
         3 => Compute { function: FunctionId },
         4 => GuardedParameter { id: ParameterId, path: Vec<FieldId>, available: bool },
         5 => ComputeWithParameter { id: ParameterId, function: FunctionId },
+    }
+}
+
+impl QueryArgument {
+    fn computation(&self) -> Option<FunctionId> {
+        match self {
+            Self::Compute { function } | Self::ComputeWithParameter { function, .. } => {
+                Some(*function)
+            }
+            Self::Parameter { .. }
+            | Self::Constant { .. }
+            | Self::Column { .. }
+            | Self::GuardedParameter { .. } => None,
+        }
     }
 }
 

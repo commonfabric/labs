@@ -214,6 +214,7 @@ impl Schema<'_> {
                 self.view_input(input)?;
             }
             if let Some(kept) = view.kept {
+                self.durable_query(view.query)?;
                 require(self.relation(kept)?.row_type == view.row_type, ViewType)?;
             }
             if let Some(template) = view.template {

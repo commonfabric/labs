@@ -183,6 +183,38 @@ describe("PresenceBridge", () => {
     expect(sent).toHaveLength(0);
   });
 
+  it("shows current peers when a read-only editor joins without publishing", () => {
+    const { bridge, carets, frames } = setup();
+    const caret = { ...room, channel: "caret" } as const;
+    bridge.update([{ kind: "present", room: caret, subId: 1 }]);
+    const w = new FrameWriter("payload");
+    w.u64(5n);
+    w.u32(2);
+    w.u32(3);
+    bridge.receive(
+      encodePresence({
+        kind: "presence",
+        room: caret,
+        status: "delta",
+        changed: [{ number: 7n, principal, value: w.finish() }],
+        removed: [],
+      }),
+    );
+    const address = { kind: "editor", subId: 1, view: 2, hole: 3 } as const;
+    expect(bridge.editor({ ...address, action: "join" })).toBe(true);
+    expect(carets).toHaveLength(2);
+    expect(carets[1]).toEqual([{
+      member: 7n,
+      principal,
+      version: 5n,
+      from: 2,
+      to: 3,
+      name: "",
+    }]);
+    expect(bridge.editor({ ...address, action: "leave" })).toBe(true);
+    expect(frames).toHaveLength(0);
+  });
+
   it("keeps caret versions and entry numbers while ignoring client names", () => {
     const { bridge, carets, frames, sent } = setup();
     const caret = { ...room, channel: "caret" } as const;

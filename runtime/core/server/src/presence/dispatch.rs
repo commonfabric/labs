@@ -10,25 +10,30 @@ use std::{
     sync::{Arc, Mutex},
     time::Instant,
 };
-use tokio::sync::mpsc;
 
 pub(crate) type Reads = BTreeMap<u32, BTreeMap<Room, (PlanHash, Grant)>>;
 
 #[derive(Default)]
 struct Decisions {
-    grants: BTreeMap<(Session, Room), Grant>,
+    // A receiver is shared by all subscriptions to a room. Each grant must
+    // authorize what that receiver can read and publish.
+    grants: BTreeMap<(Session, Room), Vec<Grant>>,
     plans: BTreeMap<Room, PlanHash>,
 }
 
 impl Policy for Decisions {
     fn may_read(&self, id: Session, room: &Room) -> bool {
-        self.grants.get(&(id, *room)).is_some_and(|g| g.readable)
+        self.grants
+            .get(&(id, *room))
+            .is_some_and(|grants| grants.iter().all(|g| g.readable))
     }
     fn may_write(&self, _: Principal, _: &Room) -> bool {
         false
     }
     fn session_write(&self, id: Session, _: Principal, room: &Room) -> bool {
-        self.grants.get(&(id, *room)).is_some_and(|g| g.writable)
+        self.grants
+            .get(&(id, *room))
+            .is_some_and(|grants| grants.iter().all(|g| g.writable))
     }
     fn flows(&self, room: &Room, bytes: &[u8]) -> bool {
         let Some(label) = decode_label(bytes) else {
@@ -37,14 +42,19 @@ impl Policy for Decisions {
         let mut readable = self
             .grants
             .iter()
-            .filter(|((_, r), g)| r == room && g.readable)
+            .filter(|((_, r), _)| r == room)
+            .flat_map(|(_, grants)| grants)
+            .filter(|g| g.readable)
             .peekable();
-        readable.peek().is_some() && readable.all(|(_, g)| g.accepts_label(&label))
+        readable.peek().is_some() && readable.all(|g| g.accepts_label(&label))
     }
     fn publisher_flows(&self, id: Session, room: &Room, bytes: &[u8]) -> bool {
-        self.grants.get(&(id, *room)).is_some_and(|grant| {
-            grant.writable && decode_label(bytes).is_some_and(|label| grant.flows(&label))
-        })
+        let Some(label) = decode_label(bytes) else {
+            return false;
+        };
+        self.grants
+            .get(&(id, *room))
+            .is_some_and(|grants| grants.iter().all(|g| g.writable && g.flows(&label)))
     }
 }
 
@@ -55,14 +65,10 @@ fn decode_label(bytes: &[u8]) -> Option<Label> {
     Some(label)
 }
 
-struct Membership {
-    session: Session,
-    space: [u8; 32],
-    reads: Reads,
-}
+type Pending = Arc<Mutex<BTreeMap<(Session, [u8; 32]), Reads>>>;
 
 struct State {
-    updates: mpsc::UnboundedReceiver<Membership>,
+    updates: Pending,
     hub: PresenceHub<Decisions>,
     start: Instant,
     subscriptions: BTreeMap<(Session, [u8; 32]), BTreeSet<u32>>,
@@ -72,16 +78,16 @@ struct State {
 #[derive(Clone)]
 pub struct Relay {
     state: Arc<Mutex<State>>,
-    updates: mpsc::UnboundedSender<Membership>,
+    updates: Pending,
 }
 
 impl Relay {
     pub(crate) fn new(limits: PresenceLimits) -> Option<Self> {
-        let (updates, receiver) = mpsc::unbounded_channel();
+        let updates = Pending::default();
         Some(Self {
-            updates,
+            updates: updates.clone(),
             state: Arc::new(Mutex::new(State {
-                updates: receiver,
+                updates,
                 hub: PresenceHub::new(limits, Decisions::default())?,
                 start: Instant::now(),
                 subscriptions: BTreeMap::new(),
@@ -105,14 +111,11 @@ impl Relay {
             .retain(|room, _| hub.rooms.contains_key(room));
     }
 
-    /// A space worker enqueues membership before releasing its frames. The
-    /// transport drains it in order before using any cached decision.
+    /// Each update replaces the complete image for a session and space. The
+    /// worker never takes the transport lock. Publish and flush drain before
+    /// using cached decisions, so no separate wakeup is needed.
     pub(crate) fn replace(&self, id: Session, space: [u8; 32], reads: Reads) {
-        let _ = self.updates.send(Membership {
-            session: id,
-            space,
-            reads,
-        });
+        self.updates.lock().unwrap().insert((id, space), reads);
     }
 
     /// A busy or malformed publication is dropped before durable admission.
@@ -150,8 +153,9 @@ impl Relay {
 
 impl State {
     fn drain(&mut self) {
-        while let Ok(update) = self.updates.try_recv() {
-            self.replace(update.session, update.space, update.reads);
+        let pending = std::mem::take(&mut *self.updates.lock().unwrap());
+        for ((id, space), reads) in pending {
+            self.replace(id, space, reads);
         }
     }
 
@@ -178,7 +182,11 @@ impl State {
                 {
                     hub.reset_room(&room);
                 }
-                hub.policy.grants.insert((id, room), grant.clone());
+                hub.policy
+                    .grants
+                    .entry((id, room))
+                    .or_default()
+                    .push(grant.clone());
             }
         }
         for sub in old {
@@ -189,6 +197,8 @@ impl State {
         for (sub, rooms) in reads {
             hub.replace_subscription(id, sub, rooms.into_keys());
         }
+        // A new reader can invalidate a label cached by any publisher.
+        hub.refresh_policy(space);
         hub.policy
             .plans
             .retain(|room, _| hub.rooms.contains_key(room));
@@ -198,7 +208,7 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use commonfabric_core_kernel::IntegrityPattern;
+    use commonfabric_core_kernel::{Atom, IntegrityPattern};
     use commonfabric_core_protocol::{
         presence::{Channel, Owner},
         wire::Writer,
@@ -233,11 +243,14 @@ mod tests {
         );
     }
     fn present() -> Vec<u8> {
+        publication(&Label::default(), 1)
+    }
+    fn publication(data_label: &Label, sub_id: u32) -> Vec<u8> {
         let mut label = Writer::payload();
-        Label::default().write(&mut label).unwrap();
+        data_label.write(&mut label).unwrap();
         Present {
             room: ROOM,
-            sub_id: 1,
+            sub_id,
             label: label.finish(),
             value: Some(vec![42]),
         }
@@ -258,13 +271,142 @@ mod tests {
             |name, read| Grant::resolve(Role::Writer, name, read, Label::default(), &required);
         decisions
             .grants
-            .insert(([1; 32], ROOM), grant("ada", false));
+            .insert(([1; 32], ROOM), vec![grant("ada", false)]);
         assert!(!decisions.flows(&ROOM, &label));
-        decisions.grants.insert(([1; 32], ROOM), grant("ada", true));
-        decisions.grants.insert(([2; 32], ROOM), grant("bob", true));
+        decisions
+            .grants
+            .insert(([1; 32], ROOM), vec![grant("ada", true)]);
+        decisions
+            .grants
+            .insert(([2; 32], ROOM), vec![grant("bob", true)]);
         assert!(decisions.flows(&ROOM, &label));
         assert!(decisions.publisher_flows([1; 32], &ROOM, &label));
         assert!(!decisions.publisher_flows([2; 32], &ROOM, &label));
+    }
+
+    fn secret() -> Label {
+        Label {
+            confidentiality: vec![vec![Atom::User("ada".into())]],
+            ..Default::default()
+        }
+    }
+
+    fn reader(declared: Label) -> BTreeMap<Room, (PlanHash, Grant)> {
+        let grant = Grant::resolve(Role::Reader, "bob", true, declared, &[]);
+        [(ROOM, (PlanHash([1; 32]), grant))].into()
+    }
+
+    fn secret_writer(relay: &Relay) -> Session {
+        let id = [1; 32];
+        relay.connect(id, [5; 32]);
+        let grant = Grant::resolve(Role::Writer, "ada", true, secret(), &[]);
+        relay.replace(
+            id,
+            ROOM.space,
+            [(1, [(ROOM, (PlanHash([1; 32]), grant))].into())].into(),
+        );
+        assert_eq!(
+            relay.publish(id, &publication(&secret(), 1)),
+            Publication::Applied
+        );
+        id
+    }
+
+    #[test]
+    fn a_public_reader_invalidates_other_sessions_live_labels_before_delivery() {
+        let relay = relay();
+        let writer = secret_writer(&relay);
+        let peer = [2; 32];
+        relay.connect(peer, [6; 32]);
+        subscribe(&relay, peer, Role::Reader, 1);
+        let mut snapshot = None;
+        relay.flush(peer, |bytes| {
+            snapshot = Some(Presence::decode(&bytes).unwrap().update);
+            true
+        });
+        assert_eq!(
+            snapshot,
+            Some(Update::Delta {
+                changed: vec![],
+                removed: vec![]
+            })
+        );
+        assert_eq!(
+            relay.publish(writer, &publication(&secret(), 1)),
+            Publication::NotRelayed
+        );
+        assert_eq!(relay.publish(writer, &present()), Publication::Applied);
+    }
+
+    #[test]
+    fn overlapping_subscriptions_preserve_each_readers_label_constraint() {
+        let relay = relay();
+        let writer = secret_writer(&relay);
+        let peer = [2; 32];
+        relay.connect(peer, [6; 32]);
+        let publish = || relay.publish(writer, &publication(&secret(), 1));
+        relay.replace(
+            peer,
+            ROOM.space,
+            [(1, reader(secret())), (2, reader(secret()))].into(),
+        );
+        assert_eq!(publish(), Publication::Applied);
+        relay.replace(
+            peer,
+            ROOM.space,
+            [(1, reader(Label::default())), (2, reader(secret()))].into(),
+        );
+        assert_eq!(publish(), Publication::NotRelayed);
+        relay.replace(peer, ROOM.space, [(1, reader(Label::default()))].into());
+        assert_eq!(publish(), Publication::NotRelayed);
+        relay.replace(peer, ROOM.space, [(2, reader(secret()))].into());
+        assert_eq!(publish(), Publication::Applied);
+    }
+
+    #[test]
+    fn overlapping_subscriptions_require_write_permission_on_each_grant() {
+        let relay = relay();
+        let id = [1; 32];
+        relay.connect(id, [5; 32]);
+        let writer = Grant::resolve(Role::Writer, "bob", true, Label::default(), &[]);
+        let rooms = BTreeMap::from([(ROOM, (PlanHash([1; 32]), writer))]);
+        relay.replace(
+            id,
+            ROOM.space,
+            [(1, reader(Label::default())), (2, rooms.clone())].into(),
+        );
+        assert_eq!(relay.publish(id, &present()), Publication::NotRelayed);
+        assert_eq!(
+            relay.publish(id, &publication(&Label::default(), 2)),
+            Publication::NotRelayed
+        );
+        relay.replace(id, ROOM.space, [(2, rooms)].into());
+        assert_eq!(relay.publish(id, &present()), Publication::Dropped);
+        assert_eq!(
+            relay.publish(id, &publication(&Label::default(), 2)),
+            Publication::Applied
+        );
+    }
+
+    #[test]
+    fn a_stalled_relay_keeps_only_the_latest_image_per_session_and_space() {
+        let relay = relay();
+        let id = [1; 32];
+        let other = [2; 32];
+        relay.connect(id, [5; 32]);
+        relay.connect(other, [6; 32]);
+        let busy = relay.state.lock().unwrap();
+        subscribe(&relay, other, Role::Writer, 1);
+        relay.replace(id, [9; 32], Reads::new());
+        for _ in 0..1000 {
+            subscribe(&relay, id, Role::Writer, 1);
+            subscribe(&relay, id, Role::Reader, 1);
+        }
+        assert_eq!(relay.updates.lock().unwrap().len(), 3);
+        drop(busy);
+        assert_eq!(relay.publish(id, &present()), Publication::NotRelayed);
+        assert_eq!(relay.publish(other, &present()), Publication::Applied);
+        assert!(relay.updates.lock().unwrap().is_empty());
     }
 
     #[test]

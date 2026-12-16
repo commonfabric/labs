@@ -355,6 +355,31 @@ impl<'a> Schema<'a> {
         self.function_signature(id)
     }
 
+    /// Only client projections and session-local events can consume room snapshots.
+    pub fn durable_query(&self, id: QueryId) -> Check<&'a QueryDef> {
+        let query = self.query(id)?;
+        require(query.presence_fields(self.plan).is_empty(), InvalidBinding)?;
+        Ok(query)
+    }
+
+    fn durable_reads(&self, effects: &EffectSummary) -> Check {
+        for &id in &effects.reads.queries {
+            self.durable_query(id)?;
+        }
+        Ok(())
+    }
+
+    pub fn durable_pure(&self, id: FunctionId) -> Check<(&'a [TypeId], TypeId)> {
+        self.durable_reads(&self.function(id)?.effects)?;
+        self.pure(id)
+    }
+
+    pub fn durable_handler(&self, id: HandlerId) -> Check<&'a HandlerDef> {
+        let handler = self.handler(id)?;
+        self.durable_reads(&handler.effects)?;
+        Ok(handler)
+    }
+
     pub fn relation(&self, id: RelationId) -> Check<&'a RelationDef> {
         self.plan.relations.get(&id).ok_or(UnknownRelation(id))
     }
@@ -880,7 +905,7 @@ impl<'a> Schema<'a> {
             RelationSource::Stored => {}
             RelationSource::Derived { query, key, .. } => {
                 require(
-                    self.query(*query)?.output.row_type == relation.row_type,
+                    self.durable_query(*query)?.output.row_type == relation.row_type,
                     QueryEdgeType,
                 )?;
                 for &id in key {
@@ -892,6 +917,9 @@ impl<'a> Schema<'a> {
                 interface,
                 fields,
             } => {
+                if let CollectionSource::Query { query } = collection {
+                    self.durable_query(*query)?;
+                }
                 self.collection_type(collection)?;
                 let contract = self.interface(*interface)?;
                 for (&field, export) in fields {
@@ -953,7 +981,7 @@ impl<'a> Schema<'a> {
                     ..
                 } => {
                     self.index_filter(*filter, relation.row_type)?;
-                    let (params, result) = self.pure(*key)?;
+                    let (params, result) = self.durable_pure(*key)?;
                     require(params == [relation.row_type], FunctionSignature)?;
                     match spec {
                         SearchSpec::Text { weights, .. } => {
@@ -979,7 +1007,7 @@ impl<'a> Schema<'a> {
                     }
                     self.charge(parts.len())?;
                     for &key in parts {
-                        let (params, result) = self.pure(key)?;
+                        let (params, result) = self.durable_pure(key)?;
                         require(
                             params == [relation.row_type] && self.equality_key(result)?,
                             InvalidRelationShape,
@@ -1016,7 +1044,7 @@ impl<'a> Schema<'a> {
 
     fn index_filter(&self, id: Option<FunctionId>, row: TypeId) -> Check {
         if let Some(id) = id {
-            let (params, result) = self.pure(id)?;
+            let (params, result) = self.durable_pure(id)?;
             require(
                 params == [row] && matches!(self.ty(result)?, TypeDef::Bool),
                 FunctionSignature,

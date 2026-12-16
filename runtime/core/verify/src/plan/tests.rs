@@ -1813,6 +1813,8 @@ const PRESENT: QueryId = QueryId(1);
 fn presence_fixture() -> ExecutablePlan {
     let mut plan = query_fixture();
     plan.interface.outputs.clear();
+    // RECEIVE is exclusively a template event until a test adds a durable use.
+    plan.effects.clear();
     let mut room = plan.relations[&RELATION].clone();
     room.scope = Scope::PerSession;
     room.row_type = TypeId(plan.types.len() as u32);
@@ -1939,6 +1941,309 @@ fn durable_events_and_verbs_reject_present_inside_a_filter() {
         },
     );
     mutation(&plan, InvalidBinding, indirect);
+}
+
+#[test]
+fn session_local_presence_cannot_be_reused_by_durable_handlers() {
+    let mut plan = presence_fixture();
+    lookup(&mut plan, 1, PRESENT);
+    event_mut(&mut plan).prediction = Prediction::SessionLocal;
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.views.get_mut(&VIEW).unwrap().template = None;
+        plan.templates.clear();
+        plan.handlers.get_mut(&RECEIVE).unwrap().bound = false;
+    });
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.types.push(TypeDef::Reference {
+            kind: RefKind::Verb {
+                signature: EVENT_SIG,
+            },
+        });
+        event_mut(plan).target = EventBindingTarget::VerbRef {
+            reference: Binding::Verb {
+                handler: RECEIVE,
+                state: Default::default(),
+            },
+        };
+    });
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.effects = fixture().effects;
+    });
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.rules.insert(
+            RuleId(0),
+            RuleDef {
+                query: QUERY,
+                trigger: RuleTrigger::Change,
+                handler: RECEIVE,
+                principal: RulePrincipal::InstalledBy,
+                mode: RuleMode::EveryOccurrence,
+                budget: RuleBudget {
+                    fuel: 100,
+                    effects: 0,
+                    interval_seconds: 30,
+                },
+            },
+        );
+    });
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.interface.owner_handlers.insert(RECEIVE);
+    });
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.interface.sender_handlers.insert(RECEIVE);
+    });
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.handlers
+            .get_mut(&HANDLE)
+            .unwrap()
+            .effects
+            .sends
+            .insert(EventTarget::Handler { handler: RECEIVE });
+    });
+}
+
+fn projection_fixture() -> ExecutablePlan {
+    let mut plan = presence_fixture();
+    let input = ViewInput::Relation { relation: ROOM };
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    query.inputs.insert(input.clone());
+    query.evaluation = Evaluation::Recompute;
+    plan.views.get_mut(&VIEW).unwrap().inputs.insert(input);
+    plan
+}
+
+#[test]
+fn sub_plan_bindings_reject_queries_and_computations_that_read_presence() {
+    let mut plan = projection_fixture();
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![],
+        result: ROW,
+    });
+    let reference = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Reference {
+        kind: RefKind::Query { signature },
+    });
+    let interface = InterfaceId(0);
+    let input = |name: &str, ty| ContractField {
+        name: ExportName {
+            current: name.into(),
+            former: Default::default(),
+        },
+        ty: field(ty),
+    };
+    plan.interface.requires.insert(
+        interface,
+        MinimumInterface {
+            inputs: [
+                (ExportFieldId(0), input("rows", reference)),
+                (ExportFieldId(1), input("computed", UNIT)),
+            ]
+            .into(),
+            outputs: Default::default(),
+            verbs: Default::default(),
+            queries: Default::default(),
+            allow_skip: false,
+        },
+    );
+    plan.sub_plans.insert(
+        SubPlanUseId(0),
+        SubPlanUse {
+            site: SITE,
+            target: SubPlanTarget::Reference { interface },
+            mode: SubPlanMode::Once,
+            bindings: [
+                (
+                    InputId(0),
+                    Binding::Query {
+                        query: QUERY,
+                        captured: Default::default(),
+                    },
+                ),
+                (
+                    InputId(1),
+                    Binding::Compute {
+                        function: FunctionId(2),
+                    },
+                ),
+            ]
+            .into(),
+        },
+    );
+    for function in [2, 3] {
+        mutation(&plan, InvalidBinding, |plan| {
+            lookup(plan, function, PRESENT)
+        });
+    }
+}
+
+fn presence_projection() -> ExecutablePlan {
+    let mut plan = projection_fixture();
+    lookup(&mut plan, 3, PRESENT);
+    plan
+}
+
+#[test]
+fn presence_projections_cannot_feed_derived_relations_kept_views_or_indexes() {
+    let plan = presence_projection();
+    mutation(&plan, InvalidBinding, |plan| {
+        let mut derived = plan.relations[&RELATION].clone();
+        derived.source = RelationSource::Derived {
+            query: QUERY,
+            key: vec![FIELD],
+            kind: DerivedKind::Kept,
+        };
+        plan.relations.insert(RelationId(2), derived);
+    });
+    rejects_kept_presence(&plan);
+    mutation(&plan, InvalidBinding, |plan| {
+        plan.relations.get_mut(&RELATION).unwrap().indexes.insert(
+            SearchIndexId(0),
+            IndexDef::Text {
+                site: SITE,
+                fields: vec![],
+                filter: Some(FunctionId(3)),
+            },
+        );
+    });
+}
+
+fn rejects_kept_presence(plan: &ExecutablePlan) {
+    mutation(plan, InvalidBinding, |plan| {
+        plan.views.get_mut(&VIEW).unwrap().kept = Some(RELATION);
+    });
+}
+
+#[test]
+fn computed_window_arguments_carry_presence_to_the_view() {
+    let mut plan = projection_fixture();
+    lookup(&mut plan, 2, PRESENT);
+    plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator = Operator::Window {
+        from: QueryEdge {
+            node: NodeId(0),
+            row_type: ROW,
+        },
+        spec: Window {
+            order: vec![OrderKey {
+                column: OrderColumn::RowIdentity,
+                direction: Direction::Ascending,
+            }],
+            anchor: WindowAnchor::Slice,
+            direction: Direction::Ascending,
+            offset: None,
+            count: QueryArgument::Compute {
+                function: FunctionId(2),
+            },
+        },
+    };
+    rejects_kept_presence(&plan);
+
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![INT],
+        result: INT,
+    });
+    let mut offset = function(signature, vec![INT], FunctionKind::Pure);
+    offset.body.exit = Exit::Return {
+        value: Some(ValueId(0)),
+    };
+    plan.functions.push(offset);
+    lookup(&mut plan, 4, PRESENT);
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    let id = ParameterId(0);
+    query.parameters.push(Parameter {
+        id,
+        ty: INT,
+        source: ParameterSource::Caller,
+    });
+    let Operator::Window { spec, .. } = &mut query.nodes[1].operator else {
+        unreachable!()
+    };
+    spec.count = QueryArgument::Constant { id: ConstantId(0) };
+    spec.offset = Some(QueryArgument::ComputeWithParameter {
+        id,
+        function: FunctionId(4),
+    });
+    rejects_kept_presence(&plan);
+}
+
+#[test]
+fn collection_point_reads_follow_the_source_query_and_terminate_on_cycles() {
+    let mut plan = presence_projection();
+    let source = QueryId(2);
+    plan.queries.insert(source, plan.queries[&QUERY].clone());
+    let query = plan.queries.get_mut(&QUERY).unwrap();
+    let id = ParameterId(0);
+    query.parameters.push(Parameter {
+        id,
+        ty: ROW_REF,
+        source: ParameterSource::Caller,
+    });
+    query.nodes[1].operator = Operator::CollectionPointRead {
+        collection: CollectionSource::Query { query: source },
+        reference: QueryArgument::Parameter { id },
+    };
+    rejects_kept_presence(&plan);
+    let cycle = plan.queries[&QUERY].nodes[1].clone();
+    plan.queries.get_mut(&source).unwrap().nodes.push(cycle);
+    assert_eq!(plan.queries[&QUERY].presence_fields(&plan).len(), 1);
+}
+
+#[test]
+fn aggregate_values_and_predicates_carry_presence_to_the_view() {
+    let mut plan = presence_projection();
+    let signature = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Signature {
+        parameters: vec![ROW],
+        result: INT,
+    });
+    let mut key = plan.functions[3].clone();
+    key.effects.reads.queries.clear();
+    key.signature = signature;
+    key.body.instructions.truncate(1);
+    key.body.exit = Exit::Return {
+        value: Some(ValueId(1)),
+    };
+    plan.functions.push(key);
+    let grouped = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::Row {
+        fields: [(FIELD, field(INT)), (FieldId(1), field(INT))].into(),
+    });
+    for (value, predicate) in [(Some(FunctionId(3)), None), (None, Some(FunctionId(3)))] {
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        query.nodes[1] = QueryNode {
+            row_type: grouped,
+            operator: Operator::Group {
+                from: QueryEdge {
+                    node: NodeId(0),
+                    row_type: ROW,
+                },
+                key: FunctionId(4),
+                aggregates: [(
+                    FieldId(1),
+                    Aggregate {
+                        kind: AggregateKind::Count,
+                        value,
+                        predicate,
+                        empty: None,
+                    },
+                )]
+                .into(),
+                site: SITE,
+            },
+        };
+        query.output.row_type = grouped;
+        plan.views.get_mut(&VIEW).unwrap().row_type = grouped;
+        let mut relation = plan.relations[&RELATION].clone();
+        relation.row_type = grouped;
+        relation
+            .fields
+            .insert(FieldId(1), relation.fields[&FIELD].clone());
+        plan.relations.insert(RelationId(2), relation);
+        mutation(&plan, InvalidBinding, |plan| {
+            plan.views.get_mut(&VIEW).unwrap().kept = Some(RelationId(2));
+        });
+    }
 }
 
 #[test]
