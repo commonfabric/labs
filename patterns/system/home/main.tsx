@@ -53,10 +53,11 @@ import {
 import {
   blockSender,
   dismissOffer,
-  listed,
+  latest,
   offer,
   pruneOffers,
   unblockSender,
+  withinCap,
 } from "./inbox.ts";
 
 /** The owner sees the manager. Other viewers receive only an unavailable message. */
@@ -93,9 +94,12 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
     { id: "deleted", label: "Deleted" },
     { id: "other", label: "Other states" },
   ];
-  const activeOffers = state.offers.filter((row) =>
+  const latestOffers = state.offers.filter((row) =>
     viewer === state.owner &&
-    listed(row, state.offers, state.choices, state.blocked)
+    latest(row, state.offers, state.choices, state.blocked)
+  );
+  const activeOffers = latestOffers.filter((row) =>
+    withinCap(row, latestOffers)
   );
   const first = viewer !== state.owner || state.defaultProfile !== ""
     ? undefined
@@ -261,8 +265,9 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                     <h2 style="margin:0;font-size:19px">My Spaces</h2>
                     {activeOffers.map((item) => (
                       <p>
-                        Invitation · {item.title} · {item.note} · from{" "}
-                        {item.fromName}{" "}
+                        Invitation · {item.title} · {item.note} · {item.did}
+                        {" "}
+                        · from {item.fromName}{" "}
                         <cf-principal value={item.fromPrincipal} />
                       </p>
                     ))}
@@ -599,8 +604,7 @@ export const Home = pattern((state: PatternState<HomeInput>, { viewer }) => {
                         type="button"
                         data-ui-action="CreateProfile"
                         style="cursor:pointer;font-family:inherit;font-size:13px;font-weight:600;color:#16594f;background-color:#eef8f5;border:1px solid #c8e6dd;border-radius:8px;padding:7px 12px;margin:4px"
-                        onClick={() =>
-                          newProfile({ name: state.profileName })}
+                        onClick={() => newProfile({ name: state.profileName })}
                       >
                         Create profile
                       </button>

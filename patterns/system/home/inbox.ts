@@ -55,42 +55,37 @@ export interface InboxState {
 /** The most open offers listed for one sender. */
 export const OFFERS_PER_SENDER = 3;
 
+/** Whether an offer later in `offers` has the same sender and `id`. */
+function replaced(row: Offer, offers: readonly Offer[]): boolean {
+  return offers.slice(offers.indexOf(row) + 1).some((o) =>
+    o.fromPrincipal === row.fromPrincipal && o.id === row.id
+  );
+}
+
 /**
  * Whether `row` is open, its sender is not blocked, and no later offer of
  * the same sender and `id` replaces it. Later means later in `offers`, which
  * holds offers in the order they committed; `receivedAt` has a resolution of
  * one second (LANG-33), so it cannot order two offers.
  */
-function latest(
+export function latest(
   row: Offer,
   offers: readonly Offer[],
   choices: readonly { delivery: Offer }[],
   blocked: readonly Blocked[],
 ): boolean {
   return !blocked.some((b) => b.who === row.fromPrincipal) &&
-    !choices.some((c) => c.delivery === row) &&
-    !offers.some((o) =>
-      o.fromPrincipal === row.fromPrincipal && o.id === row.id &&
-      offers.indexOf(o) > offers.indexOf(row)
-    );
+    !choices.some((c) => c.delivery === row) && !replaced(row, offers);
 }
 
 /**
- * Whether the owner's inbox lists `row`: it is latest, and its sender has
- * fewer than `OFFERS_PER_SENDER` later offers that are latest too.
+ * Whether fewer than `OFFERS_PER_SENDER` of `latestOffers`, the offers that
+ * `latest` keeps, come after `row` from its sender.
  */
-export function listed(
-  row: Offer,
-  offers: readonly Offer[],
-  choices: readonly { delivery: Offer }[],
-  blocked: readonly Blocked[],
-): boolean {
-  return latest(row, offers, choices, blocked) &&
-    offers.filter((o) =>
-        o.fromPrincipal === row.fromPrincipal &&
-        offers.indexOf(o) > offers.indexOf(row) &&
-        latest(o, offers, choices, blocked)
-      ).length < OFFERS_PER_SENDER;
+export function withinCap(row: Offer, latestOffers: readonly Offer[]): boolean {
+  return latestOffers.slice(latestOffers.indexOf(row) + 1).filter((o) =>
+    o.fromPrincipal === row.fromPrincipal
+  ).length < OFFERS_PER_SENDER;
 }
 
 // It reads no other row, so its outcome is the same whatever else the inbox
@@ -157,12 +152,14 @@ const unblockSender = handler<
 
 /** Removes every offer the inbox does not list, and the choices naming one. */
 const pruneOffers = handler<RequiresOwner<void>, InboxState>((_, state) => {
-  const drop = state.offers.filter((row) =>
-    !listed(row, state.offers, state.choices, state.blocked)
+  const kept = state.offers.filter((row) =>
+    latest(row, state.offers, state.choices, state.blocked)
   );
+  const listed = kept.filter((row) => withinCap(row, kept));
   for (const choice of state.choices) {
-    if (drop.includes(choice.delivery)) state.choices.remove(choice);
+    if (!listed.includes(choice.delivery)) state.choices.remove(choice);
   }
+  const drop = state.offers.filter((row) => !listed.includes(row));
   for (const row of drop) state.offers.remove(row);
 });
 

@@ -17,10 +17,11 @@ import {
   blockSender,
   dismissOffer,
   type InboxState,
-  listed,
+  latest,
   offer,
   pruneOffers,
   unblockSender,
+  withinCap,
 } from "./inbox.ts";
 
 interface Inbox extends InboxState {
@@ -30,10 +31,11 @@ interface Inbox extends InboxState {
 export const InboxFixture = pattern((state: PatternState<Inbox>, {
   viewer,
 }) => {
-  const open = state.offers.filter((row) =>
+  const latestOffers = state.offers.filter((row) =>
     viewer === state.owner &&
-    listed(row, state.offers, state.choices, state.blocked)
+    latest(row, state.offers, state.choices, state.blocked)
   );
+  const open = latestOffers.filter((row) => withinCap(row, latestOffers));
   return {
     open,
     listed: open.map((row) => ({

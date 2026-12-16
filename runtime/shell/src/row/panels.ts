@@ -264,8 +264,8 @@ export async function displayPanels(
     for (const offer of await personal.offers()) {
       const line = element(
         "p",
-        [offer.title || offer.note, offer.did, "from " + offer.fromName]
-          .join(" · ") + " ",
+        [offer.title, offer.note, offer.did, "from " + offer.fromName]
+          .filter((part) => part !== "").join(" · ") + " ",
       );
       action(line, "Accept invitation", async () => {
         await acceptRowOffer(
