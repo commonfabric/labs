@@ -7,7 +7,6 @@ use std::{
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use commonfabric_core_identity::{MlDsa65Did, verify_principal_signature};
 use serde_json::Value;
 
 use crate::http::{Address, Bind, Reply, Request, Response, Server};
@@ -21,9 +20,11 @@ pub struct PatternIndex {
 impl PatternIndex {
     /// Starts the index. Only authenticated requests reach `respond`.
     pub fn start(
-        agent: MlDsa65Did,
+        agent: impl Into<String>,
+        verify: impl Fn(&[u8], &[u8]) -> bool + Send + Sync + 'static,
         respond: impl Fn(Value) -> Response + Send + Sync + 'static,
     ) -> io::Result<Self> {
+        let agent = agent.into();
         let requests = Arc::new(Mutex::new(vec![]));
         let received = requests.clone();
         let url = Arc::new(OnceLock::<String>::new());
@@ -44,9 +45,7 @@ impl PatternIndex {
                 if request.method != "POST"
                     || request.target != "/index"
                     || request.header("x-agent") != Some(agent.as_str())
-                    || !proof.is_some_and(|p| {
-                        verify_principal_signature(agent.as_str(), &payload, &p).is_ok()
-                    })
+                    || !proof.is_some_and(|p| verify(&payload, &p))
                 {
                     return Reply::Respond(Response::empty(401));
                 }

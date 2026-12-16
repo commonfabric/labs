@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-use commonfabric_core_identity::SigningKey;
+use commonfabric_core_identity::{SigningKey, verify_principal_signature};
 use harness_kit::{
     http::{self, Response},
     pattern_index::PatternIndex,
@@ -39,8 +39,19 @@ fn index(dir: &TempDir, server: &PatternIndex) -> Value {
         "source":{"built_in":{"provider":"knowledge","settings":{"endpoint":server.url(),"identity":identity}}}})
 }
 
+fn start_index(respond: impl Fn(Value) -> Response + Send + Sync + 'static) -> PatternIndex {
+    let did = SigningKey::from_seed(&[7; 32]).did().as_str().to_owned();
+    let expected = did.clone();
+    PatternIndex::start(
+        did,
+        move |payload, proof| verify_principal_signature(&expected, payload, proof).is_ok(),
+        respond,
+    )
+    .unwrap()
+}
+
 fn stand_in() -> PatternIndex {
-    PatternIndex::start(SigningKey::from_seed(&[7; 32]).did().clone(), |body| {
+    start_index(|body| {
         let value = match body["tool"].as_str() {
             Some("search_patterns") if body["input"]["query"] == "bread" => {
                 json!({"patterns":[{"id":"private-id-73","title":"Rye bread"}]})
@@ -57,7 +68,6 @@ fn stand_in() -> PatternIndex {
         };
         Response::json(200, &value)
     })
-    .unwrap()
 }
 
 fn turn(world: &World) -> Vec<Value> {
@@ -437,33 +447,28 @@ fn t_tool_17_a_private_corpus_is_withheld_above_the_ceiling() {
 #[test]
 fn t_tool_17_bad_index_responses_are_bounded_and_never_become_model_text() {
     let dir = TempDir::new("invalid").unwrap();
-    let server = PatternIndex::start(SigningKey::from_seed(&[7; 32]).did().clone(), |body| {
-        match body["input"]["query"].as_str().unwrap() {
-            "many" => Response::json(
-                200,
-                &json!({"patterns":vec![json!({"id":"1","title":"untrusted"});11]}),
-            ),
-            "large" => Response {
-                status: 200,
-                headers: vec![],
-                body: http::Body::Chunks(vec![
-                    vec![b' '; 131072],
-                    vec![b' '; 131072],
-                    br#"{"patterns":[]}"#.to_vec(),
-                ]),
-            },
-            "redirect" => Response {
-                status: 302,
-                headers: vec![("Location".into(), "/untrusted".into())],
-                body: http::Body::Whole(
-                    br#"{"patterns":[{"id":"1","title":"untrusted"}]}"#.to_vec(),
-                ),
-            },
-            "forged" => Response::json(200, &json!({"patterns":[],"label":"untrusted"})),
-            _ => Response::json(504, &json!({"detail":"untrusted"})),
-        }
-    })
-    .unwrap();
+    let server = start_index(|body| match body["input"]["query"].as_str().unwrap() {
+        "many" => Response::json(
+            200,
+            &json!({"patterns":vec![json!({"id":"1","title":"untrusted"});11]}),
+        ),
+        "large" => Response {
+            status: 200,
+            headers: vec![],
+            body: http::Body::Chunks(vec![
+                vec![b' '; 131072],
+                vec![b' '; 131072],
+                br#"{"patterns":[]}"#.to_vec(),
+            ]),
+        },
+        "redirect" => Response {
+            status: 302,
+            headers: vec![("Location".into(), "/untrusted".into())],
+            body: http::Body::Whole(br#"{"patterns":[{"id":"1","title":"untrusted"}]}"#.to_vec()),
+        },
+        "forged" => Response::json(200, &json!({"patterns":[],"label":"untrusted"})),
+        _ => Response::json(504, &json!({"detail":"untrusted"})),
+    });
     let mut steps: Vec<_> = ["many", "large", "forged", "redirect", "timeout"]
         .into_iter()
         .map(|query| calls("search_patterns", json!({"query":query})))

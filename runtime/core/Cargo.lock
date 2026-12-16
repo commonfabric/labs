@@ -882,7 +882,6 @@ name = "harness-kit"
 version = "0.0.0"
 dependencies = [
  "base64",
- "commonfabric-core-identity",
  "harness-records",
  "serde",
  "serde_json",
