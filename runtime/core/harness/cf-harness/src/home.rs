@@ -60,6 +60,13 @@ impl Home {
         self.path.join("model-credentials.json")
     }
 
+    /// Operator-approved host scripts, keyed by `skill:scripts/path`.
+    pub(crate) fn skill_scripts(
+        &self,
+    ) -> Result<BTreeMap<String, harness_records::Digest>, String> {
+        read(&self.path.join("skill-scripts.json"), Exposure::Read)
+    }
+
     /// The directory that holds the profiles that callers sent.
     pub fn sent_profiles(&self) -> PathBuf {
         self.path.join("sent-profiles")

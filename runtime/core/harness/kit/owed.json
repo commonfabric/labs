@@ -58,15 +58,6 @@
     "rest": "The Fabric provider, whose mediator is the server and which attaches neither the label nor the evidence."
   },
   {
-    "id": "AGENT-30",
-    "package": "H.9",
-    "tests": [
-      "T-AGENT-7",
-      "T-AGENT-10"
-    ],
-    "rest": "A skill whose text asks for a change."
-  },
-  {
     "id": "AGENT-34",
     "package": "H.8",
     "tests": [
@@ -137,15 +128,6 @@
     "rest": "That one sync serves every session that waits for it, which is a figure (T-HTEST-4). The sweep checks the rest in every scenario."
   },
   {
-    "id": "AGENT-56",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-8",
-      "T-TOOL-16",
-      "T-AGENT-6"
-    ]
-  },
-  {
     "id": "AH-ART-1",
     "package": "H.8",
     "tests": [
@@ -174,15 +156,7 @@
     "tests": [
       "T-AGENT-7"
     ],
-    "rest": "Skills, which are H.9's, and what a browser observes."
-  },
-  {
-    "id": "AH-CFC-12",
-    "package": "H.9",
-    "tests": [
-      "T-AGENT-10"
-    ],
-    "rest": "The skills of a child's profile."
+    "rest": "What a browser observes. Skill text is checked in harness-binary/tests/providers.rs."
   },
   {
     "id": "AH-CFC-13",
@@ -223,13 +197,6 @@
     ]
   },
   {
-    "id": "AH-CONT-3",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-12"
-    ]
-  },
-  {
     "id": "AH-DIAG-1",
     "package": "H.7",
     "tests": [
@@ -252,24 +219,6 @@
       "T-AGENT-18"
     ],
     "rest": "As for AGENT-19. The threshold is in `describe` for a profile and in the snapshot."
-  },
-  {
-    "id": "AH-TOOL-2",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-2",
-      "T-TOOL-12"
-    ],
-    "rest": "A skill that asks for a tool its profile does not allow (T-TOOL-12)."
-  },
-  {
-    "id": "AH-TOOL-7",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-12",
-      "T-TOOL-10",
-      "T-RUN-15"
-    ]
   },
   {
     "id": "AH-USAGE-3",
@@ -310,14 +259,6 @@
     "tests": [
       "T-RUN-6"
     ]
-  },
-  {
-    "id": "RUN-13",
-    "package": "H.9",
-    "tests": [
-      "T-RUN-15"
-    ],
-    "rest": "A profile's skills. `tests/protocol.rs` of `harness-binary` opens profiles by name and refuses one a connection may not send."
   },
   {
     "id": "RUN-15",
@@ -372,35 +313,6 @@
       "T-RUN-12"
     ],
     "rest": "All of it: no worker exists yet, so nothing writes a run's progress to a request's row."
-  },
-  {
-    "id": "TOOL-4",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-2",
-      "T-TOOL-4",
-      "T-TOOL-12"
-    ],
-    "rest": "A skill that asks for a tool its profile does not allow (T-TOOL-12), and a tool that states its class for each call."
-  },
-  {
-    "id": "TOOL-8",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-3",
-      "T-TOOL-7",
-      "T-AGENT-5"
-    ],
-    "rest": "A provider that is labeled by origin (T-TOOL-3, with the web provider)."
-  },
-  {
-    "id": "TOOL-11",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-12",
-      "T-TOOL-10",
-      "T-RUN-15"
-    ]
   },
   {
     "id": "TOOL-13",
@@ -460,47 +372,10 @@
     ]
   },
   {
-    "id": "TOOL-27",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-8",
-      "T-HTEST-5"
-    ]
-  },
-  {
-    "id": "TOOL-28",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-8"
-    ]
-  },
-  {
     "id": "TOOL-29",
     "package": "H.11",
     "tests": [
       "T-TOOL-11"
-    ]
-  },
-  {
-    "id": "TOOL-30",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-12",
-      "T-TOOL-2"
-    ]
-  },
-  {
-    "id": "TOOL-31",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-12"
-    ]
-  },
-  {
-    "id": "TOOL-32",
-    "package": "H.9",
-    "tests": [
-      "T-TOOL-12"
     ]
   },
   {

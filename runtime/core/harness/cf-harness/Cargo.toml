@@ -26,6 +26,8 @@ harness-loop = { path = "../loop" }
 harness-model = { path = "../model" }
 harness-records = { path = "../records" }
 harness-sandbox = { path = "../sandbox" }
+harness-skills = { path = "../skills" }
+harness-web = { path = "../web" }
 harness-store = { path = "../store" }
 http-body-util = "0.1"
 hyper = { version = "1", features = ["http1", "server"] }
