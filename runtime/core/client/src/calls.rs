@@ -373,6 +373,8 @@ mod tests {
             max_uses: 2,
             expires_at_ms: 500,
             note: "Join",
+            space_name: None,
+            inviter_name: None,
             secret: Some(&[4; 32]),
         });
         for (verb, expected) in [
