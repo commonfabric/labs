@@ -303,12 +303,18 @@ impl EventMessage {
                 )
             }
         };
+        Some(Self::target_for(instance, self.handler, owning_row))
+    }
+
+    /// Computes the outcome key when the sender knows the invocation site
+    /// but does not possess the event, as for a person's reviewed action.
+    pub fn target_for(instance: [u8; 32], handler: u32, owning_row: Option<[u8; 32]>) -> [u8; 32] {
         let target = commonfabric_core_store::schema::admin::EventTarget {
             instance,
-            handler: self.handler,
+            handler,
             owning_row,
         };
-        Some(commonfabric_core_ir::bundle::content_hash(&target.encode()))
+        commonfabric_core_ir::bundle::content_hash(&target.encode())
     }
 }
 

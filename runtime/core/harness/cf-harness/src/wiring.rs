@@ -8,6 +8,7 @@ use std::{
 };
 
 use harness_external_tools::ExternalTools;
+use harness_fabric::Fabric;
 use harness_loop::{BoxFuture, Clock, Destinations, Fault, Profiles, Provider, Providers};
 use harness_records::{
     Boundary, Class, Destination, Label, Profile, ProfileName, ProviderEntry, ProviderSource,
@@ -18,7 +19,7 @@ use crate::configuration::DestinationLabels;
 
 /// The providers built into the binary, by the name a profile's entry
 /// states, which the capability description lists (RUN-2).
-pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &[];
+pub(crate) const BUILT_IN_PROVIDERS: &[&str] = &["fabric"];
 
 /// The named profiles of the configuration (AGENT-44).
 pub(crate) struct NamedProfiles(pub(crate) BTreeMap<ProfileName, Profile>);
@@ -45,6 +46,9 @@ impl Providers for ConfiguredProviders {
     fn provider(&self, entry: &ProviderEntry) -> Result<Arc<dyn Provider>, Fault> {
         match &entry.source {
             ProviderSource::ToolEndpoint(_) => Ok(Arc::new(ExternalTools::new(entry)?)),
+            ProviderSource::BuiltIn { provider, settings } if provider == "fabric" => {
+                Ok(Arc::new(Fabric::new(settings)?))
+            }
             ProviderSource::BuiltIn { provider, .. } => {
                 let shown: String = provider.chars().take(80).collect();
                 Err(Fault {

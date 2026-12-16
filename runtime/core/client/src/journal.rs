@@ -30,6 +30,8 @@ use crate::{
 #[derive(Debug, Default)]
 pub struct LabeledOutcome {
     pub json: Json,
+    /// JSON Pointers relative to the result, derived only from wire references.
+    pub result_references: Vec<String>,
     pub result_label: Option<Label>,
     pub detail_label: Option<Label>,
 }
@@ -40,6 +42,13 @@ impl LabeledOutcome {
             json,
             ..Default::default()
         };
+        if let Disposition::Committed {
+            result: outcome::Shown::Value(value),
+            ..
+        } = &receipt.disposition
+        {
+            reply.result_references = values::reference_paths(value);
+        }
         if let Some(entry) = &receipt.observation {
             match receipt.disposition {
                 Disposition::Committed { .. } => reply.result_label = Some(entry.label.clone()),
@@ -327,6 +336,23 @@ impl Client {
             return Err(usage("Journal entry belongs to another principal or deployment").into());
         }
         Ok(entry)
+    }
+
+    /// Returns the original creation time and arguments for recovery on
+    /// this principal and deployment. A missing request was never sent.
+    pub fn journaled(&self, id: Id) -> Result<Option<(u64, String, Json)>> {
+        let entry = match self.entry(id) {
+            Ok(entry) => entry,
+            Err(e) if matches!(e.downcast_ref(), Some(ClientError::JournalUnknown(_))) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let created = match ClientMessage::decode_scoped(&hex::decode(&entry.request)?) {
+            Ok((ClientMessage::Event(event), _, _)) => event.created_at_ms as u64,
+            _ => entry.timestamp,
+        };
+        Ok(Some((created, entry.verb, entry.args)))
     }
 
     /// Resends the original request, including its timestamp, branch and evidence.

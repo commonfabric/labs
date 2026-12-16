@@ -32,6 +32,7 @@ fn t_agent_1_no_crate_and_no_schema_of_the_harness_names_a_product() {
         "loop/src",
         "model/src",
         "external-tools/src",
+        "fabric/src",
         "cf-harness/src",
     ] {
         files(&harness.join(directory), &mut found);
@@ -43,5 +44,48 @@ fn t_agent_1_no_crate_and_no_schema_of_the_harness_names_a_product() {
             .split(|character: char| !character.is_ascii_alphanumeric())
             .find(|word| PRODUCTS.contains(word));
         assert_eq!(named, None, "{}", path.display());
+    }
+}
+
+#[test]
+fn t_tool_6_no_engine_implementation_in_the_harness_dependency_graph() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    // Walk the locked graph, including dev dependencies. Merge versions
+    // of a dependency conservatively, since the ban applies to every one.
+    let mut graph = BTreeMap::<_, Vec<_>>::new();
+    for package in include_str!("../../../Cargo.lock")
+        .split("[[package]]")
+        .skip(1)
+    {
+        let name = package
+            .lines()
+            .find_map(|l| l.strip_prefix("name = \""))
+            .unwrap()
+            .trim_end_matches('"');
+        let dependencies = package
+            .lines()
+            .filter_map(|l| l.strip_prefix(" \""))
+            .map(|s| s.split(['"', ' ']).next().unwrap());
+        graph.entry(name).or_default().extend(dependencies);
+    }
+    let mut pending: Vec<_> = graph
+        .keys()
+        .copied()
+        .filter(|n| n.starts_with("harness-"))
+        .collect();
+    let mut seen = BTreeSet::new();
+    while let Some(name) = pending.pop() {
+        if seen.insert(name) {
+            pending.extend(&graph[name]);
+        }
+    }
+    assert!(seen.contains("harness-fabric") && seen.contains("commonfabric-core-client"));
+    for name in [
+        "commonfabric-core-server",
+        "commonfabric-core-exec",
+        "commonfabric-core-compiler",
+    ] {
+        assert!(!seen.contains(name), "{name}");
     }
 }

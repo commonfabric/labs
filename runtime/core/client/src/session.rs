@@ -296,6 +296,20 @@ async fn discover_endpoint(
     {
         return Err("Deployment identity mismatch".into());
     }
+    if credentials
+        .scope
+        .as_ref()
+        .is_some_and(|s| s.reads.is_some())
+        && credentials
+            .chain
+            .iter()
+            .any(|l| l.kind == commonfabric_core_identity::Kind::ActsFor)
+        && !body["offers"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == WRITE_BOUND))
+    {
+        return Err("Deployment does not offer acts-for-write-bound".into());
+    }
     Ok((uri, authority, deployment, body))
 }
 
@@ -388,6 +402,11 @@ impl Client {
         .map_err(ClientError::classify)
     }
 
+    /// Leaves recovery to a caller that queries settlement before replay.
+    pub fn manual_recovery(&mut self) {
+        self.auto_reconnect = false;
+    }
+
     /// Replaces this lease only after authenticating the same deployment.
     /// Handles and subscriptions on the prior lease remain bound to it.
     pub async fn reconnect(&mut self) -> ClientResult<()> {
@@ -407,6 +426,7 @@ impl Client {
         )
         .await?;
         next.journal_root = self.journal_root.clone();
+        next.auto_reconnect = self.auto_reconnect;
         Ok(next)
     }
 
@@ -593,6 +613,11 @@ impl Client {
         );
         client.system_patterns.clone_from(&self.system_patterns);
         Ok(client)
+    }
+
+    /// The lineage the deployment signed for a system pattern.
+    pub fn system_lineage(&self, name: &str) -> Option<Id> {
+        crate::fixed(self.system_patterns.as_ref()?[name].as_str()?).ok()
     }
 
     /// Connection-local number. Session zero uses untagged messages.

@@ -175,5 +175,80 @@
     "part": "The entries of the socket, with their commands, credential owners, and default labels, and the command line.",
     "check": "`tests/protocol.rs` and `tests/commands.rs` of `harness-binary`",
     "package": "H.5"
+  },
+  {
+    "id": "AGENT-29",
+    "part": "The server mediates Fabric calls.",
+    "check": "T-AGENT-6 and T-TOOL-16 check the event without evidence and the server's write floor (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "AGENT-41",
+    "part": "The child states its own read ceiling to the engine.",
+    "check": "T-AGENT-10 checks the child's order and the parent's refusal (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "AH-DIAG-1",
+    "part": "The mediator boundary.",
+    "check": "T-RUN-13 checks the public failure after revocation (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "RUN-9",
+    "part": "The event of a tool described again.",
+    "check": "The alias change in the RUN-9 test checks the replacement schema and subsequent call (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "RUN-23",
+    "part": "A failure of the server mediator during a run.",
+    "check": "T-RUN-13 checks the boundary and class at revocation (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-13",
+    "check": "T-TOOL-16 verifies a signed handshake, the read bound, required feature and revocation (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-14",
+    "check": "T-TOOL-4 checks the target's offered verbs and query against the signed peer (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-15",
+    "check": "The live instance test describes, queries and calls a second bakery by handle (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-16",
+    "check": "T-AGENT-4 checks the quoted author description in a model request (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-17",
+    "check": "T-TOOL-4 checks labeled rows and handles from a subscription (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-18",
+    "check": "T-TOOL-5 and T-TOOL-16 exercise the receipt, retry and recovery cases (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-19",
+    "check": "T-TOOL-14 follows the Home proposal to a decline or the person's event (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-20",
+    "check": "T-TOOL-6 checks server diagnostics and the live instance test checks the lifecycle (harness-binary, tests/fabric.rs)",
+    "package": "H.7"
+  },
+  {
+    "id": "TOOL-34",
+    "check": "T-TOOL-6 checks the Fabric save and dependency graph in tests/fabric.rs and tests/source.rs of harness-binary. The signed index request belongs to H.10.",
+    "package": "H.7"
   }
 ]
