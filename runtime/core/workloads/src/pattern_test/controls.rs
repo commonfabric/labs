@@ -19,6 +19,35 @@ struct Observation {
     style: Option<String>,
 }
 
+/// A component in a template instance. Child indexes follow the static
+/// template tree, so a sibling list changing length cannot shift them.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Toggle {
+    row: commonfabric_core_ir::identity::Id,
+    template: TemplateId,
+    path: Vec<usize>,
+    field: &'static str,
+}
+
+/// One event a person's press on a control sends, with the data the control
+/// gives it, as the browser host would deliver it.
+#[derive(Clone)]
+struct PressEvent<'a> {
+    binding: &'a EventBinding,
+    data: Map<String, Json>,
+    /// A state field the view does not bind, which the component flips and
+    /// keeps itself.
+    kept: Option<(Toggle, bool)>,
+}
+
+/// Slots belong to the nearest rendered element. A fragment or the active
+/// arm of a region passes the parent's slots through to its children.
+struct Slots<'a> {
+    own: String,
+    collapsible: bool,
+    toggle: Option<PressEvent<'a>>,
+}
+
 struct RenderedControl<'a> {
     tag: String,
     template: TemplateId,
@@ -29,6 +58,9 @@ struct RenderedControl<'a> {
     name: String,
     events: &'a PlanTable<Text, EventBinding>,
     row: &'a OutputRow,
+    /// The events a press sends, where the control's own component sends
+    /// them rather than its `click`, `submit` or `cf-submit` binding.
+    presses: Option<Vec<PressEvent<'a>>>,
 }
 
 impl RenderedControl<'_> {
@@ -44,6 +76,7 @@ struct Tree<'a> {
     projection: &'a client::views::Delivered,
     public: TimedLabel,
     controls: Vec<RenderedControl<'a>>,
+    path: Vec<usize>,
 }
 
 impl<'a> Tree<'a> {
@@ -199,8 +232,9 @@ impl<'a> Tree<'a> {
             projection,
             public,
             controls: vec![],
+            path: vec![],
         };
-        tree.visit(row, t, &plan.templates[&t].root)?;
+        tree.visit(row, t, &plan.templates[&t].root, None)?;
         Ok(tree)
     }
 
@@ -209,10 +243,17 @@ impl<'a> Tree<'a> {
         row: &'a OutputRow,
         t: TemplateId,
         node: &'a TemplateNode,
+        mut parent: Option<&mut Slots<'a>>,
     ) -> Result<String> {
+        let mut default_text = |text: String| {
+            if let Some(slots) = &mut parent {
+                slots.own.push_str(&text);
+            }
+            Ok(text)
+        };
         let (tag, attributes, events, children) = match node {
-            TemplateNode::Text { value } => return Ok(text(value)),
-            TemplateNode::Hole { hole } => return Ok(display(self.hole(row, t, *hole)?)),
+            TemplateNode::Text { value } => return default_text(text(value)),
+            TemplateNode::Hole { hole } => return default_text(display(self.hole(row, t, *hole)?)),
             TemplateNode::Region {
                 selector,
                 arms,
@@ -229,9 +270,9 @@ impl<'a> Tree<'a> {
                 let Some(&child) = arms.get(&arm).or(default.as_ref()) else {
                     return Ok(String::new());
                 };
-                return self.visit(row, child, &self.plan.templates[&child].root);
+                return self.visit(row, child, &self.plan.templates[&child].root, parent);
             }
-            TemplateNode::Fragment { children } => return self.children(row, t, children),
+            TemplateNode::Fragment { children } => return self.children(row, t, children, parent),
             TemplateNode::Element {
                 tag,
                 attributes,
@@ -259,6 +300,7 @@ impl<'a> Tree<'a> {
                         item_row,
                         *item,
                         &self.plan.templates[item].root,
+                        parent.as_deref_mut(),
                     )?);
                 }
                 return Ok(content);
@@ -282,21 +324,110 @@ impl<'a> Tree<'a> {
         {
             return Ok(String::new());
         }
+        // An absent or undefined attribute is false.
+        let flag = |name: &str| -> Result<bool> {
+            Ok(attr(name)?.is_some_and(|v| !v.is_empty() && v != "false"))
+        };
+        let tag_name = text(tag);
+        // A chip and a list item draw their own button, so a press reaches
+        // the events the component sends for it (CLIENT-30).
+        let press = |order: &[(&str, Option<(&str, Json)>)]| -> Vec<PressEvent<'a>> {
+            order
+                .iter()
+                .filter_map(|(event, data)| {
+                    events.get(&Text::from(*event)).map(|binding| PressEvent {
+                        binding,
+                        data: data
+                            .iter()
+                            .map(|(name, value)| (name.to_string(), value.clone()))
+                            .collect(),
+                        kept: None,
+                    })
+                })
+                .collect()
+        };
+        // A literal initializes the component once. Only a hole keeps
+        // writing the state from the view on later renders.
+        let kept = |field: &'static str| -> Result<Option<(Toggle, bool)>> {
+            if matches!(
+                attributes.get(&Text::from(field)),
+                Some(Attribute::Hole { .. })
+            ) {
+                return Ok(None);
+            }
+            Ok(Some((
+                Toggle {
+                    row: row.id,
+                    template: t,
+                    path: self.path.clone(),
+                    field,
+                },
+                flag(field)?,
+            )))
+        };
+        let disabled_item = tag_name == "cf-list-item" && flag("disabled")?;
+        let presses = match tag_name.as_str() {
+            "cf-chip" if flag("interactive")? => {
+                Some(press(&[("cf-click", None), ("click", None)]))
+            }
+            "cf-list-item" if disabled_item => Some(vec![]),
+            "cf-list-item" => {
+                let expand = flag("expandable")?
+                    .then(|| -> Result<_> { Ok(("expanded", json!(!flag("expanded")?))) })
+                    .transpose()?;
+                let mut order = vec![];
+                if let Some(data) = expand {
+                    order.push(("cf-expand", Some(data)));
+                }
+                order.extend([("cf-click", None), ("click", None)]);
+                let mut presses = press(&order);
+                for p in &mut presses {
+                    if p.data.contains_key("expanded") {
+                        p.kept = kept("expanded")?;
+                    }
+                }
+                Some(presses)
+            }
+            _ => None,
+        };
         let role = attr("role")?.unwrap_or_else(|| {
-            match text(tag).as_str() {
+            match tag_name.as_str() {
                 "input" | "textarea" | "cf-principal-input" | "cf-message-input" | "cf-input"
                 | "cf-textarea" => "textbox",
-                "button" | "cf-button" => "button",
+                "button" | "cf-button" | "cf-list-item" => "button",
+                "cf-chip" if presses.is_some() => "button",
                 "a" => "link",
                 "select" => "combobox",
                 _ => "",
             }
             .into()
         });
+        // The component shows its label where no child text overrides it.
         let label = attr("aria-label")?;
+        let shown = match tag_name.as_str() {
+            "cf-chip" | "cf-list-item" => attr("label")?.filter(|l| !l.is_empty()),
+            _ => None,
+        };
+        let removable = tag_name == "cf-chip" && flag("removable")?;
+        // Pressing a collapsible's trigger toggles the collapsible.
+        let toggle = if tag_name == "cf-collapsible" && !flag("disabled")? {
+            events
+                .get(&Text::from("cf-toggle"))
+                .map(|binding| -> Result<_> {
+                    Ok(PressEvent {
+                        binding,
+                        data: [("open".to_string(), json!(!flag("open")?))].into(),
+                        kept: kept("open")?,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let slot = attr("slot")?;
         let index = self.controls.len();
         self.controls.push(RenderedControl {
-            tag: text(tag),
+            tag: tag_name.clone(),
             children,
             template: t,
             attributes,
@@ -305,27 +436,84 @@ impl<'a> Tree<'a> {
             row,
             name: String::new(),
             content: String::new(),
+            presses,
         });
-        let content = self.children(row, t, children)?;
+        let mut slots = Slots {
+            own: String::new(),
+            collapsible: tag_name == "cf-collapsible",
+            toggle,
+        };
+        let slotted = matches!(
+            tag_name.as_str(),
+            "cf-collapsible" | "cf-chip" | "cf-list-item"
+        );
+        let content = self.children(row, t, children, slotted.then_some(&mut slots))?;
+        let own = slots.own;
+        if let Some(parent) = parent {
+            match slot.as_deref() {
+                None | Some("") => parent.own.push_str(&content),
+                Some("trigger") if parent.collapsible && !disabled_item => {
+                    let trigger = &mut self.controls[index];
+                    if trigger.role.is_empty() {
+                        trigger.role = "button".into();
+                    }
+                    // The trigger sends its own events before its click
+                    // reaches the collapsible.
+                    let mut presses = trigger
+                        .presses
+                        .take()
+                        .unwrap_or_else(|| press(&[("click", None)]));
+                    presses.extend(parent.toggle.clone());
+                    trigger.presses = Some(presses);
+                }
+                _ => {}
+            }
+        }
+        let named = match tag_name.as_str() {
+            "cf-chip" | "cf-list-item" if own.trim().is_empty() => shown.unwrap_or_default(),
+            "cf-chip" | "cf-list-item" => own,
+            _ => content.clone(),
+        };
         let node = &mut self.controls[index];
         node.name = label
             .as_deref()
-            .unwrap_or(&content)
+            .unwrap_or(&named)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
         node.content.clone_from(&content);
+        if removable {
+            // The chip's remove button is named after the chip.
+            let name = format!("Remove {}", node.name).trim_end().to_string();
+            self.controls.push(RenderedControl {
+                tag: String::new(),
+                children: &[],
+                template: t,
+                attributes,
+                role: "button".into(),
+                events,
+                row,
+                name,
+                content: String::new(),
+                presses: Some(press(&[("cf-remove", None)])),
+            });
+        }
         Ok(content)
     }
+
     fn children(
         &mut self,
         row: &'a OutputRow,
         t: TemplateId,
         children: &'a [TemplateNode],
+        mut slots: Option<&mut Slots<'a>>,
     ) -> Result<String> {
         let mut result = String::new();
-        for child in children {
-            result.push_str(&self.visit(row, t, child)?);
+        for (slot_index, child) in children.iter().enumerate() {
+            self.path.push(slot_index);
+            let content = self.visit(row, t, child, slots.as_deref_mut())?;
+            self.path.pop();
+            result.push_str(&content);
         }
         Ok(result)
     }
@@ -441,6 +629,7 @@ impl Runner<'_> {
             events,
             row,
             name,
+            presses,
             ..
         } = hit.ok_or_else(|| format!("control not found; received [{}]", visible()))?;
         if matches!(action, Activation::Lacks) || found.next().is_some() {
@@ -470,6 +659,68 @@ impl Runner<'_> {
                     return Ok(Some(execution::refused(ReasonClass::Evidence)));
                 }
             }
+        }
+        if let (Activation::Press, Some(presses), None) = (action, presses, review) {
+            // Each event the press sends is its own gesture, as in the
+            // browser. They read the row as the press found it, and the
+            // first one refused ends the press.
+            let mut gestures = vec![];
+            for press in presses {
+                let EventBindingTarget::Handler { handler } = press.binding.target else {
+                    return Err("unresolved control binding".into());
+                };
+                let TypeDef::Row { fields } =
+                    &plan.types[press.binding.argument_row_type.0 as usize]
+                else {
+                    return Err("expected an event row".into());
+                };
+                let mut args = PlanTable::new();
+                for (&id, argument) in &press.binding.arguments {
+                    let datum = match argument {
+                        EventArgument::Column { field } => {
+                            row.field(*field).map_err(debug)?.clone()
+                        }
+                        EventArgument::Constant { value } => tree.constant(*value)?,
+                        EventArgument::Payload { name } => {
+                            let name = text(name);
+                            let next;
+                            let v = if let Some((toggle, initial)) = &press.kept
+                                && toggle.field == name
+                            {
+                                let state = self
+                                    .toggled
+                                    .entry((actor, index, toggle.clone()))
+                                    .or_insert(*initial);
+                                *state = !*state;
+                                next = json!(*state);
+                                &next
+                            } else {
+                                press
+                                    .data
+                                    .get(&name)
+                                    .ok_or_else(|| format!("missing field {name}"))?
+                            };
+                            value::datum(&plan, fields[&id].ty, v, &tree.public)?
+                        }
+                        _ => return Err("unresolved event argument".into()),
+                    };
+                    args.insert(id.0, datum);
+                }
+                gestures.push((
+                    handler,
+                    Datum::new(Value::Record(args), tree.public.clone()),
+                ));
+            }
+            let mut outcome = None;
+            for (handler, arg) in gestures {
+                let disposition = self.send(actor, index, handler, arg, None)?;
+                let committed = matches!(disposition, Disposition::Committed { .. });
+                outcome = Some(disposition);
+                if !committed {
+                    break;
+                }
+            }
+            return Ok(outcome);
         }
         let send = tag == "cf-message-input" && events.contains_key(&Text::from("cf-send"));
         let draft = if send {
