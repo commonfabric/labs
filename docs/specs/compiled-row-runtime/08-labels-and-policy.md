@@ -516,19 +516,25 @@ timing the engine reports, and an audit record.
   any.
 - **LABEL-109.** A title and the address of an inside link are values shown to
   the viewer, and each is checked as any hole is, the address under the label
-  its reference carries (DATA-12). Following a link sends a value out: an
-  outside link sends its URL to the site the URL names, and an inside link
-  whose target is on another deployment sends that deployment the address, as
-  the person ([ADDR-5](18-addresses.md#the-authority)). Each is a release of
-  that value, and what admits it is the person's own activation of a link that
-  only a viewer who may read the value is shown. Nothing is sent before the
-  person acts ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
-  An activation is consent to what the person could see. An outside URL needs
-  no review where it is a constant of the plan, or where it carries a person's
-  authorship and reached the hole unchanged (LABEL-46). Any other URL was
-  composed by a pattern's code, by a connector's response, or by a model, and
-  may hold data that the link's text does not show, so the host shows it whole
-  before it opens. The server states which, with the hole's value.
+  its reference carries (DATA-12). An outside link is an egress. Following it
+  sends the URL to its destination: the site an `http` or `https` URL names,
+  the mail program and the addressee for `mailto`, and the dialer for `tel`.
+  An inside link whose target is on another deployment sends that deployment
+  the address, as the person ([ADDR-5](18-addresses.md#the-authority)). The
+  label kernel decides each as it decides any release: the value is sent to
+  the client only where its label flows to the destination under the release
+  ceiling that applies, and it is refused otherwise. What admits a release is
+  the integrity of where the URL came from, and the person's activation is the
+  act that sends it. A URL that is a constant of the plan carries the plan's
+  integrity and no data. A URL that carries a person's authorship and reached
+  the hole unchanged is that person's own (LABEL-46). A URL that code composed
+  from other values, a search location built from a query included, is
+  released only by an exchange rule whose guard is intent stated upstream,
+  such as the authored query it was built from. The rules are those §13.13 of
+  the specification gives an agent's browser session for a navigation, read
+  for a person's own browser. No surface of the host reviews a URL, and
+  nothing is sent before the person acts
+  ([CLIENT-110](09-client-and-rendering.md#links-and-the-title)).
 - **LABEL-35.** The paired-worlds test in
   [Verification](14-verification.md) holds every program to this: two states
   that differ only in data a viewer may not read give that viewer identical
@@ -984,12 +990,14 @@ requirements are changed to say so when this engine implements D13.
   one of them may not read one row. That member's bytes hold neither the URL
   nor a refusal that differs from an absent row's, in two worlds that differ
   only in that row. A URL that a person typed and a handler stored unchanged
-  is sent with no review asked, as is a URL that is a constant of the plan. A
-  URL that a handler built from a constant and a field, a URL from a
-  connector's response, and a URL in a model's result are each sent with a
-  review asked. An inside link whose reference was taken from a list the
-  viewer may not read is refused though its target is public. No request
-  leaves the client for any of these before an activation.
+  is sent, as is a URL that is a constant of the plan, and a `tel` and a
+  `mailto` location under the same rule. A search location that a handler
+  built from a query the person authored is sent where an exchange rule
+  releases it, and is refused where the query came from a connector's response
+  or a model's result. A URL that holds a field above the release ceiling is
+  refused whatever its link's text shows. An inside link whose reference was
+  taken from a list the viewer may not read is refused though its target is
+  public. No request leaves the client for any of these before an activation.
 - **T-LABEL-33. Wishes.** A home offers, under the name a plan wishes
   for, a profile that represents another principal. The wisher's input,
   which requires a profile that represents the acting principal, is
@@ -1134,6 +1142,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Who reads the member list | A principal whose role is `reader` or higher reads the list of a space's members, and a pattern reads it as its reader, labeled with the space (SPACE-16, SPACE-21, LANG-125, LANG-129). The record of membership changes stays with owners. The list is to move under a label of its own, which module 21 lists as an open question. |
 | The label of a presence entry | An entry, with its principal and the fact that its session is connected, is released to every session that may read the presence field. A published value is relayed under the label that the client's kernel derived, where the server finds that the label flows to the field's (LABEL-106). |
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
+| Following a link | A link's URL leaves by a release that the label kernel decides under a release ceiling, by the integrity of where the URL came from. No surface of the host reviews it, `mailto` and `tel` follow the same rule, and nothing is opened with no gesture (LABEL-109). |
 | The acting principal of a firing that a person's write caused | A rule that issues an event once runs as its writer: the firing has the acting principal of the event whose commit caused it, is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
 
 ### Parked
@@ -1167,7 +1176,7 @@ proposed.
 | Binding a prompt slot | LABEL-101 proposes the evidence that binds a role to one capture and the lifetime of its influence. The specification has to settle which fields and checks are required. |
 | Admission by origin | LABEL-102 extends the ingest row above. The confidentiality added by each origin and the distinct claims of URL and tool receipts need a ruling. |
 | Session-scope values recorded as event inputs in the batch log | A value that lives only in a session is written to a durable log when a handler reads it |
-| Opening a link | LABEL-109 treats a person's activation of a link as the release of an outside URL to its site and of an address to another deployment, and asks for a review of a URL that no person authored. The specification has no rule for a release a viewer makes by following a link |
+| The exchange rules that release a link's URL | LABEL-109 releases a composed URL, a search location included, only by an exchange rule guarded by intent stated upstream, after §13.13. The specification has to state those rules, their guards, and the release ceiling for a person's own browser, and for `mailto` and `tel` |
 | The acting principal of a sent event | CORE-102 runs an event one handler sends to another instance's verb as the principal of the event that caused it, with the sender's plan counted in its integrity. The specification has to say whose authority a sent event carries. |
 | The labels of a text field's version, its anchors, and presence in it | LABEL-95 gives an anchor's offset the join of its writer's label and the text field's label, gives the version the field's label, and releases carets only to sessions that may read the field. The specification has to state what a position in a labeled text reveals. |
 | An integrity a reader requires | LABEL-92 and LABEL-93 treat a value that does not carry an integrity its reader requires as withheld from that reader, so strict and `skip` apply as they do for confidentiality, a handler that requires it is not run, and a derived value is unavailable. The owner's direction is that this is the same case as confidentiality. The specification has to state it, and what the outcome's label is. One consequence to decide: a reader that requires integrity over a collection is refused by any member that permits no `skip`, though the reader chose the requirement. Whether the reader's own requirement is enough to drop such a row is part of this ruling. |

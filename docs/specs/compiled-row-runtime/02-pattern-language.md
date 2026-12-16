@@ -736,7 +736,7 @@ ends.
   what it opens. A reference to an instance or to a row, in the instance's
   space or in another, makes an _inside link_: it asks the host to show what
   the reference designates. A `string` makes an _outside link_: a location
-  with the scheme `http` or `https`. A string is never read as an address
+  with the scheme `http`, `https`, `mailto`, or `tel`. A string is never read as an address
   ([ADDR-16](18-addresses.md#resolution)), so no text becomes an inside link
   (DATA-8). An `href` that is `undefined` opens nothing, and the element is
   drawn as its children. `href` on an `a` is the only attribute of the

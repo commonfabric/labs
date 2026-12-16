@@ -787,18 +787,18 @@ LANG-140](02-pattern-language.md#views)).
   reconnection or a reload, or an event no gesture sent.
 - **CLIENT-110.** The `href` hole of an outside link has a sink class of its
   own. The value is read as a URL (CLIENT-63), and it is refused unless its
-  scheme is `http` or `https`, it names a host, and it holds no user name and
-  no password. A refused link is drawn as its children. The client requests
-  nothing from the location before the person activates the link: no preview,
-  no icon, and no load ahead of the gesture. On the person's trusted
-  activation the host application opens the location in a new browsing context
-  that has no opener and is sent no referrer. It never loads the location in
-  the page or in a frame of the page. Where
-  [LABEL-109](08-labels-and-policy.md#observations) asks for a review, the
-  host first shows the whole URL on its own surface, outside every pattern's
-  elements as the surface of CLIENT-73 is, and opens the location only when
-  the person confirms there. Which links ask for one is stated by the server
-  with the hole's value, and the host decides nothing about it (CLIENT-2).
+  scheme is `http`, `https`, `mailto`, or `tel`. An `http` or `https` location
+  also names a host and holds no user name and no password. The server sends
+  the value only where [LABEL-109](08-labels-and-policy.md#observations)
+  admits its release to the destination, and the host decides nothing about it
+  (CLIENT-2). A refused link is drawn as its children, and the client is sent
+  no URL for it. The client requests nothing from the location before the
+  person activates the link: no preview, no icon, and no load ahead of the
+  gesture. On the person's trusted activation the host application opens an
+  `http` or `https` location in a new browsing context that has no opener and
+  is sent no referrer, and never in the page or in a frame of the page. It
+  hands a `mailto` or `tel` location to the device's program for that scheme.
+  No surface of the host reviews a URL.
 - **CLIENT-111.** The title of the instance the address designates is sent
   with the first screen and with each change, checked as a hole of the sink
   class of text is (CLIENT-62). The host application shows it as plain text
@@ -1316,13 +1316,15 @@ process, with the registered `cf-*` components.
   whose reference the viewer may not read is drawn as its children, and the
   bytes sent to that session hold no address for it. An outside link makes no
   request before it is activated, and its activation opens a new tab that has
-  no opener and receives no referrer, while the page stays. Strings with the
-  schemes `javascript`, `data`, `blob`, `file`, and `cf`, a string with a user
-  name, and a string that is no URL each give a link that opens nothing. A
-  link whose URL a handler composed opens only after the person confirms on
-  the host's surface, which shows the whole URL. A synthetic click dispatched
-  by a script in the page opens nothing. A guest frame that calls
-  `window.open` or sets its parent's location opens and moves nothing.
+  no opener and receives no referrer, while the page stays. A `tel` link and a
+  `mailto` link are handed to the device's program on activation. Strings with
+  the schemes `javascript`, `data`, `blob`, `file`, and `cf`, an `https`
+  string with a user name, and a string that is no URL each give a link that
+  opens nothing. A link whose URL no rule releases is drawn as its children,
+  the session's bytes hold no URL for it, and the host shows no surface. A
+  synthetic click dispatched by a script in the page opens nothing. A guest
+  frame that calls `window.open` or sets its parent's location opens and moves
+  nothing.
 - **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
   1 MiB, and its plan is installed in a second space with no bundle. The
   bytes of the first screen, and of every `frame` of one recorded session,
@@ -1378,7 +1380,7 @@ Three items remain open in that table.
 | --- | --- |
 | Comparing hidden atoms across sessions | CLIENT-20 and CLIENT-89 allow comparisons across sessions of the same issuer on one deployment. |
 | Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
-| Opening a link | LABEL-109 treats a person's activation of a link as the release of an outside URL to its site and of an address to another deployment, and asks for a review of a URL that no person authored. |
+| The exchange rules that release a link's URL | LABEL-109 releases a composed URL only by an exchange rule guarded by intent stated upstream, and the specification has yet to state those rules for a person's own browser. |
 
 ## Open questions
 
@@ -1416,12 +1418,6 @@ Three items remain open in that table.
 - **A link from a guest frame.** A guest can open nothing (CLIENT-108), and
   the bridge has no message by which it asks its host to. A pattern that wants
   one draws the link beside the frame.
-- **Other schemes.** An outside link admits `http` and `https` (CLIENT-110).
-  Whether `mailto` and `tel` are admitted, each of which hands text to another
-  program on the device, is not decided.
-- **Showing an address with no gesture.** Nothing moves a person to another
-  instance unless they act (CLIENT-109), so a pattern cannot send a person on
-  when a step finishes on another device or after a rule runs.
 - **The reference client hardware** for CLIENT-61 is not named.
 - **Which component attributes take typed object values**, such as a style
   object, is settled with the component library's owners.
