@@ -898,7 +898,13 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
             .received
             .iter()
             .filter(|request| request.method == "POST" && request.target == "/calls")
-            .map(|request| (request.arrived, request.left.unwrap_or(Duration::MAX)))
+            .map(|request| {
+                // The work on a call ends when its response leaves, or when
+                // its caller has gone.
+                let ends = [request.left, request.closed, request.dropped];
+                let ended = ends.into_iter().flatten().min();
+                (request.arrived, ended.unwrap_or(Duration::MAX))
+            })
             .collect();
         spans.sort();
         let found = spans.windows(2).any(|pair| pair[1].0 < pair[0].1);

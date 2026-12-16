@@ -378,9 +378,25 @@ impl Handler for Shared {
                 ("POST", "/calls", _) => match self.start_call(&mut state, &request) {
                     Started::Answered(response) => response,
                     Started::Takes(time, response) => {
-                        drop(state);
-                        std::thread::sleep(time);
-                        state = self.lock();
+                        // The work ends early where the harness is gone, as
+                        // one whose process was killed is.
+                        let until = Instant::now() + time;
+                        loop {
+                            let left = until.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            state = self
+                                .changed
+                                .wait_timeout(state, left.min(CLOSED_INTERVAL))
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .0;
+                            if peer.closed() {
+                                state.received[index].closed = Some(clock::now());
+                                self.changed.notify_all();
+                                return Reply::Drop;
+                            }
+                        }
                         response
                     }
                     Started::Held => {
