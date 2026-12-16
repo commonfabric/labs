@@ -389,6 +389,7 @@ mod tests {
                 json!({
                     "id":hex::encode([7;16]), "role":"reader", "addressee":null,
                     "max_uses":2,"expires_at_ms":500,"note":"Join",
+                    "space_name":null,"inviter_name":null,
                     "secret_digest":hex::encode(content_hash(&[4;32]))
                 }),
             ),
