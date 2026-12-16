@@ -285,10 +285,8 @@ describe("events", () => {
       template(element(
         "form",
         [
-          element("input", [], [], [["change", binding("checked")], [
-            "input",
-            binding("value"),
-          ]]),
+          element("input", [], [], [["change", binding("checked")]]),
+          element("input", [], [], [["input", binding("value")]]),
         ],
         [],
         [["submit", binding()]],
@@ -303,11 +301,11 @@ describe("events", () => {
     ).toEqual([]);
     const [first, second] = root.elements("form");
     for (const [index, form] of [first, second].entries()) {
-      const [input] = form.elements("input");
+      const [checkbox, input] = form.elements("input");
+      checkbox.setAttribute("type", "checkbox");
+      checkbox.checked = index === 1;
+      checkbox.dispatch(new Event("change"));
       input.value = index === 0 ? "one\ud800" : "two";
-      input.setAttribute("type", "checkbox");
-      input.checked = index === 1;
-      input.dispatch(new Event("change"));
       const event = new Event("input");
       Object.defineProperty(event, "ignored", {
         get: () => {
@@ -516,19 +514,17 @@ describe("events", () => {
     renderer.registerTemplate(
       key(1),
       template(
-        element("input", [], [], [["input", binding("value", "checked")]]),
+        element("input", [], [], [["input", binding("value", "type")]]),
       ),
     );
     expect(renderer.apply([mount(1, 1)])).toEqual([]);
     const [input] = root.elements("input");
-    input.setAttribute("type", "radio");
     input.value = "stale";
-    input.checked = true;
     input.dispatch(new Event("input"));
     expect(events.length).toBe(1);
     expect(Object.entries(events[0].handles)).toEqual([
       ["value", undefined],
-      ["checked", true],
+      ["type", "input"],
     ]);
   });
 

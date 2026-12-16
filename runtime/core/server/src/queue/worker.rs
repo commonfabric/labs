@@ -327,6 +327,11 @@ pub(crate) struct Paused {
 }
 
 impl Paused {
+    /// The dictionary the writer resumes with after the directory turn.
+    pub(crate) fn labels_mut(&mut self) -> &mut LabelStore {
+        &mut self.labels
+    }
+
     /// Adopts the committed dictionary while the directory owns the writer.
     pub(crate) fn replace_labels(&mut self, labels: LabelStore) {
         self.labels = labels;

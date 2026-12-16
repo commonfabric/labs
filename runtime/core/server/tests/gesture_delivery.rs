@@ -273,6 +273,31 @@ fn publish(text: &str) -> Gesture<'_> {
 }
 
 #[tokio::test]
+async fn everyone_writer_joining_a_live_engine_publishes_with_their_own_authorship() {
+    let source = r#"
+import { handler, pattern, principalOf, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";
+interface State { published: PerSpace<Default<string, "">> }
+const publish = handler<{ detail: { value: string } }, State>(({ detail }, s, { issuer }) => {
+  if (principalOf(detail.value, "authored-by") !== issuer) throw new Error("Wrong supplier");
+  s.published = detail.value;
+});
+export const Editor = pattern((s: PatternState<State>) => ({
+  [UI]: <div><cf-input oncf-submit={publish(s)} /><p>{s.published}</p></div>
+}));
+"#;
+
+    let mut app = Harness::everyone_writes(compile(source), &[1, 2]).await;
+    let delivery = app.fire(1, publish("second writer")).await;
+    assert!(
+        matches!(delivery.outcome, Some(Outcome::Committed { .. })),
+        "{:?}",
+        delivery.outcome
+    );
+    assert_eq!(app.view(0).one("p").text, "second writer");
+    app.shutdown().await;
+}
+
+#[tokio::test]
 async fn entered_text_has_the_authenticated_supplier_and_can_be_published() {
     let source = r#"
 import { handler, pattern, principalOf, UI, type PatternState, type PerSpace, type Default } from "@commonfabric/pattern-language";

@@ -190,6 +190,33 @@ describe("event fields", () => {
   });
 
   for (const type of ["input", "change"]) {
+    it(`omits a checkbox or radio value on ${type} as the input type changes`, () => {
+      const events: RenderEvent[] = [];
+      const { renderer, root } = fixture({ onEvent: (e) => events.push(e) });
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("input", [], [["type", { kind: "Hole", hole: 0 }]], [
+            [type, fields("value", "checked", "type")],
+          ]),
+          [{ kind: "Attribute" }],
+        ),
+      );
+      expect(renderer.apply([mount(1, 1)])).toEqual([]);
+      const [control] = root.elements("input");
+      for (const kind of ["checkbox", "RADIO", "text"]) {
+        expect(renderer.apply([setHole(1, 0, kind)])).toEqual([]);
+        control.value = kind === "text" ? "typed" : secret;
+        control.checked = kind === "checkbox";
+        control.dispatch(new Event(type));
+      }
+      expect(events.map((e) => e.payload)).toEqual([
+        { checked: true, type },
+        { checked: false, type },
+        { value: "typed", type },
+      ]);
+    });
+
     it(`read ${type} from the control, ignoring custom detail and unrelated fields`, () => {
       for (const tag of ["input", "select", "textarea"]) {
         const node = element(tag, [{ kind: "Hole", hole: 0 }], [], [[

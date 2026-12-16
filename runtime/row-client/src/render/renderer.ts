@@ -1213,12 +1213,11 @@ function enteredValue(element: DomElement, event: Event, name: string) {
       element instanceof HTMLSelectElement)
   ) return;
   if (name === "type") return event.type;
-  if (name === "value") return scalarEventValue(Reflect.get(element, name));
-  if (tag === "input" && name === "checked") {
-    const type = element.getAttribute("type")?.toLowerCase();
-    if (type === "checkbox" || type === "radio") {
-      return scalarEventValue(Reflect.get(element, name));
-    }
+  const type = element.getAttribute("type")?.toLowerCase();
+  const checkable = tag === "input" &&
+    (type === "checkbox" || type === "radio");
+  if (name === (checkable ? "checked" : "value")) {
+    return scalarEventValue(Reflect.get(element, name));
   }
 }
 

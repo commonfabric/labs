@@ -331,10 +331,11 @@ person's input
 A field the host cannot supply is absent, so the core refuses a binding that
 requests it.
 
-- A native `input`, `textarea` or `select` supplies `value` and the event's
-  `type` on its own `input` and `change` events. Only checkbox and radio inputs
-  supply `checked`. Native pointer movement supplies `x` and `y` for presence.
-  Clicking or focusing a control supplies none of its contents.
+- A native `input`, `textarea` or `select` supplies the event's `type` on its
+  own `input` and `change` events. Checkbox and radio inputs supply only
+  `checked` and `type`. Other inputs, textareas and selects supply `value` and
+  `type`. Native pointer movement supplies `x` and `y` for presence. Clicking or
+  focusing a control supplies none of its contents.
 - A component supplies only its own event's fields listed in `EVENT_DATA` in
   [the renderer](src/render/renderer.ts). Other tags, events and fields supply
   no scalar detail. The renderer ignores a nested control's edits and custom

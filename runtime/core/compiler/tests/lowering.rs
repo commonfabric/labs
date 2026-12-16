@@ -3471,12 +3471,14 @@ const typed=handler<{value:string},State>((e,s)=>{s.text=e.value;});
 interface Change {detail:{value:string}}
 const nested=handler<Change,State>((e,s)=>{s.text=e.detail.value;});
 const ticked=handler<{checked:boolean},State>((e,s)=>{s.text=e.checked?"yes":"no";});
+const kind=handler<{type:string},State>((e,s)=>{s.text=e.type;});
 const moved=handler<{x:number;y:number},State>((e,s)=>{s.text=`${e.x},${e.y}`;});
 const key=handler<{key:string;shiftKey:boolean},State>((e,s)=>{s.text=e.key;});
 const copy=handler<{textContent:string},State>((e,s)=>{s.text=e.textContent;});
 const echo=handler<{oldValue?:string},State>((e,s)=>{s.text=e.oldValue??"";});
 export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved(s)}>
 <input type={"radio"} onChange={ticked(s)}/>
+<input type={s.text} onInput={kind(s)}/>
 <cf-input oncf-input={nested(s)} oncf-keydown={key(s)}/>
 <cf-textarea oncf-change={typed(s)}/>
 <cf-checkbox oncf-change={ticked(s)}/>
@@ -3486,6 +3488,9 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div onPointerMove={moved
     for binding in [
         r#"<input value={s.text} onClick={typed(s)}/>"#,
         r#"<input type="text" onInput={ticked(s)}/>"#,
+        r#"<input type="checkbox" value={s.text} onChange={typed(s)}/>"#,
+        r#"<input type={"RADIO"} value={s.text} onInput={typed(s)}/>"#,
+        r#"<input type={s.text} onInput={typed(s)}/>"#,
         r#"<input type={s.text} onChange={ticked(s)}/>"#,
         "<div onPointerMove={copy(s)}/>",
         "<div onInput={typed(s)}/>",

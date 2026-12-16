@@ -152,7 +152,7 @@ pub struct BrowserBindings {
     connections: Arc<SpaceIdentity>,
     installations: BTreeMap<LineageId, install::State>,
     root: Option<image::Root>,
-    supplied: BTreeMap<[u8; 32], u32>,
+    supplied: Arc<std::sync::RwLock<BTreeMap<PrincipalId, u32>>>,
 }
 
 fn subject(principal: PrincipalId) -> String {
@@ -400,35 +400,50 @@ impl BrowserBindings {
         Ok(())
     }
 
-    fn prepare_labels(&mut self, store: &mut Store) -> HostResult<LabelStore> {
+    fn prepare_labels(&self, store: &mut Store) -> HostResult<LabelStore> {
+        let mut labels = LabelStore::open(store)?;
+        self.register_principals(store, &mut labels, &self.principals)?;
+        Ok(labels)
+    }
+
+    fn register_principals(
+        &self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        principals: &[PrincipalId],
+    ) -> HostResult<()> {
         let mut initial = Vec::new();
         for (_, asset) in self.assets.installed_plans() {
-            for &principal in &self.principals {
+            for &principal in principals {
                 for def in asset.installed.verified().executable().policies.values() {
                     initial.push(confidentiality(def, &subject(principal))?);
                 }
             }
         }
-        let mut labels = LabelStore::open(store)?;
         labels.write(store, |tx| {
             tx.intern_class(Label::default())?;
             for label in initial {
                 tx.intern_class(label)?;
             }
-            for &principal in &self.principals {
+            for &principal in principals {
                 for label in principal_labels(principal) {
                     tx.intern_class(label)?;
                 }
             }
             Ok(())
         })?;
-        for &principal in &self.principals {
-            self.supplied.insert(
-                principal.0,
-                class(&labels, client::supplied_label(subject(principal)))?,
+        // Admission can use a supplier class only after the dictionary commits.
+        let mut supplied = self
+            .supplied
+            .write()
+            .map_err(|_| "Supplier lock poisoned")?;
+        for &principal in principals {
+            supplied.insert(
+                principal,
+                class(labels, client::supplied_label(subject(principal)))?,
             );
         }
-        Ok(labels)
+        Ok(())
     }
 
     fn initial_rows(
@@ -1940,9 +1955,12 @@ impl Bindings for BrowserBindings {
                 .ok_or(ReasonClass::NotFound)?;
             let plan_hash = message.plan.ok_or(ReasonClass::Invalid)?;
             let verified = asset.installed.verified();
-            if assets.root(hash).is_none()
-                && (!supplied.contains_key(&actor.principal.0) || is_refresh(message))
-            {
+            let supplier = supplied
+                .read()
+                .map_err(|_| ReasonClass::Unavailable)?
+                .get(&actor.principal)
+                .copied();
+            if assets.root(hash).is_none() && (supplier.is_none() || is_refresh(message)) {
                 return Err(ReasonClass::NotFound);
             }
             if is_refresh(message) {
@@ -1987,9 +2005,7 @@ impl Bindings for BrowserBindings {
             let label = if message.handler == EDIT {
                 0
             } else {
-                *supplied
-                    .get(&actor.principal.0)
-                    .ok_or(ReasonClass::NotFound)?
+                supplier.ok_or(ReasonClass::NotFound)?
             };
             let mut arguments = vec![LoggedArgument {
                 value: message.arguments.clone(),
@@ -2452,6 +2468,25 @@ impl ExecSpaceCore {
         &mut self,
     ) -> &mut BTreeMap<SessionId, crate::lifecycle::chain::Verified> {
         &mut self.bindings.roots.sessions
+    }
+
+    /// Writers covered by `Everyone` can first appear after admission starts.
+    pub(crate) fn prepare_writer(
+        &self,
+        store: &mut Store,
+        labels: &mut LabelStore,
+        actor: PrincipalId,
+    ) -> HostResult<()> {
+        let known = self
+            .bindings
+            .supplied
+            .read()
+            .map_err(|_| "Supplier lock poisoned")?
+            .contains_key(&actor);
+        if !known && role(actor, &self.bindings.roots.roles) >= Some(Role::Writer) {
+            self.bindings.register_principals(store, labels, &[actor])?;
+        }
+        Ok(())
     }
 
     pub(crate) fn route_roots(&mut self, space: [u8; 32], roles: SpaceRoles, homes: roots::Homes) {

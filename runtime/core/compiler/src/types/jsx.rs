@@ -592,12 +592,12 @@ impl<'a> Checker<'a, '_> {
 /// can ignore fields or take no argument. Every unlisted event sends none.
 fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
     match (tag, attribute) {
-        ("input", "onInput" | "onChange") if checkable(open) => T::record([
-            ("value", T::String),
-            ("checked", T::Bool),
-            ("type", T::String),
-        ]),
-        ("input" | "textarea" | "select", "onInput" | "onChange") => {
+        ("input", "onInput" | "onChange") => match checkable(open) {
+            Some(true) => T::record([("checked", T::Bool), ("type", T::String)]),
+            Some(false) => T::record([("value", T::String), ("type", T::String)]),
+            None => T::record([("type", T::String)]),
+        },
+        ("textarea" | "select", "onInput" | "onChange") => {
             T::record([("value", T::String), ("type", T::String)])
         }
         (_, "onPointerMove") if !tag.contains('-') => {
@@ -653,14 +653,14 @@ fn text_data() -> Ty {
     ])
 }
 
-/// Only a statically checkable input guarantees a checked state.
-fn checkable(open: &JSXOpeningElement) -> bool {
-    open.attributes.iter().any(|item| {
+/// A dynamic input type guarantees only the event name.
+fn checkable(open: &JSXOpeningElement) -> Option<bool> {
+    for item in &open.attributes {
         let JSXAttributeItem::Attribute(a) = item else {
-            return false;
+            continue;
         };
         if !matches!(&a.name, JSXAttributeName::Identifier(id) if id.name == "type") {
-            return false;
+            continue;
         }
         let literal = match &a.value {
             Some(JSXAttributeValue::StringLiteral(l)) => crate::frontend::jsx_attribute(l),
@@ -670,15 +670,18 @@ fn checkable(open: &JSXOpeningElement) -> bool {
                     .as_expression()
                     .map(Expression::get_inner_expression)
                 else {
-                    return false;
+                    return None;
                 };
                 l.value.as_str().into()
             }
-            _ => return false,
+            _ => return None,
         };
-        literal.index_key().eq_ignore_ascii_case(b"checkbox")
-            || literal.index_key().eq_ignore_ascii_case(b"radio")
-    })
+        return Some(
+            literal.index_key().eq_ignore_ascii_case(b"checkbox")
+                || literal.index_key().eq_ignore_ascii_case(b"radio"),
+        );
+    }
+    Some(false)
 }
 
 fn attribute_type(text: &str) -> Option<Ty> {

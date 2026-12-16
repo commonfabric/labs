@@ -308,6 +308,13 @@ impl Live {
         }
         let engine = self.engine.as_mut().unwrap();
 
+        if writing || !engine.clients.contains_key(&peer.id) {
+            engine.core.prepare_writer(
+                &mut store,
+                engine.paused.as_mut().unwrap().labels_mut(),
+                actor,
+            )?;
+        }
         let queue = &engine.queue;
         engine.clients.retain(|_, c| {
             let live = c
