@@ -1325,6 +1325,57 @@ async fn t_agent_15_canceling_during_a_call_cancels_the_call_at_its_provider() {
 }
 
 #[tokio::test]
+async fn agent_18_a_call_is_not_sent_once_a_cancel_was_accepted() {
+    // The request to cancel is stored at each of the last two moments before
+    // a change the gate allows would be sent: while the model answers with
+    // the call, and after the gate, when the loop says that the call starts.
+    for after_the_gate in [false, true] {
+        let world = World::new(profile(), vec![change()]);
+        world
+            .script
+            .push([calls(&[("change", json!({}))]), says("never sent")]);
+        let session = world.open("one").await;
+        let accepted = Arc::new(Mutex::new(Vec::new()));
+        let cancel = {
+            let (harness, session) = (world.harness.clone(), session.clone());
+            let accepted = accepted.clone();
+            move || {
+                let (harness, session) = (harness.clone(), session.clone());
+                accepted
+                    .lock()
+                    .unwrap()
+                    .push(arrive(async move { harness.cancel(&session).await }));
+            }
+        };
+        if after_the_gate {
+            *world.notices.1.lock().unwrap() = Some(Box::new(move |notice| {
+                if matches!(notice.body, NoticeBody::ToolCallStarted { .. }) {
+                    cancel();
+                }
+            }));
+        } else {
+            *world.script.on_request.lock().unwrap() = Some(Box::new(move |_| cancel()));
+        }
+
+        let report = world
+            .turn(&session, vec![command("delete the draft")])
+            .await;
+
+        assert_eq!(report.outcome, RunOutcome::Cancelled, "{after_the_gate}");
+        let accepted = std::mem::take(&mut *accepted.lock().unwrap());
+        assert_eq!(accepted.len(), 1, "{after_the_gate}");
+        for cancel in accepted {
+            cancel.await.unwrap().unwrap();
+        }
+        assert!(
+            world.kit.received.lock().unwrap().is_empty(),
+            "{after_the_gate}"
+        );
+        assert_eq!(world.script.seen().len(), 1, "{after_the_gate}");
+    }
+}
+
+#[tokio::test]
 async fn t_agent_7_a_changing_call_passes_the_gate_on_a_direct_command_with_evidence() {
     let world = World::new(profile(), vec![change()]);
     world

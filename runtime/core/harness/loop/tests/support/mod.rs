@@ -695,12 +695,18 @@ impl Clock for TestClock {
     }
 }
 
+/// What a test does when a run gives a notice.
+pub type OnNotice = Box<dyn Fn(&Notice) + Send + Sync>;
+
 /// Collects the notices of runs.
 #[derive(Default)]
-pub struct Collected(pub Mutex<Vec<Notice>>);
+pub struct Collected(pub Mutex<Vec<Notice>>, pub Mutex<Option<OnNotice>>);
 
 impl Notices for Collected {
     fn notice(&self, notice: Notice) {
+        if let Some(act) = &*self.1.lock().unwrap() {
+            act(&notice);
+        }
         self.0.lock().unwrap().push(notice);
     }
 }
