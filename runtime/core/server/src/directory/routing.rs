@@ -1218,7 +1218,8 @@ impl Shared {
                         peer.send(bytes);
                         return slot.update(|live| {
                             let (mut live, changed) = live.fire_issues(
-                                peer,
+                                Some(peer),
+                                peer.session.principal,
                                 instance,
                                 &installed,
                                 Some(view),

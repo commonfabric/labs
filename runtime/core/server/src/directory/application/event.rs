@@ -42,7 +42,7 @@ mod issues;
 #[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
     Issue(
-        &'a Peer,
+        Option<&'a Peer>,
         RuleId,
         [u8; 32],
         &'a Datum,
@@ -81,6 +81,7 @@ impl Live {
                 };
             return Ok((self, rejected(class), false));
         }
+        let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
         use crate::directory::system::{PROPOSALS, REQUESTS};
         let proposals = installed.hash == PROPOSALS.hash();
@@ -485,12 +486,30 @@ impl Live {
                         {
                             destination = self.progress_marker(id, &overlay.0, &mut overlay.2)?;
                         }
+                        staged_issues = self.stage_issues(
+                            &queued,
+                            Some(peer),
+                            instance,
+                            &installed,
+                            &mut overlay.0,
+                        )?;
+                        if let Some((target, plan)) = &overlay.2.destination
+                            && *target != instance
+                        {
+                            staged_issues |= self.stage_issues(
+                                &queued,
+                                Some(peer),
+                                *target,
+                                plan,
+                                &mut overlay.0,
+                            )?;
+                        }
                         if let Some(id) = notice
                             && (message.handler == REQUESTS.verb("claim")
                                 || message.handler == REQUESTS.verb("recordResult"))
                             && overlay.0.commit_decision.applied()
                         {
-                            self.stage_notice(
+                            self.stage_internal(
                                 &queued,
                                 instance,
                                 id,
@@ -568,16 +587,9 @@ impl Live {
             }
         };
         let mut outcome = outcome;
-        if branch.is_none()
-            && matches!(&outcome,Outcome::Receipt(r) if matches!(r.disposition,Disposition::Committed{..}))
-            && installed
-                .plan
-                .rules
-                .values()
-                .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
-        {
+        if staged_issues {
             let issued;
-            (self, issued) = self.fire_issues(peer, instance, &installed, None, settings)?;
+            (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
         }
         self.filter_receipt(peer, message, &mut outcome)?;
@@ -858,7 +870,7 @@ impl Execution<'_> {
                 (Some(peer), definition, required)
             }
             Input::Issue(peer, _, _, _, _) => (
-                Some(peer),
+                peer,
                 plan.handlers.get(&handler).ok_or(ReasonClass::NotFound)?,
                 verb_role(plan, handler).max(Role::Writer),
             ),
@@ -975,7 +987,7 @@ impl Execution<'_> {
         }) {
             caller.bind_owner(did(&creator.0).as_str().into());
         }
-        if let Input::Issue(peer, ..) = input {
+        if let Input::Issue(Some(peer), ..) = input {
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
         }
         let mut claim = None;
@@ -1293,16 +1305,18 @@ impl Execution<'_> {
                     .instance_creator(commonfabric_core_ir::identity::Id::from_bytes(instance))
                     .ok_or(ReasonClass::Policy)?;
                 if !live.core.role(creator).is_some_and(Role::can_write)
-                    || peer.access(live).is_none_or(|role| role < required)
-                    || !peer.active()
-                    || peer.verified.live(now()).is_err()
                     || !live.core.admits_verb(actor, Some(required))
                     || plan.interface.trusted_actions.contains_key(&handler)
                     || plan.interface.reviewed_writers.contains(&handler)
-                    || (peer.session.acts_for
-                        && definition
-                            .exported_verb
-                            .is_none_or(|v| verb_access(peer, v.0, plan, self.core).is_none()))
+                    || peer.is_some_and(|peer| {
+                        peer.access(live).is_none_or(|role| role < required)
+                            || !peer.active()
+                            || peer.verified.live(now()).is_err()
+                            || (peer.session.acts_for
+                                && definition.exported_verb.is_none_or(|v| {
+                                    verb_access(peer, v.0, plan, self.core).is_none()
+                                }))
+                    })
                 {
                     return Err(ReasonClass::Policy);
                 }
@@ -1491,6 +1505,7 @@ impl Execution<'_> {
             let label = labels
                 .join_ids(&label, &run.branch_label)
                 .map_err(|_| ReasonClass::Policy)?;
+
             effects.issue_result = Some((
                 result,
                 labels
@@ -1708,8 +1723,16 @@ impl Execution<'_> {
                                     RulePrincipal::Writer { agent: true, .. }
                                 )
                             {
-                                crate::connectors::agent_bytes(payload, &labels)
-                                    .ok_or(ReasonClass::Invalid)?
+                                crate::connectors::agent_bytes(
+                                    payload,
+                                    &labels,
+                                    self.core.ok_or(ReasonClass::Invalid)?.space_id(),
+                                    matches!(
+                                        plan.rules[&rule].principal,
+                                        RulePrincipal::Writer { ceiling: None, .. }
+                                    ),
+                                )
+                                .ok_or(ReasonClass::Invalid)?
                             } else {
                                 let Value::Text(text) = &*payload.value else {
                                     return Err(ReasonClass::Invalid);
@@ -2124,6 +2147,31 @@ impl Execution<'_> {
             }
             overlay.upserts.push((relation, stored));
         }
+        // Include all versions and user partitions of an owner's markers in
+        // the deletion batch, so undo and log replay restore them together.
+        if !overlay.deletes.is_empty() {
+            let owners = overlay
+                .deletes
+                .iter()
+                .map(|(_, id)| *id)
+                .collect::<std::collections::BTreeSet<_>>();
+            for (&rule, def) in &plan.rules {
+                if !matches!(def.principal, RulePrincipal::Writer { .. }) {
+                    continue;
+                }
+                let marker = relation_key(RelationId(rule.0));
+                let rows = self
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.scan_relation(marker))
+                    .map_err(|_| ReasonClass::Invalid)?;
+                overlay.deletes.extend(
+                    rows.into_iter()
+                        .filter(|m| owners.contains(&m.owner))
+                        .map(|m| (marker, m.id)),
+                );
+            }
+        }
         if let Disposition::Committed {
             positions: next, ..
         } = &mut disposition
@@ -2492,13 +2540,29 @@ impl Live {
                     .is_some_and(|r| r.owner == reply.target.instance)
             {
                 let requests = commonfabric_core_exec::outbox::DerivedRequests::new(site, binding);
+                self = self.with_ingress(settings)?;
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                let staged = self.stage_issues(
+                    &reply.queued,
+                    None,
+                    reply.target.instance,
+                    installed,
+                    &mut overlay,
+                )?;
                 let mut outbox = super::demand::outbox(self.core.into_store()?)?;
-                let report = requests.receive(&mut outbox, reply.queued)?;
+                let report = requests.receive_with_firings(
+                    &mut outbox,
+                    reply.queued,
+                    &overlay.rule_firings,
+                )?;
                 self.core = SpaceInstance::open(outbox.into_store(), settings.sender_role)?;
                 settings.configure(&mut self.core);
                 if !report.changed.is_empty() {
                     self.retire_engine();
                     self.publish_response(reply.target.instance)?;
+                    if staged {
+                        self = self.drain_issues(None, settings)?.0;
+                    }
                 }
                 continue;
             }
@@ -2523,6 +2587,22 @@ impl Live {
                     Effects::default(),
                 )
             });
+            self = self.with_ingress(settings)?;
+            let mut staged = false;
+            if let Some(plan) = &installed {
+                staged = self.stage_issues(
+                    &reply.queued,
+                    None,
+                    reply.target.instance,
+                    plan,
+                    &mut prepared.0,
+                )?;
+            }
+            if let Some((target, plan)) = &prepared.2.destination
+                && *target != reply.target.instance
+            {
+                staged |= self.stage_issues(&reply.queued, None, *target, plan, &mut prepared.0)?;
+            }
             if !matches!(reply.result.response, OutboxResponse::Ok(_))
                 && prepared.0.commit_decision.applied()
                 && let Some(queue) = registry.harness_queue(&reply.request.sink_id)
@@ -2533,7 +2613,7 @@ impl Live {
                     .is_some()
             {
                 self = self.with_ingress(settings)?;
-                self.stage_notice(
+                self.stage_internal(
                     &reply.queued,
                     queue,
                     reply.request.request_id,
@@ -2554,6 +2634,9 @@ impl Live {
             self.application.pending |= !report.outbox.is_empty();
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
+            if staged {
+                self = self.drain_issues(None, settings)?.0;
+            }
             if !report.changed.is_empty() {
                 self.retire_engine();
                 self.publish_response(reply.target.instance)?;

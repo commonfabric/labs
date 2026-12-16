@@ -25,6 +25,7 @@ impl<'a> Lower<'a, '_> {
                 .plan
                 .queries
                 .iter()
+                .rev()
                 .find(|(_, q)| q.issues(&self.plan, id))
                 .ok_or_else(|| {
                     Error::error("", "PLAN-105", "Use the issued value in a projection")
@@ -37,6 +38,119 @@ impl<'a> Lower<'a, '_> {
                 ));
             }
             self.plan.rules.get_mut(&id).unwrap().query = query;
+        }
+        Ok(())
+    }
+
+    /// Slice each issue out of the UI frame before unrelated holes add
+    /// session inputs and presence reads to the rendering query.
+    pub(super) fn ui_issues(
+        &mut self,
+        frame: &Frame,
+        parameters: &[Parameter],
+        inputs: &Set<ViewInput>,
+    ) -> Result<()> {
+        let mut next = frame.block.parameters.len() as u32;
+        for ins in &frame.block.instructions {
+            let Some(ty) = ins.result else { continue };
+            let value = ValueId(next);
+            next += 1;
+            let issue = |op: &Operation| matches!(op, Operation::Issue { .. });
+            if !issue(&ins.operation)
+                && !matches!(&ins.operation,Operation::If{yes,no,..} if yes.body.contains_op(issue)||no.body.contains_op(issue))
+            {
+                continue;
+            }
+            let mut f = frame.clone();
+            self.fork_projection(&mut f);
+            let row_type = self.ty(TypeDef::Row {
+                fields: [(FieldId(0), field_type(ty))].into(),
+            });
+            let row = f.push(
+                row_type,
+                Operation::RecordNew {
+                    fields: vec![RecordEntry { field: 0, value }],
+                },
+                Trace::new(),
+            );
+            let result = self.ty(TypeDef::Array { element: row_type });
+            let rows = f.push(
+                result,
+                Operation::ArrayNew {
+                    elements: vec![row.id],
+                },
+                Trace::new(),
+            );
+            f.block.exit = Exit::Return {
+                value: Some(rows.id),
+            };
+            let mut parameters = parameters.to_vec();
+            let mut inputs = inputs.clone();
+            view::compact(&mut f.block, &mut inputs, &mut parameters)?;
+            let function = self.finish(f, result, false)?;
+            let reads = &self.plan.functions[function.0 as usize].effects.reads;
+            inputs.extend(
+                reads
+                    .relations
+                    .iter()
+                    .map(|&relation| ViewInput::Relation { relation }),
+            );
+            let query = (0..=u32::MAX)
+                .rev()
+                .map(QueryId)
+                .find(|id| !self.plan.queries.contains_key(id))
+                .unwrap();
+            let node = NodeId(0);
+            let site = self
+                .plan
+                .rules
+                .iter()
+                .find_map(|(id, rule)| match rule.principal {
+                    RulePrincipal::Writer { site, .. }
+                        if self.plan.functions[function.0 as usize].body.contains_op(
+                            |op| matches!(op,Operation::Issue{rule,..} if rule==id),
+                        ) =>
+                    {
+                        Some(site)
+                    }
+                    _ => None,
+                })
+                .ok_or_else(|| frame.fail("Missing issue site"))?;
+            let arguments = parameters
+                .iter()
+                .map(|p| QueryArgument::Parameter { id: p.id })
+                .collect();
+            let operator = Operator::ApplyWithArguments {
+                sources: vec![],
+                arguments,
+                function,
+                site,
+            };
+            self.plan.queries.insert(
+                query,
+                QueryDef {
+                    parameters,
+                    nodes: vec![QueryNode { operator, row_type }],
+                    output: QueryEdge { node, row_type },
+                    viewer_dependent: inputs.contains(&ViewInput::Viewer),
+                    inputs,
+                    identity: ElementIdentity::Untraced,
+                    row_set_mode: RowSetMode::Strict,
+                    evaluation: Evaluation::Recompute,
+                    guards: vec![],
+                },
+            );
+            for target in [
+                LabelTarget::OperatorColumn {
+                    query,
+                    node,
+                    field: FieldId(0),
+                },
+                LabelTarget::ElementOrder { query, node },
+                LabelTarget::ElementExistence { query, node },
+            ] {
+                self.plan.labels.insert(target, LabelExpr::Dynamic);
+            }
         }
         Ok(())
     }
@@ -310,13 +424,16 @@ impl<'a> Lower<'a, '_> {
                     && slot.field.is_none()
                 {
                     let id = slot.relation.0;
-                    self.literal(
+                    let relation = self.literal(
                         f,
                         TypeDef::Int,
                         Literal::Int {
                             value: i64::from(id),
                         },
-                    )
+                    );
+                    let path = self.text_value(f, &field);
+                    let ty = self.layout(&[relation.ty, path.ty]);
+                    self.value_record(f, ty, &[relation, path])
                 } else {
                     let v = self.expr(f, e)?;
                     if !matches!(

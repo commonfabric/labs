@@ -58,6 +58,8 @@ fn requester(principal: PrincipalId) -> Value {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct AgentPayload {
+    #[serde(default)]
+    pub unbounded: bool,
     pub parts: Vec<(String, Label)>,
     pub tools: Vec<String>,
     pub profile: String,
@@ -76,6 +78,8 @@ impl AgentPayload {
 pub(crate) fn agent_bytes(
     payload: &commonfabric_core_exec::Datum,
     labels: &LabelDictionary,
+    space: [u8; 32],
+    unbounded: bool,
 ) -> Option<Vec<u8>> {
     use commonfabric_core_exec::{Datum, Reference, Value as V};
     let V::Record(fields) = &*payload.value else {
@@ -116,16 +120,26 @@ pub(crate) fn agent_bytes(
     for i in (5..fields.len() as u32).step_by(2) {
         let name = string(field(i)?)?;
         let reference = match field(i + 1)? {
-            V::Reference(Reference::Row(row)) => serde_json::json!({"row":hex(row.id.as_bytes())}),
+            V::Reference(Reference::Row(row)) => {
+                serde_json::json!({"row":hex(row.id.as_bytes()),"relation":row.relation.0,"space":did(&space)})
+            }
             V::Reference(Reference::Handle(id)) => {
                 serde_json::json!({"instance":hex(id.as_bytes())})
             }
-            V::Int(relation) => serde_json::json!({"collection":relation}),
+            V::Record(pair) => {
+                let V::Int(relation) = &*pair.get(&0)?.value else {
+                    return None;
+                };
+                let path = string(&pair.get(&1)?.value)?;
+                serde_json::json!({"collection":relation,"path":path})
+            }
+            V::Int(relation) => serde_json::json!({"collection":relation,"path":name}),
             _ => return None,
         };
         inputs.insert(name, reference);
     }
     let task = AgentPayload {
+        unbounded,
         parts,
         tools: tools
             .iter()
@@ -260,11 +274,22 @@ impl Registry {
                 return Ok(None);
             }
         }
-        // RULING-PENDING(IDENT-26) Status and result share the response ceiling.
+        // RULING-PENDING(IDENT-26) A run with no declared ceiling may
+        // raise its result and milestones to the actual conversation.
+        let mut response = request.binding.response_label.clone();
+        if let Some(floor) = floor
+            && (verb == REQUESTS.verb("recordResult") || verb == REQUESTS.verb("recordProgress"))
+            && AgentPayload::decode(&request.payload_bytes).is_some_and(|task| task.unbounded)
+        {
+            response.confidentiality = commonfabric_core_kernel::join_confidentiality(
+                &response.confidentiality,
+                &floor.confidentiality,
+            );
+        }
         if target.instance != instance
             || request.state != State::Reserved
             || request.principal != actor
-            || floor.is_some_and(|bound| !can_write(bound, &request.binding.response_label))
+            || floor.is_some_and(|bound| !can_write(bound, &response))
         {
             return Ok(None);
         }
@@ -294,7 +319,7 @@ impl Registry {
                 relation: relation.relation,
                 id: Id::from_bytes(id),
             },
-            response: request.binding.response_label,
+            response,
         }))
     }
 
@@ -489,7 +514,14 @@ impl OutboxDispatcher {
                 ("profile", text(&a.profile)),
                 ("progress", Value::Bool(a.progress)),
                 ("tools", text(&serde_json::to_string(&a.tools)?)),
-                ("readCeiling", text(&serde_json::to_string(&ceiling)?)),
+                (
+                    "readCeiling",
+                    if a.unbounded {
+                        text("")
+                    } else {
+                        text(&serde_json::to_string(&ceiling)?)
+                    },
+                ),
                 ("resultSchema", text(&a.schema.to_string())),
             ]);
         }
@@ -575,5 +607,45 @@ impl OutboxDispatcher {
         }
         self.publications.insert(target.instance);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use commonfabric_core_exec::{Datum, Reference, Value as V};
+    use commonfabric_core_ir::plan::Text;
+
+    #[test]
+    fn row_input_keeps_its_space_relation_and_identity_without_reading_contents() {
+        let labels = LabelDictionary::new();
+        let datum = |v| Datum::new(v, labels.public());
+        let text = |v: &str| datum(V::Text(Text::from(v)));
+        let row = RowKey {
+            relation: RelationId(42),
+            id: Id::from_bytes([3; 32]),
+        };
+        let payload = datum(V::Record(
+            [
+                (0, datum(V::Array(vec![text("Summarize")]))),
+                (1, datum(V::Array(vec![]))),
+                (2, text("")),
+                (3, datum(V::Bool(false))),
+                (4, text("{}")),
+                (5, text("task")),
+                (6, datum(V::Reference(Reference::Row(row)))),
+            ]
+            .into(),
+        ));
+        let space = [1; 32];
+        let bytes = agent_bytes(&payload, &labels, space, true).unwrap();
+        let task = AgentPayload::decode(&bytes).unwrap();
+        assert_eq!(
+            task.inputs["task"],
+            serde_json::json!({
+                "space": did(&space), "row": hex(&[3;32]), "relation": 42
+            })
+        );
+        assert!(task.parts[0].1.confidentiality.is_empty());
     }
 }

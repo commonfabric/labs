@@ -495,7 +495,19 @@ impl Execution<'_> {
         };
         let mut collect = |key: RelationKey, row: commonfabric_core_store::binding::Row| {
             let scope = plan.relations[&key.relation].scope;
-            if owns(key.relation, row.owner)
+            let marker = plan
+                .rules
+                .get(&RuleId(key.relation.0))
+                .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. }));
+            let belongs = if marker {
+                use commonfabric_core_store::schema::Value;
+                row.fields.get(&0) == Some(&Value::Bytes(instance.to_vec()))
+                    && (scope == Scope::PerSpace
+                        || row.fields.get(&7) == Some(&Value::Bytes(principal.to_vec())))
+            } else {
+                owns(key.relation, row.owner)
+            };
+            if belongs
                 && row.partition
                     == if scope == Scope::PerSpace {
                         0

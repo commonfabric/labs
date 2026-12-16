@@ -1071,7 +1071,11 @@ impl Machine<'_, '_, '_> {
                         _ => event,
                     };
                     event.label = self.operation_label()?;
-                    pending.events.borrow_mut().entry(marker).or_insert(event);
+                    pending
+                        .events
+                        .borrow_mut()
+                        .entry(marker)
+                        .or_insert((owner, event));
                 }
                 Value::Record([(1, Datum::new(Value::Bool(true), self.operation_label()?))].into())
             }

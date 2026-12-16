@@ -14,8 +14,8 @@ impl super::super::Read {
         installed
             .plan
             .rules
-            .values()
-            .any(|r| {
+            .iter()
+            .any(|(&id, r)| {
                 matches!(
                     r.principal,
                     RulePrincipal::Writer {
@@ -26,16 +26,101 @@ impl super::super::Read {
                     .plan
                     .views
                     .get(&self.slot)
-                    .is_some_and(|v| v.query == r.query)
+                    .is_some_and(|v| installed.plan.queries[&v.query].issues(&installed.plan, id))
             })
             .then(|| (self.instance(), installed, self.slot))
+    }
+}
+
+// The target pins the affected instance and plan. A restricted session
+// requires its live chain and can never recover as an unrestricted writer.
+const ISSUE_SCAN: u32 = u32::MAX - 4;
+const RESTRICTED_SCAN: u32 = u32::MAX - 3;
+
+impl Live {
+    pub(super) fn stage_issues(
+        &mut self,
+        source: &QueuedEvent,
+        peer: Option<&Peer>,
+        instance: [u8; 32],
+        installed: &InstancePlan,
+        overlay: &mut EventOverlay,
+    ) -> HostResult<bool> {
+        if !overlay.commit_decision.applied()
+            || !installed
+                .plan
+                .rules
+                .values()
+                .any(|r| matches!(r.principal, RulePrincipal::Writer { .. }))
+        {
+            return Ok(false);
+        }
+        let handler = if peer.is_some_and(|p| !p.verified.unrestricted()) {
+            RESTRICTED_SCAN
+        } else {
+            ISSUE_SCAN
+        };
+        self.stage_internal(source, instance, installed.hash.0, handler, overlay)?;
+        Ok(true)
+    }
+
+    /// Complete the scan only after all its marker transactions commit.
+    /// A restart partway through skips every already materialized key.
+    pub(in crate::directory) fn drain_issues(
+        mut self,
+        peer: Option<&Peer>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        let pending = self.reader.borrow_mut().read(pending_internal)?;
+        let mut changed = false;
+        for entry in pending {
+            let event = entry.event;
+            let target = event.target();
+            if !matches!(target.handler, ISSUE_SCAN | RESTRICTED_SCAN) {
+                continue;
+            }
+            let actor = event.principal();
+            let batch = entry.causing_batch.ok_or("Missing issue source")?;
+            let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
+            let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
+            let peer = peer.filter(|p| p.session.principal == actor);
+            let installed = installation(&mut self.reader.borrow_mut(), key, actor, hash)?;
+            let mut outcome = "refused";
+            if let Some(installed) = installed
+                && (target.handler == ISSUE_SCAN || peer.is_some())
+                && self.core.role(actor).is_some_and(Role::can_write)
+            {
+                self = self.prepare_actor(actor, target.instance, &installed, settings)?;
+                let fired;
+                (self, fired) =
+                    self.fire_issues(peer, actor, target.instance, &installed, None, settings)?;
+                changed |= fired;
+                if fired {
+                    self.publish_response(target.instance)?;
+                }
+                outcome = "delivered";
+            }
+            let mut store = self.core.into_store()?;
+            store.write(|w| {
+                commonfabric_core_store::events::complete_internal(
+                    w,
+                    event.ingress(),
+                    batch,
+                    outcome.as_bytes(),
+                )
+            })?;
+            self.core = SpaceInstance::open(store, settings.sender_role)?;
+            settings.configure(&mut self.core);
+        }
+        Ok((self, changed))
     }
 }
 
 impl Live {
     pub(in crate::directory) fn fire_issues(
         mut self,
-        peer: &Peer,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
         instance: [u8; 32],
         installed: &InstancePlan,
         view: Option<ViewId>,
@@ -44,7 +129,7 @@ impl Live {
         let plan = &installed.plan;
         let verified =
             commonfabric_core_verify::verify_plan(plan).map_err(|_| "Invalid issue plan")?;
-        let actor = peer.session.principal;
+
         let mut changed = false;
         const HOP_LIMIT: u32 = 32;
         for depth in 1..=HOP_LIMIT + 1 {
@@ -53,12 +138,17 @@ impl Live {
                 let RulePrincipal::Writer { scope, agent, .. } = rule.principal else {
                     continue;
                 };
-                if view
-                    .is_some_and(|v| scope != Scope::PerUser || plan.views[&v].query != rule.query)
-                {
+                if view.is_some_and(|v| {
+                    scope != Scope::PerUser || !plan.queries[&plan.views[&v].query].issues(plan, id)
+                }) {
                     continue;
                 }
-                let Some(mut projected) = self.projection(peer, instance, installed, false) else {
+                let Some(mut projected) = (match peer {
+                    Some(peer) => self.projection(peer, instance, installed, false),
+                    None => self
+                        .execution()
+                        .project_for(actor, None, instance, installed, false),
+                }) else {
                     continue;
                 };
                 let Ok((caller, _)) =
@@ -106,7 +196,7 @@ impl Live {
                         *usage.entry(label).or_insert(0usize) += 1;
                     }
                 }
-                for (key, mut arg) in candidates.events.take() {
+                for (key, (row_owner, mut arg)) in candidates.events.take() {
                     let marker = *key.as_bytes();
                     if self
                         .reader
@@ -123,6 +213,12 @@ impl Live {
                         continue;
                     };
                     arg.label = projected.labels.join_ids(&result.existence, &label)?;
+                    // RULING-PENDING(IDENT-26) Account for the same floor on
+                    // the trigger, the marker and the handler invocation.
+                    if let Some(floor) = peer.and_then(|p| p.verified.write_bound()) {
+                        let bound = projected.labels.intern(floor)?;
+                        arg.label = projected.labels.join_ids(&arg.label, &bound)?;
+                    }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
                     let used = usage.entry(shape.clone()).or_default();
                     if *used >= rule.budget.effects as usize {
@@ -147,7 +243,17 @@ impl Live {
                         continue;
                     };
                     let queued = entry.queue(installed.hash.0, vec![], None, time, marker);
-                    let prepared = if depth > HOP_LIMIT {
+                    let reviewed = plan.handlers[&rule.handler]
+                        .exported_verb
+                        .is_some_and(|verb| {
+                            settings
+                                .reviewed_actions
+                                .iter()
+                                .any(|s| s.matches(installed.hash, verb.0))
+                        });
+                    let prepared = if reviewed {
+                        Err(ReasonClass::Evidence)
+                    } else if depth > HOP_LIMIT {
                         Err(ReasonClass::Budget)
                     } else {
                         self.execution().run(
@@ -195,7 +301,8 @@ impl Live {
                     let mut result_class = class;
                     if !success || agent && !pending {
                         output.insert(0, Stored::text(&failure.name().into()));
-                    } else if let Some((value, shape)) = prepared.2.issue_result.take() {
+                    } else if let Some((value, result)) = prepared.2.issue_result.take() {
+                        let shape = shape.join(&result);
                         result_class = LabelStore::open(&store)?
                             .write(&mut store, |tx| tx.intern_class_shape(&shape))?;
                         output.insert(2, value);
@@ -211,7 +318,7 @@ impl Live {
                             Stored::Bytes(request.map_or_else(Vec::new, |r| r.to_vec())),
                         ),
                         (6, Stored::Int(time)),
-                        (7, Stored::Bytes(vec![])),
+                        (7, Stored::Bytes(actor.0.to_vec())),
                         (8, Stored::Int(i64::from(!pending))),
                         (11, Stored::Record(output)),
                     ]);
@@ -219,11 +326,13 @@ impl Live {
                         relation,
                         Row {
                             id: marker,
-                            owner: if projected.configured && scope == Scope::PerUser {
-                                actor.0
-                            } else {
-                                owner(instance, actor.0, scope)
-                            },
+                            owner: row_owner.map(|id| *id.as_bytes()).unwrap_or_else(|| {
+                                if projected.configured && scope == Scope::PerUser {
+                                    actor.0
+                                } else {
+                                    owner(instance, actor.0, scope)
+                                }
+                            }),
                             partition: if scope == Scope::PerSpace {
                                 0
                             } else {
@@ -260,7 +369,7 @@ impl Live {
                         Some(plan),
                         queued,
                         prepared,
-                        Some((peer, None, self.generation)),
+                        peer.map(|p| (p, None, self.generation)),
                     )?;
                     self.application.pending |= !report.outbox.is_empty();
                     fired |= success && !report.changed.is_empty();
@@ -290,7 +399,7 @@ pub(in crate::directory) struct Notice {
 }
 
 impl Live {
-    pub(super) fn stage_notice(
+    pub(super) fn stage_internal(
         &mut self,
         source: &QueuedEvent,
         instance: [u8; 32],
@@ -633,9 +742,42 @@ impl Response {
             out.insert(0, Stored::text(&"Agent request failed".into()));
         }
         row.fields.insert(8, Stored::Int(1));
-        row.field_labels.insert(11, self.result.label);
+        let mut effects = Effects::default();
+        let mut class = self.result.label;
+        if task.unbounded {
+            use crate::directory::system::REQUESTS;
+            let queue = crate::connectors::requests();
+            let field = REQUESTS.compiled.updated_lock.fields[&queue.relation.0].active["result"];
+            if let Some(request) = live
+                .reader
+                .borrow_mut()
+                .read(|s| s.get(queue, &self.request.request_id))
+                .map_err(|_| ReasonClass::Invalid)?
+            {
+                let labels =
+                    LabelStore::open(live.core.store()).map_err(|_| ReasonClass::Policy)?;
+                let actual = *request
+                    .field_labels
+                    .get(&field)
+                    .ok_or(ReasonClass::Policy)?;
+                let base = labels.class_shape(class).ok_or(ReasonClass::Policy)?;
+                let output = labels.class_shape(actual).ok_or(ReasonClass::Policy)?;
+                let prior = labels
+                    .class_shape(row.field_labels[&11])
+                    .ok_or(ReasonClass::Policy)?;
+                let shape = base.join(output).join(prior);
+                class = if let Some(id) = labels.find_class(&shape) {
+                    id
+                } else {
+                    let id = labels.next_class(0).map_err(|_| ReasonClass::Policy)?;
+                    effects.file_labels.push(shape);
+                    id
+                };
+            }
+        }
+        row.field_labels.insert(11, class);
         let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
         overlay.upserts.push((relation, row));
-        Ok((overlay, vec![], Effects::default()))
+        Ok((overlay, vec![], effects))
     }
 }

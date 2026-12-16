@@ -1997,6 +1997,7 @@ impl<'a> Lower<'a, '_> {
                     projection.hole(value, SinkClass::Title);
                 }
                 let root = self.template_root(&mut f, &mut projection, Some(e))?;
+                self.ui_issues(&f, &parameters, &inputs)?;
                 let tid = TemplateId(self.lock.templates.active[&path]);
                 template = Some(tid);
                 self.install_template(Some(&f), tid, root, &mut projection)?;

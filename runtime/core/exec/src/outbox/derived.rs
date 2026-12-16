@@ -682,7 +682,18 @@ impl DerivedRequests {
 
     /// Consumes the dispatcher's logged response by ingress. A late response
     /// can settle only the row that still names its request ID.
-    pub fn receive(&self, outbox: &mut Outbox, mut event: QueuedEvent) -> Result<BatchReport> {
+    pub fn receive(&self, outbox: &mut Outbox, event: QueuedEvent) -> Result<BatchReport> {
+        self.receive_with_firings(outbox, event, &[])
+    }
+
+    /// Queue dependent rules in the response batch only when the request
+    /// still owns the pending row.
+    pub fn receive_with_firings(
+        &self,
+        outbox: &mut Outbox,
+        mut event: QueuedEvent,
+        firings: &[commonfabric_core_store::sequencer::RuleFiring],
+    ) -> Result<BatchReport> {
         let response = outbox
             .response_for_ingress(event.ingress)?
             .ok_or_else(invalid_row)?;
@@ -716,6 +727,7 @@ impl DerivedRequests {
                     && request_id(&row)? == response.request_id
                     && number(&row, 8)? == 0
                 {
+                    overlay.rule_firings.extend_from_slice(firings);
                     // Cancellation is logged before the demand turn deletes
                     // the pending row. Finish the deletion after a restart
                     // or a refusal of the replacement request.

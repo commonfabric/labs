@@ -74,6 +74,14 @@ impl QueryDef {
         &self,
         plan: &ExecutablePlan,
     ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
+        self.walk_dependencies(plan, |_, _| {})
+    }
+
+    fn walk_dependencies(
+        &self,
+        plan: &ExecutablePlan,
+        mut visit: impl FnMut(&QueryDef, &mut dyn FnMut(&QueryId)),
+    ) -> (PlanKeys<FieldUse>, PlanKeys<FunctionId>) {
         let mut fields = PlanKeys::new();
         let mut pending = vec![self];
         let mut seen_queries = PlanKeys::new();
@@ -87,6 +95,7 @@ impl QueryDef {
                     pending.push(def);
                 }
             };
+            visit(query, &mut enqueue);
             for node in &query.nodes {
                 match &node.operator {
                     Operator::Present { field } => {
@@ -550,26 +559,74 @@ impl ExecutablePlan {
 
     pub fn issue_scope_allows(&self, q: &QueryDef, scope: Scope) -> bool {
         let allowed = |s| s == Scope::PerSpace || s == scope;
-        let (presence, functions) = q.dependencies(self);
-        presence.is_empty()
-            && q.inputs.iter().all(|input| match input {
-                ViewInput::Binding { input } => self
-                    .inputs
-                    .get(input)
-                    .is_some_and(|i| i.scope.is_none_or(allowed)),
-                ViewInput::Relation { relation } => self
-                    .relations
-                    .get(relation)
-                    .is_some_and(|r| allowed(r.scope)),
+        let binding = |id: &InputId| {
+            self.inputs
+                .get(id)
+                .and_then(|i| i.scope)
+                .is_some_and(allowed)
+        };
+        let relation = |id: &RelationId| self.relations.get(id).is_some_and(|r| allowed(r.scope));
+        let field = |f: &FieldUse| {
+            relation(&f.relation)
+                && self
+                    .interface
+                    .field_scopes
+                    .get(f)
+                    .is_none_or(|s| allowed(*s))
+        };
+        let mut valid = true;
+        let (presence, functions) = q.walk_dependencies(self, |query, enqueue| {
+            let mut collection = |source: &CollectionSource| match source {
+                CollectionSource::Relation { relation: r } => relation(r),
+                CollectionSource::Binding { input } => binding(input),
+                CollectionSource::Field { field: f } => field(f),
+                CollectionSource::Query { query } => {
+                    enqueue(query);
+                    self.queries.contains_key(query)
+                }
+            };
+            valid &= query.nodes.iter().all(|node| match &node.operator {
+                Operator::Scan { relation: r } | Operator::PointRead { relation: r, .. } => {
+                    relation(r)
+                }
+                Operator::Input { input, .. } => binding(input),
+                Operator::CollectionPointRead { collection: c, .. } => collection(c),
                 _ => true,
-            })
+            });
+            valid &= query.parameters.iter().all(|p| match p.source {
+                ParameterSource::Input { input } => binding(&input),
+                _ => true,
+            });
+            valid &= query.inputs.iter().all(|i| match i {
+                ViewInput::Binding { input } | ViewInput::MirrorPosition { input } => {
+                    binding(input)
+                }
+                ViewInput::BindingRelation { input, relation: r } => binding(input) && relation(r),
+                ViewInput::ThroughField { field: f, target } => field(f) && relation(target),
+                ViewInput::Override { field: f } => field(f),
+                ViewInput::Relation { relation: r } | ViewInput::NextExpiry { relation: r } => {
+                    relation(r)
+                }
+                ViewInput::Members { collection: c, .. } => collection(c),
+                ViewInput::View { view } => self
+                    .views
+                    .get(view)
+                    .is_some_and(|v| collection(&CollectionSource::Query { query: v.query })),
+                ViewInput::Viewer => scope == Scope::PerUser,
+                ViewInput::PolicyPosition
+                | ViewInput::GrantPosition
+                | ViewInput::CurrentDate
+                | ViewInput::TimeBucket { .. } => true,
+            });
+        });
+        valid
+            && presence.is_empty()
             && functions.into_iter().all(|id| {
                 self.functions.get(id.0 as usize).is_some_and(|f| {
-                    f.effects
-                        .reads
-                        .relations
-                        .iter()
-                        .all(|r| self.relations.get(r).is_some_and(|r| allowed(r.scope)))
+                    let reads = &f.effects.reads;
+                    reads.relations.iter().all(relation)
+                        && reads.fields.iter().all(field)
+                        && reads.inputs.iter().all(binding)
                 })
             })
     }

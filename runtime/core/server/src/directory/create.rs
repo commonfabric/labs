@@ -650,7 +650,7 @@ impl Directory {
 fn reconcile(
     root: &Path,
     policy: &CreationPolicy,
-    effects: &Effects,
+    effects: &Arc<Effects>,
     catalog: &Catalog,
 ) -> HostResult<Vec<SpaceId>> {
     let mut resume = vec![];
@@ -752,7 +752,7 @@ impl SpaceSlot {
         root: &Path,
         policy: &CreationPolicy,
         id: SpaceId,
-        effects: &Effects,
+        effects: &Arc<Effects>,
     ) -> HostResult<Option<Live>> {
         let (instance, generation) = match self.record {
             Registration::Active {
@@ -808,6 +808,7 @@ impl SpaceSlot {
             checkpoint(root, id, &store)?;
         }
         let mut application = super::application::Worker::new(&mut store, policy)?;
+        application.effects = effects.clone();
         if !effects.specs().is_empty() {
             let dispatcher = OutboxDispatcher::open(store, effects.specs().clone())?;
             application.pending = !dispatcher.outbox().ready()?.is_empty()
@@ -831,7 +832,7 @@ impl SpaceSlot {
             .store()
             .reader()?
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
-        Ok(Some(live))
+        Ok(Some(live.drain_issues(None, policy)?.0))
     }
 
     fn discover(&mut self, root: &Path, id: SpaceId) -> HostResult<()> {

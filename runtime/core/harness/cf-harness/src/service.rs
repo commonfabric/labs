@@ -966,6 +966,14 @@ impl Service {
         }
     }
 
+    /// The observations that bound a live progress update.
+    pub(crate) fn request_conversation(
+        &self,
+        session: &SessionId,
+    ) -> Option<harness_records::Label> {
+        self.harness.conversation(session)
+    }
+
     /// A session's state (RUN-7, RUN-10).
     pub(crate) fn state(&self, session: &SessionId) -> Refused<SessionState> {
         let stored = self.stored(session)?;

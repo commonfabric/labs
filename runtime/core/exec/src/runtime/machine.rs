@@ -893,7 +893,22 @@ impl<'p> Machine<'p, '_, '_> {
                     _ => None,
                 };
                 if let Some((arm, body, inputs)) = nested {
-                    let args = self.branch_arguments(top, inputs)?;
+                    // A captured immutable string crosses the arm unchanged.
+                    // Selection of the arm's result still joins control flow.
+                    let args = try_map(inputs, |&id| {
+                        let mut slot = top.slot(id)?.clone();
+                        if !matches!(instruction.operation, Operation::Loop { .. })
+                            && slot.mutable.is_none()
+                            && matches!(&*slot.datum.value, Value::Text(_))
+                            && let Some(branch) = self.branch.clone()
+                        {
+                            self.operand(&slot.datum.label)?;
+                            slot.datum.label = self.labels.observe(&slot.datum.label, &branch)?;
+                            Ok(slot)
+                        } else {
+                            self.transfer(slot)
+                        }
+                    })?;
                     if matches!(instruction.operation, Operation::Loop { .. }) {
                         self.charge(1)?;
                     }

@@ -6,10 +6,13 @@ use commonfabric_core_ir::{
 };
 use std::{cell::RefCell, rc::Rc};
 
+/// Each marker key selects one owning row and one event argument.
+type Events = PlanTable<Id, (Option<Id>, Datum)>;
+
 #[derive(Clone)]
 pub struct Candidates {
     pub rule: RuleId,
-    pub events: Rc<RefCell<PlanTable<Id, Datum>>>,
+    pub events: Rc<RefCell<Events>>,
 }
 
 impl Candidates {

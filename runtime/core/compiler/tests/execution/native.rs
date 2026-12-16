@@ -2414,7 +2414,7 @@ fn clicking_the_first_reversed_item_toggles_only_the_last_occurrence() {
         export const Tasks=pattern((s:PatternState<State>)=>{
             const toggle=change(s);
             return {toggle,[UI]:<div>{s.items.toReversed().map(item=>
-                <button onClick={toggle({item})}>{item.done?"done":"open"}</button>)}</div>};
+                <button onClick={()=>toggle({item})}>{item.done?"done":"open"}</button>)}</div>};
         });
     "#,
     );
@@ -4327,5 +4327,90 @@ fn t_label_38_neither_writer_can_commit_without_a_reviewed_event() {
             Err(RunFault::WriteRefused(_))
         ));
         assert_eq!(room.world.rows.len(), count);
+    }
+}
+
+#[test]
+fn guarded_agent_preserves_only_unchanged_authored_prompt_parts() {
+    use commonfabric_core_exec::issues::Candidates;
+    let mut app = Survey::source(
+        r#"import {pattern,agent,type PatternState} from "@commonfabric/pattern-language";
+interface State { tasks:{text:string;ready:boolean}[] }
+export const Work=pattern((s:PatternState<State>)=>({
+ runs:s.tasks.map(task=>{
+  const saved=task.text;
+  const run=agent<string>(task.ready?{prompt:[saved,task.text,task.text+"!"]}:undefined);
+  return run.pending;
+ })
+}));"#,
+    );
+    let (&id, rule) = app.plan.rules.iter().next().unwrap();
+    let query = rule.query;
+    let candidates = Candidates::new(id);
+    app.world.issues = Some(candidates.clone());
+    for (i, writer) in ["alice", "bob"].into_iter().enumerate() {
+        let authored = IntegrityAtom::AuthoredBy {
+            sender: writer.into(),
+            message_id: None,
+        };
+        let value = app
+            .labels
+            .intern(Label {
+                integrity: vec![authored],
+                ..Default::default()
+            })
+            .unwrap();
+        let ready = app
+            .labels
+            .intern(Label {
+                integrity: vec![IntegrityAtom::AuthoredBy {
+                    sender: "alice".into(),
+                    message_id: None,
+                }],
+                ..Default::default()
+            })
+            .unwrap();
+        app.supply(
+            "tasks",
+            1 + i as u8,
+            &[
+                ("text", Datum::new(text("go"), value)),
+                ("ready", Datum::new(Value::Bool(true), ready)),
+            ],
+        );
+    }
+    app.query(query);
+    let events = candidates.events.take();
+    assert_eq!(events.len(), 2);
+    for (_, (owner, event)) in events {
+        let Value::Record(fields) = &*event.value else {
+            panic!()
+        };
+        let Value::Array(parts) = &*fields[&0].value else {
+            panic!()
+        };
+        let writer = if owner.unwrap().as_bytes()[0] == 1 {
+            "alice"
+        } else {
+            "bob"
+        };
+        for part in &parts[..2] {
+            assert!(
+                app.labels
+                    .resolve(&part.label)
+                    .unwrap()
+                    .integrity()
+                    .iter()
+                    .any(|a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==writer)),
+                "{writer} {part:?}"
+            );
+        }
+        assert!(
+            app.labels
+                .resolve(&parts[2].label)
+                .unwrap()
+                .integrity()
+                .is_empty()
+        );
     }
 }

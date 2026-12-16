@@ -53,6 +53,22 @@ impl Schema<'_> {
                 }
             }
             self.effect_summary(&handler.effects, parameters, false)?;
+            let effects = &handler.effects;
+            for relation in effects
+                .creates
+                .iter()
+                .chain(&effects.removes)
+                .chain(effects.writes.iter().map(|f| &f.relation))
+            {
+                require(
+                    !self
+                        .plan
+                        .rules
+                        .get(&RuleId(relation.0))
+                        .is_some_and(|r| matches!(r.principal, RulePrincipal::Writer { .. })),
+                    InvalidRule,
+                )?;
+            }
             let check_writer = |policy: Option<PolicyId>| -> Check {
                 if let Some(writers) = policy
                     .and_then(|p| self.plan.policies.get(&p))
@@ -208,7 +224,9 @@ impl Schema<'_> {
                     let effect = self.effect(EffectId(id.0))?;
                     let body = &self.function(handler.function)?.body;
                     require(
-                        effect.response == marker.row_type
+                        handler.exported_verb.is_none()
+                            && handler.state.is_empty()
+                            && effect.response == marker.row_type
                             && !effect.repeatable
                             && effect.sink == Text::from("harness")
                             && matches!(body.instructions.as_slice(),[Instruction{operation:Operation::Enqueue{effect,request:ValueId(0)},..}] if effect.0==id.0),
@@ -216,7 +234,8 @@ impl Schema<'_> {
                     )?;
                 } else {
                     require(
-                        !self.plan.effects.contains_key(&EffectId(id.0)),
+                        handler.exported_verb.is_some()
+                            && !self.plan.effects.contains_key(&EffectId(id.0)),
                         InvalidRule,
                     )?;
                 }

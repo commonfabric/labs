@@ -874,11 +874,19 @@ fn t_view_27() {
         relation: REL,
         keys: id(0)..=id(100),
     };
-    let mut engine = files.engine(vec![writer], 3);
+    let mut engine = files.engine(vec![writer.clone()], 3);
     let host = TestHost::default();
     engine.submit(A, vec![action(1, 4)], 1, &host).unwrap();
+    let ticket = engine.pending().next().unwrap().0.ticket;
+    engine.park().unwrap();
+    let mut engine = files.engine(vec![writer.clone()], 3);
+    assert_eq!(engine.pending().next().unwrap().0.ticket, ticket);
     assert_eq!(engine.pending().next().unwrap().0.principal, [7; 32]);
     assert_eq!(drain(&mut engine, &host, 2).len(), 1);
+    engine.park().unwrap();
+    let mut engine = files.engine(vec![writer], 3);
+    assert!(drain(&mut engine, &host, 2).is_empty());
+    assert_eq!(direct(engine.space(B)).len(), 1);
     assert_eq!(direct(engine.space(B))[0].id, id(4));
     engine.submit(A, vec![action(4, 5)], 3, &host).unwrap();
     let (pending, _, _) = engine.pending().next().unwrap();

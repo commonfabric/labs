@@ -96,8 +96,101 @@ struct Task {
     tools: Vec<String>,
     profile: String,
     schema: serde_json::Value,
-    ceiling: Label,
+    ceiling: Option<Label>,
     inputs: serde_json::Value,
+}
+
+/// Retry one locator independently. Removing its notice aborts both the
+/// subscription and any pending retry.
+async fn notice_loop<F: Future<Output = Result<()>>>(mut follow: impl FnMut() -> F) {
+    let mut delay = Duration::from_secs(1);
+    while let Err(error) = follow().await {
+        eprintln!("cf-harness: notice unavailable: {error}");
+        tokio::time::sleep(delay).await;
+        delay = (delay * 2).min(Duration::from_secs(60));
+    }
+}
+
+fn input_handle(
+    target: &Address,
+    value: &serde_json::Value,
+    response: &Label,
+) -> Result<harness_records::Referent> {
+    let mut path = vec![];
+    let (id, kind, shape) = if let Some(row) = value.get("row") {
+        let relation = u32::try_from(value["relation"].as_u64().ok_or("Missing row relation")?)?;
+        if value["space"].as_str() != target.space() {
+            return Err("Invalid row space".into());
+        }
+        (row, "row", format!("relation/{relation}"))
+    } else if let Some(relation) = value.get("collection") {
+        let relation = u32::try_from(relation.as_u64().ok_or("Invalid collection relation")?)?;
+        path.push(
+            value["path"]
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .ok_or("Missing collection path")?
+                .to_owned(),
+        );
+        (
+            &value["instance"],
+            "collection",
+            format!("relation/{relation}"),
+        )
+    } else {
+        (&value["instance"], "instance", "instance".into())
+    };
+    let id = client::fixed(id.as_str().ok_or("Missing input reference")?)?;
+    let address = client::at(target, client::Entity::Row(id), path)?;
+    Ok(harness_records::Referent {
+        identity: address.to_string(),
+        kind: kind.into(),
+        space: address.space().map(str::to_owned),
+        label: Some(response.clone()),
+        shape,
+    })
+}
+
+fn compatible(row: &Request, profile: &str) -> bool {
+    row.task
+        .as_ref()
+        .is_none_or(|task| task.profile.is_empty() || task.profile == profile)
+}
+
+fn unbounded(row: &Request) -> bool {
+    row.task.as_ref().is_some_and(|task| task.ceiling.is_none())
+}
+
+fn output_bound(response: &Label, conversation: &Label) -> Label {
+    let mut label = commonfabric_core_kernel::join_labels(&response.0, &conversation.0);
+    label.integrity.clear();
+    Label(label)
+}
+
+/// The common read bound is the disjunction of the two CNFs. Distribute
+/// the disjunction and discard clauses implied by an existing one.
+fn narrow(profile: &Label, declared: Option<&Label>) -> Label {
+    use commonfabric_core_kernel::is_more_restrictive_cnf;
+    let Some(declared) = declared else {
+        return profile.clone();
+    };
+    let mut result = Label::default();
+    let clauses = &mut result.0.confidentiality;
+    for left in &profile.0.confidentiality {
+        for right in &declared.0.confidentiality {
+            let mut union = left.clone();
+            union.extend_from_slice(right);
+            union.sort();
+            union.dedup();
+            let single = std::slice::from_ref(&union);
+            if !is_more_restrictive_cnf(single, clauses) {
+                clauses.retain(|c| !is_more_restrictive_cnf(std::slice::from_ref(c), single));
+                clauses.push(union);
+            }
+        }
+    }
+    clauses.sort();
+    result
 }
 
 /// Decode the stock projection separately from the direct queue protocol.
@@ -138,19 +231,42 @@ fn stock(
     let label = |id| {
         field
             .labels
-            .get(1 + row.range(..id).count() + 3 * history.len() + milestone)
+            .get(
+                1 + row.range(..id).count()
+                    + if id > 1 { 3 * history.len() } else { 0 }
+                    + if id > 5 { milestone } else { 0 },
+            )
             .cloned()
             .map(Label)
     };
-    let response = label(13)?;
-    let task = if row.contains_key(&10) {
-        let ceiling: Label = serde_json::from_str(&text(10)?).ok()?;
-        if ceiling.0.confidentiality != response.0.confidentiality {
+    let mut response = label(13)?;
+    let task = if [3, 6, 7, 9, 10, 14, 16].iter().any(|i| row.contains_key(i)) {
+        // The connector stamps the immutable request fields together. Only
+        // that authenticated projection can attest to the embedded labels.
+        let stamp = label(11)?;
+        if !stamp.0.integrity.iter().any(|atom|matches!(atom,IntegrityAtom::PolicyCertified{policy_id,..} if !policy_id.is_empty()))
+            || [3,6,7,9,10,12,14,16].into_iter().any(|i|!row.contains_key(&i)||label(i).as_ref()!=Some(&stamp)) {
+            return None;
+        }
+        response = stamp;
+        response.0.integrity.clear();
+        let encoded = text(10)?;
+        let ceiling: Option<Label> = if encoded.is_empty() {
+            None
+        } else {
+            Some(serde_json::from_str(&encoded).ok()?)
+        };
+        let parts: Vec<(String, Label)> = serde_json::from_str(&text(9)?).ok()?;
+        if ceiling.as_ref().is_some_and(|l| l != &response)
+            || parts
+                .iter()
+                .any(|(_, part)| !can_write(&part.0, &response.0))
+        {
             return None;
         }
         Some(Task {
-            parts: serde_json::from_str(&text(9)?).ok()?,
-            inputs: serde_json::from_str(&text(3)?).ok()?,
+            parts,
+            inputs: serde_json::from_str(&text(3)?).unwrap_or_default(),
             tools: serde_json::from_str(&text(16)?).ok()?,
             schema: serde_json::from_str(&text(14)?).ok()?,
             profile: text(6)?,
@@ -405,19 +521,27 @@ impl Worker {
         };
         // RULING-PENDING(IDENT-26) Both the queue verbs and provider calls
         // carry the same narrowed bound on their acts-for sessions.
-        let mut ceiling = self.ceiling.clone();
-        ceiling
-            .0
-            .confidentiality
-            .retain(|c| task.ceiling.0.confidentiality.contains(c));
+        let ceiling = narrow(&self.ceiling, task.ceiling.as_ref());
+        // Claims carry only the request's bound. A run without a declared
+        // ceiling binds each output separately to its conversation.
+        let queue_bound = if task.ceiling.is_none() {
+            updates
+                .borrow()
+                .as_ref()
+                .ok_or("Request withdrawn")?
+                .response
+                .clone()
+        } else {
+            ceiling.clone()
+        };
         let mut engine = self
             .queue
             .fabric
             .connect(
-                &ceiling,
+                &queue_bound,
                 &format!(
                     "requests:{}:{}:{:?}",
-                    self.engine.target, self.engine.issuer, ceiling
+                    self.engine.target, self.engine.issuer, queue_bound
                 ),
             )
             .await?;
@@ -448,6 +572,11 @@ impl Worker {
             let Some(row) = updates.borrow_and_update().clone() else {
                 return Ok(());
             };
+            if !compatible(&row, self.queue.profile.as_str())
+                || self.service.profile(&self.queue.profile).is_none()
+            {
+                return Ok(());
+            }
             let key = self.key(&row);
             let session = self.service.session_of_key(&key).map_err(problem)?;
             let active = session.as_ref().and_then(|s| self.service.active_lease(s));
@@ -484,7 +613,7 @@ impl Worker {
                 continue;
             }
             if ours {
-                if !can_write(&self.ceiling.0, &row.response.0) {
+                if !unbounded(&row) && !can_write(&self.ceiling.0, &row.response.0) {
                     return Err("Request read bound exceeds the response label".into());
                 }
                 let lease = if let Some(active) = active {
@@ -593,9 +722,6 @@ impl Worker {
         let Some(task) = &row.task else {
             return Ok(ProfileChoice::Name(self.queue.profile.clone()));
         };
-        if !task.profile.is_empty() && task.profile != self.queue.profile.as_str() {
-            return Err("Unavailable request profile".into());
-        }
         if task
             .parts
             .iter()
@@ -663,26 +789,9 @@ impl Worker {
             return Ok(inputs);
         };
         for (name, value) in task.inputs.as_object().ok_or("Invalid request inputs")? {
-            let kind = if value.get("row").is_some() {
-                "row"
-            } else {
-                "instance"
-            };
-            let id = client::fixed(value[kind].as_str().ok_or("Missing input reference")?)?;
-            let address = client::at(&self.engine.target, client::Entity::Row(id), vec![])?;
             inputs.insert(
                 name.clone(),
-                harness_records::Referent {
-                    identity: address.to_string(),
-                    kind: kind.into(),
-                    space: address.space().map(str::to_owned),
-                    label: Some(row.response.clone()),
-                    shape: if value.get("collection").is_some() {
-                        format!("collection {name}")
-                    } else {
-                        kind.into()
-                    },
-                },
+                input_handle(&self.engine.target, value, &row.response)?,
             );
         }
         Ok(inputs)
@@ -691,10 +800,12 @@ impl Worker {
     async fn run(&self, row: &Request, lease: Arc<Lease>) -> Result<()> {
         let profile = match self.choice(row) {
             Ok(profile) => profile,
-            Err(_) if row.task.is_some() => return self.record(row, String::new()).await,
+            Err(_) if row.task.is_some() => return self.record(row, String::new(), None).await,
             Err(e) => return Err(e),
         };
-        let inputs = self.inputs(row)?;
+        let Ok(inputs) = self.inputs(row) else {
+            return self.record(row, String::new(), None).await;
+        };
         let caller = if inputs.is_empty() {
             None
         } else {
@@ -772,11 +883,11 @@ impl Worker {
         }
         let progress = async {
             if row.progress {
-                self.progress(row, &mut listening.notices).await;
+                self.progress(row, &session, &mut listening.notices).await;
             }
             std::future::pending::<()>().await
         };
-        let text = tokio::select! {
+        let (text, conversation) = tokio::select! {
             result = self.result(&session, &mut durable,row.task.is_some()) => result?,
             () = progress => unreachable!(),
         };
@@ -786,17 +897,70 @@ impl Worker {
         if let Some(result) = text.or_else(|| row.task.is_some().then(String::new))
             && !lease.signal.is_canceled()
         {
-            self.record(row, result).await?;
+            self.record(row, result, conversation).await?;
         }
         Ok(())
     }
 
-    async fn record(&self, row: &Request, result: String) -> Result<()> {
+    async fn output(
+        &self,
+        row: &Request,
+        conversation: Option<Label>,
+        name: &str,
+        args: serde_json::Value,
+        id: Id,
+    ) -> Result<bool> {
+        if !unbounded(row) {
+            return self.verb(name, args, id).await;
+        }
+        let bound = output_bound(
+            &row.response,
+            conversation.as_ref().unwrap_or(&self.ceiling),
+        );
+        if bound == row.response {
+            return self.verb(name, args, id).await;
+        }
+        let mut engine = self
+            .queue
+            .fabric
+            .connect(
+                &bound,
+                &format!(
+                    "output:{}:{}:{bound:?}",
+                    self.engine.target, self.engine.issuer
+                ),
+            )
+            .await?;
+        if engine.issuer != self.engine.issuer || engine.signer != self.engine.signer {
+            return Err("Request identity changed".into());
+        }
+        engine.target = self.engine.target.clone();
+        Self {
+            permits: self.permits.clone(),
+            engine,
+            plan: self.plan,
+            ceiling: bound,
+            queue: self.queue.clone(),
+            service: self.service.clone(),
+            grant: self.grant.clone(),
+        }
+        .verb(name, args, id)
+        .await
+    }
+
+    async fn record(
+        &self,
+        row: &Request,
+        result: String,
+        conversation: Option<Label>,
+    ) -> Result<()> {
         // The engine deduplicates events under the requester. Keep a
         // replay stable, but never reuse a displaced claimant's receipt.
         let event = Digest::of(format!("recordResult:{}:{}", self.key(row), row.claims).as_bytes());
         if !self
-            .verb(
+            .output(
+                row,
+                conversation,
                 "recordResult",
                 json!({"requestId": row.id, "result": result}),
                 event.to_bytes(),
@@ -814,7 +978,7 @@ impl Worker {
         session: &SessionId,
         durable: &mut watch::Receiver<u64>,
         typed: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, Option<Label>)> {
         let mut from = 0;
         loop {
             let end = *durable.borrow_and_update();
@@ -834,15 +998,22 @@ impl Worker {
                                 result, message, ..
                             } = ended.report.outcome
                             {
-                                return Ok(match result {
-                                    Some(serde_json::Value::String(text)) if !typed => Some(text),
-                                    Some(value) => Some(value.to_string()),
-                                    None if typed => None,
-                                    None => message,
-                                });
+                                return Ok((
+                                    match result {
+                                        Some(serde_json::Value::String(text)) if !typed => {
+                                            Some(text)
+                                        }
+                                        Some(value) => Some(value.to_string()),
+                                        None if typed => None,
+                                        None => message,
+                                    },
+                                    event.labels.map(|l| l.conversation),
+                                ));
                             }
                         }
-                        EventBody::RunFailed(_) | EventBody::RunCancelled(_) => return Ok(None),
+                        EventBody::RunFailed(_) | EventBody::RunCancelled(_) => {
+                            return Ok((None, event.labels.map(|l| l.conversation)));
+                        }
                         _ => {}
                     }
                 }
@@ -856,6 +1027,7 @@ impl Worker {
     async fn progress(
         &self,
         row: &Request,
+        session: &SessionId,
         notices: &mut tokio::sync::mpsc::Receiver<harness_records::Notice>,
     ) {
         let mut call = None;
@@ -873,7 +1045,9 @@ impl Worker {
                 () = tokio::time::sleep_until(next), if latest.is_some() => {
                     let args = json!({"requestId":row.id, "message":latest.take()});
                     if let Ok(id) = client::random() {
-                        let _ = self.verb("reportProgress", args, id).await;
+                        let verb=if row.task.is_some(){"recordProgress"}else{"reportProgress"};
+                        let conversation=self.service.request_conversation(session);
+                        let _ = self.output(row,conversation,verb,args,id).await;
                     }
                     next = tokio::time::Instant::now() + Duration::from_millis(self.queue.progress_ms);
                 }
@@ -946,10 +1120,7 @@ impl Worker {
         let mut active = FuturesUnordered::new();
         loop {
             let delivery = tokio::select! {
-                Some(result) = active.next(), if !active.is_empty() => {
-                    if let Ok(outcome) = result { outcome?; }
-                    continue;
-                },
+                Some(_) = active.next(), if !active.is_empty() => continue,
                 delivery = stream.next() => delivery?,
             };
             for edit in delivery.changes.into_values().flatten() {
@@ -984,11 +1155,11 @@ impl Worker {
                     let key = (space.clone(), queue, id);
                     seen.insert(key.clone());
                     watching.entry(key).or_insert_with(|| {
-                        let (future, stop) = futures_util::future::abortable(self.announced(
-                            space.clone(),
-                            queue,
-                            id,
-                        ));
+                        let space = space.clone();
+                        let (future, stop) =
+                            futures_util::future::abortable(notice_loop(move || {
+                                self.announced(space.clone(), queue, id)
+                            }));
                         active.push(future);
                         stop
                     });
@@ -1299,5 +1470,144 @@ mod tests {
         drop(rx);
         rows.finished(&[1; 32]);
         assert!(rows.0.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod stock_tests {
+    use super::*;
+    use commonfabric_core_kernel::Atom;
+    fn fixture() -> TypedField {
+        let mut row = std::collections::BTreeMap::new();
+        for (i, s) in [
+            (3, "{}"),
+            (6, ""),
+            (8, "do"),
+            (14, "{}"),
+            (15, "pending"),
+            (16, "[]"),
+        ] {
+            row.insert(i, Value::Text(s.into()));
+        }
+        row.insert(1, Value::Array(vec![]));
+        row.insert(4, Value::Number(0.));
+        row.insert(7, Value::Bool(true));
+        row.insert(
+            9,
+            Value::Text(json!([["do", Label::default()]]).to_string()),
+        );
+        row.insert(10, Value::Text(json!(Label::default()).to_string()));
+        row.insert(11, Value::Text("01".repeat(32)));
+        row.insert(12, Value::Opaque(Text::from("Ada").index_key().to_vec()));
+        row.insert(13, Value::Text(String::new()));
+        let mut labels = vec![commonfabric_core_kernel::Label::default(); 1 + row.len()];
+        for id in [3, 6, 7, 9, 10, 11, 12, 14, 16] {
+            labels[1 + row.range(..id).count()]
+                .integrity
+                .push(IntegrityAtom::PolicyCertified {
+                    policy_id: "harness".into(),
+                    enforcer: None,
+                });
+        }
+        TypedField {
+            field_id: 0,
+            field_name: None,
+            value: Some(Value::Record(row)),
+            labels,
+            wrapped: false,
+            references: Default::default(),
+        }
+    }
+
+    #[test]
+    fn uncertified_prompt_and_options_never_reach_a_run() {
+        let mut field = fixture();
+        assert!(request(&field, "Ada", "worker").is_some());
+        for id in [9, 10, 6, 3, 7, 14, 16] {
+            let Some(Value::Record(row)) = &field.value else {
+                panic!()
+            };
+            let index = 1 + row.range(..id).count();
+            let stamp = std::mem::take(&mut field.labels[index].integrity);
+            assert!(request(&field, "Ada", "worker").is_none(), "{id}");
+            field.labels[index].integrity = stamp;
+        }
+    }
+    #[test]
+    fn private_prompt_cannot_target_public_response() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        let mut private = Label::default();
+        private.0.confidentiality = vec![vec![Atom::User("Ada".into())]];
+        row.insert(9, Value::Text(json!([["do", private]]).to_string()));
+        assert!(request(&field, "Ada", "worker").is_none());
+    }
+    #[test]
+    fn omitted_ceiling_is_valid() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(10, Value::Text(String::new()));
+        assert!(request(&field, "Ada", "worker").is_some());
+    }
+
+    #[test]
+    fn invalid_inputs_settle_as_a_typed_failure() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(3, Value::Text("{".into()));
+        let request = request(&field, "Ada", "worker").expect("claimable for error delivery");
+        assert!(!request.task.unwrap().inputs.is_object());
+    }
+
+    #[test]
+    fn ceiling_meet_is_independent_of_clause_order() {
+        let user = |name: &str| Atom::User(name.into());
+        let mut profile = Label::default();
+        profile.0.confidentiality = vec![vec![user("Ada")]];
+        let mut declared = Label::default();
+        declared.0.confidentiality = vec![vec![user("Ben"), user("Ada")]];
+        let mut expected = declared.clone();
+        expected.0.confidentiality[0].reverse();
+        assert_eq!(narrow(&profile, Some(&declared)), expected);
+        assert_eq!(narrow(&declared, Some(&expected)), expected);
+        assert_eq!(narrow(&profile, None), profile);
+        assert_eq!(narrow(&profile, Some(&Label::default())), Label::default());
+        assert_eq!(output_bound(&Label::default(), &profile), profile);
+        assert!(output_bound(&Label::default(), &Label::default()).is_public());
+    }
+
+    #[test]
+    fn a_different_profile_leaves_the_request_unclaimed() {
+        let mut field = fixture();
+        let Some(Value::Record(row)) = &mut field.value else {
+            panic!()
+        };
+        row.insert(6, Value::Text("reader".into()));
+        let row = request(&field, "Ada", "worker").unwrap();
+        assert!(!compatible(&row, "other"));
+        assert!(compatible(&row, "reader"));
+    }
+
+    #[tokio::test]
+    async fn a_revoked_notice_does_not_cancel_a_healthy_space() {
+        let (failed, seen) = tokio::sync::oneshot::channel();
+        let mut failed = Some(failed);
+        let revoked = notice_loop(|| {
+            if let Some(tx) = failed.take() {
+                tx.send(()).unwrap();
+            }
+            std::future::ready(Err("revoked".into()))
+        });
+        tokio::select! {
+            biased;
+            _=revoked=>panic!("a revoked space stopped the follower"),
+            result=seen=>result.unwrap(),
+        }
     }
 }
