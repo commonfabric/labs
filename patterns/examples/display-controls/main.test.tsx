@@ -1,0 +1,51 @@
+/** Presses each control as a person would and checks what its events did. */
+
+import { button, test } from "@commonfabric/pattern-language/test";
+
+import DisplayControls from "./main.tsx";
+
+/** The chip's own button and its remove button send different events. */
+export const chips = test("presses a chip and its remove button", (t) => {
+  const ada = t.owner("Ada");
+  const controls = DisplayControls({});
+  return [
+    ada.presses(button("Alice")),
+    ada.sees(controls.taps, 1),
+    ada.sees(controls.removals, 0),
+    ada.presses(button("Remove Alice")),
+    ada.sees(controls.removals, 1),
+    ada.sees(controls.taps, 1),
+    // A chip that is neither interactive nor removable draws no button.
+    ada.lacks(button("Bob")),
+    ada.lacks(button("Remove Bob")),
+  ];
+});
+
+/** An expandable item sends its new state and its click; a disabled one nothing. */
+export const items =
+  test("expands a list item and ignores a disabled one", (t) => {
+    const ada = t.owner("Ada");
+    const controls = DisplayControls({});
+    return [
+      ada.presses(button("Settings")),
+      ada.sees(controls.expanded, true),
+      ada.sees(controls.picks, 1),
+      ada.presses(button("Settings")),
+      ada.sees(controls.expanded, false),
+      ada.sees(controls.picks, 2),
+      ada.presses(button("Locked")),
+      ada.sees(controls.picks, 2),
+    ];
+  });
+
+/** The trigger is the collapsible's button, and a press toggles it. */
+export const collapsible = test("opens and closes a collapsible", (t) => {
+  const ada = t.owner("Ada");
+  const controls = DisplayControls({});
+  return [
+    ada.presses(button("More")),
+    ada.sees(controls.open, true),
+    ada.presses(button("More")),
+    ada.sees(controls.open, false),
+  ];
+});

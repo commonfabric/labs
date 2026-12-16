@@ -1,0 +1,78 @@
+/** @jsxImportSource @commonfabric/pattern-language */
+/** @jsxImportSourceTypes @commonfabric/pattern-language */
+
+/** Counts what a person does with a chip, a list item and a collapsible. */
+
+import {
+  type Default,
+  handler,
+  pattern,
+  type PatternState,
+  UI,
+} from "@commonfabric/pattern-language";
+
+type Input = {
+  taps: Default<number, 0>;
+  removals: Default<number, 0>;
+  picks: Default<number, 0>;
+  expanded: Default<boolean, false>;
+  open: Default<boolean, false>;
+};
+
+// deno-lint-ignore ban-types -- A chip's events and a list item's click carry no data.
+type Click = {};
+
+const tap = handler<Click, Input>((_, s) => {
+  s.taps = s.taps + 1;
+});
+
+const remove = handler<Click, Input>((_, s) => {
+  s.removals = s.removals + 1;
+});
+
+const pick = handler<Click, Input>((_, s) => {
+  s.picks = s.picks + 1;
+});
+
+const expand = handler<{ expanded: boolean }, Input>((event, s) => {
+  s.expanded = event.expanded;
+});
+
+const toggle = handler<{ open: boolean }, Input>((event, s) => {
+  s.open = event.open;
+});
+
+/** An interactive chip, a plain one, two list items and a collapsible. */
+export const DisplayControls = pattern((s: PatternState<Input>) => ({
+  taps: s.taps,
+  removals: s.removals,
+  picks: s.picks,
+  expanded: s.expanded,
+  open: s.open,
+  [UI]: (
+    <cf-vstack gap="2" style="padding:1rem">
+      <cf-chip
+        label="Alice"
+        interactive
+        removable
+        oncf-click={tap(s)}
+        oncf-remove={remove(s)}
+      />
+      <cf-chip label="Bob" />
+      <cf-list-item
+        label="Settings"
+        expandable
+        expanded={s.expanded}
+        oncf-click={pick(s)}
+        oncf-expand={expand(s)}
+      />
+      <cf-list-item label="Locked" disabled oncf-click={pick(s)} />
+      <cf-collapsible open={s.open} oncf-toggle={toggle(s)}>
+        <cf-text slot="trigger">More</cf-text>
+        <p>Details</p>
+      </cf-collapsible>
+    </cf-vstack>
+  ),
+}));
+
+export default DisplayControls;
