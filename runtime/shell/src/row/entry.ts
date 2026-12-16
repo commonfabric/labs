@@ -308,7 +308,7 @@ async function browserRuntime(
             const active = await mountPattern(
               root,
               sub,
-              assets ?? resources(await verifiedBuild(server)),
+              assets ?? resources(await verifiedBuild(server, "startup")),
               server,
               device,
               session,
@@ -458,7 +458,7 @@ export async function startRowShell(
   }
   try {
     if (history.state?.cfUpdate && !location.pathname.startsWith("/join")) {
-      const build = await verifiedBuild(await deployment());
+      const build = await verifiedBuild(await deployment(), "startup");
       history.replaceState({ cfTab: history.state.cfTab }, "");
       login.dispose();
       const url = URL.createObjectURL(await build.file("main.js").blob());

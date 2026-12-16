@@ -1,3 +1,5 @@
+import { isPlainObject } from "@commonfabric/js-values/types";
+
 import { writeStyle } from "./css.ts";
 import type { DomElement, DomNode } from "./dom.ts";
 import type { SinkClass } from "./ir.ts";
@@ -179,6 +181,10 @@ const componentProperties = new Map<string, readonly string[]>([
   ],
   ["cf-principal", []],
   ["cf-principal-input", []],
+  [
+    "cf-map",
+    "markers center zoom selection fitToBounds interactive".split(" "),
+  ],
   ["cf-markdown", "compact content streaming variant".split(" ")],
   [
     "cf-message-input",
@@ -387,6 +393,31 @@ export function safeUrl(value: string): boolean {
   return URL.canParse(value, "https://row-client.invalid/");
 }
 
+/** Structural record columns are numbered in field-name order. */
+function mapPosition(value: unknown) {
+  if (
+    !isPlainObject(value) || typeof value[0] !== "number" ||
+    typeof value[1] !== "number"
+  ) {
+    throw new TypeError("Expected a map position");
+  }
+  return { lat: value[0], lng: value[1] };
+}
+
+/** Restores the map's named properties at the compiled row boundary. */
+function mapProperty(property: string, value: unknown) {
+  if (property === "center") return mapPosition(value);
+  if (property !== "markers") return value;
+  if (!Array.isArray(value)) throw new TypeError("Expected map markers");
+  return value.map((item: unknown) => {
+    if (
+      !isPlainObject(item) ||
+      item[1] !== undefined && typeof item[1] !== "string"
+    ) throw new TypeError("Expected a map marker");
+    return { position: mapPosition(item[0]), title: item[1] };
+  });
+}
+
 /** Binds a component property and captures the value used for a reset. */
 function propertyWriter(
   element: DomElement,
@@ -460,7 +491,11 @@ function propertyWriter(
       return Reflect.set(
         element,
         property,
-        value === undefined ? initial : value,
+        value === undefined
+          ? initial
+          : element.localName === "cf-map"
+          ? mapProperty(property, value)
+          : value,
       );
     },
   };

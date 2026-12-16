@@ -116,6 +116,35 @@ describe("event fields", () => {
     )).toEqual([{}]);
   });
 
+  it("separate pin choices, background clicks and user moves from rendered map data", () => {
+    const detail = {
+      index: 2,
+      lat: 3,
+      lng: 4,
+      zoom: 5,
+      title: secret,
+      marker: secret,
+      selection: 6,
+      center: secret,
+      value: secret,
+    };
+    for (
+      const [event, expected] of [
+        ["cf-marker-click", { index: 2 }],
+        ["cf-click", { lat: 3, lng: 4 }],
+        ["cf-bounds-change", { lat: 3, lng: 4, zoom: 5 }],
+      ] as const
+    ) {
+      expect(
+        payloads(
+          component("cf-map", event, Object.keys(detail)),
+          "cf-map",
+          send(event, detail),
+        ),
+      ).toEqual([expected]);
+    }
+  });
+
   it("carry the value a person typed and the box they checked", () => {
     expect(
       payloads(input("input", ["value", "type", "title"]), "input", (e) => {

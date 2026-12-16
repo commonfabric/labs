@@ -859,6 +859,27 @@ export const layoutControls = (state: Picked) => (
   </div>
 );
 
+const selectMarker = handler<{ index: number }, Picked>((event, state) => {
+  state.picked = String(event.index);
+});
+
+/** A map reports only the selected index, never the marker's data. */
+export const mapControls = (state: Picked) => (
+  <div>
+    <cf-map
+      markers={[{ position: { lat: 1, lng: 2 }, title: "Park" }]}
+      center={{ lat: 1, lng: 2 }}
+      zoom={10}
+      selection={0}
+      oncf-marker-click={selectMarker(state)}
+    />
+    {/* @ts-expect-error A marker selection carries no key code. */}
+    <cf-map oncf-marker-click={pressKey(state)} />
+    {/* @ts-expect-error Coordinates are numbers. */}
+    <cf-map center={{ lat: "1", lng: 2 }} />
+  </div>
+);
+
 type SharedNote = {
   body: Default<Text, "">;
   cursor?: Anchor;

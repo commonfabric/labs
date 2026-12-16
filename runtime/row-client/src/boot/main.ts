@@ -10,6 +10,8 @@ if (boot && history.state?.cfUpdate) {
   const build = await newestBuild(
     new URL(location.href),
     config.identity,
+    fetch,
+    "startup",
   );
   config.workerUrl = URL.createObjectURL(await build.file("worker.js").blob());
   config.wasmUrl = URL.createObjectURL(

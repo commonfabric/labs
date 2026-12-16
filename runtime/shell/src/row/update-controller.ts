@@ -96,6 +96,7 @@ export async function startSession(runtime: Runtime) {
     subscribeFresh: (space) => peer.subscribeFresh(space),
     send: (bytes) => peer.send(bytes),
     discard: (space, reason) => peer.discard(space, reason),
+    buildScope: "startup",
     replace: (build) => peer.replace(build),
     warn: showUnconfirmed,
   });

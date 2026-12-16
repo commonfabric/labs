@@ -17,14 +17,16 @@ import {
   FrameWriter,
 } from "../protocol/mod.ts";
 import { bindWasmCore } from "../worker/mod.ts";
+import { assetPath } from "./manifest.ts";
 
 /** Bundles a browser entry and checks its transitive runtime dependencies. */
-async function bundle(entry: string): Promise<Bytes> {
+async function bundle(entry: string, mapPath?: string): Promise<Bytes> {
   const result = await new Deno.Command(Deno.execPath(), {
     cwd: new URL("../../../../", import.meta.url),
     args: [
       "bundle",
       "--minify",
+      ...(mapPath ? ["--external=./map-layer.ts"] : []),
       "--sourcemap=inline",
       "--platform",
       "browser",
@@ -47,15 +49,34 @@ async function bundle(entry: string): Promise<Bytes> {
       throw new Error("Replaced package in browser bundle: " + path);
     }
   }
-  return new TextEncoder().encode(source.slice(0, offset));
+  const code = source.slice(0, offset);
+  if (!mapPath) return new TextEncoder().encode(code);
+  if (
+    map.sources.some((path: string) =>
+      /\/(leaflet|cf-map\/(map-layer|styles)\.ts)/.test(path)
+    )
+  ) {
+    throw new Error("Map assets in the initial browser bundle");
+  }
+  // An updated page can run from a blob URL. Resolve the immutable module
+  // against the embedding origin even then.
+  const lazyImport = 'import("./map-layer.ts")';
+  if (code.includes("./map-layer.ts") && !code.includes(lazyImport)) {
+    throw new Error("Unrecognized map import in the browser bundle");
+  }
+  return new TextEncoder().encode(code.replaceAll(
+    lazyImport,
+    `import(new URL(${JSON.stringify(mapPath)},location.origin).href)`,
+  ));
 }
 
 /** Builds the page and worker as independent module graphs. */
 export async function buildShell(entry = "src/boot/main.ts") {
   // Run sequentially so cold Deno caches do not race populating the esbuild binary.
-  const js = await bundle(entry);
+  const map = await bundle("../ui/src/v2/components/cf-map/map-layer.ts");
+  const js = await bundle(entry, assetPath("map.js", sha256(map).toHex()));
   const worker = await bundle("src/worker/core-worker.ts");
-  return { js, worker };
+  return { js, worker, map };
 }
 
 interface Screen {
@@ -153,13 +174,16 @@ export function prepareShell(
   worker: Bytes,
   js: Bytes,
   cacheAssets: boolean,
+  map?: Bytes,
 ) {
   const assets = new Map<string, (request: Request) => Response>();
 
   /** Exposes only known build outputs under the hash of their decoded bytes. */
-  function publish(bytes: Bytes, extension: "js" | "wasm") {
+  function publish(bytes: Bytes, extension: "js" | "wasm" | "map.js") {
     const hash = sha256(bytes).toHex();
-    const path = "/assets/" + hash + "." + extension;
+    const path = extension === "map.js"
+      ? assetPath(extension, hash)
+      : "/assets/" + hash + "." + extension;
     const body = new Uint8Array(gzipSync(bytes, { level: 9 }));
     const tag = '"' + hash + '"';
     const headers = {
@@ -181,6 +205,8 @@ export function prepareShell(
     });
     return path;
   }
+
+  if (map) publish(map, "map.js");
 
   // CLIENT-57 needs a single cold response. Keep executable data separate
   // from session JSON and escape script terminators in both module sources.

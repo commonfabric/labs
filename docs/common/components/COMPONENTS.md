@@ -173,7 +173,7 @@ cell means none confirmed — check the component source before assuming.
 | `cf-list-item` | Generic list row (SwiftUI-List inspired) | |
 | `cf-loader` | Inline spinner for pending async operations | |
 | `cf-location` | Geolocation capture (single or continuous) | `$location` |
-| `cf-map` | Interactive Leaflet/OpenStreetMap map (see [cf-map](#cf-map)) | `$value`, `$center`, `$zoom`, `$bounds` |
+| `cf-map` | Interactive Leaflet/OpenStreetMap map (see [cf-map](#cf-map)) | `markers`, `center`, `zoom`, `selection` |
 | `cf-markdown` | Renders markdown with syntax highlighting and copy buttons; safe for untrusted content, and raw HTML written into the markdown is not rendered | `$content` |
 | `cf-message-beads` | Compact bead visualization of a message history | `$messages` |
 | `cf-message-input` | Input + send button combo for chat-style item entry; emits a synthetic (untrusted) `cf-send` event, so use `cf-submit-input` when the submit must authorize an owner-protected write | |
@@ -501,10 +501,6 @@ exceptions. Where a `cf-render` would show nothing for one item, the picker
 shows nothing at all, since it is handed the whole list or none of it, and
 where the list or an item lies in a space out of reach, the picker shows the
 "Access unavailable" placeholder in its place.
-`cf-map` shows each marker's and circle's `popup` the same way. Where the
-`$value`'s type holds each popup as a cell, each popup passes the gates of a
-piece bound to `cf-render`; otherwise the map reads everything its popups
-reach, and shows its value only when the viewer may see all of it.
 
 [Render-boundary composition](../../specs/cfc-render-boundary-composition.md)
 holds the rules.
@@ -902,142 +898,25 @@ these instead of inline `style="padding-top: ..."` overrides.
 
 ## cf-map
 
-Interactive map component using Leaflet with OpenStreetMap tiles. No API key required.
+A compiled row view can draw a map with selectable pins. The browser loads
+Leaflet and the map stylesheet on first mount. It requests tiles from
+`tile.openstreetmap.org`, which receives the visible tile coordinates.
+Use public locations for maps.
 
-### Properties
+- `center` is a record with numeric `lat` and `lng` in degrees. `zoom` ranges
+  from 0 to 18. The defaults are San Francisco and zoom 13.
+- `markers` is an array of records. Each holds a `position` shaped like
+  `center` and an optional plain text `title`.
+- `selection` highlights the marker at that zero-based index. An index
+  outside the array leaves all markers unselected.
+- `fitToBounds` frames the markers when they change. Set `interactive` to
+  false for a display without gestures or zoom controls.
 
-| Property | Type | Default | Description |
-|----------|------|---------|-------------|
-| `value` / `$value` | `MapValue \| Writable<MapValue>` | `{}` | Map data with markers, circles, polylines |
-| `center` / `$center` | `LatLng \| Writable<LatLng>` | San Francisco | Map center coordinates (bidirectional) |
-| `zoom` / `$zoom` | `number \| Writable<number>` | `13` | Zoom level 0-18 (bidirectional) |
-| `bounds` / `$bounds` | `Bounds \| Writable<Bounds>` | - | Visible map bounds (bidirectional) |
-| `fitToBounds` | `boolean` | `false` | Auto-fit to show all features |
-| `interactive` | `boolean` | `true` | Enable pan/zoom |
-
-### Types
-
-```tsx
-// Shown at module scope.
-interface LatLng { lat: number; lng: number; }
-interface Bounds { north: number; south: number; east: number; west: number; }
-
-interface MapValue {
-  markers?: MapMarker[];
-  circles?: MapCircle[];
-  polylines?: MapPolyline[];
-}
-
-interface MapMarker {
-  position: LatLng;
-  title?: string;
-  description?: string;
-  icon?: string;        // Emoji or icon name
-  popup?: Reactive<any>; // Advanced: pattern reference for rich popup
-  draggable?: boolean;
-}
-
-interface MapCircle {
-  center: LatLng;
-  radius: number;       // meters
-  color?: string;
-  fillOpacity?: number;
-  strokeWidth?: number;
-  title?: string;
-  description?: string;
-  popup?: Reactive<any>;
-}
-
-interface MapPolyline {
-  points: LatLng[];
-  color?: string;
-  strokeWidth?: number;
-  dashArray?: string;   // e.g., "5, 10" for dashed
-}
-```
-
-### Events
-
-| Event | Detail | Description |
-|-------|--------|-------------|
-| `cf-click` | `{ lat, lng }` | Map background clicked |
-| `cf-bounds-change` | `{ bounds, center, zoom, userInitiated }` | Viewport changed; `userInitiated` is true when a person moved the map, false when cf-map did (bound values, fitting, resize) |
-| `cf-marker-click` | `{ marker, index, lat, lng }` | Marker clicked |
-| `cf-marker-drag-end` | `{ marker, index, position, oldPosition }` | Marker drag completed |
-| `cf-circle-click` | `{ circle, index, lat, lng }` | Circle clicked |
-
-**Note:** Polylines do not emit click events. For clickable segments, use circles as waypoints.
-
-**Who moves the map:** while a person is dragging, zooming, or gliding after a drag, cf-map holds its own moves (a feature fit, a bound `center`/`zoom`/ `bounds` value) until their move ends. The person's view then wins: a refit set off by changed features and any queued bound value are dropped, while a fit asked for meanwhile (turning `fitToBounds` on) still runs. The first bound `bounds` value the map is given, the stored view, applies ahead of a bound `center`/`zoom`, whether it is there at mount or loads later; while `fitToBounds` is on, the fit to the features wins over it. Later `bounds` values always apply.
-
-### Usage
-
-```tsx
-// Shown for illustration only.
-// Simple: Display locations
-const mapData = {
-  markers: stores.map(store => ({
-    position: { lat: store.lat, lng: store.lng },
-    title: store.name,
-    icon: "📍"
-  }))
-};
-<cf-map $value={mapData} fitToBounds />
-
-// Interactive: Click to add marker
-<cf-map
-  $value={mapData}
-  oncf-click={(e) => {
-    markers.push({
-      position: { lat: e.detail.lat, lng: e.detail.lng },
-      title: "New Location",
-      draggable: true
-    });
-  }}
-/>
-
-// Draggable markers
-<cf-map
-  $value={mapData}
-  oncf-marker-drag-end={(e) => {
-    markers.key(e.detail.index).key("position").set(e.detail.position);
-  }}
-/>
-
-// Coverage areas with circles
-const mapData = {
-  circles: areas.map(area => ({
-    center: { lat: area.lat, lng: area.lng },
-    radius: area.radiusMeters,
-    color: area.available ? "#22c55e" : "#ef4444",
-    fillOpacity: 0.2,
-    title: area.name
-  }))
-};
-
-// Route visualization
-const mapData = {
-  polylines: [{
-    points: route.waypoints,
-    color: "#3b82f6",
-    strokeWidth: 4
-  }],
-  markers: [
-    { position: route.start, icon: "🚀" },
-    { position: route.end, icon: "🏁" }
-  ]
-};
-```
-
-### Notes
-
-- **Bundle size:** Leaflet adds ~40KB gzipped
-- **Zoom range:** 0 (world) to 18 (street level)
-- **Default center:** San Francisco (37.7749, -122.4194)
-- **Emoji markers:** Use any emoji as the `icon` property
-- **Rich popups:** Pass a pattern reference via `popup` for interactive popup content
-
----
+Bind `oncf-marker-click` to a handler that reads `index`. Resolve the marker
+from the pattern's data. A background click sends `lat` and `lng` through
+`oncf-click`. A person moving the map sends the new center as `lat` and
+`lng` together with `zoom` through `oncf-bounds-change`. Applying properties,
+fitting the view and resizing the container leave that handler idle.
 
 ## cf-chart
 

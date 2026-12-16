@@ -183,6 +183,7 @@ async function browserBuild(dir: string) {
     read("commonfabric_core_wasm.wasm"),
     read("worker.js"),
     read("main.js"),
+    read("map.js"),
   ]);
 }
 
@@ -230,7 +231,13 @@ async function handler(
   );
   const authorities = new Set(origins.values());
   const module = await WebAssembly.compile(build[0]);
-  const shell = prepareShell(...build, cacheAssets);
+  const shell = prepareShell(
+    build[0],
+    build[1],
+    build[2],
+    cacheAssets,
+    build[3],
+  );
   const installed = new Map(
     await Promise.all(routes.map(async (route) =>
       [

@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 
+import { sha256 } from "@commonfabric/content-hash";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { chrome, unitOnly } from "../../integration/browser.ts";
@@ -12,6 +13,82 @@ const did = didFromDigest(new Uint8Array(32));
 const target = "cf://shop.example/" + did + "/~root";
 
 describe("controls", { ignore: unitOnly }, () => {
+  it("requests Leaflet only on mount and reports a pin choice without echoing its label", async () => {
+    const { js, map } = await buildShell("src/boot/components.ts");
+    const path = "/assets/" + sha256(map).toHex() + "/map.js";
+    const main = new TextDecoder().decode(js);
+    expect(main).toContain(path);
+    expect(main).not.toContain("tile.openstreetmap.org");
+    expect(main).not.toContain(".leaflet-pane");
+    await chrome(async (page) => {
+      let requests = 0;
+      await page.route("**/*", (route) => {
+        const url = new URL(route.request().url());
+        if (url.origin !== origin) return route.abort();
+        if (url.pathname === path) {
+          requests++;
+          return route.fulfill({
+            contentType: "text/javascript",
+            body: new TextDecoder().decode(map),
+          });
+        }
+        if (url.pathname === "/main.js") {
+          return route.fulfill({ contentType: "text/javascript", body: main });
+        }
+        return route.fulfill({
+          contentType: "text/html",
+          body:
+            '<!doctype html><script type=module>import {registerComponents} from "/main.js";registerComponents()</script>',
+        });
+      });
+      await page.goto(origin);
+      await page.evaluate(() =>
+        customElements.whenDefined("cf-map").then(() => {})
+      );
+      expect(requests).toBe(0);
+      await page.evaluate(() => {
+        const element = document.createElement("cf-map");
+        Object.assign(element, {
+          center: { lat: 10, lng: 12 },
+          zoom: 10,
+          markers: [{ position: { lat: 10, lng: 12 }, title: "<b>Park</b>" }],
+          selection: 0,
+        });
+        element.addEventListener(
+          "cf-marker-click",
+          (e) => {
+            if (e instanceof CustomEvent) {
+              element.dataset.chosen = JSON.stringify(e.detail);
+            }
+          },
+        );
+        element.addEventListener(
+          "cf-bounds-change",
+          () => element.dataset.moved = "yes",
+        );
+        document.body.append(element);
+      });
+      const control = page.locator("cf-map");
+      await control.locator(".map-pin.selected").click({ timeout: 5000 });
+      expect(requests).toBe(1);
+      expect(await control.getAttribute("data-chosen")).toBe('{"index":0}');
+      expect(await control.getAttribute("data-moved")).toBeNull();
+      await control.evaluate((element) =>
+        Object.assign(element, { zoom: 11, selection: -1 })
+      );
+      expect(await control.locator(".map-pin.selected").count()).toBe(0);
+      expect(await control.getAttribute("data-moved")).toBeNull();
+      await control.locator(".leaflet-control-zoom-in").click();
+      expect(await control.getAttribute("data-moved")).toBe("yes");
+      await control.evaluate((element) => {
+        element.remove();
+        document.body.append(element);
+      });
+      await control.locator(".map-pin").waitFor();
+      expect(requests).toBe(1);
+    });
+  });
+
   it("copies plain text, reports denial, displays profiles and follows only local links", async () => {
     const { js } = await buildShell("src/bindings/mod.ts");
     await chrome(async (page) => {

@@ -53,7 +53,14 @@ async function visitChat(
 /** Checks the printed launch command and replaces stale assets before serving. */
 async function rebuildFixture(dir: string) {
   await Deno.mkdir(dir + "/public");
-  for (const file of ["main.js", "worker.js", "commonfabric_core_wasm.wasm"]) {
+  for (
+    const file of [
+      "main.js",
+      "map.js",
+      "worker.js",
+      "commonfabric_core_wasm.wasm",
+    ]
+  ) {
     await Deno.writeTextFile(dir + "/public/" + file, "stale");
   }
   const result = await runDenoCommandWithTemporaryLock({

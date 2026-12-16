@@ -13,6 +13,7 @@ export async function newestBuild(
   base: URL,
   identity?: string,
   request = fetch,
+  scope: "startup" | "complete" = "complete",
 ) {
   const response = await request(new URL("/.well-known/cf-server", base), {
     credentials: "omit",
@@ -40,7 +41,7 @@ export async function newestBuild(
   ) {
     throw new Error("Missing current engine build");
   }
-  return await loadBuild(new URL(path, base), request);
+  return await loadBuild(new URL(path, base), request, scope);
 }
 
 /** Handles a terminal session message after the host has paused submissions. */

@@ -53,7 +53,7 @@ export async function tools(temp: string, release: string, rebuild = false) {
     await run("bash", [join(client, "../core/wasm/build-browser.sh"), binary]);
   }
   const bytes = await Deno.readFile(binary);
-  const { js, worker } = await buildShell();
+  const { js, worker, map } = await buildShell();
   const source = new TextDecoder().decode(js)
     .replaceAll(
       '"/main.js"',
@@ -68,6 +68,7 @@ export async function tools(temp: string, release: string, rebuild = false) {
   const resources = {
     [wasm]: bytes,
     "main.js": encoder.encode(source),
+    "map.js": map,
     "worker.js": worker,
     "index.html": encoder.encode(
       '<!doctype html><meta charset=utf-8><meta name="viewport" content="width=device-width,initial-scale=1"><title>Row client</title><link rel="icon" href="data:,"><main id="app"></main><script type=module src="/main.js"></script>',

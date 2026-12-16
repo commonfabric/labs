@@ -517,7 +517,10 @@ impl<'a> Checker<'a, '_> {
                             .push_str(&format!("/{k}:{}", id.name));
                     }
                     if let Some(w) = want {
-                        c.require(&actual, w, a.span)?
+                        c.require(&actual, w, a.span)?;
+                        if tag == "cf-map" && !map_columns(k, &actual.present()) {
+                            return Err(c.error(a.span, "project map markers and positions to their declared fields"));
+                        }
                     } else if !match special.get(k) {
                         Some(&"readonly { id: number; value: string | number | boolean }[]") => {
                             matches!(&actual,T::Array(item,_) if item.fields().is_some_and(|fields|
@@ -628,6 +631,11 @@ fn sent_data(tag: &str, attribute: &str, open: &JSXOpeningElement) -> Ty {
             ("shiftKey", T::Bool),
         ]),
         ("cf-checkbox", "oncf-change") => T::record([("checked", T::Bool)]),
+        ("cf-map", "oncf-marker-click") => T::record([("index", T::Number)]),
+        ("cf-map", "oncf-click") => map_position(),
+        ("cf-map", "oncf-bounds-change") => {
+            T::record([("lat", T::Number), ("lng", T::Number), ("zoom", T::Number)])
+        }
         ("cf-list-item", "oncf-expand") => T::record([("expanded", T::Bool)]),
         ("cf-collapsible", "oncf-toggle") => T::record([("open", T::Bool)]),
         ("cf-keybind", "oncf-keybind") => T::record([
@@ -715,11 +723,37 @@ impl Ty {
     }
 }
 
+// Structural component records reach the browser with ordinal columns.
+// Extra fields or stored rows would change the meaning of those ordinals.
+fn map_columns(name: &str, value: &Ty) -> bool {
+    let position = |ty: &Ty| matches!(ty, T::Record(fields) if fields.len() == 2);
+    match (name, value) {
+        (_, T::Undefined) => true,
+        ("center", ty) => position(ty),
+        ("markers", T::Array(item, _)) => matches!(&**item, T::Record(fields)
+            if fields.keys().all(|key| matches!(key.as_str(), "position" | "title"))
+                && fields.get("position").is_some_and(|field| position(&field.ty))),
+        _ => true,
+    }
+}
+
+fn map_position() -> Ty {
+    T::record([("lat", T::Number), ("lng", T::Number)])
+}
+
 fn attribute_type(tag: &str, text: &str) -> Option<Ty> {
     match text {
         "readonly { role: string; subject: Principal }[]" if tag == "cf-space-act" => {
             let member = T::record([("role", T::String), ("subject", T::space_subject())]);
             Some(T::Array(member.into(), Mode::Readonly))
+        }
+        "MapPosition" => Some(map_position()),
+        "readonly MapMarker[]" => {
+            let marker = T::record([
+                ("position", map_position()),
+                ("title", T::String.optional()),
+            ]);
+            Some(T::Array(marker.into(), Mode::Readonly))
         }
         "Principal" if tag == "cf-space-act" => Some(T::space_subject()),
         "Principal" => Some(T::Principal),

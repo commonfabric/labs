@@ -58,6 +58,15 @@ type ControlEvent<Data> =
   | ((event: Data) => void)
   | ((event: undefined) => void);
 
+/** A map location in degrees. */
+type MapPosition = { lat: number; lng: number };
+
+/** The visible center and zoom after a person moves the map. */
+type MapView = MapPosition & { zoom: number };
+
+/** A selectable pin with an optional plain text label. */
+type MapMarker = { position: MapPosition; title?: string };
+
 /** Coordinates accept either unitless values or lengths with explicit units. */
 type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
 
@@ -79,6 +88,7 @@ export declare namespace JSX {
       | "cf-heading"
       | "cf-keybind"
       | "cf-list-item"
+      | "cf-map"
       | "cf-resizable-handle"
       | "cf-resizable-panel"
       | "cf-resizable-panel-group"
@@ -236,6 +246,21 @@ export declare namespace JSX {
           shift: boolean;
           repeat: boolean;
         }>;
+      };
+    "cf-map":
+      & NativeProps<
+        { class?: string; className?: string; title?: string; id?: string }
+      >
+      & {
+        markers?: readonly MapMarker[];
+        center?: MapPosition;
+        zoom?: number;
+        selection?: number;
+        fitToBounds?: boolean;
+        interactive?: boolean;
+        "oncf-marker-click"?: ControlEvent<{ index: number }>;
+        "oncf-click"?: ControlEvent<MapPosition>;
+        "oncf-bounds-change"?: ControlEvent<MapView>;
       };
     "cf-collapsible":
       & Omit<

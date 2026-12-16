@@ -565,6 +565,48 @@ describe("sinks", () => {
     }
   });
 
+  it("restores map positions and pin titles from structural columns", () => {
+    const { root, renderer } = fixture();
+    const properties = ["center", "markers", "selection", "zoom"];
+    renderer.registerTemplate(
+      key(1),
+      template(
+        {
+          kind: "Component",
+          component: "cf-map",
+          properties: new Map(
+            properties.map((name, hole) => [name, { kind: "Hole", hole }]),
+          ),
+          children: [],
+          events: new Map(),
+        },
+        properties.map((property) => ({ kind: "ComponentProperty", property })),
+      ),
+    );
+    const point = { 0: 42, 1: -71 };
+    expect(
+      renderer.apply([
+        mount(1, 1),
+        setHole(1, 0, point),
+        setHole(1, 1, [{ 0: point, 1: "Park" }, { 0: point }]),
+        setHole(1, 2, 1),
+        setHole(1, 3, 12),
+      ]),
+    ).toEqual([]);
+    const [element] = root.elements("cf-map");
+    const position = { lat: 42, lng: -71 };
+    expect(Reflect.get(element, "center")).toEqual(position);
+    expect(Reflect.get(element, "markers")).toEqual([{
+      position,
+      title: "Park",
+    }, { position, title: undefined }]);
+    expect(Reflect.get(element, "selection")).toBe(1);
+    expect(Reflect.get(element, "zoom")).toBe(12);
+    expect(renderer.apply([setHole(1, 1, [{ 0: "bad" }])])[0].kind).toBe(
+      "sink-violation",
+    );
+  });
+
   it("passes Markdown to the component without constructing light DOM", () => {
     const { root, renderer } = fixture();
     renderer.registerTemplate(
