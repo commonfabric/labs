@@ -171,7 +171,15 @@
         ],
         "last": {
           "kind": "run-cancelled"
-        }
+        },
+        "count": [
+          {
+            "of": {
+              "kind": "run-cancelled"
+            },
+            "is": 1
+          }
+        ]
       }
     },
     {

@@ -71,6 +71,7 @@ fn script() -> EndpointScript {
             decode(tool("list_flavors", "service")),
             decode(tool("confirm_order", "service")),
         ],
+        tools_body: None,
         later_tools: None,
         health: None,
         calls: vec![

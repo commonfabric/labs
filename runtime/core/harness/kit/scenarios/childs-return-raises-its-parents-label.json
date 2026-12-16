@@ -271,6 +271,14 @@
   "expect": [
     {
       "endpoint": {
+        "name": "mill",
+        "effects": {
+          "read_note": 1
+        }
+      }
+    },
+    {
+      "endpoint": {
         "name": "bakery",
         "effects": {
           "place_order": 1

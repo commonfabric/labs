@@ -98,7 +98,8 @@
                 "confidentiality": [],
                 "integrity": []
               }
-            }
+            },
+            "takes_ms": 100
           },
           {
             "tool": "list_flavors",
@@ -136,7 +137,8 @@
                 "confidentiality": [],
                 "integrity": []
               }
-            }
+            },
+            "takes_ms": 100
           }
         ]
       }
@@ -201,6 +203,7 @@
     {
       "endpoint": {
         "name": "bakery",
+        "overlaps": false,
         "calls": [
           [
             {

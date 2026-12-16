@@ -84,6 +84,10 @@ pub struct EndpointScript {
     /// The tools `GET /tools` returns, each a descriptor with the label of
     /// its description where the scenario states one (AGENT-28).
     pub tools: Vec<DescribedTool>,
+    /// What `GET /tools` returns in place of the descriptors, for a list
+    /// that no harness can use (TOOL-42).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_body: Option<Value>,
     /// The descriptors `GET /tools` returns from its second request on,
     /// where they differ (TOOL-42). The count starts again with each
     /// process of the harness: one that opens its
@@ -356,6 +360,9 @@ impl Handler for Shared {
             )
         } else {
             match (request.method.as_str(), request.path(), call_id) {
+                ("GET", "/tools", _) if self.script.tools_body.is_some() => {
+                    body(&self.script.tools_body)
+                }
                 ("GET", "/tools", _) => {
                     state.tool_lists += 1;
                     let tools = match &self.script.later_tools {
@@ -714,6 +721,7 @@ mod tests {
                 descriptor("list_flavors", "read"),
                 descriptor("confirm_order", "change"),
             ],
+            tools_body: None,
             later_tools: Some(vec![descriptor("list_flavors", "read")]),
             health: None,
             calls: vec![

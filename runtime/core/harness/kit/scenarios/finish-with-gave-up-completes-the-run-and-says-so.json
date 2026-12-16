@@ -1,0 +1,78 @@
+{
+  "title": "A model that ends its turn with `gave-up` has completed the run, and the report says how it ended",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-16"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-16"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base"
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "finish",
+                "input": {
+                  "message": "I cannot order.",
+                  "how": "gave-up"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Order two loaves."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "I cannot order."
+        }
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/outcome/ending",
+                "equals": "gave-up"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}

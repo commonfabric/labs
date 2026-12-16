@@ -110,10 +110,6 @@
               {
                 "pointer": "/body/record/outcome/disposition/state",
                 "equals": "refused"
-              },
-              {
-                "pointer": "/body/record/outcome/disposition/class",
-                "equals": "ceiling"
               }
             ]
           }

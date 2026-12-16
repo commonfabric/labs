@@ -697,11 +697,27 @@ pub fn run_world_with(
     let mut profile = scenario.profile.clone();
     let mut profiles = scenario.profiles.clone();
     let mut endpoints = Vec::new();
-    for script in &scenario.fixtures.endpoints {
-        let endpoint = Endpoint::start_delayed(script.clone(), Bind::Loopback, options.delay)
+    for (place, script) in scenario.fixtures.endpoints.iter().enumerate() {
+        // The endpoint listens on what its provider's entry names: a Unix
+        // socket or a loopback address (TOOL-41).
+        let on_socket = std::iter::once(&profile)
+            .chain(profiles.values())
+            .flat_map(|profile| &profile.providers)
+            .filter(|provider| provider.name.as_str() == script.name)
+            .any(|provider| {
+                matches!(&provider.source, ProviderSource::ToolEndpoint(entry)
+                    if matches!(entry.connect, EndpointAddress::Unix(_)))
+            });
+        let bind = if on_socket {
+            Bind::Unix(state.path().join(format!("e{place}.sock")))
+        } else {
+            Bind::Loopback
+        };
+        let endpoint = Endpoint::start_delayed(script.clone(), bind, options.delay)
             .map_err(|error| failed("a tool endpoint", error))?;
-        let Address::Loopback(address) = endpoint.address() else {
-            unreachable!("the endpoint was bound to a loopback address");
+        let connect = match endpoint.address() {
+            Address::Loopback(address) => EndpointAddress::Loopback(address.to_string()),
+            Address::Unix(path) => EndpointAddress::Unix(path.to_string_lossy().into_owned()),
         };
         // Each profile that has the endpoint reaches it, the session's and
         // those of its children.
@@ -712,7 +728,7 @@ pub fn run_world_with(
             .filter(|provider| provider.name.as_str() == script.name)
         {
             if let ProviderSource::ToolEndpoint(entry) = &mut provider.source {
-                entry.connect = EndpointAddress::Loopback(address.to_string());
+                entry.connect = connect.clone();
                 entry.secret = SecretValue {
                     value: script.secret.clone(),
                 };

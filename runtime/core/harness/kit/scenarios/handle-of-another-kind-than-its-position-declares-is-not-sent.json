@@ -158,7 +158,9 @@
             "calls": [
               {
                 "tool": "find_order",
-                "input": {}
+                "input": {
+                  "like": "of:kit-order-1"
+                }
               }
             ]
           }
@@ -216,6 +218,14 @@
         },
         "sends": [
           1
+        ],
+        "calls": [
+          [
+            {
+              "pointer": "/input/like",
+              "equals": "of:kit-order-1"
+            }
+          ]
         ]
       }
     },

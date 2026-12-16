@@ -43,8 +43,7 @@
     }
   },
   "open": {
-    "refused": true,
-    "class": "configuration"
+    "refused": true
   },
   "fixtures": {
     "endpoints": [

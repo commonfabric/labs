@@ -2,11 +2,7 @@
   "title": "Canceling a run during a model request closes the request and leaves no process the harness started",
   "tier": 1,
   "today": {
-    "kept": false,
-    "changed_by": [
-      "AGENT-18"
-    ],
-    "does": "Today's harness does the same. The adapter reads the processes of its group, and the scenario is not marked as kept, since a Deno process starts others of its own."
+    "kept": true
   },
   "checks": {
     "clauses": [

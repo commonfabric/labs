@@ -10,7 +10,8 @@
   },
   "checks": {
     "clauses": [
-      "AH-CONT-6"
+      "AH-CONT-6",
+      "AH-INV-4"
     ],
     "requirements": [
       "RUN-14"
@@ -26,7 +27,9 @@
     }
   },
   "open": {
-    "refused": true
+    "refused": true,
+    "class": "configuration",
+    "field": "working_directory"
   },
   "gateway": {
     "format": "responses",

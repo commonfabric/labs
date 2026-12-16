@@ -189,6 +189,25 @@
   ],
   "expect": [
     {
+      "requests": {
+        "count": 4
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "holds": [
+          {
+            "message": {
+              "contains": [
+                "The person commands: order ten loaves."
+              ]
+            }
+          }
+        ]
+      }
+    },
+    {
       "events": {
         "holds": [
           {

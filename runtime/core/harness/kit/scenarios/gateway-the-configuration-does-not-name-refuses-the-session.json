@@ -23,13 +23,18 @@
     "base": "base",
     "merge": {
       "model": {
-        "model": ""
+        "gateway": "nowhere"
       }
     }
   },
   "open": {
     "refused": true,
     "class": "configuration"
+  },
+  "fixtures": {
+    "gateways": {
+      "nowhere": null
+    }
   },
   "gateway": {
     "format": "responses",

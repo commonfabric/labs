@@ -366,8 +366,8 @@ attempt the store did not hold may arrive a second time, and the script serves
 it by the same step. A call that reached an endpoint while the store held no
 response that made it fails the sweep (AGENT-46), for a harness whose export
 names the calls of a response. Of any other the kit cannot tell, and a sweep
-that passes says nothing of it. Prompt parts and a close the
-harness ended in are sent again unless the store holds their event.
+that passes says nothing of it. Prompt parts and a close the harness ended in
+are sent again unless the store holds their event.
 
 After each interrupted run the sweep compares, with the run that was not
 interrupted:
