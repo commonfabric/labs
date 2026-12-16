@@ -122,10 +122,10 @@ impl TypedDelivery {
         let projection =
             decode_projection(&packet.rows, packet.delta).ok_or("Invalid view projection")?;
         let mut changes = std::collections::BTreeMap::new();
-        for ((view, slot), edits) in projection {
+        for ((view, group_slot), edits) in projection {
             // A query projects its backing view under the public query's schema.
             let schema = export
-                .filter(|e| slot == 0 && (e.id == view.0 || e.kind == ExportKind::Query))
+                .filter(|e| group_slot == 0 && (e.id == view.0 || e.kind == ExportKind::Query))
                 .and_then(|e| e.rows.as_ref());
             let mut group = Vec::new();
             for edit in edits {
@@ -178,7 +178,7 @@ impl TypedDelivery {
                     }
                 });
             }
-            changes.insert((view.0, slot), group);
+            changes.insert((view.0, group_slot), group);
         }
         Ok(Self {
             changes,
