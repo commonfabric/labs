@@ -22,8 +22,12 @@ pub enum Response {
 impl Response {
     /// Encodes one bounded reply. The enclosing frame carries the retry key.
     pub fn encode(&self) -> Option<Vec<u8>> {
+        self.encode_opened(None)
+    }
+
+    pub(crate) fn encode_opened(&self, opened: Option<&str>) -> Option<Vec<u8>> {
         let mut w = Writer::payload();
-        self.write(&mut w).ok()?;
+        self.write(&mut w, opened).ok()?;
         Some(w.finish())
     }
 
@@ -53,7 +57,7 @@ impl Response {
         Some(response)
     }
 
-    fn write(&self, w: &mut Writer) -> Result<()> {
+    fn write(&self, w: &mut Writer, opened: Option<&str>) -> Result<()> {
         match self {
             Self::Settled(receipt) => {
                 w.byte(match receipt.disposition {
@@ -99,14 +103,19 @@ impl Response {
                 write_reason(w, reason)?;
             }
         }
+        let observed = matches!(self,Self::Settled(receipt) if receipt.observation.is_some());
+        w.u32(u32::from(observed) + u32::from(opened.is_some()))?;
+        if let Some(address) = opened {
+            w.byte(3)?;
+            blob_out(w, address.as_bytes())?;
+        }
         if let Self::Settled(receipt) = self
             && let Some(label) = &receipt.observation
         {
-            w.u32(1)?;
             w.byte(observation_tag(receipt).ok_or(Error::Encoding)?)?;
             blob_out(w, &encode_label(label)?)
         } else {
-            w.u32(0)
+            Ok(())
         }
     }
 

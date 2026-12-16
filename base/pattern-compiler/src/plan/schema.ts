@@ -910,6 +910,9 @@ const sinkClass = tagged({
   Trusted: [4, { policy: u32 }],
   ComponentProperty: [5, { property: text }],
   BlobSource: [6],
+  InsideLink: [7],
+  OutsideLink: [8],
+  Title: [9],
 });
 
 /** Sink class. */
@@ -1899,6 +1902,8 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
 
   /** Handlers that admit the `sender` role. Other handlers require `writer`. */
   readonly senderHandlers?: ReadonlySet<HandlerId>;
+  /** Handlers that return a reference for the gesturing client to open. */
+  readonly openedHandlers?: ReadonlySet<HandlerId>;
   /** Handlers that require space ownership at admission and commit. */
   readonly ownerHandlers?: ReadonlySet<HandlerId>;
   readonly reviewedWriters?: ReadonlySet<HandlerId>;
@@ -1932,6 +1937,10 @@ const interfaceDef: Codec<InterfaceDef> = {
     if (value.ownerHandlers?.size) {
       writer.tag(0xf8);
       senderHandlers.write(writer, value.ownerHandlers);
+    }
+    if (value.openedHandlers?.size) {
+      writer.tag(0xf7);
+      senderHandlers.write(writer, value.openedHandlers);
     }
   },
   read(reader) {
@@ -1982,6 +1991,14 @@ const interfaceDef: Codec<InterfaceDef> = {
         reader.fail("InvalidInteger", "empty owner handler set");
       }
       exports = { ...exports, ownerHandlers: handlers };
+    }
+    if (reader.peekTag() === 0xf7) {
+      reader.tag();
+      const handlers = senderHandlers.read(reader);
+      if (!handlers.size) {
+        reader.fail("InvalidInteger", "empty opened handler set");
+      }
+      exports = { ...exports, openedHandlers: handlers };
     }
     return exports;
   },

@@ -129,6 +129,13 @@ impl Schema<'_> {
                     (hole.sink == SinkClass::BlobSource) == (self.ty(hole.ty)? == &TypeDef::Blob),
                     InvalidTemplate,
                 )?;
+                match hole.sink {
+                    SinkClass::InsideLink => self.link_type(hole.ty, true, true)?,
+                    SinkClass::OutsideLink | SinkClass::Title => {
+                        self.link_type(hole.ty, false, true)?
+                    }
+                    _ => (),
+                }
                 if let SinkClass::Trusted { policy } = hole.sink {
                     self.policy(policy)?;
                 }
@@ -173,6 +180,25 @@ impl Schema<'_> {
             )?;
         }
         Ok(writable)
+    }
+
+    fn link_type(&self, mut ty: TypeId, inside: bool, optional: bool) -> Check {
+        if optional && let TypeDef::Optional { value } = self.ty(ty)? {
+            ty = *value;
+        }
+        require(
+            if inside {
+                matches!(
+                    self.ty(ty)?,
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. } | RefKind::Instance { .. }
+                    }
+                )
+            } else {
+                self.ty(ty)? == &TypeDef::String
+            },
+            InvalidTemplate,
+        )
     }
 
     fn exports(&self) -> Check {
@@ -349,7 +375,18 @@ impl Schema<'_> {
                 }
             }
         }
+        for &id in &interface.opened_handlers {
+            self.link_type(self.durable_handler(id)?.result, true, false)?;
+        }
         for (&id, output) in &interface.outputs {
+            if output.kind() == OutputKind::Title {
+                require(output.fields.len() == 1, ViewType)?;
+                self.link_type(
+                    output.fields.values().next().ok_or(ViewType)?.ty.ty,
+                    false,
+                    true,
+                )?;
+            }
             let view = self.view(id)?;
             require(
                 view.row_type == output.row_type
@@ -2216,6 +2253,17 @@ fn attribute_sink(tag: &Text, name: &Text, sink: &SinkClass, native: bool) -> bo
     };
     if tag.index_key() == b"form" && name.index_key().eq_ignore_ascii_case(b"action") {
         return false;
+    }
+    if tag.index_key().eq_ignore_ascii_case(b"a") {
+        if name.index_key().eq_ignore_ascii_case(b"href") {
+            return matches!(sink, SinkClass::InsideLink | SinkClass::OutsideLink);
+        }
+        if ["target", "download", "ping", "rel"]
+            .iter()
+            .any(|k| name.index_key().eq_ignore_ascii_case(k.as_bytes()))
+        {
+            return false;
+        }
     }
     if *sink == SinkClass::BlobSource {
         return name.index_key() == b"src"

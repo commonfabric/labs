@@ -5215,3 +5215,123 @@ fn guest_private_input_cannot_drive_a_public_write() {
         );
     }
 }
+
+const LINKS: &str = r#"
+import {handler,pattern,type PatternState,UI,TITLE,open,type Default} from '@commonfabric/pattern-language';
+type Room={title:string};
+type State={rooms:Default<Room[],[]>;title:string;bookmark:string};
+const add=handler<void,State>((_,s)=>{
+ s.rooms.push({title:s.title});
+ const room=s.rooms.at(-1);
+ if(room===undefined)throw new Error("Room absent");
+ return open(room);
+});
+export const Rooms=pattern((s:PatternState<State>)=>({
+ add:add(s),[TITLE]:s.title,
+ [UI]:<div><button onClick={add(s)}>Add</button>{s.rooms.map(room=><a href={room}>{room.title}</a>)}<a href={s.bookmark}>Bookmark</a></div>
+}));
+"#;
+
+#[test]
+fn t_lang_31_links_opened_and_title() {
+    use commonfabric_core_ir::plan::{OutputKind, SinkClass};
+    let (_, plan) = accepted(&request(LINKS));
+    for sink in [
+        SinkClass::InsideLink,
+        SinkClass::OutsideLink,
+        SinkClass::Title,
+    ] {
+        assert_eq!(
+            plan.templates
+                .values()
+                .flat_map(|t| t.holes.values())
+                .filter(|h| h.sink == sink)
+                .count(),
+            1
+        );
+    }
+    assert!(
+        plan.interface
+            .outputs
+            .values()
+            .any(|o| o.kind() == OutputKind::Title)
+    );
+    assert!(
+        plan.interface
+            .opened_handlers
+            .contains(&plan.interface.verbs.values().next().unwrap().handler)
+    );
+    let mut changed = plan.clone();
+    let inside = changed
+        .templates
+        .values_mut()
+        .flat_map(|t| t.holes.values_mut())
+        .find(|h| h.sink == SinkClass::InsideLink)
+        .unwrap();
+    inside.sink = SinkClass::OutsideLink;
+    assert!(verify_plan(&changed).is_err());
+    let mut changed = plan.clone();
+    let outside = changed
+        .templates
+        .values_mut()
+        .flat_map(|t| t.holes.values_mut())
+        .find(|h| h.sink == SinkClass::OutsideLink)
+        .unwrap();
+    outside.sink = SinkClass::InsideLink;
+    assert!(verify_plan(&changed).is_err());
+    for (from, to) in [
+        ("<a href=", "<a target='_blank' href="),
+        ("<a href=", "<a rel='noopener' href="),
+        ("<a href=", "<a ping='x' href="),
+        ("<a href=", "<a download href="),
+        ("href={room}", "href={1}"),
+        ("href={room}", "href={add(s)}"),
+        ("href={room}", "href={Rooms}"),
+        ("href={room}", "href={{title:'plain'}}"),
+        ("return open(room)", "return open({title:'plain'})"),
+        ("return open(room)", "const target=open(room);return target"),
+        ("[TITLE]:s.title", "[TITLE]:open(s.rooms.at(0))"),
+        ("<button ", "<form action='x'/><button "),
+        ("s.bookmark}", "open(s.bookmark)}"),
+        ("return open(room)", "return open(s.title)"),
+        ("return open(room)", "open(room)"),
+        ("[TITLE]:s.title", "[TITLE]:1"),
+        ("type State={", "type State={[TITLE]:string;"),
+    ] {
+        assert!(
+            matches!(
+                compile_in_process(&request(&LINKS.replace(from, to))),
+                CompileResponse::Rejected(_)
+            ),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn t_lang_31_child_title() {
+    let response = parity(&request(
+        r#"
+import {pattern, UI, TITLE, type PatternState} from "@commonfabric/pattern-language";
+const Child=pattern((s:PatternState<{name:string}>)=>({[TITLE]:s.name,[UI]:<div>{s.name}</div>}));
+export const Parent=pattern((s:PatternState<{name:string}>)=>{
+ const child=Child({name:s.name});
+ return {[TITLE]:child[TITLE],[UI]:<div>{child[UI]}</div>};
+});
+"#,
+    ));
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let (plan, _) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    assert!(
+        plan.interface
+            .outputs
+            .values()
+            .any(|output| output.kind() == commonfabric_core_ir::plan::OutputKind::Title)
+    );
+}

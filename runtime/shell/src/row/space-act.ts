@@ -156,7 +156,22 @@ async function callback(connect: Connect, origin: Origin) {
       text(g.subject, true);
     };
     if (root && subjects) {
-      w.u32(2);
+      // Resolve on the callback session so the server knows the destination
+      // was delivered to this person before admitting the reference.
+      const target = verb.event.kind === "record"
+        ? verb.event.fields.find((f) =>
+          f.name === "target" && f.optional && f.type.kind === "instance"
+        )
+        : undefined;
+      const room = target && await driver.resolve(root);
+      if (
+        room &&
+        (room.kind !== "found" || room.target.kind !== "instance" ||
+          room.space !== spaceDigest(localSpace(root)))
+      ) {
+        throw new Error("Room unavailable");
+      }
+      w.u32(target ? 3 : 2);
       w.u32(0);
       text(root);
       w.u32(1);
@@ -165,6 +180,12 @@ async function callback(connect: Connect, origin: Origin) {
       for (const g of subjects) {
         w.u8(9);
         member(g);
+      }
+      if (target && room?.kind === "found") {
+        w.u32(target.id);
+        w.u8(29);
+        w.bytes(Uint8Array.fromHex(room.space));
+        w.bytes(Uint8Array.fromHex(room.entity));
       }
     } else if (change) member(change);
     else w.u32(0);

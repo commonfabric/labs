@@ -435,6 +435,7 @@ pub(crate) struct Facts<'a> {
     pub record_policies: Map<(String, u32), (String, Option<Ty>)>,
     pub decorated_records: Set<(String, u32)>,
     pub sender_handlers: Set<(String, u32)>,
+    pub handler_returns: Set<(String, u32, u32)>,
     pub owner_handlers: Set<(String, u32)>,
     pub writes: Set<(String, u32)>,
 }

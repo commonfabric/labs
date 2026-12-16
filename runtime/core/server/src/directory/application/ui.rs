@@ -230,12 +230,90 @@ fn project_windows(
             .templates
             .values()
             .flat_map(|t| t.holes.values())
-            .any(|hole| hole.sink == SinkClass::BlobSource)
+            .any(|hole| {
+                matches!(
+                    hole.sink,
+                    SinkClass::BlobSource
+                        | SinkClass::InsideLink
+                        | SinkClass::OutsideLink
+                        | SinkClass::Title
+                )
+            })
         {
             return Some(true);
         }
     }
     Some(false)
+}
+
+/// Validates an absolute web destination without fetching it.
+fn web_url(url: &str) -> bool {
+    let Ok(uri) = url.parse::<axum::http::Uri>() else {
+        return false;
+    };
+    matches!(uri.scheme_str(), Some("http" | "https"))
+        && uri
+            .authority()
+            .is_some_and(|a| !a.host().is_empty() && !a.as_str().contains('@'))
+        && !url.contains('\\')
+}
+
+impl Live {
+    // RULING-PENDING(LABEL-109) Resolve as the recipient, including the
+    // target's existence label and deployment authority, before release.
+    pub(super) fn link_address(
+        &self,
+        peer: &Peer,
+        id: [u8; 32],
+        dependencies: &mut BTreeSet<[u8; 32]>,
+    ) -> Option<String> {
+        use commonfabric_core_abi::resolve::Resolved;
+        use commonfabric_core_address::{Address, Entity};
+        dependencies.insert(id);
+        let remote;
+        let (live, id) = if let Some(target) = self
+            .reader
+            .borrow_mut()
+            .read(|s| s.external_instance(Id::from_bytes(id)))
+            .ok()?
+        {
+            if !peer.verified.covers(&target.space) || target.space == self.core.space_id() {
+                return None;
+            }
+            dependencies.insert(target.space);
+            remote = self.source(target.space)?;
+            (&*remote, *target.instance.as_bytes())
+        } else {
+            (self, id)
+        };
+        let role = peer.access(live).filter(|r| r.can_read())?;
+        let address = Address::new(
+            peer.authority.clone(),
+            Some(did(&live.core.space_id())),
+            Some(Entity::Row(id)),
+            vec![],
+        )
+        .ok()?;
+        let Resolved::Found { canonical, .. } = live.resolve(role, &address, peer, None)? else {
+            return None;
+        };
+        Some(canonical)
+    }
+
+    pub(super) fn release_links(
+        &self,
+        peer: &Peer,
+        plan: &ExecutablePlan,
+        image: &mut views::Image,
+        dependencies: &mut BTreeSet<[u8; 32]>,
+    ) {
+        views::release_links(
+            plan,
+            image,
+            |id| self.link_address(peer, id, dependencies),
+            web_url,
+        );
+    }
 }
 
 pub(super) fn collection(
@@ -451,6 +529,7 @@ impl Browser {
             views::check
         };
         check(eval, &request, display, &image, labels).ok()?;
+        live.release_links(peer, plan, &mut image, dependencies);
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
                 // Conditional regions share the enclosing view's columns.
@@ -717,7 +796,7 @@ pub(super) fn view_image(
         } else {
             &[]
         };
-        let mut output = eval.read_view(id, args, None, labels, 16_777_216, &mut counters)?;
+        let mut output = eval.read_display(id, args, labels, 16_777_216, &mut counters)?;
         let slot = if let Some(w) = nested {
             output =
                 eval.template_window(query, w, args, &output, labels, 16_777_216, &mut counters)?;
@@ -807,6 +886,168 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn t_label_42_link_release() {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use commonfabric_core_exec::{
+            Datum, Reference, RowKey, Value as V,
+            eval::{OutputRow, QueryOutput},
+            runtime::QueryOrder,
+        };
+        use commonfabric_core_kernel::{Atom, ExternalIngest, IntegrityAtom};
+        const SOURCE: &str = r#"
+import {pattern,UI,TITLE,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State={rooms:Default<{title:string}[],[]>;bookmark:string};
+export default pattern((s:PatternState<State>)=>({
+ [TITLE]:s.bookmark,[UI]:<div><a href="https://example.org/">Site</a><a href={s.bookmark}>Bookmark</a>
+ {s.rooms.map(room=><a href={room}>Room</a>)}</div>
+}));
+"#;
+        let compiled = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), SOURCE.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(bundle),
+            ..
+        } = compiled
+        else {
+            panic!("{compiled:?}")
+        };
+        let plan = decode_executable(&bundle.plan_bytes).unwrap();
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let world = World::default();
+        let identity = SpaceIdentity::new(&[7; 32]);
+        let mut labels = LabelDictionary::new();
+        let (session, display) = BrowserPolicy::default()
+            .session(
+                &BrowserSession {
+                    id: vec![1],
+                    principal: "bob".into(),
+                },
+                0,
+                &labels,
+            )
+            .unwrap();
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        let holes = |kind| {
+            plan.templates
+                .values()
+                .flat_map(|t| {
+                    t.holes
+                        .values()
+                        .filter(|h| h.sink == kind)
+                        .map(|h| (t.view, h.field))
+                })
+                .collect::<Vec<_>>()
+        };
+        let outside = holes(SinkClass::OutsideLink);
+        let inside = holes(SinkClass::InsideLink)[0];
+        let secret = Label {
+            confidentiality: vec![vec![Atom::User("alice".into())]],
+            ..Default::default()
+        };
+        let mut project = |(view, key): (ViewId, FieldId), value, label: Label| {
+            let readable = label.confidentiality.is_empty();
+            let datum = Datum::new(value, labels.intern(label).unwrap());
+            let row = OutputRow {
+                id: Id::from_bytes([1; 32]),
+                record: Datum::new(V::Record([(key.0, datum)].into()), labels.public()),
+                order: std::rc::Rc::new(QueryOrder::Ordinal(0)),
+            };
+            let output = QueryOutput {
+                rows: vec![row],
+                existence: labels.public(),
+                cursors: Default::default(),
+            };
+            let packed =
+                views::pack_window(&evaluator, &display, view, &output, &mut labels).unwrap();
+            let mut image = views::Image::from([((view, 0), packed)]);
+            views::release_links(
+                &plan,
+                &mut image,
+                |_| {
+                    assert!(readable, "a hidden reference must never reach resolution");
+                    None
+                },
+                web_url,
+            );
+            image[&(view, 0)].rows[0].fields[&key.0].clone()
+        };
+        let url = |s: &str| V::Text(Text::from(s));
+        let bookmark = outside[1];
+        let hidden = project(bookmark, url("https://private.test/"), secret.clone());
+        assert_eq!(
+            hidden,
+            project(bookmark, url("https://other.test/"), secret.clone())
+        );
+        assert_eq!(hidden, project(bookmark, url("bad"), Label::default()));
+        let ty = plan
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .find(|h| h.sink == SinkClass::InsideLink)
+            .unwrap()
+            .ty;
+        let TypeDef::Reference {
+            kind: RefKind::RowRef { row_type },
+        } = plan.types[ty.0 as usize]
+        else {
+            panic!()
+        };
+        let relation = *plan
+            .relations
+            .iter()
+            .find(|(_, r)| r.row_type == row_type)
+            .unwrap()
+            .0;
+        let row = V::Reference(Reference::Row(RowKey {
+            relation,
+            id: Id::from_bytes([9; 32]),
+        }));
+        let title = holes(SinkClass::Title)[0];
+        assert_eq!(hidden, project(title, url("private"), secret.clone()));
+        assert_eq!(hidden, project(inside, row.clone(), secret));
+        assert_eq!(hidden, project(inside, row, Label::default()));
+        assert_eq!(hidden.value, Some(Value::Opaque(vec![])));
+        let site = "https://example.org/";
+        let released = |review: u8| Some(Value::Opaque(format!("{review}{site}").into_bytes()));
+        assert_eq!(
+            project(outside[0], url(site), Label::default()).value,
+            released(0)
+        );
+        let person = event::authored(PrincipalId([4; 32]));
+        assert_eq!(
+            project(bookmark, url(site), person.clone()).value,
+            released(0)
+        );
+        let composed = commonfabric_core_kernel::join_labels(&person, &Label::default());
+        assert_eq!(project(bookmark, url(site), composed).value, released(1));
+        for channel in ["connector", "model"] {
+            let source = IntegrityAtom::ExternalIngest(ExternalIngest::Channel {
+                channel: channel.into(),
+                audience: "bob".into(),
+                received_at: "1".into(),
+                value_digest: "abc".into(),
+            });
+            let label = Label {
+                integrity: vec![source],
+                ..Default::default()
+            };
+            assert_eq!(project(bookmark, url(site), label).value, released(1));
+        }
+    }
 
     #[test]
     fn review_restores_labeled_defaults_and_missing_session_fields() {

@@ -14,7 +14,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, Scope, TemplateNode};
+use commonfabric_core_ir::plan::{ExecutablePlan, Scope, SinkClass, TemplateNode};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -124,6 +124,37 @@ fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
     })
 }
 
+// The directory resolves link targets and checks URL provenance before
+// the browser can receive a destination, including in linked templates.
+fn needs_link_projection(live: &Live, installed: &super::views::InstancePlan) -> bool {
+    fn needs(plan: &ExecutablePlan) -> bool {
+        !plan.interface.opened_handlers.is_empty()
+            || plan
+                .templates
+                .values()
+                .flat_map(|template| template.holes.values())
+                .any(|hole| {
+                    matches!(
+                        hole.sink,
+                        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
+                    )
+                })
+    }
+    if needs(&installed.plan) {
+        return true;
+    }
+    if installed.plan.sub_plans.is_empty() {
+        return false;
+    }
+    let Ok(assets) = live.application.assets(live.core.store(), installed.hash) else {
+        return true;
+    };
+    assets
+        .entries
+        .values()
+        .any(|entry| needs(&entry.installed.verified()))
+}
+
 pub(super) fn handles(
     live: &Live,
     peer: &Peer,
@@ -154,6 +185,7 @@ pub(super) fn handles(
         // including when the instance is the configured root.
         && (!plan.plan.interface.reviewed_writers.is_empty()
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
+        || needs_link_projection(live,&plan)
         || plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
         // A room must be evaluated against the browser's live session image.
         // For that combination the engine carries the reader's members there.

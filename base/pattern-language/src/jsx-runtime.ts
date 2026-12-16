@@ -8,6 +8,7 @@ import type {
   InstanceRef,
   Presence,
   Principal,
+  RowRef,
   Text,
   TextRange,
   Wish,
@@ -210,10 +211,14 @@ export declare namespace JSX {
         profiles?: readonly Profile[];
         highlights?: readonly { range: TextRange; active: boolean }[];
       };
-    a: Omit<NativeIntrinsic["a"], "rel" | "target"> & {
-      rel?: string;
-      target?: string;
-    };
+    a:
+      & Omit<
+        NativeIntrinsic["a"],
+        "href" | "rel" | "target" | "download" | "ping"
+      >
+      & {
+        href?: string | InstanceRef<object> | RowRef | undefined;
+      };
     time: NativeIntrinsic["time"] & { datetime?: string };
     svg: GroupProps & Dimensions<"width" | "height"> & {
       viewBox?: string;
@@ -228,7 +233,7 @@ export declare namespace JSX {
     "cf-submit-input": NativeIntrinsic["cf-submit-input"] & {
       onSubmit?: (event: { text: string }) => void;
     };
-    form: NativeIntrinsic["form"] & { onSubmit?: () => void };
+    form: Omit<NativeIntrinsic["form"], "action"> & { onSubmit?: () => void };
     textarea: NativeIntrinsic["textarea"] & {
       onInput?:
         | ((event: { value: string; type: string }) => void)

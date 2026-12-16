@@ -545,7 +545,7 @@ impl Evaluator<'_> {
                 world: &world,
                 ..*self
             },
-            (id, &[]),
+            (id, &[], None),
             labels.public(),
             labels,
             budget,

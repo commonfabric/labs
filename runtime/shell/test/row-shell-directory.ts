@@ -95,7 +95,9 @@ export function installBuild(entry: string) {
       "index.html": new TextEncoder().encode(
         `<!doctype html><meta charset=utf-8><link rel="icon" href="data:,">` +
           `<meta name="server" content="${identity}"><main></main>` +
-          '<script type="module" src="/main.js"></script>',
+          (entry.endsWith("/row/start.ts")
+            ? '<script type="module" data-worker="/worker.js" data-wasm="/commonfabric_core_wasm.wasm" src="/main.js"></script>'
+            : '<script type="module" src="/main.js"></script>'),
       ),
       "main.js": js,
       "worker.js": worker,

@@ -3477,7 +3477,7 @@ async fn binary_names_rows_sender_admission_and_delivery() {
     assert!(matches!(
         lookup_address(&mut owner, address(Entity::Row(row), vec![])).await,
         Resolved::Found {
-            kind: ResolvedKind::Row,
+            kind: ResolvedKind::OwnedRow { .. },
             ..
         }
     ));

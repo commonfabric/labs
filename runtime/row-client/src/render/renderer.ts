@@ -1,5 +1,6 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
+import { bindLink } from "./links.ts";
 import {
   bindGuest,
   type GuestSession,
@@ -148,6 +149,13 @@ interface Editor {
   revision: number;
 }
 
+const activations = new WeakMap<RenderEvent, () => boolean>();
+
+/** Returns a local mount check only for an original browser activation. */
+export function activation(event: RenderEvent) {
+  return activations.get(event);
+}
+
 // Keep the originating editor off the wire. A submit and its immediate
 // value echoes share this record only for the lifetime of those objects.
 const edits = new WeakMap<RenderEvent | Change, {
@@ -196,6 +204,15 @@ interface Destination {
 
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
+  /** Receives a checked address and the person's new-tab preference. */
+  readonly onOpenAddress?: (address: string, newTab: boolean) => void;
+
+  /** Receives the full web URL and the server's review requirement. */
+  readonly onOpenExternalUrl?: (url: string, needsReview: boolean) => void;
+
+  /** Receives the mounted root's title, including resets. */
+  readonly onTitleChange?: (title: string | undefined) => void;
+
   /** Receives only the values written to this control by its template. */
   readonly onSpaceAct?: (
     proposal: Readonly<Record<string, unknown>>,
@@ -496,6 +513,7 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const prepareLinks: (() => void)[] = [];
     const proposals = new Map<DomNode, Record<string, unknown>>();
     for (const path of blueprint.spaceActs) {
       const element = atPath(fragment, path) as DomElement;
@@ -558,20 +576,32 @@ export class Renderer {
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
-          const { write, dispose } = sink.kind === "BlobSource"
-            ? fileWriter(
-              node,
-              name,
-              this.#options.files,
-              () => fileLocation(hole),
-            )
-            : proposed(node, name) ?? makeWriter(
-              node,
-              name,
-              sink,
-              components,
-              component,
-            );
+          const { write, dispose } =
+            (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
+              name === "href"
+              ? bindLink(
+                node as DomElement,
+                sink.kind,
+                this.#options,
+                prepareLinks,
+                () =>
+                  !this.#disposed && !this.#applying &&
+                  this.#root.contains(node),
+              )
+              : sink.kind === "BlobSource"
+              ? fileWriter(
+                node,
+                name,
+                this.#options.files,
+                () => fileLocation(hole),
+              )
+              : proposed(node, name) ?? makeWriter(
+                node,
+                name,
+                sink,
+                components,
+                component,
+              );
           if (dispose) cleanups.push(dispose);
           return {
             node,
@@ -722,7 +752,24 @@ export class Renderer {
       report({ kind: "sink-violation", templateKey });
     }
 
+    // Moving children changes the paths in the blueprint.
+    for (const prepare of prepareLinks) prepare();
     const first = this.#document.createComment("");
+    for (const [hole, def] of definition.holes) {
+      if (def.sink.kind !== "Title") continue;
+      holes.set(hole, [{
+        node: first,
+        editingValue: false,
+        write: (value: unknown): boolean => {
+          if (!mounted.owner) {
+            this.#options.onTitleChange?.(
+              typeof value === "string" && value ? value : undefined,
+            );
+          }
+          return true;
+        },
+      }]);
+    }
     const last = this.#document.createComment("");
     fragment.insertBefore(first, fragment.childNodes[0] ?? null);
     fragment.insertBefore(last, null);
@@ -782,6 +829,7 @@ export class Renderer {
     if (typeof mounted.instance === "number") {
       this.#instances.delete(mounted.instance);
     }
+    if (!mounted.owner) this.#options.onTitleChange?.(undefined);
     (mounted.owner?.children ?? this.#roots).delete(mounted);
     if (mounted.slot) {
       mounted.slot.child = undefined;
@@ -1089,6 +1137,20 @@ export class Renderer {
       const value = payload.value ?? payload.detail ?? handles.value;
       if (typeof value === "string") {
         edits.set(gesture, { editor, revision: ++editor.revision, value });
+      }
+    }
+    if (
+      event.isTrusted &&
+      ["click", "keydown", "keyup", "submit"].includes(event.type)
+    ) {
+      const origin = this.#instance(instance);
+      if (origin) {
+        activations.set(
+          gesture,
+          () =>
+            !this.#disposed && this.#instance(instance) === origin &&
+            this.#root.contains(origin.first),
+        );
       }
     }
     send?.(gesture);

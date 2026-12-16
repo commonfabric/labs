@@ -115,7 +115,7 @@ impl Client {
             Kind::Export { export, what } => {
                 json!({"kind":format!("{what:?}").to_lowercase(),"id":export})
             }
-            Kind::Row => json!({"kind":"row"}),
+            Kind::Row | Kind::OwnedRow { .. } => json!({"kind":"row"}),
             Kind::Field { path } => {
                 json!({"kind":"field","path":path.iter().map(|f|f.0).collect::<Vec<_>>()})
             }

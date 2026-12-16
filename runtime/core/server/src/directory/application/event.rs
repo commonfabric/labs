@@ -71,6 +71,7 @@ impl Live {
                 };
             return Ok((self, rejected(class), false));
         }
+        let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
         use crate::directory::system::{PROPOSALS, REQUESTS};
         let proposals = installed.hash == PROPOSALS.hash();
         let queue = registry.harness_target(instance);
@@ -536,6 +537,20 @@ impl Live {
         };
         let mut outcome = outcome;
         self.filter_receipt(peer, message, &mut outcome)?;
+        if opened
+            && let Outcome::Receipt(receipt) = &mut outcome
+            && let Disposition::Committed {
+                result: call::Shown::Value(call::Value::Ref(id)),
+                ..
+            } = &receipt.disposition
+        {
+            if let Some(address) = self.link_address(peer, *id, &mut Default::default()) {
+                outcome = Outcome::Opened(receipt.clone(), address);
+            } else if let Disposition::Committed { result, .. } = &mut receipt.disposition {
+                *result = call::Shown::Withheld;
+                receipt.observation = None;
+            }
+        }
         Ok((self, outcome, changed))
     }
 

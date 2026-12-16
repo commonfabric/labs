@@ -25,6 +25,8 @@ use crate::{Datum, Reference, Refusal, RowKey, Value, cfc};
 
 mod aggregate;
 #[cfg(not(target_arch = "wasm32"))]
+mod display;
+#[cfg(not(target_arch = "wasm32"))]
 mod lookup;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use lookup::LookupCache;
@@ -84,7 +86,7 @@ pub(super) fn recompute(
 ) -> Result<QueryOutput, Refusal> {
     evaluate(
         evaluator,
-        (query, arguments),
+        (query, arguments, None),
         branch,
         labels,
         budget,
@@ -98,7 +100,7 @@ pub(super) fn recompute(
 /// construction. Its count comes from the same snapshot's durable partials.
 pub(super) fn evaluate(
     evaluator: &Evaluator<'_>,
-    (query, arguments): (QueryId, &[Datum]),
+    (query, arguments, display): (QueryId, &[Datum], Option<ViewId>),
     branch: TimedLabel,
     labels: &mut LabelDictionary,
     budget: u64,
@@ -117,6 +119,7 @@ pub(super) fn evaluate(
         queries: Vec::new(),
         #[cfg(not(target_arch = "wasm32"))]
         grouped_counts,
+        display,
         row_bytes: 0,
         unavailable: Vec::new(),
     };
@@ -165,6 +168,7 @@ struct Read<'a, 'b> {
     queries: Vec<QueryId>,
     #[cfg(not(target_arch = "wasm32"))]
     grouped_counts: Option<BTreeMap<Id, i64>>,
+    display: Option<ViewId>,
     row_bytes: usize,
     unavailable: Vec<Unavailable>,
 }
@@ -302,6 +306,15 @@ impl Read<'_, '_> {
             }
             params.push((parameter.id, (parameter, value)));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let mask = self
+            .display
+            .take()
+            .map(|view| self.mask_display(view, query, &mut params))
+            .transpose()?
+            .unwrap_or_default();
+        #[cfg(target_arch = "wasm32")]
+        debug_assert!(self.display.is_none());
         let params: Params = crate::table(params);
         if caller.next().is_some() {
             return Err(Refusal::InvalidInput);
@@ -342,6 +355,10 @@ impl Read<'_, '_> {
                     source.windowed &= windowed;
                 });
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        for scan in mask.scans {
+            demand[scan].uses = 0;
         }
         self.scope_legacy_guards(query, &demand)?;
         let mut results: Vec<Rows> = Vec::with_capacity(end + 1);
@@ -443,6 +460,17 @@ impl Read<'_, '_> {
             results.push(rows);
         }
         let mut cursors = Vec::new();
+        #[cfg(not(target_arch = "wasm32"))]
+        if !mask.fields.is_empty() {
+            for row in results.last_mut().ok_or(Refusal::InvalidInput)? {
+                let Value::Record(fields) = Rc::make_mut(&mut row.record.value) else {
+                    return Err(Refusal::InvalidInput);
+                };
+                for key in &mask.fields {
+                    fields.insert(*key, Datum::new(Value::Undefined, self.labels.public()));
+                }
+            }
+        }
         let rows = results.pop().ok_or(Refusal::InvalidInput)?;
         if let Operator::Window { spec, .. } = &query.nodes[end].operator {
             for row in &rows {
@@ -2298,6 +2326,7 @@ impl Evaluator<'_> {
             queries: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             grouped_counts: None,
+            display: None,
             row_bytes: 0,
             unavailable: Vec::new(),
         };

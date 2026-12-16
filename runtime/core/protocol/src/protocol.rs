@@ -326,6 +326,9 @@ pub struct EventOutcome {
 pub enum Outcome {
     #[cfg(not(target_arch = "wasm32"))]
     Receipt(Box<call::Outcome>),
+    /// An ephemeral browser instruction. The durable result stays a reference.
+    #[cfg(not(target_arch = "wasm32"))]
+    Opened(Box<call::Outcome>, String),
     #[cfg(not(target_arch = "wasm32"))]
     Rejected {
         reason: Reason,
@@ -1006,28 +1009,30 @@ impl EventOutcome {
                 reason: reason.clone(),
             };
             let kind = match &self.kind {
-                Outcome::Receipt(receipt) => match &receipt.disposition {
-                    Disposition::Committed { minted, result, .. } => {
-                        let mut allocations = Vec::new();
-                        if let Shown::Value(call::Value::Bytes(bytes)) = result
-                            && minted.is_empty()
-                        {
-                            allocations.clone_from(bytes);
-                        } else {
-                            allocations.extend((minted.len() as u32).to_le_bytes());
-                            for row in minted {
-                                allocations.extend(row.site);
-                                allocations.extend(row.ordinal.to_le_bytes());
-                                allocations.extend(row.id);
+                Outcome::Receipt(receipt) | Outcome::Opened(receipt, _) => {
+                    match &receipt.disposition {
+                        Disposition::Committed { minted, result, .. } => {
+                            let mut allocations = Vec::new();
+                            if let Shown::Value(call::Value::Bytes(bytes)) = result
+                                && minted.is_empty()
+                            {
+                                allocations.clone_from(bytes);
+                            } else {
+                                allocations.extend((minted.len() as u32).to_le_bytes());
+                                for row in minted {
+                                    allocations.extend(row.site);
+                                    allocations.extend(row.ordinal.to_le_bytes());
+                                    allocations.extend(row.id);
+                                }
                             }
+                            Outcome::Committed { allocations }
                         }
-                        Outcome::Committed { allocations }
+                        Disposition::Refused { reason } => denied(reason),
+                        Disposition::Fault => Outcome::Fault,
+                        Disposition::PlanChanged => Outcome::PlanChanged,
+                        Disposition::Undisclosed => self.kind.clone(),
                     }
-                    Disposition::Refused { reason } => denied(reason),
-                    Disposition::Fault => Outcome::Fault,
-                    Disposition::PlanChanged => Outcome::PlanChanged,
-                    Disposition::Undisclosed => self.kind.clone(),
-                },
+                }
                 Outcome::Rejected { reason } => denied(reason),
                 _ => self.kind.clone(),
             };
@@ -1080,6 +1085,13 @@ fn write_outcome(w: &mut Writer, outcome: &EventOutcome) -> Result<()> {
         })
     };
     let response = match &outcome.kind {
+        Outcome::Opened(receipt, address) => {
+            return w.blob(
+                &call::Response::Settled(*receipt.clone())
+                    .encode_opened(Some(address))
+                    .ok_or(CodecError("Invalid opened outcome"))?,
+            );
+        }
         Outcome::Receipt(receipt) => call::Response::Settled(*receipt.clone()),
         Outcome::Rejected { reason } => call::Response::Rejected {
             reason: reason.clone(),

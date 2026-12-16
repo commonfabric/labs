@@ -73,7 +73,7 @@ impl Projection {
 impl Live {
     // Never wait for another writer while holding this space. Keep successful
     // turns until publication so source membership cannot change at commit.
-    fn source(&self, space: super::super::SpaceId) -> Option<std::cell::Ref<'_, Live>> {
+    pub(super) fn source(&self, space: super::super::SpaceId) -> Option<std::cell::Ref<'_, Live>> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;

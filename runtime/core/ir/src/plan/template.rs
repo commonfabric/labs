@@ -130,6 +130,9 @@ tagged! {
         4 => Trusted { policy: PolicyId },
         5 => ComponentProperty { property: Text },
         6 => BlobSource,
+        7 => InsideLink,
+        8 => OutsideLink,
+        9 => Title,
     }
 }
 

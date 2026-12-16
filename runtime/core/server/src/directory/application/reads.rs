@@ -158,7 +158,14 @@ pub(super) fn singletons<'a>(
         let relation = RelationId(number);
         let def = plan.relations.get(&relation)?;
         let (root, scope) = path.rsplit_once('/')?;
-        (scope == format!("{:?}", def.scope)).then_some((root, number, relation, def))
+        // The compiler gives presence its own singleton within the session.
+        let presence = scope == "Presence"
+            && def.scope == Scope::PerSession
+            && def
+                .fields
+                .values()
+                .all(|f| f.storage == StorageClass::Presence);
+        (presence || scope == format!("{:?}", def.scope)).then_some((root, number, relation, def))
     })
 }
 

@@ -165,7 +165,7 @@ export const Preview = pattern((s: PatternState<{ card: Card }>) => {
         {c.kind === "file" && <p>📎 {c.value}</p>}
         {c.kind === "link" && (
           <p>
-            <a href={c.value} target="_blank" rel="noopener noreferrer">
+            <a href={c.value}>
               {c.value}
             </a>
           </p>

@@ -301,7 +301,8 @@ export async function displayPanels(
     } else app.append(element("h2", "Address not found"));
     return;
   }
-  const instance = result.entity;
+  const instance = result.target.kind === "row" && result.target.instance ||
+    result.entity;
   const description = await driver.describe(instance);
   if (recordVisit) {
     try {

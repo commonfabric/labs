@@ -28,6 +28,44 @@ const list: ListRef = { instance: 1, list: 0 };
 
 describe("Renderer", () => {
   describe("template mounts", () => {
+    it("retains the children when a destination is withheld and resets an empty title", () => {
+      const titles: (string | undefined)[] = [];
+      const { root, renderer } = fixture({
+        onTitleChange: (title) => titles.push(title),
+      });
+      renderer.registerTemplate(
+        key(1),
+        template(
+          element("div", [
+            element("a", [{ kind: "Hole", hole: 1 }], [["href", {
+              kind: "Hole",
+              hole: 0,
+            }]]),
+          ]),
+          [{ kind: "InsideLink" }, { kind: "Text" }, { kind: "Title" }],
+        ),
+      );
+      expect(
+        renderer.apply([
+          mount(1, 1),
+          setHole(1, 0, undefined),
+          setHole(1, 1, "Private"),
+          setHole(1, 2, "<Home>"),
+        ]),
+      ).toEqual([]);
+      expect(root.elements("a")).toHaveLength(0);
+      expect(root.textContent).toBe("Private");
+      expect(
+        renderer.apply([
+          setHole(1, 0, "invalid"),
+          setHole(1, 1, "Public"),
+          setHole(1, 2, ""),
+        ]),
+      ).toEqual([]);
+      expect(root.elements("a")).toHaveLength(0);
+      expect(root.textContent).toBe("Public");
+      expect(titles).toEqual(["<Home>", undefined]);
+    });
     it("patches children of a component that exposes a string content property", () => {
       const { root, renderer } = fixture();
       renderer.registerTemplate(

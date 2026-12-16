@@ -73,6 +73,7 @@ pub enum Type {
     /// A local handle or a space-qualified instance satisfying this contract.
     Instance(u32),
     Optional(Box<Type>),
+    Opened(Box<Type>),
 }
 
 fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[Option<&[u8]>]) -> Option<Vec<u8>> {
@@ -196,6 +197,7 @@ impl Type {
             3 => Self::Array(Box::new(Self::read(r, depth + 1)?)),
             4 => Self::Reference(r.u32()?),
             6 => Self::Instance(r.u32()?),
+            7 => Self::Opened(Box::new(Self::read(r, depth + 1)?)),
             5 => Self::Optional(Box::new(Self::read(r, depth + 1)?)),
             _ => return Err(Error::Encoding),
         })
@@ -216,6 +218,10 @@ impl Type {
                     2
                 })?;
                 write_fields(w, fs, depth + 1)
+            }
+            Self::Opened(t) => {
+                w.byte(7)?;
+                t.write(w, depth + 1)
             }
             Self::Array(t) | Self::Optional(t) => {
                 w.byte(if matches!(self, Self::Array(_)) { 3 } else { 5 })?;
@@ -256,7 +262,7 @@ impl Export {
                 w.byte(call as u8)?;
             }
             (
-                ExportKind::View | ExportKind::Query | ExportKind::Output,
+                ExportKind::View | ExportKind::Query | ExportKind::Output | ExportKind::Title,
                 Some(rows),
                 None,
                 None,
@@ -289,6 +295,7 @@ impl Export {
             1 => ExportKind::Query,
             2 => ExportKind::Verb,
             3 => ExportKind::Output,
+            4 => ExportKind::Title,
             _ => return Err(Error::Encoding),
         };
         let description = flag(r)?.then(|| string(r)).transpose()?;

@@ -22,6 +22,7 @@ fn ty(t: &Type) -> Json {
     match t {
         Type::Scalar(s) => json!(s),
         Type::Array(t) => json!({"array":ty(t)}),
+        Type::Opened(t) => json!({"opened":ty(t)}),
         Type::Optional(t) => json!({"optional":ty(t)}),
         Type::Record(fs) => json!({"record":fs.iter().map(field).collect::<Vec<_>>()}),
         Type::Union(fs) => json!({"union":fs.iter().map(field).collect::<Vec<_>>()}),
@@ -239,6 +240,7 @@ async fn input(
             "date" => Input::Date(v.as_i64().ok_or_else(invalid)?),
             _ => return Err(invalid().into()),
         },
+        Type::Opened(_) => return Err(invalid().into()),
         Type::Optional(t) => {
             if v.is_null() {
                 Input::Undefined

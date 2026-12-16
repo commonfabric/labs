@@ -499,6 +499,12 @@ impl<'a> Lower<'a, '_> {
                 _ => return Err(f.fail("unsupported handler context")),
             }
         }
+        if let Some(Expression::CallExpression(call)) =
+            body.returned().map(Expression::get_inner_expression)
+            && matches!(self.graph.operation(file,call)?, Ty::Author(name) if name=="open")
+        {
+            self.plan.interface.opened_handlers.insert(id);
+        }
         let result = match self.body(&mut f, body)? {
             Some(value) => value.ty,
             None => self.ty(TypeDef::Unit),
@@ -1086,6 +1092,38 @@ impl<'a> Lower<'a, '_> {
                 };
                 self.binary(f, left, b.operator.as_str(), right)
             }
+            Expression::CallExpression(call) if matches!(self.graph.operation(&f.file,call)?,Ty::Author(n) if n=="open") =>
+            {
+                let v = self.expr(
+                    f,
+                    call.arguments[0]
+                        .as_expression()
+                        .ok_or_else(|| f.fail("expected a reference"))?,
+                )?;
+                let v = self.present(f, v)?;
+                if self.member_records.contains(&v.ty) {
+                    Ok(self.instance(f, v)?.0)
+                } else {
+                    Ok(v)
+                }
+            }
+            Expression::ComputedMemberExpression(m)
+                if self.graph.author(&f.file, m.expression.span(), "TITLE") =>
+            {
+                if let Expression::Identifier(id) = m.object.get_inner_expression()
+                    && let Some(Expression::CallExpression(call)) = self
+                        .graph
+                        .symbol(&f.file, id)
+                        .and_then(|k| self.graph.initializer(&k))
+                    && self
+                        .applications
+                        .contains_key(&(f.file.clone(), call.span.start))
+                {
+                    return self.library_call(f, call, true);
+                }
+                let v = self.expr(f, &m.object)?;
+                self.member(f, v, "[TITLE]", s)
+            }
             Expression::ComputedMemberExpression(m) if matches!(m.expression.get_inner_expression(),Expression::Identifier(id) if self.graph.author(&f.file,id.span,"UI")) =>
             {
                 let instance = self.expr(f, &m.object)?;
@@ -1194,7 +1232,7 @@ impl<'a> Lower<'a, '_> {
             Expression::CallExpression(c)
                 if matches!(self.graph.operation(&f.file, c)?, Ty::Pattern(..)) =>
             {
-                self.library_call(f, c)
+                self.library_call(f, c, false)
             }
             Expression::CallExpression(c) => {
                 if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="anchorsOf") {
@@ -2092,12 +2130,11 @@ impl<'a> Lower<'a, '_> {
                         && let Expression::CallExpression(c) = e
                         && let Ty::Pattern(_, output) = self.graph.operation(&f.file, c)?
                         && (self.sites.contains_key(&(f.file.clone(), c.span.start))
-                            || output
-                                .fields()
-                                .is_some_and(|fields| fields.contains_key("[UI]"))
-                                && self
-                                    .applications
-                                    .contains_key(&(f.file.clone(), c.span.start)))
+                            || output.fields().is_some_and(|fields| {
+                                fields.contains_key("[UI]") || fields.contains_key("[TITLE]")
+                            }) && self
+                                .applications
+                                .contains_key(&(f.file.clone(), c.span.start)))
                     {
                         continue;
                     }

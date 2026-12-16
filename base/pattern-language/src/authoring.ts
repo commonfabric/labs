@@ -35,6 +35,30 @@ export type Principal = { readonly [principal]: true };
 /** The slot for a pattern's view in its result. */
 export declare const UI: unique symbol;
 
+/** Plain text supplied to the host by the mounted pattern. */
+export const TITLE: unique symbol = Symbol("TITLE");
+
+/** Structural row type. The compiler checks the origin of the reference. */
+export type RowRef = object & {
+  readonly [field]?: never;
+  readonly [verb]?: never;
+  readonly bind?: never;
+};
+
+declare const opened: unique symbol;
+
+/** A handler result that the gesturing client may open after commit. */
+export type Opened<T extends RowRef | InstanceRef<object>> = T & {
+  readonly [opened]: true;
+};
+
+/** Returns the reference unchanged in plain evaluation. */
+export function open<T extends RowRef | InstanceRef<object>>(
+  target: T,
+): Opened<T> {
+  return target as Opened<T>;
+}
+
 type NonNullValue = NonNullable<unknown> | undefined;
 
 type Scope<T, Kind> = T & ({ readonly [scope]?: Kind } | undefined);
@@ -183,6 +207,7 @@ export type Collection<Row extends object> =
 /** An instance reference exposing the fields and verbs of an interface. */
 export type InstanceRef<Interface extends object> = Interface & {
   readonly [instance]: true;
+  readonly [TITLE]?: string | undefined;
 };
 
 /** A collection of instance references read through a common interface. */
@@ -281,7 +306,7 @@ export declare function handler<Event, State extends object>(
       event: Event,
       state: PatternState<State>,
       context: HandlerContext,
-    ) => void | PlainData | undefined)
+    ) => void | PlainData | Opened<RowRef | InstanceRef<object>> | undefined)
     & StoredTypeCheck<NoInfer<Event>>
     & StoredTypeCheck<NoInfer<State>>,
 ): (state: State) => Verb<Event>;
@@ -353,6 +378,7 @@ type StoredOutputFields<Value> = {
 /** Context for each branch of the body's result, including view and metadata. */
 type PatternOutput<Output> = Output extends unknown ?
     & Output
+    & { readonly [TITLE]?: string | undefined }
     & ([keyof Output] extends [never] ? StoredOutput
       : StoredOutputFields<Output> & {
         readonly [UI]?: JSXElement;
@@ -372,7 +398,10 @@ export declare function pattern<
   Body extends (input: PatternState<Input>, context: PatternContext) => Output,
 >(
   body:
-    & ((input: PatternState<Input>, context: PatternContext) => Output)
+    & ((
+      input: PatternState<Input>,
+      context: PatternContext,
+    ) => Output & { readonly [TITLE]?: string | undefined })
     & Body
     & StoredTypeCheck<NoInfer<Input>>
     & StoredTypeCheck<NoInfer<Output>>
@@ -388,7 +417,8 @@ export declare function pattern<
       context: PatternContext,
     ) => NoInfer<PatternOutput<Output>>)
     & StoredTypeCheck<NoInfer<Input>>
-    & StoredTypeCheck<NoInfer<Output>>,
+    & StoredTypeCheck<NoInfer<Output>>
+    & (typeof TITLE extends keyof Output ? never : unknown),
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();

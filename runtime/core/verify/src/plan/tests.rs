@@ -4614,6 +4614,8 @@ fn sinks_match_every_template_use_site() {
     for (name, sink, component, valid) in [
         ("title", SinkClass::Attribute, false, true),
         ("href", SinkClass::Url, false, true),
+        ("href", SinkClass::InsideLink, false, false),
+        ("href", SinkClass::OutsideLink, false, false),
         ("HREF", SinkClass::Text, false, false),
         ("src", SinkClass::Text, false, false),
         ("style", SinkClass::Text, false, false),
@@ -5563,8 +5565,8 @@ fn constant_attributes_obey_the_destination_and_value_grammar() {
         ("section", "STYLE", "color:expression(x)", false),
         ("section", "style", "position:fixed", false),
         ("section", "style", "color:red;display:flex", true),
-        ("a", "href", "https://example.org", true),
-        ("a", "href", "/relative", true),
+        ("a", "href", "https://example.org", false),
+        ("a", "href", "/relative", false),
         ("img", "alt", "value", true),
     ] {
         let mut plan = query_fixture();

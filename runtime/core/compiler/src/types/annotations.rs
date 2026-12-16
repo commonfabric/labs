@@ -471,6 +471,9 @@ impl<'a> Checker<'a, '_> {
                 return Err(self.bad(prop.span(), "write a named field"));
             };
             let name = self.property_key(&p.key)?;
+            if name == "[TITLE]" {
+                return Err(self.error(p.span, "write [TITLE] only in a pattern result"));
+            }
             let a = p
                 .type_annotation
                 .as_ref()
@@ -556,9 +559,10 @@ impl<'a> Checker<'a, '_> {
             return Ok(n.into_owned());
         }
         if let PropertyKey::Identifier(id) = k
-            && matches!(self.identifier(id)?,T::Author(n) if n=="UI")
+            && let T::Author(n) = self.identifier(id)?
+            && matches!(n.as_str(), "UI" | "TITLE")
         {
-            return Ok("[UI]".into());
+            return Ok(format!("[{n}]"));
         }
         Err(self.bad(k.span(), "write a constant property name"))
     }

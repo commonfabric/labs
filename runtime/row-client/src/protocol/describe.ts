@@ -43,7 +43,7 @@ export type StructuralType =
   | { readonly kind: "reference"; readonly rowType: number }
   | { readonly kind: "instance"; readonly interfaceId: number };
 
-const kinds = ["view", "query", "verb", "output"] as const;
+const kinds = ["view", "query", "verb", "output", "title"] as const;
 const calls = ["meets", "doesNotMeet", "atCommit"] as const;
 
 /** One public declaration with its caller requirements and static work. */
@@ -67,12 +67,15 @@ export type InterfaceExport =
   & ({
     readonly kind: "verb";
     readonly event: StructuralType;
-    readonly result: StructuralType;
+    readonly result: StructuralType | {
+      readonly kind: "opened";
+      readonly element: StructuralType;
+    };
     /** Whether invocation requires evidence from the person. */
     readonly needsPerson: boolean;
     readonly callable: typeof calls[number];
   } | {
-    readonly kind: "view" | "query" | "output";
+    readonly kind: "view" | "query" | "output" | "title";
     readonly rows: StructuralType;
   });
 
@@ -117,9 +120,20 @@ function readFields(r: FrameReader, depth: number): readonly InterfaceField[] {
   );
 }
 
-function readType(r: FrameReader, depth = 0): StructuralType {
+/** Only a verb result may request navigation. */
+function readResult(r: FrameReader) {
+  const tag = r.u8();
+  if (tag !== 7) return readType(r, 0, tag);
+  const element = readType(r, 1);
+  if (element.kind !== "reference" && element.kind !== "instance") {
+    throw new TypeError("Invalid opened result");
+  }
+  return { kind: "opened", element } as const;
+}
+
+function readType(r: FrameReader, depth = 0, tag?: number): StructuralType {
   if (depth >= 32) throw new RangeError("Type exceeds depth limit");
-  switch (r.u8()) {
+  switch (tag ?? r.u8()) {
     case 0:
       return { kind: "scalar", name: r.text() };
     case 1:
@@ -187,7 +201,7 @@ function readExport(r: FrameReader, evidence?: FrameReader): InterfaceExport {
     ? {
       kind,
       event: readType(r),
-      result: readType(r),
+      result: readResult(r),
       needsPerson: evidence?.bool() ?? false,
       callable: calls[r.u8()],
     } as const
@@ -252,7 +266,10 @@ export function encodeDescription(m: Describe | Described): Bytes {
       writeFields(body, e.parameters, 0);
       if (e.kind === "verb") {
         writeType(body, e.event);
-        writeType(body, e.result);
+        if (e.result.kind === "opened") {
+          body.u8(7);
+          writeType(body, e.result.element, 1);
+        } else writeType(body, e.result);
         body.u8(calls.indexOf(e.callable));
       } else writeType(body, e.rows);
       for (const items of [e.effects, e.requirements]) {
