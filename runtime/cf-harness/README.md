@@ -1423,12 +1423,18 @@ of the runtime macOS defaults to and of no other.
 
 A pattern author granted `pattern_preview` gets an offline Toolshed and two
 browsers for the lifetime of its root job. Its input and artifact transfers run
-in the author's normal enforcing sandbox. The host can release a complete worker
-reply only after a live observation from its dedicated sentry confirms that the
-guest has remained public. Compatible source updates retain the piece's state.
-Deploying again opens a fresh piece in the same space. The model can read saved
-screenshots with `view_image`. The worker requires the prepared pattern-build
-package cache and a native runtime with `state --cfc-service-observation`.
+in the author's normal enforcing sandbox. The transfers admit public data and
+the `prompt-injection-risk-unscreened` and `prompt-influence` caveats where the
+run's observation policy and read ceiling allow them. Private data stays out of
+the worker even when the author may read it. The host tracks the caveats of
+requests sent over the pipe for the worker's lifetime. They stay on subsequent
+replies, model observations, and saved artifacts. The worker's own reads are
+checked separately. The host releases a complete reply only after a live
+observation from its dedicated sentry confirms that the guest has remained
+public. Compatible source updates retain the piece's state. Deploying again
+opens a fresh piece in the same space. The model can read saved screenshots with
+`view_image`. The worker requires the prepared pattern-build package cache and a
+native runtime with `state --cfc-service-observation`.
 
 `bash` takes an optional `session`, in a run whose CFC enforcement mode allows
 one and whose network is not `pasta`'s, which a Linux run has where it forwards

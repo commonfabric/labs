@@ -2,7 +2,11 @@
  * Exchanges bounded frames with one offline service. A completed frame becomes
  * observable only after the native control channel certifies this guest.
  */
+import type { IFCLabel } from "@commonfabric/runner/cfc";
+
+import { isCaveatClause } from "../cfc-browsing.ts";
 import { disposeCfcSandboxResult } from "../cfc-observation-policy.ts";
+import { mergeConfidentialityOnlyLabels } from "../contracts/cfc-model-context.ts";
 import { cfcResultFromRunscSidecar } from "./runsc-cfc-result.ts";
 
 const limit = 64 * 1024 * 1024;
@@ -15,7 +19,8 @@ export function publicServiceObservation(json: string, id: string): boolean {
       sandboxId !== id || observation?.tracked !== true ||
       observation.public !== true
     ) return false;
-    // The empty ceiling: observable only where nothing in it is confidential.
+    // The sentry certifies the guest's own reads. The host accounts for
+    // requests sent over the pipe separately, for the worker's lifetime.
     return disposeCfcSandboxResult(
       cfcResultFromRunscSidecar(
         {
@@ -60,6 +65,15 @@ async function* frames(stream: ReadableStream<Uint8Array>) {
   }
 }
 
+/** A frame and the confidentiality of the inputs that shaped it. */
+interface PreviewFrame {
+  /** One line of the worker protocol. */
+  text: string;
+
+  /** Absent for a public frame. */
+  label?: IFCLabel;
+}
+
 /** A single background worker and its authenticated control channel, owned by one run. */
 export class PreviewService {
   readonly #attest: () => Promise<boolean>;
@@ -67,6 +81,7 @@ export class PreviewService {
   readonly #writer;
   readonly #frames;
   readonly #ready;
+  #requestLabel?: IFCLabel;
   #queue = Promise.resolve();
   #failed = false;
   #closing?: Promise<void>;
@@ -99,21 +114,31 @@ export class PreviewService {
 
   /** Include transfer and publication in the same critical section as the browser actions. */
   run<T>(
-    work: (exchange: (input: string) => Promise<string>) => Promise<T>,
+    work: (
+      exchange: (input: PreviewFrame) => Promise<PreviewFrame>,
+    ) => Promise<T>,
   ): Promise<T> {
     const task = this.#queue.then(() => {
       if (this.#failed) throw new Error("preview unavailable");
-      return work(async (input) => {
+      return work(async ({ text, label }) => {
         if (this.#failed || !await this.#ready) {
           throw new Error("preview unavailable");
         }
-        const bytes = new TextEncoder().encode(input + "\n");
-        if (bytes.length > limit || input.includes("\n")) {
+        if (!(label?.confidentiality ?? []).every(isCaveatClause)) {
+          throw new Error("preview unavailable");
+        }
+        const bytes = new TextEncoder().encode(text + "\n");
+        if (bytes.length > limit || text.includes("\n")) {
           throw new Error("invalid preview request");
         }
         try {
+          // Both browsers retain state even if the caller discards a reply.
+          this.#requestLabel = mergeConfidentialityOnlyLabels([
+            this.#requestLabel,
+            label,
+          ]);
           await this.#writer.write(bytes);
-          return await this.#read();
+          return { text: await this.#read(), label: this.#requestLabel };
         } catch (error) {
           this.#failed = true;
           throw error;
