@@ -119,13 +119,13 @@ impl<'a> Checker<'a, '_> {
                 c.require(&expected, &event, expr.span())?;
                 c.require(&event, &expected, expr.span())?;
             }
-            // A bound handler reads only fields its control sends. An event
-            // with no data may also bind a handler that takes `void`.
-            if let (Some(sent), T::Verb(event)) = (sent_data(tag, attribute), ty.present()) {
-                let empty = sent.fields().is_some_and(|fields| fields.is_empty());
-                if !(empty && matches!(event.present(), T::Void | T::Undefined)) {
-                    c.require(&sent, &event, expr.span())?;
-                }
+            // A bound handler reads only fields its control sends, and one
+            // that takes `void` reads none. The lowering refuses an event
+            // arrow with parameters, so only a verb can read the event.
+            if let (Some(sent), T::Verb(event)) = (sent_data(tag, attribute), ty.present())
+                && !matches!(event.present(), T::Void | T::Undefined)
+            {
+                c.require(&sent, &event, expr.span())?;
             }
             if !matches!(
                 ty.present(),

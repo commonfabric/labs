@@ -47,6 +47,12 @@ type ShapeProps = NativeProps<{
   transform?: string;
 }>;
 
+/**
+ * A control's event handler: one that reads data the control sends, or one
+ * that reads none of it.
+ */
+type ControlEvent<Data> = ((event: Data) => void) | (() => void);
+
 /** Coordinates accept either unitless values or lengths with explicit units. */
 type Dimensions<Key extends string> = Partial<Record<Key, string | number>>;
 
@@ -161,8 +167,8 @@ export declare namespace JSX {
         size?: "xs" | "sm" | "md" | "lg" | "xl";
         removable?: boolean;
         interactive?: boolean;
-        "oncf-remove"?: ((event: Record<string, never>) => void) | (() => void);
-        "oncf-click"?: ((event: Record<string, never>) => void) | (() => void);
+        "oncf-remove"?: ControlEvent<Record<string, never>>;
+        "oncf-click"?: ControlEvent<Record<string, never>>;
       };
     "cf-list-item":
       & Omit<
@@ -175,8 +181,8 @@ export declare namespace JSX {
         expandable?: boolean;
         expanded?: boolean;
         disabled?: boolean;
-        "oncf-click"?: (event: { label: string }) => void;
-        "oncf-expand"?: (event: { expanded: boolean }) => void;
+        "oncf-click"?: ControlEvent<{ label: string }>;
+        "oncf-expand"?: ControlEvent<{ expanded: boolean }>;
       };
     "cf-keybind":
       & Omit<
@@ -204,7 +210,7 @@ export declare namespace JSX {
         preventDefault?: boolean;
         stopPropagation?: boolean;
         allowRepeat?: boolean;
-        "oncf-keybind"?: (event: {
+        "oncf-keybind"?: ControlEvent<{
           name?: string;
           code: string;
           key: string;
@@ -213,7 +219,7 @@ export declare namespace JSX {
           meta: boolean;
           shift: boolean;
           repeat: boolean;
-        }) => void;
+        }>;
       };
     "cf-collapsible":
       & Omit<
@@ -223,7 +229,7 @@ export declare namespace JSX {
       & {
         open?: boolean;
         disabled?: boolean;
-        "oncf-toggle"?: (event: { open: boolean }) => void;
+        "oncf-toggle"?: ControlEvent<{ open: boolean }>;
       };
     "cf-resizable-panel-group":
       & Omit<

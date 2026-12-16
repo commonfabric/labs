@@ -62,10 +62,10 @@ const SELECT_CHANGE: &str =
 const TEXT_CHANGE: &str = "?EventHandler< { value: string; oldValue: string; name: string } >";
 const TEXT_KEYDOWN: &str = "?EventHandler<{ key: string; value: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean; name: string; }>";
 const TIMING: &str = "?\"immediate\" | \"debounce\" | \"throttle\" | \"blur\"";
-const NO_DATA_EVENT: &str = "?((event: Record<string, never>) => void) | (() => void)";
+const NO_DATA_EVENT: &str = "?ControlEvent<Record<string, never>>";
 const KEYBIND_EVENT: &str = concat!(
-    "?(event: { name?: string; code: string; key: string; alt: boolean; ",
-    "ctrl: boolean; meta: boolean; shift: boolean; repeat: boolean; }) => void"
+    "?ControlEvent<{ name?: string; code: string; key: string; alt: boolean; ",
+    "ctrl: boolean; meta: boolean; shift: boolean; repeat: boolean; }>"
 );
 const TEXT_VARIANT: &str = concat!(
     r#"?| "caption" | "body-compact" | "body" | "body-large" | "heading-sm" "#,
@@ -763,8 +763,8 @@ pub fn language() -> Table {
                 ("expandable", "?boolean"),
                 ("expanded", "?boolean"),
                 ("disabled", "?boolean"),
-                ("oncf-click", "?(event: { label: string }) => void"),
-                ("oncf-expand", "?(event: { expanded: boolean }) => void"),
+                ("oncf-click", "?ControlEvent<{ label: string }>"),
+                ("oncf-expand", "?ControlEvent<{ expanded: boolean }>"),
             ],
         ),
         (
@@ -790,7 +790,7 @@ pub fn language() -> Table {
             vec![
                 ("open", "?boolean"),
                 ("disabled", "?boolean"),
-                ("oncf-toggle", "?(event: { open: boolean }) => void"),
+                ("oncf-toggle", "?ControlEvent<{ open: boolean }>"),
             ],
         ),
         (

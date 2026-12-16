@@ -3469,7 +3469,6 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);return {[UI]:<d
         ("oncf-click={pick(s)}", "oncf-click={expand(s)}"),
         ("oncf-expand={expand(s)}", "oncf-expand={pick(s)}"),
         ("oncf-remove={up}", "oncf-remove={pick(s)}"),
-        ("oncf-click={up}", "oncf-click={clear(s)}"),
         (
             "<cf-separator orientation",
             r#"<cf-separator data-store="a" orientation"#,
@@ -3481,6 +3480,21 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);return {[UI]:<d
             "Type error",
         );
     }
+    // A handler that takes `void` reads none of the event's data, and an
+    // event arrow cannot take the event at all.
+    accepted(&request(
+        &source.replace("oncf-click={up}", "oncf-click={clear(s)}"),
+    ));
+    accepted(&request(
+        &source.replace("oncf-expand={expand(s)}", "oncf-expand={clear(s)}"),
+    ));
+    refused(
+        &request(&source.replace(
+            "oncf-click={pick(s)}",
+            "oncf-click={(e: {label: string}) => pick(s)(e)}",
+        )),
+        "PLAN-61",
+    );
 }
 
 #[test]
@@ -3492,6 +3506,7 @@ const add=handler<{},State>((_,s)=>{s.count=s.count+1;});
 const press=handler<{code:string;ctrl:boolean;name?:string},State>((e,s)=>{s.key=e.code;});
 const toggle=handler<{open:boolean},State>((e,s)=>{s.open=e.open;});
 const fill=handler<{value:string},State>((e,s)=>{s.key=e.value;});
+const reset=handler<void,State>((_,s)=>{s.count=0;});
 export default pattern((s:PatternState<State>)=>({[UI]:<div>
 <cf-keybind name="next" code="BracketRight" ctrl alt meta={false} shift={false} ignoreEditable preventDefault stopPropagation={false} allowRepeat={false} oncf-keybind={press(s)}/>
 <cf-keybind code="KeyR" ctrl oncf-keybind={add(s)}/>
@@ -3558,6 +3573,13 @@ export default pattern((s:PatternState<State>)=>({[UI]:<div>
             "Type error",
         );
     }
+    // A handler that takes `void` reads none of the event's data.
+    accepted(&request(
+        &source.replace("oncf-keybind={add(s)}", "oncf-keybind={reset(s)}"),
+    ));
+    accepted(&request(
+        &source.replace("oncf-toggle={toggle(s)}", "oncf-toggle={reset(s)}"),
+    ));
 }
 
 #[test]
