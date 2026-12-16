@@ -411,6 +411,10 @@ export class AcpDriver implements AgentDriver {
   }
 
   stop(): Promise<void> {
+    // No answer reaches a stopped agent, so nobody need decide its requests.
+    for (const permissions of this.#permissions.values()) {
+      permissions.controller.abort();
+    }
     return this.#transport.stop();
   }
 
@@ -681,16 +685,29 @@ export class AcpDriver implements AgentDriver {
         ),
       );
     }
+    let sent: Promise<PromptResponse>;
+    try {
+      sent = this.#transport.prompt({
+        sessionId: nativeSessionId,
+        prompt: [{ type: "text", text: input.text }],
+      });
+    } catch (error) {
+      // A transport that has stopped throws instead of sending.
+      return Promise.resolve({
+        status: "unknown",
+        error: {
+          code: "prompt-outcome-unknown",
+          message: String(error),
+          retryable: false,
+        },
+      });
+    }
     this.#records.get(nativeSessionId)?.push({
       sessionUpdate: "user_message_chunk",
       content: { type: "text", text: input.text },
     });
     const sink = this.#eventSinks.get(nativeSessionId);
     if (sink) sink.updates++;
-    const sent = this.#transport.prompt({
-      sessionId: nativeSessionId,
-      prompt: [{ type: "text", text: input.text }],
-    });
     // The command reports a refusal once it reaches this prompt, which may be
     // long after the agent refused.
     sent.catch(() => undefined);

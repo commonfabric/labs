@@ -791,7 +791,9 @@ it, the driver reports `midTurnInput` and sends the input as a further
 running command's `onEvent`, and the command resolves when every prompt it sent
 has answered, with the last answer's stop reason. An agent that refuses the
 further prompt has left the turn in a state the driver cannot name, so the
-command's status is then `unknown` with code `prompt-outcome-unknown`.
+command's status is then `unknown` with code `prompt-outcome-unknown`. Input
+given after the driver has stopped, while the stopped prompt has yet to settle,
+returns that same outcome and is not recorded.
 
 `stop()` aborts every undecided permission request and ends the agent process. A
 prompt that was running has the status `unknown`.

@@ -11,14 +11,16 @@ import { describe, it } from "@commonfabric/test-support/test";
 /**
  * A started driver over a transport that lists the session `session-1` and
  * leaves each `session/prompt` open until the test settles it through
- * `prompts`, in the order they were sent. `concurrent` is the source's
- * `acpConcurrentPrompts`.
+ * `prompts`, in the order they were sent. After `disconnect()`, the transport
+ * throws at a `session/prompt` instead of returning, as one does that has
+ * stopped. `concurrent` is the source's `acpConcurrentPrompts`.
  */
 async function setup(concurrent?: boolean) {
   const prompts: Array<
     PromiseWithResolvers<PromptResponse> & { text: string }
   > = [];
   let notify: (notification: SessionNotification) => void = () => {};
+  let broken = false;
   const transport = {
     setSessionUpdateSink(sink: (notification: SessionNotification) => void) {
       notify = sink;
@@ -38,6 +40,7 @@ async function setup(concurrent?: boolean) {
     loadSession: () => Promise.resolve({}),
     resumeSession: () => Promise.resolve({}),
     prompt(params: PromptRequest) {
+      if (broken) throw new Error("ACP transport is not initialized");
       const block = params.prompt[0];
       const sent = {
         ...Promise.withResolvers<PromptResponse>(),
@@ -79,6 +82,9 @@ async function setup(concurrent?: boolean) {
     driver,
     prompts,
     start,
+    disconnect() {
+      broken = true;
+    },
     notify: (value: SessionNotification) => notify(value),
   };
 }
@@ -153,6 +159,22 @@ describe("AcpDriver", () => {
         const result = await running;
         expect(result.status).toBe("unknown");
         expect(result.error?.code).toBe("prompt-outcome-unknown");
+      });
+
+      it("returns an unknown outcome, and adds nothing to what `readSession()` returns, when the transport throws instead of sending the input", async () => {
+        const f = await setup(true);
+        const { running } = await f.start(() => {});
+        f.disconnect();
+        const result = await f.driver.sendInput("session-1", { text: "more" });
+        expect(result.status).toBe("unknown");
+        expect(result.error?.code).toBe("prompt-outcome-unknown");
+        const snapshot = await f.driver.readSession("session-1");
+        expect(
+          snapshot.normalizedMessages.map((message) => message.textPreview),
+        )
+          .toEqual(["go"]);
+        f.prompts[0].resolve({ stopReason: "end_turn" });
+        await running;
       });
 
       it("adds the input to what `readSession()` returns of the session, at the position the next live event follows", async () => {

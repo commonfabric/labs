@@ -216,5 +216,21 @@ describe("AcpDriver", () => {
         expect(result.error?.code).toBe("cancelled");
       });
     });
+
+    describe("stop()", () => {
+      it("aborts the signal of an undecided permission request over a transport that leaves the prompt open", async () => {
+        const f = await setup();
+        const signals: AbortSignal[] = [];
+        await f.driver.prompt("session-1", { text: "go" }, {
+          onPermissionRequest: (_request, signal) => {
+            signals.push(signal);
+            void f.driver.stop();
+            return Promise.withResolvers<PermissionDecision>().promise;
+          },
+        });
+        expect(signals.map((signal) => signal.aborted)).toEqual([true]);
+        expect(f.answers).toEqual([{ outcome: { outcome: "cancelled" } }]);
+      });
+    });
   });
 });
