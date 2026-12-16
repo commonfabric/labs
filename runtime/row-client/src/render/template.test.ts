@@ -62,14 +62,15 @@ describe("template properties", () => {
     });
   }
 
-  // The heading's theme and the chip's retired variant are element
-  // properties the component table does not declare.
+  // Each is a property the element has, or once had, that the component table
+  // does not declare: the heading's theme, the chip's retired variant, the
+  // text's hidden flag and the list item's own slot state.
   for (
     const [tag, name] of [
       ["cf-heading", "theme"],
       ["cf-chip", "variant"],
-      ["cf-text", "textContent"],
-      ["cf-list-item", "onclick"],
+      ["cf-text", "hidden"],
+      ["cf-list-item", "_hasDetail"],
     ]
   ) {
     it(`refuses the undeclared ${name} property on ${tag}`, () => {

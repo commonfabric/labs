@@ -15,6 +15,7 @@ interface State {
   taps: Default<number, 0>;
   removals: Default<number, 0>;
   picked: Default<string, "">;
+  open: Default<boolean, false>;
 }
 
 // deno-lint-ignore ban-types -- A chip's events carry no data.
@@ -32,7 +33,11 @@ const pick = handler<{ label: string }, State>((event, state) => {
   state.picked = event.label;
 });
 
-/** Shows a heading, two texts, a separator, a chip and a list item. */
+const toggle = handler<{ expanded: boolean }, State>((event, state) => {
+  state.open = event.expanded;
+});
+
+/** Shows a heading, three texts, a separator, a chip and two list items. */
 export const Controls = pattern((state: PatternState<State>) => ({
   [UI]: (
     <section>
@@ -59,6 +64,12 @@ export const Controls = pattern((state: PatternState<State>) => ({
         description={state.picked}
         oncf-click={pick(state)}
       />
+      <cf-list-item
+        label="Details"
+        expandable
+        oncf-expand={toggle(state)}
+      />
+      <cf-text>Open: {state.open ? "yes" : "no"}</cf-text>
     </section>
   ),
 }));

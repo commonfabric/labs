@@ -96,12 +96,18 @@ describe("display controls in a native view", { ignore: unitOnly }, () => {
 
           await commitGesture(
             live,
-            () => page.locator("cf-list-item button").click(),
+            () => page.locator('cf-list-item[label="Settings"] button').click(),
           );
           await page.locator("cf-list-item .description", {
             hasText: "Settings",
           })
             .waitFor();
+
+          await commitGesture(
+            live,
+            () => page.locator('cf-list-item[label="Details"] button').click(),
+          );
+          await page.getByText("Open: yes").waitFor();
           expect(errors).toEqual([]);
         }),
     );
