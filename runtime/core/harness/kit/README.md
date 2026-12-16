@@ -191,8 +191,14 @@ turn an expectation off.
   states, and one step for each request, in turn. A step responds with a
   `message` (text, tool calls, and usage, written in the request's format), a
   `status` (an HTTP status and body), `raw` bytes, or `"drop"`, which closes the
-  connection. `"hold": true` keeps the response until an action releases it. A
-  step's `capture` takes a value from a tool output in its request, and a later
+  connection. A `short` or `silent` reply has the fields of `raw` and declares
+  one more byte than it sends. The former closes at once and the latter waits
+  for the client to close. A `redirect` gives the location of a 307 response. A
+  `compaction` holds the JSON response to `/v1/responses/compact`, which only a
+  Responses gateway accepts. The binary tests use
+  [TokenEndpoint](src/sign_in.rs) at a separate origin for renewals.
+  `"hold": true` keeps the response until an action releases it. A step's
+  `capture` takes a value from a tool output in its request, and a later
   response, of any of these kinds, writes it as `{{capture.NAME}}`. A capture
   with `"withheld": true` takes the handle the output's withheld view names
   (AGENT-27), found by the records crate's fixed text. A `message` states its

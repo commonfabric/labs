@@ -229,3 +229,96 @@ async fn t_htest_6_each_adapter_reads_its_recorded_traffic() {
         );
     }
 }
+
+/// Pair the upstream service's events with what a compatible gateway sent
+/// on the wire. Both sides are fixtures, so the adapter under test has no
+/// hand in translating the service's counters.
+async fn paired(native: &str, gateway: &str) -> (Vec<Value>, Expected) {
+    let native: Value = serde_json::from_str(native).unwrap();
+    let gateway: Recording = serde_json::from_str(gateway).unwrap();
+    assert_eq!(native["origin"], "constructed");
+    let (_, read) = replay(&gateway).await;
+    assert_eq!(read, gateway.expect);
+    assert_eq!(read.calls.len(), 1);
+    (native["events"].as_array().unwrap().clone(), read)
+}
+
+#[tokio::test]
+async fn anthropic_cache_counts_are_beside_input_and_the_last_output_count_is_cumulative() {
+    let (events, read) = paired(
+        include_str!("../recordings/anthropic-messages/streamed-tool.json"),
+        include_str!("../recordings/chat-completions/anthropic-messages.json"),
+    )
+    .await;
+    let start = &events[0]["message"]["usage"];
+    let last = events
+        .iter()
+        .rev()
+        .find(|e| e["type"] == "message_delta")
+        .unwrap();
+    let counts = read.tokens.unwrap();
+    assert_eq!(counts.input, start["input_tokens"].as_u64());
+    assert_eq!(counts.cache_read, start["cache_read_input_tokens"].as_u64());
+    assert_eq!(
+        counts.cache_write,
+        start["cache_creation_input_tokens"].as_u64()
+    );
+    assert_eq!(counts.output, last["usage"]["output_tokens"].as_u64());
+    // Thinking is part of output. The stream gives no separate count.
+    assert_eq!(counts.reasoning, None);
+    assert_eq!(read.context_tokens, Some(3172));
+
+    let deltas = |field: &str| {
+        events
+            .iter()
+            .filter_map(|event| event["delta"][field].as_str())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(read.parts, deltas("text"));
+    let name = events
+        .iter()
+        .find_map(|event| event["content_block"]["name"].as_str())
+        .unwrap();
+    assert_eq!(read.calls[0].tool, name);
+    let input: Value = serde_json::from_str(&deltas("partial_json").concat()).unwrap();
+    assert_eq!(read.calls[0].input, input);
+}
+
+#[tokio::test]
+async fn gemini_cached_tokens_are_in_the_prompt_and_thoughts_are_separate_from_candidates() {
+    let (events, read) = paired(
+        include_str!("../recordings/gemini-generate-content/streamed-tool.json"),
+        include_str!("../recordings/responses/gemini-generate-content.json"),
+    )
+    .await;
+    let usage = &events.last().unwrap()["usageMetadata"];
+    let counts = read.tokens.unwrap();
+    assert_eq!(counts.input, usage["promptTokenCount"].as_u64());
+    assert_eq!(counts.cache_read, usage["cachedContentTokenCount"].as_u64());
+    assert_eq!(counts.cache_write, None);
+    assert_eq!(counts.output, usage["candidatesTokenCount"].as_u64());
+    assert_eq!(counts.reasoning, usage["thoughtsTokenCount"].as_u64());
+    assert_eq!(read.context_tokens, usage["totalTokenCount"].as_u64());
+
+    let parts: Vec<_> = events
+        .iter()
+        .flat_map(|event| {
+            event["candidates"][0]["content"]["parts"]
+                .as_array()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(
+        read.parts,
+        parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+    );
+    let call = parts
+        .iter()
+        .find_map(|part| part.get("functionCall"))
+        .unwrap();
+    assert_eq!(read.calls[0].tool, call["name"]);
+    assert_eq!(read.calls[0].input, call["args"]);
+}

@@ -88,11 +88,15 @@ impl World {
     /// A world whose gateway serves `steps`. `change` is a merge patch of
     /// the kit's base profile.
     pub fn new(steps: Vec<Value>, change: Value) -> Self {
-        Self::with(steps, change, None, Tier::First)
+        Self::with_format(steps, change, WireFormat::Responses)
+    }
+
+    pub fn with_format(steps: Vec<Value>, change: Value, format: WireFormat) -> Self {
+        Self::with(steps, change, None, Tier::First, format)
     }
 
     pub fn sandbox(steps: Vec<Value>, change: Value) -> Self {
-        Self::with(steps, change, None, Tier::Second)
+        Self::with(steps, change, None, Tier::Second, WireFormat::Responses)
     }
 
     pub fn with_bakery(steps: Vec<Value>) -> Self {
@@ -102,7 +106,13 @@ impl World {
     /// A world whose endpoint holds each response for `delay` milliseconds.
     pub fn with_endpoint(steps: Vec<Value>, script: EndpointScript, delay: u64) -> Self {
         let delay = std::time::Duration::from_millis(delay);
-        Self::with(steps, json!({}), Some((script, delay)), Tier::First)
+        Self::with(
+            steps,
+            json!({}),
+            Some((script, delay)),
+            Tier::First,
+            WireFormat::Responses,
+        )
     }
 
     fn with(
@@ -110,9 +120,10 @@ impl World {
         change: Value,
         endpoint: Option<(EndpointScript, std::time::Duration)>,
         tier: Tier,
+        format: WireFormat,
     ) -> Self {
         let script: Script =
-            serde_json::from_value(json!({ "format": "responses", "steps": steps })).unwrap();
+            serde_json::from_value(json!({ "format": format, "steps": steps })).unwrap();
         let gateway = Gateway::start(script, NameTable::same()).unwrap();
         let endpoint = endpoint
             .map(|(script, delay)| Endpoint::start_delayed(script, Bind::Loopback, delay).unwrap());
@@ -142,7 +153,7 @@ impl World {
             profile: &profile,
             profiles: &Default::default(),
             gateway: url.trim_end_matches('/'),
-            format: WireFormat::Responses,
+            format,
             gateways: &Default::default(),
             workspace: &workspace,
             state: root.path(),

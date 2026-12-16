@@ -244,8 +244,22 @@ with `expect`. It also compares each counter of `expect` with the usage object
 of `response`, so a counter the service did not report cannot appear and cached
 tokens cannot be added to or taken from the input tokens.
 
-Every recording in the tree is `constructed`: its response is taken from the
-tests of `runtime/cf-harness` or from the kit, and `source` names the place.
+Every recording in the tree is `constructed`. The `source` member names the
+test, service documentation, or synthetic transcript it follows.
+
+Two upstream streams under `recordings/` are paired with the traffic of a
+compatible gateway. The replay compares text deltas, tool arguments and usage
+across each pair. For
+[Anthropic Messages](https://platform.claude.com/docs/en/build-with-claude/prompt-caching),
+the Chat Completions entry counts cache reads and writes beside input and takes
+the
+[cumulative output count](https://platform.claude.com/docs/en/build-with-claude/streaming).
+For [Gemini GenerateContent](https://ai.google.dev/api/generate-content), the
+Responses entry keeps the candidate count separate from thoughts and uses the
+service's total for the context. In
+[OpenAI Responses](https://developers.openai.com/api/docs/guides/agents-api/observability),
+cached input and reasoning are included in input and output respectively. These
+tests use the configured gateway formats of AGENT-21 throughout.
 
 When the adapter's request changes on purpose, rewrite the `sent` and `expect`
 members and read the diff:

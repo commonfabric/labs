@@ -52,6 +52,9 @@ impl Request {
 pub enum Body {
     /// Sent with its length.
     Whole(Vec<u8>),
+    /// One byte short of the stated length. A silent server waits for the
+    /// client to give up on the missing byte before closing.
+    Incomplete { prefix: Vec<u8>, silent: bool },
     /// Sent with chunked transfer coding, one chunk for each part.
     Chunks(Vec<Vec<u8>>),
 }
@@ -94,7 +97,7 @@ impl Response {
     /// The body's bytes, with the chunks of a chunked body joined.
     pub fn bytes(&self) -> Vec<u8> {
         match &self.body {
-            Body::Whole(bytes) => bytes.clone(),
+            Body::Whole(bytes) | Body::Incomplete { prefix: bytes, .. } => bytes.clone(),
             Body::Chunks(chunks) => chunks.concat(),
         }
     }
@@ -380,10 +383,15 @@ fn serve(connection: Connection, handler: &dyn Handler) {
             Reply::Drop => break,
         };
         let sent = write_response(&mut writer, &response).is_ok();
-        if let Some(request) = tracked {
-            handler.written(request, sent);
+        let incomplete = matches!(response.body, Body::Incomplete { .. });
+        if sent && matches!(response.body, Body::Incomplete { silent: true, .. }) {
+            // The client owns the idle deadline. Its close ends the wait.
+            let _ = reader.read(&mut [0]);
         }
-        if !sent || closes {
+        if let Some(request) = tracked {
+            handler.written(request, sent && !incomplete);
+        }
+        if !sent || closes || incomplete {
             break;
         }
     }
@@ -513,8 +521,10 @@ fn write_response(writer: &mut impl Write, response: &Response) -> io::Result<()
         return writer.flush();
     }
     match &response.body {
-        Body::Whole(bytes) => {
-            head.push_str(&format!("content-length: {}\r\n\r\n", bytes.len()));
+        Body::Whole(bytes) | Body::Incomplete { prefix: bytes, .. } => {
+            let length =
+                bytes.len() + usize::from(matches!(response.body, Body::Incomplete { .. }));
+            head.push_str(&format!("content-length: {length}\r\n\r\n"));
             let mut message = head.into_bytes();
             message.extend_from_slice(bytes);
             writer.write_all(&message)?;

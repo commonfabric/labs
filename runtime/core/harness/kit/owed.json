@@ -1,47 +1,5 @@
 [
   {
-    "id": "AGENT-17",
-    "package": "H.4",
-    "tests": [
-      "T-AGENT-16",
-      "T-AGENT-12"
-    ],
-    "rest": "A stream that holds an error, silence for longer than the bound, a short body, and a renewal that is refused or cannot be made. The tests of `harness-model` have each. The scripted gateway sends no such stream and has no sign-in service."
-  },
-  {
-    "id": "AGENT-19",
-    "package": "H.4",
-    "tests": [
-      "T-AGENT-18",
-      "T-AGENT-19"
-    ],
-    "rest": "The model service's own compaction: the scripted gateway has no reply for its request. The tests of `harness-loop` and `harness-model` have one."
-  },
-  {
-    "id": "AGENT-20",
-    "package": "H.4",
-    "tests": [
-      "T-HTEST-6"
-    ]
-  },
-  {
-    "id": "AGENT-22",
-    "package": "H.4",
-    "tests": [
-      "T-AGENT-3"
-    ],
-    "rest": "A credential bound to its origin, a redirect, an address that is not encrypted, and renewals that name another account. The tests of `harness-model` have each. The scripted gateway sends no redirect and has no sign-in service."
-  },
-  {
-    "id": "AGENT-23",
-    "package": "H.4",
-    "tests": [
-      "T-AGENT-20",
-      "T-HTEST-6"
-    ],
-    "rest": "T-HTEST-6, that each counter keeps the meaning its service documents, against recorded traffic."
-  },
-  {
     "id": "AGENT-45",
     "package": "H.15",
     "tests": [
@@ -81,29 +39,6 @@
       "T-RUN-13"
     ],
     "rest": "The owner and the retirement condition of each deviation, in the conformance statement. That a session keeps its mode is AGENT-33."
-  },
-  {
-    "id": "AH-INV-5",
-    "package": "H.4",
-    "tests": [
-      "T-AGENT-3"
-    ],
-    "rest": "As for AGENT-22."
-  },
-  {
-    "id": "AH-LIFE-7",
-    "package": "H.4",
-    "tests": [
-      "T-AGENT-18"
-    ],
-    "rest": "As for AGENT-19. The threshold is in `describe` for a profile and in the snapshot."
-  },
-  {
-    "id": "AH-USAGE-3",
-    "package": "H.4",
-    "tests": [
-      "T-HTEST-6"
-    ]
   },
   {
     "id": "TOOL-29",

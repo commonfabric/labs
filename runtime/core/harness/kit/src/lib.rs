@@ -19,6 +19,7 @@ pub mod pattern_index;
 pub mod run;
 pub mod scenario;
 pub mod schema;
+pub mod sign_in;
 pub mod sweep;
 pub mod temp;
 pub mod today;

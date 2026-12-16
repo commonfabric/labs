@@ -1,0 +1,224 @@
+{
+  "title": "The service compacts a full step and the next request carries its opaque item and the prompt once",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-19"
+    ],
+    "does": "Today's harness is given no threshold by its caller."
+  },
+  "checks": {
+    "clauses": [
+      "AH-LIFE-6",
+      "AH-LIFE-7"
+    ],
+    "requirements": [
+      "AGENT-19"
+    ],
+    "tests": [
+      "T-AGENT-18",
+      "T-AGENT-19"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "instructions": "Count the loaves.",
+      "loop_tools": [
+        "report_progress"
+      ],
+      "context_replacement": {
+        "when": "at-share",
+        "share": 0.5
+      }
+    }
+  },
+  "fixtures": {
+    "gateways": {
+      "kit": {
+        "models": {
+          "gpt-kit": {
+            "context_tokens": 10000,
+            "compaction": true
+          }
+        }
+      }
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "report_progress",
+                "input": {
+                  "message": "Counting."
+                }
+              }
+            ],
+            "usage": {
+              "input_tokens": 5100,
+              "output_tokens": 12
+            }
+          }
+        }
+      },
+      {
+        "respond": {
+          "compaction": {
+            "object": "response.compaction",
+            "output": [
+              {
+                "type": "compaction",
+                "id": "cmp_1",
+                "encrypted_content": "kit-window"
+              },
+              {
+                "type": "message",
+                "role": "user",
+                "content": [
+                  {
+                    "type": "input_text",
+                    "text": "How many?"
+                  }
+                ]
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Three."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "direct-command",
+            "text": "How many?",
+            "evidence": {
+              "kit": {
+                "subject": "did:key:z6MkKitOwner"
+              }
+            }
+          },
+          {
+            "role": "quote",
+            "text": "Three rye loaves."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "requests": {
+        "count": 3
+      }
+    },
+    {
+      "request": {
+        "number": 2,
+        "tools": {
+          "exactly": []
+        },
+        "holds": [
+          {
+            "call": {
+              "tool": "report_progress"
+            }
+          },
+          {
+            "output": {
+              "tool": "report_progress"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "request": {
+        "number": 3,
+        "body": [
+          {
+            "pointer": "/instructions",
+            "equals": "Count the loaves."
+          },
+          {
+            "pointer": "/input/1",
+            "equals": {
+              "type": "compaction",
+              "id": "cmp_1",
+              "encrypted_content": "kit-window"
+            }
+          },
+          {
+            "pointer": "/input/3",
+            "present": false
+          }
+        ],
+        "holds": [
+          {
+            "message": {
+              "contains": [
+                "quoted",
+                "Three rye loaves."
+              ]
+            }
+          },
+          {
+            "message": {
+              "equals": "How many?"
+            }
+          }
+        ],
+        "lacks": [
+          {
+            "call": {
+              "tool": "report_progress"
+            }
+          },
+          {
+            "output": {
+              "tool": "report_progress"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "context-replaced",
+            "where": [
+              {
+                "pointer": "/body/method",
+                "equals": "service"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "Three."
+        }
+      }
+    }
+  ]
+}
