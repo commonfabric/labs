@@ -1,11 +1,14 @@
 import { expect } from "@std/expect";
 import { parse as parseJsonc } from "@std/jsonc";
-import { dirname, fromFileUrl } from "@std/path";
+import { dirname, fromFileUrl, relative } from "@std/path";
 import { namedBenchmarkFiles } from "../check-bench-workflow.ts";
 import { CAUSE_ASSIGNMENT_PARTS } from "../check-cause-assignments.ts";
 import { GOVERNED_SOURCE } from "../check-cfc-correspondence.ts";
-import { collectGuestBundles } from "../iframe-guest-bundles.ts";
-import { matchesPatternFilter } from "../pattern-files.ts";
+import { collectBundles } from "../check-iframe-bundles.ts";
+import {
+  matchesPatternFilter,
+  normalizePatternPath,
+} from "../pattern-files.ts";
 import { repositoryFiles } from "../repository-files.ts";
 import {
   parseVintagePath,
@@ -183,6 +186,10 @@ describe("the repository's gate suites", () => {
       .toEqual(["check-commonfabric-types", "check-iframe-bundles"]);
     expect(reached("base/iframe-sandbox/deno.jsonc"))
       .toEqual(["check-iframe-bundles"]);
+    expect(reached("base/pattern-language/deno.jsonc"))
+      .toContain("check-iframe-bundles");
+    expect(reached("base/pattern-language/guest/connect.ts"))
+      .toContain("check-iframe-bundles");
     // The compiler a pattern's numbering is built by reaches the gate
     // comparing it with the base revision's, and the patterns it builds do
     // not: an edited pattern is never compared.
@@ -270,12 +277,14 @@ describe("the repository's gate suites", () => {
     expect(over).toEqual([]);
   });
 
-  it("is reached by every iframe pattern holding a guest bundle", async () => {
+  it("is reached by every pattern holding a guest bundle", async () => {
     // The list in the declaration is a second copy of what the tree holds,
     // so a bundle added in a directory it does not name fails here rather
     // than leaving that pattern's modules to reach the gate by nothing.
-    const holding = (await collectGuestBundles(`${root}/patterns`))
-      .map(({ bundle }) => `${dirname(bundle).slice(root.length + 1)}/`);
+    const holding = (await collectBundles(`${root}/patterns`))
+      .map(({ bundle }) =>
+        `${normalizePatternPath(relative(root, dirname(bundle)))}/`
+      );
     expect(holding.toSorted()).toEqual(IFRAME_BUNDLE_PATTERNS.toSorted());
   });
 

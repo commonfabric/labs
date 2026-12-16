@@ -324,6 +324,8 @@ pub(crate) mod files;
 #[path = "../follow/mod.rs"]
 pub(crate) mod follow;
 mod layout;
+#[path = "../files/access.rs"]
+mod plan_files;
 pub use catalog::Follow;
 pub use layout::sharded_path;
 mod engine;

@@ -51,7 +51,10 @@ async function exercise(
     const path = new URL(request.url).pathname;
     if (path === "/") {
       return new Response('<!doctype html><link rel="icon" href="data:,">', {
-        headers: { "Content-Type": "text/html" },
+        headers: {
+          "Content-Type": "text/html",
+          "Content-Security-Policy": "frame-src 'none'",
+        },
       });
     }
     if (path === "/host.js" || path === "/component.js") {
@@ -104,14 +107,19 @@ async function setup(options: {
   );
   const [html, script, image] = options.files;
   const calls: number[] = [];
+  const presenceLabels: number[] = [];
   let pointer: unknown;
   const viewer = "did:example:viewer";
   let label = 1;
-  async function add(grants: GuestGrant[] = [], corrupt?: string) {
+  async function add(
+    grants: GuestGrant[] = [],
+    corrupt?: string,
+    parent: HTMLElement = document.body,
+  ) {
     const element = document.createElement("cf-iframe") as Parameters<
       typeof mount
     >[0];
-    document.body.append(element);
+    parent.append(element);
     const check = (file: Guest.GuestFile) =>
       file.specifier === corrupt ? { ...file, hash: "0".repeat(64) } : file;
     const frame = await mount<number>(element, {
@@ -184,6 +192,7 @@ async function setup(options: {
       },
       presenceSize: () => 8,
       present(_name, change, seen) {
+        presenceLabels.push(seen);
         if (seen & 2) return;
         pointer = "value" in change ? change.value : undefined;
         frame.refresh();
@@ -191,9 +200,17 @@ async function setup(options: {
     });
     return { element, frame };
   }
+  const blocked: string[] = [];
+  document.addEventListener("securitypolicyviolation", (event) => {
+    if (event.effectiveDirective === "frame-src") {
+      blocked.push(event.blockedURI);
+    }
+  });
   const state = {
+    blocked,
     add,
     calls,
+    presenceLabels,
     setLabel(value: number) {
       label = value;
     },
@@ -260,7 +277,7 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
         status: 0,
         title: "",
       });
-      expect(result.violations.sort()).toEqual([
+      expect(result!.violations.sort()).toEqual([
         "connect-src",
         "connect-src",
         "connect-src",
@@ -299,6 +316,77 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
         ["art/pic.svg", "guest.js", "index.html"].map((name) => prefix + name),
       );
     }));
+  it("blocks guest navigation to the shell and to another origin", () =>
+    exercise(async (page, requests) => {
+      const shell = new URL(page.url()).origin;
+      const expected: string[] = [];
+      await serve((request) => {
+        requests.push(request.url);
+        return new Response(null, { status: 404 });
+      }, async (other) => {
+        for (const origin of [shell, other]) {
+          for (const kind of ["location", "refresh", "anchor"] as const) {
+            const guest = await open(page);
+            expect(await guest.evaluate(() => location.href)).toBe(
+              "about:srcdoc",
+            );
+            const url = origin + "/blocked/" + kind;
+            // Chrome redacts the path of a cross-origin violation.
+            expected.push(origin === shell ? url : origin);
+            await Promise.all([
+              page.waitForEvent("framenavigated", (frame) => frame === guest),
+              guest.evaluate((attempt) => self.fixture.isolation(attempt), {
+                kind,
+                url,
+              }),
+            ]);
+            await page.evaluate(() =>
+              self.state.frames.at(-1)!.frame.unmount()
+            );
+          }
+        }
+      });
+      expect(requests.sort()).toEqual(
+        ["art/pic.svg", "guest.js", "index.html"].map((name) => prefix + name),
+      );
+      expect(await page.evaluate(() => self.state.blocked)).toEqual(expected);
+    }));
+
+  it("ignores extra window messages and keeps the original port", () =>
+    exercise(async (page) => {
+      const errors: string[] = [];
+      page.on("pageerror", (error) => errors.push(error.message));
+      const guest = await open(page);
+      await guest.evaluate(() => {
+        // A reply on the spare port follows any SDK handshake on that port.
+        self.addEventListener("message", (event) => {
+          const [port] = event.ports;
+          if (port) port.onmessage = () => port.postMessage("received");
+        });
+      });
+      const reply = await page.evaluate(async () => {
+        const target = self.state.frames[0].element.shadowRoot!
+          .querySelector("iframe")!.contentWindow!;
+        const { port1, port2 } = new MessageChannel();
+        const first = new Promise<unknown>((resolve) => {
+          port1.onmessage = ({ data }) => resolve(data);
+        });
+        target.postMessage({ kind: "guest-port" }, "*");
+        target.postMessage({ kind: "guest-port" }, "*", [port2]);
+        port1.postMessage("marker");
+        const reply = await first;
+        port1.close();
+        return reply;
+      });
+      expect(reply).toBe("received");
+      expect(
+        await guest.evaluate(async () =>
+          (await self.fixture.ready).verbs.save("a")
+        ),
+      ).toEqual({ kind: "committed" });
+      expect(errors).toEqual([]);
+    }));
+
   it("windows rows, joins labels and resets handles on remount", () =>
     exercise(async (page, requests) => {
       const one = await open(page);
@@ -348,10 +436,17 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
       await page.evaluate(() => self.state.setLabel(2));
       const two = await open(page);
       expect(
-        await two.evaluate(async () =>
-          (await self.fixture.ready).verbs.save("a")
-        ),
+        await two.evaluate(async () => {
+          const guest = await self.fixture.ready;
+          guest.presence.pointer.set(29);
+          // The verb reply follows the presence request on the same port.
+          return await guest.verbs.save("a");
+        }),
       ).toMatchObject({ kind: "refused", class: "policy" });
+      expect(await page.evaluate(() => self.state.presenceLabels)).toEqual([
+        1,
+        2,
+      ]);
       const detached = page.waitForEvent(
         "framedetached",
         (frame) => frame === one,
@@ -387,11 +482,13 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
           guest.self.id,
           guest.rowId(guest.inputs.items![1]),
           (await guest.verbs.save("a")).kind,
+          guest.presence.pointer.entries.map((entry) => entry.value),
         ];
       });
       expect(next[0]).not.toBe(initial.id);
       expect(next[1]).not.toBe(initial.row);
       expect(next[2]).toBe("committed");
+      expect(next[3]).toEqual([17]);
       expect(requests.length).toBe(3);
     }));
 
@@ -445,6 +542,11 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
             failures.push((error as Error).message);
           }
         }
+        const dialog = document.createElement("dialog");
+        const content = document.createElement("section");
+        dialog.append(content);
+        document.body.append(dialog);
+        await reject(add([], undefined, content));
         for (const path of ["index.html", "guest.js", "art/pic.svg"]) {
           await reject(add([], path));
         }
@@ -471,6 +573,7 @@ describe("T-CLIENT-16", { ignore: unitOnly }, () => {
         return failures;
       });
       expect(errors).toEqual([
+        "Cannot mount a guest inside a `dialog`",
         ...Array(3).fill("Guest file does not match the plan"),
         ...Array(5).fill("Unknown guest grant"),
         "Guest frame limit reached",

@@ -13,8 +13,10 @@ type Contract = {
 };
 
 const messages: unknown[] = [];
-self.addEventListener("message", (event) => {
+self.addEventListener("message", function observe(event) {
   if (event.source === parent && event.data?.kind === "guest-port") {
+    if (event.ports.length !== 1) return;
+    self.removeEventListener("message", observe);
     event.ports[0].addEventListener(
       "message",
       ({ data }) => messages.push(data),
@@ -23,7 +25,28 @@ self.addEventListener("message", (event) => {
 });
 
 /** Exercises the browser's restrictions from the hash-admitted script. */
-async function isolation() {
+async function isolation(navigation?: {
+  kind: "location" | "refresh" | "anchor";
+  url: string;
+}) {
+  // Each navigation replaces this document, even on a policy refusal.
+  if (navigation) {
+    const { kind, url } = navigation;
+    if (kind === "location") {
+      location.href = url;
+    } else if (kind === "refresh") {
+      const meta = document.createElement("meta");
+      meta.httpEquiv = "refresh";
+      meta.content = "0;url=" + url;
+      document.head.append(meta);
+    } else {
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.click();
+    }
+    return;
+  }
+
   function denied(read: () => unknown) {
     try {
       read();

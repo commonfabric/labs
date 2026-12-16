@@ -22,7 +22,7 @@
  */
 
 import { walk } from "@std/fs/walk";
-import { basename, dirname, join, resolve } from "@std/path";
+import { basename, dirname, join, relative, resolve } from "@std/path";
 
 import {
   bundleIframeGuest,
@@ -31,6 +31,7 @@ import {
 } from "./iframe-guest-bundles.ts";
 import {
   isIframeGuestBundle,
+  normalizePatternPath,
   PATTERNS_DIR,
   REPO_ROOT,
 } from "./pattern-files.ts";
@@ -54,14 +55,14 @@ export interface BundleReport {
   problems: Problem[];
 }
 
-/** Compiled guests can live under any pattern name. */
-async function collectBundles(dir: string) {
+/** Finds guest bundles under any pattern name, excluding baselines. */
+export async function collectBundles(dir: string) {
   const bundles: GuestBundle[] = [];
   for await (
     const entry of walk(dir, {
       includeDirs: false,
-      match: [/(^|\/)guest\.js$/],
-      skip: [/(^|\/)baselines(\/|$)/],
+      match: [/(^|[\\/])guest\.js$/],
+      skip: [/(^|[\\/])baselines([\\/]|$)/],
     })
   ) {
     if (!entry.isFile || entry.name !== "guest.js") continue;
@@ -85,13 +86,17 @@ async function collectBundles(dir: string) {
  * Checks the sources that actually contributed code. Type imports and
  * unused value imports can both disappear from the emitted guest.
  */
-async function usesGuestModule(source: string): Promise<boolean> {
+async function usesGuestModule(
+  source: string,
+  frozen: boolean,
+): Promise<boolean> {
   const cwd = dirname(source);
   const result = await new Deno.Command(Deno.execPath(), {
     cwd,
+    stdin: "null",
     args: [
       ...GUEST_BUNDLE_ARGS,
-      "--frozen",
+      ...(frozen ? ["--frozen"] : []),
       "--sourcemap=inline",
       basename(source),
     ],
@@ -137,12 +142,15 @@ export async function runBundleCheck(
     }
     let built: Uint8Array;
     try {
-      built = await bundleIframeGuest(source, { frozen: !write });
+      const frozen = !write;
+      built = await bundleIframeGuest(source, { frozen });
       // External trees can still hold Cell iframe patterns. All guests in
       // this repository's compiled tree use the row bridge, whatever the name.
+      const path = normalizePatternPath(relative(REPO_ROOT, bundle));
       if (
-        (resolve(bundle).startsWith(join(REPO_ROOT, PATTERNS_DIR) + "/") ||
-          !isIframeGuestBundle(bundle, dir)) && !await usesGuestModule(source)
+        (path.startsWith(`${PATTERNS_DIR}/`) ||
+          !isIframeGuestBundle(bundle, dir)) &&
+        !await usesGuestModule(source, frozen)
       ) {
         problems.push({
           bundle,

@@ -59,6 +59,12 @@ export function createGuestMount(
     signal?: AbortSignal,
   ) {
     signal?.throwIfAborted();
+    function checkPlacement() {
+      if (element.closest("dialog") !== null) {
+        throw new Error("Cannot mount a guest inside a `dialog`");
+      }
+    }
+    checkPlacement();
     const doc = element.ownerDocument;
     const count = mounted.get(doc) ?? 0;
     if (count >= MAX_GUEST_FRAMES) throw new Error("Guest frame limit reached");
@@ -84,6 +90,7 @@ export function createGuestMount(
     try {
       const files = await load(node);
       signal?.throwIfAborted();
+      checkPlacement();
       const channel = bridge = createGuestBridge(host, files.assets);
       const frame = doc.createElement("iframe");
       frame.setAttribute("sandbox", files.sandbox);
