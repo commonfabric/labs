@@ -356,10 +356,11 @@ holds no name of either.
 - **TOOL-42.** The endpoint's descriptors are read once, when the session
   is accepted (TOOL-4). A descriptor that does not match the schema of
   descriptors refuses the session.
-- **TOOL-43.** A handle in a reference position is sent to an endpoint as
-  the referent's address only if the endpoint's entry admits the
-  referent's space and the referent matches the type the position
-  declares. Otherwise the call is refused before it is sent (AH-TOOL-8).
+- **TOOL-43.** A handle in a reference position is sent to an endpoint as the
+  referent's address only if the endpoint's entry admits the referent's space
+  and the referent matches the type the position declares. Otherwise the call is
+  refused before it is sent (AH-TOOL-8). A referent whose space is not known is
+  admitted by no entry.
 - **TOOL-44.** An endpoint whose kind is mediator returns a label with
   every outcome. The endpoint's kind is the configuration's, whatever the
   endpoint says of itself (TOOL-8).

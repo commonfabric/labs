@@ -192,11 +192,12 @@ kit is the set of tests that can.
   a real `runsc` and runs where one is installed. The third checks each
   gateway adapter against recorded traffic of its model service. No tier
   calls a model.
-- **HTEST-15.** For every scenario of the first tier, the kit kills the
-  harness at each stored event's boundary in turn, restarts it, and lets
-  the run resume. The final rows, the effects each tool had, and the
-  export are those of the run that was not interrupted, apart from the
-  outcomes AGENT-47 marks as interrupted.
+- **HTEST-15.** For every scenario of the first tier, the kit kills the harness
+  at each stored event's boundary in turn, restarts it, and lets the run resume.
+  The final rows, the effects each tool had, and the export are those of the run
+  that was not interrupted, apart from the outcomes AGENT-47 marks as
+  interrupted. Where a prompt part arrives during a model request, the request
+  that first shows it may differ.
 - **HTEST-16.** An expectation about a request is stated over the request
   as the model service's format defines it, with identifiers and times
   left out. A scenario that states a behavior today's harness also has is
