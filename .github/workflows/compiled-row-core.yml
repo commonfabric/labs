@@ -23,6 +23,9 @@ on:
       - "runtime/html/**"
       - "runtime/navigation/**"
       - "runtime/pattern-index/**"
+      - "tasks/check-iframe-bundles.ts"
+      - "tasks/iframe-guest-bundles.ts"
+      - "tasks/pattern-files.ts"
       - "tasks/check-row-patterns.ts"
       - "tasks/test-topology/compiled-row.ts"
       - ".github/row-binaryen/**"
@@ -79,6 +82,7 @@ jobs:
           if git diff --quiet HEAD^1 HEAD -- bin/cf runtime/core runtime/row-client \
             patterns runtime/transition runtime/state-inspector runtime/fuse \
             runtime/runner/bench/server-controls \
+            tasks/check-iframe-bundles.ts tasks/iframe-guest-bundles.ts tasks/pattern-files.ts \
             tasks/check-row-patterns.ts tasks/test-topology/compiled-row.ts .github/row-binaryen \
             base/api/cfc-authoring.ts runtime/html/src/jsx.d.ts 'runtime/ui/src/v2/row-components*.ts' \
             base/pattern-language base/pattern-compiler docs/specs/compiled-row-runtime \
@@ -184,13 +188,15 @@ jobs:
       - *checkout
       - *core-changes
 
-      - name: 🔧 Set up Deno
+      - &browser-deno
+        name: 🔧 Set up Deno
         if: &browser steps.changes.outputs.skip_browser != 'true'
         uses: ./.github/actions/deno-setup
         with:
           cache: "false"
 
-      - name: 🔧 Install the workspace toolchain and browser build tools
+      - &browser-toolchain
+        name: 🔧 Install the workspace toolchain and browser build tools
         if: *browser
         working-directory: runtime/core
         run: |
@@ -198,7 +204,8 @@ jobs:
           npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
           echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
 
-      - name: 🔧 Verify Playwright and its stable Chrome channel
+      - &browser-chrome
+        name: 🔧 Verify Playwright and its stable Chrome channel
         if: *browser
         working-directory: runtime/row-client
         run: |
@@ -208,18 +215,21 @@ jobs:
           fi
           test -x /opt/google/chrome/chrome
 
-      - name: 🏗️ Build the signed server, CLI and compiler
+      - &browser-build
+        name: 🏗️ Build the signed server, CLI and compiler
         if: *browser
         working-directory: runtime/core
         run: cargo build --locked --bin commonfabric-row-server --bin cf --bin commonfabric-compiler
 
-      - name: 🏗️ Build the browser assets
+      - &browser-assets
+        name: 🏗️ Build the browser assets
         if: *browser
         run: deno task row-assets
 
       - name: 🔎 Check and execute compiled row patterns
         if: *browser
         run: |
+          deno task check-iframe-bundles
           deno task check-row-patterns
           runtime/core/target/debug/cf test patterns/ --seed "$(deno task -q test-seed)"
 
@@ -248,38 +258,11 @@ jobs:
       - *checkout
       - *core-changes
 
-      - name: 🔧 Set up Deno
-        if: *browser
-        uses: ./.github/actions/deno-setup
-        with:
-          cache: "false"
-
-      - name: 🔧 Install the workspace toolchain and browser build tools
-        if: *browser
-        working-directory: runtime/core
-        run: |
-          rustup show
-          npm ci --ignore-scripts --prefix "$GITHUB_WORKSPACE/.github/row-binaryen"
-          echo "$GITHUB_WORKSPACE/.github/row-binaryen/node_modules/.bin" >> "$GITHUB_PATH"
-
-      - name: 🔧 Verify Playwright and its stable Chrome channel
-        if: *browser
-        working-directory: runtime/row-client
-        run: |
-          deno run -A --frozen playwright-core --version
-          if ! test -x /opt/google/chrome/chrome; then
-            deno run -A --frozen playwright-core install --with-deps chrome
-          fi
-          test -x /opt/google/chrome/chrome
-
-      - name: 🏗️ Build the signed server, CLI and compiler
-        if: *browser
-        working-directory: runtime/core
-        run: cargo build --locked --bin commonfabric-row-server --bin cf --bin commonfabric-compiler
-
-      - name: 🏗️ Build the browser assets
-        if: *browser
-        run: deno task row-assets
+      - *browser-deno
+      - *browser-toolchain
+      - *browser-chrome
+      - *browser-build
+      - *browser-assets
 
       - name: 🧪 Run transition, scale, inspector, mount, vector and compiler tests
         if: *browser

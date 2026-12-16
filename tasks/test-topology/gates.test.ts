@@ -2,16 +2,9 @@ import { expect } from "@std/expect";
 import { parse as parseJsonc } from "@std/jsonc";
 import { dirname, fromFileUrl } from "@std/path";
 import { namedBenchmarkFiles } from "../check-bench-workflow.ts";
-import { CAUSE_ASSIGNMENT_PARTS } from "../check-cause-assignments.ts";
 import { GOVERNED_SOURCE } from "../check-cfc-correspondence.ts";
 import { collectGuestBundles } from "../iframe-guest-bundles.ts";
-import { matchesPatternFilter } from "../pattern-files.ts";
 import { repositoryFiles } from "../repository-files.ts";
-import {
-  parseVintagePath,
-  vintageRecordName,
-  VINTAGES_DIR,
-} from "../pattern-vintage-layout.ts";
 import {
   type Gate,
   HISTORY_GATES,
@@ -24,12 +17,6 @@ import { entryNames, type Suite } from "@commonfabric/ci/suite";
 import { describe, it } from "@commonfabric/test-support/test";
 
 const gates: readonly Gate[] = [...WORKING_TREE_GATES, ...HISTORY_GATES];
-
-/** The gates that each compare one part of the patterns' cell numbering. */
-const CAUSE_ASSIGNMENT_GATES = Array.from(
-  { length: CAUSE_ASSIGNMENT_PARTS },
-  (_, at) => `check-cause-assignments ${at + 1} of ${CAUSE_ASSIGNMENT_PARTS}`,
-);
 
 /**
  * The most of the tree one gate may be reached by, as a divisor. A gate
@@ -45,30 +32,6 @@ const root = dirname(dirname(dirname(fromFileUrl(import.meta.url))));
 const suites = await loadGateSuites(root);
 const byId = (id: string): Suite => suites.find((s) => s.id === id)!;
 const context = { root: "/repo", outputDir: "/out", spoolDir: "/spool" };
-
-/**
- * Every record name the vintage gate writes for the tree's own fixtures.
- *
- * The fixture set is read from git rather than from the walk the gate
- * replays with, so what the topology claims is compared against the tree
- * rather than against a second copy of that walk. What each fixture is
- * called comes from the layout module, which is where the gate takes it
- * from as well, so the two cannot disagree about the name; the record
- * name's own spelling is held by `tasks/pattern-vintage-run.test.ts`.
- */
-function vintageFixtures(): Map<string, string> {
-  const listed = new Deno.Command("git", {
-    args: ["-C", root, "ls-files", "-z", VINTAGES_DIR],
-  }).outputSync();
-  const fixtures = new Map<string, string>();
-  for (const file of new TextDecoder().decode(listed.stdout).split("\0")) {
-    const fixture = parseVintagePath(file);
-    if (fixture !== undefined) {
-      fixtures.set(vintageRecordName(fixture), fixture.path);
-    }
-  }
-  return fixtures;
-}
 
 describe("the repository's gate suites", () => {
   it("gives the base revision to the gates whose suite asks for history", async () => {
@@ -91,8 +54,6 @@ describe("the repository's gate suites", () => {
       }
     }
     expect(reading.toSorted()).toEqual([
-      "check-baselines-append-only",
-      ...CAUSE_ASSIGNMENT_GATES,
       "check-test-aliases",
     ]);
     expect(declared.toSorted()).toEqual(reading.toSorted());
@@ -145,22 +106,17 @@ describe("the repository's gate suites", () => {
     expect(reached(".github/workflows/deno.yml")).toEqual([
       "check-action-pins",
     ]);
-    // The baselines and the patterns beside them reach one gate each,
-    // rather than both reaching both.
-    expect(reached("patterns-legacy/baselines/system/home/home.tsx/a.json"))
-      .toEqual(["check-baselines-append-only"]);
-    expect(reached("patterns/system/home/home.tsx")).toEqual([
-      "check-pattern-tiers",
-    ]);
     // A `**` segment stands for any run of directories, so every
     // package's integration tree reaches the gate reading them.
     expect(reached("runtime/runner/integration/example.ts")).toEqual([
       "check-no-waitfor",
     ]);
-    expect(reached("base/static/assets/types/dom.d.ts")).toEqual([
-      "check-cfc-types",
-      "check-commonfabric-types",
-      "check-withheld-globals",
+    expect(reached("base/static/assets/types/dom.d.ts")).toEqual([]);
+    expect(reached("runtime/core/cf/src/main.rs")).toEqual([
+      "check-command-docs",
+      "check-completion-slots",
+      "check-host-boundary",
+      "check-ruling-markers",
     ]);
     // The historical tree is taken back out of the two gates reading
     // `docs/`, since neither compiles nor reads a document in it.
@@ -180,20 +136,9 @@ describe("the repository's gate suites", () => {
     // The data model's codec is inlined into every guest bundle, and a
     // guest's own modules into its bundle.
     expect(reached("base/data-model/src/codec-json/JsonCodecEngine.ts"))
-      .toEqual(["check-commonfabric-types", "check-iframe-bundles"]);
+      .toEqual(["check-iframe-bundles"]);
     expect(reached("base/iframe-sandbox/deno.jsonc"))
       .toEqual(["check-iframe-bundles"]);
-    // The compiler a pattern's numbering is built by reaches the gate
-    // comparing it with the base revision's, and the patterns it builds do
-    // not: an edited pattern is never compared.
-    expect(
-      reached("base/ts-transformers/src/transformers/opaque-roots.ts"),
-    ).toEqual(CAUSE_ASSIGNMENT_GATES);
-    expect(reached("runtime/runner/src/builder/pattern.ts")).toEqual(
-      CAUSE_ASSIGNMENT_GATES,
-    );
-    expect(reached("runtime/runner/src/builtins/sqlite/query-node.ts"))
-      .toEqual(CAUSE_ASSIGNMENT_GATES);
     // Every file the CFC rule governs reaches the gate scanning it, by
     // name within its directory, and a file beside them named otherwise
     // does not.
@@ -292,7 +237,6 @@ describe("the repository's gate suites", () => {
       "check-conflict-markers",
       "check-control-characters",
       "check-dependency-direction",
-      "check-local-program",
       "check-package-cycles",
       "check-skill-facts",
       "check-test-shuffle",
@@ -411,35 +355,11 @@ describe("the repository's gate suites", () => {
   });
 
   it("names no base to a gate where the lane names none", async () => {
-    for (const unit of ["check-baselines-append-only", "check-test-aliases"]) {
-      const [invocation] = await byId("repo-history-gates").command(
-        [{ unit, skip: [] }],
-        context,
-      );
-      expect(invocation!.command.at(-1)).toBe(unit);
-    }
-
-    const [part] = await byId("repo-history-gates").command(
-      [{
-        unit: `check-cause-assignments 1 of ${CAUSE_ASSIGNMENT_PARTS}`,
-        skip: [],
-      }],
+    const [invocation] = await byId("repo-history-gates").command(
+      [{ unit: "check-test-aliases", skip: [] }],
       context,
     );
-    expect(part!.command.slice(-4)).toEqual([
-      "task",
-      "check-cause-assignments",
-      "--part",
-      `1/${CAUSE_ASSIGNMENT_PARTS}`,
-    ]);
-  });
-
-  it("runs a gate that belongs to a package in that package", async () => {
-    const [invocation] = await byId("repo-gates").command(
-      [{ unit: "check-cfc-types", skip: [] }],
-      context,
-    );
-    expect(invocation!.cwd).toBe("/repo/base/static");
+    expect(invocation!.command.at(-1)).toBe("check-test-aliases");
   });
 
   it("locates a gate by the name its record carries", () => {
@@ -495,185 +415,6 @@ describe("the repository's gate suites", () => {
     expect(typecheck.unitsForChange!(new Set(["README.md"]))).toEqual([]);
   });
 
-  it("returns a pattern's source as what its compatibility unit runs", () => {
-    const compat = byId("pattern-compat");
-    expect(compat.sourcesOf?.("system/fabrichat/room.tsx")).toEqual([
-      "patterns/system/fabrichat/room.tsx",
-    ]);
-    expect(compat.sourcesOf?.("no/such-pattern.tsx")).toEqual([]);
-  });
-
-  it("selects recorded contracts when a baseline or accepted break changes", () => {
-    const compat = byId("pattern-compat");
-    const reached = (at: string) => compat.unitsForChange!(new Set([at]));
-    expect(
-      reached("patterns/baselines/system/fabrichat/room.tsx/x.json"),
-    ).toEqual(["system/fabrichat/room.tsx"]);
-    // The accepted breaks reach every pattern, since removing an entry
-    // changes the verdict of a pattern the list no longer names.
-    expect(reached("tasks/pattern-compat-accepted-breaks.ts")).toEqual(
-      [...compat.units].sort(),
-    );
-    // A runtime module every pattern builds on is left to a lane's choice
-    // rather than making every pattern mandatory, and a path the gate
-    // never reads reaches nothing.
-    expect(reached("runtime/runner/src/cell.ts")).toEqual([]);
-    expect(reached("README.md")).toEqual([]);
-  });
-
-  it("restricts a pattern gate to the patterns it was given", async () => {
-    // One `--only` per pattern: the flag takes a single value, so a run
-    // handed a list after one flag would be rejected by the task for the
-    // second value it found.
-    {
-      const id = "pattern-compat";
-      const suite = byId(id);
-      const [invocation] = await suite.command(
-        suite.units.slice(0, 2).map((unit) => ({ unit, skip: [] })),
-        context,
-      );
-      const command = invocation!.command;
-      expect(command.filter((word) => word === "--only")).toHaveLength(2);
-      for (const [index, word] of command.entries()) {
-        if (word !== "--only") continue;
-        expect(command[index + 1]).not.toBe("--only");
-      }
-    }
-  });
-
-  it("asks a pattern gate for everything without a filter", async () => {
-    // A run given every unit is the task's own unfiltered run, so what a
-    // person types and what a lane given everything runs are one command.
-    {
-      const id = "pattern-compat";
-      const suite = byId(id);
-      const [invocation] = await suite.command(
-        suite.units.map((unit) => ({ unit, skip: [] })),
-        context,
-      );
-      expect(invocation!.command).not.toContain("--only");
-    }
-  });
-
-  it("records a pattern gate's invocation under the suite's name", async () => {
-    // The lane turns the command's exit status into a record under the
-    // identity the invocation names, so the command itself is the task
-    // alone, with nothing wrapped around it.
-    const kinds = {
-      "pattern-compat": "gate",
-      "pattern-vintage": "gate",
-    };
-    for (const [id, kind] of Object.entries(kinds)) {
-      const suite = byId(id);
-      const [invocation] = await suite.command(
-        [{ unit: suite.units[0]!, skip: [] }],
-        context,
-      );
-      expect(invocation!.exitStatus).toEqual({ k: kind, s: "repo", n: id });
-      expect(invocation!.command.slice(1, 3)).toEqual(["task", id]);
-      expect(invocation!.command).not.toContain("run-recorded");
-    }
-  });
-
-  it("holds a pattern gate's own record to the suite", () => {
-    // The lane records the whole invocation under the suite's name,
-    // and that duration is the run's rather than any one pattern's.
-    expect(
-      byId("pattern-compat").locate({
-        test: { k: "gate", s: "repo", n: "pattern-compat" },
-      }),
-    ).toEqual({ level: "suite" });
-  });
-
-  it("hands each compatibility unit an `--only` selecting that unit alone", async () => {
-    // The same reasoning as the type check's, over the paths the
-    // compatibility gate's units stand for, which are not all files: a
-    // pattern whose file is gone is a unit too.
-    const suite = byId("pattern-compat");
-    const terms = await Promise.all(suite.units.map(async (unit) => {
-      const [invocation] = await suite.command([{ unit, skip: [] }], context);
-      const command = invocation!.command;
-      return command[command.indexOf("--only") + 1]!;
-    }));
-    const widened = terms.filter((term) =>
-      terms.filter((item) => matchesPatternFilter(item, term)).length !== 1
-    );
-    expect(widened).toEqual([]);
-  });
-
-  it("gives every fixture the tree holds a unit of its own", () => {
-    // The gate writes one record per fixture under the committed vintage
-    // tree, named for the fixture's test key, tier and capture stamp. The
-    // fixture set is read from git rather than from the enumerator the
-    // gate replays with, so this compares the claim against the tree
-    // rather than against the same walk twice.
-    const vintage = byId("pattern-vintage");
-    const fixtures = vintageFixtures();
-    expect(fixtures.size).toBeGreaterThan(0);
-    for (const [name, unit] of fixtures) {
-      expect(
-        vintage.locate({ test: { k: "gate", s: "repo", n: name } }),
-      ).toEqual({ level: "unit", unit });
-    }
-    expect(vintage.units.toSorted()).toEqual([...fixtures.values()].toSorted());
-  });
-
-  it("gives the replay's own record to the suite rather than a unit", () => {
-    // The task's own record measures the whole replay. Counting it in a unit as
-    // well as the fixtures would count that work twice.
-    expect(
-      byId("pattern-vintage").locate({
-        test: { k: "gate", s: "repo", n: "pattern-vintage" },
-      }),
-    ).toEqual({ level: "suite" });
-  });
-
-  it("disowns a vintage record no fixture in the tree carries", () => {
-    // These name fixtures no tree holds: the gate's own tests build them
-    // in a temporary directory, and the record store carries executions
-    // under them. An identity a suite claims is one a published manifest
-    // carries and the publisher scores on every run, and `departed` in
-    // `base/ci/src/test-selection/build.ts` drops an identity from the
-    // aggregate only while no suite claims it.
-    const vintage = byId("pattern-vintage");
-    const stamp = "2026-07-29T12-00-00.000Z";
-    for (const key of ["subject", "nested", "undeclared", "crossspace"]) {
-      expect(
-        vintage.locate({
-          test: {
-            k: "gate",
-            s: "repo",
-            n: `pattern-vintage vintage-gate-${key}.test.tsx pinned ${stamp}`,
-          },
-        }),
-      ).toBeUndefined();
-    }
-  });
-
-  it("replays the fixtures a lane chose, and no others", async () => {
-    // Each fixture's replay is independent of the others, so `--only` can
-    // restrict the run to the fixtures a lane chose.
-    const vintage = byId("pattern-vintage");
-    const [some] = await vintage.command(
-      [{ unit: vintage.units[0]!, skip: [] }],
-      context,
-    );
-    expect(some!.command.slice(-2)).toEqual(["--only", vintage.units[0]!]);
-    expect(await vintage.command([], context)).toEqual([]);
-  });
-
-  it("passes no filter where a lane asked for every fixture", async () => {
-    // The task makes the checks that need every fixture replayed only when it
-    // runs with no filter.
-    const vintage = byId("pattern-vintage");
-    const [all] = await vintage.command(
-      vintage.units.map((unit) => ({ unit, skip: [] })),
-      context,
-    );
-    expect(all!.command).not.toContain("--only");
-    expect(all!.command.at(-1)).toBe("pattern-vintage");
-  });
-
   it("declines a type-check record whose name is another gate's", () => {
     // Both record under the `typecheck` kind, so within one scope only
     // the name separates them.
@@ -693,11 +434,5 @@ describe("the repository's gate suites", () => {
     await expect(
       byId("repo-gates").command([{ unit: "nowhere", skip: [] }], context),
     ).rejects.toThrow("holds no unit nowhere");
-    expect(
-      await byId("pattern-compat").command(
-        [{ unit: "nowhere", skip: [] }],
-        context,
-      ),
-    ).toEqual([]);
   });
 });

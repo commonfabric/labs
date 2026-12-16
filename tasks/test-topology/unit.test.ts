@@ -55,7 +55,7 @@ const BAKERY_RUNS_WHOLE = new Map([
   ["./runtime/bakery", "its tests run through a runner of its own"],
 ]);
 
-/** The workspace suite of a loaded pair. */
+/** The workspace suite the lane runs. */
 function workspaceUnit(suites: readonly Suite[]): Suite {
   return suites.find((suite) => suite.id === "workspace-unit")!;
 }
@@ -135,7 +135,7 @@ describe("the workspace unit suites", () => {
     expect(workspaceUnit(await loadUnitSuites(root)).units).toEqual([]);
   });
 
-  it("puts the runner package in a suite of its own", async () => {
+  it("leaves frozen Cell packages out of unit tests and coverage", async () => {
     const root = await workspace({
       "./runtime/bakery": {
         tasks: { test: "deno test test/glaze.test.ts" },
@@ -146,12 +146,16 @@ describe("the workspace unit suites", () => {
         files: ["test/cell.test.ts"],
       },
     });
-    const suites = await loadUnitSuites(root);
-    expect(suites.map((suite) => suite.id)).toEqual([
-      "workspace-unit",
-      "runner-unit",
-    ]);
-    expect(suites[1]!.units).toEqual(["runtime/runner/test/cell.test.ts"]);
+    try {
+      const suites = await loadUnitSuites(root);
+      expect(suites.flatMap((suite) => suite.units)).toEqual([
+        "runtime/bakery/test/glaze.test.ts",
+      ]);
+      expect((await coverageMembers(root)).map((member) => member.name))
+        .toEqual(["runtime/bakery"]);
+    } finally {
+      await Deno.remove(root, { recursive: true });
+    }
   });
 
   it("locates a record by the file its producer recorded", async () => {
@@ -1024,21 +1028,15 @@ describe("the coverage exclusion list", () => {
     }
   });
 
-  it("gives `size` as the kind of a member on the list for its size", () => {
-    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/runner")?.kind).toBe(
-      "size",
-    );
-  });
-
   it("gives `source` as the kind of a member on the list for what measures it", () => {
-    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/generated-patterns")?.kind)
+    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/deno-web-test")?.kind)
       .toBe(
         "source",
       );
   });
 
   it("gives no kind for a member not on the list", () => {
-    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/memory")?.kind)
+    expect(EXCLUDED_FROM_COVERAGE_GATE.get("runtime/ui")?.kind)
       .toBeUndefined();
   });
 });

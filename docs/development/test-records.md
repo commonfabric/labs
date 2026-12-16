@@ -19,18 +19,7 @@ A test's identity has three required parts: **kind** (`unit`, `browser`,
 (the owning workspace member, or `repo`), and **name** (whatever the test's
 own runner reports — a describe chain, a pattern file path, a task name,
 a script step). An optional **variant** separates the same test running
-in a non-default configuration. The default configuration is unmarked. The
-server-execution deployed-topology lanes use stable `default` and `opposite`
-roles. `default` follows the first-party constant and stays unmarked;
-`opposite` uses `server-execution` when it resolves ON and
-`server-execution-off` when it resolves OFF. Which posture is unmarked
-follows the constant (the registry's summary table states it); each marker
-is the continuous history of its posture whenever that posture is not the
-default, across flips in either direction. `deno task integration` marks the
-records of a package that runs against servers the same way. The single-process
-default suites (the unit suites, `cf test`, the no-server `pattern-unit` suite)
-never read that default and stay ambient-OFF, so they are unmarked for the older
-reason: the flip does not reach them (`docs/specs/test-records.md`). One record
+in a non-default configuration. The default configuration is unmarked. One record
 is one JSON line; one uploaded object is a run's context line followed by its
 record lines. The schema, the line codecs, and their validators live in
 `base/test-support/src/records/`.
@@ -623,8 +612,8 @@ is the one way a lane records a command's exit: the suite that runs it names the
 identity in the invocation's `exitStatus` (`@commonfabric/ci/suite`), and the
 lane records it passing or failing with the time it took. A suite
 `commandSuite()` builds does this for each of its checks, as the gates in
-`tasks/test-topology/gates.ts` do; the pattern gates there and the builds in
-`tasks/test-topology/binaries.ts` name the identity themselves. A person running
+`tasks/test-topology/gates.ts` do. The binary build in
+`tasks/test-topology/binaries.ts` uses `run-recorded`. A person running
 such a command outside a lane wraps it:
 
 ```

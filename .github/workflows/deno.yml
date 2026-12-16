@@ -573,9 +573,6 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: *runner
     timeout-minutes: *job-timeout
-    # A release artifact must not outlive a failing test, the
-    # `pattern-compat`, `pattern-vintage` and `deployed-topology` suites among
-    # them.
     # Production deploys consume this artifact without rerunning anything, so
     # this waits for the whole of the full run as well as for the builds.
     # The full run's servers are built by the lanes from the same sources and
