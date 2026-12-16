@@ -338,15 +338,7 @@ fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool 
         return false;
     };
     // A nested return can bypass the record constructed for the outer exit.
-    if body.instructions.iter().any(|i| {
-        matches!(
-            i.operation,
-            Operation::If { .. }
-                | Operation::Switch { .. }
-                | Operation::Block { .. }
-                | Operation::Loop { .. }
-        )
-    }) {
+    if has_nested_return(body) {
         return false;
     }
     let op = |v| producer(body, v).map(|(_, op)| op);
@@ -357,6 +349,36 @@ fn constant_column(plan: &ExecutablePlan, view: ViewId, field: FieldId) -> bool 
     fields
         .iter()
         .any(|e| e.field == field.0 && matches!(op(e.value), Some(Operation::Constant { .. })))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn has_nested_return(body: &Block) -> bool {
+    fn push_nested<'a>(block: &'a Block, pending: &mut Vec<&'a Block>) {
+        for instruction in &block.instructions {
+            match &instruction.operation {
+                Operation::Block { arm } => pending.push(&arm.body),
+                Operation::If { yes, no, .. } => pending.extend([&yes.body, &no.body]),
+                Operation::Loop { body, .. } => pending.push(body),
+                Operation::Switch { arms, default, .. } => {
+                    pending.extend(
+                        arms.values()
+                            .chain(default.iter().map(Box::as_ref))
+                            .map(|arm| &arm.body),
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut pending = Vec::new();
+    push_nested(body, &mut pending);
+    while let Some(block) = pending.pop() {
+        if matches!(block.exit, Exit::Return { .. }) {
+            return true;
+        }
+        push_nested(block, &mut pending);
+    }
+    false
 }
 
 /// Replaces link columns with the checked display values before diffing.

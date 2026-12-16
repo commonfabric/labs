@@ -565,10 +565,7 @@ async fn lookup_address(s: &mut Socket, address: String) -> Resolved {
 async fn check_list(s: &mut Socket, app: Space, desc: &Described) {
     for (name, value) in [
         ("count", Value::number(1.0)),
-        (
-            "hits",
-            Value::Array(vec![Some(Value::text(&"alpha result".into()))]),
-        ),
+        ("hits", Value::text(&"alpha result".into())),
     ] {
         let msg = read(s, app, export(desc, name)).await;
         let ServerMessage::First(first) = msg else {
@@ -685,12 +682,15 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let mut viewer = server.connect(1).await;
     let hits = export(&desc, "hits");
     let initial = subscribe(&mut viewer, app, hits).await;
-    assert_value(&initial.rows, Value::Array(vec![]));
+    assert_eq!(
+        commonfabric_core_abi::resolve::released_rows(&initial.rows, false).as_deref(),
+        Some(&[][..]),
+    );
     receipt(&invoke(&mut owner, add(app, &desc, 4)).await);
     let (frame, _) = FrameMessage::decode_batch(&receive(&mut viewer).await).unwrap();
     assert_eq!(frame.deltas.len(), 1);
     assert!(shows_result(&frame.deltas[0].delta));
-    check_indexes(&db, &[1]);
+    check_indexes(&db, &[1, 1]);
     // Directory mutations retire the browser engine. Reopen it while
     // the same process still owns the space.
     assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
@@ -698,7 +698,7 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
 
     let server = Deployment::launch(dir.path(), true);
     let mut owner = server.connect(1).await;
-    check_indexes(&db, &[1]);
+    check_indexes(&db, &[1, 1, 1]);
     check_list(&mut owner, app, &desc).await;
     assert!(shows_result(&search_view(&server, app, &desc).await.1.rows));
     server.shutdown();
@@ -710,14 +710,14 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let mut remove = add(app, &desc, 5);
     remove.handler = export(&desc, "remove");
     receipt(&invoke(&mut owner, remove).await);
-    check_indexes(&db, &[0]);
+    check_indexes(&db, &[0, 0]);
     assert!(!shows_result(
         &search_view(&server, app, &desc).await.1.rows
     ));
     receipt(&invoke(&mut owner, add(app, &desc, 6)).await);
     server.crash();
 
-    check_indexes(&db, &[1]);
+    check_indexes(&db, &[1, 1]);
     let server = Deployment::launch(dir.path(), false);
     let mut owner = server.connect(1).await;
     check_list(&mut owner, app, &desc).await;
@@ -736,11 +736,11 @@ async fn t_search_5_empty_index_tracks_directory_writes_across_restarts_and_upgr
     let (_, first) = search_view(&server, app, &upgraded).await;
     assert!(!shows_result(&first.rows));
     assert!(first.rows.windows(8).any(|s| s == b"b\0e\0t\0a\0"));
-    check_indexes(&db, &[1, 1]);
+    check_indexes(&db, &[1, 1, 1, 1]);
     let mut remove = add(app, &upgraded, 7);
     remove.handler = export(&upgraded, "remove");
     receipt(&invoke(&mut owner, remove).await);
-    check_indexes(&db, &[0, 0]);
+    check_indexes(&db, &[0, 0, 0]);
 }
 
 #[tokio::test]
@@ -774,7 +774,7 @@ async fn t_call_1_23_sigkill_preserves_receipt_grant_save_and_postings() {
         // The first kill follows the commit acknowledgement immediately.
         // The second leaves a live engine subscription and a populated index.
         if restart == 1 {
-            check_indexes(&db, &[1]);
+            check_indexes(&db, &[1, 1, 1]);
         }
         let server = Deployment::launch(dir.path(), true);
         let mut owner = server.connect(1).await;

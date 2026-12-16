@@ -9,7 +9,7 @@ use commonfabric_core_store::{
     history::Branch,
     instances::{Binding, Link},
     labels::LabelStore,
-    log::{BatchRecord, EventOutcome},
+    log::{EventOutcome, read_batch},
     outbox::{Egress, Reservation},
     schema::Value,
 };
@@ -166,7 +166,12 @@ fn main() -> Result<()> {
         let bundle = source.as_ref().map(|s| &s["bundleHash"]);
         plans.push(json!({"hash":key,"bundle_hash":bundle,"lineage":lineage,"source":source}));
     }
+    let batch_ids: Vec<u64> = db
+        .prepare("SELECT batch FROM batch_log ORDER BY batch")?
+        .query_map([], |r| r.get::<_, u64>(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let mut relations = Vec::new();
+    let mut batches = Vec::new();
     let (head, floor) = store.reader()?.read(|s| {
         for k in s.relations() {
             let mut rows = s.scan_relation(k)?;
@@ -178,33 +183,25 @@ fn main() -> Result<()> {
             relations.push(json!({"lineage":hex(&k.lineage.0),"relation":k.relation.0,
                 "count":values.len(),"rows":values}));
         }
-        Ok((
-            s.image_positions()?,
-            commonfabric_core_store::log::history_floor(s)?,
-        ))
-    })?;
-    let mut batches = Vec::new();
-    for item in db
-        .prepare("SELECT batch,record FROM batch_log ORDER BY batch")?
-        .query_map([], |r| Ok((r.get::<_, u64>(0)?, r.get::<_, Vec<u8>>(1)?)))?
-    {
-        let (id, bytes) = item?;
-        let batch = BatchRecord::decode(&bytes)?;
-        if batch.header.batch != id {
-            return Err("Mismatched batch number".into());
+        let head = s.image_positions()?;
+        for &id in &batch_ids {
+            let batch = read_batch(s, head.generation, id)?.ok_or(
+                commonfabric_core_store::binding::Error::Format("Missing batch record"),
+            )?;
+            let events = batch
+                .events
+                .iter()
+                .map(|e| {
+                    json!({"ingress":e.ingress,"principal":hex(&e.principal),
+                "target":hex(&e.target),"planHash":hex(&e.plan_hash),"admittedAtMs":e.admitted_at_ms,
+                "arguments":e.arguments,"outcome":e.outcome})
+                })
+                .collect::<Vec<_>>();
+            batches.push(json!({"batch":id,"header":batch.header,"events":events,
+                "priorValueCount":batch.prior_rows.len(),"planeRecords":batch.plane_records,"remoteBasis":batch.remote_basis}));
         }
-        let events = batch
-            .events
-            .iter()
-            .map(|e| {
-                json!({"ingress":e.ingress,"principal":hex(&e.principal),
-            "target":hex(&e.target),"planHash":hex(&e.plan_hash),"admittedAtMs":e.admitted_at_ms,
-            "arguments":e.arguments,"outcome":e.outcome})
-            })
-            .collect::<Vec<_>>();
-        batches.push(json!({"batch":id,"header":batch.header,"events":events,
-            "priorValueCount":batch.prior_rows.len(),"planeRecords":batch.plane_records,"remoteBasis":batch.remote_basis}));
-    }
+        Ok((head, commonfabric_core_store::log::history_floor(s)?))
+    })?;
     // Branch::open replays the overlay against its retained base. A branch
     // outside retained history still has an identity and a recorded base.
     let mut branches = Vec::new();

@@ -393,6 +393,7 @@ mod outside_links {
     #[derive(Clone, Copy)]
     enum Projection {
         EarlyReturn,
+        ConditionalSibling,
         ArraySet,
         Shifted,
         ShiftedConstant,
@@ -421,7 +422,7 @@ mod outside_links {
             elements: vec![record],
         };
         let result = match shape {
-            Projection::EarlyReturn => {
+            Projection::EarlyReturn | Projection::ConditionalSibling => {
                 let boolean = plan_type(&mut plan, TypeDef::Bool);
                 let condition = body.constant(
                     boolean,
@@ -439,13 +440,20 @@ mod outside_links {
                         },
                     })
                 };
+                let yes_exit = if matches!(shape, Projection::EarlyReturn) {
+                    Exit::Return {
+                        value: Some(ValueId(0)),
+                    }
+                } else {
+                    Exit::Yield {
+                        value: Some(ValueId(0)),
+                    }
+                };
                 body.add(
                     rows,
                     Operation::If {
                         condition,
-                        yes: arm(Exit::Return {
-                            value: Some(ValueId(0)),
-                        }),
+                        yes: arm(yes_exit),
                         no: arm(Exit::Yield {
                             value: Some(ValueId(0)),
                         }),
@@ -551,7 +559,10 @@ mod outside_links {
         let argument = Datum::new(Value::Text(INPUT.into()), labels.public());
         let output = packed(&plan, &world(&labels), &[argument], &mut labels);
         let field = &output.rows[0].fields[&KEY.0];
-        let url = if matches!(shape, Projection::ShiftedConstant) {
+        let url = if matches!(
+            shape,
+            Projection::ShiftedConstant | Projection::ConditionalSibling
+        ) {
             FIXED
         } else {
             INPUT
@@ -567,6 +578,11 @@ mod outside_links {
     #[test]
     fn nested_return_cannot_establish_a_constant_url() {
         check_projection(Projection::EarlyReturn, "");
+    }
+
+    #[test]
+    fn conditional_sibling_preserves_a_public_constant_url() {
+        check_projection(Projection::ConditionalSibling, FIXED);
     }
 
     #[test]
