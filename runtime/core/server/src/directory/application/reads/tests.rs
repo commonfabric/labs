@@ -702,3 +702,55 @@ fn t_view_26_merged_class_heads_and_resumed_seeks_stay_in_scope() {
         expected
     );
 }
+
+/// The lock names a presence relation by its storage, and not by the scope
+/// it shares with session fields (LANG-28).
+#[test]
+fn t_lang_28_a_presence_field_is_bound_to_its_input() {
+    use commonfabric_core_compiler::{
+        CompileRequest, CompileResponse, LockMode, compile_in_process,
+    };
+
+    let source = r#"
+        import {handler,pattern,present,type Presence,type PatternState,UI} from "@commonfabric/pattern-language";
+        interface State { pointer:Presence<number> }
+        const move=handler<void,State>((_,s)=>{s.pointer=3;});
+        export const Board=pattern((s:PatternState<State>)=>({
+            [UI]:<div><button onClick={move(s)}>move</button>{present(s.pointer).map(e=><span>{e.value}</span>)}</div>
+        }));
+    "#;
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let (plan, _) =
+        commonfabric_core_ir::plan::decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let mut policy = commonfabric_core_exec::client::BrowserPolicy::default();
+    super::super::bind_locked_inputs(
+        &plan,
+        &compiled.updated_lock,
+        &mut policy,
+        &Default::default(),
+        &mut vec![],
+        &commonfabric_core_kernel::LabelDictionary::new().public(),
+    )
+    .unwrap();
+    assert!(!plan.inputs.is_empty());
+    let unbound = plan
+        .inputs
+        .keys()
+        .filter(|input| !policy.inputs.contains_key(input))
+        .collect::<Vec<_>>();
+    assert!(unbound.is_empty(), "inputs with no field: {unbound:?}");
+}

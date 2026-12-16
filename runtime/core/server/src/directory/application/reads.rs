@@ -177,7 +177,7 @@ pub(super) fn singletons<'a>(
         let relation = RelationId(number);
         let def = plan.relations.get(&relation)?;
         let (root, scope) = path.rsplit_once('/')?;
-        (scope == format!("{:?}", def.scope)).then_some((root, number, relation, def))
+        (scope == def.scope_name()).then_some((root, number, relation, def))
     })
 }
 
