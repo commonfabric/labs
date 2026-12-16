@@ -1,7 +1,8 @@
-//! Deployment signing key, challenge budget and exact development origins.
+//! Deployment signing key, challenge budget, and the exact browser origins a
+//! deployment admits besides its own.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     net::{Ipv4Addr, Ipv6Addr},
     time::{Duration, Instant},
 };
@@ -18,6 +19,8 @@ pub use commonfabric_core_protocol::lifecycle::PROTOCOL;
 /// resolves access independently through its current member relation.
 pub struct Auth {
     pub(crate) dev_origins: BTreeMap<String, Authority>,
+    /// Pages on these origins reach the server directly from another origin.
+    pub(crate) host_origins: BTreeSet<String>,
     pub(crate) deployment: Deployment,
     pub(crate) dev_reload: bool,
     pending: Semaphore,
@@ -28,6 +31,7 @@ impl Auth {
     pub fn new(key: SigningKey, config: SessionConfig) -> crate::HostResult<Self> {
         Ok(Self {
             dev_origins: BTreeMap::new(),
+            host_origins: BTreeSet::new(),
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
             pending: Semaphore::new(1024),
@@ -76,7 +80,42 @@ impl Auth {
                     index + 1
                 )
             })?;
+            if self.host_origins.contains(&origin) {
+                return Err(
+                    format!("Development origin #{} is also a host origin", index + 1).into(),
+                );
+            }
             self.dev_origins.insert(origin, authority);
+        }
+        Ok(self)
+    }
+
+    /// Adds the exact origins of pages that serve their own document and open
+    /// sessions with this server from there, on a listener of any address.
+    /// An origin is compared as a browser sends it, so an entry a browser
+    /// never sends, such as one in uppercase or with the scheme's default
+    /// port, is refused here rather than matching nothing.
+    pub fn with_host_origins(mut self, origins: Vec<String>) -> crate::HostResult<Self> {
+        for (index, origin) in origins.into_iter().enumerate() {
+            let number = index + 1;
+            if !dev_authority(&origin).is_some_and(|a| as_browsers_send(&origin, &a)) {
+                return Err(format!(
+                    "Invalid host origin #{number} in host_origins. Expected http://host \
+                     or https://host as a browser sends it: in lowercase, with a port only \
+                     when it is not the scheme's default, and with no wildcard, \
+                     credentials, path, query or fragment"
+                )
+                .into());
+            }
+            if self.dev_origins.contains_key(&origin) {
+                return Err(format!(
+                    "Host origin #{number} is also a development origin. A development \
+                     origin is a proxy for this server, and a host origin is another \
+                     server's page, so one origin cannot be both"
+                )
+                .into());
+            }
+            self.host_origins.insert(origin);
         }
         Ok(self)
     }
@@ -131,6 +170,24 @@ fn dev_authority(origin: &str) -> Option<Authority> {
         }
     }
     Some(authority)
+}
+
+/// Whether a browser serializes this origin exactly as written: a lowercase
+/// scheme and host, no port where the scheme's default applies, and an IPv6
+/// address in its shortest form.
+fn as_browsers_send(origin: &str, authority: &Authority) -> bool {
+    let default = if origin.starts_with("https://") {
+        443
+    } else {
+        80
+    };
+    let host = authority.host();
+    !origin.bytes().any(|b| b.is_ascii_uppercase())
+        && authority.port_u16() != Some(default)
+        && host
+            .strip_prefix('[')
+            .and_then(|ip| ip.strip_suffix(']'))
+            .is_none_or(|ip| ip.parse::<Ipv6Addr>().is_ok_and(|a| a.to_string() == ip))
 }
 
 /// One pending authentication attempt and its bounded handshake slot.

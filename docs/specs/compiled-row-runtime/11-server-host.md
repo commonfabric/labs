@@ -371,6 +371,7 @@ relies on are taken outside the code they measure:
   | `signing_seed_file`, `server` | `CF_SIGNING_SEED_FILE`, `CF_SERVER_DID` | Path to the required signing seed and optional check on its DID |
   | `static_dir` | `CF_STATIC_DIR` | Browser files, by default the deployment's `public` directory |
   | `dev_origins`, `dev_reload` | `CF_DEV_ORIGINS`, `CF_DEV_RELOAD` | Additional origins for a loopback listener (default empty) and manifest reload (default off) |
+  | `host_origins` | `CF_HOST_ORIGINS` | Exact origins of pages that serve the shell's build from their own origin and open sessions here (default empty). Allowed on any listener |
   | `authority` | `CF_AUTHORITY` | Public authority when a proxy terminates TLS, otherwise the authority clients reach directly |
   | `features`, `features.offers`, `features.requires` | `CF_FEATURES`, `CF_OFFERS`, `CF_REQUIRES` | Feature policy and the two lists in the signed description |
   | `creation`, `creation_file` | `CF_CREATION`, `CF_CREATION_FILE` | Inline creation policy or, if absent, its file (default `creation.json` under the data directory). It bounds creation without granting membership. |

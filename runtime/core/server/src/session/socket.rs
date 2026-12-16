@@ -44,6 +44,11 @@ pub(super) fn authority(state: &HttpState, headers: &HeaderMap) -> Option<String
         if let Some(alias) = state.auth.dev_origins.get(origin) {
             return (local || host == alias.as_str()).then(|| alias.to_string());
         }
+        // A listed host's page reaches this server at its own authority, so
+        // the exchange binds that authority and not the page's.
+        if state.auth.host_origins.contains(origin) {
+            return local.then(|| host.to_owned());
+        }
         if !local || (origin != format!("http://{host}") && origin != format!("https://{host}")) {
             return None;
         }

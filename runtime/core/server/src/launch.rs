@@ -63,6 +63,8 @@ struct Config {
     #[serde(default)]
     dev_origins: Vec<String>,
     #[serde(default)]
+    host_origins: Vec<String>,
+    #[serde(default)]
     compile: CompileConfig,
     #[serde(default)]
     features: Features,
@@ -98,6 +100,7 @@ impl Config {
         override_json!("REQUIRES", config.features.requires);
         config.features.validate()?;
         override_json!("DEV_ORIGINS", config.dev_origins);
+        override_json!("HOST_ORIGINS", config.host_origins);
         if env::var_os("CF_CREATION_FILE").is_some() {
             config.creation = None;
         }
@@ -215,7 +218,9 @@ pub async fn serve(
     if !config.dev_origins.is_empty() && !listen.ip().is_loopback() {
         return Err("Development origins require a loopback listener".into());
     }
-    let auth = auth.with_dev_origins(config.dev_origins)?;
+    let auth = auth
+        .with_dev_origins(config.dev_origins)?
+        .with_host_origins(config.host_origins)?;
     if let Some(mode) = options.compile_mode {
         config.compile.mode = mode;
     }
