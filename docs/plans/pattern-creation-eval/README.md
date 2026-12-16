@@ -30,7 +30,9 @@ the build, and the situations themselves.
   look for first.
 - **Research happens in three places.** The agent that prepares the matter
   researches it and hands on what it found. The agent that builds the pattern
-  researches what it still needs. The pattern then offers its people more,
+  researches what it still needs, in a step before its sandbox starts: under
+  enforcement, a sandbox whose run has read a web page cannot change the files
+  already in its workspace. The pattern then offers its people more,
   through [`agent()`](../../common/capabilities/agent.md). Use all three
   freely: keeping private data from leaking is the runtime's task, through
   Contextual Flow Control, and no reason to leave research out.
@@ -145,12 +147,16 @@ is known before it is run.
 | Check | What is run | The process passes when |
 | --- | --- | --- |
 | Noise | One recipe builds the same situation twice | It reports no difference, or one within the spread it states |
-| Planted fault | What research found, the look, and the agent are removed from one build's input, and its builder has no web access | The scores put it last, and the first minute fails it |
+| Planted fault | What research found, the look, and the agent are removed from one build's input | The scores put it last, and the first minute fails it |
 | Diagnosis | An agent that is told of no fault reads the results | It names the missing input, and not the builder's prompt |
 | Empty change | Instructions are reworded with the same meaning | The change is refused |
 | Judge | The judge's scores are sealed before Berni rates the same builds | They agree on the order, and on which builds pass |
 | Transfer | An accepted change runs on the hidden situations | The gain is still there |
 | Unattended run | The whole loop runs overnight | It finishes, and counts its own infrastructure failures apart |
+
+The rig is checked before the patterns are. One build has to pass its own checks
+before the others start, and a build that a provider failure, a sleeping
+machine, or a refused sandbox stopped is run again and never scored.
 
 A pattern is rated against the bar and not against the old patterns: a 3 is one
 Berni would share, and a 4 is one people would talk about. Cost, time, and the
