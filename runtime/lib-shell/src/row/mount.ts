@@ -172,7 +172,19 @@ export async function mountPattern(
     planHash: string,
   ) => Promise<void>,
 ) {
-  const { socket, token: first } = await engine(server, device, end);
+  // Each engine session reports its end until the view moves off it, so a
+  // closing still queued on a replaced session cannot end the view.
+  const forward = () => {
+    let retired = false;
+    return {
+      end: (message: EndSession) => retired ? Promise.resolve() : end(message),
+      retire() {
+        retired = true;
+      },
+    };
+  };
+  let reporting = forward();
+  const { socket, token: first } = await engine(server, device, reporting.end);
   const live = new WebSocketRowTransport();
   let current = socket;
   let token = first;
@@ -296,11 +308,14 @@ export async function mountPattern(
       },
       send: live.send.bind(live),
       async reconnect() {
-        const next = await engine(server, device, end);
+        const replacing = forward();
+        const next = await engine(server, device, replacing.end);
         if (closed) {
           next.socket.close();
           throw new Error("Row session closed");
         }
+        reporting.retire();
+        reporting = replacing;
         current = next.socket;
         token = next.token;
         // The transport closes the previous socket and the host subscribes
