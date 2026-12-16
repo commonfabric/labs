@@ -28,10 +28,9 @@ records) keep their form and go with it.
 
 The form changes without a reader for both forms while this work lands before
 the switch to the new runtime (M12.3 of its plan). After the switch, statements
-in the earlier form are stored, and some can never be signed again: the key that
-signs a space's genesis, and the key that signs a profile's control statement,
-are discarded once they have signed. A deployment made before this work lands is
-made again.
+in the earlier form are stored, and a profile's control statement can never be
+signed again, because the profile's key is discarded once it has signed
+(IDENT-11). A deployment made before this work lands is made again.
 
 The code and the specification modules this plan names by path, other than
 `base/identity` and `hybrid-identity.md`, are on the branch `compiled-row/v2`
@@ -142,16 +141,19 @@ so no deployment holds statements in two forms.
    refused: a wrong tag, a wrong length, padding, unused bits set, another
    alphabet, a key that is not the named signer's, and a `did:key` where an
    identifier belongs.
-3. **Sessions.** The server description, `challenge`, `open`, `welcome`, `renew`
-   and evidence of a gesture. A client compares the identifier of the server's
-   key with the deployment it expects before it signs `open`. A session keeps
-   its signer's key for as long as it is open.
-4. **Statements that are stored.** Delegations, revocations, a genesis, release
-   statements, upgrade records, endorsements and successions. A chain holds when
-   the identifier of each link's issuer is the delegate of the link before, and
-   the identifier of the session's signing key is the last delegate. A signer
-   that a statement names beside its issuer or publisher is accepted only as the
-   chain allows.
+3. **Sessions and `create`.** The server description, `challenge`, `open`,
+   `welcome`, `renew`, evidence of a gesture, and the genesis a `create`
+   carries. The server verifies a genesis when it handles the `create`, and
+   keeps its facts and a hash of them but not its signature, so no later reader
+   needs the key. A client compares the identifier of the server's key with the
+   deployment it expects before it signs `open`. A session keeps its signer's
+   key for as long as it is open.
+4. **Statements that are stored.** Delegations, revocations, release statements,
+   upgrade records, endorsements and successions. A chain holds when the
+   identifier of each link's issuer is the delegate of the link before, and the
+   identifier of the session's signing key is the last delegate. A signer that a
+   statement names beside its issuer or publisher is accepted only as the chain
+   allows.
 5. **Between servers.** The handshake, leases, fences, spend receipts, and the
    proofs a server passes on for a viewer.
 6. **The key leaves the signature.** The 5,261-byte form and the fixed lengths
