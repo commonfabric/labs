@@ -514,6 +514,7 @@ mod tests {
         changed.owed[0].package = "later".into();
         changed.owed[0].tests.clear();
         changed.other.push(OtherCheck {
+            part: None,
             id: "AGENT-7".into(),
             check: " ".into(),
             package: "H.3".into(),

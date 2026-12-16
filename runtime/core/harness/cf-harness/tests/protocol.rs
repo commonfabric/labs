@@ -245,9 +245,9 @@ fn t_run_4_one_key_opens_one_session_and_starts_one_turn_also_after_a_restart() 
 
 #[test]
 fn t_run_3_a_caller_that_reconnects_receives_each_later_event_once_also_after_a_restart() {
-    // Each turn stores four events: its start, the attempt, the message, and
-    // the end of the run.
-    const TURNS: usize = 130;
+    // Each turn stores five events: its start, the attempt, its usage, the
+    // message, and the end of the run.
+    const TURNS: usize = 101;
     let world = World::new((0..=TURNS).map(|_| says("Hello.")).collect(), json!({}));
     let serving = world.listen();
     let mut first = serving.connect("default");
@@ -261,9 +261,12 @@ fn t_run_3_a_caller_that_reconnects_receives_each_later_event_once_also_after_a_
     second
         .connect(Some(serving.secret("default")), &["job-1"])
         .unwrap();
-    for turn in 0..TURNS {
+    let follow = second.follow(&session, position + 1);
+    for turn in 1..=TURNS {
         second.say(&session, "Again.").unwrap();
-        second.after_runs(&session, turn + 2);
+        second.events(&follow, |events| {
+            events.iter().filter(|event| is_end(event)).count() >= turn
+        });
     }
     let end = second.get(&session).unwrap().next_position;
     assert!(end - position > 500, "{end}");
