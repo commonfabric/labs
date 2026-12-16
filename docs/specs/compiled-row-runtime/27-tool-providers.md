@@ -35,35 +35,20 @@ G-004).
 ```rust
 // A sketch of shape, not a final signature.
 trait Provider {
-    /// Called once when a session is accepted. Returns the tools it is
-    /// offered.
-    async fn open(
-        &mut self,
-        session: &Snapshot,
-    ) -> Result<Vec<Descriptor>, Fault>;
+    /// Called once when a session is accepted. Returns the tools it is offered.
+    async fn open(&mut self, session: &Snapshot) -> Result<Vec<Descriptor>, Fault>;
 
     /// Whether what the provider depends on is reachable.
     async fn health(&self) -> Health;
 
-    /// The effect class of one call, for a tool whose class depends on its
-    /// input.
+    /// The effect class of one call, for a tool whose class depends on its input.
     fn effect_of(&self, tool: &str, input: &Value) -> Effect;
 
-    async fn invoke(
-        &self,
-        call: &CallContext,
-        tool: &str,
-        input: &Value,
-    ) -> Outcome;
+    async fn invoke(&self, call: &CallContext, tool: &str, input: &Value) -> Outcome;
 
     /// The outcome of a call made earlier, by its identifier. The loop passes
     /// the call again as it was recorded, so a provider needs no memory of it.
-    async fn outcome(
-        &self,
-        call: &CallContext,
-        tool: &str,
-        input: &Value,
-    ) -> Option<Outcome>;
+    async fn outcome(&self, call: &CallContext, tool: &str, input: &Value) -> Option<Outcome>;
 
     async fn cancel(&self, call: CallId);
     async fn close(&mut self);
