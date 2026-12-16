@@ -12,7 +12,7 @@ use harness_loop::{ModelResponse, NativeTool, Options};
 use harness_records::{
     Boundary, CallId, Check, Class, Disposition, EnforcementMode, Event, EventBody, EventId,
     EventKind, Label, LoopClass, LoopTool, MessageSource, Owed, PromptPart, PromptRole, RunOutcome,
-    RunStatus, SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
+    SessionId, SessionStatus, Subject, ToolEffect, ToolName, TrustKind, Usage, Verdict,
     usage::TokenCounts,
 };
 use harness_store::Store;
@@ -94,13 +94,6 @@ async fn resume(world: &mut World, session: &SessionId) -> RunOutcome {
     world.harness.drive(session).await.unwrap().outcome
 }
 
-/// Yields to the other tasks of the test until `done` holds.
-async fn until(done: impl Fn() -> bool) {
-    while !done() {
-        tokio::task::yield_now().await;
-    }
-}
-
 #[tokio::test]
 async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_resumes() {
     // The request to cancel arrives while the model answers, or while a
@@ -130,14 +123,11 @@ async fn agent_18_a_cancel_that_was_accepted_cancels_the_run_a_later_process_res
         world.harness.start(&session, start).await.unwrap();
 
         let (killed, answered) = tokio::join!(world.harness.drive(&session), async {
-            until(|| {
-                if in_a_call {
-                    !world.kit.received.lock().unwrap().is_empty()
-                } else {
-                    !world.script.seen().is_empty()
-                }
-            })
-            .await;
+            if in_a_call {
+                world.called(None).await;
+            } else {
+                world.requested().await;
+            }
             world.harness.cancel(&session).await
         });
 
@@ -263,11 +253,7 @@ async fn t_agent_12_a_repeatable_call_in_flight_at_a_kill_is_sent_again_under_it
     // the run is dropped.
     tokio::select! {
         biased;
-        () = async {
-            while world.kit.received.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = world.called(None) => {}
         _ = world.harness.drive(&session) => panic!("the call never ends"),
     }
     assert_eq!(kinds(&world.events(&session)), WHOLE[..4]);
@@ -292,11 +278,7 @@ async fn t_agent_12_a_call_that_is_not_repeatable_is_shown_as_interrupted_and_no
     let (mut world, session) = started(send(None, true), None).await;
     tokio::select! {
         biased;
-        () = async {
-            while world.kit.received.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = world.called(None) => {}
         _ = world.harness.drive(&session) => panic!("the call never ends"),
     }
 
@@ -331,11 +313,7 @@ async fn agent_47_a_read_in_flight_at_a_kill_is_sent_again_whatever_its_descript
     let (mut world, session) = started(read, None).await;
     tokio::select! {
         biased;
-        () = async {
-            while world.kit.received.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        } => {}
+        () = world.called(None) => {}
         _ = world.harness.drive(&session) => panic!("the call never ends"),
     }
     // Time passes before the process that goes on, as it does for the
@@ -429,17 +407,6 @@ async fn agent_15_a_receipt_supplied_before_a_kill_is_not_owed_again() {
     }
 }
 
-/// Yields to the other tasks of the test until the session's run awaits a
-/// pending call.
-async fn awaiting(world: &World, session: &SessionId) {
-    while !matches!(
-        world.harness.view(session).map(|view| view.status),
-        Some(RunStatus::Awaiting { .. })
-    ) {
-        tokio::task::yield_now().await;
-    }
-}
-
 /// A world whose model calls `ask`, which is pending until the kit settles
 /// it, and then stops. A turn of its session is started.
 async fn asking(halt_after_events: Option<u64>) -> (World, SessionId) {
@@ -495,7 +462,7 @@ async fn run_7_a_message_is_durable_before_the_call_that_delivered_it_returns() 
     // session when `message` returns, before the run takes any other step.
     let (world, session) = asking(None).await;
     let (report, at) = tokio::join!(world.harness.drive(&session), async {
-        awaiting(&world, &session).await;
+        world.awaiting(&session).await;
         world
             .harness
             .message(
@@ -524,7 +491,7 @@ async fn run_7_a_message_is_durable_before_the_call_that_delivered_it_returns() 
     // model what the run no kill interrupted sent.
     let (mut world, session) = asking(Some(at[0].0 + 1)).await;
     let (driven, ()) = tokio::join!(world.harness.drive(&session), async {
-        awaiting(&world, &session).await;
+        world.awaiting(&session).await;
         // The caller is not told, and the message is durable.
         world
             .harness

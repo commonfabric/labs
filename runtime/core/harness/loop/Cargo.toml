@@ -24,4 +24,4 @@ tokio = { version = "1", features = ["macros", "sync"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 harness-store = { path = "../store", features = ["faults"] }
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt", "sync"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }

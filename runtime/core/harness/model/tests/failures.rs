@@ -607,9 +607,7 @@ async fn canceling_a_run_closes_the_connection_of_a_slow_stream_at_once() {
         let started = std::time::Instant::now();
         let cancel = async {
             // The stream is under way: two of its parts arrived.
-            while ask.heard.parts().len() < 2 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            until_at_least(2, || ask.heard.parts().len()).await;
             ask.canceled.cancel();
         };
         let (result, ()) = tokio::join!(ask.send(&*gateway), cancel);
@@ -638,9 +636,7 @@ async fn canceling_a_run_closes_a_request_the_gateway_has_not_responded_to() {
         let gateway = select(format, &kit.url(), json!({}));
         let ask = Ask::default();
         let cancel = async {
-            while !kit.wait_for_requests(1, Duration::ZERO) {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
+            until_at_least(1, || kit.recorded().len()).await;
             ask.canceled.cancel();
         };
         let (result, ()) = tokio::join!(ask.send(&*gateway), cancel);

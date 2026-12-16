@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 
 use commonfabric_core_kernel as kernel;
@@ -24,7 +25,7 @@ use harness_records::{
     CredentialBinding, DescribedTool, Destination, Disposition, EffectClass, EnforcementMode,
     Event, EventBody, Health, Label, Limits, LoopTool, ModelChoice, ModelView, NetworkPosture,
     Notice, Profile, ProfileChoice, ProfileName, PromptEvidence, PromptPart, PromptRole,
-    ProviderEntry, ProviderName, RunsIn, SessionId, Span, TerminalReport, Timestamp,
+    ProviderEntry, ProviderName, RunStatus, RunsIn, SessionId, Span, TerminalReport, Timestamp,
     ToolDescriptor, ToolEffect, ToolName, ToolOutcome, TrustKind, WireFormat,
     profile::ProviderSource,
 };
@@ -463,7 +464,14 @@ impl Provider for KitInstance {
                         if kit.in_flight.load(Ordering::SeqCst) >= *count {
                             break;
                         }
-                        changed.await;
+                        tokio::time::timeout(LIMIT, changed)
+                            .await
+                            .unwrap_or_else(|_| {
+                                panic!(
+                                    "{} of {count} calls that may overlap were in flight",
+                                    kit.in_flight.load(Ordering::SeqCst)
+                                )
+                            });
                     }
                     // The calls that overlap all see the count before any
                     // of them ends.
@@ -844,6 +852,73 @@ pub fn message_at_next_request(
         }));
     }));
     sent
+}
+
+/// How long a test waits for something its harness does. A test that passes
+/// never waits this long, since each wait ends on what it waits for.
+pub const LIMIT: Duration = Duration::from_secs(60);
+
+/// Yields to the other tasks of the test until `done` holds of what `state`
+/// returns, and returns that. A wait that passes [`LIMIT`] fails the test
+/// with the state it last saw.
+pub async fn until<S: std::fmt::Debug>(state: impl Fn() -> S, done: impl Fn(&S) -> bool) -> S {
+    let started = Instant::now();
+    loop {
+        let seen = state();
+        if done(&seen) {
+            return seen;
+        }
+        assert!(
+            started.elapsed() < LIMIT,
+            "the test waited {LIMIT:?}, and last saw {seen:?}"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
+impl World {
+    /// Waits until the run in flight of `session` awaits a call.
+    pub async fn awaiting(&self, session: &SessionId) {
+        until(
+            || {
+                let kinds: Vec<_> = self
+                    .events(session)
+                    .iter()
+                    .map(|event| event.body.kind())
+                    .collect();
+                (self.harness.view(session), kinds)
+            },
+            |(view, _)| {
+                view.as_ref()
+                    .is_some_and(|view| matches!(view.status, RunStatus::Awaiting { .. }))
+            },
+        )
+        .await;
+    }
+
+    /// Waits until the gateway has received a request.
+    pub async fn requested(&self) {
+        until(|| self.script.seen().len(), |seen| *seen > 0).await;
+    }
+
+    /// Waits until the kit's provider has received a call of `tool`, or of
+    /// any tool where none is named.
+    pub async fn called(&self, tool: Option<&str>) {
+        until(
+            || {
+                let received = self.kit.received.lock().unwrap();
+                received
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect::<Vec<_>>()
+            },
+            |names| match tool {
+                Some(tool) => names.iter().any(|name| name == tool),
+                None => !names.is_empty(),
+            },
+        )
+        .await;
+    }
 }
 
 /// A harness over a store in a directory of its own.

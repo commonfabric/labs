@@ -23,13 +23,6 @@ use harness_records::{
 use serde_json::{Value, json};
 use support::*;
 
-/// Yields to the other tasks of the test until `done` holds.
-async fn until(done: impl Fn() -> bool) {
-    while !done() {
-        tokio::task::yield_now().await;
-    }
-}
-
 fn change() -> KitTool {
     tool("change", ToolEffect::Change, "changed")
 }
@@ -1022,7 +1015,7 @@ async fn t_agent_15_canceling_during_a_model_request_records_cancelled_once() {
         .unwrap();
 
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
-        until(|| !world.script.seen().is_empty()).await;
+        world.requested().await;
         world.harness.cancel(&session).await.unwrap();
     });
 
@@ -1167,12 +1160,10 @@ async fn agent_11_a_message_that_arrives_after_the_terminal_event_is_refused() {
     // The message arrives once the terminal event is durable, whether or
     // not the task that carried the run has returned.
     let (report, refused) = tokio::join!(world.harness.drive(&session), async {
-        until(|| {
-            world
-                .events(&session)
-                .last()
-                .is_some_and(|event| event.body.kind() == EventKind::RunCompleted)
-        })
+        until(
+            || world.events(&session).last().map(|event| event.body.kind()),
+            |last| *last == Some(EventKind::RunCompleted),
+        )
         .await;
         late().await
     });
@@ -1229,7 +1220,7 @@ async fn agent_11_a_message_a_failed_or_canceled_run_never_sent_is_context_of_th
             .unwrap();
         let (report, ()) = tokio::join!(world.harness.drive(&session), async {
             if canceled {
-                until(|| !world.script.seen().is_empty()).await;
+                world.requested().await;
                 world.harness.cancel(&session).await.unwrap();
             }
         });
@@ -1300,12 +1291,10 @@ async fn t_agent_15_canceling_during_a_call_cancels_the_call_at_its_provider() {
         .unwrap();
 
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
-        until(|| {
-            world
-                .harness
-                .view(&session)
-                .is_some_and(|view| !view.calls.is_empty())
-        })
+        until(
+            || world.harness.view(&session),
+            |view| view.as_ref().is_some_and(|view| !view.calls.is_empty()),
+        )
         .await;
         world.harness.cancel(&session).await.unwrap();
     });
@@ -1638,13 +1627,7 @@ async fn agent_50_a_message_that_presents_a_used_capture_is_context() {
         .unwrap();
 
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
-        until(|| {
-            matches!(
-                world.harness.view(&session).map(|view| view.status),
-                Some(RunStatus::Awaiting { .. })
-            )
-        })
-        .await;
+        world.awaiting(&session).await;
         world
             .harness
             .message(
@@ -2121,11 +2104,7 @@ async fn next_turn_after(ending: &str) -> (World, SessionId, harness_records::Te
         .unwrap();
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
         if ending == "canceled" {
-            let waiting = || {
-                let received = world.kit.received.lock().unwrap();
-                received.iter().any(|(tool, _)| tool == "wait")
-            };
-            until(waiting).await;
+            world.called(Some("wait")).await;
             world.harness.cancel(&session).await.unwrap();
         }
     });
@@ -2659,13 +2638,7 @@ async fn agent_9_a_pending_call_keeps_the_run_awaiting_and_a_message_waits_for_t
         .unwrap();
 
     let (report, awaited) = tokio::join!(world.harness.drive(&session), async {
-        until(|| {
-            matches!(
-                world.harness.view(&session).map(|view| view.status),
-                Some(RunStatus::Awaiting { .. })
-            )
-        })
-        .await;
+        world.awaiting(&session).await;
         let view = world.harness.view(&session).unwrap();
         // Parts added to the run in flight reach the model with its next
         // request.
@@ -2742,13 +2715,7 @@ async fn tool_12_a_pending_call_fails_with_the_class_timeout_at_the_profiles_dea
         .unwrap();
 
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
-        until(|| {
-            world
-                .harness
-                .view(&session)
-                .is_some_and(|view| view.status != RunStatus::Running)
-        })
-        .await;
+        world.awaiting(&session).await;
         world.clock.advance(5_000);
     });
 
@@ -3476,7 +3443,12 @@ fn futures_lite<T>(future: impl Future<Output = T>) -> T {
     let mut future = std::pin::pin!(future);
     let waker = std::task::Waker::noop();
     let mut context = std::task::Context::from_waker(waker);
+    let started = std::time::Instant::now();
     loop {
+        assert!(
+            started.elapsed() < LIMIT,
+            "the store's writer did not reply"
+        );
         if let std::task::Poll::Ready(value) = future.as_mut().poll(&mut context) {
             return value;
         }

@@ -600,3 +600,24 @@ pub async fn sign_in(gateways: &ModelGateways, owner: &str) {
         .await
         .unwrap();
 }
+
+/// How long a test waits for something an adapter does. Each wait ends on
+/// what it waits for.
+const WAIT: Duration = Duration::from_secs(60);
+
+/// Waits until `state` returns at least `count`. A wait that passes its
+/// bound fails the test with what it last saw.
+pub async fn until_at_least(count: usize, state: impl Fn() -> usize) {
+    let started = std::time::Instant::now();
+    loop {
+        let seen = state();
+        if seen >= count {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "the test waited {WAIT:?} for {count}, and last saw {seen}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}

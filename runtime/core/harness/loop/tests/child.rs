@@ -944,9 +944,7 @@ async fn t_agent_15_canceling_a_run_cancels_its_child() {
         .unwrap();
 
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
-        while child_requests(&world).is_empty() {
-            tokio::task::yield_now().await;
-        }
+        until(|| child_requests(&world).len(), |requests| *requests > 0).await;
         world.harness.cancel(&session).await.unwrap();
     });
 

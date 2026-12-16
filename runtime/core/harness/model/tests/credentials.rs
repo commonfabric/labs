@@ -673,9 +673,7 @@ async fn a_renewal_that_has_started_is_kept_when_its_run_is_canceled() {
 
     let ask = Ask::default();
     let cancel = async {
-        while signed.service.seen().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until_at_least(2, || signed.service.seen().len()).await;
         ask.canceled.cancel();
     };
     let (result, ()) = tokio::join!(ask.send(&*gateway), cancel);
