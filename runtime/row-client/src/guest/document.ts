@@ -6,7 +6,48 @@ import { sha256 } from "@commonfabric/content-hash";
 import type {
   GuestBytes,
   GuestGrant,
+  GuestTheme,
 } from "@commonfabric/pattern-language/guest";
+
+import { GUEST_BASE_SHEET } from "../../../ui/src/v2/components/cf-theme/guest-base-sheet.ts";
+
+/**
+ * Installs a sheet before the guest's own rules and follows theme changes
+ * on the SDK port. The source of this function runs inside the opaque frame.
+ */
+function installTheme(initial: GuestTheme) {
+  const root = document.documentElement;
+  const style = document.createElement("style");
+  document.head.append(style);
+  const sheet = style.sheet!;
+  function apply(theme: GuestTheme) {
+    if (sheet.cssRules.length) sheet.deleteRule(0);
+    sheet.insertRule(":root {}");
+    const rule = sheet.cssRules[0];
+    if (!(rule instanceof CSSStyleRule)) return;
+    for (const [name, value] of Object.entries(theme)) {
+      if (name.startsWith("--cf-theme-")) rule.style.setProperty(name, value);
+    }
+    if (theme.colorScheme) {
+      root.dataset.colorScheme = theme.colorScheme;
+      rule.style.colorScheme = theme.colorScheme;
+    }
+    if (theme.density) root.dataset.density = theme.density;
+  }
+  apply(initial);
+  globalThis.addEventListener("message", function attach(event) {
+    if (
+      event.source !== parent || event.data?.kind !== "guest-port" ||
+      event.ports.length !== 1
+    ) return;
+    globalThis.removeEventListener("message", attach);
+    event.ports[0].addEventListener("message", ({ data }) => {
+      if ((data.kind === "init" || data.kind === "update") && data.theme) {
+        apply(data.theme);
+      }
+    });
+  });
+}
 
 /** Checks the bytes returned for one PLAN-104 file before decoding or caching. */
 export function verifyGuestFile(
@@ -25,6 +66,7 @@ export function verifyGuestFile(
 /** Builds a version 1 frame from verified bundle contents (CLIENT-74). */
 export function buildGuestDocument(options: {
   document: string;
+  theme?: GuestTheme;
   script: string;
   assets?: ReadonlyMap<string, GuestBytes>;
   grants?: readonly GuestGrant[];
@@ -56,10 +98,19 @@ export function buildGuestDocument(options: {
     (match) => "<\\/" + match.slice(2),
   );
   if (/\0|<!--/u.test(script)) throw new Error("Unsafe inline guest script");
-  const hash = encodeBase64(sha256(new TextEncoder().encode(script)));
+  const hash = (source: string) =>
+    encodeBase64(sha256(new TextEncoder().encode(source)));
+  const initial = JSON.stringify(options.theme ?? {}).replaceAll(
+    "<",
+    "\\u003c",
+  );
+  const setup = `(${installTheme.toString()})(${initial})`;
+  const presentation =
+    `<style>${GUEST_BASE_SHEET}</style><script>${setup}</script>`;
+  const scripts = [script, setup].map((source) => `'sha256-${hash(source)}'`);
   const csp = [
     "default-src 'none'",
-    `script-src 'sha256-${hash}' 'wasm-unsafe-eval'`,
+    `script-src ${scripts.join(" ")} 'wasm-unsafe-eval'`,
     "style-src 'unsafe-inline'",
     "worker-src blob:",
     "img-src data: blob:",
@@ -78,7 +129,8 @@ export function buildGuestDocument(options: {
       return `data:${asset.type};base64,${encodeBase64(asset.bytes)}`;
     });
   const policy = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
-  const srcdoc = `<!doctype html>${policy}${html}<script>${script}</script>`;
+  const srcdoc =
+    `<!doctype html>${policy}${presentation}${html}<script>${script}</script>`;
   return { srcdoc, csp, sandbox, allow };
 }
 
@@ -129,7 +181,7 @@ export function createGuestDocumentLoader(
     script: GuestFile;
     assets?: ReadonlyMap<string, GuestFile>;
     grants?: readonly GuestGrant[];
-  }) => {
+  }, theme?: () => GuestTheme | undefined) => {
     if (node.version !== 1) throw new Error("Unsupported guest version");
     const [document, script, entries] = await Promise.all([
       load(node.document),
@@ -146,6 +198,7 @@ export function createGuestDocumentLoader(
     return {
       ...buildGuestDocument({
         version: node.version,
+        theme: theme?.(),
         grants: node.grants,
         assets,
         document: decoder.decode(document.bytes),

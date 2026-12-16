@@ -538,10 +538,11 @@ struct BuildFile {
     content_type: String,
 }
 
-const BUILD_FILES: [(&str, &str); 4] = [
+const BUILD_FILES: [(&str, &str); 5] = [
     ("commonfabric_core_wasm.wasm", "application/wasm"),
     ("index.html", "text/html;charset=utf-8"),
     ("main.js", "text/javascript"),
+    ("map.js", "text/javascript"),
     ("worker.js", "text/javascript"),
 ];
 
@@ -640,7 +641,7 @@ impl Builds {
                 .profiles
                 .iter()
                 .any(|p| crate::auth::decode_hex::<32>(p).is_none())
-            || manifest.files.len() != BUILD_FILES.len()
+            || !matches!(manifest.files.len(), 4 | 5)
         {
             return Err("Invalid build manifest".into());
         }
@@ -658,7 +659,12 @@ impl Builds {
             self.roots
                 .insert("/build-manifest.json".into(), path.into());
         }
-        for (file, (name, media)) in manifest.files.into_iter().zip(BUILD_FILES) {
+        // A retained four-file build has no lazy map module.
+        let has_map = manifest.files.len() == BUILD_FILES.len();
+        let expected = BUILD_FILES
+            .into_iter()
+            .filter(|(name, _)| has_map || *name != "map.js");
+        for (file, (name, media)) in manifest.files.into_iter().zip(expected) {
             if file.name != name
                 || file.content_type != media
                 || file.length == 0
@@ -1679,6 +1685,7 @@ pub(crate) fn publish_embedded(dir: &std::path::Path) -> HostResult<()> {
         "commonfabric_core_wasm.wasm",
         "index.html",
         "main.js",
+        "map.js",
         "worker.js",
         "build-manifest.json"
     );

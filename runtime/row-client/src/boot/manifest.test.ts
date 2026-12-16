@@ -13,6 +13,7 @@ const encoder = new TextEncoder();
 
 function build() {
   const files = {
+    "map.js": encoder.encode("export const lazy = true"),
     "worker.js": encoder.encode("postMessage(1)"),
     "main.js": encoder.encode("export {}"),
     "index.html": encoder.encode("<main>✓</main>"),
@@ -116,7 +117,9 @@ describe("manifest", () => {
         encoder.encode(JSON.stringify({ ...description, signature })),
       );
     publish();
-    const host = await newestBuild(origin, key.did, request);
+    // Startup must succeed without requesting any lazy module.
+    data.delete(assetPath("map.js", sha256(build().files["map.js"]).toHex()));
+    const host = await newestBuild(origin, key.did, request, "startup");
     expect(host.manifest).toEqual(build().manifest);
     await expect(newestBuild(origin, new SigningKey().did, request)).rejects
       .toThrow("signature");

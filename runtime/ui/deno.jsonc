@@ -14,6 +14,8 @@
   "imports": {
     // Dependency guide: ../../docs/development/DEPENDENCIES.md
     "@lit/context": "npm:@lit/context@^1.1.6",
+    "@types/leaflet": "npm:@types/leaflet@^1.9.21",
+    "leaflet": "npm:leaflet@^1.9.4",
     "happy-dom": "npm:happy-dom@^20.14.6",
     "marked": "npm:marked@^18.0.6"
   }

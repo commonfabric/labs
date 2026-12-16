@@ -70,6 +70,7 @@
     "npm:@opentelemetry/sdk-trace-base@^2.9.0": "2.9.0_@opentelemetry+api@1.9.1",
     "npm:@resvg/resvg-js@2.6.2": "2.6.2",
     "npm:@scure/bip39@^2.2.0": "2.2.0",
+    "npm:@types/leaflet@^1.9.21": "1.9.23",
     "npm:@types/react-dom@19.2.5": "19.2.5_@types+react@19.2.18",
     "npm:@types/react@19.2.18": "19.2.18",
     "npm:@types/ws@8.18.1": "8.18.1",
@@ -86,6 +87,7 @@
     "npm:hash-wasm@^4.12.0": "4.12.0",
     "npm:htmlparser2@12": "12.0.0",
     "npm:htmlparser2@12.0.0": "12.0.0",
+    "npm:leaflet@^1.9.4": "1.9.4",
     "npm:lit@^3.3.3": "3.3.3",
     "npm:marked@^18.0.6": "18.0.6",
     "npm:multiformats@^14.0.4": "14.0.4",
@@ -641,6 +643,15 @@
         "@scure/base"
       ]
     },
+    "@types/geojson@7946.0.16": {
+      "integrity": "sha512-6C8nqWur3j98U6+lXDfTUWIfgvZU+EumvpHKcYjujKH7woYyLj2sUmff0tRhrqM7BohUw7Pz3ZB1jj2gW9Fvmg=="
+    },
+    "@types/leaflet@1.9.23": {
+      "integrity": "sha512-rpvCoR7fQ2I4tFGIDjuyRAXl25e9YiJ9eE7AdJY5aJF8tkgg4ph3fRb9zafM6ZB1YO5LYziZQwh/vW3IOat/+Q==",
+      "dependencies": [
+        "@types/geojson"
+      ]
+    },
     "@types/node@26.3.0": {
       "integrity": "sha512-L3fgrnchriRC2ExBflb8j4uZZURHZfQsmQeyVzhjcHW4kkwVyo8/0h1B2MVzMTrYUJYu6G7EWs14hW/L9putqw==",
       "dependencies": [
@@ -998,6 +1009,9 @@
     "internmap@2.0.3": {
       "integrity": "sha512-5Hh7Y1wQbvY5ooGgPbDaL5iYLAPzMTUrjMulskHLH6wnv/A+1q5rgEaiuqEjB+oxGXIVZs1FF+R/KPN3ZSQYYg=="
     },
+    "leaflet@1.9.4": {
+      "integrity": "sha512-nxS1ynzJOmOlHp+iL3FyWqK89GtNL8U8rvlMOsQdTTssxZwCXh8N2NB3GDQOL+YR3XnWyZAxwQixURb+FA74PA=="
+    },
     "lit-element@4.2.2": {
       "integrity": "sha512-aFKhNToWxoyhkNDmWZwEva2SlQia+jfG0fjIWV//YeTaWrVnOxD89dPKfigCUspXFmjzOEUQpOkejH5Ly6sG0w==",
       "dependencies": [
@@ -1284,7 +1298,9 @@
       "runtime/ui": {
         "dependencies": [
           "npm:@lit/context@^1.1.6",
+          "npm:@types/leaflet@^1.9.21",
           "npm:happy-dom@^20.14.6",
+          "npm:leaflet@^1.9.4",
           "npm:marked@^18.0.6"
         ]
       },

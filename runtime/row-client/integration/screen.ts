@@ -347,14 +347,20 @@ export async function childSlots() {
       request,
       frames.blob(),
     );
-    const { js, worker } = await buildShell();
+    const { js, worker, map } = await buildShell();
     const config = {
       generation,
       live: "/live",
       viewer: 0,
       viewers: ["reader"],
     };
-    const shell = prepareShell(await Deno.readFile(wasm), worker, js, false);
+    const shell = prepareShell(
+      await Deno.readFile(wasm),
+      worker,
+      js,
+      false,
+      map,
+    );
     const connected = Promise.withResolvers<WebSocket>();
     await serve((req) => {
       if (new URL(req.url).pathname !== "/live") {

@@ -183,7 +183,7 @@ export async function build(
     "-p",
     "commonfabric-core-server",
   );
-  const { js: bundle, worker } = await buildShell();
+  const { js: bundle, worker, map } = await buildShell();
   const binary = await Deno.readFile(resolve(assets, wasm));
   // The static entry uses the page bundle as its worker. Bind both worker
   // inputs to this build before hashing the page, avoiding a self-reference.
@@ -200,6 +200,7 @@ export async function build(
   }
   const js = new TextEncoder().encode(source);
   await Deno.writeFile(resolve(assets, "main.js"), js);
+  await Deno.writeFile(resolve(assets, "map.js"), map);
   await Deno.writeFile(resolve(assets, "worker.js"), worker);
   // A static page can subscribe to a different installed executable by index.
   const rootPlan = plans[0];
@@ -218,6 +219,7 @@ export async function build(
   const resources = {
     [wasm]: binary,
     "main.js": js,
+    "map.js": map,
     "worker.js": worker,
     "index.html": html(assetPath("main.js", sha256(js).toHex())),
   };

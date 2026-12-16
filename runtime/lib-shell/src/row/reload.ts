@@ -25,7 +25,7 @@ import {
 
 export { sessionSocket };
 
-/** Complete verified assets, including the worker and core. */
+/** Verified assets, including the worker and core. */
 export type VerifiedBuild = Awaited<ReturnType<typeof newestBuild>>;
 
 /** Deployment identity and fetch implementation shared by embedding and updates. */
@@ -43,9 +43,12 @@ export interface Deployment {
   request?: typeof fetch;
 }
 
-/** Verifies all files before exposing any of the replacement build. */
-export function verifiedBuild({ base, identity, request }: Deployment) {
-  return newestBuild(new URL(base), identity, request);
+/** Verifies the complete build for mirrors or only the startup files for a tab. */
+export function verifiedBuild(
+  { base, identity, request }: Deployment,
+  scope: "startup" | "complete" = "complete",
+) {
+  return newestBuild(new URL(base), identity, request, scope);
 }
 
 /** Operations owned by the shell's session and renderer. */
@@ -61,6 +64,9 @@ export interface RecoveryPeer {
 
   /** Sends one canonical wire image over the authenticated connection. */
   send(bytes: Bytes): boolean;
+
+  /** Pages that reload in place can defer fetching optional modules. */
+  buildScope?: "startup" | "complete";
 
   /** Installs only the resources in the supplied verified build. */
   replace(build: VerifiedBuild): void;
@@ -234,7 +240,10 @@ export class RowSession {
     this.#paused = true;
     clearTimeout(this.#retry);
     try {
-      const build = await verifiedBuild(this.#deployment);
+      const build = await verifiedBuild(
+        this.#deployment,
+        this.#peer.buildScope,
+      );
       return await reloadForUpdate(
         message,
         this.#store,

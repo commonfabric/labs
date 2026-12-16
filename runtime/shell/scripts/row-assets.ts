@@ -64,7 +64,7 @@ async function browserCore() {
 
 /** Keeps a navigation pinned to one inventory across concurrent publications. */
 async function build(out: string) {
-  const [{ js, worker }, binary] = await Promise.all([
+  const [{ js, worker, map }, binary] = await Promise.all([
     buildShell("../shell/src/row/start.ts"),
     browserCore(),
   ]);
@@ -84,6 +84,7 @@ async function build(out: string) {
   const files = {
     "index.html": html,
     "main.js": js,
+    "map.js": map,
     "worker.js": worker,
     [wasm]: binary,
   };

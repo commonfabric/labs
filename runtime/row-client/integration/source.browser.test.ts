@@ -38,9 +38,10 @@ async function prepare(dir: string) {
     "wasm/build-browser.sh",
     join(assets, "commonfabric_core_wasm.wasm"),
   ], new URL("runtime/core/", root));
-  const { js, worker } = await buildShell("integration/source-page.ts");
+  const { js, worker, map } = await buildShell("integration/source-page.ts");
   await Deno.writeFile(join(assets, "main.js"), js);
   await Deno.writeFile(join(assets, "worker.js"), worker);
+  if (map) await Deno.writeFile(join(assets, "map.js"), map);
   return { fixture, server };
 }
 

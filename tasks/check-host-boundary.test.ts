@@ -47,6 +47,10 @@ describe("check-host-boundary", () => {
     for (
       const [path, change] of [
         ["runtime/core/compiler/src/cli.rs", 'const RELATION: &str = "links";'],
+        [
+          "runtime/core/compiler/src/table.rs",
+          'const RELATION: &str = "selection";',
+        ],
         ["runtime/core/reference/src/lib.rs", "fn load_lunch_poll() {}"],
       ]
     ) {

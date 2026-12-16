@@ -15,6 +15,7 @@ const types = {
   "commonfabric_core_wasm.wasm": "application/wasm",
   "index.html": "text/html;charset=utf-8",
   "main.js": "text/javascript",
+  "map.js": "text/javascript",
   "worker.js": "text/javascript",
 };
 
@@ -50,11 +51,13 @@ export function assetPath(name: Name | "build-manifest.json", hash: string) {
 
 /** Creates the manifest in a fixed field order independent of input order. */
 export function buildManifest(
-  resources: Record<Name, Bytes>,
+  resources: Record<Exclude<Name, "map.js">, Bytes> & { "map.js"?: Bytes },
   { formats, profiles } = browserSupport,
 ): BuildManifest {
-  const files = (Object.keys(types) as Name[]).map((name) => {
-    const bytes = resources[name];
+  const files = (Object.keys(types) as Name[]).filter((name) =>
+    name !== "map.js" || resources[name]
+  ).map((name) => {
+    const bytes = resources[name]!;
     const hash = sha256(bytes).toHex();
     return {
       name,
@@ -72,7 +75,9 @@ export function buildManifest(
 /** Validates the entire inventory before following any resource path. */
 function parseManifest(bytes: Bytes): BuildManifest {
   const m: BuildManifest = JSON.parse(new TextDecoder().decode(bytes));
-  const names = Object.keys(types);
+  const names = Object.keys(types).filter((name) =>
+    name !== "map.js" || m?.files?.length === Object.keys(types).length
+  );
   if (
     !m || typeof m.identifier !== "string" || !m.identifier ||
     !Array.isArray(m.formats) || !m.formats.length ||
@@ -90,8 +95,12 @@ function parseManifest(bytes: Bytes): BuildManifest {
   return m;
 }
 
-/** Loads a complete build from a trusted manifest URL before serving any bytes. */
-export async function loadBuild(url: URL, request = fetch) {
+/** Mirrors a complete verified build, or just the startup files for a running page. */
+export async function loadBuild(
+  url: URL,
+  request = fetch,
+  scope: "startup" | "complete" = "complete",
+) {
   if (
     url.pathname !== "/build-manifest.json" &&
     !/^\/assets\/[a-f0-9]{64}\/build-manifest\.json$/.test(url.pathname)
@@ -126,6 +135,7 @@ export async function loadBuild(url: URL, request = fetch) {
   const manifest = parseManifest(bytes);
   publish(path, bytes, "application/json");
   await Promise.all(manifest.files.map(async (file) => {
+    if (scope === "startup" && file.name === "map.js") return;
     const data = await read(file.path);
     if (data.length !== file.length || sha256(data).toHex() !== file.sha256) {
       throw new Error("Build file length or digest mismatch");
@@ -138,7 +148,9 @@ export async function loadBuild(url: URL, request = fetch) {
     manifest,
     /** Uses the bytes just verified, without a second network request. */
     file(name: Name) {
-      return resources.get(paths.get(name)!)!();
+      const resource = resources.get(paths.get(name)!);
+      if (!resource) throw new Error("File outside the loaded build");
+      return resource();
     },
     serve(request: Request) {
       const { pathname } = new URL(request.url);

@@ -74,6 +74,7 @@ function deployment(tamper = false) {
   const files = {
     "index.html": encoder.encode("<main></main>"),
     "main.js": encoder.encode("export {}"),
+    "map.js": encoder.encode("export const lazy = true"),
     "worker.js": encoder.encode("postMessage(1)"),
     "commonfabric_core_wasm.wasm": Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0),
   };
@@ -167,6 +168,7 @@ function run(
     },
     replace(build) {
       expect(build.manifest).toEqual(server.manifest);
+      expect(build.file("map.js").ok).toBe(true);
       snapshots.push([...storage.queues.values()]);
     },
     warn(actions, proceed) {

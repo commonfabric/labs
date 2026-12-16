@@ -3665,6 +3665,32 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);const choose=pi
 }
 
 #[test]
+fn map_binds_only_pin_indices_and_personal_view_changes() {
+    let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";
+interface State {index:number; zoom:number}
+const select=handler<{index:number},State>((e,s)=>{s.index=e.index;});
+const move=handler<{lat:number;lng:number;zoom:number},State>((e,s)=>{s.zoom=e.zoom;});
+const click=handler<{lat:number;lng:number},State>((e,s)=>{s.index=e.lat;});
+const echo=handler<{title:string},State>((_,s)=>{s.index=0;});
+export default pattern((s:PatternState<State>)=>({[UI]:
+<cf-map center={{lat:1,lng:2}} zoom={s.zoom} markers={[{position:{lat:1,lng:2},title:"Park"}]} selection={s.index} fitToBounds interactive
+oncf-marker-click={select(s)} oncf-click={click(s)} oncf-bounds-change={move(s)}/> }));"#;
+    accepted(&request(source));
+    accepted(&request(&source.replace(",title:\"Park\"", "")));
+    for (from, to) in [
+        ("lat:1", "lat:true"),
+        ("lat:1", "extra:0,lat:1"),
+        ("position:{", "id:0,position:{"),
+        ("selection={s.index}", "selection={false}"),
+        ("select(s)", "echo(s)"),
+        ("select(s)", "click(s)"),
+        ("click(s)", "move(s)"),
+    ] {
+        refused(&request(&source.replace(from, to)), "Type error");
+    }
+}
+
+#[test]
 fn layout_controls_take_exact_values_and_bind_their_own_events() {
     use commonfabric_core_ir::plan::TemplateNode;
     let source = r#"import {handler,pattern,UI,type PatternState} from "@commonfabric/pattern-language";

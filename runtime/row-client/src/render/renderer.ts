@@ -68,6 +68,14 @@ const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
     ]]),
   ],
   ["cf-list-item", new Map([["cf-expand", ["expanded"]]])],
+  [
+    "cf-map",
+    new Map([
+      ["cf-marker-click", ["index"]],
+      ["cf-click", ["lat", "lng"]],
+      ["cf-bounds-change", ["lat", "lng", "zoom"]],
+    ]),
+  ],
   ["cf-markdown", new Map([["cf-checkbox-change", ["checked", "index"]]])],
   ["cf-message-input", new Map([["cf-send", ["message"]]])],
   ["cf-principal-input", new Map([["cf-change", ["value"]]])],

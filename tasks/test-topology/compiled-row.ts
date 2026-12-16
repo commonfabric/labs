@@ -16,6 +16,7 @@ const native = [
   "runtime/fuse/row-mount/live.test.ts",
   "runtime/runner/bench/server-controls/",
   "runtime/core/kernel/test-vectors/",
+  "runtime/core/workloads/mail/main.test.ts",
   "runtime/core/workloads/tests/",
 ];
 

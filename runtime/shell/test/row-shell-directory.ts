@@ -69,7 +69,7 @@ export async function publishFiles(
     await Deno.mkdir(dirname(dir + path), { recursive: true });
     await Deno.writeFile(dir + path, bytes);
   };
-  for (const file of manifest.files) await write(file.path, files[file.name]);
+  for (const file of manifest.files) await write(file.path, files[file.name]!);
   const bytes = text.encode(JSON.stringify(manifest));
   await write(assetPath("build-manifest.json", sha256(bytes).toHex()), bytes);
   await write("/build-manifest.json", bytes);
@@ -87,7 +87,7 @@ export function installBuild(entry: string) {
   return async (dir: string, identity: string) => {
     await Deno.mkdir(dir);
     const wasm = "commonfabric_core_wasm.wasm";
-    const [{ js, worker }] = await Promise.all([
+    const [{ js, worker, map }] = await Promise.all([
       buildShell(entry),
       run("bash", ["runtime/core/wasm/build-browser.sh", dir + "/" + wasm]),
     ]);
@@ -100,6 +100,7 @@ export function installBuild(entry: string) {
             : '<script type="module" src="/main.js"></script>'),
       ),
       "main.js": js,
+      "map.js": map,
       "worker.js": worker,
       [wasm]: await Deno.readFile(dir + "/" + wasm),
     };

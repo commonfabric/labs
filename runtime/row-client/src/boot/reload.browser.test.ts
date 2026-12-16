@@ -112,8 +112,10 @@ describe("reload", { ignore: unitOnly }, () => {
             page.locator("strong").getByText("3", { exact: true }).waitFor(),
             failures.promise,
           ]);
+          expect(files.map((file) => file.name)).toContain("map.js");
+          const startup = files.filter((file) => file.name !== "map.js");
           expect([...reads].sort()).toEqual(
-            [path, ...files.map((f) => f.path)].sort(),
+            [path, ...startup.map((file) => file.path)].sort(),
           );
           expect(sent).toEqual(
             await page.evaluate(() =>

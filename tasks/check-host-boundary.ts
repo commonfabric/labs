@@ -107,6 +107,13 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
     if (path === "runtime/core/client/src/calls.rs") {
       source = source.replace('"home":home,', "home:home,");
     }
+    // Only the numeric index in the cf-map declaration shares this workload key.
+    if (path === "runtime/core/compiler/src/table.rs") {
+      source = source.replace(
+        /("cf-map",\s*"CFMap",\s*vec!\[\s*)\("selection", "\?number"\)/,
+        '$1("", "?number")',
+      );
+    }
     // The cf-code-editor component binds display labels through its `profiles` prop.
     if (path === "runtime/core/compiler/src/types/jsx.rs") {
       source = source.replace('"profiles".into(),', '"".into(),');

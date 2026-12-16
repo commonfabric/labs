@@ -768,6 +768,21 @@ pub fn language() -> Table {
             ],
         ),
         (
+            "cf-map",
+            "CFMap",
+            vec![
+                ("selection", "?number"),
+                ("markers", "?readonly MapMarker[]"),
+                ("center", "?MapPosition"),
+                ("zoom", "?number"),
+                ("fitToBounds", "?boolean"),
+                ("interactive", "?boolean"),
+                ("oncf-marker-click", "?ControlEvent<{ index: number }>"),
+                ("oncf-click", "?ControlEvent<MapPosition>"),
+                ("oncf-bounds-change", "?ControlEvent<MapView>"),
+            ],
+        ),
+        (
             "cf-keybind",
             "CFKeybind",
             vec![

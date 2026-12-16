@@ -1,6 +1,5 @@
 /** Shared cf-theme rendering with scalar bindings for row hosts. */
 
-import type { IframePresentation } from "@commonfabric/iframe-sandbox";
 import { ContextConsumer, provide } from "@lit/context";
 import { css, html } from "lit";
 import { property } from "lit/decorators.js";
@@ -19,8 +18,17 @@ import {
 import {
   computedThemeValues,
   guestPresentation,
+  safeThemeValue,
   sameGuestPresentation,
 } from "./guest-presentation.ts";
+
+/** Host defaults for a row mount, with optional overrides of individual tokens. */
+export type HostTheme = Partial<Omit<CFTheme, "colors">> & {
+  /** Semantic colors, optionally including light and dark variants. */
+  colors?: Partial<CFTheme["colors"]>;
+  /** CSS overrides restricted to the published theme properties. */
+  tokens?: Readonly<Record<string, string>>;
+};
 
 /**
  * cf-theme — Provides a theme to a subtree and applies CSS vars.
@@ -63,7 +71,7 @@ export class RowCFThemeProvider extends BaseElement {
 
   /** Partial or full theme object (pattern-style supported) */
   @property({ attribute: false })
-  accessor theme: any = {};
+  accessor theme: unknown = {};
 
   /** Computed full theme that is provided to children */
   @provide({ context: cfThemeContext })
@@ -76,7 +84,10 @@ export class RowCFThemeProvider extends BaseElement {
    */
   @provide({ context: iframePresentationContext })
   @property({ attribute: false })
-  accessor _guestPresentation: IframePresentation | null = null;
+  accessor _guestPresentation: ReturnType<typeof guestPresentation> | null =
+    null;
+
+  #tokens: Readonly<Record<string, string>> = {};
 
   /** The enclosing `cf-theme`'s theme, or `undefined` for an outermost one. */
   #enclosing: CFTheme | undefined;
@@ -97,6 +108,20 @@ export class RowCFThemeProvider extends BaseElement {
         if (this.hasUpdated) this._recomputeAndApply();
       },
     });
+  }
+
+  /** Replaces this mount's host defaults without remounting its descendants. */
+  setHostTheme(theme: HostTheme = {}) {
+    for (const name of Object.keys(this.#tokens)) {
+      this.style.removeProperty(name);
+    }
+    const { tokens = {}, ...defaults } = theme;
+    this.#tokens = Object.fromEntries(
+      Object.entries(tokens).filter(([name, value]) =>
+        safeThemeValue(name, value)
+      ),
+    );
+    this.theme = defaults;
   }
 
   override connectedCallback(): void {
@@ -130,6 +155,11 @@ export class RowCFThemeProvider extends BaseElement {
     );
     // Styles first: a consumer told of the new theme reads them at once.
     applyThemeToElement(this, computed, around);
+    this.style.colorScheme = resolveColorScheme(computed.colorScheme);
+    this.dataset.density = computed.density;
+    for (const [name, value] of Object.entries(this.#tokens)) {
+      this.style.setProperty(name, value);
+    }
     this._computedTheme = computed;
     this.#provideGuestPresentation();
 
@@ -157,6 +187,7 @@ export class RowCFThemeProvider extends BaseElement {
     const next = guestPresentation(
       computedThemeValues(this),
       resolveColorScheme(this._computedTheme.colorScheme),
+      this._computedTheme.density,
     );
     const held = this._guestPresentation;
     if (held && sameGuestPresentation(held, next)) return;

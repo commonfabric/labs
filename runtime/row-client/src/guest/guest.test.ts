@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 
+import { sha256 } from "@commonfabric/content-hash";
 import {
   connect,
   type GuestBridgeMessage,
@@ -8,6 +9,7 @@ import {
 } from "@commonfabric/pattern-language/guest";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { GUEST_BASE_SHEET } from "../../../ui/src/v2/components/cf-theme/guest-base-sheet.ts";
 import { browserFrameScheduler } from "../host/scheduler.ts";
 import {
   buildGuestDocument,
@@ -110,13 +112,20 @@ function mount(options: Partial<GuestHost<number>>) {
 }
 
 describe("guest", () => {
-  it("hashes the inline script and embeds only verified local assets", async () => {
+  it("installs the base sheet and setup script before unthemed guest markup", () => {
+    const document = "<style>body { color: blue }</style>";
+    const { srcdoc } = buildGuestDocument({ document, script: "42" });
+    expect(srcdoc).toContain(document);
+    const head = srcdoc.slice(0, srcdoc.indexOf(document));
+    expect(head).toContain(`<style>${GUEST_BASE_SHEET}</style>`);
+    expect(head).toMatch(/<script>.+<\/script>/s);
+  });
+
+  it("hashes both inline scripts and embeds only verified local assets", () => {
     const script = 'const tag="</script>";\r\n';
     const document =
       '<html><head><style>p{background:url(cf-asset:i.png)}</style></head><body><img src="cf-asset:i.png"></body></html>';
-    const hash = new Uint8Array(
-      await crypto.subtle.digest("SHA-256", file.bytes),
-    ).toHex();
+    const hash = sha256(file.bytes).toHex();
     const assets = new Map([[
       "i.png",
       verifyGuestFile(file, { hash, size: 3 }),
@@ -133,16 +142,20 @@ describe("guest", () => {
     expect(srcdoc.indexOf(csp)).toBeLessThan(srcdoc.indexOf("<html>"));
     expect(srcdoc.match(/data:image\/png;base64,AQID/g)?.length).toBe(2);
     expect(srcdoc).not.toContain("cf-asset:");
-    const inline = srcdoc.match(/<script>(.*?)<\/script>/s)![1];
-    expect(inline).toBe('const tag="<\\/script>";\n');
-    const digest = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(inline),
+    const scripts = Array.from(
+      srcdoc.matchAll(/<script>(.*?)<\/script>/gs),
+      (match) => match[1],
     );
+    expect(scripts).toHaveLength(2);
+    const [setup, inline] = scripts;
+    expect(inline).toBe('const tag="<\\/script>";\n');
+    const digest = (source: string) =>
+      sha256(new TextEncoder().encode(source)).toBase64();
     expect(csp).toBe(
-      "default-src 'none'; script-src 'sha256-" +
-        new Uint8Array(digest).toBase64() +
-        "' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; worker-src blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'",
+      `default-src 'none'; script-src 'sha256-${digest(inline)}' 'sha256-${
+        digest(setup)
+      }' ` +
+        "'wasm-unsafe-eval'; style-src 'unsafe-inline'; worker-src blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; frame-src 'none'; form-action 'none'",
     );
     expect(() => buildGuestDocument({ document, script })).toThrow();
   });

@@ -18,6 +18,7 @@ import { RowCFIframe as CFIframe } from "./components/cf-iframe/row.ts";
 import { RowCFInput as CFInput } from "./components/cf-input/row.ts";
 import { RowCFKeybind as CFKeybind } from "./components/cf-keybind/cf-keybind.ts";
 import { CFListItem } from "./components/cf-list-item/cf-list-item.ts";
+import { CFMap } from "./components/cf-map/cf-map.ts";
 import { RowCFMarkdown as CFMarkdown } from "./components/cf-markdown/row.ts";
 import { CFPrincipal, CFPrincipalInput } from "./components/principal.ts";
 import { CFSpaceAct } from "./components/space-act.ts";
@@ -56,6 +57,7 @@ export function registerRowComponents() {
     "cf-input": CFInput,
     "cf-keybind": CFKeybind,
     "cf-list-item": CFListItem,
+    "cf-map": CFMap,
     "cf-markdown": CFMarkdown,
     "cf-principal": CFPrincipal,
     "cf-principal-input": CFPrincipalInput,

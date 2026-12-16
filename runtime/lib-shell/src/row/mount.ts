@@ -37,6 +37,7 @@ import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { registerComponents } from "../../../row-client/src/boot/components.ts";
 import { guestSession } from "../../../row-client/src/guest/compiled.ts";
 import type { UnconfirmedAction } from "../../../row-client/src/host/pending-events.ts";
+import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice } from "./connection.ts";
 import type { DeviceIdentity } from "./device-identity.ts";
 import {
@@ -46,11 +47,18 @@ import {
   type VerifiedBuild,
 } from "./reload.ts";
 
+export type { HostTheme };
+
 /** Requests for the embedding application. Only it may navigate or open a tab. */
-type MountCallbacks = Pick<
-  RendererOptions,
-  "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange"
->;
+type MountCallbacks =
+  & Pick<
+    RendererOptions,
+    "onOpenAddress" | "onOpenExternalUrl" | "onTitleChange"
+  >
+  & {
+    /** Host styling inherited by native controls and sandboxed guests. */
+    theme?: HostTheme;
+  };
 
 /** The worker and core of a build, served from the page's own origin. */
 export interface PatternAssets {
@@ -259,9 +267,22 @@ export async function mountPattern(
       () => welcome,
       report,
     );
+    const provider = document.createElement("cf-theme");
+    // A previous build may have registered the element in this document.
+    const setTheme = (theme?: HostTheme) => {
+      if (
+        "setHostTheme" in provider &&
+        typeof provider.setHostTheme === "function"
+      ) {
+        provider.setHostTheme(theme);
+      } else if (theme) {
+        throw new Error("The registered cf-theme does not support host themes");
+      }
+    };
+    setTheme(callbacks.theme);
     const host = new RowClientHost({
       document,
-      root,
+      root: provider,
       sessionId,
       core: worker.core,
       releaseCore: worker.close,
@@ -337,14 +358,18 @@ export async function mountPattern(
         report(new Error("Pattern subscription refused")),
     });
     host.subscribe(sub);
+    root.replaceChildren(provider);
     return {
       /** The socket of the session the view is on now. */
       get socket() {
         return current;
       },
+      setTheme,
       whenSettled: () => host.whenSettled(),
       close: () => {
         closed = true;
+        alert.remove();
+        provider.remove();
         return host.close();
       },
       send: live.send.bind(live),
@@ -477,6 +502,9 @@ export interface Mount {
    */
   whenSettled(): Promise<void>;
 
+  /** Replaces host defaults for the current view and future subscriptions. */
+  setTheme(theme?: HostTheme): void;
+
   /** Ends the mount's sessions and empties its element. */
   close(): Promise<void>;
 }
@@ -520,6 +548,7 @@ export async function mountAddress(
     : formatAddress({ ...target, entity: { kind: "root" }, tokens: [] });
   const ended = Promise.withResolvers<MountEnd>();
   let pattern: Mounted | undefined;
+  let theme = options.theme;
   // The number of renewals the current pattern's session opened after.
   let chain = 0;
   let renewals = 0;
@@ -656,6 +685,7 @@ export async function mountAddress(
           connection.socket.close();
         }
         if (!sub) throw new Error("The address has no interface to draw");
+        const openingTheme = theme;
         const active = await mountPattern(
           element,
           sub,
@@ -666,7 +696,7 @@ export async function mountAddress(
           end,
           report,
           undefined,
-          options,
+          { ...options, theme },
         );
         if (!active) {
           // A fresh subscription the session asked for mounted instead,
@@ -683,6 +713,7 @@ export async function mountAddress(
           await active.close();
           return;
         }
+        if (theme !== openingTheme) active.setTheme(theme);
         pattern = active;
         chain = renewal;
         watch(active, active.socket);
@@ -721,6 +752,10 @@ export async function mountAddress(
   }
   return {
     ended: ended.promise,
+    setTheme(next) {
+      theme = next;
+      pattern?.setTheme(next);
+    },
     journal,
     whenSettled: () =>
       pattern?.whenSettled() ?? Promise.reject(new Error("Not mounted")),

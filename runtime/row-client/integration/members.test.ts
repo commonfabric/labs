@@ -99,9 +99,10 @@ describe("installed members", { ignore: unitOnly }, () => {
           socket.close();
         }
       }
-      const { js, worker } = await buildShell();
+      const { js, worker, map } = await buildShell();
       await Deno.writeFile(join(dir, "public", "main.js"), js);
       await Deno.writeFile(join(dir, "public", "worker.js"), worker);
+      if (map) await Deno.writeFile(join(dir, "public", "map.js"), map);
       await Deno.writeTextFile(
         join(dir, "manifest.json"),
         JSON.stringify({ root: hash, plans: [{ hash }, { hash: provider }] }),
