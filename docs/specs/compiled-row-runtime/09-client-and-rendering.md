@@ -1,0 +1,1423 @@
+# Client and rendering
+
+Module 09 of [the compiled row runtime](README.md). It says what runs in a
+browser: the browser host and the core beside it, the messages between a
+client and a server, how a template becomes elements and how deltas change
+them, how a person's own gesture shows before the server answers, how a first
+screen arrives in one response, and how a trusted action and a guest frame
+work. Review it with knowledge of the shell, the renderer, and the `cf-*`
+component library.
+
+## Scope
+
+This module covers the client side of every end-to-end target in
+[Targets and measurement](01-targets-and-measurement.md#end-to-end-targets).
+
+It leaves to other modules:
+
+- what an author writes in JSX, to [Pattern language](02-pattern-language.md);
+- the encoding of a template in a plan, to
+  [Compiler and plan](03-compiler-and-plan.md);
+- the transport, sessions, and authentication, to
+  [Server host](11-server-host.md);
+- which rows a subscription returns and how a delta is computed, to
+  [Queries, views, and rules](07-queries-views-and-rules.md);
+- every label decision, to [Labels and policy](08-labels-and-policy.md);
+- streams from sinks, to [Effects and agents](10-effects-and-agents.md).
+
+## Design
+
+### The browser host
+
+A client is two parts. The _browser host_ is TypeScript on the page's main
+thread, in `runtime/row-client/`. The core's WebAssembly build runs in a
+dedicated worker.
+
+- **CLIENT-1.** The browser host does five things. It carries bytes between
+  the socket and the core. It applies the core's change lists to elements. It
+  binds the `cf-*` components to holes through handles. It turns DOM events
+  into events for the core. It hosts guest frames.
+- **CLIENT-2.** The browser host holds no meaning. It parses no row,
+  evaluates no function, computes no view, and decides no label. Everything
+  it draws is a value the core or the server gave it for a numbered hole.
+- **CLIENT-3.** The host enters the core once per server message, once per
+  gesture, and once per frame, through the entry points of
+  [Core execution](04-core-execution.md#the-entry-points): `deliver` for a
+  `first` or a `frame`, `submit` for a gesture, and `tick` for a frame. Each
+  entry passes one buffer and returns one buffer. No entry is made per row,
+  per hole, or per element. A counter outside the core counts entries, as
+  TGT-5 requires.
+- **CLIENT-4.** The core reads no clock. The host passes the current time
+  with each `submit` and each `tick`.
+- **CLIENT-5.** Unmounting a view calls `unsubscribe` with its subscription.
+  Closing a session calls `unsubscribe` with the session, which ends all of
+  its subscriptions.
+- **CLIENT-6.** The host turns the core's strings into JavaScript strings
+  with the decoder the `abi` package supplies, which keeps every code unit
+  (CORE-24).
+- **CLIENT-7.** The core in the browser holds the session's _confirmed
+  rows_, which are the rows the server sent for its subscriptions with the
+  positions they are current at; its pending events; the state of each
+  mounted view; the session-scope partitions; and the plans it has
+  installed, by hash.
+- **CLIENT-8.** The browser build is the one CORE-16 defines: the function
+  representation, the operation library, the kernel, the plan verifier, the
+  executor, the memory image, and the entry points, from the same source as
+  the server's build. It has no SQLite binding and no server host. Confirmed
+  rows are held in the memory image. The core verifies a plan before it
+  installs it, as the server does.
+- **CLIENT-9.** Templates bind to the components that `runtime/ui` registers.
+  There is no second set of elements under the `cf-*` names, and no mapping
+  from a component's name to a plain HTML element.
+- **CLIENT-10.** Changes that follow from a person's own gesture are applied
+  when the core returns them, and are not held for the next frame. Changes
+  that come from the server are collected and applied once per frame.
+- **CLIENT-11.** A text field's editing state stays in its component. A handle
+  carries the field's value in and out under the component's debounce. A
+  value that arrives from the core does not replace text a person is
+  composing. The binding of a text field is required to do three things,
+  and where a kept component does not, the component is changed. It
+  neither submits nor replaces text while an input-method composition is in
+  progress. It shows a value that arrives from the core, a reset to the
+  empty string included, when the component's property already holds that
+  value and only the inner field differs. It delivers one event for one
+  gesture, for a component that today sends both its own event and a native
+  one.
+- **CLIENT-12.** The size of the WebAssembly build on the wire, and the time
+  from fetching it to its first entry, are budgets. CORE-17 enforces the size
+  as a ceiling in continuous integration from the client milestone on, and
+  reports it before then. The ceiling is not raised to make a change
+  pass. The JavaScript a client loads before its first screen,
+  the kept components included, has a ceiling in bytes of its own,
+  compressed and not, enforced the same way. The build is loaded with the
+  shell, compiled while it
+  streams, and cached under its hash. Fault codes are static identifiers, and
+  the build carries no formatting code for faults or for debugging output.
+- **CLIENT-13.** Any page that ships with the runtime, a demonstration
+  included, opens its session and authenticates the way the product does.
+
+Behavior is claimed for this module only where a browser test exercises it
+against the registered components (T-CLIENT-1).
+
+### The protocol
+
+The transport and the session are [Server host](11-server-host.md)'s. This
+section fixes what a client and a server say to each other once a session is
+open. Every message is framed with its kind, its length, and tagged fields
+that a reader can skip
+([CONN-6](17-connection-and-compatibility.md#features)).
+
+| Message | Direction | Carries |
+| --- | --- | --- |
+| `subscribe` | Client to server | A subscription number, the instance and the exported view, the view's parameters, a window (a cursor and a count), and the hashes of the plans the client already holds |
+| `window` | Client to server | A subscription number and a new cursor and count |
+| `unsubscribe` | Client to server | A subscription number |
+| `event` | Client to server | A client event identifier, the instance and the handler, which is an exported verb or a bound handler, or the instance and an input that holds a verb reference (CORE-108), the owning row where the handler belongs to a sub-pattern applied per row, the arguments, the session-scope values the handler reads, the client event identifiers it depends on, and gesture evidence where the action is trusted |
+| `first` | Server to client | The answer to a `subscribe`: the plans the client lacks, the window's rows, the support rows, a filled change list, and the positions the rows are current at |
+| `frame` | Server to client | A session sequence number, positions, the deltas of every subscription that changed, the plans the client lacks for rows those deltas add, and the outcomes of this session's events that those positions include |
+| `refusal` | Server to client | A subscription number and the uniform refusal of LABEL-33, or the bound a read reached and its value (READ-20) |
+| `stream` | Server to client | Display-only values for one hole, as [Effects and agents](10-effects-and-agents.md#streaming) defines |
+| `present` | Client to server | A room, named by a subscription that reads it, the field, and the owning row. The label of the value. The session's value for the room, or none to clear it (CLIENT-95) |
+| `presence` | Server to client | A room, and each entry that changed since the last such message to the session: its number, its principal, and its value, or its removal. Or that the session may not read the room, or that its entry is not relayed (LABEL-106, SERVER-59) |
+| `save` | Client to server | A request identifier, the space, a bundle, the compile's options, and optionally the hash of the plan the client expects ([LIFE-54](13-lifecycle-and-migration.md#saving-a-pattern)) |
+| `saved` | Server to client | The response to a `save`: the diagnostics, and where the compile reported no error, the hash of each plan, the lock as the compile changed it, and the outcome of the event that installed them |
+| `source` | Client to server | A request identifier, the space, and the hash of a plan |
+| `bundle` | Server to client | The response to a `source`: the plan's source record, its bundle, and its debug section, or a statement that the plan has none |
+| `challenge`, `open`, `welcome`, `refused`, `renew`, `renewed`, `closing` | Both | Opening, keeping, and ending a session ([Connection and compatibility](17-connection-and-compatibility.md#opening-a-session)) |
+| `resolve`, `resolved` | Client to server, and back | A canonical address, and what it designates ([ADDR-14](18-addresses.md#resolution)) |
+| `describe`, `described` | Client to server, and back | An instance, and its interface ([READ-4](19-interface-and-reads.md#describing)) |
+| `outcome`, `settled` | Client to server, and back | A client event identifier and its target, and the event's recorded outcome or its state ([CALL-18](20-invocation-and-outcomes.md#finding-an-outcome-again)) |
+| `review`, `nonce` | Client to server, and back | A reviewed action of a template (CLIENT-90), or a space and a reviewed verb of its space instance ([SPACE-25](21-spaces-and-membership.md#the-space-instance)), and a nonce for evidence of a gesture |
+| `create`, `created` | Client to server, and back | A genesis, and the space it made ([SPACE-5](21-spaces-and-membership.md#what-a-space-is)) |
+
+A `subscribe` may also carry the flag `once`
+([READ-10](19-interface-and-reads.md#reading)), a projection (READ-11),
+and a branch ([LIFE-70](13-lifecycle-and-migration.md#administration)). A
+`save` may also carry a client event identifier, a condition, the flag
+`check`, and a branch (LIFE-64 to LIFE-70), and `saved` and `bundle` state
+the lineage's revision (LIFE-63). An `event` may name a branch.
+
+- **CLIENT-14.** Server messages to one session carry consecutive sequence
+  numbers. The client applies each exactly once and in order. It drops a
+  number it has already applied. On a gap it stops applying and subscribes
+  again from its confirmed positions.
+- **CLIENT-15.** A set of positions is one position per scope partition the
+  subscription reads: the space's, and the viewer's own user partition.
+- **CLIENT-16.** The outcome of an event and the delta that holds its writes
+  arrive in one `frame`. The client removes the pending event and applies its
+  confirmed writes in one step, so no row is counted twice and none is
+  missing between the two.
+- **CLIENT-17.** The client event identifier is the retry key of
+  [Store and commit](06-store-and-commit.md#events). After a reconnection
+  the client sends its unacknowledged events again, in order, with the same
+  identifiers, and receives the recorded outcome for any that had already
+  been admitted.
+- **CLIENT-18.** A client names a row only by an identifier the server sent
+  to that session. The server keeps, per session, the set of identifiers it
+  has sent. An event that names any other identifier is refused before a
+  handler runs, with the refusal a missing identifier gets.
+- **CLIENT-19.** A message carries the identifiers its own rows need and no
+  others.
+- **CLIENT-20.** A row sent to a client carries label identifiers in a
+  numbering local to the session, with the dictionary entries the session
+  lacks. Each entry is redacted for that viewer as the specification's rule
+  on the confidentiality of label metadata requires (§4.6.4). The client
+  uses them to give a prediction the verdict its handler would get, and for
+  the check of CLIENT-55. The server remains the authority on every durable
+  decision.
+- **CLIENT-89.** The native client's labeled reads and subscriptions expose
+  kernel labels for the view, each row's existence and each field. A delta
+  that omits a row label leaves it unchanged. A verb reply or lookup exposes
+  the released result or refusal detail label (CALL-28), and a description
+  exposes the instance existence label (LABEL-100). An absent observation
+  has no label. A person can join and compare labels across their sessions
+  on one deployment. A redacted atom compares by the host's stable opaque
+  commitment. Presenting the commitment grants no access. The host derives
+  a deployment key from its signing seed. It commits to each hidden atom
+  with HMAC-SHA256 over `cf-redacted-atom-v2`, a zero byte, the byte length
+  of the issuer's DID as a big-endian unsigned 64-bit integer, the UTF-8
+  DID, a zero byte and compact JSON for the kernel atom in declaration
+  order. Each issuer has distinct commitments (CLIENT-20). The same rule
+  applies to dictionary entries, inline projections and observations.
+- **CLIENT-21.** When the policy position or the grant position of a space
+  advances, the server evaluates delivery again for each open subscription.
+  Rows the viewer may no longer read are removed by a delta. The core drops
+  them from memory, and the host drops any copy it cached.
+- **CLIENT-22.** A subscription ends when its session ends. The server host
+  calls `unsubscribe` with the session and does not wait for a message from
+  the client.
+- **CLIENT-23.** A `window` message moves a list's window. The server answers
+  with a delta from the old window to the new one, found by a seek in an
+  index.
+
+- **CLIENT-86.** No `first`, `frame`, or `stream` message carries a
+  bundle, a module, a source record, or a debug section. The server sends
+  them only in a `bundle` message, in response to a `source` request that
+  names a plan by its hash, and only to a session that may receive that
+  plan (LABEL-96). The bytes of a first screen are the same whether the
+  plans it carries have bundles or not.
+- **CLIENT-87.** The browser build holds no compiler (CORE-106). A client
+  that edits a pattern sends its bundle in a `save`, and shows the
+  diagnostics of the `saved` message at their locations. A `save` can be
+  answered `busy`, as SERVER-53 states, and the client sends it again
+  after the stated time.
+- **CLIENT-88.** A shell that is given a space's address and nothing
+  more shows the view of `~root` (ADDR-9, READ-2), which designates
+  nothing where the space has no root. The shell draws no profile, no
+  chooser, and no list of what a home offers. Each of those is a view
+  of a pattern, shown where a pattern's view places it.
+
+An event ends in one of five outcomes, and the client acts on each.
+[Invocation and outcomes](20-invocation-and-outcomes.md#what-an-outcome-holds)
+states what a committed outcome and a refusal carry:
+
+| Outcome | Sent when | What the client does |
+| --- | --- | --- |
+| Committed | The event's handler ran and its batch is durable | Removes the pending event and applies its confirmed writes, in the one step of CLIENT-16 |
+| Refused | A handler, a label check, or an earlier refusal in its dependencies stopped it | Removes the pending event and its dependents and shows the reason (CLIENT-48) |
+| `fault` | The core faulted on the event, as [Server host](11-server-host.md#faults) describes. The outcome names no cause. | As for a refusal, with a reason that says only that the action failed. It does not send the event again. |
+| `busy` | The space's queue is full, or the principal is over the bound of LABEL-59. The outcome says when to retry. | Keeps the pending event and its prediction, and sends it again as CLIENT-24 describes |
+| `plan-changed` | The space moved to a new plan and the verb no longer accepts the event's arguments, as [Lifecycle and migration](13-lifecycle-and-migration.md) describes | Removes the pending event and its dependents, and loads the new plan as CLIENT-26 describes |
+
+- **CLIENT-24.** After a `busy` outcome the client waits the stated time and
+  sends that event again, and after it every later event it had sent to the
+  space, in order and with the same client event identifiers. An event the
+  server had already admitted returns its recorded outcome. The server
+  answers `busy`, and not a refusal, to an event that depends on one it
+  answered `busy`.
+- **CLIENT-25.** A `subscribe` or a `window` can also be answered `busy`
+  when a space is over its memory budget. The client keeps what it shows,
+  marks the view as loading, and asks again after the stated time.
+- **CLIENT-26.** After a `plan-changed` outcome the client subscribes again,
+  naming the plans it holds, and the `first` message carries the new plan.
+  Views whose template hash changed are mounted again. The client does not
+  send the refused event again, because the action the person took was
+  drawn by a plan that no longer applies. It tells the person that the
+  action was not applied.
+
+### Templates and holes
+
+JSX compiles to a _template_, and a plan carries one representation of it.
+The server, when it fills a first frame, and the client both read that
+representation.
+
+A template holds:
+
+- a static tree of elements and constant attributes;
+- numbered _holes_, each with the view column it reads, the value's type, and
+  a sink class that follows from the element and attribute it fills, as
+  [the render boundary rules](../cfc-render-boundary-composition.md) define
+  for today's renderer;
+- _regions_, each of which switches between sub-templates on a value;
+- _lists_, each over a view with a window, keyed by the identity of the row
+  or of the derived element;
+- _event bindings_, each naming a handler, a verb reference, or a field
+  reference (LANG-56), the expressions that compute its arguments from
+  the row the binding sits in, and optionally a condition, which is a
+  value of the view: while it is false the element sends no event for
+  the binding;
+- _applications_ of other patterns, each resolved to that pattern's plan with
+  its inputs bound, or, for a pattern reference, to the plan the reference
+  names when the site runs (PLAN-88).
+
+- **CLIENT-27.** Every hole names a column of its view's row type, and the
+  plan verifier checks the name and the type. Two holes that show different
+  values read different columns.
+- **CLIENT-28.** A template has no placeholder. A JSX expression the compiler
+  cannot lower, an event attribute it does not support, an attribute value of
+  a type the component does not accept, and a component it cannot resolve are
+  each a compile error at their location.
+- **CLIENT-29.** A JSX element that names an imported pattern is an
+  application. The compiler resolves the pattern, binds its inputs, and links
+  its template.
+- **CLIENT-30.** An event binding's arguments are computed by the core from
+  rows. The host supplies only what a person entered through a component's
+  handle. No closure from the pattern runs on the main thread.
+- **CLIENT-31.** The host builds one HTML template element per template hash,
+  clones it to mount an instance, and finds each hole once, by its path in
+  the tree.
+- **CLIENT-32.** No view tree is stored, on the server or on the client. A
+  mounted view is a template, the rows of its subscriptions, and the
+  elements.
+
+The core tells the host what to change with a _change list_: one buffer of
+commands per entry.
+
+```rust
+enum Change {
+    Mount { instance: u32, template: PlanHash, parent: HoleRef },
+    Unmount { instance: u32 },
+    SetHole { instance: u32, hole: u16, value: Value },
+    SetRegion { instance: u32, region: u16, arm: u16 },
+    ListInsert { list: ListRef, key: Key, before: Option<Key>, item: u32 },
+    ListMove { list: ListRef, key: Key, before: Option<Key> },
+    ListRemove { list: ListRef, key: Key },
+    Rekey { list: ListRef, from: Key, to: Key },
+    Refused { event: ClientEventId, reason: Reason },
+}
+```
+
+- **CLIENT-33.** `ListMove` moves the existing element. `Rekey` changes the
+  key of an existing element. Neither removes an element and creates another,
+  so focus, selection, scroll position, and text being composed stay with the
+  item.
+
+### Lists and windows
+
+- **CLIENT-34.** A list subscribes to a window of its view. The client mounts
+  the rows of the window and a fixed number beyond each end. The number of
+  mounted items and the number of rows the client holds do not depend on the
+  size of the collection.
+- **CLIENT-35.** Scrolling sends a `window` message. The client holds no copy
+  of the whole collection and builds no index over it.
+- **CLIENT-36.** A list's key is the row's identifier, the occurrence's
+  identifier where a collection may hold a row twice, or the derived
+  element's identity of DATA-41.
+
+### Sub-patterns in lists
+
+A sub-pattern applied to each row of a list is one plan (D8), and its state
+is rows, as [Data model](05-data-model.md) defines. On the screen it is one
+instance of the sub-pattern's template per item.
+
+- **CLIENT-37.** A mounted item is identified by the site that applies the
+  sub-pattern and the identity of its row. Its state is read from the state
+  relation by that identity and is never kept in the element.
+- **CLIENT-38.** State follows the row through a reorder, through leaving and
+  entering the window, and through a remount.
+- **CLIENT-39.** An event from an item names the verb and the owning row. Two
+  items of one list that bind the same verb send events for different rows.
+- **CLIENT-40.** A session draft of an item is a row in the session
+  partition, keyed by the site and the owning row. A trusted action's
+  bindings in an item belong to that item's row.
+- **CLIENT-41.** In a collection that holds instances of different patterns,
+  each item mounts its own plan's template. The plans the client lacks arrive
+  in the same response as the rows, whether that is a `first` or a `frame`
+  that adds a member of a plan the client does not hold. An item whose
+  plan does not export the view the reader asks for is drawn from the
+  reader's minimum interface of DATA-45.
+
+### Pending events
+
+A person's own gesture is shown before the server answers. The client
+predicts the result by running the handler, and the server's frames remain
+the only source of confirmed state.
+
+- **CLIENT-42.** Confirmed rows change only when a `frame` is applied. A
+  prediction never writes to them, so a refusal cannot leave them wrong.
+- **CLIENT-43.** A gesture enters the core as one event. The core gives it a
+  client event identifier and runs the event's handler: the same function, by
+  the same hash, through the same executor as the server. The handler reads
+  the _visible state_, which is the confirmed rows with the writes of every
+  earlier pending event applied in order.
+- **CLIENT-44.** The core records which earlier pending events wrote
+  something this handler read, including rows they created. Those are the
+  event's dependencies, and they are sent with it. An event does not depend
+  on a pending event it read nothing from.
+- **CLIENT-45.** When a frame changes a row that a pending event's handler
+  read, the core runs that handler again on the new visible state, and then
+  the pending events after it. A pending event is never carried forward as a
+  stored copy of the rows it once produced.
+- **CLIENT-46.** A row a prediction creates has a provisional identifier
+  that is local to the session, because a client cannot mint the identifier
+  the server will (DATA-19). A later event names such a row by its cause
+  within client event _e_: the allocation site and the ordinal at that
+  site (DATA-17). The outcome of _e_ lists the identifiers the server
+  minted, each with its site and ordinal, and the core rekeys the rows
+  whose causes match. The server's run can allocate differently from the
+  prediction, because another commit changed what the handler read. A
+  later event that names a predicted allocation the outcome does not hold
+  is refused, with a reason that says so, and is never applied to another
+  row. A row the server created and the client did not predict arrives in
+  the frame.
+- **CLIENT-47.** The server runs one session's events for one space in the
+  order the client sent them. A dependency that names a client event the
+  server has no record of is refused at once. When an event is refused, each
+  event that depends on it is refused without running, with a reason that
+  says so.
+- **CLIENT-48.** On a refusal the core removes the pending event and its
+  dependents, computes the visible state again, and returns a `Refused`
+  change with the reason, so the view or the shell can show it.
+- **CLIENT-49.** A prediction covers what the client holds:
+  - The plan lists, for each event binding in a template, the lookups its
+    handler performs, with the binding's arguments as parameters. The server
+    sends the rows those lookups return for the mounted items, cleared for
+    the viewer, with the window. These are the _support rows_. They are
+    bounded by the window.
+  - A view stage whose inputs the client holds is computed again by the
+    recomputing evaluator.
+  - A view stage the server evaluates, such as a count over rows the client
+    does not hold, is predicted through its operator's incremental form where
+    it has one, applied to the confirmed output.
+  - Where neither applies, the hole keeps its confirmed value until the frame
+    arrives.
+- **CLIENT-50.** A handler that needs a row the client does not hold is not
+  predicted. Its event is sent, and its outcome arrives in a frame. The
+  compiler reports, for each event binding, whether its handler can be
+  predicted and which holes of the template the prediction covers.
+- **CLIENT-51.** A view inside a trusted surface is drawn from confirmed rows
+  only.
+
+### A shared editor
+
+- **CLIENT-81.** An editor bound to a text field (DATA-81) keeps its
+  document in the component (CLIENT-11). A person's change is applied in
+  the editor at once and sent as an edit event stated against the last
+  version the client has confirmed. Edits made while one is unconfirmed
+  are sent together in the next event. An unconfirmed edit is a pending
+  event like any other (CLIENT-42 to CLIENT-51): it is shown, it is
+  confirmed or refused by the server's outcome, and it is never dropped
+  without a report.
+- **CLIENT-82.** A client that has an editor on a text field is sent that
+  field's changes as edits with their versions, and not as the whole text.
+  The editor maps them over its own unconfirmed edits, by the mapping of
+  DATA-82, which the core in the browser supplies. Every other reader of
+  the field is sent its value.
+- **CLIENT-83.** An editor draws a highlight for each range its host
+  passes, between the offsets the core gives for the range's anchors,
+  mapped over the editor's unconfirmed edits. It never decides where an
+  anchor is and never writes one. Elements the host places beside the text
+  name a range and are laid out beside its first line.
+- **CLIENT-84.** A selection event from an editor carries its offsets, the
+  version they are stated against, and whether unconfirmed edits lie
+  before them. A handler makes anchors from it (DATA-85).
+- **CLIENT-85.** Carets and selections in a text field are presence. Every
+  text field has a room of its own (CLIENT-94), which no pattern declares and
+  no pattern's code reads. An editor bound to the field is what uses it: the
+  editor publishes its focus and its selection as the session's value, and
+  draws the entries of the others. The room's messages, its bounds, and the
+  removal of an entry are those of every room (CLIENT-94 to CLIENT-97). Its
+  policy is the text field's. A session that may read the field is sent the
+  carets (LABEL-95), and a session publishes one where an edit of the field by
+  its principal would be admitted (LABEL-106), so a reader with the editor
+  open is shown who edits and shows no caret of its own. The server states
+  each entry's principal, and no client names itself. The editor's element may
+  be passed a collection of profile records
+  ([LANG-135](02-pattern-language.md)). It labels a caret with the
+  `displayName` of the record whose `principal` is the entry's, and draws the
+  caret with no name where there is none. It colors a caret by the entry's
+  number, which is the same for every viewer of the room. A text field's room
+  adds one rule. A selection is stated against a version of the field, is
+  shown when the receiver reaches that version, and is discarded when the
+  receiver has passed it without the edits to map it. A failure of presence
+  clears carets and never makes the editor read-only.
+
+### Presence
+
+Presence is for what sessions show each other while something is
+happening: a pointer on a canvas, an item being dragged, who has a list
+open. It is fast, it has no history, and each session owns what it shows.
+A pattern declares it as a field ([LANG-130](02-pattern-language.md)), and
+a [guest frame](#guest-frames) reads and writes the same rooms.
+
+- **CLIENT-94.** A _room_ is named by a presence field and the instance or the
+  row that owns it. A session is in a room while it holds a subscription whose
+  view reads the field or its entries, for that instance or for a row in the
+  subscription's window, and while it may read the field (LABEL-106). The
+  server derives this from the subscription and the plan, and no message joins
+  or leaves a room. A session in a room has at most one _entry_ there, however
+  many of its views read the room. It has one while its value of the field is
+  not `undefined`, which a default makes true from the start. The server host
+  gives an entry a number when it is first published, unique in the room for
+  as long as the host holds the room, and states with it the session's
+  principal ([CONN-9](17-connection-and-compatibility.md#opening-a-session)).
+  Two sessions of one principal have two entries. An entry names no session:
+  its number means nothing outside its room. An entry lasts until its
+  session clears it or leaves the room, and no time removes one: a mark
+  such as "is typing" is cleared by an event of the pattern.
+- **CLIENT-95.** A write of a presence field is applied in the client at once.
+  Where the handler that wrote it writes only presence and session-scope
+  fields, the client then publishes the value in a `present` message, and
+  nothing else is sent (CLIENT-52). The client publishes a room's value at
+  most once for each animation frame and at most at the rate `welcome` states.
+  It always publishes the latest value, so a value that was replaced between
+  two publications is never sent. Where the handler also writes a stored
+  field, the presence write is part of the event's prediction: the client
+  shows it at once, publishes it when the event commits, and undoes it when
+  the event is refused (CLIENT-54). The other sessions therefore see a drag
+  end after the row it moved has its final position, and never before. The
+  server discards a presence write in a handler it runs. A write of a value
+  whose encoding is larger than the bound `welcome` states for presence fails
+  in the client, as a write over the largest value fails
+  ([CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds)). When a
+  session leaves a room, by unsubscribing, by moving its window, or by ending,
+  its entry is removed for the others. Its value stays in its client and is
+  published again when it is in the room again.
+- **CLIENT-96.** The server sends a session the entries of each room it is in,
+  in `presence` messages: every entry after the `first` of the subscription
+  that put it in the room, and each change after that. A message states
+  entries and not a history: the latest value of each entry that changed since
+  the last message to that session, and each entry that was removed. A removal
+  is always sent. A `presence` message has no sequence number of CLIENT-14,
+  and a client that subscribes again is sent its rooms whole. The client holds
+  the entries in the core, as rows of a relation that it never sends and never
+  stores, and the last stage of a view reads them (CLIENT-55). The session's
+  own entry is the client's own value, marked `own`, and waits for no message.
+  A reference to a row in an entry's value is a reference like any other: it
+  grants nothing, and the receiver reads through it as itself (DATA-10). While
+  a client has no connection, each room holds its own entry alone.
+- **CLIENT-97.** Presence never delays a stored write and never fails one. A
+  `present` message is not an event: it has no client event identifier, no
+  outcome, and no retry, and it enters no queue of a space. A room that the
+  server cannot serve, a `presence` message lost with its connection, a
+  publication over a bound, and a session that the server tells its entry is
+  not relayed each change what the others are shown and nothing else. Every
+  view still shows its stored rows, every event still commits, and an editor
+  still edits (CLIENT-85). After a plan upgrade that changes a presence
+  field's type, the server empties the field's rooms, and each client
+  publishes again under the new plan (CLIENT-26).
+
+### Session-scope rows
+
+Session-scope rows are held by the client and are never written to the
+server's durable store (DATA-24).
+
+- **CLIENT-52.** A handler that writes only session-scope rows runs on the
+  client, and its result is final there. Nothing is sent. Where a handler
+  runs follows from the scopes of the rows it writes and from nothing
+  else: a bound handler that the pattern does not return is sent as a
+  verb is when it writes a row of another scope.
+- **CLIENT-53.** A handler that reads session-scope rows and writes rows of
+  another scope runs on the client as a prediction and on the server for the
+  commit. The plan lists the session-scope fields the handler reads, and the
+  `event` message carries their values. On the server they are inputs of the
+  event, with the label of a value the acting principal supplied.
+- **CLIENT-54.** A session-scope write by such a handler, such as clearing a
+  draft after a send, is applied by the client and discarded by the server.
+  The client makes it final when the event commits and undoes it when the
+  event is refused, so a refused send returns the draft.
+- **CLIENT-55.** The last stage of a view, which reads session-scope rows, is
+  evaluated by the core in the browser. A value that stage computes for a
+  hole whose sink class is not plain display is checked by the kernel in the
+  browser against that sink class before the host receives it.
+- **CLIENT-56.** A rule cannot read session-scope rows, and a plan in which
+  one does is rejected.
+
+### The first screen
+
+A first screen is one request and one response, as
+[the budgets](01-targets-and-measurement.md#what-the-end-to-end-budgets-leave)
+require.
+
+- **CLIENT-57.** The `first` message carries everything the first screen
+  needs: every plan the client lacks, with its templates and the handler
+  functions the client may predict; the rows of each window; the support
+  rows; values from other spaces; and the positions. The client sends
+  nothing more before the screen is interactive. The transport counts one
+  sequential round trip.
+- **CLIENT-58.** A template the client has never received is unseen content,
+  and the cold-open target covers delivering it.
+- **CLIENT-59.** The `first` message also carries a change list, in the
+  encoding of a frame's, that fills every hole of the first screen. The
+  server evaluates the per-user stage, and the session stage with the
+  defaults of a new session, to produce it. The host can apply it before the
+  worker has started. When the core has installed the plans and the rows it
+  takes over, and its first change list for unchanged state is empty. A
+  `subscribe` says whether the client needs this change list. A client
+  whose worker is already running does not ask for it, so a move from one
+  space to another inside a running application carries rows only.
+- **CLIENT-79.** The HTTP response that carries a first screen is issued
+  for a session the server has already authenticated, and the request
+  names that session. The response states the session's generation and
+  positions and its place in the session's sequence of messages
+  (CLIENT-14). The identifiers and the label dictionary entries it carries
+  are recorded for the session as a `frame`'s are (CLIENT-18, CLIENT-20).
+  A `frame` that arrives on the socket before the response is applied
+  after it or dropped by its number, so a race between the two never moves
+  the client to an earlier state.
+- **CLIENT-60.** A value from another space that the first screen shows is
+  read with the rows of the first screen as its parameters. Author badges
+  for a window of 50 messages are read for the authors of those 50 rows. The
+  server reads such values in parallel under a deadline, as
+  [Across spaces and servers](12-across-spaces-and-servers.md) describes, and
+  each one passes the delivery check of CLIENT-62.
+- **CLIENT-61.** Of the 200 ms the cold-open budget leaves, the client's
+  share, from the first byte of the response to an interactive screen, is
+  proposed as 60 ms at the median and 150 ms at the 95th percentile, measured
+  in a browser.
+
+Which side does what at open is a measured choice among four options:
+
+| Option | The server at open | The client at open | Cost elsewhere |
+| --- | --- | --- | --- |
+| Compute on open | Wakes the space, evaluates the first-screen queries through indexes for this viewer, and sends plans and rows | Instantiates templates and fills holes | None. Nothing is stored. |
+| Resolved first frame | As above, and also evaluates the per-user and session stages and fills the templates | Displays the frame, then takes over the session stage | The server runs the client's stage once per open |
+| Stored first screen | Reads first-screen rows kept per label class | Instantiates templates and fills holes | Maintenance at write or park time, storage, and invalidation |
+| Warm ahead | Starts waking the spaces a first screen links to before they are opened | Nothing extra | Work for opens that do not happen |
+
+The starting point is to compute on open and send a resolved first frame, as
+CLIENT-59 describes, because it stores nothing and needs no invalidation. A
+first screen is stored only where measurement shows that computing it
+exceeds the server's share of the budget. Every option keeps the same
+bounds: one response, work proportional to the visible window, and no
+dependence on history. Sending the first screen as streamed HTML is not the
+starting point, because it needs every component to render identically on
+the server and in the browser.
+
+### What a client is sent
+
+- **CLIENT-91.** The component library has two controls for a principal,
+  and they are the only places where a principal's identifier is text.
+  `cf-principal` takes a `Principal` and shows its identifier in the text
+  format of [IDENT-1](22-identity-and-delegation.md#principals), with an
+  action that copies it. `cf-principal-input` takes text that a person
+  types or pastes, and its event carries the `Principal` the host parsed
+  from it. It sends no event for text that is not an identifier. The
+  first control's hole has the sink class of text and is checked as any
+  hole is (CLIENT-62). The principal in the second control's event is an
+  argument a client supplied: it proves nothing about the person it
+  names (LANG-32), and a handler that addresses or admits someone by it
+  checks it as LANG-34 says. No hole and no event gives a pattern's code
+  the identifier as a string (LANG-81). The names are placeholders.
+- **CLIENT-92.** The file control lets a person pick files. When the
+  person picks, the host uploads each file (EFFECT-57) and then sends the
+  control's event once, with the name and the blob reference of each
+  file that was stored, each with its receipt. The progress of an upload
+  is the control's own display and is no state of the pattern. A file
+  whose upload is refused is left out, the control shows why, and no
+  event is sent where none was stored. An element that shows a file
+  takes a `BlobRef` (LANG-124). The host fetches the bytes (EFFECT-59)
+  and gives the element an object location that lasts as long as the
+  element. It puts in the page no location that names the bytes or
+  holds a token. It shows the bytes only through elements that run no
+  script from them, an image, an audio or a video element, and a
+  download, and it never navigates to them or places them in a frame.
+- **CLIENT-62.** Each value is checked against the sink class of its hole and
+  the viewer's clearance on the server, once, before any byte of the response
+  is produced. A value that fails is replaced by the refusal in every
+  representation the response carries: rows, support rows, filled holes,
+  diagnostics, and error text.
+- **CLIENT-63.** A sink check that cannot parse its input refuses. A value
+  for a hole that makes the browser load a URL is refused when no URL can be
+  read from it.
+- **CLIENT-64.** The word "authenticated" is used for a check of a signature
+  or a keyed code that a verifier performs. A token the server issues for a
+  client to present later is keyed and is verified where it is used.
+
+### Trusted actions
+
+A reviewed surface is a template hash and an action node within it, endorsed
+by a trust statement over the hash. The template declares the action's
+_disclosure set_, which is the bindings a person must have seen for the
+action to mean what the surface says, and which handler arguments are bound
+to which holes.
+
+The first implementation follows the specification as written (§6, §18.4):
+the server materializes a canonical labeled review tree at a stated position,
+computes the snapshot digest over that tree, and verifies a gesture bound to
+it. This is the one case in which a rendered tree is stored. Verifying by
+recomputing the disclosure set is a row in
+[Rulings needed](08-labels-and-policy.md#rulings-needed).
+
+- **CLIENT-65.** Evidence of a gesture is produced by the shell's own surface,
+  outside every pattern's elements, and is signed with the session's signing key
+  ([IDENT-4](22-identity-and-delegation.md#principals)). The signature covers
+  the plan hash, the template hash, the action node, the session's handles for
+  the instance and the owning row the action belongs to, the positions the
+  surface was drawn at, the digest of the disclosed values, the values the
+  person entered, a nonce the server issued, and the time of the gesture.
+- **CLIENT-80.** When the server issues a nonce for a review, it records
+  with the nonce the instance, the owning row, the template hash, the
+  action node, and the positions of the review. When it verifies evidence
+  it takes the instance and the row from that record and from nowhere
+  else, and refuses evidence whose signed handles differ from the record.
+  Two items of a list that show the same values share a plan, a template,
+  and an action node, and evidence of a gesture on one does not authorize
+  the action on the other.
+- **CLIENT-90.** A client asks for the nonce of a template's reviewed
+  action (PLAN-100) with `review`, which carries the instance, the owning
+  row, the template hash, the action node, and the positions the client's
+  rows are current at. The server returns `nonce` and keeps the record of
+  CLIENT-80. A client asks when it draws the action's element or when the
+  element takes focus, so the gesture itself sends one `event`. Asking
+  ahead admits nothing the person did not see: the evidence states the
+  positions, and a disclosed value that changed after them refuses the
+  action (CLIENT-72). A nonce admits one event and lapses at the time
+  `nonce` states. The server keeps at most a configured number of unspent
+  nonces for a session and answers `busy` beyond it (CLIENT-24), and a
+  session with an `acts-for` link is sent none (IDENT-15). The shell
+  signs the evidence when the person acts on the element that the host
+  drew from the template (CLIENT-31). No code of a pattern and no guest
+  frame takes part in it.
+- **CLIENT-66.** The server verifies the signature and each covered field. It
+  does not construct evidence, and no field has a default. An action with no
+  evidence is refused (LABEL-25).
+- **CLIENT-67.** The server builds the action's arguments from the template's
+  declared bindings and its own rows. It accepts a client's value only for a
+  hole the template declares as a person's input. It reads no binding from
+  the evidence, and takes the row the action applies to from the nonce's
+  record (CLIENT-80) and not from the event that carries the evidence.
+- **CLIENT-68.** The positions in the evidence are not later than the
+  space's current positions.
+- **CLIENT-69.** The nonce is consumed in the transaction that commits the
+  handler, in the monotone plane of LABEL-51. A nonce is refused a second
+  time after a restart.
+- **CLIENT-70.** A plan is endorsed only by a trust statement that names its
+  hash. With no list of endorsements, no plan is endorsed.
+- **CLIENT-71.** A policy that requires a further proof of presence refuses
+  the action when no verifier for that proof is configured.
+- **CLIENT-72.** Authorization, grants, and labels are evaluated at commit
+  against current state. A change to a reviewed binding after the cited
+  positions refuses the action and returns the new value. A change outside
+  the disclosure set does not.
+- **CLIENT-73.** An action whose policy requires it is confirmed in a surface
+  the shell draws outside any pattern's box. A guest frame cannot appear
+  inside it.
+- **CLIENT-93.** The component library has one control by which a
+  pattern's view asks the person to make a space or to change one,
+  `cf-space-act`. Its `act` is one of five:
+
+  | Act | The view proposes | The shell sends |
+  | --- | --- | --- |
+  | `create` | A pattern reference for the root, a value for each input the reference leaves unbound, and subjects with their roles | The run of [SHARE-24](23-sharing-and-invitations.md#product-protocols) |
+  | `grant` | A subject and a role | `grant` |
+  | `revoke` | A subject | `revoke` |
+  | `leave` | Nothing | `leave`, and the steps of [SHARE-21](23-sharing-and-invitations.md#product-protocols) |
+  | `delete` | Nothing | `delete` |
+
+  Every act but `create` is on one space: the one the instance is in, or
+  the one that holds what a reference the view passes names. When the
+  person uses the control, the shell opens its own surface (CLIENT-73).
+  The surface shows the act, the space, every proposed argument, and
+  what [SPACE-18](21-spaces-and-membership.md#the-space-instance) adds.
+  What the view proposed is a value a hole was sent, and it proves
+  nothing. The events are the person's own: the shell builds them from
+  what its surface showed and produces the evidence of SPACE-25 for each
+  reviewed verb, each with its own nonce, and one act of the person on a
+  surface that showed several grants covers each of them. The control
+  does nothing in a session with an `acts-for` link, and nothing where
+  `me` shows a role that does not admit the act. A guest frame holds no
+  such control and opens no such surface. The shell then sends the
+  control's event to the verb it is bound to: for `create` a reference
+  to the new root and the subjects that were granted, for `grant` and
+  `revoke` the subject and the role, and for the others an event with
+  no argument. That event is a step of a run (SHARE-18) and is sent
+  once. Where the act ends the person's role in the space that holds the
+  pattern's instance, the step comes before the act, and in every other
+  case after it. The event's arguments are arguments a client supplied
+  (LANG-32) and prove nothing about what was granted, so a roster verb
+  that only an owner may send declares that (SHARE-23). No handler, rule,
+  effect, or tool sends `create` or a reviewed verb of a space instance
+  (SPACE-4, SPACE-18). The name is a placeholder.
+
+What a server cannot establish is stated to policy as a lower assurance
+level: that the values were drawn as specified, that nothing covered them,
+and that a person made the gesture. The boundary of a trusted surface is the
+browser tab and the shell. It does not cover a compromised operating system.
+A platform authenticator proves presence and nothing about what was
+displayed.
+
+### Links and the title
+
+A pattern's code changes nothing of its host. It supplies values in three
+declared places, and the host acts on them: the destination of an inside link,
+the destination of an outside link, and a title ([LANG-138 to
+LANG-140](02-pattern-language.md#views)).
+
+- **CLIENT-108.** The _host application_ is whatever mounted the address: the
+  shell, or an application that draws an address in an element of its own page
+  (IDENT-22). Only the host application changes a page's location, its
+  history, and its title, and only it opens a window. The shell does so for
+  its own page. A mount in another application's page changes none of them: it
+  hands that application each request to show an address, each request to open
+  an outside location, and each title, and the application decides. An inside
+  link opens nothing where the application takes no such request. No other
+  path reaches the page: a template holds no script, no closure of a pattern
+  runs on the main thread (CLIENT-30), and the sandbox of a guest frame admits
+  neither a new window nor a navigation of its parent (CLIENT-74).
+- **CLIENT-109.** For the `href` hole of an inside link the server sends the
+  canonical address of what the reference designates
+  ([ADDR-11](18-addresses.md#one-encoding)), written with identifiers and with
+  the authority of the deployment that holds the target's space. The plan
+  verifier refuses such a hole over a column that is not a reference to an
+  instance or to a row (CLIENT-27). Where the viewer may not read the
+  reference, or the existence of its target, the hole is refused, the client
+  is sent no address, and the link is drawn as its children (DATA-61,
+  ADDR-15). The host acts on the person's own activation of the element and on
+  nothing else: a pointer or keyboard event that the browser marks as trusted.
+  The shell then shows the address as [ADDR-21](18-addresses.md#resolution)
+  places it in a location, in a new tab where the person asked the browser for
+  one, and by a session with the deployment the address names where that is
+  another (ADDR-5). The client does the same with the result of a committed
+  event whose result type is `Opened` (LANG-139), once, when the confirmed
+  outcome arrives, for the session whose person sent the event by a trusted
+  activation of a mounted control, and only while the view that sent it is
+  still mounted. A predicted outcome opens nothing. Neither does an outcome
+  that is refused, withheld, or undisclosed, an event sent again after a
+  reconnection or a reload, or an event no gesture sent.
+- **CLIENT-110.** The `href` hole of an outside link has a sink class of its
+  own. The value is read as a URL (CLIENT-63), and it is refused unless its
+  scheme is `http`, `https`, `mailto`, or `tel`. An `http` or `https` location
+  also names a host and holds no user name and no password. The server sends
+  the value only where [LABEL-109](08-labels-and-policy.md#observations)
+  admits its release to the destination, and the host decides nothing about it
+  (CLIENT-2). A refused link is drawn as its children, and the client is sent
+  no URL for it. The client requests nothing from the location before the
+  person activates the link: no preview, no icon, and no load ahead of the
+  gesture. On the person's trusted activation the host application opens an
+  `http` or `https` location in a new browsing context that has no opener and
+  is sent no referrer, and never in the page or in a frame of the page. It
+  hands a `mailto` or `tel` location to the device's program for that scheme.
+  No surface of the host reviews a URL.
+- **CLIENT-111.** The title of the instance the address designates is sent
+  with the first screen and with each change, checked as a hole of the sink
+  class of text is (CLIENT-62). The host application shows it as plain text
+  where it names what is open, as the shell does in the page's title, and may
+  shorten it. A title that is `undefined`, empty, or refused leaves the host's
+  own name for the address. The title of an applied pattern reaches the host
+  only where the mounted pattern uses it in its own. The host writes a title
+  to no row and sends it to no server. A list of recent addresses that keeps
+  titles keeps them on the device.
+
+### Guest frames
+
+A guest frame is a `cf-iframe` guest: unrestricted browser code in a
+sandboxed frame, used where a pattern needs something the language does not
+express. A pattern declares a guest and its contract
+([LANG-133](02-pattern-language.md)). The bridge below is built from this
+engine's own parts: values, rows through windows, verbs with outcomes, and
+presence.
+
+- **CLIENT-74.** The host makes a guest's frame through the `cf-iframe`
+  component, from the files its guest node names
+  ([PLAN-104](03-compiler-and-plan.md), CLIENT-105). The frame is a `srcdoc`
+  document whose `sandbox` attribute holds `allow-scripts`, so its origin is
+  opaque: it has no storage, no cookie, and no access to the page that holds
+  it. The host builds the document from the guest's document, places the
+  guest's script in it, and replaces each `cf-asset:` reference in the
+  document with a `data:` location of that asset. The content security policy
+  is written into the document by the host and enforced by the browser. It
+  starts from `default-src 'none'`. It admits the one script by its hash, the
+  compilation of WebAssembly, inline styles, a worker made from a `blob:`
+  location, and images, fonts, and media from `data:` and `blob:` locations.
+  It admits no connection, no frame, and no form target. A guest has no
+  network access. Beyond that the frame is given only what its guest node's
+  grants state (LANG-133), each a thing a game asks for: `pointer-lock` adds
+  the `sandbox` token that allows it, `gamepad` lets the frame read
+  controllers, and `autoplay` lets media start with no gesture. A frame whose
+  node states none has none of them. No declaration grants fullscreen, which
+  would let a guest cover a surface the shell draws (CLIENT-73), or a camera,
+  a microphone, a location, or a read of the clipboard.
+- **CLIENT-75.** To the engine a guest is an opaque function. The host keeps
+  one label per frame, which is the join of the labels of everything delivered
+  to the frame since it was made and only grows
+  ([LABEL-107](08-labels-and-policy.md)). Every event and every presence value
+  that leaves the frame carries that label and is checked as any flow is, at
+  the commit and at the relay, and the client's prediction gives the verdict
+  first (CLIENT-20). The label is kept per frame because no frame reaches
+  another frame's window: each guest's frame is inside a shadow tree and has
+  an opaque origin, and T-CLIENT-16 proves in each supported browser that a
+  guest finds no window but its parent's. In a browser where that fails, the
+  host keeps one label for all the guest frames of a page. That a frame's
+  output carries the join of what it was given is a ruling the owner has made.
+- **CLIENT-76.** A guest is given what its guest node binds and nothing else:
+  values, rows, the entries of rooms, and, where the node has them, `self` and
+  `participants`. It changes things in two ways only: an event to a bound verb
+  or field, and its own entry in a bound room. An event from a guest is an
+  event of the session, with the session's principal, a client event
+  identifier, a prediction, and an outcome. It differs from an event of the
+  template in what it proves. It never carries evidence of a gesture
+  (LABEL-25), so no trusted-action write is admitted from one
+  ([LANG-121](02-pattern-language.md)). Its arguments have the integrity of a
+  value the session's principal supplied, and not the pattern's. A row it
+  names proves nothing (DATA-61).
+- **CLIENT-77.** Events and presence values from a guest are input a machine
+  paces (LABEL-58). The host sends a guest's events at no more than the rate
+  the deployment sets for such input
+  ([SERVER-25](11-server-host.md#the-sequencers-queue)), holds a stated number
+  beyond it in order, and answers a call beyond that with `busy`. The server
+  applies the same cap, because a modified client applies none.
+- **CLIENT-78.** The bridge is designed for this engine and keeps nothing of
+  an earlier bridge. A guest is given no cell, no path into a pattern's state,
+  no write to a field it has no verb for, no query language, and no SQLite
+  database. What it stores, it stores as rows through verbs. What it queries,
+  it reads through the collections the pattern passes, and it pages and
+  filters them through events bound to fields (LANG-134). What it shares
+  without storing is presence (CLIENT-102).
+- **CLIENT-98.** The host and a guest speak over a message channel. When the
+  frame's document has loaded, the host posts one message to the frame's
+  window that carries one port of a new channel, and every later message
+  travels over that port. The guest accepts that one message from its parent
+  window and no other, so no other frame speaks to a guest or as its host. A
+  message is a value the structured clone algorithm copies, with a `kind`. The
+  bridge has a version, a small integer. A guest node states the version its
+  guest was built for (PLAN-104), the guest states it in `hello`, and a host
+  implements every version that a plan it can load may state, because a stored
+  guest is not built again when a host changes. Version 1 has these kinds:
+
+  | Kind | Direction | Carries |
+  | --- | --- | --- |
+  | `hello` | Guest to host | The version, and for each collection among the inputs the first window the guest asks for |
+  | `init` | Host to guest | One snapshot: each input, the entries of each room, `self` and `participants` where the node has them, the list of assets, the ambient theme, and the bounds on events, presence values, and windows |
+  | `update` | Host to guest | What changed since the last message: values, rows of each collection, entries, profile records, and the theme |
+  | `call` | Guest to host | A call number, a verb's name, and its arguments |
+  | `outcome` | Host to guest | A call number and the call's outcome (CLIENT-101) |
+  | `present` | Guest to host | A presence member's name and the session's value for it, or none to clear it |
+  | `window` | Guest to host | A collection's name, a cursor, and a count |
+  | `asset` | Guest to host, and back | A path or a blob reference, and in return its bytes and media type, or that there is none |
+
+- **CLIENT-99.** `init` is sent when the guest has said `hello` and each input
+  either has a value or has a reason it is unavailable (VIEW-79), which `init`
+  then states in its place. A guest therefore starts from one consistent state
+  and never reads its inputs one at a time. An `update` holds changes that the
+  client applied in one step (CLIENT-16), so a guest never sees part of a
+  commit. The host sends at most one `update` for each animation frame, and
+  none while the frame is hidden: a guest that is shown again is sent the
+  state as it then is. A guest is shown pending events as a template is. Its
+  inputs hold the client's prediction (CLIENT-42), and the `update` that
+  follows a refusal takes the prediction back.
+- **CLIENT-100.** A value crosses the bridge by a fixed mapping. A boolean, a
+  number, a string, and `undefined` are themselves. A `bigint` is a `BigInt`,
+  a decimal is its text, bytes are a `Uint8Array`, and a literal union is its
+  string. A record is an object and an array of values is an array. A blob
+  reference is an object with its media type and its size, whose bytes the
+  guest asks for with `asset`. A reference to a row is a _handle_: a string
+  the host makes for one frame, which names the same row for as long as that
+  frame lives and means nothing outside it. A guest keys its own state by
+  handles. The host maps a handle to an identifier the server sent the session
+  (CLIENT-18) and refuses one the frame was not given. A `Principal` is a
+  handle as well (CLIENT-103). A row is an object with its handle and the
+  fields that the contract's row type names, and a field the contract does not
+  name is not sent. A collection is given through a window, as a list is
+  (CLIENT-34). `init` holds the rows of the first window, or of the largest
+  window the bounds allow where the guest asked for none, and says whether
+  there are more. An `update` states the rows added with their places, the
+  rows removed, the rows moved, and the fields that changed. The guest moves a
+  window with `window` (CLIENT-35), and holds no row outside its windows.
+- **CLIENT-101.** `call` sends an event to the verb or the field that the
+  attribute binds. The host checks the arguments against the contract's event
+  type and refuses a call that does not fit, without sending it. A call ends
+  in one `outcome`, sent once, when it is final: `committed`, with the verb's
+  result and a handle for each row the event made, each where the session is
+  shown it ([CALL-11,
+  CALL-12](20-invocation-and-outcomes.md#what-an-outcome-holds)); `refused`,
+  with the class and the reason the session is shown; `fault`; `busy`, for a
+  call over the cap of CLIENT-77; or `closed`, where the frame's plan changed
+  or the frame is ending. A `busy` outcome of the server is retried by the
+  client (CLIENT-24) and is not shown to the guest.
+- **CLIENT-102.** A presence member gives a guest the room of the field it is
+  bound to (CLIENT-94). `init` and `update` hold the room's entries, each with
+  its number, the handle of its principal, whether it is the session's own,
+  and its value. `present` sets or clears the session's own value. A session
+  has one entry in a room whether the template, one guest, or several guests
+  write it, and the last write is its value. The host checks a value against
+  the contract's type and applies and publishes it as CLIENT-95 says, with the
+  frame's label as the value's label (CLIENT-75), within the bounds of
+  [SERVER-59](11-server-host.md#presence). In a frame whose node has no
+  `self`, the session's own entry is given with no handle for its principal,
+  so presence does not tell a guest who is looking.
+- **CLIENT-103.** A `Principal` is opaque to a guest, as it is to a pattern's
+  code ([LANG-81](02-pattern-language.md)). It crosses the bridge as a handle,
+  as a row does (CLIENT-100): a string the host makes for one frame. The
+  handle stands for the same principal wherever that principal appears in the
+  frame, in an input, a row, an entry, a profile record, or an outcome. It
+  means nothing in another frame, to another viewer, or after the frame ends.
+  The host keeps the map from handles to principals, and no message gives a
+  guest a principal's identifier. A guest keys what it keeps about a person by
+  the handle, and compares the writer of an entry with a participant by it. It
+  gives one back as an argument typed `Principal`, which the host turns into
+  the principal, and the host refuses a string the frame was not given. A
+  handle sent as an argument of any other type is a string that names nobody.
+  What every viewer has to agree on about a person, such as a color, is
+  therefore a field of a profile record or of a row, and is not computed from
+  a handle. A profile record (LANG-135) crosses as an object with `id`, which
+  is the handle, `displayName`, and the further fields the contract asks for.
+  `self`, where the guest node has it, is the viewer. Its `id` stands for the
+  session's principal, which the host states and no value of the pattern
+  supplies. Its other fields are those of the bound record where that record's
+  `principal` is the viewer, and are `undefined` otherwise. `participants`,
+  where the node has it, holds one object for each entry of the member list
+  whose subject is a principal ([LANG-129](02-pattern-language.md)), with its
+  `role`, and with the fields of the bound record whose `principal` is that
+  member where there is one. The `everyone` entry is no participant. A field
+  the viewer may not read is `undefined`. A change of the member list or of a
+  record is an `update`. A frame whose node has neither is given neither, and
+  is not told who is looking (CLIENT-102).
+- **CLIENT-104.** `init` lists each file under the guest's assets directory
+  with its path, its media type, and its size. A guest asks for one with
+  `asset` and is given its bytes, which it uses as they are or through a
+  `blob:` location it makes itself. A `cf-asset:` reference in the document is
+  replaced before the frame is made (CLIENT-74). The bytes of a blob reference
+  among the inputs are given the same way, after the host has fetched them as
+  [EFFECT-59](10-effects-and-agents.md#files-a-person-uploads) says, and they
+  join the frame's label. No request leaves the frame for any of these.
+- **CLIENT-105.** The client fetches a guest's files when it first mounts a
+  guest node, by a request outside the socket with the session's token in a
+  header ([CONN-13](17-connection-and-compatibility.md#opening-a-session)).
+  The request names the plan by its hash and the file by its specifier. The
+  server returns the bytes to a session that may receive the plan (LABEL-96),
+  and the uniform refusal to any other. The client checks each file against
+  the hash in the guest node and makes no frame from a file that differs. A
+  file's bytes never change under a plan's hash, so the client keeps them for
+  as long as it keeps the plan. No `first` and no `frame` carries a guest's
+  file (CLIENT-86).
+- **CLIENT-106.** The authoring package ships a _guest module_, which a
+  guest's source imports and its build includes. It does the handshake of
+  CLIENT-98, holds the current state, and types everything from the contract.
+  `connect<Contract>()` resolves after `init` to an object with these members:
+
+  | Member | Gives |
+  | --- | --- |
+  | `inputs` | The current value of each input. A collection is an array of the rows in its window |
+  | `onChange(fn)` | A call of `fn` after each `update`, with what changed |
+  | `verbs.name(args)` | A promise of the call's outcome |
+  | `presence.name` | `entries`, `set(value)`, and `clear()` |
+  | `self`, `participants` | The profile records, where the contract has the members |
+  | `rowId(row)` | The row's handle |
+  | `window(rows, cursor, count)` | Moves a collection's window |
+  | `assets.bytes(path)`, `assets.url(path)` | An asset's bytes, and a `blob:` location for them |
+  | `theme` | The ambient theme's values |
+
+  The messages of CLIENT-98 are the contract, and the module is one client of
+  them: a guest that speaks the messages without the module is served the
+  same. The package also ships a host for tests, which speaks the same
+  messages to a guest's code with no engine behind it.
+- **CLIENT-107.** A frame lives for as long as its guest node is mounted.
+  Unmounting ends the frame and its label. Mounting again makes a new frame,
+  with an empty label, that starts from `hello`. A plan upgrade that changes a
+  guest node mounts it again (CLIENT-26). A guest node inside a list has one
+  frame for each mounted row, which the list's window bounds (CLIENT-34), and
+  the host mounts no more frames on a page than the bound it states. When the
+  session may no longer read something a frame was given, an `update` removes
+  it (CLIENT-21), and the frame's label keeps what it had. A guest frame draws
+  no trusted surface (CLIENT-73) and holds no space control (CLIENT-93).
+
+## Failure modes this design rules out
+
+| Failure | Prevented by | Found by | Evidence |
+| --- | --- | --- | --- |
+| Client behavior is implemented as functions in the server's process, with no browser, no component, and no element | CLIENT-1, CLIENT-9, TGT-3 | T-CLIENT-1 | C-155, C-166, A-353 |
+| Component names map to plain HTML elements in place of the registered components | CLIENT-9 | T-CLIENT-1 | C-155 |
+| A plan carries two encodings of one screen, and readers disagree on which is used | CLIENT-27, the single template representation | T-CLIENT-2 | C-156 |
+| Every hole of a template is bound to the same column | CLIENT-27 | T-CLIENT-2 | C-156 |
+| An unsupported JSX value, event attribute, or component is dropped or compiled to an empty element, with no diagnostic | CLIENT-28, CLIENT-29 | T-CLIENT-2, T-CLIENT-7 | B-111, C-025 |
+| Input can bind only to a client-local string slot, and an event only to a declared handler name | CLIENT-11, CLIENT-30, CLIENT-52 to CLIENT-54 | T-CLIENT-13 | C-017 |
+| Hydration is reported by constants the code under test writes, and an unrelated page is accepted as adopted | CLIENT-59 | T-CLIENT-9 | C-157, A-340 |
+| A value from another space on the first screen is a full scan, not parameterized by the visible rows, and bypasses the render check | CLIENT-60, CLIENT-62 | T-CLIENT-9, T-CLIENT-10 | C-158 |
+| A first screen needs a second request for templates, rows, or children | CLIENT-57, CLIENT-58 | T-CLIENT-9 | A-341, A-342 |
+| A value redacted in one representation of a response is sent in another | CLIENT-62 | T-CLIENT-10 | C-160 |
+| A value with no recognizable URL is admitted to a hole that loads one | CLIENT-63 | T-CLIENT-10 | C-161 |
+| "Authenticated" output has no signature or keyed code, and an action token is an unkeyed hash that nothing checks | CLIENT-64 | T-CLIENT-12 | C-159 |
+| Every identifier ever issued to a session, with its label identifiers, is sent on every message | CLIENT-19, CLIENT-20 | T-CLIENT-3 | C-162 |
+| A prediction is a list of row operations written by hand, and not the handler | CLIENT-43 | T-CLIENT-4, T-CLIENT-5 | C-163 |
+| Subtracting a rejected prediction from view state leaves negative counts when another person's edit arrived first | CLIENT-42, CLIENT-45 | T-CLIENT-4 | A-045 |
+| A confirmed row arriving before its acknowledgment is shown twice | CLIENT-16 | T-CLIENT-4 | C-163 |
+| A server message applied twice or out of order corrupts confirmed state | CLIENT-14 | T-CLIENT-3 | C-163 |
+| A pending whole-row write hides another person's confirmed edit until it settles | CLIENT-45 | T-CLIENT-4 | C-163 |
+| An event waits forever for a predecessor that never arrives | CLIENT-47 | T-CLIENT-4 | C-163 |
+| Every pending event is listed as a predecessor, so an unrelated later event is canceled | CLIENT-44 | T-CLIENT-4 | C-163 |
+| A refused event leaves its dependents on screen | CLIENT-47, CLIENT-48 | T-CLIENT-4 | C-163 |
+| The server builds gesture evidence itself, with defaults that pass, and then verifies it | CLIENT-65, CLIENT-66, LABEL-25 | T-CLIENT-12 | B-110, C-164 |
+| Evidence is unsigned, and names which stored row backs each argument | CLIENT-65, CLIENT-67 | T-CLIENT-12 | C-165 |
+| Handler arguments of a trusted action come from the request | CLIENT-67 | T-CLIENT-12 | C-164 |
+| A draw position later than the current position is accepted | CLIENT-68 | T-CLIENT-12 | C-165 |
+| Nonces are kept in memory only and can be used again after a restart | CLIENT-69 | T-CLIENT-12 | C-165 |
+| A required further proof with no configured verifier is accepted | CLIENT-71 | T-CLIENT-12 | C-165 |
+| With no endorsement list, every plan counts as endorsed | CLIENT-70 | T-CLIENT-12 | C-165 |
+| Reviewing a gesture by replaying history from a buffer that wraps during a slow review | CLIENT-72 | T-CLIENT-12 | A-050 |
+| A list keeps the whole collection on the client and pages by a lookup in it | CLIENT-34, CLIENT-35 | T-CLIENT-8 | C-166 |
+| A subscription's clearance is checked when it starts and never again | CLIENT-21 | T-CLIENT-11 | C-166 |
+| A guest frame's policy is a string that is applied to no frame | CLIENT-74 | T-CLIENT-16 | C-166 |
+| A guest keys what it keeps about a person by a display name, so two people with one name share a color, a score, or an ownership | CLIENT-103 | T-CLIENT-30 | |
+| A guest reads its inputs one at a time and acts on a state that never existed, and two writes that belong together commit apart | CLIENT-99, CLIENT-101 | T-CLIENT-29 | |
+| A page shipped with the runtime names the caller in the request body | CLIENT-13, LABEL-24 | T-CLIENT-14 | C-167 |
+| An instance, a display sink, or a commit is created per row when a list loads | CLIENT-32, CLIENT-37, D8 | T-CLIENT-8 | A-033 |
+| Derived values and view trees are stored as documents | CLIENT-32 | T-CLIENT-8 | A-034 |
+| The WebAssembly build grows past its budget through formatting and debugging code | CLIENT-12 | T-CLIENT-15 | A-005 |
+| Scope is not carried through rendering: a draft leaks between tabs, or a preference does not follow its user | CLIENT-40, CLIENT-52 to CLIENT-55, DATA-26 | T-CLIENT-13 | B-134 |
+| An action is accepted on what one screen shows, while another person's screen never shows its result | T-CLIENT-6 as an acceptance rule | T-CLIENT-6 | B-112, B-160 |
+| A trusted surface is described as covering a compromised operating system | The stated boundary in "Trusted actions" | Review | A-051 |
+| A later edit is applied to another row, because the server allocated rows the client did not predict and the outcome lists identifiers by position | CLIENT-46 | T-CLIENT-5 | D-003 |
+| Evidence of a gesture on one item of a list authorizes the same action on another item that shows the same values | CLIENT-65, CLIENT-80 | T-CLIENT-20 | D-023 |
+| The kept components import today's runtime, so bundling one brings it all to the client, and a text field submits during composition or keeps stale text after a reset | CLIENT-11, CLIENT-12 | T-CLIENT-15, T-CLIENT-20 | D-024 |
+| A first screen over HTTP races a frame on the socket and moves the client back, and every move between spaces carries a filled change list the running client does not need | CLIENT-59, CLIENT-79 | T-CLIENT-20 | D-029 |
+
+## Tests
+
+Every test in this section runs in a browser against a server in another
+process, with the registered `cf-*` components.
+
+- **T-CLIENT-1. Real components.** A template with a button, a text input,
+  and a list mounts the registered custom elements. A value typed in the
+  input reaches a handler, and a value written by a handler reaches the
+  input. No element under a `cf-*` name is a plain HTML element.
+- **T-CLIENT-2. Templates.** A template with five holes of five columns shows
+  five different values. Fixtures with an unsupported JSX expression, an
+  unsupported event attribute, a style object, and an unresolved component:
+  each compiles to what it means or fails to compile at its location, and
+  none compiles to an empty string or an empty element.
+- **T-CLIENT-3. Message order.** A `frame` delivered twice, two frames
+  delivered in the wrong order, and a missing frame: confirmed state equals
+  that of a fresh subscription in each case. A message contains no
+  identifier that its rows do not use.
+- **T-CLIENT-4. Pending events.**
+  - One person creates a row, and a second gesture by the same person acts on
+    it before the first outcome arrives. The first is refused. The second
+    disappears in the same step.
+  - A confirmed insert arrives in a frame. The row is on screen once, before
+    and after.
+  - Another person's confirmed edit to one field of a row arrives while this
+    person's edit to another field is pending. Both fields show.
+  - An event names a dependency the server never saw. It is refused at once.
+  - Two unrelated pending events: refusing the first leaves the second.
+  - After any generated sequence of gestures by three clients, each client's
+    visible state equals a fresh subscription's.
+- **T-CLIENT-5. Provisional identity.** A gesture creates a row and a second
+  gesture edits it before the outcome. After the outcome the row has the
+  server's identifier, the element is the same DOM node, and the edit
+  applied. A handler creates a row at one site only under a condition and
+  always creates a row at a second site. The client predicts only the
+  second and queues an edit of it, and another commit makes the condition
+  true before the server runs the handler. The edit applies to the row of
+  the second site. With a prediction of a row the server does not create,
+  the edit is refused and changes no row.
+- **T-CLIENT-6. Two browsers.** In two separate browser sessions, one person
+  adds another to a new room. The second person's open screen shows the room
+  without a refresh. Every action in a workload's acceptance test names what
+  each affected person's screen shows afterward.
+- **T-CLIENT-7. Sub-patterns in a list.** A display-only card and two vote
+  buttons bound to different options, each applied per row. After a reorder,
+  each button's event names its own row, each card's session draft is with
+  its own row, a trusted action in an item is bound to that item's row, and
+  the focused element and the text being composed are unchanged.
+- **T-CLIENT-8. Windows.** At 100, 1,000, and 10,000 rows, the number of
+  mounted elements, the rows the client holds, and the client's heap after a
+  scroll are the same. One scroll step sends one message. Loading a list
+  creates no instance and no commit.
+- **T-CLIENT-9. First screen.** A cold open of a room with a template the
+  client has not seen: the transport counts one request and one response
+  before the composer accepts input. After the core takes over, a mutation
+  observer has recorded no change to the elements, and the elements equal
+  those of a render by the client alone. A first frame for different rows is
+  detected as a difference. Badges are read for the authors of the visible
+  rows, counted at the source.
+- **T-CLIENT-10. Redaction.** A hole that loads a URL is given a value the
+  viewer's policy does not permit. The test searches every byte of the
+  response for the value and finds none. A value from which no URL can be
+  read is refused.
+- **T-CLIENT-11. Revocation while subscribed.** A grant is revoked while a
+  view is open. The rows leave the screen, the core's memory, and the host's
+  caches.
+- **T-CLIENT-12. Trusted actions.** Each of these is refused: evidence built
+  by hand, evidence signed by a key that is not the session's signing key,
+  no evidence, evidence whose arguments are bound to a row other than the
+  one disclosed, positions
+  later than the current ones, a nonce used a second time after a server
+  restart, and a required further proof with no verifier. A request that
+  carries values for bound arguments does not change what the handler
+  receives. A reviewed binding changed after the cited positions refuses the
+  action and returns the new value, and a change outside the disclosure set
+  does not.
+- **T-CLIENT-13. Scopes on screen.** Two tabs of one person and a second
+  person: a draft stays in its tab, a preference follows the person to the
+  other tab, a send clears the draft, a refused send returns it, and the
+  server's database holds no session-scope row. A button bound to a
+  handler that the pattern does not return, which writes a shared field,
+  commits on the server and reaches the second person.
+- **T-CLIENT-14. The session's principal.** An event whose body names another
+  principal, sent from the browser host and from each page that ships with
+  the runtime, runs as the session's principal or is refused.
+- **T-CLIENT-15. Size and start.** The check fails when the WebAssembly
+  build's compressed size or its time to first entry exceeds its budget, or
+  when the JavaScript loaded before the first screen exceeds its ceiling.
+  A component bundled for the client pulls in no package of today's
+  runtime.
+  T-CORE-16 holds the size.
+- **T-CLIENT-16. Guest frames.** In each supported browser, a guest that tries
+  to fetch a location, open a socket, submit a form, open a window, or read
+  storage is blocked. It finds no window but its parent's: not a second guest
+  of the same page, by any index or name. A message posted to a guest's window
+  by another frame is ignored. A script that is not the one the guest node
+  names does not run. After a value confidential to its viewer is delivered to
+  a guest, its call to a verb that writes a field of the space is refused in
+  the browser and by the server, and its presence value is not relayed. A new
+  frame of the same guest, given only what the space may read, calls the verb
+  and commits. A guest that sends events faster than the cap is held to the
+  cap, and a call beyond the held number is answered `busy`. A guest's event
+  that names a `TrustedActionWrite` field's handler is refused for want of
+  evidence. A guest whose declaration grants pointer lock, a gamepad, and
+  autoplay uses each, and the same guest with no grants is refused each. A
+  request for fullscreen is refused whatever the declaration states.
+- **T-CLIENT-17. Entries.** Applying a frame with 50 row deltas, and one with
+  one, each enter the core once.
+- **T-CLIENT-18. Local feedback.** The author's screen shows a vote within
+  one frame at the median, measured from the DOM event to the element
+  change, with the server's answer delayed by the injected round trip.
+- **T-CLIENT-19. Outcomes.** A `busy` outcome for the first of three events:
+  all three commit once, in order, after the stated time, and the screen
+  keeps the predictions meanwhile. A `fault` outcome removes the event and
+  its dependents and is not sent again. A `plan-changed` outcome loads the
+  new plan in one request, mounts the changed views again, and leaves the
+  refused action unapplied with a message to the person.
+
+- **T-CLIENT-21. Two editors.** Two browsers type into one text field at
+  the same offset and at different offsets, with one of them delayed by a
+  generated amount: both end with the same text, no keystroke is lost, and
+  neither caret jumps. A comment's highlight stays on its words while the
+  other person types before, inside, and after it, and collapses when its
+  words are deleted. A selection made while the other person's edit is in
+  flight anchors the selected words. Text composed with an input method is
+  sent once, when the composition ends. A client that reconnects with
+  unconfirmed edits sends them and they are kept. Each sees the other's
+  caret, a session that loses read access to the field stops receiving
+  carets, and with presence refused both can still type. A third person
+  whose role is `reader` opens the editor, is shown both carets, and has
+  none. With profile records passed to the editor, each caret shows its
+  writer's name, a caret of a person with no record shows none, and each
+  caret has one color in every browser.
+- **T-CLIENT-20. Bindings, evidence, and the first screen.** Two approval
+  cards in one list show the same amount. Evidence signed for a gesture on
+  the first is sent with an event that names the second, and is refused.
+  A text field does not submit on Enter during an input-method
+  composition, shows the empty string after a reset when its property was
+  already empty, and sends one event for one tap. A frame that arrives
+  before the HTTP response of the first screen leaves the client at the
+  later state. A subscription from a running worker receives no filled
+  change list.
+- **T-CLIENT-24. A reviewed action of a template.** The compiler marks
+  the binding of a handler that a trusted-action policy names. A
+  `discloses` value that fills no hole, and an argument that reads a view
+  value outside the disclosure set, fail to compile, and a plan with the
+  mark removed is rejected by the verifier. The client sends `review`
+  when the control takes focus, and one gesture then sends one `event`.
+  The disclosed title changes after the nonce was issued: the action is
+  refused and the client is given the new title. A change to a value
+  outside the set refuses nothing. An event whose arguments name another
+  row than the nonce's record runs on the record's row. A session over
+  its bound of unspent nonces is answered `busy`, and a lapsed nonce is
+  refused after a restart.
+- **T-CLIENT-25. A principal in a view.** `cf-principal` bound to the
+  viewer shows the identifier IDENT-1 gives and copies that text.
+  `cf-principal-input` sends an event that carries a `Principal` for a
+  valid identifier and sends none for other text. A principal the viewer
+  may not read is refused in the first control as in any hole. The plan
+  of a pattern that uses both controls holds no string operation over a
+  principal.
+- **T-CLIENT-26. A file in a view.** A person picks two files. The host
+  uploads both and sends one event with two entries. With the second
+  upload refused, the event carries the first, and the control shows the
+  reason for the second. An image and a video element show stored files
+  to a second member. The page's document, its history, and the requests
+  it sent hold no location with a token or a hash. A stored HTML file
+  and a stored picture that holds a script, shown as an image and
+  offered as a download, run no script in the shell's origin.
+- **T-CLIENT-27. The space control.** A view proposes a `grant` of
+  `writer` to one principal while its own elements name another. The
+  shell's surface shows the principal and the role proposed, and the
+  member relation gains that entry and no other. A `create` that
+  proposes three subjects is confirmed by one act, and each `grant`
+  carries evidence with its own nonce. The control opens no surface in a
+  session with an `acts-for` link, for a writer where the act needs an
+  owner, or from inside a guest frame. The control's event reaches its
+  verb once, after a `grant`, and before a `leave` of the space the
+  pattern's instance is in. A generated plan whose handler sends
+  `grant` an event has that event refused, because it carries no
+  evidence.
+- **T-CLIENT-28. Presence in a browser.** Three browsers open one board, two
+  of them as one person. Each moves a pointer: the others show it, the
+  board's stored rows and its batch log do not change, and no `event`
+  message is sent. One drags an item and drops it: the other two show
+  the item under the pointer during the drag and at its final place after, and
+  in no frame at its earlier place once the drop was made. With the drop
+  refused, the dragging browser shows the drag again and the others never saw
+  it end. Closing one tab removes its entry in the others, and the second tab
+  of the same person keeps its own. A browser that scrolls a list of rows that
+  each have a room is sent the rooms of the rows in its window and no others.
+  A browser that reconnects publishes again and is sent each room whole. With
+  the presence relay stopped, every browser still shows and changes stored
+  rows. A view that opens with a default shows each viewer as present with no
+  gesture.
+- **T-CLIENT-29. The bridge.** A guest built with the guest module, and a
+  second guest that speaks the messages with no module, are each given one
+  `init` that holds every input at one position, with an input that is refused
+  stated as refused. Two rows written by one event reach the guest in one
+  `update`. A collection of 10,000 rows is given through a window of 100: the
+  guest holds 100 rows, moves the window, and is sent the difference. A row
+  keeps its handle through a change of its fields and a move, and a handle
+  from another frame is refused. A call commits and its outcome holds the
+  result and a handle for the row it made. The guest's inputs show the row
+  before the outcome arrives, and lose it when the call is refused. A call
+  whose arguments do not fit the contract is refused without an event. A
+  bundled picture, a font, and a WebAssembly module load with no request
+  leaving the frame, and a `cf-asset:` reference in the document shows the
+  picture. The client fetches each file once for a plan, and a file whose
+  bytes differ from the node's hash makes no frame. A principal with no
+  subscription that carries the plan is refused the file, in equal bytes with
+  a plan that does not exist. A host given a guest node of a bridge version it
+  does not implement mounts nothing and says so.
+- **T-CLIENT-30. Profiles and presence in a guest.** Three members open a
+  board whose guest asks for `self` and `participants`, and one of them has no
+  profile record. In each frame, `self.id` equals the `id` of that viewer
+  among the participants and the handle on that viewer's own presence entry.
+  No message to any frame holds a principal's identifier. The handles of one
+  person in two viewers' frames differ, and a frame that is made again has new
+  ones. Each guest is given three participants with their roles, the member
+  with no record has no `displayName`, and a record field that one viewer may
+  not read is `undefined` for that viewer alone. A pattern that passes another
+  person's record as `self` gives the guest the viewer's `id` and no field of
+  that record. A grant adds a participant in an `update`. The guests publish
+  pointers through a presence member: each is given the others' entries with
+  the handles of their writers, a pointer written by the template and one
+  written by the guest are one entry, and closing a tab removes its entry. A
+  guest whose contract has no `self` is given its own entry with no handle and
+  is given no participants. A guest sends a participant's `id` as an argument
+  typed `Principal` and the handler is given that principal, and a string the
+  frame was not given is refused. A handle sent as an argument typed `string`
+  is stored as a string that no other frame resolves.
+- **T-CLIENT-31. Links and the title in a browser.** Open the pattern of
+  T-LANG-31 in the shell and in a mount inside another page. In the shell,
+  activating a room's link moves the location to the canonical address of the
+  room and the page's title becomes the room's title; changing the title field
+  changes the page's title with no reload. In the mount, the page's location,
+  history, and title do not change, and the application is handed the address
+  and each title. Sending the verb by a button opens the added room once,
+  after the confirmed outcome and not after the prediction; the same event
+  sent by a row client, and sent again after a reload, opens nothing. A link
+  whose reference the viewer may not read is drawn as its children, and the
+  bytes sent to that session hold no address for it. An outside link makes no
+  request before it is activated, and its activation opens a new tab that has
+  no opener and receives no referrer, while the page stays. A `tel` link and a
+  `mailto` link are handed to the device's program on activation. Strings with
+  the schemes `javascript`, `data`, `blob`, `file`, and `cf`, an `https`
+  string with a user name, and a string that is no URL each give a link that
+  opens nothing. A link whose URL no rule releases is drawn as its children,
+  the session's bytes hold no URL for it, and the host shows no surface. A
+  synthetic click dispatched by a script in the page opens nothing. A guest
+  frame that calls `window.open` or sets its parent's location opens and moves
+  nothing.
+- **T-CLIENT-22. Source on demand.** One pattern is saved with a bundle of
+  1 MiB, and its plan is installed in a second space with no bundle. The
+  bytes of the first screen, and of every `frame` of one recorded session,
+  are equal in the two spaces. A `source` request returns the bundle byte
+  for byte in the first space and says that the plan has none in the
+  second. A client changes one module, sends a `save`, and shows the
+  server's diagnostic at the line it names.
+- **T-CLIENT-23. Labels across sessions.** Give the same number different
+  meanings in two live sessions. Join the released row, field, description,
+  result and refusal detail labels by value. Check a subscription delta.
+  Equal commitments compare equal across numberings. Different commitments
+  do not substitute for one another, and neither supplies clearance.
+
+## Interfaces to other modules
+
+- [Pattern language](02-pattern-language.md) defines the JSX an author
+  writes, the component bindings, and the scope types.
+- [Compiler and plan](03-compiler-and-plan.md) encodes templates, lists each
+  event binding's lookups and session-scope reads, and reports which handlers
+  can be predicted.
+- [Core execution](04-core-execution.md) provides the WebAssembly build and
+  its entry points.
+- [Data model](05-data-model.md) defines identity, scopes, and state owned by
+  a row.
+- [Store and commit](06-store-and-commit.md) records client event
+  identifiers as retry keys and returns recorded outcomes.
+- [Queries, views, and rules](07-queries-views-and-rules.md) computes
+  windows, deltas, and the stages of a view, and gives each operator's
+  incremental form.
+- [Labels and policy](08-labels-and-policy.md) decides delivery, the frame
+  tick, the session's principal, and what gesture evidence must show.
+- [Effects and agents](10-effects-and-agents.md) defines the `stream`
+  message's content.
+- [Server host](11-server-host.md) owns the transport, the session, and the
+  per-session table of sent identifiers.
+
+## Rulings needed
+
+This module depends on these rows of [Rulings
+needed](08-labels-and-policy.md#rulings-needed), each of which the owner has
+ruled: verifying a trusted action by recomputing its disclosure set, release
+on a frame tick to cleared viewers, delivering a person's gestures without a
+cap per pattern, guest frames as opaque functions, what a guest frame's label
+starts from, the label of a presence entry, a label check performed by the
+kernel in the browser on a value computed from session-scope rows, and gesture
+evidence signed with the session's signing key by the shell. The last is
+evidence at the assurance of the client shell and the session's key, and the
+server never mints it.
+
+Three items remain open in that table.
+
+| Item | Why it needs a ruling |
+| --- | --- |
+| Comparing hidden atoms across sessions | CLIENT-20 and CLIENT-89 allow comparisons across sessions of the same issuer on one deployment. |
+| Session-scope values carried in an event and recorded as its inputs | A value that is never stored on the server by its scope is stored in the batch log when a handler reads it. |
+| The exchange rules that release a link's URL | LABEL-109 releases a composed URL only by an exchange rule guarded by intent stated upstream, and the specification has yet to state those rules for a person's own browser. |
+
+## Open questions
+
+- **The budget for the WebAssembly build.** The core holds the verifier, the
+  executor, the kernel, and the operation library, so it is larger than an
+  interpreter alone. Its size is reported from the first build on, and the
+  ceiling on its compressed size is set in
+  [M8](../../plans/compiled-row-runtime/m8-client.md) from the cold-open
+  target (CORE-17). A core that does not fit is a result for the owner, and
+  the ceiling is not raised to fit it. The budget for the time to the first
+  entry is fixed after M1 measures it.
+- **How many handlers can be predicted.** CLIENT-49 and CLIENT-50 predict a
+  handler from the rows a client holds. How many handlers in the pattern
+  corpus that covers, and how large their support rows are, is counted by the
+  language survey.
+- **Whether confirmed rows are kept across page loads.** The browser build
+  has no SQLite binding, and the cold-open target assumes a client that
+  holds nothing about the content it opens. Keeping rows in the browser's
+  storage would help a reopen and would add a copy that a revocation has to
+  reach (CLIENT-21).
+- **Whether session-scope rows survive a reload.** Keeping them in the tab's
+  session storage would keep a draft across a reload. What authors expect is
+  for the survey.
+- **Worker hop and the one-frame target.** A gesture crosses to the worker
+  and back before the screen changes. T-CLIENT-18 measures whether that fits
+  one frame at the 95th percentile on the reference client.
+- **The numbers of presence.** The largest value, the rate of
+  publication, the interval of the relay, and the entries of a room are
+  configuration with no default. No target states how soon a write is on
+  another session's screen.
+- **A guest's own text for other readers.** A guest draws pixels, and
+  nothing states what a reader that draws no frame is given in its
+  place: a screen reader, a search index, or a tool that lists a space's
+  content.
+- **A link from a guest frame.** A guest can open nothing (CLIENT-108), and
+  the bridge has no message by which it asks its host to. A pattern that wants
+  one draws the link beside the frame.
+- **The reference client hardware** for CLIENT-61 is not named.
+- **Which component attributes take typed object values**, such as a style
+  object, is settled with the component library's owners.
