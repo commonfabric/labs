@@ -165,15 +165,15 @@ kit is the set of tests that can.
   a capture identifier of its own. A scenario can also send a part that states
   the role of a direct command and has no evidence.
 - **HTEST-11.** Every clause of the agent harness specifications and every
-  requirement of modules 26 to 28 is listed by at least one scenario, or
-  the map of [Coverage of the contract](#coverage-of-the-contract) states
-  which reading of the source or of a document checks it. A script reads
-  the clauses, the requirements, and the scenarios, and fails when one has
-  neither. Until the cutover, a list in the kit names each clause and
-  requirement for which a later work package still owes a scenario, with
-  that package. An entry can stand beside scenarios that check part of
-  what it names. The script fails on a clause or requirement that has no
-  scenario, no stated other check, and no entry, and the
+  requirement of modules 26 to 28 is listed by at least one scenario, or the map
+  of [Coverage of the contract](#coverage-of-the-contract) states which reading
+  of the source or of a document checks it. A script reads the clauses, the
+  requirements, and the scenarios, and fails when one has neither. Until the
+  cutover, a list in the kit names each clause and requirement for which a later
+  work package still owes a scenario, with that package. An entry can stand
+  beside scenarios that check part of what it names, and so can a stated other
+  check, which then says which part it checks. The script fails on a clause or
+  requirement that has no scenario, no stated other check, and no entry, and the
   [gate](#the-gate) requires the list to be empty.
 - **HTEST-12.** Every claim about what a model is not shown is tested in
   two worlds that differ only in the value that is to stay hidden. The

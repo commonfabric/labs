@@ -406,10 +406,11 @@ supplies a tool endpoint, whose tools are called "the kit's tools".
   on a second request does not change them. Two providers that describe
   one name refuse the session.
 - **T-TOOL-3. Trust kinds.** One endpoint returns the same outcome, with a
-  public label on confidential content, under each kind. As a mediator its
-  label is accepted. As unvouched its label is joined with the configured
-  default, and the content is withheld from a session whose ceiling is
-  below the default. A field of the outcome that claims a kind is ignored.
+  public label on confidential content, under each kind. As a mediator its label
+  is accepted. As unvouched its label is joined with the configured default, and
+  its descriptions are joined with it too, so a session whose ceiling is below
+  the default is not offered the tool, and content whose joined label is above
+  the ceiling is withheld. A field of the outcome that claims a kind is ignored.
 - **T-TOOL-4. The target's tools.** For a target that exports three verbs
   and one query, of which the principal meets the requirements of one verb,
   does not meet those of the second, and has the third decided at commit,

@@ -75,7 +75,9 @@ agent's work
   says a run is not to be resumed, fails with the class `interrupted`. A session
   whose log cannot be read is marked failed and is not resumed (AH-ART-5). A run
   in flight whose session is refused a restore (RUN-5) fails with the class
-  `interrupted`, and the failure names what differs.
+  `interrupted`, and the failure names what differs. A provider that cannot be
+  reached is no difference: the run stays in flight, and the next request that
+  names the session tries the restore again.
 
 ### The control protocol
 
