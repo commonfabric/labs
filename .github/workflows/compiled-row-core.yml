@@ -177,7 +177,7 @@ jobs:
       # check of a release need builds of their own.
       - name: 🧪 Run the harness kit against harnesses with defects
         if: *kit
-        run: cargo test --locked -p harness-binary --features faults --test faults
+        run: cargo test --locked -p harness-binary --features faults --test faults --test clock
 
       - name: 🧪 Check that a release of the harness has no defect
         if: *kit

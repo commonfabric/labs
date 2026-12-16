@@ -137,7 +137,7 @@ cargo test --locked -p harness-binary
 
 # A harness with each defect (T-HTEST-2), the interruption sweep
 # (T-HTEST-8), and harness time (T-HTEST-1).
-cargo test --locked -p harness-binary --features faults --test faults
+cargo test --locked -p harness-binary --features faults --test faults --test clock
 
 # A release has no defect. It builds one.
 cargo test --locked -p harness-binary --test release -- --ignored

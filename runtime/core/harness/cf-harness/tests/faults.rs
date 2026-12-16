@@ -1,5 +1,5 @@
-//! Tests that need a harness with a defect or a fault built in (T-HTEST-1,
-//! T-HTEST-2, T-HTEST-8). They run in a build with the feature `faults`:
+//! Tests that need a harness with a defect or a fault built in (T-HTEST-2,
+//! T-HTEST-8). They run in a build with the feature `faults`:
 //!
 //! ```sh
 //! cargo test --locked -p harness-binary --features faults --test faults
@@ -7,16 +7,15 @@
 
 #![cfg(all(feature = "faults", not(target_arch = "wasm32")))]
 
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use harness_kit::{
     binary::Binary,
-    cli::sweep_all,
-    run::{Options, Places, Verdict, run, run_world_with},
-    scenario::{Loaded, Tier, load_all, parse, scenarios_directory},
+    cli::{Summary, sweep_all},
+    run::{Verdict, run},
+    scenario::{Loaded, Tier, load_all, scenarios_directory},
     sweep::sweep_loaded,
 };
-use serde_json::{Value, json};
 
 fn binary(faults: &[&str]) -> Binary {
     Binary {
@@ -82,11 +81,33 @@ fn t_htest_8_each_scenario_of_the_first_tier_is_the_same_after_an_interruption()
         .iter()
         .filter(|loaded| loaded.scenario.tier == Tier::First)
         .collect();
-    let summary = sweep_all(&first, &binary(&[]));
-    assert_eq!(summary.failed, Vec::new());
-    assert!(!summary.passed.is_empty());
-    for (name, why) in summary.unsupported {
-        assert!(why.starts_with("the built-in provider `"), "{name}: {why}");
+    // A sweep runs a scenario once for each event it stores, and spends its
+    // time in the syncs of many processes, so several go on at a time.
+    const LANES: usize = 8;
+    let next = AtomicUsize::new(0);
+    let summaries: Vec<Summary> = std::thread::scope(|scope| {
+        let lanes: Vec<_> = (0..LANES)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut summary = Summary::default();
+                    while let Some(loaded) = first.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let one = sweep_all(&[*loaded], &binary(&[]));
+                        summary.passed.extend(one.passed);
+                        summary.failed.extend(one.failed);
+                        summary.unsupported.extend(one.unsupported);
+                    }
+                    summary
+                })
+            })
+            .collect();
+        lanes.into_iter().map(|lane| lane.join().unwrap()).collect()
+    });
+    for summary in summaries {
+        assert_eq!(summary.failed, Vec::new());
+        assert!(!summary.passed.is_empty());
+        for (name, why) in summary.unsupported {
+            assert!(why.starts_with("the built-in provider `"), "{name}: {why}");
+        }
     }
 }
 
@@ -101,84 +122,5 @@ fn t_htest_8_a_harness_that_skips_the_sync_before_a_call_fails_the_sweep() {
             .any(|failure| failure.contains("AGENT-46")),
         "{:#?}",
         swept.failures
-    );
-}
-
-/// How many steps the scenario of the clock has.
-const STEPS: usize = 20;
-
-/// A scenario of [`STEPS`] steps, each but the last with one call of an
-/// endpoint.
-fn steps() -> Loaded {
-    let label = json!({ "confidentiality": [], "integrity": [] });
-    let mut script: Vec<Value> = (1..STEPS)
-        .map(|_| {
-            json!({ "respond": { "message": {
-                "calls": [{ "tool": "list_flavors", "input": {} }] } } })
-        })
-        .collect();
-    script.push(json!({ "respond": { "message": { "text": "Done." } } }));
-    let document = json!({
-        "title": "A run of many steps",
-        "tier": 1,
-        "today": { "kept": false, "changed_by": ["HTEST-1"], "does": "Nothing: it measures." },
-        "checks": { "requirements": ["HTEST-1"] },
-        "profile": { "base": "base", "merge": { "providers": [{
-            "name": "bakery",
-            "source": { "tool_endpoint": { "connect": { "loopback": "127.0.0.1:0" },
-                                           "secret": { "value": "placed-by-the-kit" } } },
-            "trust": "mediator", "required": true, "tools": ["list_flavors"] }] } },
-        "fixtures": { "endpoints": [{ "name": "bakery", "secret": "the-kits-endpoint-secret",
-            "tools": [{ "name": "list_flavors", "title": "list_flavors",
-                "description": "The kit's tool.", "input_schema": { "type": "object" },
-                "effect": "read", "concurrent": false, "runs_in": "service", "label": label }],
-            "calls": [{ "tool": "list_flavors", "outcome": { "disposition": { "state": "ok" },
-                "view": { "text": [{ "text": "rye" }] }, "label": label } }] }] },
-        "gateway": { "format": "responses", "steps": script },
-        "actions": [{ "turn": { "parts": [{ "role": "context", "text": "Go on." }] } }],
-        "expect": [{ "requests": { "count": STEPS } }, { "run": { "state": "completed" } }],
-    });
-    parse("a-clock", &document.to_string(), &scenarios_directory()).unwrap()
-}
-
-#[test]
-fn t_htest_1_harness_time_leaves_out_what_the_harness_waits_on_and_holds_its_own_delay() {
-    // Other work on the machine only adds to a time, so each figure is the
-    // least of several runs.
-    const RUNS: usize = 7;
-    const DELAY: Duration = Duration::from_millis(25);
-    let loaded = steps();
-    let measure = |faults: &[&str], delay: Duration| -> Duration {
-        (0..RUNS)
-            .map(|_| {
-                let options = Options {
-                    delay,
-                    ..Options::default()
-                };
-                let places = Places::new().unwrap();
-                let ran = run_world_with(&loaded.scenario, &binary(faults), &places, None, options)
-                    .unwrap();
-                assert_eq!(ran.failures, Vec::<String>::new());
-                ran.time.harness
-            })
-            .min()
-            .unwrap()
-    };
-
-    let plain = measure(&[], Duration::ZERO);
-    let delayed = measure(&[], DELAY);
-    let slowed = measure(&["step-slowed"], Duration::ZERO);
-
-    // Every step waits twice, on the gateway and on the endpoint.
-    let waited = DELAY * (2 * STEPS as u32 - 1);
-    let spread = delayed.abs_diff(plain);
-    assert!(
-        spread < waited / 10,
-        "{plain:?} with no delay, and {delayed:?} where the services took {waited:?} longer"
-    );
-    let added = Duration::from_millis(5) * STEPS as u32;
-    assert!(
-        slowed > plain + added * 8 / 10,
-        "{plain:?}, and {slowed:?} for a harness that takes {added:?} longer"
     );
 }
