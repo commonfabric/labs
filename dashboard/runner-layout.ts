@@ -95,6 +95,23 @@ export function boxCount(box: Box): string {
 }
 
 /**
+ * Returns what the controller that sizes `pool`'s runners reported, as the
+ * end of the pool's heading: how many of the pool's runners are idle, how
+ * many of its VMs are booting, with no runner online yet, and how many VMs
+ * the controller has asked for that the cloud provider has not yet made, when
+ * it says, as `· 2 idle · 6 booting · 4 requested`. The VMs booting and
+ * requested are those whose places are dashed. Returns nothing for a pool no
+ * controller is heard for.
+ */
+export function fleetSummary({ fleet, boxes }: Pool): string {
+  if (fleet === null) return "";
+  const sum = (count: (box: Box) => number) => boxes.reduce((total, box) => total + count(box), 0);
+  const requested = fleet.requested ?? 0;
+  return ` · ${sum((box) => box.idle)} idle · ${Math.max(0, sum((box) => box.starting) - requested)} booting` +
+    (fleet.requested === null ? "" : ` · ${requested} requested`);
+}
+
+/**
  * Lays out `board` in an area `width` by `height`, with circles no bigger
  * than `largest`. Each pool is a band across the board: its heading at the
  * top, its queue's heap on the left, as tall as the pool, and its boxes on
@@ -208,7 +225,7 @@ export function layoutBoard(
           const boxes = pool.boxes.filter((box) => box.id.split(", ").some((label) => label.startsWith(prefix)));
           return boxes.length === 0 ? [] : [`including ${runningIn(boxes)}${outOf(capacity)} on ${prefix}*`];
         }),
-      ].join(", ");
+      ].join(", ") + fleetSummary(pool);
       const busyWidth = measured(busy, "count");
       const titleWidth = Math.max(
         0,

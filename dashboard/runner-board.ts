@@ -21,6 +21,8 @@ export type RunnersMessage =
     readonly runners: readonly Runner[];
     readonly larger: readonly LargerRunner[];
     readonly trouble: Trouble;
+    /** What the dashboard knows of the controller of `CONTROLLED_POOL`, or `null` when it follows none. */
+    readonly controller: ControllerState | null;
   }
   | { readonly type: "news"; readonly news: News }
   /** Says the server is still there, on its tick, so that a page can tell a dead socket. */
@@ -32,7 +34,56 @@ export type RunnersMessage =
   }
   | { readonly type: "trouble"; readonly trouble: Trouble }
   /** Says a delivery arrived from the relay `latency` milliseconds after GitHub made it. */
-  | { readonly type: "delivery"; readonly latency: number };
+  | { readonly type: "delivery"; readonly latency: number }
+  | { readonly type: "controller"; readonly controller: ControllerState | null };
+
+/**
+ * What the controller that sizes a fleet of autoscaled runners reported of
+ * one of its passes, as its status stream gives it. A number the report does
+ * not give is `null`.
+ */
+export interface ControllerReport {
+  /** When the pass ended, in milliseconds since the epoch by the controller's clock. */
+  readonly at: number | null;
+  /** When the pass began, by the same clock, or when it ended when it does not say how long it took. */
+  readonly began: number | null;
+  /** Why the pass failed, or `null` when it succeeded. A pass that failed gives no numbers. */
+  readonly failure: string | null;
+  /** Whether the controller only observes the fleet, and changes nothing. */
+  readonly observing: boolean;
+  /** Whether the controller hears the GitHub webhook relay, or `null` when it follows none or does not say. */
+  readonly relay: boolean | null;
+  /** How many runners were working on a job as the pass began. */
+  readonly busy: number | null;
+  /** How many runners were online and waiting as the pass began, those counted in `handoff` among them. */
+  readonly idle: number | null;
+  /** How many jobs had been handed to runners that did not yet read as busy, as the pass began. */
+  readonly handoff: number | null;
+  /** How many idle runners' VMs the pass deleted as surplus. */
+  readonly trimmed: number;
+  /**
+   * How many VMs the controller has asked for that the cloud provider had not
+   * yet made once the pass was done: those its instance group did not list as
+   * the pass began, and those the pass added.
+   */
+  readonly requested: number | null;
+  /** How many VMs the controller wants after the pass. */
+  readonly target: number | null;
+  /** How many runners take the fleet's jobs that the controller did not register. */
+  readonly rogue: number | null;
+  /** How many requests are left of its GitHub App installation's hourly allowance. */
+  readonly requestsLeft: number | null;
+  /** What the pass noted, when it succeeded. */
+  readonly notes: readonly string[];
+}
+
+/** What the dashboard knows of the controller of a fleet of autoscaled runners. */
+export interface ControllerState {
+  /** Whether the dashboard hears the controller: whether it has reported lately. */
+  readonly heard: boolean;
+  /** Its latest report, of the pass that ended last, or `null` before any. */
+  readonly latest: ControllerReport | null;
+}
 
 /** How long a failed request to GitHub's API counts as recent. */
 export const FAILURE_WINDOW_MS = 60 * 60_000;
@@ -119,6 +170,11 @@ export interface Slot {
   job: Token | null;
   /** Whether it is a place in a box of places rather than a runner. */
   readonly place: boolean;
+  /**
+   * For a place no job holds, what is there: an idle runner, or a VM that
+   * has no runner online yet; `null` for nothing, and for any other slot.
+   */
+  readonly occupant: "runner" | "vm" | null;
 }
 
 /** A machine's runners, or the runners of one kind that come and go. */
@@ -136,6 +192,11 @@ export interface Box {
   jobs: Token[];
   /** How many runners that come and go are online and idle. */
   idle: number;
+  /**
+   * How many VMs for runners that come and go have no runner online yet,
+   * those not yet made among them, as their controller says; 0 without one.
+   */
+  starting: number;
 }
 
 /**
@@ -161,6 +222,8 @@ export interface Pool {
   readonly capacity: number | null;
   /** How many of those some of the pool's boxes can run between them. */
   readonly shared: readonly SharedCapacity[];
+  /** What the controller that sizes the pool's runners last reported of a pass, when the dashboard hears it. */
+  readonly fleet: ControllerReport | null;
   boxes: Box[];
   /** The jobs queued for the pool, the oldest first. */
   queue: Token[];
@@ -318,7 +381,9 @@ type Asking = Pick<ActiveJob, "owner" | "labels" | "runnerGroup"> & { readonly r
  * each kind of job in `recent` that would wait for them keeps their box for
  * its labels on the board, empty if no job is there, unless its last job was
  * in a runner group other than GitHub's own, as when the larger runner it ran
- * on is no longer listed.
+ * on is no longer listed. `fleets` says, by a pool's title, what the
+ * controller that sizes a pool of runners that come and go last reported of a
+ * pass.
  */
 export function buildBoard(
   jobs: Iterable<ActiveJob>,
@@ -327,6 +392,7 @@ export function buildBoard(
   maximums: Readonly<Record<string, number>>,
   pullRequest: (runId: number) => number | undefined,
   recent: readonly RecentKind[] = [],
+  fleets: Readonly<Record<string, ControllerReport>> = {},
 ): Board {
   const HOSTED_GROUP = "GitHub Actions";
   const HOSTED = "github-hosted";
@@ -381,8 +447,9 @@ export function buildBoard(
     runUrl: `https://github.com/${job.owner}/${job.repository}/actions/runs/${job.runId}`,
   });
 
-  const maximumOf = (title: string): number | null =>
-    Object.entries(maximums).find(([name]) => lower(name) === lower(title))?.[1] ?? null;
+  const named = <T>(values: Readonly<Record<string, T>>, title: string): T | null =>
+    Object.entries(values).find(([name]) => lower(name) === lower(title))?.[1] ?? null;
+  const maximumOf = (title: string): number | null => named(maximums, title);
 
   const active = [...jobs].sort((a, b) => a.id - b.id);
   const runners = [...listed];
@@ -421,7 +488,8 @@ export function buildBoard(
         detail: joined(["GitHub-hosted", size]),
         capacity: runner.maximum ?? maximumOf(runner.name),
         shared: [],
-        boxes: [{ id: lower(runner.name), title: "", slots: null, jobs: [], idle: 0 }],
+        fleet: null,
+        boxes: [{ id: lower(runner.name), title: "", slots: null, jobs: [], idle: 0, starting: 0 }],
         queue: [],
       });
     }
@@ -499,6 +567,7 @@ export function buildBoard(
       detail: joined([system(labels), roles]),
       capacity: null,
       shared: [],
+      fleet: null,
       boxes: members.map(({ name: machine, runners }) => {
         const slots = runners.map((runner): Slot => {
           places.set(`${runner.owner}/${runner.name}`, { pool: id, box: machine, slot: true, runner });
@@ -511,6 +580,7 @@ export function buildBoard(
             outOfService: runner.outOfService,
             job: null,
             place: false,
+            occupant: null,
           };
         });
         const order = (slot: Slot) => {
@@ -518,7 +588,7 @@ export function buildBoard(
           return [number, slot.label, slot.id];
         };
         slots.sort((a, b) => compareTuples(order(a), order(b)));
-        return { id: machine, title: machine, slots, jobs: [], idle: 0 };
+        return { id: machine, title: machine, slots, jobs: [], idle: 0, starting: 0 };
       }),
       queue: [],
     });
@@ -536,7 +606,8 @@ export function buildBoard(
         detail: system(labels),
         capacity: maximumOf(title),
         shared: [],
-        boxes: [{ id: k, title: "", slots: null, jobs: [], idle: 0 }],
+        fleet: named(fleets, title),
+        boxes: [{ id: k, title: "", slots: null, jobs: [], idle: 0, starting: 0 }],
         queue: [],
       });
     }
@@ -580,13 +651,14 @@ export function buildBoard(
         capacity: maximumOf(title),
         shared: Object.entries(maximums).filter(([name]) => name.endsWith("*"))
           .map(([name, capacity]) => ({ prefix: lower(name.slice(0, -1)), capacity })),
+        fleet: null,
         boxes: [],
         queue: [],
       });
     }
     const pool = pools.get(HOSTED)!;
     if (!pool.boxes.some((box) => box.id === lower(title))) {
-      pool.boxes.push({ id: lower(title), title, slots: null, jobs: [], idle: 0 });
+      pool.boxes.push({ id: lower(title), title, slots: null, jobs: [], idle: 0, starting: 0 });
     }
     return lower(title);
   };
@@ -720,9 +792,15 @@ export function newSteadiness(): Steadiness {
  * end. A box has as many places as it has needed. The only box of a larger
  * runner's pool, or of a pool of runners that come and go, has at least as
  * many as its pool's capacity, if so many are left of `MOST_PLACES` by the
- * pools before it. A job that finishes leaves its place empty. Updates
- * `memory`, forgetting the pools and boxes that `board` lacks, and their
- * places.
+ * pools before it. A job that finishes leaves its place empty. The box's idle
+ * runners, and then its VMs with no runner online yet, occupy its first empty
+ * places, as far as there are any: those its pool's controller last reported,
+ * as its pass left them, less those that jobs started since the pass began
+ * have taken, idle runners first; or, for a pool with no controller heard, or
+ * whose controller does not give those numbers, the idle runners GitHub
+ * lists. The box's `idle` and `starting` are then how many idle runners and
+ * VMs still starting it has, whether or not there is a place for each. Updates `memory`, forgetting the pools and
+ * boxes that `board` lacks, and their places.
  */
 export function steadyBoard(board: Board, memory: Steadiness): Board {
   const emptyBox = (box: Box): Box => ({
@@ -762,12 +840,27 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
     ...pool,
     boxes: pool.boxes.map((box): Box => {
       if (box.slots !== null) return box;
+      // The box's idle runners wait in its first empty places, where the next
+      // jobs go, and its VMs with no runner online yet in the empty places
+      // after them. A pass reports its runners as it began, before it trimmed
+      // idle runners, and the VMs it wants once it is done, so a VM it wants
+      // whose runner neither works nor waits is taken to be still starting. A
+      // report that does not give those numbers is of no help here.
+      const fleet = pool.fleet;
+      const counted = fleet !== null && fleet.idle !== null && fleet.busy !== null && fleet.target !== null;
+      const handoff = fleet?.handoff ?? 0;
+      const began = counted ? fleet.began ?? Infinity : Infinity;
+      const started = box.jobs.filter((job) => (job.since ?? -Infinity) > began).length;
+      const waiting = counted ? Math.max(0, fleet.idle - fleet.trimmed - handoff) : box.idle;
+      const starting = counted ? fleet.target - fleet.busy - handoff - waiting : 0;
+      const idle = Math.max(0, waiting - started);
+      const vms = Math.max(0, starting + Math.min(0, waiting - started));
       const boxKey = `${pool.id}\n${box.id}`;
       const reserved = pool.kind !== 3 && pool.capacity !== null && pool.capacity <= reserve ? pool.capacity : 0;
       reserve -= reserved;
       const needed = memory.counts.get(boxKey) ?? 0;
       const count = Math.max(reserved, needed);
-      if (count === 0 && box.jobs.length === 0) return box;
+      if (count === 0 && box.jobs.length === 0) return { ...box, idle, starting: vms };
       const taken: (Token | null)[] = new Array(count).fill(null);
       const unplaced: Token[] = [];
       for (const job of box.jobs) {
@@ -784,8 +877,16 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
         if (job) places.set(`${boxKey}\n${job.id}`, place);
       });
       memory.counts.set(boxKey, Math.max(needed, taken.findLastIndex((job) => job !== null) + 1));
+      let empty = 0;
+      const occupant = (job: Token | null): Slot["occupant"] => {
+        if (job !== null) return null;
+        empty++;
+        return empty <= idle ? "runner" : empty <= idle + vms ? "vm" : null;
+      };
       return {
         ...box,
+        idle,
+        starting: vms,
         slots: taken.map((job, place) => ({
           id: `${boxKey}#${place}`,
           name: `${pool.title} place ${place + 1}`,
@@ -794,6 +895,7 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
           outOfService: false,
           job,
           place: true,
+          occupant: occupant(job),
         })),
         jobs: [],
       };

@@ -66,10 +66,26 @@ function mount(look: "" | "bordered" | "double" = ""): { elements: RunnersElemen
   const chart = element("span", "chart", "chart");
   const latency = element("span", "latency", "latency");
   const failures = element("span", "failures", "failures");
-  status.append(relay, chart, latency, failures);
+  const controller = element("span", "controller", "controller");
+  controller.hidden = true;
+  status.append(controller, relay, chart, latency, failures);
   document.body.append(badge, status, board, legend);
   return {
-    elements: { board, chrome, balls, effects, legend, tooltip, badge, status, relay, chart, latency, failures },
+    elements: {
+      board,
+      chrome,
+      balls,
+      effects,
+      legend,
+      tooltip,
+      badge,
+      status,
+      relay,
+      chart,
+      latency,
+      failures,
+      controller,
+    },
     remove: () => {
       badge.remove();
       status.remove();
@@ -445,6 +461,7 @@ function snapshot(
     runners,
     larger: [],
     trouble: { silent: false, failures: 0, latest: null },
+    controller: null,
   };
 }
 

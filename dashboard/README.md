@@ -72,6 +72,7 @@ dashboard/
   texture.ts    the textures behind a box that shows a status
   runners-page.ts  the runners page, and the script it hands the browser
   runners-feed.ts  the jobs and runners the runners page shows, and its WebSocket
+  runner-controller.ts what the CI runner controller reports of its passes, from its status stream
   runner-jobs.ts   which jobs are queued and running, from deliveries and GitHub's API
   runner-board.ts  the pools, boxes, and slots the runners page shows
   run-colors.ts    the color each run on the runners page is shown in
@@ -984,7 +985,26 @@ first empty place and keeps it while it runs, so a running job never moves. A
 larger runner's box, or that of autoscaled runners, has a place for each job its
 pool can run at once, when that is known and so many are left of the 512 the
 board gives out to its pools in turn. Any other box, such as one of GitHub's own
-runners, has as many places as it has needed.
+runners, has as many places as it has needed. The box's idle runners wait in its
+first empty places, where the next jobs go, outlined more strongly than an empty
+place, in the color of the board's headings.
+
+The controller that sizes the `cf-spot` fleet (`tofu/ci-runners` in the infra
+repository) streams a report of each of its passes, which the server reads
+(`runner-controller.ts`) and passes to every page. While the dashboard hears the
+controller and its latest pass succeeded, the `cf-spot` pool shows what that
+pass reported, as the pass left the fleet. Its idle runners, without those it
+removed as surplus and those it had handed jobs, and rather than those GitHub
+lists, wait in the box's first empty places. Every other VM it wants that has
+no runner working on a job is taken to be still starting, and waits in the
+empty places after them, outlined in dashes, less strongly than an idle runner
+and more strongly than an empty place. Each job still running that started
+after the pass began has taken one of them, an idle runner first, so it is not
+counted twice. The pool's heading ends with how many of its runners are idle,
+how many of its VMs are booting, with no runner online yet, and how many VMs
+the controller has asked for that the cloud provider had not yet made, as
+`· 2 idle · 6 booting · 4 requested`; the VMs booting and requested are those
+whose places are dashed.
 
 Every configured runner is on the board, whether it runs a job or not: each
 machine's box while GitHub lists the machine's runners, each larger runner
@@ -1162,6 +1182,29 @@ to GitHub's API failed in the last hour, the status line says how many, and
 pointing at that says what the latest failure was. The server tells pages again
 whenever that count changes, including on its tick when a failure stops being
 recent.
+
+At the start of the status line, `cf-spot controller` behind a green dot says
+that the dashboard hears the controller and all is well. Otherwise the line says
+what is wrong, behind a red dot when the controller is not heard (`not heard`),
+its latest pass failed (`failed`), or runners it did not register take the
+fleet's jobs (`2 rogue runners detected`), and behind an orange one when it has
+lost its stream of GitHub's webhook deliveries (`GitHub stream lost`), is in
+observe-only mode, or has fewer than 1,500 requests left of its GitHub
+allowance. Pointing at it says more, with what the latest pass
+noted. The controller is heard while a connection to it is open and its latest
+pass ended, by its own clock, within the last five minutes, or eleven for a
+controller that only observes: twice the longest two passes can end apart, as a
+pass starts at most a minute after the last, or four minutes while the
+controller observes, and takes at most 90 seconds. It opens each connection with
+a report of its last pass that succeeded, which may be long past, so it is when
+the pass ended that counts, and that report changes nothing when its pass ended
+before the one the server holds. The server tells pages on its tick once that
+time has passed. A connection that cannot be opened, or that ends, is opened
+again on the next tick, and one that has carried nothing for as long as the
+controller may go unheard is ended. A report longer than a mebibyte shows that
+the stream is not the controller's, and ends the connection. An empty
+`CI_RUNNER_CONTROLLER_STATUS` follows no controller, and the status line then
+says nothing of one.
 
 #### Run colors
 
@@ -2310,6 +2353,7 @@ it.
 | `COMMON_FABRIC_URL` | production | override the public-site URL (e.g. the `www` host if the apex redirects). |
 | `DASHBOARD_REPO` | CI tiles, github users | which repo the CI tiles read. Its owner is the organization the **github users** tile reads (default `commonfabric/labs`). The flakes, selection, and coverage debt tiles read the repository their dataset names instead (see [Repositories with test records](#repositories-with-test-records)). |
 | `GITHUB_WEBHOOK_RELAY` | GitHub tiles | the `host:port` of the GitHub webhook relay's subscriber listener (default `github-webhooks.stage.commonfabric.dev:8081`). An empty value turns the relay off, and the dashboard then reads GitHub on its intervals alone. See [Following the GitHub webhook relay](#following-the-github-webhook-relay). |
+| `CI_RUNNER_CONTROLLER_STATUS` | runners page | the `host:port` of the status stream of the controller that sizes the `cf-spot` runner fleet (default `ci-runner-controller-status.ci-runner-controller.svc.cluster.local:8090`, its Service in the stage cluster, which only the dashboard's pod there may reach). An empty value follows no controller. See [The runners page](#the-runners-page). |
 | `DASHBOARD_CACHE_DIR` | server caches | directory for all persistent dashboard cache files (default: the platform temp directory), including the `fabric-wall-run-lists-*.json` files that keep the run-list reader's runs across restarts, and the `fabric-wall-runners-recent.json` and `fabric-wall-runners-labels.json` files that keep the runners page's kinds of job and runners' labels across restarts. The first time a process takes the lock on the CI run index, a run-list file, the GitHub rate-limit ledger, the test-records history, the flaky tests' marks, the runtime benchmark history, or one of the runners page's files, it removes the temporary files beside that file that interrupted writes left behind. |
 | `SIGNOZ_UI_URL` | prod errors, dau | browser-facing SigNoz URL for the explorer pop-outs: **prod errors** links to `/logs/logs-explorer` and **dau** to `/traces-explorer` under it. Defaults to `SIGNOZ_URL` when that is a public `https://` URL. An in-cluster `http://` URL, which a browser cannot reach, leaves both tiles with no pop-out at all, so set this whenever the server reaches SigNoz over one. |
 | `PROD_SERVICE` | prod errors, dau | the `service.name` production reports under in SigNoz, which both trace-reading tiles scope to. Defaults to `toolshed-production`. A name outside `[A-Za-z0-9._-]` is ignored, since it lands inside a query expression. |
@@ -2846,6 +2890,11 @@ adaptation golink gets for free from its embedded tsnet).
    and both the dashboard's egress policy and the relay's ingress policy have
    to admit the connection. A pod that cannot connect logs the first failure,
    tries again on each serving tick, and reads GitHub on its intervals.
+5. To follow the CI runner controller, the pod has to be able to open a TCP
+   connection to its status stream, at the address `CI_RUNNER_CONTROLLER_STATUS`
+   names. The controller's ingress policy admits only the dashboard's pod, and
+   the dashboard's egress policy admits the connection. A pod that cannot
+   connect logs the first failure, and tries again on each serving tick.
 
 **Build, push, deploy**
 
