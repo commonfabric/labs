@@ -21,6 +21,7 @@ import {
   compareTuples,
   FAILURE_WINDOW_MS,
   isSystemLabel,
+  MISSING_PLACE_MS,
   MOST_PLACES,
   newSteadiness,
   poolTitle,
@@ -82,6 +83,7 @@ const CONSTANTS: Readonly<Record<string, unknown>> = {
   LATENCY_SHOWN_MS,
   LATENCY_TOP_MS,
   LEAVE,
+  MISSING_PLACE_MS,
   MOST_PLACES,
   OUTCOME_COLORS,
   REGROWING,
@@ -203,13 +205,12 @@ ${LIVE_PAGE_STYLES}
   @media (prefers-reduced-motion:reduce){.status .chart{display:none}}
   .status .latency{min-width:3.5em}
   .status .latency.late{color:var(--status-warn-text)}
-  .status .controller{cursor:help}
   .status .controller::before{content:"● ";color:var(--status-good)}
   .status .controller.warn{color:var(--status-warn-text)}
   .status .controller.warn::before{color:var(--status-warn)}
   .status .controller.bad{color:var(--status-bad-text)}
   .status .controller.bad::before{color:var(--status-bad)}
-  .status .failures{color:var(--status-bad-text);border:1px solid var(--status-bad);border-radius:6px;padding:1px 7px;cursor:help}
+  .status .failures{color:var(--status-bad-text);border:1px solid var(--status-bad);border-radius:6px;padding:1px 7px}
   .tooltip .swatch{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:4px;vertical-align:-1px}
   .tooltip{position:absolute;z-index:3;pointer-events:none;white-space:pre;font-size:10px;line-height:1.35;padding:4px 6px;border-radius:5px;background:var(--surface-deep);color:var(--text);border:1px solid var(--border-strong);box-shadow:0 2px 6px rgba(0,0,0,.2)}
 </style></head><body>

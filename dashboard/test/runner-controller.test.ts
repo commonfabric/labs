@@ -39,38 +39,36 @@ const FULL = {
   deleted: ["vm-1", "vm-2"],
   trimmed: ["vm-3"],
   errors: ["a note"],
+  idleVms: ["vm-4", "vm-5"],
+  bootingVms: ["vm-6"],
 };
 
 /** What the controller's own encoder writes for `FULL`. */
 const CONTROLLER_BYTES = [
   2, 0, 2, 0, 72, 0, 0, 1, 162, 125, 1, 202, 24, 0, 0, 1, 14, 0, 0, 0, 3, 0, 0, 0, 27, 0, 0, 0, 54, 0, 0, 0, 50,
   0, 0, 0, 4, 0, 0, 1, 34, 0, 0, 1, 44, 0, 0, 0, 10, 0, 0, 2, 88, 0, 0, 51, 230, 0, 0, 3, 72, 0, 0, 0, 2, 0, 0,
-  1, 74, 0, 0, 1, 44, 0, 0, 0, 1, 4, 0, 1, 0, 14, 119, 101, 98, 104, 111, 111, 107, 58, 113, 117, 101, 117, 101,
+  1, 74, 0, 0, 1, 44, 0, 0, 0, 1, 6, 0, 1, 0, 14, 119, 101, 98, 104, 111, 111, 107, 58, 113, 117, 101, 117, 101,
   100, 0, 2, 0, 4, 118, 109, 45, 49, 0, 4, 118, 109, 45, 50, 0, 1, 0, 4, 118, 109, 45, 51, 0, 1, 0, 6, 97, 32,
-  110, 111, 116, 101,
+  110, 111, 116, 101, 0, 2, 0, 4, 118, 109, 45, 52, 0, 4, 118, 109, 45, 53, 0, 1, 0, 4, 118, 109, 45, 54,
 ];
 
 /** The report the dashboard reads from `FULL`. */
 const FULL_REPORT: ControllerReport = {
   at: NOW - 1_000,
-  began: NOW - 1_840,
   failure: null,
   observing: false,
   relay: true,
-  busy: 270,
-  idle: 3,
+  idleVms: ["vm-4", "vm-5"],
+  bootingVms: ["vm-6"],
   // `have`, less those busy, idle and booting, and with those grown.
   requested: 300 - 270 - 3 - 27 + 10,
-  handoff: 4,
-  trimmed: 1,
-  target: 300,
   rogue: 1,
   requestsLeft: 13_286,
   notes: ["a note"],
 };
 
-/** A report in which every number is unknown. */
-const UNKNOWN = controllerReport();
+/** A report in which every number is unknown, and every list empty. */
+const UNKNOWN = controllerReport({ idleVms: [], bootingVms: [] });
 
 /** Returns what reading `bytes` one report at a time yields, until it ends. */
 async function reports(bytes: Uint8Array): Promise<(ControllerReport | null)[]> {
@@ -136,7 +134,6 @@ describe("runner-controller", () => {
       expect(await reports(failed)).toEqual([{
         ...UNKNOWN,
         at: NOW,
-        began: NOW,
         failure: "reclaim runners: reconcile(timer) exceeded 90000 ms",
       }]);
     });
@@ -144,7 +141,7 @@ describe("runner-controller", () => {
     it("returns a failure that gives no reason as a failure all the same", async () => {
       const [report] = await reports(encodeReport({ kind: 3 }));
 
-      expect(report?.failure).toBe("the pass failed for a reason it did not give");
+      expect(report?.failure).toBe("failed, with no reason given");
     });
 
     it("returns `null` for a report of a kind it does not know, and reads the report after it", async () => {
@@ -178,21 +175,24 @@ describe("runner-controller", () => {
         encodeReport(FULL, { fixed: 8 + 4 * 8 }),
       ));
 
+      const lists = { idleVms: ["vm-4", "vm-5"], bootingVms: ["vm-6"], notes: ["a note"] };
       expect(read).toEqual([
-        { ...UNKNOWN, at: NOW - 1_000, began: NOW - 1_000, trimmed: 1, notes: ["a note"] },
-        { ...UNKNOWN, trimmed: 1, notes: ["a note"] },
-        {
-          ...UNKNOWN,
-          at: NOW - 1_000,
-          began: NOW - 1_000,
-          busy: 270,
-          idle: 3,
-          handoff: 4,
-          target: 300,
-          trimmed: 1,
-          notes: ["a note"],
-        },
+        { ...UNKNOWN, ...lists, at: NOW - 1_000 },
+        { ...UNKNOWN, ...lists },
+        // Eight numbers hold no count of the VMs the controller has, so no
+        // count of those requested.
+        { ...UNKNOWN, ...lists, at: NOW - 1_000 },
       ]);
+    });
+
+    it("returns no names of VMs from a controller that does not write them", async () => {
+      expect(await reports(encodeReport(FULL, { lists: 4 }))).toEqual([{ ...FULL_REPORT, idleVms: null, bootingVms: null }]);
+    });
+
+    it("says no VMs are requested when the controller has more than it asked for, as when its counts are of different moments", async () => {
+      const [report] = await reports(encodeReport({ ...FULL, busy: 290 }));
+
+      expect([report?.requested, FULL_REPORT.requested]).toEqual([0, 10]);
     });
 
     it("skips the numbers and lists it does not know, and reads the report after them", async () => {
@@ -233,12 +233,12 @@ describe("runner-controller", () => {
 
     describe("instance members", () => {
       describe("state", () => {
-        it("says the controller is not heard before it reports, even with a connection open", async () => {
+        it("says the dashboard is not connected to the controller before it reports, even with a connection open", async () => {
           const fake = new FakeController();
 
-          expect(fake.controller.state).toEqual({ heard: false, latest: null });
+          expect(fake.controller.state).toEqual({ connected: false, latest: null, pass: null });
           await fake.controller.connect();
-          expect(fake.controller.state).toEqual({ heard: false, latest: null });
+          expect(fake.controller.state).toEqual({ connected: false, latest: null, pass: null });
         });
 
         it("holds the latest report", async () => {
@@ -247,7 +247,7 @@ describe("runner-controller", () => {
 
           await fake.report(FULL);
 
-          expect(fake.controller.state).toEqual({ heard: true, latest: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: true, latest: FULL_REPORT, pass: FULL_REPORT });
         });
 
         it("holds a failure that follows a pass", async () => {
@@ -258,9 +258,22 @@ describe("runner-controller", () => {
           await fake.report({ kind: 3, errors: ["list runners: timed out"] });
 
           expect(fake.controller.state).toEqual({
-            heard: true,
-            latest: { ...UNKNOWN, at: NOW, began: NOW, failure: "list runners: timed out" },
+            connected: true,
+            latest: { ...UNKNOWN, at: NOW, failure: "list runners: timed out" },
+            pass: FULL_REPORT,
           });
+        });
+
+        it("gives the latest pass that succeeded only while it ended less than `CONTROLLER_QUIET_MS` ago", async () => {
+          const fake = new FakeController();
+          await fake.controller.connect();
+          await fake.report(FULL);
+          time.tick(CONTROLLER_QUIET_MS - 2_000);
+          await fake.report({ kind: 3, errors: ["list runners: timed out"] });
+
+          expect(fake.controller.state).toEqual(expect.objectContaining({ connected: true, pass: FULL_REPORT }));
+          time.tick(1_000);
+          expect(fake.controller.state).toEqual(expect.objectContaining({ connected: true, pass: null }));
         });
 
         it("keeps the report held over the one a new connection opens with when either does not say when its pass ended", async () => {
@@ -291,7 +304,7 @@ describe("runner-controller", () => {
           await fake.write(joined(encodeReport({ ...FULL, kind: 1 }), encodeReport({ ...FULL, atMs: NOW + 1 })));
 
           expect(calls).toBe(1);
-          expect(fake.controller.state?.latest).toEqual({ ...FULL_REPORT, at: NOW + 1, began: NOW - 839 });
+          expect(fake.controller.state?.latest).toEqual({ ...FULL_REPORT, at: NOW + 1 });
         });
 
         it("holds a later report of a pass that ended before the one held, as when the controller's clock is set back", async () => {
@@ -313,36 +326,36 @@ describe("runner-controller", () => {
           expect(fake.controller.state?.latest).toEqual(FULL_REPORT);
         });
 
-        it("says the controller is not heard once its latest pass ended `CONTROLLER_QUIET_MS` ago", async () => {
+        it("says the dashboard is not connected to the controller once its latest pass ended `CONTROLLER_QUIET_MS` ago", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
           await fake.report(FULL);
 
           time.tick(CONTROLLER_QUIET_MS - 1_001);
-          expect(fake.controller.state?.heard).toBe(true);
+          expect(fake.controller.state?.connected).toBe(true);
           time.tick(1);
-          expect(fake.controller.state).toEqual({ heard: false, latest: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: null });
         });
 
-        it("says the controller is not heard when it opens a connection with a pass that ended long ago", async () => {
+        it("says the dashboard is not connected to the controller when it opens a connection with a pass that ended long ago", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
 
           await fake.report({ ...FULL, kind: 1, atMs: NOW - CONTROLLER_QUIET_MS });
 
-          expect(fake.controller.state?.heard).toBe(false);
+          expect(fake.controller.state?.connected).toBe(false);
         });
 
-        it("says the controller is not heard when its latest pass gives no time", async () => {
+        it("says the dashboard is not connected to the controller when its latest pass gives no time", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
 
-          await fake.write(encodeReport({ idle: 1 }));
+          await fake.write(encodeReport({ rogueRunnerCount: 1 }));
 
-          expect(fake.controller.state).toEqual({ heard: false, latest: { ...UNKNOWN, idle: 1 } });
+          expect(fake.controller.state).toEqual({ connected: false, latest: { ...UNKNOWN, rogue: 1 }, pass: null });
         });
 
-        it("hears a controller that only observes for `OBSERVER_QUIET_MS`, keeping its connection open", async () => {
+        it("stays connected to a controller that only observes for `OBSERVER_QUIET_MS`, keeping its connection open", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
           await fake.report({ role: 1 });
@@ -352,19 +365,19 @@ describe("runner-controller", () => {
             time.tick(Math.min(15_000, left));
             await fake.controller.connect();
           }
-          expect([fake.controller.state?.heard, fake.connections]).toEqual([true, 1]);
+          expect([fake.controller.state?.connected, fake.connections]).toEqual([true, 1]);
           time.tick(1);
-          expect(fake.controller.state?.heard).toBe(false);
+          expect(fake.controller.state?.connected).toBe(false);
         });
 
-        it("says the controller is not heard once its connection ends", async () => {
+        it("says the dashboard is not connected to the controller once its connection ends", async () => {
           const fake = new FakeController();
           await fake.controller.connect();
           await fake.report(FULL);
 
           await fake.end();
 
-          expect(fake.controller.state).toEqual({ heard: false, latest: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: FULL_REPORT });
         });
       });
 
@@ -416,7 +429,7 @@ describe("runner-controller", () => {
           time.tick(CONTROLLER_QUIET_MS - 1);
           await fake.controller.connect();
           await fake.report();
-          expect(fake.controller.state?.heard).toBe(true);
+          expect(fake.controller.state?.connected).toBe(true);
           time.tick(CONTROLLER_QUIET_MS);
           const closed = fake.closed();
 
@@ -447,7 +460,7 @@ describe("runner-controller", () => {
 
           expect(errors).toEqual(["CI runner controller: the connection failed: connection reset"]);
           expect(fake.connections).toBe(1);
-          expect(fake.controller.state).toEqual({ heard: false, latest: FULL_REPORT });
+          expect(fake.controller.state).toEqual({ connected: false, latest: FULL_REPORT, pass: FULL_REPORT });
         });
 
         it("logs a connection refused, and not again until one has opened", async () => {
@@ -484,7 +497,7 @@ describe("runner-controller", () => {
       const before = Deno.env.get("CI_RUNNER_CONTROLLER_STATUS");
       Deno.env.delete("CI_RUNNER_CONTROLLER_STATUS");
       try {
-        expect(dashboardRunnerController().state).toEqual({ heard: false, latest: null });
+        expect(dashboardRunnerController().state).toEqual({ connected: false, latest: null, pass: null });
       } finally {
         if (before !== undefined) Deno.env.set("CI_RUNNER_CONTROLLER_STATUS", before);
       }
