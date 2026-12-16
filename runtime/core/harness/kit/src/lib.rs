@@ -15,6 +15,7 @@ pub mod expect;
 pub mod gateway;
 pub mod http;
 pub mod names;
+pub mod pattern_index;
 pub mod run;
 pub mod scenario;
 pub mod schema;

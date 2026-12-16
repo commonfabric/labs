@@ -23,6 +23,7 @@ futures-util = { version = "0.3", features = ["sink"] }
 getrandom = "0.4"
 harness-external-tools = { path = "../external-tools" }
 harness-fabric = { path = "../fabric" }
+harness-knowledge = { path = "../knowledge" }
 harness-loop = { path = "../loop" }
 harness-model = { path = "../model" }
 harness-records = { path = "../records" }

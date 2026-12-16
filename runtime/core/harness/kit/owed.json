@@ -94,16 +94,6 @@
     "rest": "A failure of the store in the child, which the tests of `harness-loop` have. No scenario can make a store fail."
   },
   {
-    "id": "AGENT-44",
-    "package": "H.10",
-    "tests": [
-      "T-AGENT-11",
-      "T-TOOL-17",
-      "T-RUN-15"
-    ],
-    "rest": "Research as a profile whose tools come from providers (T-TOOL-17)."
-  },
-  {
     "id": "AGENT-45",
     "package": "H.15",
     "tests": [
@@ -419,21 +409,6 @@
     "tests": [
       "T-TOOL-12"
     ]
-  },
-  {
-    "id": "TOOL-33",
-    "package": "H.10",
-    "tests": [
-      "T-TOOL-17"
-    ]
-  },
-  {
-    "id": "TOOL-34",
-    "package": "H.10",
-    "tests": [
-      "T-TOOL-17"
-    ],
-    "rest": "The signed index request belongs to H.10."
   },
   {
     "id": "TOOL-35",

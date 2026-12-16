@@ -791,6 +791,7 @@ dependencies = [
  "harness-external-tools",
  "harness-fabric",
  "harness-kit",
+ "harness-knowledge",
  "harness-loop",
  "harness-model",
  "harness-records",
@@ -850,9 +851,33 @@ name = "harness-kit"
 version = "0.0.0"
 dependencies = [
  "base64",
+ "commonfabric-core-identity",
  "harness-records",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "harness-knowledge"
+version = "0.0.0"
+dependencies = [
+ "base64",
+ "commonfabric-core-identity",
+ "harness-kit",
+ "harness-loop",
+ "harness-records",
+ "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rustix",
+ "serde",
+ "serde_json",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "webpki-roots 1.0.12",
+ "zeroize",
 ]
 
 [[package]]
