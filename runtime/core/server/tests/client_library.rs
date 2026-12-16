@@ -108,12 +108,12 @@ fn export(app: &Address, name: &str) -> Address {
     at(app, app.entity().unwrap().clone(), vec![name.to_string()]).unwrap()
 }
 
-async fn install(client: &mut Client, base: &Address, lock: Option<Vec<u8>>) -> Json {
+async fn install(client: &mut Client, base: &Address, lock: Option<Vec<u8>>, source: &str) -> Json {
     let upgrade = lock.is_some();
     let source = if upgrade {
-        SOURCE.replace("add:append(s)", "count:s.items.length, add:append(s)")
+        source.replace("add:append(s)", "count:s.items.length, add:append(s)")
     } else {
-        SOURCE.to_owned()
+        source.to_owned()
     };
     let saved = client
         .send_save(
@@ -142,10 +142,14 @@ async fn install(client: &mut Client, base: &Address, lock: Option<Vec<u8>>) -> 
 }
 
 async fn setup(client: &mut Client) -> (Address, Vec<u8>) {
+    setup_source(client, SOURCE).await
+}
+
+async fn setup_source(client: &mut Client, source: &str) -> (Address, Vec<u8>) {
     let created = client.create(false, None, [1; 32]).await.unwrap();
     assert_eq!(created["status"], "committed", "{created}");
     let base = parse_lenient(created["address"].as_str().unwrap(), None).unwrap();
-    let saved = install(client, &base, None).await;
+    let saved = install(client, &base, None, source).await;
     let instantiate = at(&base, Entity::SpaceInstance, vec!["instantiate".into()]).unwrap();
     let reply = client
         .call(
@@ -173,6 +177,55 @@ fn update(delivery: &TypedDelivery) -> &TypedRow {
             _ => None,
         })
         .unwrap_or_else(|| panic!("{delivery:?}"))
+}
+
+#[tokio::test]
+async fn indexed_mail_round_trips_a_million_utf16_units_on_one_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup_source(&mut client, include_str!("../../workloads/mail/main.ts")).await;
+    let body = "a".repeat(1 << 20);
+    let message = json!({
+        "0": body, "1": "thread", "2": false, "3": "key",
+        "4": "sender", "5": 1, "6": "snippet", "7": "subject"
+    });
+    let reply = client
+        .call(
+            &export(&app, "append"),
+            json!({"batch":[message]}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let reply = client
+        .call(
+            &export(&app, "select"),
+            json!({"conversation":"thread"}),
+            [6; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let read = client
+        .read(&export(&app, "thread"), Read::default())
+        .await
+        .unwrap();
+    assert_eq!(read["status"], "first");
+    assert_eq!(read["rows"].as_array().unwrap().len(), 1);
+    let fields = read["edits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|edit| edit["op"] == "update")
+        .unwrap()["fields"]
+        .as_object()
+        .unwrap();
+    assert!(fields.values().any(|field| field == &body));
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -331,7 +384,7 @@ async fn cache_tracks_upgrades_and_visibility() {
         vec![],
     )
     .unwrap();
-    install(&mut editor, &base, Some(lock)).await;
+    install(&mut editor, &base, Some(lock), SOURCE).await;
     let new = handle.describe(&app).await.unwrap();
     assert_ne!(old.plan_hash, new.plan_hash);
     assert!(new.exports.iter().any(|e| e.name == "count"));
@@ -422,7 +475,7 @@ async fn create_and_save_retries_reserve_ids_on_each_reopened_session() {
     assert!(client.resolve(&base).await.is_err());
 
     let server = Server::start(dir.path(), Some(addr), 99).await;
-    install(&mut client, &base, None).await;
+    install(&mut client, &base, None, SOURCE).await;
     assert_eq!(
         client.describe_labeled(&instance).await.unwrap().request_id,
         3

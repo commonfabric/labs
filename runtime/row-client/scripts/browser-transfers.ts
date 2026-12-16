@@ -56,10 +56,11 @@ export async function commitGesture(
   const committed = socket.waitForEvent("framereceived", ({ payload }) => {
     if (!id || typeof payload === "string") return false;
     const message = decodeServerMessage(new Uint8Array(payload));
-    return message.kind === "frame" &&
-      message.outcomes.some((outcome) =>
-        outcome.clientEventId === id && outcome.kind === "committed"
-      );
+    if (message.kind !== "frame") return false;
+    const outcome = message.outcomes.find((item) => item.clientEventId === id);
+    if (!outcome) return false;
+    if (outcome.kind !== "committed") throw new Error(Deno.inspect(outcome));
+    return true;
   });
   await Promise.all([sent, committed, act()]);
 }

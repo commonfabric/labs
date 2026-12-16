@@ -7,7 +7,7 @@ use crate::binding::{Error, Result, Store, Writer};
 
 use super::{Document, Index, fts5, sqlite_version};
 
-pub const FORMAT: i64 = 2;
+pub const FORMAT: i64 = 3;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS search_rows (
@@ -239,16 +239,16 @@ impl Index {
             "INSERT INTO search_formats VALUES (?, ?, ?, ?, ?)",
             params![self.id, self.fields, FORMAT, sqlite_version(), ready],
         )?;
-        // FTS5's automatic merge work grows with segment levels and can
-        // exceed the store's fixed WAL budget. Maintenance merges use their
-        // own batches with an explicit page target. FTS5 finishes one
-        // term before checking that target. A fan-in of 16 keeps a
-        // million-row common posting split across bounded segments.
+        // A single bulk write can flush several segments. A fixed number
+        // of maintenance pages per commit can fall behind until FTS5 runs
+        // out of segment IDs (SQLITE_FULL at 2,000). Scale incremental
+        // merges with the pages flushed, using the same fan-in as explicit
+        // maintenance. The store still bounds the whole transaction.
         db.execute_batch(&format!(
             "CREATE VIRTUAL TABLE {table} USING fts5(
                 {}, content = '', detail = 'full', tokenize = 'core'
             );
-            INSERT INTO {table}({table}, rank) VALUES('automerge', 0);
+            INSERT INTO {table}({table}, rank) VALUES('automerge', 16);
             INSERT INTO {table}({table}, rank) VALUES('usermerge', 16);
             INSERT INTO {table}({table}, rank) VALUES('crisismerge', 1999);
             INSERT INTO {table}({table}, rank) VALUES('secure-delete', 1);",
@@ -452,7 +452,14 @@ impl Index {
                 .map_err(|_| Error::Format("Cannot tokenize text search field"))?;
             let length = i64::try_from(tokens.len())
                 .map_err(|_| Error::Format("Text search field is too large"))?;
-            distinct.extend(tokens.into_iter().map(|token| token.term));
+            // Prefix counts come from postings. Only exact query terms
+            // need a document frequency in this table.
+            distinct.extend(
+                tokens
+                    .into_iter()
+                    .map(|token| token.term)
+                    .filter(|term| term.len() <= fts5::MAX_TERM_BYTES),
+            );
             if stats.execute(params![part, field, length])? != 1 {
                 return Err(Error::Format(
                     "Text search statistics do not match the prior row",

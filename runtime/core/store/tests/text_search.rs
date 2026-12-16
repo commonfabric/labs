@@ -11,7 +11,7 @@ use commonfabric_core_ir::plan::{
     RelationId, RelationSource, RowKind, Scope, StorageClass, TypeDef, TypeId,
 };
 use commonfabric_core_kernel::{Atom, FactoredLabel, Label, LabelDictionary, TimedLabel};
-use commonfabric_core_oplib::{Fuel, search as reference, text::Text};
+use commonfabric_core_oplib::{Fault, Fuel, search as reference, text::Text};
 use commonfabric_core_store::{
     binding::{self, Reader, Row, RowLabels, Snapshot, Store, Writer},
     schema::{RelationKey, Value},
@@ -460,6 +460,100 @@ fn indexed_windows_agree_with_reference_and_keep_cursor_order() {
             }
         }
     }
+}
+
+#[test]
+fn sustained_text_appends_survive_a_backlog_of_small_segments() {
+    let mut store = Store::open_in_memory().unwrap();
+    store.install_plan(&plan()).unwrap();
+    create(&mut store, FIRST);
+    // Leave a segment at the next level while the writer keeps adding
+    // small segments at level zero.
+    let large = "word ".repeat(1024);
+    for n in 0..2050 {
+        let note = Note::new(
+            n,
+            if n == 2049 { "last" } else { "message" },
+            if n < 16 { &large } else { "body" },
+        );
+        store
+            .write(|writer| {
+                if n == 16 {
+                    writer.merge_text_index(FIRST)?;
+                }
+                change(writer, FIRST, None, Some(&note))
+            })
+            .unwrap_or_else(|error| panic!("append {n}: {error}"));
+    }
+    let result = ranked(&store, "last", false, 0, 1);
+    assert_eq!(result.hits.len(), 1);
+}
+
+#[test]
+fn long_words_preserve_prefixes_exact_matches_and_field_lengths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let boundary = "a".repeat(32_768 - 18);
+    let notes = [
+        Note::new(1, "first", &format!("{boundary}more tail")),
+        Note::new(2, "second", &boundary),
+    ];
+    seed(&mut store, FIRST, &notes);
+    let mut viewer = Viewer::new(&[0]);
+    let mut reader = store.reader().unwrap();
+    for (query, prefix) in [
+        ("aaa", true),
+        ("tail", false),
+        (&boundary, false),
+        (&boundary, true),
+    ] {
+        let options = reference::Options {
+            prefix,
+            ..Default::default()
+        };
+        let indexed = search(
+            &mut reader,
+            &source(FIRST),
+            &mut viewer,
+            query,
+            &options,
+            window(10),
+            RowMode::Strict,
+        )
+        .unwrap();
+        assert_reference(&indexed, &[&notes[0], &notes[1]], query, &options, 0, 10);
+    }
+    assert!(matches!(
+        search(
+            &mut reader,
+            &source(FIRST),
+            &mut viewer,
+            &format!("{boundary}x"),
+            &reference::Options::default(),
+            window(10),
+            RowMode::Strict
+        ),
+        Err(SearchError::Operation(Fault::Range))
+    ));
+    store
+        .write(|writer| change(writer, FIRST, Some(&notes[0]), None))
+        .unwrap();
+    let options = reference::Options {
+        prefix: true,
+        ..Default::default()
+    };
+    let indexed = search(
+        &mut reader,
+        &source(FIRST),
+        &mut viewer,
+        "aaa",
+        &options,
+        window(10),
+        RowMode::Strict,
+    )
+    .unwrap();
+    assert_reference(&indexed, &[&notes[1]], "aaa", &options, 0, 10);
 }
 
 #[test]

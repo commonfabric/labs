@@ -124,6 +124,12 @@ impl Query<'_> {
     fn rank(&self, db: &Connection, access: &mut Access<'_>) -> Result<Ranked, SearchError> {
         let mut fuel = Fuel::new(u64::MAX);
         let terms = search::query_terms(self.query, self.options.prefix, &mut fuel)?;
+        if terms
+            .iter()
+            .any(|term| term.text.len() > fts5::MAX_TERM_BYTES)
+        {
+            return Err(Fault::Range.into());
+        }
         let fields = self.sources.first().map_or(0, |source| source.index.fields);
         let mut output = Results {
             hits: Vec::new(),
@@ -209,7 +215,7 @@ impl Query<'_> {
                             "SELECT count(*) FROM {}(?)",
                             source.index.table()
                         ))?
-                        .query_row([phrase(part, term)?], |r| r.get(0))?
+                        .query_row([phrase(part, term)], |r| r.get(0))?
                     } else {
                         db.prepare_cached(
                             "SELECT df FROM search_term_stats WHERE part=? AND term=?",
@@ -377,7 +383,7 @@ impl Branch<'_> {
         );
         let mut statements = Vec::new();
         for part in &self.parts {
-            let Some(expr) = mode.expression(part, ranking.terms, order)? else {
+            let Some(expr) = mode.expression(part, ranking.terms, order) else {
                 continue;
             };
             let mut stmt = db.prepare_cached(&sql)?;
@@ -438,15 +444,10 @@ enum Mode<'a> {
 }
 
 impl Mode<'_> {
-    fn expression(
-        &self,
-        part: &Part,
-        terms: &[Term],
-        order: &[usize],
-    ) -> Result<Option<String>, Fault> {
+    fn expression(&self, part: &Part, terms: &[Term], order: &[usize]) -> Option<String> {
         match self {
-            Self::All if part.counts.contains(&0) => return Ok(None),
-            Self::Rare(i, _) if part.counts[*i] == 0 => return Ok(None),
+            Self::All if part.counts.contains(&0) => return None,
+            Self::Rare(i, _) if part.counts[*i] == 0 => return None,
             Self::Common(remaining)
                 if !part
                     .counts
@@ -454,25 +455,25 @@ impl Mode<'_> {
                     .zip(*remaining)
                     .any(|(&df, &keep)| df > 0 && keep) =>
             {
-                return Ok(None);
+                return None;
             }
             _ => {}
         }
         let words = order
             .iter()
             .map(|&i| phrase(part.id, &terms[i]))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(match self {
+            .collect::<Vec<_>>();
+        Some(match self {
             Self::All => words.join(" AND "),
             // The leading conjunct drives the seek. The OR supplies every
             // word's frequencies at that row, including the driver itself.
             Self::Rare(i, _) => format!(
                 "{} AND ({})",
-                phrase(part.id, &terms[*i])?,
+                phrase(part.id, &terms[*i]),
                 words.join(" OR ")
             ),
             Self::Common(_) => words.join(" OR "),
-        }))
+        })
     }
 }
 
@@ -560,16 +561,13 @@ impl Ranking<'_> {
     }
 }
 
-fn phrase(part: i64, term: &Term) -> Result<String, Fault> {
-    if term.text.len() > fts5::MAX_TERM_BYTES {
-        return Err(Fault::Range);
-    }
-    Ok(format!(
+fn phrase(part: i64, term: &Term) -> String {
+    format!(
         "\"{}{}\"{}",
         fts5::header(part),
         term.text.replace('"', "\"\""),
         if term.prefix { "*" } else { "" }
-    ))
+    )
 }
 
 fn compare(left: &Cursor, right: &Cursor) -> Ordering {

@@ -211,6 +211,22 @@ describe("large-relations", () => {
         );
       });
 
+      it("commits the first Chrome Open gesture and displays the selected discussion", async () => {
+        await demo.serve("browser", false, (url) =>
+          chrome(async (page) => {
+            await bindFixture(page, url, demo.credentials(0));
+            const opened = page.waitForEvent("websocket");
+            await page.goto(url + "/?viewer=0");
+            const socket = await opened;
+            const card = page.locator("article").first();
+            const title = await card.locator("strong").innerText();
+            await commitGesture(socket, () =>
+              card.getByRole("button", { name: "Open" }).click());
+            await page.locator("article h2").filter({ hasText: title })
+              .waitFor();
+          }));
+      });
+
       it("commits a wire mention of the final topic and projects the backlink for a peer", async () => {
         await demo.serve("server", true, async (url) => {
           const samples = await wire(demo, url, 1, refused);
