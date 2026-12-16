@@ -50,7 +50,6 @@ pub fn enter(limit: usize) {
 #[cfg(target_os = "macos")]
 fn restrict() -> bool {
     unsafe extern "C" {
-        static kSBXProfilePureComputation: libc::c_char;
         fn sandbox_init(
             profile: *const libc::c_char,
             flags: u64,
@@ -82,12 +81,14 @@ fn restrict() -> bool {
             }
         }
     }
-    // SAFETY: The named profile is a static system string. The optional
-    // diagnostic is discarded on immediate process exit.
+    // macOS 27.2.1 kills a process that enters `kSBXProfilePureComputation`,
+    // so the profile is given as source, which zero `flags` select.
+    // SAFETY: The profile is a static C string. The optional diagnostic is
+    // discarded on immediate process exit.
     unsafe {
         sandbox_init(
-            &raw const kSBXProfilePureComputation,
-            1,
+            c"(version 1)(deny default)".as_ptr(),
+            0,
             std::ptr::null_mut(),
         ) == 0
     }
