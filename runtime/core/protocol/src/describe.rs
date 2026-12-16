@@ -26,6 +26,18 @@ pub struct Described {
     pub lineage: LineageId,
     pub plan_hash: PlanHash,
     pub exports: Vec<Export>,
+    pub indexes: Vec<DeclaredIndex>,
+}
+
+/// An exported query expression and its physical order, without source text
+/// or the value of a filter parameter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeclaredIndex {
+    pub relation: u32,
+    pub index: u32,
+    pub query: u32,
+    pub expression: String,
+    pub keys: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -70,7 +82,10 @@ pub enum Type {
     Union(Vec<Field>),
     Array(Box<Type>),
     Reference(u32),
+    /// A local handle or a space-qualified instance satisfying this contract.
+    Instance(u32),
     Optional(Box<Type>),
+    Opened(Box<Type>),
 }
 
 fn envelope(kind: u8, seq: Option<u64>, id: u32, fields: &[Option<&[u8]>]) -> Option<Vec<u8>> {
@@ -193,6 +208,8 @@ impl Type {
             2 => Self::Union(fields(r, depth + 1)?),
             3 => Self::Array(Box::new(Self::read(r, depth + 1)?)),
             4 => Self::Reference(r.u32()?),
+            6 => Self::Instance(r.u32()?),
+            7 => Self::Opened(Box::new(Self::read(r, depth + 1)?)),
             5 => Self::Optional(Box::new(Self::read(r, depth + 1)?)),
             _ => return Err(Error::Encoding),
         })
@@ -214,9 +231,17 @@ impl Type {
                 })?;
                 write_fields(w, fs, depth + 1)
             }
+            Self::Opened(t) => {
+                w.byte(7)?;
+                t.write(w, depth + 1)
+            }
             Self::Array(t) | Self::Optional(t) => {
                 w.byte(if matches!(self, Self::Array(_)) { 3 } else { 5 })?;
                 t.write(w, depth + 1)
+            }
+            Self::Instance(n) => {
+                w.byte(6)?;
+                w.u32(*n)
             }
             Self::Reference(n) => {
                 w.byte(4)?;
@@ -249,7 +274,7 @@ impl Export {
                 w.byte(call as u8)?;
             }
             (
-                ExportKind::View | ExportKind::Query | ExportKind::Output,
+                ExportKind::View | ExportKind::Query | ExportKind::Output | ExportKind::Title,
                 Some(rows),
                 None,
                 None,
@@ -282,6 +307,7 @@ impl Export {
             1 => ExportKind::Query,
             2 => ExportKind::Verb,
             3 => ExportKind::Output,
+            4 => ExportKind::Title,
             _ => return Err(Error::Encoding),
         };
         let description = flag(r)?.then(|| string(r)).transpose()?;
@@ -350,6 +376,23 @@ impl Described {
             export.write(&mut w).ok()?;
         }
         let body = w.finish();
+        let indexes = if self.indexes.is_empty() {
+            None
+        } else {
+            let mut w = Writer::payload();
+            count(&mut w, self.indexes.len()).ok()?;
+            for read in &self.indexes {
+                w.u32(read.relation).ok()?;
+                w.u32(read.index).ok()?;
+                w.u32(read.query).ok()?;
+                put(&mut w, &read.expression).ok()?;
+                count(&mut w, read.keys.len()).ok()?;
+                for key in &read.keys {
+                    put(&mut w, key).ok()?;
+                }
+            }
+            Some(w.finish())
+        };
         let encoded = self
             .existence
             .as_ref()
@@ -366,6 +409,7 @@ impl Described {
                 Some(&body),
                 encoded.as_deref(),
                 (!evidence.is_empty()).then_some(&evidence),
+                indexes.as_deref(),
             ],
         )
     }
@@ -385,6 +429,7 @@ impl Described {
             Some(body),
             entry,
             evidence,
+            indexes,
         ] = r.optional_fields().ok()?
         else {
             return None;
@@ -411,6 +456,23 @@ impl Described {
         .ok()?;
         r.finish().ok()?;
         evidence.map(Reader::finish).transpose().ok()?;
+        let indexes = if let Some(bytes) = indexes {
+            let mut r = Reader::payload(bytes);
+            let reads = list(&mut r, |r| {
+                Ok(DeclaredIndex {
+                    relation: r.u32()?,
+                    index: r.u32()?,
+                    query: r.u32()?,
+                    expression: string(r)?,
+                    keys: list(r, string)?,
+                })
+            })
+            .ok()?;
+            r.finish().ok()?;
+            reads
+        } else {
+            vec![]
+        };
         Some(Self {
             seq,
             existence,
@@ -418,6 +480,7 @@ impl Described {
             lineage: LineageId(lineage.try_into().ok()?),
             plan_hash: PlanHash(hash.try_into().ok()?),
             exports,
+            indexes,
         })
     }
 }
@@ -692,6 +755,17 @@ fn project(
 mod tests {
     use super::*;
     use serde_json::Value;
+    #[test]
+    fn instance_contract_round_trip() {
+        let ty = Type::Array(Box::new(Type::Optional(Box::new(Type::Instance(83)))));
+        let mut writer = Writer::payload();
+        ty.write(&mut writer, 0).unwrap();
+        let bytes = writer.finish();
+        let mut reader = Reader::payload(&bytes);
+        assert_eq!(Type::read(&mut reader, 0).unwrap(), ty);
+        reader.finish().unwrap();
+    }
+
     #[test]
     fn shared_interfaces() {
         let file: Value =

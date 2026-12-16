@@ -19,6 +19,7 @@ pub enum Target {
 /// Resolves one event record in binding order, preserving capture reads.
 #[cfg_attr(target_arch = "wasm32", inline(never))]
 pub(super) fn arguments(
+    browser: &BrowserSession,
     gesture: &Gesture,
     binding: &EventBinding,
     row: Option<&OutputRow>,
@@ -27,6 +28,7 @@ pub(super) fn arguments(
     observed: &mut Observations,
 ) -> Result<PlanTable<u32, Datum>, Refusal> {
     let mut fields = PlanTable::new();
+    let mut supplied = None;
     let owner = row.and_then(|row| evaluator.world.rows.keys().find(|key| key.id == row.id));
     for (&field, argument) in &binding.arguments {
         let value = match argument {
@@ -55,9 +57,19 @@ pub(super) fn arguments(
             }
             EventArgument::Payload { name } => {
                 let value = gesture.payload.get(name).ok_or(Refusal::Refused)?;
-                let wrap = |v| Datum::new(v, labels.public());
+                // RULING-PENDING(LABEL-92) Only the host payload carries the
+                // supplier's integrity. Captures retain their own labels.
+                let label = match &supplied {
+                    Some(label) => label,
+                    None => supplied.insert(
+                        labels
+                            .intern(supplied_label(browser.principal.clone()))
+                            .map_err(|_| Refusal::Refused)?,
+                    ),
+                };
+                let wrap = |v| Datum::new(v, label.clone());
                 let datum = match value {
-                    GesturePayload::Literal(v) => crate::eval::constant_datum(v, &labels.public()),
+                    GesturePayload::Literal(v) => crate::eval::constant_datum(v, label),
                     GesturePayload::Files(files) => wrap(Value::Array(
                         files
                             .iter()
@@ -85,17 +97,18 @@ pub(super) fn arguments(
                     let text = String::from_utf16(&did.to_utf16()).map_err(|_| Refusal::Refused)?;
                     commonfabric_core_identity::parse_mldsa65_did(&text)
                         .map_err(|_| Refusal::Refused)?;
-                    Datum::new(Value::Principal(did.clone()), labels.public())
+                    wrap(Value::Principal(did.clone()))
                 } else if let TypeDef::Row { fields } =
                     &plan.types[binding.argument_row_type.0 as usize]
                     && let Some(input) = fields.get(&field)
                     && let TypeDef::Record { fields } = &plan.types[input.ty.0 as usize]
                     && fields.len() == 1
+                    && !matches!(*datum.value, Value::Record(_))
                 {
-                    Datum::new(
-                        Value::Record(PlanTable::from([(*fields.keys().next().unwrap(), datum)])),
-                        labels.public(),
-                    )
+                    wrap(Value::Record(PlanTable::from([(
+                        *fields.keys().next().unwrap(),
+                        datum,
+                    )])))
                 } else {
                     datum
                 }
@@ -220,8 +233,11 @@ fn references(value: &Datum, ids: &mut PlanSet<Id>) {
 }
 
 /// Only successful replays contribute writes or provisional identities.
+pub(super) type Revisions = Vec<(RowKey, Option<crate::Row>, Option<crate::Row>)>;
+
 pub(super) struct Candidate<'a> {
     pub id: &'a [u8],
+    pub revisions: Revisions,
     pub edits: Vec<Staged>,
     pub allocations: PlanTable<Id, (SiteId, u64)>,
 }
@@ -255,7 +271,11 @@ pub(super) fn dependencies(
     let mut causes = PlanTable::new();
     let mut fields = PlanSet::new();
     for event in pending.iter().rev() {
-        let mut depends = false;
+        let mut depends = event.revisions.iter().any(|(key, before, after)| {
+            read.ranges
+                .iter()
+                .any(|range| range.conflicts(key, before.as_ref(), after.as_ref()))
+        });
         for (id, (site, ordinal)) in &event.allocations {
             if ids.contains(id) {
                 depends = true;
@@ -298,6 +318,7 @@ impl Pending {
         replay: &Replay,
         world: &mut World,
         labels: &mut LabelDictionary,
+        mut revisions: Option<&mut Revisions>,
         failed: &mut PlanSet<Vec<u8>>,
     ) -> Option<crate::runtime::Run> {
         if self.dependencies.iter().any(|id| failed.contains(id)) {
@@ -333,7 +354,23 @@ impl Pending {
                 run.changes.retain(|edit| !state.replaces(edit));
             }
         }
+        if let Some(changes) = &mut revisions {
+            for entry in &run.changes {
+                if let RowChange::Set(k, ..)
+                | RowChange::Create(k, _)
+                | RowChange::MoveAfter(k, _)
+                | RowChange::Remove(k) = &entry.change
+                {
+                    changes.push((k.clone(), world.rows.get(k).cloned(), None));
+                }
+            }
+        }
         crate::runtime::apply_rows(world, &run.changes, replay.session.partition());
+        if let Some(changes) = revisions {
+            for (key, _, after) in changes {
+                *after = world.rows.get(key).cloned();
+            }
+        }
         Some(run)
     }
 

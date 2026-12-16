@@ -673,9 +673,7 @@ async fn a_renewal_that_has_started_is_kept_when_its_run_is_canceled() {
 
     let ask = Ask::default();
     let cancel = async {
-        while signed.service.seen().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        until_at_least(2, || signed.service.seen().len()).await;
         ask.canceled.cancel();
     };
     let (result, ()) = tokio::join!(ask.send(&*gateway), cancel);
@@ -1120,7 +1118,9 @@ async fn an_api_key_of_the_credential_file_is_its_owners_alone() {
     let support = gateway.support();
     assert_eq!(support.credential.owner, "alice");
     assert_eq!(support.credential.source, "credential-file");
-    assert_eq!(support.credential.account, None);
+    // A mark of the owner, which is the same when the key is replaced, and
+    // is not another owner's (RUN-5).
+    assert!(support.credential.account.is_some());
     Ask::default().send(&*gateway).await.unwrap();
     assert_eq!(requests.lock().unwrap()[0], Some(format!("Bearer {key}")));
     assert!(gateways.gateway(&model(), Some("bob")).is_err());

@@ -266,7 +266,7 @@ async fn setup(
     )
     .await?;
     let home = client.home_address()?.to_string();
-    install::home(&mut client, entry, None).await?;
+    install::home(&mut client, Some(entry), None, args.home_entry.is_none()).await?;
     if args.agent {
         let agent = local.join("agent.key");
         if !agent.try_exists()? {
@@ -279,7 +279,8 @@ async fn setup(
             home: home.clone(),
             delegate: keys::signer(Some(&agent))?.did().to_string(),
             acts_for: true,
-            expires: now() / 1000 * 1000 + DAY,
+            expires: Some(now() / 1000 * 1000 + DAY),
+            no_expiry: false,
             grant_scope: Some(json!({"spaces":[client.principal().as_str()],"further":false})),
             out: out.clone(),
         };

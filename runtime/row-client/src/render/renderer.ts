@@ -1,5 +1,11 @@
 import { parseDid } from "@commonfabric/identity/peer";
 
+import { bindLink } from "./links.ts";
+import {
+  bindGuest,
+  type GuestSession,
+  type SubmitGuest,
+} from "../guest/compiled.ts";
 import type {
   Change,
   InstanceId,
@@ -30,6 +36,46 @@ type Report = (
     | Omit<Extract<RenderIssue, { kind: "invalid-template" }>, "changeIndex">,
 ) => void;
 type Fault = "unknown-target" | "invalid-change";
+
+const TEXT_EVENTS = new Map<string, readonly string[]>([
+  ["cf-input", ["value"]],
+  ["cf-change", ["value"]],
+  ["cf-submit", ["value"]],
+  ["cf-keydown", ["key", "shiftKey", "ctrlKey", "metaKey", "altKey"]],
+]);
+
+const SELECTION = ["from", "to", "version", "hasUnconfirmedBefore"];
+
+/**
+ * Scalar fields a control can supply under CLIENT-30. Keep this in step with
+ * the compiler's `sent_data`. Omitted events carry no data. In particular,
+ * focus, blur and key presses can echo text the pattern put in the editor.
+ */
+const EVENT_DATA = new Map<string, Map<string, readonly string[]>>([
+  ["cf-checkbox", new Map([["cf-change", ["checked"]]])],
+  [
+    "cf-code-editor",
+    new Map([["cf-change", SELECTION], ["cf-selection-change", SELECTION]]),
+  ],
+  ["cf-collapsible", new Map([["cf-toggle", ["open"]]])],
+  ["cf-image-input", new Map([["cf-change", ["value"]]])],
+  ["cf-input", TEXT_EVENTS],
+  [
+    "cf-keybind",
+    new Map([[
+      "cf-keybind",
+      ["code", "key", "alt", "ctrl", "meta", "shift", "repeat"],
+    ]]),
+  ],
+  ["cf-list-item", new Map([["cf-expand", ["expanded"]]])],
+  ["cf-markdown", new Map([["cf-checkbox-change", ["checked", "index"]]])],
+  ["cf-message-input", new Map([["cf-send", ["message"]]])],
+  ["cf-principal-input", new Map([["cf-change", ["value"]]])],
+  ["cf-select", new Map([["cf-change", ["value"]], ["change", ["value"]]])],
+  ["cf-submit-input", new Map([["submit", ["text", "value"]]])],
+  ["cf-tabs", new Map([["cf-change", ["value"]]])],
+  ["cf-textarea", TEXT_EVENTS],
+]);
 
 const EDITING_EVENTS = new Set([
   "beforeinput",
@@ -103,6 +149,13 @@ interface Editor {
   revision: number;
 }
 
+const activations = new WeakMap<RenderEvent, () => boolean>();
+
+/** Returns a local mount check only for an original browser activation. */
+export function activation(event: RenderEvent) {
+  return activations.get(event);
+}
+
 // Keep the originating editor off the wire. A submit and its immediate
 // value echoes share this record only for the lifetime of those objects.
 const edits = new WeakMap<RenderEvent | Change, {
@@ -151,6 +204,15 @@ interface Destination {
 
 /** Browser callbacks for declared gestures and core-side refusals. */
 export interface RendererOptions {
+  /** Receives a checked address and the person's new-tab preference. */
+  readonly onOpenAddress?: (address: string, newTab: boolean) => void;
+
+  /** Receives a released outside URL on trusted activation. */
+  readonly onOpenExternalUrl?: (url: string) => void;
+
+  /** Receives the mounted root's title, including resets. */
+  readonly onTitleChange?: (title: string | undefined) => void;
+
   /** Receives only the values written to this control by its template. */
   readonly onSpaceAct?: (
     proposal: Readonly<Record<string, unknown>>,
@@ -165,6 +227,8 @@ export interface RendererOptions {
     owningRow?: string;
     disclosed: Record<string, string>;
   }) => ((event: RenderEvent) => void) | undefined;
+  readonly guests?: GuestSession;
+  readonly onGuest?: SubmitGuest;
   readonly onEvent?: (event: RenderEvent) => void;
   readonly onUnavailable?: (
     change: Extract<Change, { kind: "SlotError" }>,
@@ -449,6 +513,7 @@ export class Renderer {
       blueprint.tree.cloneNode(true);
     const holes = new Map<HoleId, readonly HoleWriter[]>();
     const components = this.#options.components;
+    const prepareLinks: (() => void)[] = [];
     const proposals = new Map<DomNode, Record<string, unknown>>();
     for (const path of blueprint.spaceActs) {
       const element = atPath(fragment, path) as DomElement;
@@ -500,25 +565,43 @@ export class Renderer {
         }
       }
     }
+    const fileLocation = (hole: number) => {
+      let owner = this.#instance(instance);
+      while (owner && !owner.item) owner = owner.owner;
+      const row = owner ? String(owner.item!.key) : "0".repeat(64);
+      return { view, row, column: definition.holes.get(hole)!.field };
+    };
     for (const [hole, targets] of blueprint.holes) {
       holes.set(
         hole,
         targets.map(({ path, name, sink, component }) => {
           const node = atPath(fragment, path);
-          const { write, dispose } = sink.kind === "BlobSource"
-            ? fileWriter(node, name, this.#options.files, () => {
-              let owner = this.#instance(instance);
-              while (owner && !owner.item) owner = owner.owner;
-              const row = owner ? String(owner.item!.key) : "0".repeat(64);
-              return { view, row, column: definition.holes.get(hole)!.field };
-            })
-            : proposed(node, name) ?? makeWriter(
-              node,
-              name,
-              sink,
-              components,
-              component,
-            );
+          const { write, dispose } =
+            (sink.kind === "InsideLink" || sink.kind === "OutsideLink") &&
+              name === "href"
+              ? bindLink(
+                node as DomElement,
+                sink.kind,
+                this.#options,
+                prepareLinks,
+                () =>
+                  !this.#disposed && !this.#applying &&
+                  this.#root.contains(node),
+              )
+              : sink.kind === "BlobSource"
+              ? fileWriter(
+                node,
+                name,
+                this.#options.files,
+                () => fileLocation(hole),
+              )
+              : proposed(node, name) ?? makeWriter(
+                node,
+                name,
+                sink,
+                components,
+                component,
+              );
           if (dispose) cleanups.push(dispose);
           return {
             node,
@@ -529,6 +612,38 @@ export class Renderer {
           };
         }),
       );
+    }
+    for (const { path, node, index } of blueprint.guests) {
+      const element = atPath(fragment, path);
+      const { guests, onGuest } = this.#options;
+      // The first paint has no authenticated transport. Keep the frame
+      // inert until the live renderer takes ownership.
+      if (!guests || !onGuest || !(element instanceof HTMLElement)) {
+        for (const { hole } of node.bindings) {
+          if (hole !== undefined) holes.set(hole, []);
+        }
+        continue;
+      }
+      const guest = bindGuest(
+        guests,
+        element,
+        node,
+        templateKey.planHash,
+        instance,
+        index,
+        onGuest,
+        this.#options.files,
+        fileLocation,
+      );
+      cleanups.push(guest.close);
+      for (const { hole } of node.bindings) {
+        if (hole === undefined) continue;
+        holes.set(hole, [...holes.get(hole) ?? [], {
+          node: element,
+          editingValue: false,
+          write: (value) => guest.write(hole, value),
+        }]);
+      }
     }
     const regions = blueprint.regions.map((
       { path, arms, fallback },
@@ -547,11 +662,12 @@ export class Renderer {
       anchor: atPath(fragment, path),
     }));
     for (
-      const [bindingIndex, { path, eventType, handles, payload, review }]
+      const [bindingIndex, { path, eventType, handles, payload, review, guest }]
         of blueprint
           .events
           .entries()
     ) {
+      if (guest) continue;
       const element = atPath(fragment, path) as DomElement;
       if (
         element.localName === "cf-file" && eventType === "cf-files" &&
@@ -636,7 +752,24 @@ export class Renderer {
       report({ kind: "sink-violation", templateKey });
     }
 
+    // Moving children changes the paths in the blueprint.
+    for (const prepare of prepareLinks) prepare();
     const first = this.#document.createComment("");
+    for (const [hole, def] of definition.holes) {
+      if (def.sink.kind !== "Title") continue;
+      holes.set(hole, [{
+        node: first,
+        editingValue: false,
+        write: (value: unknown): boolean => {
+          if (!mounted.owner) {
+            this.#options.onTitleChange?.(
+              typeof value === "string" && value ? value : undefined,
+            );
+          }
+          return true;
+        },
+      }]);
+    }
     const last = this.#document.createComment("");
     fragment.insertBefore(first, fragment.childNodes[0] ?? null);
     fragment.insertBefore(last, null);
@@ -696,6 +829,7 @@ export class Renderer {
     if (typeof mounted.instance === "number") {
       this.#instances.delete(mounted.instance);
     }
+    if (!mounted.owner) this.#options.onTitleChange?.(undefined);
     (mounted.owner?.children ?? this.#roots).delete(mounted);
     if (mounted.slot) {
       mounted.slot.child = undefined;
@@ -949,10 +1083,12 @@ export class Renderer {
     if (this.#disposed || this.#applying || !this.#root.contains(element)) {
       return;
     }
-    // Controls in a panel also emit cf-change. Only the group selects a tab.
+    // A nested control owns its edits. Ordinary clicks can still activate
+    // a button through a child such as an icon.
     if (
-      element.localName === "cf-tabs" && event.type === "cf-change" &&
-      !Object.is(event.target, element)
+      !Object.is(event.target, element) &&
+      (event.type.startsWith("cf-") || event.type === "input" ||
+        event.type === "change" || event.type === "submit")
     ) return;
     if (event.type === "submit") event.preventDefault();
     if (
@@ -976,15 +1112,11 @@ export class Renderer {
         result?.handled ? result.value : handleValue(element, event, name),
       ];
     }));
-    const detail: unknown = payloadNames.length
-      ? Reflect.get(event, "detail")
-      : undefined;
     const payload = Object.fromEntries(payloadNames.flatMap((name) => {
       const value = payloadValue(
         this.#options.components,
         element,
         event,
-        detail,
         name,
       );
       return value === undefined ? [] : [[name, value] as const];
@@ -1005,6 +1137,20 @@ export class Renderer {
       const value = payload.value ?? payload.detail ?? handles.value;
       if (typeof value === "string") {
         edits.set(gesture, { editor, revision: ++editor.revision, value });
+      }
+    }
+    if (
+      event.isTrusted &&
+      ["click", "keydown", "keyup", "submit"].includes(event.type)
+    ) {
+      const origin = this.#instance(instance);
+      if (origin) {
+        activations.set(
+          gesture,
+          () =>
+            !this.#disposed && this.#instance(instance) === origin &&
+            this.#root.contains(origin.first),
+        );
       }
     }
     send?.(gesture);
@@ -1128,31 +1274,70 @@ function runCleanups(cleanups: readonly (() => void)[]): void {
   }
 }
 
-/** Reads own detail data without invoking accessors on the payload. */
+/** Reads a declared event argument without consulting other DOM properties. */
 function payloadValue(
   components: ComponentBindingRegistry | undefined,
   element: DomElement,
   event: Event,
-  detail: unknown,
   name: string,
 ) {
-  // A compiled `detail` argument carries the scalar from `detail.value`.
+  if (!element.localName.includes("-")) {
+    if (
+      event.type === "pointermove" && (name === "x" || name === "y") &&
+      typeof PointerEvent !== "undefined" && event instanceof PointerEvent
+    ) return event[name];
+    return enteredValue(element, event, name);
+  }
+  if (!Object.is(event.target, element) || !(event instanceof CustomEvent)) {
+    return;
+  }
+  // The core wraps a scalar for a handler taking { detail: { value } }.
   const field = name === "detail" ? "value" : name;
+  if (!EVENT_DATA.get(element.localName)?.get(event.type)?.includes(field)) {
+    return;
+  }
   const supplied = components?.readPayload?.(element, event, field);
   if (supplied !== undefined) return scalarEventValue(supplied);
+  const detail: unknown = event.detail;
   if (detail !== null && typeof detail === "object") {
-    const property = Object.getOwnPropertyDescriptor(detail, field);
-    if (property || name === "detail") return scalarEventValue(property?.value);
+    return scalarEventValue(
+      Object.getOwnPropertyDescriptor(detail, field)?.value,
+    );
   }
-  return handleValue(element, event, name);
 }
 
-/** Reads a declared value from the event or its bound element. */
-function handleValue(element: DomElement, event: Event, name: string) {
-  for (const source of [event, element]) {
-    const value = scalarEventValue(Reflect.get(source, name));
-    if (value !== undefined) return value;
+/** Reads only a native control's own edit. DOM adapters have no HTML classes. */
+function enteredValue(element: DomElement, event: Event, name: string) {
+  if (
+    (event.type !== "input" && event.type !== "change") ||
+    !Object.is(event.target, element)
+  ) return;
+  const tag = element.localName;
+  if (tag !== "input" && tag !== "textarea" && tag !== "select") return;
+  if (
+    typeof HTMLInputElement !== "undefined" &&
+    !(element instanceof HTMLInputElement ||
+      element instanceof HTMLTextAreaElement ||
+      element instanceof HTMLSelectElement)
+  ) return;
+  if (name === "type") return event.type;
+  const type = element.getAttribute("type")?.toLowerCase();
+  const checkable = tag === "input" &&
+    (type === "checkbox" || type === "radio");
+  if (name === (checkable ? "checked" : "value")) {
+    return scalarEventValue(Reflect.get(element, name));
   }
+}
+
+/** Uses the same native edit boundary for unregistered scalar handles. */
+function handleValue(element: DomElement, event: Event, name: string) {
+  if (
+    name === "key" &&
+    ["keydown", "keypress", "cf-keydown", "cf-keypress"].includes(event.type)
+  ) {
+    return scalarEventValue(Reflect.get(event, name));
+  }
+  return enteredValue(element, event, name);
 }
 
 /** Copies only scalar data into an event argument. */

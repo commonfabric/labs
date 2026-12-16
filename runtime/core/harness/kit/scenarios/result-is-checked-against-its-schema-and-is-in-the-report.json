@@ -1,0 +1,184 @@
+{
+  "title": "A result that does not match the schema the profile states is refused with a failure the model can correct, and the one that does is in the terminal report",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-16"
+    ],
+    "does": "Today's harness writes a result to a file its caller names."
+  },
+  "checks": {
+    "clauses": [],
+    "requirements": [
+      "AGENT-16",
+      "AGENT-15"
+    ],
+    "tests": []
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "owes": [
+        {
+          "result": {
+            "schema": {
+              "type": "object",
+              "properties": {
+                "loaves": {
+                  "type": "integer"
+                }
+              },
+              "required": [
+                "loaves"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "loop_tools": [
+        "finish",
+        "submit_result",
+        "report_progress"
+      ]
+    }
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "report_progress",
+                "input": {
+                  "message": "Counting."
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "submit_result",
+                "input": {
+                  "result": {
+                    "loaves": "many"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "submit_result",
+                "input": {
+                  "result": {
+                    "loaves": 2
+                  }
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "Done."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Count the loaves."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "report_progress"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "submit_result"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "failed"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/correctable",
+                "equals": true
+              }
+            ]
+          },
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "submit_result"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "ok"
+              }
+            ]
+          },
+          {
+            "kind": "run-completed",
+            "where": [
+              {
+                "pointer": "/body/report/outcome/result",
+                "equals": {
+                  "loaves": 2
+                }
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "requests": {
+        "count": 4
+      }
+    }
+  ]
+}

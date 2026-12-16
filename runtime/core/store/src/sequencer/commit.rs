@@ -136,7 +136,16 @@ impl PreparedBatch {
             let old_keys = change_index::keys(relation, schema, before.as_ref())?;
             let new_keys = change_index::keys(relation, schema, after.as_ref())?;
             let new = before.is_none();
-            prior_rows.push(capture(writer, relation, id, before, after.as_ref())?);
+            let mut prior = capture(writer, relation, id, before, after.as_ref())?;
+            prior.sender = crate::binding::sender::transition(
+                writer.db(),
+                (relation, id),
+                schema,
+                new,
+                after.as_ref(),
+                &self.rows.sender_origins,
+            )?;
+            prior_rows.push(prior);
             match after {
                 Some(row) if new => {
                     writer.insert_new(relation, &row, inserts.entry(relation).or_default())?
@@ -321,6 +330,24 @@ pub(super) fn verify_head(db: &Database, epoch: u64, positions: &SpacePositions)
         ));
     }
     Ok(())
+}
+
+/// The comparisons of [`verify_head`], as an answer instead of a refusal.
+pub(super) fn holds_head(
+    db: crate::binding::ReadOnlyDb<'_>,
+    epoch: u64,
+    positions: &SpacePositions,
+) -> Result<bool> {
+    let read = |key: &str| -> Result<u64> {
+        let mut values = db.query("SELECT v FROM meta WHERE k = ?", [key], |row| {
+            row.get::<_, [u8; 8]>(0)
+        })?;
+        Ok(values.pop().map_or(0, u64::from_le_bytes))
+    };
+    Ok(read("writer_epoch")? == epoch
+        && read("batch")? == positions.batch
+        && read("generation")? == positions.generation
+        && read("space_position")? == positions.space_position)
 }
 
 /// Loads the relation catalog entry shared by row writes and index maintenance.

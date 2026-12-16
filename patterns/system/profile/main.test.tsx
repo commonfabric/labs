@@ -1,4 +1,11 @@
-import { button, mockFile, test } from "@commonfabric/pattern-language/test";
+/** Checks the owner controls and the profile that readers receive. */
+
+import {
+  button,
+  field,
+  mockFile,
+  test,
+} from "@commonfabric/pattern-language/test";
 
 import { Profile } from "./main.tsx";
 
@@ -48,5 +55,19 @@ export const picture =
       ben.sees(card.profile, (p) => p !== undefined && p.picture !== undefined),
       ada.sends(card.clearPicture, undefined),
       ben.sees(card.profile, (p) => p !== undefined && p.picture === undefined),
+    ];
+  });
+
+/** The owner publishes a draft by pressing the profile's save button. */
+export const publish =
+  test("a reader sees the name saved through the form", (t) => {
+    const ada = t.owner("Ada");
+    const cy = t.reader("Cy");
+    const card = Profile({});
+    return [
+      ada.fills(field("Profile name"), "Ada L."),
+      cy.sees(card.profile, undefined),
+      ada.presses(button("Save name")),
+      cy.sees(card.profile, { displayName: "Ada L." }),
     ];
   });

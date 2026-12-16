@@ -32,6 +32,36 @@ The Rapids job declares GitHub's `toolshed` environment, which holds
 production job downloads the selected commit's artifacts itself and fails with
 a message naming that commit if they are absent.
 
+## Fetch a compiled row CLI by commit
+
+`compiled-row-publish.yml` publishes `cf` for Linux x86-64 and
+`cf-macos-arm64` for Apple silicon from `compiled-row/v2` and `main`. The Linux
+binary has a provenance attestation. Only successful runs on
+`compiled-row/v2` notify Watershed. Neither build changes the Estuary deployment
+or replica service.
+
+Pin the full commit in `SHA` and the selected artifact's `binary_sha256` from
+the run summary in `BINARY_SHA256`. Set `RUN_ID` to the pinned run ID or let
+the command select the latest successful run for that commit. Use
+`ARTIFACT=cf` on Linux.
+
+```sh
+set -eu
+ARTIFACT=cf-macos-arm64
+repo=commonfabric/labs
+RUN_ID=${RUN_ID:-$(gh run list -R "$repo" --workflow compiled-row-publish.yml \
+  --commit "$SHA" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')}
+dest=$(mktemp -d)
+gh run download "${RUN_ID:?No matching publication}" -R "$repo" -n "$ARTIFACT" -D "$dest"
+cd "$dest"
+test "$(cat SOURCE_COMMIT)" = "$SHA"
+printf '%s  cf\n' "$BINARY_SHA256" | shasum -a 256 -c -
+chmod +x cf
+```
+
+The archive also includes `SHA256SUMS`. The independently pinned digest above
+checks the downloaded binary against the version the consumer selected.
+
 ## Estuary deployment and verification
 
 **Manual Production Deployment** (`deploy-production.yml`) runs from `main`.

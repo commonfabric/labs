@@ -63,7 +63,7 @@ pub struct KeptEdit {
     pub edit: Edit,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) enum Operation {
     Clear {
         holder: Field,

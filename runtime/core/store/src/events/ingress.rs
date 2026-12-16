@@ -38,6 +38,33 @@ impl IngressBlock {
         self.cursor += 1;
         Some(self.cursor)
     }
+
+    pub(super) fn bound(&self) -> IngressId {
+        self.bound
+    }
+}
+
+/// Reads the upper bound of the last block reserved in the space, or zero
+/// when none has been.
+pub fn reserved_bound(store: &Store) -> Result<IngressId> {
+    let mut bound = 0;
+    store
+        .db()
+        .scan("SELECT v FROM meta WHERE k = 'ingress_bound'", [], |row| {
+            let ValueRef::Blob(bytes) = row.get_ref(0)? else {
+                return Err(Error::BlobDecode {
+                    offset: 0,
+                    check: "The ingress bound must be a BLOB",
+                });
+            };
+            let bytes = bytes.try_into().map_err(|_| Error::BlobDecode {
+                offset: bytes.len().min(8),
+                check: "The ingress bound must contain eight bytes",
+            })?;
+            bound = u64::from_le_bytes(bytes);
+            Ok(false)
+        })?;
+    Ok(bound)
 }
 
 impl<'a> IngressReservations<'a> {
@@ -48,23 +75,7 @@ impl<'a> IngressReservations<'a> {
         journal_bound: IngressId,
         mut append_to_journal: impl FnMut(IngressId) -> Result<()> + Send + 'a,
     ) -> Result<Self> {
-        let mut bound = 0;
-        store
-            .db()
-            .scan("SELECT v FROM meta WHERE k = 'ingress_bound'", [], |row| {
-                let ValueRef::Blob(bytes) = row.get_ref(0)? else {
-                    return Err(Error::BlobDecode {
-                        offset: 0,
-                        check: "The ingress bound must be a BLOB",
-                    });
-                };
-                let bytes = bytes.try_into().map_err(|_| Error::BlobDecode {
-                    offset: bytes.len().min(8),
-                    check: "The ingress bound must contain eight bytes",
-                })?;
-                bound = u64::from_le_bytes(bytes);
-                Ok(false)
-            })?;
+        let mut bound = reserved_bound(store)?;
         if journal_bound > bound {
             #[cfg(all(test, unix))]
             crate::park::fault::wake("restore database reconciliation")?;

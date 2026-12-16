@@ -56,6 +56,15 @@ fn write_literal(out: &mut Writer, value: &Literal, depth: usize) -> Result<()> 
             }
             Ok(())
         }
+        Literal::Record { fields } => {
+            out.byte(9)?;
+            count(out, fields.len())?;
+            for field in fields {
+                out.u32(field.field)?;
+                write_literal(out, &field.value, depth + 1)?;
+            }
+            Ok(())
+        }
         _ => Err(Error::Arguments),
     }
 }
@@ -494,6 +503,14 @@ mod tests {
                         Literal::Unit,
                         Literal::None,
                         Literal::Array { elements: vec![] },
+                        Literal::Record {
+                            fields: vec![commonfabric_core_ir::plan::LiteralField {
+                                field: 17,
+                                value: Literal::String {
+                                    value: "one".into(),
+                                },
+                            }],
+                        },
                     ],
                 }],
             },

@@ -8,11 +8,11 @@ and reported. It links `harness-records` and no other crate of the harness.
 
 Of the four things HTEST-8 has the kit observe, it observes two today: the
 requests the scripted gateway and the tool endpoint received, and the export.
-The rows of the engine's server arrive with H.5, which builds the client of the
-control protocol and the row server's fixture, and the requests of the browser
-host arrive with H.9, which builds that host. Until then the scenario format has
-no expectation about a row or about the browser host, and a scenario that states
-a `rows` fixture is reported as `unsupported` for every driver, never as passed.
+The rows of the engine's server arrive with H.7, which builds the Fabric
+provider, and the requests of the browser host arrive with H.11, which builds
+that host. Until then the scenario format has no expectation about a row or
+about the browser host, and a scenario that states a `rows` fixture is reported
+as `unsupported` for every driver, never as passed.
 
 | Part                               | File                             |
 | ---------------------------------- | -------------------------------- |
@@ -52,7 +52,8 @@ cargo run -p harness-kit -- run --today NAME...    # the scenarios named
 cargo run -p harness-kit -- run --binary PATH
 
 # The interruption sweep of the same scenarios, or of those named.
-cargo run -p harness-kit -- sweep --binary PATH [NAME...]
+# PATH is a build of the binary with the feature `faults`.
+cargo run -p harness-kit -- sweep --binary PATH [--delay MS] [--pause MS] [NAME...]
 
 # Run a command and record when it started and exited, as the `runsc` wrapper.
 cargo run -p harness-kit -- wrap-runsc RECORD COMMAND [ARGUMENT...]
@@ -157,24 +158,35 @@ turn an expectation off.
 - **`profile`** names a profile of `scenarios/profiles/` and a JSON merge patch
   (RFC 7396) over it. The result is a `Profile` of the records crate.
 - **`open`** is `{ "refused": true }` for a scenario that expects the harness to
-  refuse the session when it is opened. Such a scenario states no action and no
-  step of the gateway. It passes when the harness refuses with a class and the
-  gateway received nothing.
+  refuse the session when it is opened. It can state the `class` of the refusal
+  and the `field` at fault (RUN-14), in a scenario that is not marked as kept.
+  Such a scenario states no action and no step of the gateway. It passes when
+  the harness refuses with a class and the gateway received nothing.
 - **`fixtures`** holds `endpoints`, the tool endpoints the kit serves, each with
   its descriptors and the outcome of each call; `profiles`, the named profiles
   of the configuration, each written as `profile` is; `sandbox`, the files of
   the workspace, each with its `text` or, for a file that is not text, its bytes
   as `base64`; and `rows`, the fixture of the row server, which no driver can be
-  given yet. Each child profile the session's profile names has to be among
-  `profiles`. An outcome with `"repeats_input": true` has the call's input, as
-  JSON, added to the end of its text. An outcome with `"hold": true` is not
-  given to the first request of its call: the endpoint holds that request with
-  no outcome decided until the harness's process ends, and then closes its
-  connection. The call took no effect, the endpoint holds nothing under its
-  identifier, and a request of the call that arrives afterwards gets the
-  outcome. For each endpoint the kit writes the address and the secret into the
-  provider entry of the same name. The secret reaches the endpoint in an
-  `Authorization` header of the `Bearer` scheme (TOOL-41).
+  given yet; and `gateways`, for a gateway by its name, a merge patch of what
+  the configuration says of it, such as a table of `prices`, or `null` for one
+  the configuration does not name. Each child profile the session's profile
+  names has to be among `profiles`. An outcome with `"repeats_input": true` has
+  the call's input, as JSON, added to the end of its text. An outcome with
+  `"hold": true` is not given to the first request of its call: the endpoint
+  holds that request with no outcome decided until the harness's process ends,
+  and then closes its connection. The call took no effect, the endpoint holds
+  nothing under its identifier, and a request of the call that arrives
+  afterwards gets the outcome. An outcome with `"fails": true` is not returned:
+  the endpoint refuses the call's request with the status 500, and the outcome's
+  text is what it says to an operator (AGENT-14). Such an entry stays the next
+  one of its tool. An outcome with `takes_ms` is returned after the endpoint
+  worked on it for that time, so that calls sent together overlap. An endpoint's
+  `tools_body` is what it returns in place of its descriptors, for a list no
+  harness can use. An endpoint whose provider entry connects to a `unix` socket
+  is served on one. For each endpoint the kit writes the address and the secret
+  into the provider entry of the same name, in the session's profile and in each
+  named one. The secret reaches the endpoint in an `Authorization` header of the
+  `Bearer` scheme (TOOL-41).
 - **`gateway`** is the script: the wire format the session's configuration
   states, and one step for each request, in turn. A step responds with a
   `message` (text, tool calls, and usage, written in the request's format), a
@@ -212,7 +224,9 @@ turn an expectation off.
 - **`expect`** is the list of expectations, described below.
 
 Every wait ends on the event it waits for: a request arriving at the gateway, a
-call arriving at an endpoint, or the end of a run. No scenario states a time.
+call arriving at an endpoint, or the end of a run. No scenario waits for a time
+of its own. Two things are times by nature: an outcome's `takes_ms`, and a limit
+on elapsed time.
 
 ### What a model is shown
 
@@ -227,16 +241,17 @@ scenario for each. Tool names are this design's. The table in `src/names.rs`
 lists each name today's harness writes another way, and the kit applies it to
 the script's calls and to the requests it reads.
 
-| Expectation     | States                                                                                                                                                                                 |
-| --------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `requests`      | How many requests the gateway received                                                                                                                                                 |
-| `request`       | For request `number`: `model`, `tools` (`exactly`, `offers`, `omits`), items it `holds` in order, items it `ends_with`, items it `lacks`, texts it `lacks_text`, and `body` conditions |
-| `every_request` | The same conditions, for each request                                                                                                                                                  |
-| `events`        | Events the harness sent, in order, by `kind` and JSON Pointer conditions, events it did not send, and the `last` event                                                                 |
-| `run`           | How a run ended: `state`, `message`, `limit`, `class`                                                                                                                                  |
-| `endpoint`      | What an endpoint received: `effects` for each tool, `requests` in order, as `GET /health`, `calls`, `sends` (how many requests of each call arrived), `all_authorized`, `lacks_text`   |
-| `export`        | Files of the export, and texts it holds or lacks                                                                                                                                       |
-| `cursor`        | That a read of the events `after` the first N returns each later event once, in order: none, where N is the number of events                                                           |
+| Expectation     | States                                                                                                                                                                                                                                                                                                            |
+| --------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `requests`      | How many requests the gateway received                                                                                                                                                                                                                                                                            |
+| `request`       | For request `number`: `model`, `tools` (`exactly`, `offers`, `omits`), items it `holds` in order, items it `ends_with`, items it `lacks`, texts it `lacks_text`, and `body` conditions                                                                                                                            |
+| `every_request` | The same conditions, for each request                                                                                                                                                                                                                                                                             |
+| `events`        | Events the harness sent, in order, by `kind` and JSON Pointer conditions, events it did not send, how many there are that meet a condition (`count`, with `of` and `is`), and the `last` event                                                                                                                    |
+| `run`           | How a run ended: `state`, `message`, `limit`, `class`                                                                                                                                                                                                                                                             |
+| `endpoint`      | What an endpoint received: `effects` for each tool, `requests` in order, as `GET /health`, `calls`, `sends` (how many requests of each call arrived), `all_authorized`, `canceled` (how many calls the harness canceled), `overlaps` (whether a call was sent while the endpoint worked on another), `lacks_text` |
+| `export`        | Files of the export, texts it holds or lacks, and `records`: conditions that the document of a `file`, or one of its lines, meets                                                                                                                                                                                 |
+| `processes`     | How many processes the harness `left` once it was stopped                                                                                                                                                                                                                                                         |
+| `cursor`        | That a read of the events `after` the first N returns each later event once, in order: none, where N is the number of events                                                                                                                                                                                      |
 
 A message item states its `role`, its text (`equals`, `contains`, `lacks`), and
 its `images`, each as the URL the request holds: for an image sent with the
@@ -319,42 +334,30 @@ the report's `usage/with_children`.
 
 ## Running against a harness binary
 
-`src/binary.rs` is the driver of the harness's own binary. It reports every
-scenario as unsupported until it holds a client of the control protocol. Its
-`Driver` and `Session` implementations are what a binary has to be driven
-through: start the binary with a configuration that names the scripted gateway
-and its format under the profile's gateway name, open a session with the
-profile, send prompt parts, return the events in the control protocol's JSON,
-return the export, kill the process, and start it again over the same store.
+`src/binary.rs` is the driver of the harness's own binary. It writes a home
+under the run's private directory, starts `cf-harness serve --stdio` over it,
+and speaks the control protocol. The configuration names the scripted gateway
+and its format under the profile's gateway name, and the kit as the surface
+`kit` of the subject `did:key:z6MkKitOwner`. The kit started the process, so it
+may give that subject's commands (RUN-26, HTEST-10), and it makes no key.
 
-The kit is a surface of RUN-26 (HTEST-10). H.5, which builds the control
-protocol, has these things to add to this driver:
+The driver opens the session from the profile itself, sends every named profile
+with it, and gives the opening an idempotency key, by which a process that is
+started again finds the session. It follows the session's events, after a
+restart from the position after the last one it holds, and an event that is
+repeated, missing, or out of order fails the run (RUN-8). It reports each
+identifier the harness minted, which it takes from the events and from an
+export.
 
-- It makes a key for each run, and writes the binary's configuration so that it
-  names the kit as a surface with that key.
-- It binds each prompt part whose `evidence` is `kit` with the key, in the form
-  of evidence the records crate defines, and sends a part with the role of a
-  direct command and no evidence unbound. The kit defines no form of signature
-  of its own.
-- It makes each bound part's evidence with `driver::Captures::evidence`, which
-  writes the records crate's record with the identifier of the part's capture
-  (AGENT-50): a new one for each part, the same one for the parts of a session
-  that state one `capture` name, and none for a part that states `no_capture`.
-- It sends the session's profile with `session.open`, together with each profile
-  of `Setup::profiles`, which are the child profiles it names (RUN-13).
-- It sends a prompt part that states an `image` as the records crate writes an
-  image part, with the bytes of the fixture file the part names.
-- It returns `DriverError::Refused` with the class when the binary refuses
-  `session.open`.
-- It implements `Session::events_from` with a read of the events from a
-  position.
-- It reports, through `identifiers`, each identifier the binary minted, which
-  the control protocol returns, for the comparison of two worlds.
-- For the interruption sweep it passes `Setup::halt_after_events` to the first
-  process it starts as the store's `halt_after_events`, returns true from
-  `Driver::halts_after_events`, and reports from `Session::halted` whether that
-  process has exited. `Session::start_again` starts a process without the
-  option.
+Every message the driver sends or receives, every call an endpoint receives, and
+every file of an export is checked against the committed schemas
+(`src/schema.rs`), and one outside its schema fails the run (T-RUN-8).
+
+A scenario whose profile names a built-in provider that `describe` does not list
+is `unsupported`. Today that is each scenario with the provider `sandbox`.
+
+`Connection`, `prepare`, and `command` of the same file are public: the tests of
+`harness-binary` use them for what one session on one connection cannot show.
 
 `src/toy.rs` is a small harness inside the tests' process. The kit's tests of
 its runner use it, with one behavior broken at a time, to show that a scenario
@@ -371,9 +374,23 @@ driver says through `halts_after_events` whether its harness can, and a sweep of
 a harness that cannot is `unsupported`. Today's harness cannot.
 
 During such a run the runner starts the harness again whenever its process has
-ended. A request held at the gateway when the process ended is expected a second
-time. Prompt parts and a close the harness ended in are sent again unless the
-store holds their event.
+ended, and reads from an export what the store held then. A request whose
+attempt the store did not hold may arrive a second time, and the script serves
+it by the same step. A call that reached an endpoint while the store held no
+response that made it fails the sweep (AGENT-46), for a harness whose export
+names the calls of a response. Of any other the kit cannot tell, and a sweep
+that passes says nothing of it. Prompt parts and a close the harness ended in
+are sent again unless the store holds their event.
+
+A harness that was started again sends its request while the runner goes on with
+the scenario, and the two have no order of their own. So the gateway answers no
+request of such a harness until the runner has made the scenario's next actions,
+up to the next thing it waits for that has not come. A request that is there
+when the runner cancels the run, or that arrives before the canceled run has
+ended, is never answered and takes no step of the script. The same boundary then
+gives the same history however fast either of the two is. `--pause` waits before
+each action and after each restart, and `--delay` holds every reply of the kit's
+servers, so that a sweep can be run with either of the two the slower one.
 
 After each interrupted run the sweep compares, with the run that was not
 interrupted:
@@ -390,8 +407,35 @@ interrupted (AGENT-47). The events are therefore compared for equality, and a
 `tool-call-outcome` that failed with the class `interrupted` may stand where the
 other run has the outcome of the same call: the two records state the same
 `call`, `response`, `ordinal`, `tool`, `provider`, `effect`, and `input`, with
-identifiers replaced as above. The rows of the engine's server are compared once
-a driver can be given a row server.
+identifiers replaced as above. In a run with such an outcome, the changes of
+status around it, the resources the report lists for it, and the positions after
+it are left out, in its session and in each child's, and the tool took effect at
+most as often. The rows of the engine's server are compared once a driver can be
+given a row server.
+
+Where the uninterrupted run canceled the call that the other marks as
+interrupted, the call no longer keeps the run waiting, and the request to cancel
+finds the run elsewhere. The two are compared up to the cancellation or the
+call, whichever comes first, and the run has to have ended.
+
+A message that arrived while a request was in flight is in the request a resumed
+run sends, where the uninterrupted run sent it with the request after. Where
+that run received the response of the request in flight, at such a boundary the
+events up to the message, the number of responses, which may be one less, the
+effects of the tools, and how the run ended are compared (HTEST-15). Where the
+run was canceled first, the two runs are the same in full. An endpoint with
+`later_tools` counts the requests for its list from the start again with each
+process, since a harness that finds other tools when it opens a provider again
+refuses the session (TOOL-1). A run that does not end ends the scenario's sweep
+at that boundary.
+
+A resumed run may repeat a request whose attempt was not stored, and the script
+serves it by the same step. Where more than one request before it may be the one
+it repeats, the run fails.
+
+The times of events, of their records, of reports, and of the snapshot are left
+out of every comparison, at the places that hold them and nowhere else, and so
+are the addresses the kit served its endpoints at.
 
 A scenario of two worlds is swept in each. At each boundary the two interrupted
 runs are also compared with each other, as `run` compares the two worlds
@@ -451,7 +495,7 @@ three states:
 
 - a scenario lists it;
 - `other-checks.json` states the check that covers it, for what no scenario can
-  check, such as a search of a crate's source;
+  check, such as a search of a crate's source or two connections at one time;
 - `owed.json` names the work package of the harness lane that owes its scenario,
   with the tests the scenario is a part of.
 
@@ -461,12 +505,12 @@ still owes the rest (HTEST-11). An entry's `rest` names a part the kit cannot
 state yet and what the kit or the records crate lacks for it, and the script
 lists the entries that have one. The package that lands the scenarios for the
 rest removes the entry, and the gate for the cutover requires the list to be
-empty. An entry of `other-checks.json` may not stand beside a scenario, since it
-is for what no scenario can check.
+empty. An entry of `other-checks.json` can stand beside scenarios too, and then
+its `part` says what it checks that they do not.
 
 The script reports three counts: listed by a scenario and not owed, listed and
 owed, and owed only, the last two by work package. It fails on a clause or
 requirement with no scenario, no stated other check, and no entry; on an entry
 for something no specification states; on a duplicate or malformed entry; on an
-other check for something a scenario lists; and on a clause missing from the
-table of module 29.
+other check beside a scenario that names no part, and one of a part where no
+scenario lists the rest; and on a clause missing from the table of module 29.

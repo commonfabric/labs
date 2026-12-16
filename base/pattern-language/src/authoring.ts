@@ -3,9 +3,11 @@
 import type { JSXElement } from "@commonfabric/api";
 import type { Integrity } from "@commonfabric/api/cfc-authoring";
 
+import type { GuestContract, GuestGrant, Profile } from "../guest/contract.ts";
 import {
   checkPlainEvalIntegrity,
   readPlainMembers,
+  readPlainPresence,
   readPlainPrincipal,
   readPlainRole,
 } from "./plain-eval.ts";
@@ -33,6 +35,30 @@ export type Principal = { readonly [principal]: true };
 /** The slot for a pattern's view in its result. */
 export declare const UI: unique symbol;
 
+/** Plain text supplied to the host by the mounted pattern. */
+export const TITLE: unique symbol = Symbol("TITLE");
+
+/** Structural row type. The compiler checks the origin of the reference. */
+export type RowRef = object & {
+  readonly [field]?: never;
+  readonly [verb]?: never;
+  readonly bind?: never;
+};
+
+declare const opened: unique symbol;
+
+/** A handler result that the gesturing client may open after commit. */
+export type Opened<T extends RowRef | InstanceRef<object>> = T & {
+  readonly [opened]: true;
+};
+
+/** Returns the reference unchanged in plain evaluation. */
+export function open<T extends RowRef | InstanceRef<object>>(
+  target: T,
+): Opened<T> {
+  return target as Opened<T>;
+}
+
 type NonNullValue = NonNullable<unknown> | undefined;
 
 type Scope<T, Kind> = T & ({ readonly [scope]?: Kind } | undefined);
@@ -50,6 +76,52 @@ export type PerUser<T extends NonNullValue> = Scope<T, "user">;
 
 /** A field whose value belongs to a single session. */
 export type PerSession<T extends NonNullValue> = Scope<T, "session">;
+
+/** A session's ephemeral publication, cleared by assigning `undefined`. */
+export type Presence<T extends NonNullValue> = Scope<T, "presence"> | undefined;
+
+/** Required component attributes for a guest declaration (LANG-134). */
+type GuestProps<C extends GuestContract> =
+  & C["inputs"]
+  & {
+    [K in keyof C["verbs"] as K extends string ? `on${Capitalize<K>}` : never]:
+      | ((event: C["verbs"][K]) => void)
+      | C["verbs"][K];
+  }
+  & {
+    [K in keyof C["presence"]]: Presence<C["presence"][K] & NonNullValue>;
+  }
+  & {
+    [K in keyof C as K extends "self" | "participants" ? K : never]:
+      | true
+      | (K extends "self" ? Profile & C[K] : readonly (Profile & C[K])[]);
+  }
+  & {
+    title?: string;
+    "aria-label"?: string;
+    "aria-describedby"?: string;
+  };
+
+/** Declares a sandboxed component from files relative to this module. */
+export declare function guest<C extends GuestContract>(files: {
+  document: string;
+  script: string;
+  assets?: string;
+  grants?: readonly GuestGrant[];
+}): (props: GuestProps<C>) => JSXElement;
+
+/** All current entries of this field, including the viewer's own tab. */
+export function present<T extends NonNullValue>(field: Presence<T>): readonly {
+  readonly principal: Principal;
+  readonly own: boolean;
+  readonly value: Exclude<T, undefined>;
+}[] {
+  return readPlainPresence(field) as readonly {
+    principal: Principal;
+    own: boolean;
+    value: Exclude<T, undefined>;
+  }[];
+}
 
 /** A field whose value starts at `Value`. */
 export type Default<
@@ -135,6 +207,7 @@ export type Collection<Row extends object> =
 /** An instance reference exposing the fields and verbs of an interface. */
 export type InstanceRef<Interface extends object> = Interface & {
   readonly [instance]: true;
+  readonly [TITLE]?: string | undefined;
 };
 
 /** A collection of instance references read through a common interface. */
@@ -233,7 +306,7 @@ export declare function handler<Event, State extends object>(
       event: Event,
       state: PatternState<State>,
       context: HandlerContext,
-    ) => void | PlainData | undefined)
+    ) => void | PlainData | Opened<RowRef | InstanceRef<object>> | undefined)
     & StoredTypeCheck<NoInfer<Event>>
     & StoredTypeCheck<NoInfer<State>>,
 ): (state: State) => Verb<Event>;
@@ -305,6 +378,7 @@ type StoredOutputFields<Value> = {
 /** Context for each branch of the body's result, including view and metadata. */
 type PatternOutput<Output> = Output extends unknown ?
     & Output
+    & { readonly [TITLE]?: string | undefined }
     & ([keyof Output] extends [never] ? StoredOutput
       : StoredOutputFields<Output> & {
         readonly [UI]?: JSXElement;
@@ -324,7 +398,10 @@ export declare function pattern<
   Body extends (input: PatternState<Input>, context: PatternContext) => Output,
 >(
   body:
-    & ((input: PatternState<Input>, context: PatternContext) => Output)
+    & ((
+      input: PatternState<Input>,
+      context: PatternContext,
+    ) => Output & { readonly [TITLE]?: string | undefined })
     & Body
     & StoredTypeCheck<NoInfer<Input>>
     & StoredTypeCheck<NoInfer<Output>>
@@ -340,7 +417,8 @@ export declare function pattern<
       context: PatternContext,
     ) => NoInfer<PatternOutput<Output>>)
     & StoredTypeCheck<NoInfer<Input>>
-    & StoredTypeCheck<NoInfer<Output>>,
+    & StoredTypeCheck<NoInfer<Output>>
+    & (typeof TITLE extends keyof Output ? never : unknown),
 ): Pattern<Input, Output>;
 
 const unavailableValue: unique symbol = Symbol();

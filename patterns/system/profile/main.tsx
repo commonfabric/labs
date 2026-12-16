@@ -5,16 +5,14 @@
  * A profile: the name and picture a principal shows to others, as the root of
  * a space of its own. The space's owners grant `everyone` the `reader` role
  * to make it public and revoke that entry to make it private, through the
- * shell's own member controls or `cf grant`: `cf-space-act` takes a
- * principal, not `everyone`.
+ * shell's member controls or the command line.
  */
 
 import {
   type BlobRef,
-  type Confidential,
-  type CurrentPrincipal,
   type Default,
   handler,
+  type MaxConfidentiality,
   myRole,
   pattern,
   type PatternState,
@@ -45,18 +43,9 @@ interface Stored {
   picture?: BlobRef;
 }
 
-/** Confidential to the session's own principal, as Home's drafts are. */
-type Private<T> = Confidential<
-  T,
-  readonly [{
-    type: "https://commonfabric.org/cfc/atom/User";
-    subject: CurrentPrincipal;
-  }]
->;
-
 interface ProfileState {
-  records: Default<Stored[], []>;
-  draft: PerSession<Private<Default<string, "">>>;
+  records: MaxConfidentiality<Default<Stored[], []>, readonly []>;
+  draft: PerSession<Default<string, "">>;
 }
 
 type Records = Pick<ProfileState, "records">;

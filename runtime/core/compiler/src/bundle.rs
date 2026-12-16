@@ -84,7 +84,7 @@ fn identity(
     lock: Option<&PlanLock>,
 ) -> Result<[u8; 32], WireError> {
     Ok(
-        SourceManifest::from_files(entry, modules, lock_bytes(lock)?.as_deref())?
+        SourceManifest::from_sources(entry, modules, lock_bytes(lock)?.as_deref())?
             .hash()?
             .0,
     )

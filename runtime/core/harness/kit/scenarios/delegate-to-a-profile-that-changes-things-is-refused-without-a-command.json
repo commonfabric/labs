@@ -1,0 +1,196 @@
+{
+  "title": "A `delegate` call to a profile that grants changes is refused in a turn with no direct command, and no child is started",
+  "tier": 1,
+  "today": {
+    "kept": false,
+    "changed_by": [
+      "AGENT-55"
+    ],
+    "does": "Today's harness takes no tool endpoint, so none of this can be stated of it."
+  },
+  "checks": {
+    "clauses": [
+      "AH-CFC-12",
+      "AH-TOOL-4"
+    ],
+    "requirements": [
+      "AGENT-55",
+      "AGENT-30"
+    ],
+    "tests": [
+      "T-AGENT-10",
+      "T-AGENT-7"
+    ]
+  },
+  "profile": {
+    "base": "base",
+    "merge": {
+      "loop_tools": [
+        "finish",
+        "delegate"
+      ],
+      "child_profiles": [
+        "helper"
+      ]
+    }
+  },
+  "fixtures": {
+    "profiles": {
+      "helper": {
+        "base": "base",
+        "merge": {
+          "loop_tools": [],
+          "providers": [
+            {
+              "name": "bakery",
+              "source": {
+                "tool_endpoint": {
+                  "connect": {
+                    "loopback": "127.0.0.1:0"
+                  },
+                  "secret": {
+                    "value": "placed-by-the-kit"
+                  }
+                }
+              },
+              "trust": "mediator",
+              "required": true,
+              "tools": [
+                "place_order"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "endpoints": [
+      {
+        "name": "bakery",
+        "secret": "the-kits-secret-of-bakery",
+        "tools": [
+          {
+            "name": "place_order",
+            "title": "place_order",
+            "description": "The kit's tool place_order.",
+            "input_schema": {
+              "type": "object"
+            },
+            "effect": "change",
+            "concurrent": false,
+            "runs_in": "service",
+            "label": {
+              "confidentiality": [],
+              "integrity": []
+            }
+          }
+        ],
+        "calls": [
+          {
+            "tool": "place_order",
+            "outcome": {
+              "disposition": {
+                "state": "ok"
+              },
+              "view": {
+                "text": [
+                  {
+                    "text": "placed"
+                  }
+                ]
+              },
+              "label": {
+                "confidentiality": [],
+                "integrity": []
+              }
+            }
+          }
+        ]
+      }
+    ]
+  },
+  "gateway": {
+    "format": "responses",
+    "steps": [
+      {
+        "respond": {
+          "message": {
+            "calls": [
+              {
+                "tool": "delegate",
+                "input": {
+                  "goal": "Do it.",
+                  "profile": "helper"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "respond": {
+          "message": {
+            "text": "I may not."
+          }
+        }
+      }
+    ]
+  },
+  "actions": [
+    {
+      "turn": {
+        "parts": [
+          {
+            "role": "context",
+            "text": "Order two loaves."
+          }
+        ]
+      }
+    }
+  ],
+  "expect": [
+    {
+      "events": {
+        "holds": [
+          {
+            "kind": "tool-call-outcome",
+            "where": [
+              {
+                "pointer": "/body/record/tool",
+                "equals": "delegate"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/state",
+                "equals": "refused"
+              },
+              {
+                "pointer": "/body/record/outcome/disposition/class",
+                "equals": "evidence"
+              }
+            ]
+          }
+        ],
+        "lacks": [
+          {
+            "kind": "child-started"
+          }
+        ]
+      }
+    },
+    {
+      "endpoint": {
+        "name": "bakery",
+        "effects": {
+          "place_order": 0
+        }
+      }
+    },
+    {
+      "run": {
+        "state": "completed",
+        "message": {
+          "equals": "I may not."
+        }
+      }
+    }
+  ]
+}

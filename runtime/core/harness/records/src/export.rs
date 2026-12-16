@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     ids::{CallId, RunId, SessionId, Timestamp},
-    prompt::PromptRole,
+    prompt::{PartContent, PromptRole},
     run::ShownOutcome,
     schema::Stamp,
     tool::Content,
@@ -119,8 +119,9 @@ pub enum TranscriptBody {
     Prompt {
         /// The role the loop gave the part.
         role: PromptRole,
-        /// The part's text.
-        text: String,
+        /// The part's text or its image.
+        #[serde(flatten)]
+        content: PartContent,
     },
     /// A message of the model.
     Model {

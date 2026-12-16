@@ -68,6 +68,25 @@ const classes = [
 /** Static identifier for a rejection or refusal. */
 export type ReasonClass = typeof classes[number];
 
+/** The bounds a `budget` reason can name, in wire order. */
+export const limits = [
+  "event-bytes",
+  "fuel",
+  "commit-pages",
+  "elements",
+  "value-bytes",
+  "rows",
+  "hops",
+  "call-depth",
+  "value-depth",
+] as const;
+
+/** A bound that was reached and its value. */
+export interface Bound {
+  readonly limit: typeof limits[number];
+  readonly value: bigint;
+}
+
 /** Only the handler's own throw can carry text. */
 export type Reason =
   | { readonly class: "invalid" | "evidence"; readonly detail?: number }
@@ -85,8 +104,9 @@ export type Reason =
       readonly destination: number;
     };
   }
+  | { readonly class: "budget"; readonly detail?: Bound }
   | {
-    readonly class: "not-found" | "budget" | "unavailable";
+    readonly class: "not-found" | "unavailable";
     readonly detail?: never;
   };
 
@@ -205,6 +225,8 @@ export type Disposition =
     readonly kind: "committed";
     readonly positions: Positions;
     readonly result: Shown<ResultValue>;
+    /** Canonical destination supplied for a visible Opened result. */
+    readonly opened?: string;
     readonly resultLabel?: ObservationLabel;
     readonly minted: readonly Minted[];
   }
@@ -361,11 +383,13 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
 }
 
 /** Skips a future class's entire detail before returning a generic refusal. */
-function readReason(r: FrameReader): Reason {
+function readReason(r: FrameReader): { reason: Reason; present: boolean } {
   const code = classes[r.u8()];
   const bytes = r.blob();
-  if (code === undefined) return { class: "unavailable" };
-  if (!bytes.length) return { class: code };
+  if (code === undefined) {
+    return { reason: { class: "unavailable" }, present: !!bytes.length };
+  }
+  if (!bytes.length) return { reason: { class: code }, present: false };
   const d = new FrameReader(bytes, "payload");
   let reason: Reason;
   switch (code) {
@@ -396,11 +420,20 @@ function readReason(r: FrameReader): Reason {
         },
       };
       break;
+    case "budget": {
+      // A later bound has no name in this client.
+      const limit = limits[d.u8()];
+      const value = d.u64();
+      reason = limit === undefined
+        ? { class: code }
+        : { class: code, detail: { limit, value } };
+      break;
+    }
     default:
       throw new TypeError("Unexpected refusal detail");
   }
   d.end();
-  return reason;
+  return { reason, present: true };
 }
 
 /** Bounds every detail separately so readers can skip unknown classes. */
@@ -431,6 +464,10 @@ function writeReason(w: FrameWriter, reason: Reason): void {
         d.u32(reason.detail.source);
         d.u32(reason.detail.destination);
         break;
+      case "budget":
+        d.u8(limits.indexOf(reason.detail.limit));
+        d.u64(reason.detail.value);
+        break;
       default:
         throw new TypeError("Unexpected refusal detail");
     }
@@ -443,9 +480,11 @@ export function readResponse(frame: FrameReader): Response {
   const r = new FrameReader(frame.blob(), "payload");
   const tag = r.u8();
   let reply: Response;
+  let pendingDetail = false;
   if (tag === 3) reply = { kind: "busy", retryAfterMs: r.u32() };
-  else if (tag === 6) reply = { kind: "rejected", reason: readReason(r) };
-  else {
+  else if (tag === 6) {
+    reply = { kind: "rejected", reason: readReason(r).reason };
+  } else {
     const generation = r.u64();
     const meta = r.bool() ? { generation, requestId: r.u32() } : { generation };
     switch (tag) {
@@ -463,9 +502,12 @@ export function readResponse(frame: FrameReader): Response {
         reply = { ...meta, kind: "committed", positions, result, minted };
         break;
       }
-      case 1:
-        reply = { ...meta, kind: "refused", reason: readReason(r) };
+      case 1: {
+        const { reason, present } = readReason(r);
+        pendingDetail = present;
+        reply = { ...meta, kind: "refused", reason };
         break;
+      }
       case 2:
         reply = { ...meta, kind: "fault" };
         break;
@@ -487,9 +529,20 @@ export function readResponse(frame: FrameReader): Response {
       reply = { ...reply, resultLabel: readObservation(bytes) };
     } else if (
       tag === 2 && reply.kind === "refused" &&
-      reply.reason.detail !== undefined && !reply.detailLabel
+      pendingDetail
     ) {
-      reply = { ...reply, detailLabel: readObservation(bytes) };
+      pendingDetail = false;
+      const detailLabel = readObservation(bytes);
+      if (reply.reason.detail !== undefined) reply = { ...reply, detailLabel };
+    } else if (tag === 3) {
+      if (
+        reply.kind !== "committed" || reply.result.kind !== "value" ||
+        reply.result.value.kind !== "ref" || reply.opened !== undefined
+      ) throw new TypeError("Invalid opened result");
+      reply = {
+        ...reply,
+        opened: new TextDecoder("utf-8", { fatal: true }).decode(bytes),
+      };
     } else if (tag === 1 || tag === 2) {
       throw new TypeError("Unexpected observation label");
     }
@@ -536,7 +589,12 @@ export function writeResponse(frame: FrameWriter, reply: Response): void {
     : reply.kind === "refused"
     ? reply.detailLabel
     : undefined;
-  w.u32(entry ? 1 : 0);
+  const opened = reply.kind === "committed" ? reply.opened : undefined;
+  w.u32(Number(!!entry) + Number(opened !== undefined));
+  if (opened !== undefined) {
+    w.u8(3);
+    w.blob(new TextEncoder().encode(opened));
+  }
   if (entry) {
     if (
       (reply.kind === "committed" && reply.result.kind !== "value") ||

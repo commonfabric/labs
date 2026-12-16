@@ -79,6 +79,7 @@ pub(crate) async fn delegate(
             delegate,
             acts_for,
             expires,
+            no_expiry,
             grant_scope,
             out,
             ..
@@ -93,19 +94,20 @@ pub(crate) async fn delegate(
             } else {
                 Kind::Represents
             };
+            let delegate = delegate.parse()?;
+            if *no_expiry && &delegate == root.did() {
+                return Err(usage("Profile control requires a distinct person's DID").into());
+            }
             // The home writer checks uses at the server's one-second event time.
             let issued = now();
-            if *expires <= issued {
+            if expires.is_none() && (!no_expiry || kind != Kind::Represents || scope != Scope::ALL)
+            {
+                return Err(usage("Only a full profile control statement may omit expiry").into());
+            }
+            if expires.is_some_and(|end| end <= issued) {
                 return Err(usage("Expected a future expiry").into());
             }
-            let link = Link::issue(
-                &root,
-                delegate.parse()?,
-                kind,
-                scope,
-                issued / 1000 * 1000,
-                Some(*expires),
-            )?;
+            let link = Link::issue(&root, delegate, kind, scope, issued / 1000 * 1000, *expires)?;
             let bytes = link.encode()?;
             keys::private(out, &bytes)?;
             eprintln!(
@@ -252,10 +254,18 @@ pub async fn run(client: &mut Client, cli: &Cli, review: Confirmation<'_>) -> Re
             expires,
             uses,
             note,
+            space_name,
+            inviter_name,
             addressee,
             secret,
         } => {
             let mut args = json!({"id":hex::encode(random::<16>()?),"role":*role as u8,"expiresAtMs":expires,"uses":uses,"note":hex::encode(note)});
+            if let Some(name) = space_name {
+                args["spaceName"] = json!(hex::encode(name));
+            }
+            if let Some(name) = inviter_name {
+                args["inviterName"] = json!(hex::encode(name));
+            }
             if let Some(did) = addressee {
                 args["addressee"] = json!(digest(did)?)
             }

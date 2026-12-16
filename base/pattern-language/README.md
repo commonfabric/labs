@@ -61,14 +61,24 @@ for a grant or a revocation and no arguments for leave or delete. The optional
 `space` is an address on this deployment. A result event carries ordinary client
 input and cannot establish that an act took place.
 
+Use `subject="everyone"` to grant or revoke access for every authenticated user
+on the deployment. The role can be `reader`, `writer`, or `sender` where
+enabled. Only a principal can be an owner. Revoking the `everyone` entry leaves
+individual grants in place. For actions that can include `everyone`, declare the
+result verb's `subject` as `string`. It receives the literal `everyone` or a
+principal DID. The shell rejects a proposal for `everyone` if the result verb
+requires a `Principal`.
+
 For `act="create"`, supply the address of an installed instance as `root`, an
 array of `{ id, value }` input bindings using the compiler lock's input IDs, and
 an array of `{ subject, role }` entries as `subjects`. The shell installs the
 same plan from a release or readable source. The result verb receives the new
 root address and the granted subjects as `{ root, subjects }`. The creator's
 Home keeps the unfinished run. A second device can resume it from My Spaces and
-review any remaining grants. Each destination Home must admit the creator to its
-offer verb.
+review any remaining grants. The same subject choices apply to initial grants.
+When the list can include `everyone`, declare the result's `subjects` as
+`{ role: string; subject: string }[]`. Only named principals receive offers.
+Each destination Home must admit the creator to its offer verb.
 
 TSX sources use `@jsxImportSource` and `@jsxImportSourceTypes` with the
 package's JSX declarations. Put an instance from `Members<Interface>` in JSX as
@@ -99,6 +109,15 @@ plain-evaluation harness shares these guards.
 `searchText` and `nearest` consume the rows supplied by the caller. `toVector`
 constructs the finite, single-precision numeric vectors accepted by `nearest`.
 Give the reference functions the rows readable by the fixture's viewer.
+
+`searchText` returns up to 1,000 hits. Scores use statistics over all readable
+rows. For an all-word query the reference scores the 10,000 most recent matches.
+For an any-word query it also scores every row containing a word found in at
+most 10,000 rows, before counting the 10,000 remaining matches. The plain
+evaluator's `searchNumber` callback supplies each row's index entry number.
+Without that callback the reference takes input order as entry order. Ties in
+the final ranking always keep input order.
+
 Embedding requests need supplied responses. In a test, use
 `createEmbedForTestingOnly` from the package's `/for-testing-only` entry to
 create an `embed` function for fixture responses. The same sink can have vectors

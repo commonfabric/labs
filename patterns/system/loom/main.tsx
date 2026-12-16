@@ -1,0 +1,363 @@
+// @jsxImportSource @commonfabric/pattern-language
+// @jsxImportSourceTypes @commonfabric/pattern-language
+
+/**
+ * A Loom: a shared workspace that is one space. The space's member relation
+ * says who belongs; this root keeps the title, the panels, and one row per
+ * member saying how that member appears here.
+ */
+
+import {
+  type AdmitsSender,
+  type BlobRef,
+  type Confidential,
+  type CurrentPrincipal,
+  type Default,
+  handler,
+  type InstanceRef,
+  isRefused,
+  isUnavailable,
+  members,
+  myRole,
+  pattern,
+  type PatternState,
+  type PerSession,
+  type PerUser,
+  type Principal,
+  principalOf,
+  type RepresentsCurrentUser,
+  type RequiresOwner,
+  UI,
+} from "@commonfabric/pattern-language";
+
+import { Note } from "./note.tsx";
+
+type Private<T> = Confidential<
+  T,
+  readonly [{
+    type: "https://commonfabric.org/cfc/atom/User";
+    subject: CurrentPrincipal;
+  }]
+>;
+
+/** What a member's public profile exports (`patterns/system/profile`). */
+export interface ProfileView {
+  profile?: { principal: Principal; displayName: string; picture?: BlobRef };
+}
+
+/** Any instance a panel can show: it exports a title. */
+export interface Shown {
+  title: string;
+}
+
+/** A panel points at an instance in this space or in another one. */
+export interface Panel {
+  label: string;
+  piece: InstanceRef<Shown>;
+  addedBy: RepresentsCurrentUser<Principal>;
+}
+
+/** How one member appears here. Only that member writes it. */
+export interface Member {
+  principal: RepresentsCurrentUser<Principal>;
+  displayName: string;
+  profile?: InstanceRef<ProfileView>;
+}
+
+interface Hidden {
+  panel: Panel;
+}
+
+export interface LoomState {
+  title: Default<string, "Untitled">;
+  style: Default<string, "plain">;
+  panels: Default<Panel[], []>;
+  people: Default<Member[], []>;
+  hidden: PerUser<Private<Default<Hidden[], []>>>;
+  draft: PerSession<Default<string, "">>;
+  invitee?: PerSession<Principal>;
+}
+
+type Panels = Pick<LoomState, "panels">;
+
+/** An owner of this space, by its member relation (LANG-129). */
+function isOwner(principal: Principal): boolean {
+  return members().some((m) => m.subject === principal && m.role === "owner");
+}
+
+/** The name of the member's own profile where it names them, else the copy. */
+function shownName(row: Member): string {
+  if (row.profile === undefined) return row.displayName;
+  // Check availability before reading the profile in the viewer's session.
+  if (isUnavailable(row.profile.profile)) return row.displayName;
+  const record = row.profile.profile;
+  if (record === undefined) return row.displayName;
+  if (principalOf(record.principal, "represents-principal") === row.principal) {
+    return record.displayName;
+  }
+  return row.displayName;
+}
+
+/** The adder of a panel, or an owner, may change it. */
+function mayChange(panel: Panel, principal: Principal): void {
+  if (panel.addedBy !== principal && !isOwner(principal)) {
+    throw new Error(
+      "Only whoever added this panel, or an owner, can change it.",
+    );
+  }
+}
+
+const retitle = handler<
+  RequiresOwner<{ title: string }>,
+  Pick<LoomState, "title">
+>(
+  ({ title }, state) => {
+    const text = title.trim();
+    if (text === "") throw new Error("Enter a title.");
+    state.title = text;
+  },
+);
+
+const restyle = handler<
+  RequiresOwner<{ style: string }>,
+  Pick<LoomState, "style">
+>(
+  ({ style }, state) => {
+    state.style = style;
+  },
+);
+
+const addPanel = handler<{ label: string; piece: InstanceRef<Shown> }, Panels>(
+  ({ label, piece }, state, { issuer }) => {
+    const text = label.trim();
+    if (text === "") throw new Error("Enter a label.");
+    state.panels.push({ label: text, piece, addedBy: issuer });
+  },
+);
+
+/** Makes a note in this Loom's space and adds it, so every member can open it. */
+const newPanel = handler<{ label: string }, Panels>(
+  ({ label }, state, { issuer }) => {
+    const text = label.trim();
+    if (text === "") throw new Error("Enter a label.");
+    const piece: InstanceRef<Shown> = Note({ title: text });
+    state.panels.push({ label: text, piece, addedBy: issuer });
+  },
+);
+
+const relabelPanel = handler<{ panel: Panel; label: string }, Panels>(
+  ({ panel, label }, state, { issuer }) => {
+    mayChange(panel, issuer);
+    const text = label.trim();
+    if (text === "" || !state.panels.includes(panel)) {
+      throw new Error("Enter a label for a panel of this Loom.");
+    }
+    panel.label = text;
+  },
+);
+
+const movePanel = handler<{ panel: Panel; after: Panel }, Panels>(
+  ({ panel, after }, state, { issuer }) => {
+    mayChange(panel, issuer);
+    if (!state.panels.includes(panel) || !state.panels.includes(after)) {
+      throw new Error("Both panels must belong to this Loom.");
+    }
+    state.panels.moveAfter(panel, after);
+  },
+);
+
+const removePanel = handler<{ panel: Panel }, Panels>(
+  ({ panel }, state, { issuer }) => {
+    mayChange(panel, issuer);
+    if (state.panels.includes(panel)) state.panels.remove(panel);
+  },
+);
+
+/**
+ * Writes or refreshes the sender's own row. A profile is kept only when it
+ * names the sender, so nobody shows another principal's profile here.
+ */
+const join = handler<
+  AdmitsSender<{ displayName: string; profile?: InstanceRef<ProfileView> }>,
+  Pick<LoomState, "people">
+>(({ displayName, profile }, state, { issuer }) => {
+  const name = displayName.trim();
+  if (name === "") throw new Error("Enter a name.");
+  if (profile !== undefined) {
+    const record = profile.profile;
+    if (
+      record === undefined ||
+      principalOf(record.principal, "represents-principal") !== issuer
+    ) throw new Error("That profile does not name you.");
+  }
+  const mine = state.people.find((m) => m.principal === issuer);
+  if (mine !== undefined) state.people.remove(mine);
+  state.people.push({ principal: issuer, displayName: name, profile });
+});
+
+/** Removes the row of a principal the member relation no longer lists. */
+const forget = handler<
+  RequiresOwner<{ member: Member }>,
+  Pick<LoomState, "people">
+>(
+  ({ member }, state) => {
+    if (members().some((m) => m.subject === member.principal)) {
+      throw new Error("That person is still a member.");
+    }
+    if (state.people.includes(member)) state.people.remove(member);
+  },
+);
+
+const hide = handler<AdmitsSender<{ panel: Panel }>, Pick<LoomState, "hidden">>(
+  ({ panel }, state) => {
+    if (!state.hidden.some((h) => h.panel === panel)) {
+      state.hidden.push({ panel });
+    }
+  },
+);
+
+const unhide = handler<
+  AdmitsSender<{ panel: Panel }>,
+  Pick<LoomState, "hidden">
+>(
+  ({ panel }, state) => {
+    for (const h of state.hidden) {
+      if (h.panel === panel) state.hidden.remove(h);
+    }
+  },
+);
+
+/** The step the space control sends after a grant or a revocation (CLIENT-93). */
+const granted = handler<
+  RequiresOwner<{ subject: Principal; role: string }>,
+  Panels
+>(
+  () => {},
+);
+
+const revoked = handler<
+  RequiresOwner<{ subject: Principal; role: string }>,
+  Panels
+>(
+  () => {},
+);
+
+const editDraft = handler<
+  { detail: { value: string } },
+  Pick<LoomState, "draft">
+>(
+  ({ detail }, state) => {
+    state.draft = detail.value;
+  },
+);
+
+const pickInvitee = handler<{ value: Principal }, Pick<LoomState, "invitee">>(
+  ({ value }, state) => {
+    state.invitee = value;
+  },
+);
+
+export const Loom = pattern((state: PatternState<LoomState>, { viewer }) => {
+  const me = viewer;
+  const shown = state.panels.filter((p) =>
+    !state.hidden.some((h) => h.panel === p)
+  );
+  const roster = members().map((entry) => {
+    const row = state.people.find((p) => p.principal === entry.subject);
+    return {
+      subject: entry.subject,
+      role: entry.role,
+      joined: row !== undefined,
+      name: row === undefined ? "" : shownName(row),
+    };
+  });
+  const rename = retitle(state);
+  return {
+    title: state.title,
+    style: state.style,
+    role: myRole(),
+    canAdminister: myRole() === "owner",
+    panels: shown.map((p) => ({
+      label: p.label,
+      addedBy: p.addedBy,
+      mine: p.addedBy === me,
+      open: !isRefused(myRole(p.piece)),
+    })),
+    rows: shown,
+    hiddenRows: state.panels.filter((p) =>
+      state.hidden.some((h) => h.panel === p)
+    ),
+    people: state.people.map((p) => ({
+      principal: p.principal,
+      displayName: p.displayName,
+    })),
+    peopleRows: state.people,
+    roster,
+    retitle: rename,
+    restyle: restyle(state),
+    addPanel: addPanel(state),
+    newPanel: newPanel(state),
+    relabelPanel: relabelPanel(state),
+    movePanel: movePanel(state),
+    removePanel: removePanel(state),
+    join: join(state),
+    forget: forget(state),
+    hide: hide(state),
+    unhide: unhide(state),
+    granted: granted(state),
+    revoked: revoked(state),
+    [UI]: (
+      <section>
+        <h2>{state.title}</h2>
+        {myRole() === "owner" && (
+          <div>
+            <cf-input
+              aria-label="Loom title"
+              value={state.draft}
+              oncf-input={editDraft(state)}
+            />
+            <button
+              type="button"
+              onClick={() => rename({ title: state.draft })}
+            >
+              Rename
+            </button>
+          </div>
+        )}
+        {shown.map((p) =>
+          isRefused(myRole(p.piece))
+            ? <p>{p.label}: only some members can open this</p>
+            : (
+              <details>
+                <summary>{p.label}</summary>
+                {p.piece}
+              </details>
+            )
+        )}
+        <h3>Members</h3>
+        {roster.map((m) => (
+          <p>
+            {m.joined ? m.name : "Not yet joined"} {m.role}{" "}
+            {m.subject !== undefined && <cf-principal value={m.subject} />}
+          </p>
+        ))}
+        {myRole() === "owner" && (
+          <details>
+            <summary>Add a member</summary>
+            <cf-principal-input oncf-change={pickInvitee(state)} />
+            {state.invitee !== undefined && (
+              <cf-space-act
+                act="grant"
+                subject={state.invitee}
+                role="owner"
+                verb="granted"
+              />
+            )}
+          </details>
+        )}
+      </section>
+    ),
+  };
+});
+
+export default Loom;

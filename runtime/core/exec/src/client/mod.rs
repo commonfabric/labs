@@ -20,6 +20,7 @@ pub mod member;
 #[cfg(not(target_arch = "wasm32"))]
 mod outcome;
 mod prediction;
+pub mod presence;
 pub mod projected;
 mod slots;
 pub use slots::BrowserBatch;
@@ -83,6 +84,18 @@ pub struct PlanBytes {
 pub struct BrowserSession {
     pub id: Vec<u8>,
     pub principal: String,
+}
+
+/// The authenticated supplier of a public input. This attests to the
+/// source of the submission, independently of any reviewed gesture.
+pub fn supplied_label(principal: String) -> commonfabric_core_kernel::Label {
+    commonfabric_core_kernel::Label {
+        integrity: vec![commonfabric_core_kernel::IntegrityAtom::AuthoredBy {
+            sender: principal,
+            message_id: None,
+        }],
+        ..Default::default()
+    }
 }
 
 /// The authenticated subscription descriptor and its query inputs.
@@ -288,6 +301,7 @@ pub struct BrowserCore {
     classes: PlanTable<u32, TimedLabel>,
     plans: PlanMap<PlanHash, Rc<InstalledPlan>>,
     snapshots: PlanMap<u32, Snapshot>,
+    presence: PlanMap<(u32, FieldUse), presence::Entries>,
     watermarks: PlanMap<Vec<u8>, MemoPosition>,
     subscriptions: BrowserMounts,
     trees: slots::Trees,
@@ -406,6 +420,8 @@ impl BrowserCore {
         changes: views::Changes,
     ) -> Result<(), Refusal> {
         self.require_sequence(first.sequence)?;
+        self.presence
+            .retain(|(sub, _), _| *sub != first.subscription.id);
         if self.session.as_ref().is_some_and(|current| {
             current.principal != first.session.principal
                 || (current.id != first.session.id
@@ -975,10 +991,11 @@ impl BrowserCore {
             &self.pending,
             &mut world,
             &mut self.labels,
-            &mut |event, run, _, _| {
+            &mut |event, run, _, _, revisions| {
                 if !session_local {
                     candidates.push(prediction::Candidate {
                         id: &event.id,
+                        revisions,
                         edits: run.changes,
                         allocations: run.observations.allocations,
                     });
@@ -1000,6 +1017,7 @@ impl BrowserCore {
         }
         let mut observed = crate::runtime::Observations::default();
         let fields = prediction::arguments(
+            &browser,
             &gesture,
             binding,
             row.as_ref(),
@@ -1394,6 +1412,7 @@ impl BrowserCore {
     fn remove_subscription(&mut self, id: u32) {
         self.trees.remove(id);
         self.snapshots.remove(&id);
+        self.presence.retain(|(sub, _), _| *sub != id);
         let mut retired = PlanSet::new();
         self.pending.retain(|event| {
             if event.subscription == id || event.dependencies.iter().any(|id| retired.contains(id))
@@ -1473,6 +1492,11 @@ impl BrowserCore {
             request.plan,
             snapshot.policy.partition,
         );
+        for ((sub, field), rows) in &self.presence {
+            if *sub == request.id {
+                world.presence.insert(field.clone(), rows.clone());
+            }
+        }
         Ok(world)
     }
 
@@ -1653,7 +1677,22 @@ impl BrowserCore {
                 evaluator.delivered = Some((&delivered, &sub.parameters));
                 crate::subs::compose(&evaluator, &sub, labels, counters, BUDGET).ok()
             };
-            let mut scene = compose(&world, &mut self.labels, &mut self.counters);
+            // A presence write can add or remove a list item. The ordinary
+            // prediction mask can update only scalar holes. Paint these
+            // session edits separately so other stored predictions remain masked.
+            let preview = presence::preview(
+                &world,
+                &verified,
+                &request,
+                &self.pending,
+                &self.session_local,
+                session.partition(),
+            );
+            let mut scene = compose(
+                preview.as_ref().unwrap_or(&world),
+                &mut self.labels,
+                &mut self.counters,
+            );
             if scene.is_some()
                 && (!verified.executable().sub_plans.is_empty()
                     || !verified.executable().interface.requires.is_empty()
@@ -1715,7 +1754,7 @@ impl BrowserCore {
                 &self.pending,
                 &mut world,
                 &mut self.labels,
-                &mut |event, _, world, labels| {
+                &mut |event, _, world, labels, _| {
                     if !event.holes.is_empty()
                         && let (Some(current), Some(next)) =
                             (&mut scene, compose(world, labels, &mut self.counters))
@@ -1757,14 +1796,22 @@ impl Replay<'_> {
         events: &'e [Pending],
         world: &mut World,
         labels: &mut LabelDictionary,
-        visit: &mut dyn FnMut(&'e Pending, crate::runtime::Run, &World, &mut LabelDictionary),
+        visit: &mut dyn FnMut(
+            &'e Pending,
+            crate::runtime::Run,
+            &World,
+            &mut LabelDictionary,
+            prediction::Revisions,
+        ),
     ) {
         let mut failed = PlanSet::new();
         for event in events {
+            let mut revisions = Vec::new();
             if same_target(self.request, event)
-                && let Some(run) = event.replay(self, world, labels, &mut failed)
+                && let Some(run) =
+                    event.replay(self, world, labels, Some(&mut revisions), &mut failed)
             {
-                visit(event, run, world, labels);
+                visit(event, run, world, labels, revisions);
             }
         }
     }
@@ -1776,7 +1823,7 @@ impl Replay<'_> {
             .iter_mut()
             .filter(|event| same_target(self.request, event))
         {
-            let run = event.replay(self, world, labels, &mut failed);
+            let run = event.replay(self, world, labels, None, &mut failed);
             if event.subscription == self.request.id {
                 event.record(run);
             }
@@ -1976,7 +2023,10 @@ pub fn session_reads(
             fields.insert(field.clone());
         }
     }
-    fields.retain(|field| plan.relations[&field.relation].scope == Scope::PerSession);
+    fields.retain(|field| {
+        plan.relations[&field.relation].scope == Scope::PerSession
+            && !plan.relations[&field.relation].presence()
+    });
     fields
 }
 

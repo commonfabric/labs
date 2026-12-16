@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel as kernel;
 
-use crate::{VerifiedPlan, verify_plan};
+use crate::{PlanSchema, VerifiedPlan, verify_plan};
 use UpgradeRejection::*;
 
 /// The version 1 lock reserves numbers across all declaration scopes.
@@ -127,7 +127,7 @@ impl<'a> LockSnapshot<'a> {
 
     // A bundle can also contain declarations owned by separately compiled
     // sub-plans. Require coverage of this executable, allowing those extras.
-    fn covers(&self, plan: &VerifiedPlan<'_>) -> Result<(), UpgradeRejection> {
+    fn covers(&self, plan: &PlanSchema<'_>) -> Result<(), UpgradeRejection> {
         if self.lineage != plan.header.lineage {
             return Err(InvalidLock);
         }
@@ -274,7 +274,7 @@ pub struct ConsumerContract<'a> {
 /// Inputs captured together for one upgrade event. A same-type change of
 /// meaning or a split/merge is declared by supplying its destination mapping.
 pub struct UpgradeCheckInput<'a> {
-    pub current: &'a VerifiedPlan<'a>,
+    pub current: &'a PlanSchema<'a>,
     pub candidate: &'a VerifiedPlan<'a>,
     pub locks: Option<LockUpgradeInput<'a>>,
     pub migrations: BTreeMap<FieldUse, MigrationFunction<'a>>,
@@ -288,7 +288,7 @@ pub struct UpgradeCheckInput<'a> {
 impl<'a> UpgradeCheckInput<'a> {
     /// Starts an event with no migrations or existing bindings.
     pub fn new(
-        current: &'a VerifiedPlan<'a>,
+        current: &'a PlanSchema<'a>,
         candidate: &'a VerifiedPlan<'a>,
         locks: LockUpgradeInput<'a>,
     ) -> Self {
@@ -705,6 +705,7 @@ fn executable_sites(plan: &ExecutablePlan) -> BTreeSet<SiteId> {
                 op if plan.member_scan(op).is_some() => {}
                 Operator::Join { site, .. }
                 | Operator::Group { site, .. }
+                | Operator::FirstRows { site, .. }
                 | Operator::Distinct { site, .. }
                 | Operator::ApplyWithArguments { site, .. }
                 | Operator::IndexedSearch { site, .. }
@@ -804,6 +805,7 @@ impl MigrationFunction<'_> {
                         | Operation::Query { .. }
                         | Operation::RowGet { .. }
                         | Operation::RowExists { .. }
+                        | Operation::RowSeek { .. }
                         | Operation::RowScan { .. }
                         | Operation::RowProbe { .. }
                         | Operation::RowResolve { .. }
@@ -836,7 +838,7 @@ impl MigrationFunction<'_> {
 }
 
 fn field_matches(
-    plan: &VerifiedPlan<'_>,
+    plan: &PlanSchema<'_>,
     field: &FieldUse,
     module: &VerifiedPlan<'_>,
     mut ty: TypeId,

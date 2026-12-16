@@ -3,6 +3,8 @@
 mod fts5;
 mod index;
 mod query;
+pub use index::FORMAT;
+pub use query::Ranked;
 
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{search, text::Text};
@@ -75,6 +77,8 @@ pub struct Work {
     pub postings_read: usize,
     /// Distinct candidate rows returned from FTS5, summed over union inputs.
     pub candidates_read: usize,
+    /// Matches sent to BM25 after intersection, pruning and entry selection.
+    pub rows_scored: usize,
     /// Original source documents loaded for the final window's spans.
     pub documents_read: usize,
 }

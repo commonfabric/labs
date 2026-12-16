@@ -7,7 +7,7 @@
 //! the raw body is there for what the format-neutral view leaves out, and
 //! holds for one format only.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -323,12 +323,26 @@ pub struct EventsMatch {
     /// Events that were sent, each after the one before it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holds: Vec<EventMatch>,
+    /// How many events there were that meet a condition, where every run
+    /// has that many.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub count: Vec<EventCount>,
     /// Events that were not sent.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lacks: Vec<EventMatch>,
     /// The last event that was sent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<EventMatch>,
+}
+
+/// A condition on how many events meet a condition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventCount {
+    /// The condition.
+    pub of: EventMatch,
+    /// How many events meet it.
+    pub is: usize,
 }
 
 /// How a run ended.
@@ -399,6 +413,12 @@ pub struct EndpointMatch {
     /// Whether every request carried the endpoint's secret.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub all_authorized: Option<bool>,
+    /// Whether some call was sent while the endpoint worked on another.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlaps: Option<bool>,
+    /// How many of the calls the harness canceled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canceled: Option<usize>,
     /// Texts that appear in no request the endpoint received.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lacks_text: Vec<String>,
@@ -417,6 +437,48 @@ pub struct ExportMatch {
     /// Texts that appear in some file of the export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub contains: Vec<String>,
+    /// Conditions that some record of a file meets: the file's one
+    /// document, or one of its lines.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<RecordMatch>,
+}
+
+/// A condition on a record of a file of the export.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordMatch {
+    /// The file's path in the export.
+    pub file: String,
+    /// The conditions.
+    #[serde(rename = "where")]
+    pub conditions: Vec<Where>,
+}
+
+impl RecordMatch {
+    fn holds(&self, export: &Export) -> bool {
+        let Some(bytes) = export.get(&self.file) else {
+            return false;
+        };
+        let document: Vec<Value> = match serde_json::from_slice(bytes) {
+            Ok(document) => vec![document],
+            Err(_) => bytes
+                .split(|byte| *byte == b'\n')
+                .filter_map(|line| serde_json::from_slice(line).ok())
+                .collect(),
+        };
+        document
+            .iter()
+            .any(|record| all_match(&self.conditions, record))
+    }
+}
+
+/// Conditions on the processes that are there once the harness has been
+/// stopped (AGENT-18).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessesMatch {
+    /// How many that the harness started are still there.
+    pub left: usize,
 }
 
 /// What a caller that reads a session's events from a position receives
@@ -449,6 +511,8 @@ pub enum Expectation {
     Export(ExportMatch),
     /// What a read of the events from a position returns.
     Cursor(CursorMatch),
+    /// The processes the harness left running.
+    Processes(ProcessesMatch),
 }
 
 impl Expectation {
@@ -488,6 +552,11 @@ impl Expectation {
         matches!(self, Self::Export(_))
     }
 
+    /// Whether the expectation counts the processes the harness left.
+    pub fn reads_processes(&self) -> bool {
+        matches!(self, Self::Processes(_))
+    }
+
     /// The position the expectation reads the session's events from.
     pub fn reads_from(&self) -> Option<usize> {
         match self {
@@ -506,6 +575,8 @@ pub struct EndpointObserved {
     pub received: Vec<Received>,
     /// How many calls of each tool took effect.
     pub effects: BTreeMap<String, usize>,
+    /// How many calls the harness canceled.
+    pub canceled: usize,
 }
 
 /// The export of a session: each file's path under the export's directory,
@@ -530,6 +601,9 @@ pub struct Observed {
     /// each position an expectation names, by the number of events before
     /// the position.
     pub cursors: BTreeMap<usize, Vec<Value>>,
+    /// How many processes the harness left, where an expectation counts
+    /// them.
+    pub processes: Option<usize>,
 }
 
 fn holds_in_order<P, T>(patterns: &[P], items: &[T], matches: impl Fn(&P, &T) -> bool) -> usize {
@@ -819,6 +893,35 @@ fn check_endpoint(wanted: &EndpointMatch, observed: &Observed, failures: &mut Ve
             ));
         }
     }
+    if let Some(wanted) = wanted.overlaps {
+        let mut spans: Vec<(Duration, Duration)> = endpoint
+            .received
+            .iter()
+            .filter(|request| request.method == "POST" && request.target == "/calls")
+            .map(|request| {
+                // The work on a call ends when its response leaves, or when
+                // its caller has gone.
+                let ends = [request.left, request.closed, request.dropped];
+                let ended = ends.into_iter().flatten().min();
+                (request.arrived, ended.unwrap_or(Duration::MAX))
+            })
+            .collect();
+        spans.sort();
+        let found = spans.windows(2).any(|pair| pair[1].0 < pair[0].1);
+        if found != wanted {
+            failures.push(format!(
+                "whether two calls of the endpoint `{name}` overlapped is {found}, not {wanted}"
+            ));
+        }
+    }
+    if let Some(wanted) = wanted.canceled
+        && endpoint.canceled != wanted
+    {
+        failures.push(format!(
+            "the harness canceled {} calls of the endpoint `{name}`, not {wanted}",
+            endpoint.canceled
+        ));
+    }
     for text in &wanted.lacks_text {
         let held = endpoint.received.iter().any(|request| {
             contains_bytes(&request.body, text.as_bytes())
@@ -862,6 +965,14 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                     Some(_) => {}
                 }
             }
+            Expectation::Processes(ProcessesMatch { left }) => {
+                if observed.processes != Some(*left) {
+                    failures.push(format!(
+                        "the harness left {:?} processes, not {left}",
+                        observed.processes
+                    ));
+                }
+            }
             Expectation::Requests(Count { count }) => {
                 if observed.requests.len() != *count {
                     failures.push(format!(
@@ -896,6 +1007,13 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                         describe(&wanted.holds[found]),
                         describe(&observed.events)
                     ));
+                }
+                for EventCount { of, is } in &wanted.count {
+                    let matching = |event: &&Value| of.matches(event);
+                    let found = observed.events.iter().filter(matching).count();
+                    if found != *is {
+                        failures.push(format!("{found} events meet {}, not {is}", describe(of)));
+                    }
                 }
                 for pattern in &wanted.lacks {
                     if let Some(event) = observed.events.iter().find(|event| pattern.matches(event))
@@ -939,6 +1057,15 @@ pub fn check(expectations: &[Expectation], observed: &Observed) -> Vec<String> {
                         {
                             failures.push(format!(
                                 "the export's file `{file}` holds the text `{text}`"
+                            ));
+                        }
+                    }
+                    for wanted in &wanted.records {
+                        if !wanted.holds(export) {
+                            failures.push(format!(
+                                "no record of the export's file `{}` meets {}",
+                                wanted.file,
+                                describe(&wanted.conditions)
                             ));
                         }
                     }
@@ -1009,6 +1136,7 @@ mod tests {
             endpoints: Vec::new(),
             export: None,
             cursors: BTreeMap::new(),
+            processes: None,
         }
     }
 

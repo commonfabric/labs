@@ -233,6 +233,7 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 | `partitions` | Each user partition and its position | This module |
 | `layouts` | Packed-column layouts | This module |
 | `events` | Ingress identifiers, retry keys, outcomes | This module |
+| `sender_rows` | Creating sender and current encoded byte count by lineage, relation and live row identifier | This module, for [SHARE-25](23-sharing-and-invitations.md) |
 | `batch_log` | One record per batch | This module |
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
 | `blobs` | Large values, each stored once (STORE-76), and the modules and encodings of bundles (STORE-82) | This module |
@@ -352,11 +353,11 @@ bounded (CORE-111), so the time one batch can take is bounded.
   predecessors in the batch left it. The executor applies pending changes to
   a derived relation before a handler in the batch reads it.
 - **STORE-26.** The transaction of step 6 holds the batch's log record, its
-  changed rows in every partition, its `events` rows, its change-index
-  entries, its derived-relation rows, new dictionary entries, policy and
-  grant records, outbox rows, and the new positions. It is one transaction
-  with one sync. Space-partition rows and user-partition rows of one event
-  never commit apart.
+  changed rows in every partition, its `sender_rows` and `events` rows, its
+  change-index entries, its derived-relation rows, new dictionary entries,
+  policy and grant records, outbox rows, and the new positions. It is one
+  transaction with one sync. Space-partition rows and user-partition rows
+  of one event never commit apart.
 - **STORE-83.** The size of one commit is bounded, and the bound is set
   from the largest event: a batch that holds one event of the largest
   size, whose handler stores what the event carries, commits. Its bytes
@@ -395,7 +396,7 @@ keeps.
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
 | Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), the evidence submitted with it, the time it was admitted, the seed for randomness, and the outcome |
-| Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. A large value is named by its hash (STORE-76). |
+| Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. When the sender charged for a key changes, the record names the sender before and after the batch, if any. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
 - **STORE-31.** The state at any retained earlier position is rebuilt by

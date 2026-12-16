@@ -5,7 +5,7 @@
 //! it reported one.
 
 use harness_records::{
-    UsageRecord, UsageTotal,
+    Usage, UsageRecord, UsageTotal,
     usage::{
         CostEstimate, CostGap, CostTotal, CounterSource, EstimateTotal, Money, RunUsage,
         TokenCounts, TokenTotal, UsageSource,
@@ -151,7 +151,7 @@ pub(crate) fn total<'a>(records: impl IntoIterator<Item = &'a UsageRecord>) -> U
 /// The three totals of a run: its own attempts, the model calls its
 /// providers reported, and both with its children's, where `children` holds
 /// each child's total with its own children.
-pub(crate) fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsage {
+pub fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsage {
     let attempt = |record: &&UsageRecord| matches!(record.source, UsageSource::Attempt { .. });
     let direct = total(records.iter().filter(attempt));
     let tool_calls = total(records.iter().filter(|record| !attempt(record)));
@@ -165,22 +165,52 @@ pub(crate) fn run(records: &[UsageRecord], children: Vec<UsageTotal>) -> RunUsag
     }
 }
 
-/// What a total has cost in `currency`: the cost the services reported
-/// where the total states one, and otherwise the estimate. `None` where the
-/// total states neither in that currency. A profile's limit on cost is
-/// tested against this figure for the run with its children (AGENT-10).
-pub(crate) fn spent(total: &UsageTotal, currency: &str) -> Option<f64> {
-    match (&total.reported_cost, &total.estimated_cost) {
-        (CostTotal::Total(cost), _) if cost.currency == currency => Some(cost.amount),
-        (_, EstimateTotal::Total(cost)) if cost.currency == currency => Some(cost.amount),
-        _ => None,
+/// What `records` are known to have cost in `currency`: for each, the cost
+/// the service reported and otherwise the estimate. `None` where none has
+/// either in that currency. A profile's limit on cost is tested against this
+/// figure for the run with its children (AGENT-10). It leaves out what a
+/// record does not state, where a total over that record states no cost at
+/// all, so one attempt with no usage does not lift the limit.
+pub(crate) fn spent<'a>(
+    records: impl IntoIterator<Item = &'a UsageRecord>,
+    currency: &str,
+) -> Option<f64> {
+    let valid = |amount: f64| amount.is_finite() && amount >= 0.0;
+    records
+        .into_iter()
+        .filter_map(|record| {
+            let usage = &record.usage;
+            let reported = usage
+                .reported_cost
+                .as_ref()
+                .filter(|cost| cost.currency == currency)
+                .map(|cost| cost.amount);
+            let estimated = usage
+                .estimated_cost
+                .as_ref()
+                .filter(|cost| cost.currency == currency)
+                .map(|cost| cost.amount);
+            reported.or(estimated).filter(|amount| valid(*amount))
+        })
+        .reduce(|sum, amount| sum + amount)
+}
+
+/// The record of an attempt for which the service sent some part of a
+/// response and no usage: every counter and every cost is absent, so a total
+/// over it states no cost (AGENT-23).
+pub(crate) fn unreported(model: &str) -> Usage {
+    Usage {
+        model: model.to_owned(),
+        observed_model: None,
+        tokens: TokenCounts::default(),
+        reported_cost: None,
+        estimated_cost: None,
+        estimate_gap: None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use harness_records::Usage;
-
     use super::*;
 
     fn record(
@@ -300,8 +330,25 @@ mod tests {
         assert_eq!(usage.direct.records, 1);
         assert_eq!(usage.with_children.records, 2);
         assert_eq!(usage.with_children.tokens[0].tokens.input, Some(13));
-        assert_eq!(spent(&usage.with_children, "USD"), Some(0.75));
-        assert_eq!(spent(&usage.with_children, "EUR"), None);
+    }
+
+    #[test]
+    fn agent_10_what_is_known_to_be_spent_counts_where_a_total_states_no_cost() {
+        let unstated = UsageRecord {
+            usage: unreported("model"),
+            ..record("a", None, None, None)
+        };
+        let records = [record("a", Some(10), None, Some(0.5)), unstated];
+
+        let usage = run(&records, Vec::new());
+
+        assert_eq!(
+            usage.direct.reported_cost,
+            CostTotal::Absent(CostGap::IncompleteCoverage)
+        );
+        assert_eq!(spent(&records, "USD"), Some(0.5));
+        assert_eq!(spent(&records, "EUR"), None);
+        assert_eq!(spent(&records[1..], "USD"), None);
     }
 
     #[test]

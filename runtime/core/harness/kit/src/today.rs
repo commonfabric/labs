@@ -28,8 +28,9 @@
 //! sandbox is of the second tier and does not run through this adapter.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{BufRead, BufReader, Read, Write},
+    os::unix::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, Stdio},
     sync::{Arc, Condvar, Mutex, MutexGuard},
@@ -38,8 +39,8 @@ use std::{
 };
 
 use harness_records::{
-    ContextReplacement, Digest, EnforcementMode, LoopTool, NetworkPosture, Profile, ProfileOwed,
-    PromptRole, ProviderSource,
+    AttachmentBounds, ContextReplacement, Digest, EnforcementMode, LoopTool, NetworkPosture,
+    Profile, ProfileOwed, PromptRole, ProviderSource,
 };
 use serde_json::{Value, json};
 
@@ -205,12 +206,16 @@ fn policy_of(
     if !profile.skills.is_empty()
         || !profile.owes.is_empty()
         || profile.owed_reminders.is_some()
-        || profile.attachments.is_some()
+        || profile
+            .attachments
+            .as_ref()
+            .is_some_and(|bounds| !same_bounds(bounds, &today_attachment_bounds()))
         || profile.idle_ms.is_some()
         || profile.pending_ms.is_some()
     {
         return unsupported(
-            "a profile's skills, owed items, attachment bounds, and idle and pending times",
+            "a profile's skills, owed items, attachment bounds other than today's, and idle and \
+             pending times",
         );
     }
     let mut tools: Vec<&str> = profile
@@ -243,6 +248,26 @@ fn policy_of(
             profile.child_profiles.iter().map(|name| name.as_str()).collect::<Vec<_>>(),
         "cfcEnforcementMode": enforcement(profile.enforcement),
     }))
+}
+
+/// Whether two profiles' bounds admit the same attachments. The order of the
+/// media types says nothing.
+fn same_bounds(one: &AttachmentBounds, other: &AttachmentBounds) -> bool {
+    let types = |bounds: &AttachmentBounds| -> BTreeSet<String> {
+        bounds.media_types.iter().cloned().collect()
+    };
+    one.max_bytes == other.max_bytes && types(one) == types(other)
+}
+
+/// The bounds today's harness tests an image against, which it takes from no
+/// caller.
+fn today_attachment_bounds() -> AttachmentBounds {
+    AttachmentBounds {
+        media_types: ["image/png", "image/jpeg", "image/gif", "image/webp"]
+            .map(str::to_owned)
+            .into(),
+        max_bytes: 20 * 1024 * 1024,
+    }
 }
 
 /// The schema of the one result a profile says its run owes, where it owes
@@ -409,6 +434,9 @@ struct TodaySession {
     earlier: Vec<Value>,
     /// The identifiers that processes that were killed minted.
     minted_earlier: Vec<String>,
+    /// The process group of each process that was killed. What such a
+    /// process started may still be there.
+    groups_earlier: Vec<u32>,
     requests: u64,
     turns: u64,
     turn: Option<String>,
@@ -434,6 +462,16 @@ impl Driver for Today {
     }
 
     fn adapt_call(&self, tool: &str, input: &mut Value, profiles: &BTreeMap<String, Profile>) {
+        // `finish_task` names the way a turn ended `outcome`, and `finish`
+        // names it `how` (AGENT-16).
+        if tool == "finish" {
+            if let Some(input) = input.as_object_mut()
+                && let Some(how) = input.remove("how")
+            {
+                input.insert("outcome".into(), how);
+            }
+            return;
+        }
         // Today's harness checks a child's return against the schema its
         // parent's `delegate_task` call states. This design takes the schema
         // from the result the child's profile owes (AGENT-42).
@@ -448,6 +486,9 @@ impl Driver for Today {
     }
 
     fn start(&self, setup: &Setup<'_>) -> Result<Box<dyn Session>, DriverError> {
+        if !setup.gateways.is_empty() {
+            return unsupported("a gateway's entry of the configuration");
+        }
         let names = self.names();
         let profile = setup.profile;
         let base = crate::scenario::kit_base_profile().map_err(failed)?;
@@ -480,6 +521,7 @@ impl Driver for Today {
             )?,
             earlier: Vec::new(),
             minted_earlier: Vec::new(),
+            groups_earlier: Vec::new(),
             requests: 0,
             turns: 0,
             turn: None,
@@ -544,6 +586,9 @@ fn spawn(
         .env("CF_HARNESS_SANDBOX_ROOTFS", state.join("rootfs"))
         .env("CF_HARNESS_RUNSC_CFC_POLICY", state.join("policy.json"))
         .env("CF_HARNESS_CHAT_ARTIFACT_ROOT", state.join("artifacts"))
+        // The harness and everything it starts are one group of processes,
+        // by which the kit finds what a run left.
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -678,6 +723,7 @@ impl TodaySession {
             Err(error) => Err(DriverError::Refused {
                 class: text_of(&error, "/code").unwrap_or_default().to_owned(),
                 message: text_of(&error, "/message").unwrap_or_default().to_owned(),
+                field: None,
             }),
         }
     }
@@ -945,6 +991,7 @@ impl Session for TodaySession {
         self.earlier.extend(current);
         let minted = self.minted();
         self.minted_earlier.extend(minted);
+        self.groups_earlier.push(self.process.child.id());
         Ok(())
     }
 
@@ -976,6 +1023,15 @@ impl Session for TodaySession {
         self.process.stdin = None;
         self.process.kill();
         self.errors()
+    }
+
+    fn left_running(&mut self) -> Result<usize, DriverError> {
+        self.groups_earlier
+            .iter()
+            .chain([&self.process.child.id()])
+            .map(|group| crate::binary::left_running(*group))
+            .sum::<std::io::Result<usize>>()
+            .map_err(|error| DriverError::Failed(error.to_string()))
     }
 }
 

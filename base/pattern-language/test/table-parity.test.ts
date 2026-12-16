@@ -192,16 +192,31 @@ function declarations(ts: typeof TS) {
   collect(jsx);
   expect([...hostTags]).toEqual([]);
   const rowJsx = parse("base/pattern-language/src/jsx-runtime.ts");
+  // These controls are declared for compiled views alone, either as a type
+  // literal or as one that replaces the host attributes it intersects with.
+  const rowDeclared = [
+    "cf-principal",
+    "cf-principal-input",
+    "cf-space-act",
+    "cf-text",
+    "cf-heading",
+    "cf-separator",
+    "cf-chip",
+    "cf-list-item",
+  ];
   function rowControls(n: TS.Node) {
     if (
       ts.isPropertySignature(n) && ts.isStringLiteral(n.name) &&
-      ["cf-principal", "cf-principal-input", "cf-space-act"].includes(
-        n.name.text,
-      ) &&
-      n.type && ts.isTypeLiteralNode(n.type)
+      rowDeclared.includes(n.name.text) && n.type
     ) {
+      const literal = ts.isIntersectionTypeNode(n.type)
+        ? n.type.types.find(ts.isTypeLiteralNode)
+        : ts.isTypeLiteralNode(n.type)
+        ? n.type
+        : undefined;
+      if (!literal) throw new Error(n.name.text);
       const fields: Record<string, string> = {};
-      for (const field of n.type.members) {
+      for (const field of literal.members) {
         if (ts.isPropertySignature(field) && field.type) {
           fields[field.name.getText().replaceAll('"', "")] =
             (field.questionToken ? "?" : "") + compact(field.type);
@@ -275,9 +290,22 @@ describe("T-LANG-20", () => {
     }
     expect(printed.standard.Array.concat.signature).toBe("c*:array");
     expect(printed.standard.RegExp.test.library).toBe(3);
-    // Pin the narrower row component declarations separately from the
-    // host's cell-aware JSX attributes. All other entries must agree exactly.
+    // The JSX checker specializes the registry's principal slots for space
+    // actions. Pin both sides of that extension.
+    const spaceAct = expected.components["cf-space-act"].attributes;
+    expect(spaceAct.subject).toBe('?Principal | "everyone"');
+    expect(spaceAct.subjects).toBe(
+      '?readonly { role: string; subject: Principal | "everyone" }[]',
+    );
     const rowComponents = {
+      "cf-space-act": {
+        element: "CFSpaceAct",
+        attributes: {
+          ...spaceAct,
+          subject: "?Principal",
+          subjects: "?readonly { role: string; subject: Principal }[]",
+        },
+      },
       "cf-avatar": {
         "element": "CFAvatar",
         "attributes": {
@@ -436,6 +464,7 @@ describe("T-LANG-20", () => {
       "cf-image-input": "CFImageInput",
       "cf-profile-badge": "CFProfileBadge",
       "cf-screen": "CFScreen",
+      "cf-space-act": "CFSpaceAct",
       "cf-submit-input": "CFSubmitInput",
       "cf-theme": "CFThemeProvider",
     });

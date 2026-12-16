@@ -18,7 +18,7 @@ export interface Resolve extends Session {
   readonly address: string;
 }
 
-const exports = ["view", "query", "verb", "output"] as const;
+const exports = ["view", "query", "verb", "output", "title"] as const;
 
 /** Permanent identities returned for the selected designation. */
 export type Designation =
@@ -33,7 +33,7 @@ export type Designation =
     readonly export: number;
     readonly what: typeof exports[number];
   }
-  | { readonly kind: "row" }
+  | { readonly kind: "row"; readonly instance?: string }
   | { readonly kind: "field"; readonly path: readonly number[] };
 
 /** One sequenced response, correlated by the client's request number. */
@@ -81,6 +81,8 @@ function readTarget(r: FrameReader): Designation {
       if (!what) throw new TypeError("Invalid export kind");
       return { kind: "export", export: id, what };
     }
+    case 5:
+      return { kind: "row", instance: r.bytes(32).toHex() };
     case 3:
       return { kind: "row" };
     case 4: {
@@ -106,6 +108,10 @@ function writeTarget(w: FrameWriter, target: Designation): void {
       w.u32(target.export);
       return w.u8(exports.indexOf(target.what));
     case "row":
+      if (target.instance) {
+        w.u8(5);
+        return writeHash(w, target.instance);
+      }
       return w.u8(3);
     case "field":
       if (!target.path.length || target.path.length > 1024) {

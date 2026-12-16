@@ -64,28 +64,40 @@ pub enum Fault {
 }
 
 /// The remaining work budget for a single execution.
-pub struct Fuel(u64);
+pub struct Fuel {
+    remaining: u64,
+    exhausted: bool,
+}
 
 impl Fuel {
     /// Starts an execution with the given budget.
     pub fn new(units: u64) -> Self {
-        Self(units)
+        Self {
+            remaining: units,
+            exhausted: false,
+        }
+    }
+
+    /// A failed charge distinguishes exhaustion from spending exactly the allowance.
+    pub fn exhausted(&self) -> bool {
+        self.exhausted
     }
 
     /// Returns the unspent work budget.
     pub fn remaining(&self) -> u64 {
-        self.0
+        self.remaining
     }
 
     /// Reserves fuel for an operation before it runs.
     pub fn charge(&mut self, units: u64) -> Result<(), Fault> {
-        match self.0.checked_sub(units) {
+        match self.remaining.checked_sub(units) {
             Some(remaining) => {
-                self.0 = remaining;
+                self.remaining = remaining;
                 Ok(())
             }
             None => {
-                self.0 = 0;
+                self.remaining = 0;
+                self.exhausted = true;
                 Err(Fault::Fuel)
             }
         }

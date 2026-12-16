@@ -3,6 +3,7 @@
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   type DeviceConnection,
+  didFromDigest,
   type RowDriver,
   spaceDigest,
 } from "@commonfabric/lib-shell/row";
@@ -13,6 +14,11 @@ import type { MembershipTarget } from "./leave.ts";
 
 /** Connects each space under the same device and deployment. */
 export type Connect = (did: string) => Promise<DeviceConnection>;
+
+/** The empty subject in the members view and reserved verbs denotes everyone. */
+export function membershipSubject(value: Uint8Array) {
+  return value.length ? didFromDigest(value) : "everyone";
+}
 
 /** Rejects cross-deployment addresses before sending anything to this socket. */
 export function localSpace(address: string) {

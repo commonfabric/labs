@@ -374,7 +374,8 @@ pub(crate) fn decode_bundle(stored: &StoredSourceBundle) -> Result<SourceBundle,
             .map(|(path, bytes)| {
                 Ok((
                     path.clone(),
-                    String::from_utf8(bytes.clone()).map_err(|_| SaveError::InvalidSource)?,
+                    commonfabric_core_ir::bundle::source_text(path, bytes)
+                        .map_err(|_| SaveError::InvalidSource)?,
                 ))
             })
             .collect::<Result<_, SaveError>>()?;
@@ -518,8 +519,9 @@ impl Offer {
             modules: request
                 .modules
                 .into_iter()
-                .map(|(path, text)| (path, text.into_bytes()))
-                .collect(),
+                .map(commonfabric_core_ir::bundle::file_bytes)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|_| SaveError::InvalidSource)?,
             lock: lock_bytes,
         };
         let source = files

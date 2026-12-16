@@ -44,6 +44,13 @@ fn unescaped(text: &str) -> String {
     read
 }
 
+/// Whether the bytes of a response repeat `secret`, also where the escapes of
+/// JSON, at any of several depths, stand between them (TOOL-41, RUN-21). A
+/// short secret is a placeholder and is not looked for.
+pub fn repeats(secret: &Secret, body: &[u8]) -> bool {
+    Guard::new([secret.clone()]).holds_escaped(&String::from_utf8_lossy(body))
+}
+
 /// The secrets of an attempt that its response may not repeat.
 pub(crate) struct Guard {
     secrets: Vec<Secret>,
@@ -184,6 +191,10 @@ impl<'a> Held<'a> {
 }
 
 impl Parts for Held<'_> {
+    fn arrived(&self) {
+        self.parts.arrived();
+    }
+
     fn text(&self, text: &str) {
         let mut state = self.state();
         if state.repeated {
@@ -214,6 +225,8 @@ mod tests {
     struct Shown(Mutex<Vec<String>>);
 
     impl Parts for Shown {
+        fn arrived(&self) {}
+
         fn text(&self, text: &str) {
             self.0.lock().unwrap().push(text.into());
         }

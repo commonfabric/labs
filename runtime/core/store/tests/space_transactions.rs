@@ -282,6 +282,8 @@ fn invitation_round_trip(store: &mut Store, path: Option<&Path>) {
             max_uses: 2,
             expires_at_ms: 200,
             shows_member_access: true,
+            space_name: None,
+            inviter_name: None,
         };
         tx.invite(
             Issue {
@@ -293,6 +295,8 @@ fn invitation_round_trip(store: &mut Store, path: Option<&Path>) {
                 max_uses: 2,
                 expires_at_ms: 200,
                 note: "Join us".into(),
+                space_name: None,
+                inviter_name: None,
                 reviewed: Some(review),
             },
             Some(digest),

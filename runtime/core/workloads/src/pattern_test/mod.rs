@@ -22,6 +22,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod children;
 mod controls;
 mod effects;
 mod execution;
@@ -228,6 +229,7 @@ struct SessionRow {
 struct Instance<'a> {
     source: &'a Pattern,
     plan: InstalledPlan,
+    children: children::Children,
     id: [u8; 32],
     creator: Text,
 
@@ -236,6 +238,7 @@ struct Instance<'a> {
 struct Runner<'a> {
     space_id: [u8; 32],
     actors: Vec<setup::Actor>,
+    members: Vec<commonfabric_core_exec::runtime::SpaceMember>,
     // Steps and ephemeral rows use session indices. Durable rows use the principal.
     session_principals: Vec<usize>,
     instances: Vec<Instance<'a>>,

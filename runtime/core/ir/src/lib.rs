@@ -27,3 +27,5 @@ pub mod bundle;
 pub mod pattern_test;
 
 pub mod collaborative;
+
+pub mod source_encoding;

@@ -1,37 +1,59 @@
-//! An authenticated, sequential row client. Only the server executes patterns.
+//! An authenticated, multiplexed row client. Only the server executes patterns.
+//!
+//! Open a [`Client`] with [`Client::connect_with_config`] and share its
+//! [`ClientHandle`] across concurrent tasks. Calls publish their event IDs
+//! to the [`Journal`] before transmission. A timeout leaves the outcome
+//! uncertain. Query the same event before deciding whether to replay it.
+//!
+//! [`Client::follow_handle`] returns a [`FollowHandle`] with a typed baseline
+//! and ordered deltas. Consume it promptly. A full queue ends only that
+//! subscription and requires opening a fresh baseline.
+//!
+//! The JSON and labeled APIs retain [`Failure`] details for command-line
+//! consumers. Use [`ClientError::classify`] to convert those errors, or use
+//! the service handle for [`ClientResult`] directly.
 
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+mod blobs;
 mod calls;
+mod error;
+mod handle;
 mod journal;
 mod read;
 pub mod releases;
 mod session;
 mod source;
+mod typed;
 mod values;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value as Json, json};
 
+pub use blobs::UploadReceipt;
 pub use calls::Confirmation;
 pub use commonfabric_core_address::{Address, Entity, parse_lenient};
 pub use commonfabric_core_kernel::Label;
+pub use commonfabric_core_protocol::admin::Surface;
 pub use commonfabric_core_protocol::administration::LockEdit;
 pub use commonfabric_core_protocol::describe::Described;
 pub use commonfabric_core_protocol::payload::{Edit, Field};
 pub use commonfabric_core_protocol::source::SourceBundle;
+pub use error::{ClientError, ClientResult};
+pub use handle::ClientHandle;
 pub use journal::{Journal, LabeledOutcome};
-pub use read::{Delivery, Read};
-pub use session::{Client, Credentials};
+pub use read::{Delivery, FollowHandle, Read};
+pub use session::{Client, ClientConfig, Credentials};
 pub use source::{Condition, Save, invalid_bundle};
+pub use typed::{TypedDelivery, TypedEdit, TypedField, TypedRow, TypedValue};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 pub type Id = [u8; 32];
 
 /// Status and detail for a request that ended before a normal reply.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Failure(pub Json);
 
 impl std::fmt::Display for Failure {

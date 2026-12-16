@@ -436,8 +436,6 @@ export const Topics = pattern((state: PatternState<Board>, { viewer }) => {
                   <div style="flex-grow:1;min-width:0;overflow-wrap:anywhere">
                     <a
                       href={item.url}
-                      target="_blank"
-                      rel="noopener noreferrer"
                       style="color:#31572c;font-weight:600;cursor:pointer"
                     >
                       {item.label === "" ? item.url : item.label}

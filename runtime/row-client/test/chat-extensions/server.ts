@@ -97,8 +97,10 @@ async function grant(
   person: Person,
 ) {
   const address = spaceAddress(new URL(url), space);
-  const child = new Deno.Command(cli, {
+  const child = new Deno.Command("python3", {
     args: [
+      resolve(import.meta.dirname!, "../../../core/tests/terminal_input.py"),
+      cli,
       "--server",
       url.replace("http:", "ws:"),
       "--key",

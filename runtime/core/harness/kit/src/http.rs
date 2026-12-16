@@ -15,6 +15,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
+    time::Duration,
 };
 
 /// The largest request body the server reads, in bytes. A model request of
@@ -151,6 +152,27 @@ pub trait Handler: Send + Sync + 'static {
 impl<F: Fn(Request) -> Reply + Send + Sync + 'static> Handler for F {
     fn handle(&self, request: Request, _peer: &Peer<'_>) -> Reply {
         self(request)
+    }
+}
+
+/// A handler each of whose replies is held for a fixed time, as those of a
+/// slow service are (T-HTEST-1).
+pub struct Delayed<H> {
+    /// The handler.
+    pub handler: Arc<H>,
+    /// The time.
+    pub delay: Duration,
+}
+
+impl<H: Handler> Handler for Delayed<H> {
+    fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply {
+        let reply = self.handler.handle(request, peer);
+        thread::sleep(self.delay);
+        reply
+    }
+
+    fn written(&self, request: usize, sent: bool) {
+        self.handler.written(request, sent);
     }
 }
 

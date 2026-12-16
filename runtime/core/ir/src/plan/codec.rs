@@ -276,7 +276,8 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                         pending.push(edge.row_type);
                     }
                 }
-                Operator::Sort { from, .. }
+                Operator::FirstRows { from, .. }
+                | Operator::Sort { from, .. }
                 | Operator::Lookup { from, .. }
                 | Operator::Filter { from, .. }
                 | Operator::Map { from, .. }
@@ -306,7 +307,8 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                         pending.push(source.from.row_type);
                     }
                 }
-                Operator::Scan { .. }
+                Operator::Present { .. }
+                | Operator::Scan { .. }
                 | Operator::Input { .. }
                 | Operator::PointRead { .. }
                 | Operator::CollectionPointRead { .. } => {}
@@ -346,6 +348,10 @@ fn check_stored_types(plan: &ExecutablePlan) -> Result<()> {
                         pending.push(event.argument_row_type);
                     }
                     nodes.extend(children);
+                }
+                TemplateNode::Guest { frame, events } => {
+                    pending.extend(frame.bindings.iter().map(|b| b.ty));
+                    pending.extend(events.values().map(|e| e.argument_row_type));
                 }
                 TemplateNode::Fragment { children } => nodes.extend(children),
                 TemplateNode::Text { .. }

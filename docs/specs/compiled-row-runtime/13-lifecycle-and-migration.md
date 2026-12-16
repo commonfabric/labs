@@ -173,7 +173,11 @@ that space's queue.
   promises of
   [Designing verbs so they can change](../../plans/verb-evolution.md), and
   sites by the lock. The comparison's result is the list of changes in
-  the table above.
+  the table above. A stored plan whose prediction is no longer admissible
+  can supply declarations for this comparison only. Its bytes must decode,
+  match the stored hash and pass the schema and flow checks. It cannot serve
+  reads, wishes or events. The replacement must pass full verification before
+  installation, whether saved by the owner or installed through a follow.
 - **LIFE-11.** State follows identifiers. A relation keeps its rows. A site
   that keeps its identifier keeps the state its instances and rows own. A
   new site starts from its defaults. State owned through a site that the new

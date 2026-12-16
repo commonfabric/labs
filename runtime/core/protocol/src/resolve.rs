@@ -44,6 +44,7 @@ pub enum Kind {
     Instance { lineage: LineageId, plan: PlanHash },
     Export { export: u32, what: ExportKind },
     Row,
+    OwnedRow { instance: [u8; 32] },
     Field { path: Vec<FieldId> },
 }
 
@@ -54,6 +55,7 @@ pub enum ExportKind {
     Query,
     Verb,
     Output,
+    Title,
 }
 
 // Replies share the socket's sequence prefix. Tags 1 and 2 are required once
@@ -177,6 +179,10 @@ impl Resolved {
                         w.byte(*what as u8)?;
                     }
                     Kind::Row => w.byte(3)?,
+                    Kind::OwnedRow { instance } => {
+                        w.byte(5)?;
+                        w.bytes(instance)?;
+                    }
                     Kind::Field { path } => {
                         if !(1..=MAX_ADDRESS / 2).contains(&path.len()) {
                             return Err(Error::Limit);
@@ -215,10 +221,14 @@ impl Resolved {
                             1 => ExportKind::Query,
                             2 => ExportKind::Verb,
                             3 => ExportKind::Output,
+                            4 => ExportKind::Title,
                             _ => return Err(Error::Encoding),
                         },
                     },
                     3 => Kind::Row,
+                    5 => Kind::OwnedRow {
+                        instance: r.fixed()?,
+                    },
                     4 => {
                         let count = r.count(MAX_ADDRESS / 2, 4)?;
                         if count == 0 {
@@ -474,7 +484,7 @@ mod tests {
                     Kind::Export { export, what } => {
                         json!({"kind":"export","export":export,"what":format!("{what:?}").to_lowercase()})
                     }
-                    Kind::Row => json!({"kind":"row"}),
+                    Kind::Row | Kind::OwnedRow { .. } => json!({"kind":"row"}),
                     Kind::Field { path } => {
                         json!({"kind":"field","path":path.iter().map(|f|f.0).collect::<Vec<_>>()})
                     }

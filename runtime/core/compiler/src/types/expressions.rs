@@ -240,6 +240,9 @@ impl<'a> Checker<'a, '_> {
         })
     }
     pub(super) fn index(&mut self, obj: Ty, key: Ty, s: Span) -> Result<Ty> {
+        if matches!(&key,T::Author(n) if n=="TITLE") && matches!(obj, T::Instance(_)) {
+            return self.member(obj, "[TITLE]", s);
+        }
         if matches!(&key,T::Author(n) if n=="UI") && matches!(obj, T::Instance(_)) {
             return self.member(obj, "[UI]", s);
         }
@@ -381,7 +384,7 @@ impl<'a> Checker<'a, '_> {
                             };
                         field
                     } else {
-                        if fields.is_some() && k != "[UI]" {
+                        if fields.is_some() && !matches!(k.as_str(), "[UI]" | "[TITLE]") {
                             return Err(self.error(p.span, &format!("unexpected field {k}")));
                         }
                         let actual = self.expr(&p.value, None)?;
@@ -391,6 +394,12 @@ impl<'a> Checker<'a, '_> {
                             actual.wide()
                         })
                     };
+                    if k == "[TITLE]"
+                        && (!p.computed
+                            || !matches!(field.ty.present().wide(), T::String | T::Undefined))
+                    {
+                        return Err(self.error(p.span, "expected a string title"));
+                    }
                     fs.insert(k, field);
                 }
             }

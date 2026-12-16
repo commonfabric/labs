@@ -17,11 +17,12 @@ use crate::{
     schema::{
         Index, RelationKey, Value,
         key::Kind,
-        outcome::{Disposition, Outcome, Reason, ReasonClass},
+        outcome::{Detail, Disposition, Limit, Outcome, Reason, ReasonClass},
     },
 };
 
 pub use codec::CodecError;
+pub(crate) use history::rebuild_with_senders;
 pub use history::{RebuiltState, history_floor, read_batch, rebuild_at_batch, trim_batch_log};
 
 /// The identity and positions assigned to a committed batch.
@@ -67,7 +68,7 @@ impl RefusalReason {
         Self::Denied(Reason::new(class))
     }
 
-    /// Preserves the observations released by the original decision on retry.
+    /// Converts a refusal without an invocation's observation label.
     pub fn disposition(self) -> Disposition {
         match self {
             Self::Denied(reason) => Disposition::Refused { reason },
@@ -113,12 +114,24 @@ impl EventOutcome {
         }
     }
 
-    pub(crate) fn refuse(&mut self, reason: RefusalReason) {
+    /// Replaces a provisional decision after a failed commit check.
+    pub fn refuse(&mut self, reason: RefusalReason) {
         if let Self::Invocation { receipt, applied } = self {
             *applied = false;
             if !matches!(receipt.disposition, Disposition::Undisclosed) {
-                receipt.disposition = reason.disposition();
-                receipt.observation = None;
+                // CALL-29. The bound depends on the handler's reads. Without
+                // an observation label only the budget class can be released.
+                if reason == RefusalReason::CommitPages && receipt.observation.is_some() {
+                    receipt.disposition = Disposition::Refused {
+                        reason: Reason::detailed(Detail::Limit {
+                            limit: Limit::CommitPages,
+                            value: crate::binding::COMMIT_PAGES as u64,
+                        }),
+                    };
+                } else {
+                    receipt.observation = None;
+                    receipt.disposition = reason.disposition();
+                }
             }
         } else {
             *self = Self::Refused(reason);
@@ -227,6 +240,13 @@ pub enum PriorRowState {
     Existed(Box<PriorRow>),
 }
 
+/// A row lifetime boundary that changes the sender charged for the key.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SenderChange {
+    pub before: Option<crate::schema::admin::PrincipalId>,
+    pub after: Option<crate::schema::admin::PrincipalId>,
+}
+
 /// One reversal entry, keyed by a relation and row identifier.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PriorRowChange {
@@ -235,6 +255,8 @@ pub struct PriorRowChange {
     #[serde(with = "serde_bytes")]
     pub id: [u8; 32],
     pub prior: PriorRowState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sender: Option<SenderChange>,
 }
 
 /// A durable change to the policy or authority plane. The owning plane

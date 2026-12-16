@@ -38,7 +38,7 @@ pub struct Cli {
     /// Fresh event identifier in hex
     #[arg(long, global = true)]
     pub event_id: Option<String>,
-    /// Read one explicit yes from stdin for a scripted review
+    /// Allow a redirected review prompt while reading yes from a terminal
     #[arg(long, global = true)]
     pub confirm_stdin: bool,
     #[command(subcommand)]
@@ -142,8 +142,13 @@ pub enum Delegation {
     Issue {
         home: String,
         delegate: String,
-        #[arg(long)]
-        expires: u64,
+        /// Absolute Unix time in milliseconds for a device or agent link
+        #[arg(long, required_unless_present = "no_expiry")]
+        expires: Option<u64>,
+        /// Give a person full control of a new profile until revocation.
+        /// Verify access before discarding the profile key.
+        #[arg(long, conflicts_with_all = ["expires", "acts_for", "grant_scope"])]
+        no_expiry: bool,
         #[arg(long)]
         acts_for: bool,
         #[arg(long)]
@@ -195,8 +200,10 @@ pub struct Follow {
 #[derive(Subcommand)]
 pub enum Home {
     /// Create the authenticated principal's home and install its root
+    #[command(alias = "create")]
     Setup {
-        entry: PathBuf,
+        /// Use the bundled Home when no entry is supplied
+        entry: Option<PathBuf>,
         #[arg(long)]
         lock: Option<PathBuf>,
     },
@@ -270,6 +277,9 @@ pub enum Command {
         /// Test directories or individual .test.ts and .test.tsx modules
         #[arg(required = true, value_name = "PATH")]
         paths: Vec<PathBuf>,
+        /// Resolve each test and its imports inside this bundle root
+        #[arg(long, value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
+        root: Option<PathBuf>,
         /// Reproduce principal keys and batch logs
         #[arg(long, default_value_t = 0)]
         seed: u64,
@@ -280,10 +290,17 @@ pub enum Command {
         #[arg(long, value_name = "DIR")]
         store_dir: Option<PathBuf>,
     },
-    /// Generate a private seed and print its DID
-    Keygen { path: PathBuf },
+    /// Generate a private seed, or restore one from a recovery phrase, and print its DID
+    Keygen {
+        path: PathBuf,
+        /// Write the seed that the recovery phrase on standard input encodes
+        #[arg(long)]
+        from_recovery_phrase: bool,
+    },
     /// Print the signing key’s DID
     Identity,
+    /// Print the signing key’s DID and the 24 words that restore it
+    RecoveryPhrase,
     /// Sign a genesis and create a space
     Create {
         #[arg(long)]
@@ -483,6 +500,12 @@ pub enum Command {
         uses: u32,
         #[arg(long, default_value = "")]
         note: String,
+        /// Space name to claim in the preview (at most 200 characters)
+        #[arg(long)]
+        space_name: Option<String>,
+        /// Inviter name to claim beside your principal (at most 200 characters)
+        #[arg(long)]
+        inviter_name: Option<String>,
         #[arg(long)]
         addressee: Option<String>,
         #[arg(long)]
@@ -491,7 +514,16 @@ pub enum Command {
     /// Withdraw an invitation by ID
     Withdraw { space: String, id: String },
     /// Read an invitation using the issuer’s space instance address
-    Preview(Invitation),
+    Preview {
+        #[command(flatten)]
+        invitation: Invitation,
+        /// Print readable terms instead of the JSON reply
+        #[arg(long, conflicts_with = "json")]
+        text: bool,
+        /// Print the JSON reply with decoded preview terms (default)
+        #[arg(long)]
+        json: bool,
+    },
     /// Accept an invitation using the issuer’s space instance address
     Redeem(Invitation),
     #[command(subcommand)]

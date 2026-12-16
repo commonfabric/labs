@@ -655,7 +655,10 @@ impl ModelGateway {
             .header("content-type")
             .is_some_and(http::is_event_stream);
         if !streamed {
-            let body = reply.collect(bound).await.map_err(transport)?;
+            let body = reply
+                .collect(bound, || parts.arrived())
+                .await
+                .map_err(transport)?;
             if self.tap.is_some() {
                 seen.response_body.clone_from(&body);
             }
@@ -681,6 +684,9 @@ impl ModelGateway {
         let mut events = Events::default();
         let mut size = 0u64;
         'body: while let Some(chunk) = reply.chunk().await.map_err(transport)? {
+            if size == 0 && !chunk.is_empty() {
+                parts.arrived();
+            }
             size += chunk.len() as u64;
             if size > bound {
                 return Err(transport(HttpError::TooLarge).into());

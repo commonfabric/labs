@@ -397,6 +397,79 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
     assert_eq!(cold, subscribe(2));
 }
 
+#[test]
+fn presence_updates_follow_demand_and_policy_positions_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hash = write(dir.path(), &plan);
+    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest()),
+    };
+    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], Default::default());
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    let mut store = Store::open(dir.path().join("db")).unwrap();
+    store
+        .set_member(
+            commonfabric_core_store::members::Subject::Principal(actor.principal),
+            Some(Role::Owner),
+        )
+        .unwrap();
+    core.open(&mut store).unwrap();
+    let mut labels = LabelStore::open(&store).unwrap();
+    let request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
+    core.prepare_view(&mut store, &labels, actor, &request)
+        .unwrap();
+    let sequencer = Sequencer::open(&mut store, Default::default()).unwrap();
+    let mut position = labels.position();
+    let mut last = None;
+    let mut update = |core: &mut ExecSpaceCore, pos| {
+        core.presence_updates(actor, [1; 32], Role::Owner, pos, &mut last)
+    };
+    assert!(update(&mut core, position).is_none());
+    let mut worlds = Worlds::default();
+    macro_rules! read {
+        () => {
+            CoreRead {
+                worlds: &mut worlds,
+                sequencer: &sequencer,
+                labels: &mut labels,
+            }
+        };
+    }
+    assert!(matches!(
+        core.subscribe(read!(), actor, request).unwrap(),
+        ViewReply::Delivery(_)
+    ));
+    assert!(update(&mut core, position).is_some());
+    assert!(update(&mut core, position).is_none());
+    let request = WindowMessage {
+        sub_id: 1,
+        request_id: 2,
+        window: WireWindow {
+            cursor: vec![],
+            count: 5,
+        },
+    };
+    assert!(matches!(
+        core.window(read!(), actor, request).unwrap(),
+        ViewReply::Delivery(_)
+    ));
+    assert!(update(&mut core, position).is_some());
+    assert!(update(&mut core, position).is_none());
+    position.policy += 1;
+    assert!(update(&mut core, position).unwrap().is_empty());
+    assert!(update(&mut core, position).is_none());
+    position.grants += 1;
+    assert!(update(&mut core, position).unwrap().is_empty());
+    assert!(update(&mut core, position).is_none());
+    core.unsubscribe(read!(), actor, 1);
+    assert!(update(&mut core, position).unwrap().is_empty());
+    assert!(update(&mut core, position).is_none());
+}
+
 #[path = "../../tests/support/nested.rs"]
 mod nested;
 
@@ -497,4 +570,49 @@ fn retained_plans_require_the_current_root_and_all_stored_imports() {
     let other = PlanAssets::load_retained(&store, child_hash, &mut cache).unwrap();
     assert!(other.root(child_hash).is_some());
     assert!(!other.entries.contains_key(&root));
+}
+
+#[test]
+fn plan_assets_install_allows_active_followed_plan_and_refuses_replacement() {
+    use commonfabric_core_store::space::follow::{Mode, Origin, Settings, Target};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open(dir.path().join("followed-root")).unwrap();
+    let plan = fixture();
+    let hash = executable_hash(&plan).unwrap();
+    store.install_plan(&plan).unwrap();
+    store
+        .write(|writer| {
+            writer.record_follow(
+                Origin {
+                    owner: PrincipalId([1; 32]),
+                    delegate: None,
+                    position: 0,
+                    recorded_at_ms: 0,
+                },
+                Target {
+                    lineage: plan.header.lineage.0,
+                    source_space: [2; 32],
+                    publisher: PrincipalId([3; 32]),
+                },
+                Settings {
+                    mode: Mode::Auto,
+                    hold_ms: 0,
+                    keeps_source: true,
+                },
+            )
+        })
+        .unwrap();
+    let active_assets = PlanAssets::from_store(&store, hash).unwrap();
+    active_assets.install(&mut store).unwrap();
+
+    let mut replacement = plan;
+    replacement.types.push(replacement.types[0].clone());
+    let replacement_hash = write(dir.path(), &replacement);
+    let replacement_assets = PlanAssets::catalog(dir.path(), replacement_hash, &[]).unwrap();
+    let error = replacement_assets.install(&mut store).unwrap_err();
+    assert!(
+        error.to_string().contains("Cannot save a followed lineage"),
+        "unexpected error: {error}"
+    );
 }

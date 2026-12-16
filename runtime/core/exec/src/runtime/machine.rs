@@ -10,12 +10,13 @@ use commonfabric_core_oplib::{
     collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
 };
 
-use super::{Datum, FaultObservation, PolicyError, Run, RunFault, Value};
+use super::{Datum, FaultObservation, Limit, PolicyError, Run, RunFault, Value};
 
 use super::value::{LocalCollection, ScanRows};
 mod collaborative;
 mod collections;
 mod operations;
+mod seek;
 use crate::eval::{EvalCounters, Evaluator};
 #[cfg(not(target_arch = "wasm32"))]
 mod projection;
@@ -32,6 +33,8 @@ struct Failure(Box<FailureKind>);
 
 enum FailureKind {
     Run(RunFault),
+    /// A resource fault that names its bound.
+    Bound(Limit, u64),
     Policy,
 }
 
@@ -83,6 +86,30 @@ impl Failure {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn limit() -> Self {
         RunFault::ResourceLimit.into()
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn elements() -> Self {
+        Self(Box::new(FailureKind::Bound(
+            Limit::Elements,
+            MAX_ELEMENTS as u64,
+        )))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn value_depth() -> Self {
+        Self(Box::new(FailureKind::Bound(
+            Limit::ValueDepth,
+            MAX_DEPTH as u64,
+        )))
+    }
+
+    #[cfg_attr(target_arch = "wasm32", inline(never))]
+    fn value_bytes() -> Self {
+        Self(Box::new(FailureKind::Bound(
+            Limit::ValueBytes,
+            MAX_VALUE_BYTES as u64,
+        )))
     }
 }
 
@@ -256,6 +283,8 @@ struct Machine<'p, 'e, 'k> {
     trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     projection: Option<Projection>,
+    #[cfg(not(target_arch = "wasm32"))]
+    display_reads: Option<Rc<crate::runtime::DisplayReads>>,
 }
 
 #[derive(Default, Clone)]
@@ -264,6 +293,8 @@ pub(crate) struct QueryInputs {
     pub trace_reads: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub projection: Option<Projection>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub display_reads: Option<Rc<crate::runtime::DisplayReads>>,
 }
 
 /// Selects the inherited control label and host state for a function run.
@@ -346,6 +377,8 @@ pub(crate) fn execute(
         trace_reads: query.trace_reads,
         #[cfg(not(target_arch = "wasm32"))]
         projection: query.projection,
+        #[cfg(not(target_arch = "wasm32"))]
+        display_reads: query.display_reads,
         legacy_reasons,
     };
     #[cfg(not(target_arch = "wasm32"))]
@@ -380,16 +413,26 @@ pub(crate) fn execute(
         vm.commit()?;
         vm.with_branch(snapshot)
     })();
+    let mut reached = None;
     let result = match result {
         Ok(value) => Ok(value),
         Err(Failure(cause)) => {
-            let fault = match *cause {
+            let (fault, bound) = match *cause {
                 FailureKind::Policy => return Err(crate::Refusal::Refused),
-                FailureKind::Run(fault) => fault,
+                FailureKind::Run(RunFault::FuelExhausted) => {
+                    (RunFault::FuelExhausted, Some((Limit::Fuel, budget)))
+                }
+                FailureKind::Run(RunFault::CallDepth) => (
+                    RunFault::CallDepth,
+                    Some((Limit::CallDepth, MAX_CALLS as u64)),
+                ),
+                FailureKind::Run(fault) => (fault, None),
+                FailureKind::Bound(limit, value) => (RunFault::ResourceLimit, Some((limit, value))),
             };
             vm.overlay.staged.clear();
             let label = vm.operation_label().map_err(|_| crate::Refusal::Refused)?;
             vm.observe(&label).map_err(|_| crate::Refusal::Refused)?;
+            reached = bound;
             Err(FaultObservation { fault, label })
         }
     };
@@ -415,6 +458,7 @@ pub(crate) fn execute(
         observations: vm.overlay.reads,
         fuel_used: (budget - vm.fuel.remaining()).saturating_add(vm.input.used),
         fuel_label,
+        bound: reached,
     };
     Ok((run, shared))
 }
@@ -499,7 +543,8 @@ impl<'p> Machine<'p, '_, '_> {
             let local = cell.borrow();
             if local.rows.is_some() {
                 self.observe_scan(slot, &local)?;
-                return Err(Failure::limit());
+                // A scan stands for more rows than an array value may hold.
+                return Err(Failure::elements());
             }
             let current = &local.datum;
             datum.replace_data(current);
@@ -567,9 +612,9 @@ impl<'p> Machine<'p, '_, '_> {
         self.allocated = self
             .allocated
             .checked_add(bytes)
-            .ok_or_else(Failure::limit)?;
+            .ok_or_else(Failure::value_bytes)?;
         if self.allocated > MAX_VALUE_BYTES {
-            return Err(Failure::limit());
+            return Err(Failure::value_bytes());
         }
         Ok(())
     }
@@ -593,8 +638,11 @@ impl<'p> Machine<'p, '_, '_> {
                 0
             };
             self.charge(1 + bytes - paid)?;
-            if depth > MAX_DEPTH || stack.len() > MAX_ELEMENTS * MAX_DEPTH {
-                return Err(Failure::limit());
+            if depth > MAX_DEPTH {
+                return Err(Failure::value_depth());
+            }
+            if stack.len() > MAX_ELEMENTS * MAX_DEPTH {
+                return Err(Failure::elements());
             }
             for child in value.children() {
                 stack.push((child, depth + 1));
@@ -604,9 +652,13 @@ impl<'p> Machine<'p, '_, '_> {
     }
 
     fn allocate_value(&mut self, value: &Value) -> Step<()> {
-        if value.exceeds_depth() || matches!(value, Value::Text(text) if !text.fits_value_limit()) {
+        if value.exceeds_depth() {
             self.branch_on()?;
-            return Err(Failure::limit());
+            return Err(Failure::value_depth());
+        }
+        if matches!(value, Value::Text(text) if !text.fits_value_limit()) {
+            self.branch_on()?;
+            return Err(Failure::value_bytes());
         }
         self.allocate(value.allocation_bytes())
     }
@@ -661,7 +713,7 @@ impl<'p> Machine<'p, '_, '_> {
         self.branch_on()?;
         self.charge(1)?;
         if depth >= MAX_DEPTH {
-            return Err(Failure::limit());
+            return Err(Failure::value_depth());
         }
         self.charge(value.children().count() as u64)?;
         let mut data = (*value.value).clone();
@@ -850,7 +902,10 @@ impl<'p> Machine<'p, '_, '_> {
                     path.push(arm);
                     let child = Frame::new(function, body, top.locals.clone(), path, args)?;
                     if stack.len() + calls >= MAX_FRAMES {
-                        return Err(Failure::limit());
+                        return Err(Failure(Box::new(FailureKind::Bound(
+                            Limit::CallDepth,
+                            MAX_FRAMES as u64,
+                        ))));
                     }
                     self.charge(1)?;
                     stack.push(child);
@@ -1004,10 +1059,18 @@ impl<'p> Machine<'p, '_, '_> {
             self.branch_on()?;
         }
         let output = result.map_err(|e| match e {
-            crate::Refusal::Limit => RunFault::FuelExhausted,
-            _ => RunFault::ReadRefused,
+            crate::Refusal::Limit => match counters.limit {
+                Some((Limit::Fuel, _)) => RunFault::FuelExhausted.into(),
+                Some((limit, value)) => Failure(Box::new(FailureKind::Bound(limit, value))),
+                None => Failure::limit(),
+            },
+            _ => RunFault::ReadRefused.into(),
         })?;
         self.use_read_label(&output.existence)?;
+        if matches!(cardinality, Cardinality::Many) && output.rows.len() > MAX_ELEMENTS {
+            self.branch_on()?;
+            return Err(Failure::elements());
+        }
         if self.handler_inputs.is_some() {
             let rows = self.witness_inputs(output.rows.iter().map(|row| row.record.clone()))?;
             if let Some(inputs) = &mut self.handler_inputs {

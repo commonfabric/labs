@@ -258,13 +258,24 @@ fn evidence(
     args: &[u8],
     nonce: [u8; 32],
 ) -> Vec<u8> {
+    evidence_on(ReviewSurface::Terminal, signer, space, verb, args, nonce)
+}
+
+fn evidence_on(
+    surface: ReviewSurface,
+    signer: u8,
+    space: [u8; 32],
+    verb: SpaceVerbId,
+    args: &[u8],
+    nonce: [u8; 32],
+) -> Vec<u8> {
     let mut bytes = space_review_signing_bytes(&core::Review {
         space_id: space,
         verb_id: verb,
         args_digest: content_hash(args),
         nonce,
         gesture_time_ms: now() as i64,
-        surface: ReviewSurface::Terminal,
+        surface,
     });
     bytes.extend(key(signer).try_sign(&bytes).unwrap());
     bytes

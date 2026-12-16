@@ -385,7 +385,10 @@ export async function filesIn(
 }
 
 /** The `exclude` lists a member's manifest carries, for tests and overall. */
-async function memberExcludes(memberDir: string): Promise<string[]> {
+async function memberExcludes(
+  memberDir: string,
+  runner: "deno" | "browser",
+): Promise<string[]> {
   for (const manifest of ["deno.json", "deno.jsonc"]) {
     let text: string;
     try {
@@ -397,7 +400,9 @@ async function memberExcludes(memberDir: string): Promise<string[]> {
       exclude?: string[];
       test?: { exclude?: string[] };
     };
-    return [...config?.exclude ?? [], ...config?.test?.exclude ?? []];
+    const excluded = config?.exclude ?? [];
+    if (runner === "browser") return excluded;
+    return [...excluded, ...config?.test?.exclude ?? []];
   }
   return [];
 }
@@ -423,10 +428,12 @@ function matchesAny(
  * then its `--ignore` globs and the member's `exclude` are applied. An
  * explicit path reaches `deno test` without passing through either, which is
  * why they are applied here rather than left to the command line.
+ * The browser runner expands its own globs independently of `test.exclude`.
  */
 export async function memberTestFiles(
   memberDir: string,
   parsed: Pick<ParsedTestTask, "paths" | "ignores">,
+  runner: "deno" | "browser" = "deno",
 ): Promise<string[]> {
   const found: string[] = [];
   // No path at all means the member's own directory, which is what
@@ -461,7 +468,10 @@ export async function memberTestFiles(
       found.push(entry.path);
     }
   }
-  const excludes = [...parsed.ignores, ...await memberExcludes(memberDir)];
+  const excludes = [
+    ...parsed.ignores,
+    ...await memberExcludes(memberDir, runner),
+  ];
   const relative = found
     .map((file) => slashSeparated(path.relative(memberDir, file)))
     .filter((file) => !matchesAny(file, excludes));

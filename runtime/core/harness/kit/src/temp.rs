@@ -27,8 +27,9 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.subsec_nanos())
             .unwrap_or_default();
+        // A Unix socket's path is short, and so is the directory's name.
         let name = format!(
-            "harness-kit-{label}-{}-{}-{nanos}",
+            "hk-{label}-{}-{}-{nanos:x}",
             process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed),
         );

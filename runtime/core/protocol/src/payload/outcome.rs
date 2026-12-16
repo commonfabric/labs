@@ -22,15 +22,20 @@ pub enum Response {
 impl Response {
     /// Encodes one bounded reply. The enclosing frame carries the retry key.
     pub fn encode(&self) -> Option<Vec<u8>> {
+        self.encode_opened(None)
+    }
+
+    pub(crate) fn encode_opened(&self, opened: Option<&str>) -> Option<Vec<u8>> {
         let mut w = Writer::payload();
-        self.write(&mut w).ok()?;
+        self.write(&mut w, opened).ok()?;
         Some(w.finish())
     }
 
     /// Decodes a frame reply with its retry key or an installation without one.
     pub fn decode(event: Option<Vec<u8>>, bytes: &[u8]) -> Option<Self> {
         let mut r = Reader::payload(bytes);
-        let mut response = Self::read(event, &mut r).ok()?;
+        let mut skipped_detail = false;
+        let mut response = Self::read(event, &mut r, &mut skipped_detail).ok()?;
         for _ in 0..r.count(65536, 5).ok()? {
             let tag = r.byte().ok()?;
             let data = blob(&mut r).ok()?;
@@ -38,6 +43,10 @@ impl Response {
                 let Self::Settled(receipt) = &mut response else {
                     return None;
                 };
+                if tag == 2 && std::mem::take(&mut skipped_detail) {
+                    decode_label(data)?;
+                    continue;
+                }
                 if receipt.observation.is_some() || observation_tag(receipt) != Some(tag) {
                     return None;
                 }
@@ -48,7 +57,7 @@ impl Response {
         Some(response)
     }
 
-    fn write(&self, w: &mut Writer) -> Result<()> {
+    fn write(&self, w: &mut Writer, opened: Option<&str>) -> Result<()> {
         match self {
             Self::Settled(receipt) => {
                 w.byte(match receipt.disposition {
@@ -94,18 +103,23 @@ impl Response {
                 write_reason(w, reason)?;
             }
         }
+        let observed = matches!(self,Self::Settled(receipt) if receipt.observation.is_some());
+        w.u32(u32::from(observed) + u32::from(opened.is_some()))?;
+        if let Some(address) = opened {
+            w.byte(3)?;
+            blob_out(w, address.as_bytes())?;
+        }
         if let Self::Settled(receipt) = self
             && let Some(label) = &receipt.observation
         {
-            w.u32(1)?;
             w.byte(observation_tag(receipt).ok_or(Error::Encoding)?)?;
             blob_out(w, &encode_label(label)?)
         } else {
-            w.u32(0)
+            Ok(())
         }
     }
 
-    fn read(event: Option<Vec<u8>>, r: &mut Reader) -> Result<Self> {
+    fn read(event: Option<Vec<u8>>, r: &mut Reader, skipped_detail: &mut bool) -> Result<Self> {
         let tag = r.byte()?;
         match tag {
             3 => {
@@ -115,7 +129,7 @@ impl Response {
             }
             6 => {
                 return Ok(Self::Rejected {
-                    reason: read_reason(r)?,
+                    reason: read_reason(r)?.0,
                 });
             }
             _ => {}
@@ -143,9 +157,11 @@ impl Response {
                     minted,
                 }
             }
-            1 => Disposition::Refused {
-                reason: read_reason(r)?,
-            },
+            1 => {
+                let (reason, present) = read_reason(r)?;
+                *skipped_detail = present && reason.detail().is_none();
+                Disposition::Refused { reason }
+            }
             2 => Disposition::Fault,
             4 => Disposition::PlanChanged,
             5 => Disposition::Undisclosed,
@@ -177,12 +193,16 @@ fn write_reason(w: &mut Writer, reason: &Reason) -> Result<()> {
                 d.u32(site.destination)?;
             }
             Detail::Row(id) => d.bytes(id)?,
+            Detail::Limit { limit, value } => {
+                d.byte(*limit as u8)?;
+                d.u64(*value)?;
+            }
         }
     }
     blob_out(w, &d.finish())
 }
 
-fn read_reason(r: &mut Reader) -> Result<Reason> {
+fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
     use ReasonClass::*;
     let code = r.byte()?;
     let bytes = blob(r)?;
@@ -201,10 +221,10 @@ fn read_reason(r: &mut Reader) -> Result<Reason> {
     .get(code as usize)
     .copied() else {
         // A future class has no interpretable detail in this client.
-        return Ok(Reason::new(Unavailable));
+        return Ok((Reason::new(Unavailable), !bytes.is_empty()));
     };
     if bytes.is_empty() {
-        return Ok(Reason::new(class));
+        return Ok((Reason::new(class), false));
     }
     let mut d = Reader::payload(bytes);
     let detail = match class {
@@ -220,10 +240,23 @@ fn read_reason(r: &mut Reader) -> Result<Reason> {
         }),
         Guard => Detail::Row(d.fixed()?),
         Evidence => Detail::Field(d.u32()?),
-        NotFound | Budget | Unavailable => return Err(Error::Encoding),
+        Budget => {
+            let code = d.byte()?;
+            let value = d.u64()?;
+            d.finish()?;
+            // A later limit has no name in this client.
+            return Ok((
+                match Limit::ALL.get(code as usize) {
+                    Some(&limit) => Reason::detailed(Detail::Limit { limit, value }),
+                    None => Reason::new(Budget),
+                },
+                true,
+            ));
+        }
+        NotFound | Unavailable => return Err(Error::Encoding),
     };
     d.finish()?;
-    Ok(Reason::detailed(detail))
+    Ok((Reason::detailed(detail), true))
 }
 
 fn observation_tag(receipt: &Outcome) -> Option<u8> {

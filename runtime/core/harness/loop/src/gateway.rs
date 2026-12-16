@@ -249,6 +249,12 @@ pub struct GatewayFailure {
 /// Receives the parts of a response in progress, which the callers that
 /// follow the run are sent as notices (AGENT-25).
 pub trait Parts: Send + Sync {
+    /// The first part of a response arrived, whatever it holds. A refusal by
+    /// a status is no response of a model. The service may have done work it
+    /// charges for from here on, so the attempt has a usage record also
+    /// where the service reports none (AGENT-23).
+    fn arrived(&self);
+
     /// A part of the response's text arrived.
     fn text(&self, text: &str);
 }

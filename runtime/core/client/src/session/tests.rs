@@ -30,6 +30,7 @@ fn credentials(seed: u8) -> Credentials {
 
 fn destination(server: &SigningKey) -> Result<Destination> {
     Ok(Destination {
+        config: Default::default(),
         endpoint: "ws://localhost".into(),
         authority: Authority::new("localhost", None)?,
         deployment: server.did().clone(),
@@ -172,11 +173,14 @@ async fn idle_lease_signs_the_current_nonce_and_reports_closing() -> Result<()> 
         .await
     };
     let receive = async {
-        let mut client = client.await?;
+        let client = client.await?;
         assert_eq!(client.token(), &[3; 32]);
         let status = client
-            .receive()
+            .routes
+            .listen_for_close()
+            .recv()
             .await
+            .unwrap()
             .unwrap_err()
             .downcast::<Failure>()
             .unwrap()
@@ -300,7 +304,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
         send(&mut peer, 7, ServerMessage::Frame(frame).encode()?).await
     };
     let clients = async {
-        let mut a = Client::authenticate(
+        let a = Client::authenticate(
             socket,
             "localhost".into(),
             destination(&server)?,
@@ -309,7 +313,7 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             None,
         )
         .await?;
-        let mut b = a
+        let b = a
             .open_further_session_with_grant(profile.clone(), Some(grant.clone()))
             .await?;
         assert_eq!((a.session(), b.session()), (0, 7));
@@ -330,18 +334,27 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
             panic!()
         };
         assert_eq!(error.to_string(), "Session limit reached");
-        a.send(subscribe.clone()).await?;
-        b.send(subscribe.clone()).await?;
-        for client in [&mut a, &mut b] {
-            let ServerMessage::First(m) = ServerMessage::decode(&client.receive().await?)? else {
+        let mut first_a = a
+            .start_request(Key::Request(11), subscribe.clone(), false)
+            .await?;
+        let mut first_b = b
+            .start_request(Key::Request(11), subscribe.clone(), false)
+            .await?;
+        let mut replies = Vec::new();
+        for (client, inbox) in [(&a, &mut first_a), (&b, &mut first_b)] {
+            let ServerMessage::First(m) = ServerMessage::decode(&inbox.receive().await?)? else {
                 panic!()
             };
             assert_eq!(m.rows, [client.session() as u8]);
-            client.sequence(m.seq)?;
-            client.send(event.clone()).await?;
+            replies.push(
+                client
+                    .start_request(Key::Request(m.sub_id), event.clone(), false)
+                    .await?,
+            );
         }
         assert_eq!(
-            a.receive()
+            replies[0]
+                .receive()
                 .await
                 .unwrap_err()
                 .downcast::<Failure>()
@@ -349,13 +362,404 @@ async fn further_sessions_route_overlapping_subscriptions_and_survive_refusal_an
                 .0["reason"],
             "expired"
         );
-        assert!(a.send(event.clone()).await.is_err());
-        let ServerMessage::Frame(frame) = ServerMessage::decode(&b.receive().await?)? else {
+        assert!(!a.is_connected());
+        assert!(
+            a.start_request(Key::Request(8), event.clone(), false)
+                .await
+                .is_err()
+        );
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&replies[1].receive().await?)?
+        else {
             panic!()
         };
-        b.sequence(frame.seq)?;
+        assert_eq!(frame.seq, 2);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     };
     timeout(TIMEOUT, async { tokio::try_join!(respond, clients) }).await??;
+    Ok(())
+}
+
+#[test]
+fn private_roots_accept_pem_bundles_and_reject_empty_or_invalid_inputs() {
+    let root = include_bytes!("test-root.crt.txt").as_slice();
+    let config = |pem| ClientConfig {
+        ca_roots: vec![pem],
+        ..Default::default()
+    };
+    assert!(config([root, root].concat()).tls().is_ok());
+    assert!(config(vec![]).tls().is_err());
+    assert!(
+        config(b"-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----".to_vec())
+            .tls()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn unsubscribe_runs_on_drop_and_close_before_the_next_request() -> Result<()> {
+    use commonfabric_core_protocol::protocol::{FirstMessage, UnsubscribeMessage};
+
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        for seq in 1..=2 {
+            let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+            else {
+                panic!()
+            };
+            send(
+                &mut peer,
+                0,
+                ServerMessage::First(FirstMessage {
+                    seq,
+                    sub_id: sub.sub_id,
+                    request_id: sub.request_id,
+                    positions: Default::default(),
+                    dictionaries: Default::default(),
+                    rows: vec![],
+                    support_rows: vec![],
+                    changes: None,
+                })
+                .encode()?,
+            )
+            .await?;
+            assert_eq!(
+                ClientMessage::decode(&binary(&mut peer).await?)?,
+                ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: sub.sub_id })
+            );
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let receive = async {
+        let client = Client::authenticate(
+            socket,
+            "localhost".into(),
+            destination(&server)?,
+            person.clone(),
+            None,
+            None,
+        )
+        .await?;
+        let base = client.home_address()?;
+        for explicit in [true, false] {
+            let mut sub = client
+                .open_read(&base, [7; 32], 1, Default::default(), false)
+                .await?;
+            assert!(!sub.next().await?.delta);
+            if explicit {
+                sub.unfollow().await?;
+            }
+        }
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_late_reply_cannot_complete_another_request() -> Result<()> {
+    use commonfabric_core_protocol::resolve::{Resolve, Resolved, ResolvedMessage};
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await?;
+        let first = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        let second = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(first.request_id, second.request_id);
+        let reply = |seq, request_id, result| {
+            ResolvedMessage {
+                seq,
+                request_id,
+                result,
+            }
+            .encode()
+            .unwrap()
+        };
+        send(
+            &mut peer,
+            0,
+            reply(1, second.request_id, Resolved::NotFound),
+        )
+        .await?;
+        let third = Resolve::decode(&binary(&mut peer).await?).unwrap();
+        send(
+            &mut peer,
+            0,
+            reply(
+                2,
+                first.request_id,
+                Resolved::Unavailable { retry_after_ms: 25 },
+            ),
+        )
+        .await?;
+        send(&mut peer, 0, reply(3, third.request_id, Resolved::NotFound)).await
+    };
+    let receive = async {
+        let mut dest = destination(&server)?;
+        dest.config = Arc::new(ClientConfig {
+            request_timeout: Duration::from_millis(500),
+            ..Default::default()
+        });
+        let client =
+            Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None)
+                .await?;
+        let address = client.home_address()?;
+        let handle = client.handle();
+        let slow = handle.resolve(&address);
+        tokio::pin!(slow);
+        tokio::select! {
+            biased;
+            result = &mut slow => panic!("First finished before second: {result:?}"),
+            result = handle.resolve(&address) => assert!(result.unwrap_err().is_not_found()),
+        }
+        assert!(slow.await.unwrap_err().is_timeout());
+        assert!(handle.resolve(&address).await.unwrap_err().is_not_found());
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    timeout(TIMEOUT, async { tokio::try_join!(respond, receive) }).await??;
+    Ok(())
+}
+
+/// Opens a loopback lease where rediscovery would return `ClientError::Usage`.
+async fn journal_session(journal: Journal) -> Result<(Client, Socket)> {
+    let (socket, mut peer) = pair().await?;
+    let server = SigningKey::from_seed(&[2; 32]);
+    let person = Arc::new(credentials(1));
+    let mut dest = destination(&server)?;
+    dest.endpoint.clear();
+    dest.journal = journal;
+    let respond = async {
+        let open = challenge(&mut peer, &server, 1, &person, None).await?;
+        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await
+    };
+    let client = Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None);
+    let (client, ()) = tokio::try_join!(client, respond)?;
+    Ok((client, peer))
+}
+
+#[tokio::test]
+async fn timed_out_create_stays_pending_and_replays_on_the_original_handle() -> Result<()> {
+    use commonfabric_core_protocol::space::{Create, CreateResult, Created};
+
+    let dir = tempfile::tempdir()?;
+    let journal = Journal(dir.path().to_owned());
+    let (mut client, mut peer) = journal_session(journal.clone()).await?;
+    let handle = client.handle();
+    Arc::make_mut(&mut client.config).request_timeout = Duration::from_millis(20);
+    let id = [3; 32];
+    let error = client.create(true, None, id).await.unwrap_err();
+    assert!(
+        matches!(error.downcast_ref(), Some(ClientError::Timeout)),
+        "{error}"
+    );
+    assert!(handle.is_connected());
+    assert_eq!(journal.list(true)?.len(), 1);
+    let original = Create::decode(&binary(&mut peer).await?).unwrap();
+    let respond = async {
+        let replay = Create::decode(&binary(&mut peer).await?).unwrap();
+        assert_ne!(original.request_id, replay.request_id);
+        assert_eq!(original.genesis, replay.genesis);
+        let reply = Created {
+            seq: 1,
+            request_id: replay.request_id,
+            result: CreateResult::Created {
+                space_id: replay.genesis.space_id,
+                generation: 1,
+                space_instance: [4; 32],
+            },
+        };
+        send(&mut peer, 0, reply.encode().unwrap()).await
+    };
+    let (reply, ()) = tokio::try_join!(async { Ok(handle.replay(id).await?) }, respond)?;
+    assert_eq!(reply["status"], "committed");
+    assert!(journal.list(true)?.is_empty());
+    Ok(())
+}
+
+/// Resolves one instance with an empty verb and a query backed by a separate view.
+async fn describe_target(peer: &mut Socket, space: Id) -> Result<()> {
+    use commonfabric_core_ir::plan::{LineageId, PlanHash, WorkCounts};
+    use commonfabric_core_protocol::{
+        describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
+        resolve::{Kind, Resolve, Resolved, ResolvedMessage},
+    };
+    let target = Resolve::decode(&binary(peer).await?).unwrap();
+    let lineage = LineageId([4; 32]);
+    let plan = PlanHash([5; 32]);
+    let resolved = ResolvedMessage {
+        seq: 1,
+        request_id: target.request_id,
+        result: Resolved::Found {
+            kind: Kind::Instance { lineage, plan },
+            space,
+            entity: [6; 32],
+            canonical: target.address,
+        },
+    };
+    send(peer, 0, resolved.encode().unwrap()).await?;
+    let request = Describe::decode(&binary(peer).await?).unwrap();
+    let query = Export {
+        id: 17,
+        name: "items".into(),
+        kind: ExportKind::Query,
+        description: None,
+        parameters: vec![],
+        rows: Some(Type::Record(vec![Field {
+            id: 1,
+            name: "title".into(),
+            optional: true,
+            label: String::new(),
+            ty: Type::Scalar("text".into()),
+        }])),
+        event: None,
+        result: None,
+        effects: vec![],
+        requirements: vec![],
+        work: WorkCounts {
+            rows_returned: true,
+            changes_since_read: false,
+            relations_scanned: Default::default(),
+            reference_hops: 0,
+            other_spaces: 0,
+            first_result_round_trips: 1,
+        },
+        needs_person: false,
+        callable: None,
+    };
+    let verb = Export {
+        id: 18,
+        name: "reset".into(),
+        kind: ExportKind::Verb,
+        rows: None,
+        event: Some(Type::Record(vec![])),
+        result: Some(Type::Record(vec![])),
+        callable: Some(Callable::Meets),
+        ..query.clone()
+    };
+    let description = Described {
+        seq: 2,
+        request_id: request.request_id,
+        lineage,
+        plan_hash: plan,
+        exports: vec![query, verb],
+        existence: None,
+        indexes: vec![],
+    };
+    send(peer, 0, description.encode().unwrap()).await
+}
+
+#[tokio::test]
+async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let handle = client.handle();
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["reset".into()],
+    )?;
+    let id = [7; 32];
+    let respond = async {
+        describe_target(&mut peer, client.principal().digest()).await?;
+        let ClientMessage::Event(event) = ClientMessage::decode(&binary(&mut peer).await?)? else {
+            panic!("Expected a verb call")
+        };
+        assert_eq!(event.client_event_id, id);
+        drop(peer);
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+    };
+    let call = async {
+        let error = handle
+            .call(&target, json!({}), id, &mut |_| Ok(false))
+            .await
+            .unwrap_err();
+        assert!(error.is_unreachable(), "{error}");
+        assert!(!handle.is_connected());
+        let error = handle.replay(id).await.unwrap_err();
+        assert!(error.is_unreachable(), "{error}");
+        Ok(())
+    };
+    tokio::try_join!(respond, call)?;
+    Ok(())
+}
+
+async fn query_field_name(slot: u32, binding: Option<u32>) -> Result<Option<String>> {
+    use commonfabric_core_protocol::{
+        protocol::{Dictionaries, FirstMessage},
+        wire::Writer,
+    };
+
+    let dir = tempfile::tempdir()?;
+    let (client, mut peer) = journal_session(Journal(dir.path().to_owned())).await?;
+    let target = crate::at(
+        &client.home_address()?,
+        crate::Entity::Row([6; 32]),
+        vec!["items".into()],
+    )?;
+    let respond = async {
+        describe_target(&mut peer, client.principal().digest()).await?;
+        let ClientMessage::Subscribe(sub) = ClientMessage::decode(&binary(&mut peer).await?)?
+        else {
+            panic!("Expected a query subscription")
+        };
+        assert_eq!(sub.view, 17);
+        let mut rows = Writer::payload();
+        // One baseline update in view 9 with field 1 present but unset.
+        for word in [0, 1, 9, slot, 1] {
+            rows.u32(word).unwrap();
+        }
+        rows.byte(2).unwrap();
+        rows.bytes(&[8; 32]).unwrap();
+        rows.byte(0).unwrap();
+        rows.u32(1).unwrap();
+        rows.u32(1).unwrap();
+        rows.bytes(&[1, 0, 0]).unwrap();
+        rows.u32(0).unwrap();
+        rows.u32(0).unwrap();
+        let mut dictionaries = Dictionaries::default();
+        if let Some(export) = binding {
+            dictionaries.identifiers.extend(sub.sub_id.to_le_bytes());
+            dictionaries.identifiers.extend([6; 32]);
+            dictionaries.identifiers.extend([5; 32]);
+            dictionaries.identifiers.extend(export.to_le_bytes());
+            dictionaries.identifiers.push(0);
+        }
+        let first = FirstMessage {
+            seq: 3,
+            sub_id: sub.sub_id,
+            request_id: sub.request_id,
+            positions: Default::default(),
+            dictionaries,
+            rows: rows.finish(),
+            support_rows: vec![],
+            changes: None,
+        };
+        send(&mut peer, 0, ServerMessage::First(first).encode()?).await
+    };
+    let read = async {
+        let delivery = client.read_typed(&target, Default::default()).await?;
+        let crate::TypedEdit::Update(row) = &delivery.changes[&(9, slot)][0] else {
+            panic!("Expected a row")
+        };
+        Ok(row.fields[0].field_name.clone())
+    };
+    let ((), name) = tokio::try_join!(respond, read)?;
+    Ok(name)
+}
+
+#[tokio::test]
+async fn query_field_names_follow_the_bound_export_across_view_ids() -> Result<()> {
+    assert_eq!(
+        query_field_name(0, Some(17)).await?.as_deref(),
+        Some("title")
+    );
+    assert_eq!(query_field_name(0, None).await?.as_deref(), Some("title"));
+    assert_eq!(query_field_name(0, Some(18)).await?, None);
+    assert_eq!(query_field_name(1, Some(17)).await?, None);
     Ok(())
 }

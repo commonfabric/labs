@@ -684,6 +684,8 @@ interface Step {
 }
 
 interface Job {
+  "runs-on"?: string;
+  "continue-on-error"?: string | boolean;
   name?: string;
   if?: string;
   needs?: string | string[];
@@ -1843,51 +1845,121 @@ test("the Dashboard workflow records no tests", async () => {
   );
 });
 
-test("the CFC Property Suite workflow records no tests", async () => {
-  const suite = withoutComments(await workflow("cfc-properties.yml"));
-  const relay = withoutComments(await workflow("test-records-relay.yml"));
+test("both browser jobs build the same assets before running native tests", async () => {
+  const core = await parsedWorkflow("compiled-row-core.yml");
+  const browser = core.jobs["browser-and-harness"].steps!;
+  const scale = core.jobs["transition-and-scale"].steps!;
+  const end = browser.findIndex((step) => step.run === "deno task row-assets");
+  assert(end >= 0);
+  assertEquals(scale.slice(0, end + 1), browser.slice(0, end + 1));
+  const commands = browser.slice(end + 1).map((step) => step.run).join("\n");
+  for (
+    const command of [
+      "deno task check-iframe-bundles",
+      "deno task check-row-patterns",
+      "cf test patterns/",
+      "runtime/cf-harness/src/row-adapter/",
+    ]
+  ) assertStringIncludes(commands, command);
 
-  // Both of the job's steps fall outside what a record is for, and for the
-  // two different reasons `docs/specs/test-records.md` gives under
-  // "Recording". The suite step runs `deno test` directly, with no spool
-  // for its tests to write into, so nothing under it records; a wrapper
-  // passes recording through to what it runs, so one
-  // here would file a line summarizing the invocation and nothing else.
-  // Those tests are units of `workspace-unit` and record when CI runs
-  // them. The audit step reads the corpus the step before it wrote, so no
-  // lane can be asked to run it. The workflow therefore takes no part in
-  // test records at either end: it spools nothing, and the relay does not
-  // follow it. Spooling again without the relay produces a run whose
-  // records are gathered and never shipped, and the relay assertion is
-  // what keeps its follow list honest about which workflows record.
-  assert(
-    !suite.includes("CF_TEST_RECORDS_DIR"),
-    "the workflow spools test records",
-  );
-  assert(
-    !suite.includes("run-recorded"),
-    "the workflow wraps a command in run-recorded",
-  );
-  assert(
-    !suite.includes("test-records-ship"),
-    "the workflow ships test records",
-  );
-  const name = suite.match(/^name: (.+)$/m);
-  assert(name, "the workflow has no name");
+  const push = core.on.push as { paths: string[] };
+  const changes = browser.find((step) => step.id === "changes")!.run!;
+  for (
+    const directory of [
+      "patterns",
+      "runtime/core",
+      "runtime/row-client",
+      "runtime/shell",
+      "runtime/lib-shell",
+      "runtime/ui",
+      "runtime/fuse",
+      "runtime/state-inspector",
+      "runtime/transition",
+    ]
+  ) {
+    assert(push.paths.includes(`${directory}/**`));
+    assert(commandWords(changes).includes(directory), directory);
+  }
+});
+
+test("compiled row releases pin both binaries while Watershed consumes Linux", async () => {
+  const release = await parsedWorkflow("compiled-row-publish.yml");
+  const { build, publish, "build-macos-arm64": mac } = release.jobs;
+  assertEquals((release.on.push as { branches: string[] }).branches, [
+    "compiled-row/v2",
+    "main",
+  ]);
+  assertEquals(build["runs-on"], "ubuntu-24.04");
+  assertEquals(publish.needs, "build");
+  assertEquals(mac.needs, undefined);
   assertEquals(
-    workflowTriggers(relay).includes(name[1]),
-    false,
-    `the relay follows ${name[1]}, whose records nothing gathers`,
+    mac["continue-on-error"],
+    "${{ github.ref == 'refs/heads/compiled-row/v2' }}",
   );
+  assertEquals(mac["runs-on"], "macos-15");
+  assertEquals(mac.env?.MACOSX_DEPLOYMENT_TARGET, "14.0");
+  assert(mac.steps!.some((step) => step.run?.includes("aarch64-apple-darwin")));
+  for (const job of [build, mac, publish]) {
+    assertEquals(
+      job.if,
+      "github.ref == 'refs/heads/compiled-row/v2' || github.ref == 'refs/heads/main'",
+    );
+  }
+  for (
+    const [job, artifact] of [[build, "cf"], [mac, "cf-macos-arm64"]] as const
+  ) {
+    const upload = job.steps!.find((step) =>
+      step.uses?.startsWith("actions/upload-artifact@")
+    );
+    assertEquals(upload?.with?.name, artifact);
+    const commands = job.steps!.map((step) => step.run).join("\n");
+    for (
+      const command of [
+        "deno task row-assets",
+        "cargo build --locked --release -p commonfabric-core-cf --features embed-assets",
+        "SOURCE_COMMIT",
+        "shasum -a 256 cf",
+        "SHA256SUMS",
+      ]
+    ) assertStringIncludes(commands, command);
+  }
+  assertEquals(publish.steps![0].with?.name, "cf");
+  assert(
+    publish.steps!.some((step) =>
+      step.uses?.startsWith("actions/attest-build-provenance@") &&
+      step.with?.["subject-path"] === "publication/cf"
+    ),
+  );
+  for (const job of [publish, mac]) {
+    const summary = job.steps!.find((step) =>
+      step.run?.includes("GITHUB_STEP_SUMMARY")
+    )!;
+    assertStringIncludes(summary.run!, "ref: $ENV.GITHUB_REF");
+    assertStringIncludes(summary.run!, "binary_sha256");
+  }
+});
 
-  // Both checks themselves still run.
-  const job = jobBlock(suite, "cfc-properties");
+test("the release workload uploads JSON Lines separately from the dashboard report", async () => {
+  const { jobs } = await parsedWorkflow("benchmarks.yml");
+  const row = jobs["compiled-row"].steps!;
+  const measurement = row.find((step) => step.run?.includes("topics-figures"))!;
+  assertEquals(measurement["working-directory"], "runtime/core");
+  assertStringIncludes(measurement.run!, "cargo test --release --locked");
   assertStringIncludes(
-    job,
-    "run: deno test --shuffle=$(deno task -q test-seed) --no-check -A " +
-      "test/cfc-properties/\n",
+    measurement.run!,
+    '--test topics-figures -- --measure > "$RUNNER_TEMP/topics-figures.jsonl"',
   );
-  assertStringIncludes(job, "deno task cfc-audit ");
+  const upload = row.find((step) =>
+    step.uses?.startsWith("actions/upload-artifact@")
+  )!;
+  assertEquals(upload.with?.path, "${{ runner.temp }}/topics-figures.jsonl");
+  assertEquals(upload.with?.name, "compiled-row-bench-results");
+  const deno = jobs.benchmarks.steps!.find((step) =>
+    step.run?.includes("deno bench")
+  )!;
+  assert(
+    !/runtime\/(runner|piece|memory)\/|base\/data-model\//.test(deno.run!),
+  );
 });
 
 test("the FUSE on Linux workflow runs its tests and records none of them", async () => {

@@ -9,7 +9,6 @@ import {
   type CurrentPrincipal,
   type Default,
   handler,
-  type JSX,
   pattern,
   type PatternState,
   type PerSession,
@@ -37,10 +36,16 @@ interface RichBody {
   text: string;
 }
 
-type RetainedAuthorBody =
-  | { kind: "text"; text: string }
-  | { kind: "rich"; member: RichBody }
-  | { kind: "deleted" };
+interface TextAttachment {
+  message: Message;
+  text: string;
+}
+
+type MessageBody =
+  | { kind: "text"; text: string; author?: Profile }
+  | { kind: "rich"; member: RichBody; author?: Profile }
+  | { kind: "deleted"; author?: Profile }
+  | { kind: "obliterated" };
 
 interface Reaction {
   profile: Profile;
@@ -48,27 +53,25 @@ interface Reaction {
   sentAt: number;
 }
 
-type Reply =
-  | { shownIn: "main"; quote: Message }
-  | { shownIn: "thread" | "both"; root: Message; quote?: Message };
-
-interface MessageFields {
+interface Message {
+  body: MessageBody;
   sentAt: number;
   editedAt?: number;
-  reply?: Reply;
+  reply?:
+    | { shownIn: "main"; mainQuote: Message }
+    | { shownIn: "thread"; root: Message; quote?: Message }
+    | { shownIn: "both"; root: Message; quote?: Message };
   reactions: Reaction[];
 }
-
-type Message =
-  & MessageFields
-  & (
-    | { author?: Profile; body: RetainedAuthorBody }
-    | { author?: never; body: { kind: "obliterated" } }
-  );
 
 interface Title {
   root: Message;
   text: string;
+}
+
+interface ExpandedQuote {
+  message: Message;
+  inThread: boolean;
 }
 
 interface Room {
@@ -76,6 +79,8 @@ interface Room {
   kind: RoomKind;
   ownersMayObliterate?: boolean;
   messages: PerSpace<Default<Message[], []>>;
+  attachments: PerSpace<Default<TextAttachment[], []>>;
+  expanded: PerUser<Private<Default<ExpandedQuote[], []>>>;
   titles: PerSpace<Default<Title[], []>>;
   draft: PerUser<Private<Default<string, "">>>;
   quote?: PerUser<Private<Message>>;
@@ -106,54 +111,64 @@ export function messageRight(
   { hasWrite, hasProfile, isCurrentAuthor, hasOwner }: MessagePolicyFacts,
 ): boolean {
   if (!hasWrite && !hasOwner) return false;
-  if (message.body.kind === "deleted" || message.body.kind === "obliterated") {
+  const body = message.body;
+  if (body.kind === "deleted" || body.kind === "obliterated") {
     return false;
   }
-  switch (action) {
-    case "edit":
-    case "delete":
-      return hasProfile && isCurrentAuthor;
-    case "obliterate":
-      return message.author !== undefined &&
-        ((kind === "direct" && isCurrentAuthor) ||
-          (ownersMayObliterate && hasOwner));
+  if (action === "obliterate") {
+    return body.author !== undefined &&
+      ((kind === "direct" && isCurrentAuthor) ||
+        (ownersMayObliterate && hasOwner));
   }
+  return hasProfile && isCurrentAuthor;
 }
 
 /** Distinguishes a thread reply from a quote in the main conversation. */
 function rootOf(message: Message): Message | undefined {
-  const reply = message.reply;
+  const { reply } = message;
   if (reply === undefined || reply.shownIn === "main") return undefined;
   return reply.root;
+}
+
+/** Main quotes always name a message. A thread reply can omit the quote. */
+function quoteOf(message: Message): Message | undefined {
+  const { reply } = message;
+  if (reply === undefined) return undefined;
+  if (reply.shownIn === "main") return reply.mainQuote;
+  return reply.quote;
 }
 
 /** Formats the text that the body's own read policy permits. */
 function messageText(message: Message): string {
   const body = message.body;
-  switch (body.kind) {
-    case "text":
-      return body.text;
-    case "rich":
-      return body.member.text;
-    case "deleted":
-    case "obliterated":
-      return "Message deleted";
-  }
+  if (body.kind === "text") return body.text;
+  if (body.kind === "rich") return body.member.text;
+  return "Message deleted";
 }
 
 interface MessageRowInput {
   message: Message;
   replyCount: number;
-  expanded: PerUser<Private<Default<boolean, false>>>;
+  expanded: boolean;
+  attachment?: string;
   reactionPicker: PerUser<Private<Default<boolean, false>>>;
   editDraft: PerUser<Private<Default<string, "">>>;
 }
 
-const toggleQuote = handler<void, Pick<MessageRowInput, "expanded">>(
-  (_, state) => {
-    state.expanded = !state.expanded;
-  },
-);
+const toggleQuote = handler<
+  { message: Message; inThread: boolean },
+  Pick<Room, "expanded" | "messages">
+>(({ message, inThread }, state) => {
+  const row = state.messages.find((item) => item === message);
+  if (row === undefined || quoteOf(row) === undefined) {
+    throw new Error("Choose a message with a quote in this room.");
+  }
+  const open = state.expanded.find((item) =>
+    item.message === message && item.inThread === inThread
+  );
+  if (open === undefined) state.expanded.push({ message, inThread });
+  else state.expanded.remove(open);
+});
 
 const togglePicker = handler<void, Pick<MessageRowInput, "reactionPicker">>(
   (_, state) => {
@@ -174,8 +189,7 @@ const keepEditDraft = handler<
 export const FabriChatMessageRow = pattern(
   (state: PatternState<MessageRowInput>, { viewer }) => {
     const { message, replyCount, expanded, reactionPicker, editDraft } = state;
-    const reply = message.reply;
-    const quote = reply === undefined ? undefined : reply.quote;
+    const quote = quoteOf(message);
     const reactions = message.reactions;
     const tallies = reactions
       .filter((reaction, index) =>
@@ -195,26 +209,21 @@ export const FabriChatMessageRow = pattern(
       });
     return {
       tallies,
-      toggleQuote: toggleQuote(state),
       togglePicker: togglePicker(state),
       keepEditDraft: keepEditDraft(state),
       [UI]: (
         <article>
-          {quote !== undefined && (
-            <button type="button" onClick={toggleQuote(state)}>
-              {expanded ? "Hide quote" : "Show quote"}
-            </button>
-          )}
           {expanded && quote !== undefined && (
             <blockquote>{messageText(quote)}</blockquote>
           )}
           <p>{messageText(message)}</p>
+          {state.attachment !== undefined && <pre>{state.attachment}</pre>}
           {replyCount > 0 && <p>{replyCount} thread replies</p>}
-          <ul>
-            {tallies.map(({ emoji, count, mine }) => (
-              <li>{emoji} {count}{mine ? " (includes your reaction)" : ""}</li>
-            ))}
-          </ul>
+          <p>
+            {tallies.map(({ emoji, count, mine }) =>
+              `${emoji} ${count}${mine ? " (includes your reaction)" : ""}`
+            ).join(" · ")}
+          </p>
           {reactionPicker && <p>Reaction picker open</p>}
           {editDraft !== "" && <p>{editDraft}</p>}
         </article>
@@ -277,14 +286,10 @@ const selectQuote = handler<
 );
 
 const selectThread = handler<
-  { target?: Message },
+  { target: Message },
   Pick<Room, "messages" | "activeThread">
 >(
   ({ target }, state) => {
-    if (target === undefined) {
-      state.activeThread = undefined;
-      return;
-    }
     const row = state.messages.find((message) => message === target);
     if (row === undefined || rootOf(row) !== undefined) {
       throw new Error("Choose a thread root in this room.");
@@ -292,6 +297,10 @@ const selectThread = handler<
     state.activeThread = row;
   },
 );
+
+const closeThread = handler<void, Pick<Room, "activeThread">>((_, state) => {
+  state.activeThread = undefined;
+});
 
 const showEarlier = handler<void, Pick<Room, "windowCount">>((_, state) => {
   state.windowCount = Math.min(100, state.windowCount + 30);
@@ -319,13 +328,17 @@ export const FabriChat = pattern((state: PatternState<Room>) => {
   const window = main.slice(-windowCount);
   const matchingRoots = messages.filter((message) => message === activeThread);
   const root = matchingRoots.at(0);
-  const replies = root === undefined
-    ? []
-    : messages.filter((message) => rootOf(message) === root);
-  const thread = root === undefined
-    ? []
-    : [root, ...replies.slice(-windowCount)];
+  const replies = messages.filter((message) =>
+    root !== undefined && rootOf(message) === root
+  );
+  const thread = [...matchingRoots, ...replies.slice(-windowCount)];
   const threadTitle = titles.find((row) => row.root === root)?.text;
+  // Quoting a message needs its text, not its attachment. Resolve attachments
+  // only for the message occurrences mounted in each pane.
+  const attachment = (message: Message) =>
+    message.body.kind === "text" || message.body.kind === "rich"
+      ? state.attachments.find((row) => row.message === message)?.text
+      : undefined;
   const replyCounts = new Map<Message, number>();
   for (const message of messages) {
     const root = rootOf(message);
@@ -333,14 +346,10 @@ export const FabriChat = pattern((state: PatternState<Room>) => {
       replyCounts.set(root, (replyCounts.get(root) ?? 0) + 1);
     }
   }
+  const toggle = toggleQuote(state);
   const openThread = selectThread(state);
   const earlier = showEarlier(state);
   const quoteHere = selectQuote(state);
-  const earlierButton: JSX.Element | undefined =
-    main.length > window.length && windowCount < 100
-      ? <button type="button" onClick={earlier}>Show earlier messages</button>
-      : undefined;
-
   return {
     kind,
     ownersMayObliterate: state.ownersMayObliterate ?? kind !== "direct",
@@ -348,44 +357,88 @@ export const FabriChat = pattern((state: PatternState<Room>) => {
     thread,
     keepDraft: keepDraft(state),
     selectThread: openThread,
+    closeThread: closeThread(state),
     selectQuote: quoteHere,
+    toggleQuote: toggle,
     showEarlier: earlier,
     [UI]: (
       <section>
         <h1>{title}</h1>
-        {earlierButton}
-        {window.map((message) => (
-          <div>
-            <FabriChatMessageRow
-              message={message}
-              replyCount={replyCounts.get(message) ?? 0}
-            />
-            {(message.body.kind === "text" || message.body.kind === "rich") && (
-              <button
-                type="button"
-                onClick={() => quoteHere({ target: message })}
-              >
-                Quote in draft
-              </button>
-            )}
-            {rootOf(message) === undefined && (
-              <button
-                type="button"
-                onClick={() => openThread({ target: message })}
-              >
-                Open thread
-              </button>
-            )}
-          </div>
-        ))}
+        {main.length > window.length && windowCount < 100 && (
+          <button type="button" onClick={earlier}>Show earlier messages</button>
+        )}
+        <div role="list" aria-label="Conversation">
+          {window.map((message) => (
+            <div role="listitem">
+              {quoteOf(message) !== undefined && (
+                <button
+                  type="button"
+                  onClick={() => toggle({ message, inThread: false })}
+                >
+                  {state.expanded.some((item) =>
+                      item.message === message && !item.inThread
+                    )
+                    ? "Hide quote"
+                    : "Show quote"}
+                </button>
+              )}
+              <FabriChatMessageRow
+                message={message}
+                attachment={attachment(message)}
+                expanded={state.expanded.some((item) =>
+                  item.message === message && !item.inThread
+                )}
+                replyCount={replyCounts.get(message) ?? 0}
+              />
+              {(message.body.kind === "text" || message.body.kind === "rich") &&
+                (
+                  <button
+                    type="button"
+                    onClick={() => quoteHere({ target: message })}
+                  >
+                    Quote in draft
+                  </button>
+                )}
+              {rootOf(message) === undefined && (
+                <button
+                  type="button"
+                  onClick={() => openThread({ target: message })}
+                >
+                  Open thread
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
         {root !== undefined && (
           <aside>
             <h2>{threadTitle ?? "Thread"}</h2>
-            <button type="button" onClick={() => openThread({})}>
+            <button type="button" onClick={closeThread(state)}>
               Close thread
             </button>
             {thread.map((message) => (
-              <FabriChatMessageRow message={message} replyCount={0} />
+              <div>
+                {quoteOf(message) !== undefined && (
+                  <button
+                    type="button"
+                    onClick={() => toggle({ message, inThread: true })}
+                  >
+                    {state.expanded.some((item) =>
+                        item.message === message && item.inThread
+                      )
+                      ? "Hide quote"
+                      : "Show quote"}
+                  </button>
+                )}
+                <FabriChatMessageRow
+                  message={message}
+                  attachment={attachment(message)}
+                  expanded={state.expanded.some((item) =>
+                    item.message === message && item.inThread
+                  )}
+                  replyCount={0}
+                />
+              </div>
             ))}
             {matchingRoots.map((root) => (
               <FabriChatThreadComposer root={root} />

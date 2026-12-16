@@ -99,9 +99,23 @@ export function checkHostBoundary(sources: Iterable<[string, string]>): number {
       source = source.replaceAll('env::var_os("HOME")', "env::var_os()")
         .replaceAll('"Missing HOME"', '"Missing environment variable"');
     }
+    // An HTTP method shares its spelling with an application key.
+    if (path === "runtime/core/server/src/http.rs") {
+      source = source.replaceAll("Method::OPTIONS", "Method::PREFLIGHT");
+    }
     // The wire operation to create a personal space carries a boolean flag.
     if (path === "runtime/core/client/src/calls.rs") {
       source = source.replace('"home":home,', "home:home,");
+    }
+    // The cf-code-editor component binds display labels through its `profiles` prop.
+    if (path === "runtime/core/compiler/src/types/jsx.rs") {
+      source = source.replace('"profiles".into(),', '"".into(),');
+    }
+    if (path === "runtime/core/exec/src/client/views.rs") {
+      source = source.replace('b"highlights" | b"profiles"', 'b"highlights"');
+    }
+    if (path === "runtime/row-client/src/bindings/collaborative.ts") {
+      source = source.replace('case "profiles":', 'case "":');
     }
     const rules = host.test(path) ? hostRules : commonRules;
     for (const rule of rules) {

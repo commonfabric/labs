@@ -1,0 +1,154 @@
+//! Drives a signed deployment and its operator through the shipped binaries.
+use commonfabric_core_identity::{MlDsa65Did, SigningKey};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+};
+
+pub fn did(n: u8) -> String {
+    SigningKey::from_seed(&[n; 32]).did().to_string()
+}
+
+pub struct Server<'a> {
+    child: Child,
+    pub origin: String,
+    root: &'a Path,
+    cli: &'a Path,
+}
+
+impl Drop for Server<'_> {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+impl<'a> Server<'a> {
+    pub fn start(root: &'a Path, cli: &'a Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
+            .args(["--compile-mode", "in-process"])
+            .arg(root.join("config.json"))
+            .env_remove("CF_AUTHORITY")
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("CF_SIGNING_SEED_FILE", root.join("seed"))
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = BufReader::new(child.stderr.take().unwrap());
+        let mut line = String::new();
+        stderr.read_line(&mut line).unwrap();
+        let addr = line
+            .trim()
+            .strip_prefix("Compiled-row server listening on ")
+            .unwrap_or_else(|| panic!("{line}"));
+        std::thread::spawn(move || std::io::copy(&mut stderr, &mut std::io::stderr()));
+        Self {
+            child,
+            origin: format!("ws://{addr}"),
+            root,
+            cli,
+        }
+    }
+    pub fn address(&self, path: &str) -> String {
+        format!(
+            "cf://{}/{}",
+            &self.origin[5..],
+            path.splitn(4, '/').nth(3).unwrap()
+        )
+    }
+    pub fn command(&self, n: u8, args: &[&str]) -> Command {
+        let cli = self.cli;
+        let mut cmd = if args.contains(&"--confirm-stdin") {
+            let mut terminal = Command::new("python3");
+            terminal
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../tests/terminal_input.py"
+                ))
+                .arg(cli);
+            terminal
+        } else {
+            Command::new(cli)
+        };
+        cmd.current_dir(self.root)
+            .env_remove("CF_KEY_FILE")
+            .env("CF_SEED", hex::encode([n; 32]))
+            .env("CF_SERVER", &self.origin)
+            .env("CF_DEPLOYMENT", did(9))
+            .env("CF_JOURNAL", self.root.join(format!("journal-{n}")))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        cmd
+    }
+    pub fn call(&self, n: u8, args: &[&str]) -> Value {
+        let mut child = self
+            .command(n, args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if args.contains(&"--confirm-stdin") {
+            child.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+        }
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?} {} {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+}
+
+pub fn database(root: &Path, space: &str) -> PathBuf {
+    let hash = hex::encode(
+        space
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .parse::<MlDsa65Did>()
+            .unwrap()
+            .digest(),
+    );
+    root.join("spaces/data")
+        .join(&hash[..2])
+        .join(&hash[2..4])
+        .join(hash)
+        .join("space.sqlite")
+}
+
+pub fn setup(root: &Path) -> PathBuf {
+    let bin = Path::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
+        .parent()
+        .unwrap();
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "--locked", "-p", "commonfabric-core-cf"]);
+    if bin.ends_with("release") {
+        build.arg("--release");
+    }
+    assert!(build.status().unwrap().success());
+    let cli = bin.join("cf");
+
+    fs::create_dir(root.join("public")).unwrap();
+    fs::create_dir(root.join("spaces")).unwrap();
+    fs::write(root.join("seed"), [9; 32]).unwrap();
+    fs::write(
+        root.join("spaces/follow.json"),
+        json!({"operators":[did(1)]}).to_string(),
+    )
+    .unwrap();
+    let creation = json!({
+        "creators":{did(1):4},"sender_role":true,
+        "invitation_lifetime_ms":120000,"invitation_by_secret":true
+    });
+    let config = json!({
+        "listen":"127.0.0.1:0","static_dir":root.join("public"),
+        "data_dir":root,"server":did(9)
+    });
+    fs::write(root.join("creation.json"), creation.to_string()).unwrap();
+    fs::write(root.join("config.json"), config.to_string()).unwrap();
+    cli
+}

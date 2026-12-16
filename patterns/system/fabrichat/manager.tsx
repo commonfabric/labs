@@ -120,12 +120,6 @@ const selectRoom = handler<
   s.selected = room;
 });
 
-/** The shell route encodes the entire root address as one path component. */
-function roomPath(address: string) {
-  return "/" +
-    address.replace(/%/g, "%25").replace(/:/g, "%3A").replace(/\//g, "%2F");
-}
-
 /** Personal room directory. Each creation uses the installed room's source. */
 export const FabriChatManager = pattern(
   (s: PatternState<Manager>, { viewer }) => {
@@ -184,7 +178,9 @@ export const FabriChatManager = pattern(
                   ? <p>Chat unavailable.</p>
                   : (
                     <details>
-                      <summary>{room.title} · {myRole(room)}</summary>
+                      <summary>
+                        <a href={room}>{room.title}</a> · {myRole(room)}
+                      </summary>
                       {room}
                     </details>
                   )
@@ -211,7 +207,7 @@ export const FabriChatManager = pattern(
               {selected !== undefined && !selected.deleted && (
                 <div>
                   <h2>{selected.title}</h2>
-                  <a href={roomPath(selected.address)}>Open conversation</a>
+                  <a href={selected.target}>Open conversation</a>
                   <p>{selected.address}</p>
                   <button
                     type="button"

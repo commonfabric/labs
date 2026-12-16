@@ -289,12 +289,7 @@ impl Edits {
                     );
                 }
             }
-            for (index, class) in &mut row.visibility {
-                *class = match index {
-                    Index::Inverse(f) => *row.field_labels.get(f).unwrap_or(&row.labels.existence),
-                    _ => row.labels.existence,
-                };
-            }
+            index_classes(&mut row, &plan.relations[&r], labels)?;
             result.upserts.push((k, row));
         }
         for entry in self.text {

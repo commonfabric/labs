@@ -14,9 +14,12 @@ use harness_records::{
     ToolName, Usage, Verdict,
     usage::{CostTotal, Money, TokenCounts},
 };
-use harness_records::{LoopClass, ProfileChoice, ProfileName};
+use harness_records::{
+    EndpointAddress, LoopClass, ProfileChoice, ProfileName, ProviderSource, SecretValue,
+    ToolEndpoint,
+};
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::{collections::BTreeMap, sync::atomic::Ordering};
 use support::*;
 
 /// The parent's profile: it may delegate to the profile `helper`.
@@ -941,9 +944,7 @@ async fn t_agent_15_canceling_a_run_cancels_its_child() {
         .unwrap();
 
     let (report, ()) = tokio::join!(world.harness.drive(&session), async {
-        while child_requests(&world).is_empty() {
-            tokio::task::yield_now().await;
-        }
+        until(|| child_requests(&world).len(), |requests| *requests > 0).await;
         world.harness.cancel(&session).await.unwrap();
     });
 
@@ -963,6 +964,205 @@ async fn t_agent_15_canceling_a_run_cancels_its_child() {
     // flight.
     assert_eq!(world.outcomes(&session).len(), 1);
     assert!(world.store.sessions_in_flight().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn agent_18_the_child_closes_its_call_before_its_parent_ends() {
+    for cancel in [true, false] {
+        for known in [true, false] {
+            let mut slow = tool("slow", ToolEffect::Change, "");
+            slow.behavior = Behavior::Hang;
+            let world = world(parent(), helper(&["slow"]), vec![slow]);
+            if known {
+                *world.kit.on_cancel.lock().unwrap() =
+                    Some(outcome("changed", Some(Label::default())));
+            }
+            world
+                .script
+                .push([delegate("make a change"), calls(&[("slow", json!({}))])]);
+            let session = world.open("one").await;
+            // The child's own time would run out later than the parent's.
+            world
+                .harness
+                .start(
+                    &session,
+                    TurnStart {
+                        parts: vec![command("delegate it")],
+                        ..TurnStart::default()
+                    },
+                )
+                .await
+                .unwrap();
+            world.clock.advance(100);
+            let (report, ()) = tokio::join!(world.harness.drive(&session), async {
+                world.called(Some("slow")).await;
+                if cancel {
+                    world.harness.cancel(&session).await.unwrap();
+                } else {
+                    world.clock.advance(profile().limits.elapsed_ms - 100);
+                }
+            });
+            let report = report.unwrap();
+            if cancel {
+                assert_eq!(report.outcome, RunOutcome::Cancelled);
+                assert_eq!(report.children[0].state, Some(TerminalState::Cancelled));
+            } else {
+                assert!(
+                    matches!(report.outcome, RunOutcome::Failed { failure } if failure.limit == Some(LimitName::ElapsedTime))
+                );
+                assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+            }
+            let child = child_of(&world, &session).unwrap();
+            let direct = &world.outcomes(&child)[0].record;
+            assert_eq!(
+                *world.kit.canceled.lock().unwrap(),
+                std::slice::from_ref(&direct.call)
+            );
+            assert_eq!(
+                *world.kit.outcome_asked.lock().unwrap(),
+                std::slice::from_ref(&direct.call)
+            );
+            let text = &direct.outcome.view.as_ref().unwrap().text;
+            if known {
+                assert_eq!(text, "changed");
+            } else {
+                assert!(text.contains("effect is unknown"));
+            }
+            let delegate = &world.outcomes(&session)[0].record;
+            assert_eq!(direct.delegate.as_ref(), Some(&delegate.call));
+            let shown = &delegate.outcome.view.as_ref().unwrap().text;
+            assert!(shown.contains(if cancel {
+                "child run was canceled"
+            } else {
+                "child run failed"
+            }));
+            assert!(!shown.contains("not run"));
+            assert!(world.store.sessions_in_flight().unwrap().is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn agent_18_a_run_resumed_after_its_cancel_cancels_the_child_it_had_started() {
+    let mut world = world(parent(), helper(&["peek"]), kit_tools());
+    // The parent's opening, start, attempt, message, decisions, and child,
+    // the child's opening and start, and the request to cancel: the count
+    // is read from a first run, and the second ends at it.
+    let mut halt = None;
+    loop {
+        world.restart(halt);
+        world.script.push([delegate("wait"), Reply::Hang]);
+        let session = world.open(if halt.is_none() { "one" } else { "two" }).await;
+        let start = TurnStart {
+            parts: vec![part(PromptRole::Context, "go")],
+            ..TurnStart::default()
+        };
+        world.harness.start(&session, start).await.unwrap();
+        let asked = child_requests(&world).len();
+        let (ended, _) = tokio::join!(world.harness.drive(&session), async {
+            until(
+                || child_requests(&world).len(),
+                |requests| *requests > asked,
+            )
+            .await;
+            world.harness.cancel(&session).await
+        });
+        let child = child_of(&world, &session).unwrap();
+        if halt.is_none() {
+            assert_eq!(ended.unwrap().outcome, RunOutcome::Cancelled);
+            let events = world.events(&session);
+            let asked = events
+                .iter()
+                .position(|event| event.body.kind() == EventKind::CancelRequested)
+                .unwrap();
+            halt = Some((asked + 1 + 2) as u64);
+            continue;
+        }
+        assert!(ended.is_err());
+        world.restart(None);
+        assert_eq!(
+            world.events(&session).last().unwrap().body.kind(),
+            EventKind::CancelRequested
+        );
+
+        world.harness.restore(&session, None).await.unwrap();
+        let report = world.harness.drive(&session).await.unwrap();
+
+        assert_eq!(report.outcome, RunOutcome::Cancelled);
+        assert_eq!(report.children.len(), 1);
+        assert_eq!(report.children[0].state, Some(TerminalState::Cancelled));
+        assert_eq!(
+            world.events(&child).last().unwrap().body.kind(),
+            EventKind::RunCancelled
+        );
+        assert!(world.store.sessions_in_flight().unwrap().is_empty());
+        break;
+    }
+}
+
+#[tokio::test]
+async fn agent_18_cancel_recovery_reports_a_started_child_whose_restore_fails() {
+    for profile_changed in [false, true] {
+        let mut slow = tool("slow", ToolEffect::Change, "");
+        slow.behavior = Behavior::Hang;
+        let mut world = world(parent(), helper(&["slow"]), vec![slow]);
+        world
+            .script
+            .push([delegate("make a change"), calls(&[("slow", json!({}))])]);
+        let session = world.open("one").await;
+        // Stop driving while the child's change is outstanding, then persist
+        // the cancellation so the next process has to close the delegate.
+        tokio::select! {
+            biased;
+            () = world.called(Some("slow")) => {}
+            _ = world.turn(&session, vec![command("delegate it")]) => panic!("the change hangs"),
+        }
+        let child = child_of(&world, &session).unwrap();
+        world.harness.cancel(&session).await.unwrap();
+        if profile_changed {
+            world.reconfigure(|config| {
+                config.profiles.remove(&ProfileName::from("helper"));
+            });
+        } else {
+            world.restart(None);
+        }
+        world.harness.restore(&session, None).await.unwrap();
+        *world.kit.broken.lock().unwrap() = !profile_changed;
+
+        let report = world.harness.drive(&session).await.unwrap();
+
+        assert_eq!(report.outcome, RunOutcome::Cancelled);
+        let (class, text) = if profile_changed {
+            assert_eq!(report.children[0].state, Some(TerminalState::Failed));
+            assert_eq!(
+                world.events(&child).last().unwrap().body.kind(),
+                EventKind::RunFailed
+            );
+            (
+                LoopClass::Child.into(),
+                "The child run failed with the class `interrupted`.",
+            )
+        } else {
+            assert!(world.store.session(&child).unwrap().unwrap().in_flight);
+            (
+                Class::interrupted(),
+                "The call was sent and interrupted. Its effect is unknown.",
+            )
+        };
+        let expected = Disposition::Failed {
+            class,
+            correctable: false,
+        };
+        let recorded = &world.outcomes(&session)[0].record.outcome;
+        assert_eq!(recorded.view.as_ref().unwrap().text, text);
+        assert_eq!(recorded.disposition, expected);
+
+        world.script.push([says("done")]);
+        world.turn(&session, vec![command("what happened?")]).await;
+        let next = world.script.seen().pop().unwrap();
+        assert_eq!(next.session, session);
+        assert_eq!(shown_outcomes(&next.context), [(expected, text.into())]);
+    }
 }
 
 #[tokio::test]
@@ -1139,4 +1339,46 @@ async fn agent_39_a_child_profile_the_configuration_widened_after_its_parent_ope
             class: LoopClass::Child.into()
         }
     );
+}
+
+#[tokio::test]
+async fn run_13_a_restore_is_given_a_child_profile_that_holds_a_secret() {
+    let secret = |value: &str| {
+        let mut sent = helper(&["peek"]);
+        sent.working_directory = "/sent".into();
+        sent.providers[0].source = ProviderSource::ToolEndpoint(ToolEndpoint {
+            connect: EndpointAddress::Loopback("127.0.0.1:1".into()),
+            secret: SecretValue {
+                value: value.into(),
+            },
+            spaces: Vec::new(),
+            caller: None,
+        });
+        sent
+    };
+    let mut world = World::new(parent(), kit_tools());
+    let request = inline_request(&world, parent(), secret("one secret"));
+    let session = world.harness.open(request).await.unwrap().session;
+
+    // The child profile given again is the snapshot's, and then another.
+    for (value, started) in [("one secret", true), ("another secret", false)] {
+        world.reconfigure(|config| config.profiles.clear());
+        let given = BTreeMap::from([(ProfileName::from("helper"), secret(value))]);
+        world
+            .harness
+            .restore_with(&session, Some(parent()), &given)
+            .await
+            .unwrap();
+        let before = child_requests(&world).len();
+        world
+            .script
+            .push([delegate("count the files"), says("done")]);
+        if started {
+            world.script.push([says("done")]);
+        }
+        world
+            .turn(&session, vec![part(PromptRole::Context, "go")])
+            .await;
+        assert_eq!(child_requests(&world).len() > before, started, "{value}");
+    }
 }

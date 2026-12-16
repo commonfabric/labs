@@ -115,3 +115,58 @@ impl Writer<'_> {
         })
     }
 }
+
+/// A space-qualified address. The local reference column stores its digest.
+/// This mapping carries no authority to open the target.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ExternalInstance {
+    pub space: [u8; 32],
+    pub instance: Id,
+}
+
+impl ExternalInstance {
+    pub fn handle(&self) -> Id {
+        let mut key = b"cf-row/external-instance/".to_vec();
+        key.extend(self.space);
+        key.extend(self.instance.as_bytes());
+        Id::from_bytes(commonfabric_core_ir::bundle::content_hash(&key))
+    }
+}
+
+impl Snapshot<'_> {
+    pub fn external_instance(&self, handle: Id) -> Result<Option<ExternalInstance>> {
+        let target = self
+            .db()
+            .query(
+                "SELECT space,instance FROM external_instances WHERE handle=?",
+                [handle.as_bytes()],
+                |row| {
+                    Ok(ExternalInstance {
+                        space: row.get(0)?,
+                        instance: Id::from_bytes(row.get(1)?),
+                    })
+                },
+            )?
+            .pop();
+        if target.is_some_and(|t| t.handle() != handle) {
+            return Err(Error::Format("Mismatched instance address"));
+        }
+        Ok(target)
+    }
+}
+
+impl Writer<'_> {
+    pub fn bind_external_instance(&self, target: ExternalInstance) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO external_instances VALUES(?,?,?) ON CONFLICT(handle) DO NOTHING",
+                params![
+                    target.handle().as_bytes(),
+                    target.space,
+                    target.instance.as_bytes()
+                ],
+            )?;
+            Ok(())
+        })
+    }
+}

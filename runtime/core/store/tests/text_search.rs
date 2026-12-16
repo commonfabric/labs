@@ -545,6 +545,7 @@ fn withheld_part_postings_and_rows_are_never_read() {
             parts_read: 1,
             postings_read: 7,
             candidates_read: 1,
+            rows_scored: 1,
             documents_read: 1
         }
     );
@@ -582,6 +583,76 @@ fn withheld_part_postings_and_rows_are_never_read() {
     let after_unrelated = run(&store, &mut viewer);
     assert_eq!(result_bits(&baseline), result_bits(&after_unrelated));
     assert_eq!(baseline.work, after_unrelated.work);
+}
+
+#[test]
+fn t_search_3_withheld_matches_cannot_make_a_readable_rare_word_common() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rare.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    // Only the rare-word rule can retain the oldest match beyond the recent window.
+    let visible = (0..10_002)
+        .map(|n| Note::new(n, if n == 0 { "rare" } else { "other" }, "common"))
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &visible);
+    let options = reference::Options {
+        any: true,
+        ..Default::default()
+    };
+    let mut viewer = Viewer::new(&[0]);
+    let mut run = |store: &Store| {
+        let result = search(
+            &mut store.reader().unwrap(),
+            &source(FIRST),
+            &mut viewer,
+            "rare common",
+            &options,
+            window(5),
+            RowMode::Strict,
+        )
+        .unwrap();
+        let stats: (usize, f64, f64, usize, usize) = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT a.n_rows, 1.0*a.n_tokens/a.n_rows, 1.0*b.n_tokens/b.n_rows, r.df, c.df
+                 FROM search_parts p
+                 JOIN search_stats a USING(part) JOIN search_stats b USING(part)
+                 JOIN search_term_stats r USING(part) JOIN search_term_stats c USING(part)
+                 WHERE p.idx=? AND p.conf=0 AND a.field=0 AND b.field=1
+                   AND r.term='rare' AND c.term='common'",
+                [FIRST.id],
+                |row| row.try_into(),
+            )
+            .unwrap();
+        (result, stats)
+    };
+    let (before, stats) = run(&store);
+    assert_eq!(stats, (10_002, 1.0, 1.0, 1, 10_002));
+    assert_eq!(before.work.rows_scored, 10_001);
+    assert_eq!(before.hits[0].cursor.position, 0);
+    assert_reference(
+        &before,
+        &visible.iter().collect::<Vec<_>>(),
+        "rare common",
+        &options,
+        0,
+        5,
+    );
+    let hidden = (10_002..20_003)
+        .map(|n| {
+            let mut note = Note::new(n, "rare rare rare", "rare rare");
+            note.existence = 8;
+            note.contribution = 8;
+            note
+        })
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &hidden);
+    let (after, updated) = run(&store);
+    assert_eq!(updated, stats);
+    assert_eq!(result_bits(&after), result_bits(&before));
+    assert_eq!(after.label, before.label);
+    assert_eq!(after.work, before.work);
 }
 
 #[test]
@@ -1084,6 +1155,7 @@ fn benchmark_10_000_topics() {
                     parts_read: 1,
                     postings_read: 104,
                     candidates_read: 104,
+                    rows_scored: 104,
                     documents_read: 20
                 }
             );
@@ -1119,4 +1191,255 @@ fn sqlite_reports_its_version_and_refuses_extension_loading() {
             || (!omit_requested && message.contains("not authorized")),
         "{message}"
     );
+}
+
+fn ranked(store: &Store, query: &str, any: bool, offset: usize, limit: usize) -> Results {
+    let mut reader = store.reader().unwrap();
+    reader.take_work();
+    let result = search(
+        &mut reader,
+        &source(FIRST),
+        &mut Viewer::new(&[0, 1]),
+        query,
+        &reference::Options {
+            any,
+            ..Default::default()
+        },
+        Window {
+            offset,
+            limit,
+            after: None,
+        },
+        RowMode::Strict,
+    )
+    .unwrap();
+    assert_eq!(reader.take_work().rows_decoded, result.hits.len() as u64);
+    result
+}
+
+#[test]
+fn t_search_18_only_the_window_reads_text() {
+    check_text_reads(100_000);
+}
+
+#[test]
+#[ignore = "million-row scale measurement"]
+fn t_search_18_million_row_postings() {
+    check_text_reads(1_000_000);
+}
+
+fn check_text_reads(large: u64) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("pages.sqlite"));
+    create(&mut store, FIRST);
+    let mut start = 0;
+    let mut pages = vec![];
+    let mut compact = true;
+    for size in [1_000, large] {
+        for low in (start..size).step_by(256) {
+            let notes = (low..size.min(low + 256))
+                .map(|n| {
+                    Note::new(
+                        n,
+                        if n == 5 {
+                            "needle"
+                        } else if n == 4 {
+                            "nearby"
+                        } else {
+                            "other"
+                        },
+                        "word",
+                    )
+                })
+                .collect::<Vec<_>>();
+            seed(&mut store, FIRST, &notes);
+            // Backfill defers optional segment compaction when the store
+            // rolls it back. Every row and posting must still commit.
+            if compact && low % 2048 == start % 2048 {
+                match store.write(|w| w.merge_text_index(FIRST)) {
+                    Err(binding::Error::WalBudgetExceeded) => compact = false,
+                    result => result.unwrap(),
+                }
+            }
+        }
+        start = size;
+        let mut reader = store.reader().unwrap();
+        let mut viewer = Viewer::new(&[0]);
+        let mut read = |reader: &mut Reader, query| {
+            search(
+                reader,
+                &source(FIRST),
+                &mut viewer,
+                query,
+                &Default::default(),
+                window(1),
+                RowMode::Strict,
+            )
+            .unwrap()
+        };
+        // Measure a second distinct lookup on a reader with the catalog
+        // and branch pages warm. No common lists are traversed to prime it.
+        read(&mut reader, "nearby");
+        reader.take_work();
+        let found = read(&mut reader, "needle");
+        let work = reader.take_work();
+        assert_eq!(found.work.rows_scored, 1);
+        assert_eq!(found.work.postings_read, 1);
+        assert_eq!(work.rows_decoded, 1);
+        assert_eq!(found.hits[0].cursor.position, 5);
+        pages.push(work.pages_read);
+        let page = ranked(&store, "word", false, 913, 17);
+        assert_eq!(page.work.documents_read, 17);
+    }
+    assert_eq!(pages[0], pages[1]);
+}
+
+#[test]
+fn t_search_19_rare_words_prune_only_below_the_worst_winner() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("prune.sqlite"));
+    create(&mut store, FIRST);
+    let notes = (0..15_000)
+        .map(|n| {
+            let rare = if n < 1_200 { "rare" } else { "" };
+            let common = if n % 10 == 9 { "other" } else { "common" };
+            Note::new(
+                n,
+                &format!("{rare} {common}"),
+                if n % 3 == 0 { "also also" } else { "also" },
+            )
+        })
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &notes);
+    for any in [true, false] {
+        for query in [
+            "rare common",
+            "also rare common",
+            "common rare also",
+            "rare also",
+        ] {
+            let result = ranked(&store, query, any, 0, 2000);
+            assert_eq!(result.hits.len(), 1000);
+            assert_eq!(
+                result.work.rows_scored,
+                if any || !query.contains("common") {
+                    1200
+                } else {
+                    1080
+                }
+            );
+            assert_reference(
+                &result,
+                &notes.iter().collect::<Vec<_>>(),
+                query,
+                &reference::Options {
+                    any,
+                    ..Default::default()
+                },
+                0,
+                2000,
+            );
+        }
+    }
+    assert!(ranked(&store, "common", true, 1000, 9).hits.is_empty());
+
+    // A common word near saturation can beat a rarer one. Replacing
+    // k1 + 1 by k1 in the upper bound would discard this winner.
+    let mut store = self::store(&dir.path().join("saturation.sqlite"));
+    create(&mut store, FIRST);
+    let notes = (0..3200)
+        .map(|n| {
+            let text = if n < 1000 {
+                "rare x x x".into()
+            } else if n == 1000 {
+                "often ".repeat(80)
+            } else if n < 2500 {
+                "often x x x".into()
+            } else {
+                "x x x x".into()
+            };
+            Note::new(n, &text, &text)
+        })
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &notes);
+    let hits = ranked(&store, "rare often", true, 0, 1000);
+    assert_eq!(hits.hits[0].cursor.position, 1000);
+    let idf = reference::inverse_frequencies(notes.len(), &[1000, 1500]).unwrap();
+    assert!(hits.hits.last().unwrap().cursor.score > idf[1] * 2.0 * 1.2);
+    assert_reference(
+        &hits,
+        &notes.iter().collect::<Vec<_>>(),
+        "rare often",
+        &reference::Options {
+            any: true,
+            ..Default::default()
+        },
+        0,
+        1000,
+    );
+}
+
+#[test]
+fn t_search_20_last_entries_across_classes_and_early_rare_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("recent.sqlite"));
+    create(&mut store, FIRST);
+    let mut notes = (0..100_000)
+        .map(|n| {
+            let mut note = Note::new(
+                n,
+                "one two three",
+                if !(5..99_995).contains(&n) {
+                    "rare"
+                } else {
+                    "other"
+                },
+            );
+            note.contribution = (n % 2) as u32;
+            note
+        })
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &notes[..9999]);
+    assert_eq!(
+        ranked(&store, "one two three", false, 0, 50)
+            .work
+            .rows_scored,
+        9999
+    );
+    seed(&mut store, FIRST, &notes[9999..]);
+    for (query, any, expected) in [("one two three", false, 10_000), ("one rare", true, 10_010)] {
+        let result = ranked(&store, query, any, 0, 1000);
+        assert_reference(
+            &result,
+            &notes.iter().collect::<Vec<_>>(),
+            query,
+            &reference::Options {
+                any,
+                ..Default::default()
+            },
+            0,
+            1000,
+        );
+        assert_eq!(result.work.rows_scored, expected);
+        if any {
+            assert!(
+                result
+                    .hits
+                    .iter()
+                    .take(5)
+                    .map(|hit| hit.cursor.position)
+                    .eq(0..5)
+            );
+            assert_eq!(result.hits[10].cursor.position, 89_995);
+        } else {
+            assert_eq!(result.hits[0].cursor.position, 90_000);
+        }
+    }
+    let last = Note::new(100_000, "one two three one two three", "other");
+    seed(&mut store, FIRST, std::slice::from_ref(&last));
+    notes.push(last);
+    let result = ranked(&store, "one two three", false, 0, 50);
+    assert_eq!(result.work.rows_scored, 10_000);
+    assert_eq!(result.hits[0].cursor.position, 100_000);
+    assert_eq!(result.hits[1].cursor.position, 90_001);
 }

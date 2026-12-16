@@ -12,6 +12,7 @@ import {
 import {
   decodeClientMessage,
   decodeSpaceMessage,
+  readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 import { runDenoCommandWithTemporaryLock } from "@commonfabric/test-support/isolated-deno";
@@ -192,6 +193,7 @@ interface Deployment {
   input(name: string): number;
   recipient(): Promise<{
     did: string;
+    checkRole(root: string, role?: number): Promise<void>;
     login(): Promise<Page>;
     denied(address: string, args: object): Promise<void>;
   }>;
@@ -274,8 +276,12 @@ async function withPatterns(
             subject: string,
             role: string,
           ) {
-            const child = new Deno.Command(cli, {
+            const child = new Deno.Command("python3", {
               args: [
+                fromFileUrl(
+                  new URL("runtime/core/tests/terminal_input.py", root),
+                ),
+                cli,
                 "--server",
                 "ws://" + host,
                 "--key",
@@ -353,6 +359,33 @@ async function withPatterns(
               await grant(key, address, sender, "sender");
               return {
                 did,
+                async checkRole(root, role) {
+                  const result = await new Deno.Command(cli, {
+                    args: [
+                      "--server",
+                      "ws://" + host,
+                      "--key",
+                      key,
+                      "--journal-dir",
+                      join(folder, "journal"),
+                      "read",
+                      root.replace(/~root$/, "~space/me"),
+                    ],
+                  }).output();
+                  const reply = JSON.parse(
+                    new TextDecoder().decode(result.stdout),
+                  );
+                  if (role === undefined) {
+                    expect(reply.status).toBe("not-found");
+                    expect(result.code).toBe(11);
+                  } else {
+                    expect(result.code).toBe(0);
+                    expect(reply.edits).toContainEqual(expect.objectContaining({
+                      op: "update",
+                      fields: expect.objectContaining({ 1: role, 2: false }),
+                    }));
+                  }
+                },
                 async login() {
                   const second = await page.context().browser()!.newPage();
                   await second.goto(
@@ -557,6 +590,179 @@ it("T-CLIENT-27 reviews the proposed grant in Chrome and delivers one owner even
       await Deno.remove(file);
     }
   }));
+
+it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
+  withPatterns(async ({ page, cli, install, open, recipient }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await cli("home", "setup", entry);
+      const peer = await recipient();
+      await Deno.writeTextFile(
+        file,
+        `
+        import { handler, pattern, UI, type Default, type PatternState, type Principal, type RequiresOwner } from "@commonfabric/pattern-language";
+        interface Room { changes: Default<number,0>; last: Default<string,""> }
+        const record = handler<RequiresOwner<{ role:string; subject:string }>,Room>((event,state) => {
+          state.changes = state.changes + 1;
+          state.last = event.subject + " " + event.role;
+        });
+        const person = handler<{role:string;subject:Principal},Room>((event,state) => {
+          state.changes = state.changes + 1;
+        });
+        export default pattern((s:PatternState<Room>) => ({
+          record:record(s), person:person(s),
+          [UI]:<div>
+            <cf-space-act act="grant" subject="everyone" role="owner" verb="record"/>
+            <cf-space-act act="grant" subject="everyone" role="reader" verb="person"/>
+            <cf-space-act act="grant" subject="everyone" role="sender" verb="record"/>
+            <cf-space-act act="grant" subject="everyone" role="reader" verb="record"/>
+            <cf-space-act act="grant" subject="everyone" role="writer" verb="record"/>
+            <cf-space-act act="revoke" subject="everyone" verb="record"/>
+            <strong>{s.changes}</strong><span>{s.last}</span>
+          </div>
+        }));
+      `,
+      );
+      const room = await install(file, "root");
+      const writes: number[] = [];
+      const signed = new Map<string, ReturnType<typeof readSpaceArguments>>();
+      page.on("websocket", (socket) => {
+        socket.on("framesent", ({ payload }) => {
+          if (typeof payload !== "string" && [3, 26, 28].includes(payload[5])) {
+            writes.push(payload[5]);
+            if (payload[5] !== 3) return;
+            const event = decodeClientMessage(new Uint8Array(payload));
+            if (
+              event.kind === "event" && !event.planHash &&
+              event.evidence?.length
+            ) {
+              signed.set(
+                event.clientEventId,
+                readSpaceArguments(event.arguments),
+              );
+            }
+          }
+        });
+      });
+      await open(room);
+      const buttons = page.locator("cf-space-act button");
+      await buttons.first().waitFor();
+      writes.length = 0;
+      await buttons.nth(0).click();
+      await page.getByText("Only an individual principal can be an owner.", {
+        exact: true,
+      })
+        .waitFor();
+      await buttons.nth(1).click();
+      await page.getByText(/must accept a string subject/).waitFor();
+      expect(writes).toEqual([]);
+      expect(await page.getByRole("dialog").count()).toBe(0);
+      await peer.checkRole(room);
+      const audience = "any authenticated user on this deployment";
+      const everyone = { kind: "bytes", value: new Uint8Array() };
+      for (const [index, role] of ["sender", "reader", "writer"].entries()) {
+        await buttons.nth(index + 2).click();
+        await approve(
+          page,
+          audience,
+          role + " access to this space",
+          role === "sender"
+            ? "without granting read access"
+            : "including existing data",
+        );
+        await page.getByText("everyone " + role, { exact: true }).waitFor();
+        expect([...signed.values()][index]).toEqual(
+          new Map<number, unknown>([
+            [1, everyone],
+            [2, { kind: "enum", value: index }],
+          ]),
+        );
+        await peer.checkRole(room, index);
+      }
+      await buttons.nth(5).click();
+      await approve(
+        page,
+        "Revoke writer access for everyone",
+        audience,
+        "Current role: writer",
+        "Individual grants remain",
+      );
+      await page.locator("strong").filter({ hasText: "4" }).waitFor();
+      expect(await page.getByText("everyone writer", { exact: true }).count())
+        .toBe(1);
+      expect([...signed.values()][3]).toEqual(new Map([[1, everyone]]));
+      await peer.checkRole(room);
+    } catch (error) {
+      console.log(await page.locator("body").innerText());
+      throw error;
+    } finally {
+      await Deno.remove(file);
+    }
+  }, true));
+
+it("T-CLIENT-27 creates a room with everyone and a named principal in Chrome", () =>
+  withPatterns(async ({ page, cli, install, open, recipient }) => {
+    const file = await Deno.makeTempFile({ suffix: ".tsx" });
+    try {
+      await cli("home", "setup", entry);
+      const named = await recipient();
+      const peer = await recipient();
+      await Deno.writeTextFile(
+        file,
+        `
+        import { pattern, UI, type Default, type PatternState } from "@commonfabric/pattern-language";
+        interface Room { title: Default<string,"Design club"> }
+        export default pattern((s:PatternState<Room>)=>({[UI]: <div>{s.title}</div>}));
+      `,
+      );
+      const source = await install(file, "root");
+      await Deno.writeTextFile(
+        file,
+        `
+        import { handler, pattern, UI, type Default, type PatternState, type Principal } from "@commonfabric/pattern-language";
+        interface List { person:Principal; address:Default<string,""> }
+        const created = handler<{root:string;subjects:{role:string;subject:string}[]},List>((event,s)=>{
+          if (event.subjects.some((g) => g.subject === "everyone" && g.role === "reader")) {
+            s.address = event.root;
+          }
+        });
+        export default pattern((s:PatternState<List>)=>({
+          created:created(s),
+          [UI]:<div>
+            <cf-space-act act="create" root="${source}" verb="created" subjects={[{role:"reader",subject:"everyone"},{role:"writer",subject:s.person}]}/>
+            <strong>{s.address}</strong>
+          </div>
+        }));
+      `,
+      );
+      const list = await install(
+        file,
+        "root",
+        JSON.stringify({ person: named.did }),
+      );
+      await open(list);
+      await page.locator("cf-space-act button").click();
+      await approve(
+        page,
+        "any authenticated user on this deployment",
+        "reader access to this space",
+        "including existing data",
+        named.did,
+      );
+      const room = await page.locator("strong").filter({ hasText: "cf://" })
+        .innerText({ timeout: 10000 });
+      await peer.checkRole(room, 1);
+      await open(room);
+      await page.getByRole("link", { name: "Members", exact: true }).click();
+      await page.getByText("Everyone · reader").waitFor();
+      await page.getByText(named.did + " · writer").waitFor();
+    } catch (error) {
+      console.log(await page.locator("body").innerText());
+      throw error;
+    } finally {
+      await Deno.remove(file);
+    }
+  }, true));
 
 for (const restart of [false, true]) {
   it(

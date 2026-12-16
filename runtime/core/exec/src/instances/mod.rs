@@ -4,11 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::{
     identity::{Cause, Derivation, Id, SpaceIdentity, mint},
-    plan::{ElementIdentity, ExportName, FieldId, ParameterId},
+    plan::{
+        ElementIdentity, ExecutablePlan, ExportName, FieldId, InterfaceId, ParameterId, RefKind,
+        TypeDef, TypeId,
+    },
 };
+use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::schema::key::Kind;
 
-use crate::Refusal;
+use crate::{Datum, Reference, Refusal, Value};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod durable;
@@ -17,6 +21,71 @@ pub use durable::*;
 
 mod query;
 pub use query::*;
+
+/// Visits instance handles with the interface from their declared slot and
+/// the confidentiality of every enclosing selection.
+pub fn visit_handles(
+    plan: &ExecutablePlan,
+    ty: TypeId,
+    datum: &Datum,
+    parent: &TimedLabel,
+    labels: &mut LabelDictionary,
+    visit: &mut impl FnMut(Id, InterfaceId, TimedLabel),
+) -> Result<(), Refusal> {
+    let schema = plan.types.get(ty.0 as usize).ok_or(Refusal::InvalidInput)?;
+    let mut child = |ty, item: &Datum| {
+        let mark = labels
+            .join_ids(parent, &datum.label)
+            .map_err(|_| Refusal::Refused)?;
+        visit_handles(plan, ty, item, &mark, labels, visit)
+    };
+    match (schema, &*datum.value) {
+        (
+            TypeDef::Reference {
+                kind: RefKind::Instance { interface },
+            },
+            Value::Reference(Reference::Handle(id)),
+        ) => {
+            let mark = labels
+                .join_ids(parent, &datum.label)
+                .map_err(|_| Refusal::Refused)?;
+            visit(*id, *interface, mark);
+        }
+        (TypeDef::Row { fields }, Value::Record(items)) => {
+            for (&id, item) in items {
+                child(
+                    fields.get(&FieldId(id)).ok_or(Refusal::InvalidInput)?.ty,
+                    item,
+                )?;
+            }
+        }
+        (TypeDef::Record { fields }, Value::Record(items)) => {
+            for (id, item) in items {
+                child(fields.get(id).ok_or(Refusal::InvalidInput)?.ty, item)?;
+            }
+        }
+        (TypeDef::Array { element }, Value::Array(items))
+        | (TypeDef::Set { element }, Value::Set(items)) => {
+            for item in items {
+                child(*element, item)?;
+            }
+        }
+        (TypeDef::Map { key, value }, Value::Map(items)) => {
+            for (k, v) in items {
+                child(*key, k)?;
+                child(*value, v)?;
+            }
+        }
+        (TypeDef::Optional { value } | TypeDef::Available { value }, Value::Some(item)) => {
+            child(*value, item)?
+        }
+        (TypeDef::Union { cases }, Value::Union { tag, payload }) => {
+            child(*cases.get(tag).ok_or(Refusal::InvalidInput)?, payload)?
+        }
+        _ => {}
+    }
+    Ok(())
+}
 
 /// A column's physical type and presence contract at an export boundary.
 #[derive(Clone, Debug, Eq, PartialEq)]

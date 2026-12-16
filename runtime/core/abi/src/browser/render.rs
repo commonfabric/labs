@@ -224,6 +224,9 @@ fn registration(write: &mut Writer, registration: &Registration) -> Result<()> {
             SinkClass::Attribute => write.byte(1)?,
             SinkClass::Url => write.byte(2)?,
             SinkClass::BlobSource => write.byte(6)?,
+            SinkClass::InsideLink => write.byte(7)?,
+            SinkClass::OutsideLink => write.byte(8)?,
+            SinkClass::Title => write.byte(9)?,
             SinkClass::Style => write.byte(3)?,
             SinkClass::Trusted { policy } => {
                 write.byte(4)?;
@@ -287,6 +290,34 @@ fn node(write: &mut Writer, node: &TemplateNode, hash: &[u8; 32]) -> Result<()> 
             }
             child_nodes(write, children, hash)
         }
+        TemplateNode::Guest { frame, events } => {
+            write.byte(9)?;
+            write.u32(frame.version)?;
+            for file in [&frame.document, &frame.script] {
+                guest_file(write, file)?;
+            }
+            super::count(write, frame.assets.len())?;
+            for file in &frame.assets {
+                guest_file(write, file)?;
+            }
+            super::count(write, frame.grants.len())?;
+            for grant in &frame.grants {
+                write.text(&grant.to_utf16())?;
+            }
+            super::count(write, frame.bindings.len())?;
+            for b in &frame.bindings {
+                write.text(&b.kind.to_utf16())?;
+                write.text(&b.name.to_utf16())?;
+                optional_number(write, b.hole.map(|h| h.0))?;
+                guest_shape(write, &b.shape)?;
+            }
+            super::count(write, events.len())?;
+            for (name, binding) in events {
+                write.text(&name.to_utf16())?;
+                event(write, binding, hash)?;
+            }
+            Ok(())
+        }
         TemplateNode::Text { value } => {
             write.byte(1)?;
             write.text(&value.to_utf16())
@@ -333,6 +364,24 @@ fn node(write: &mut Writer, node: &TemplateNode, hash: &[u8; 32]) -> Result<()> 
             write.u32(view.0)
         }
     }
+}
+
+fn guest_file(write: &mut Writer, file: &GuestFile) -> Result<()> {
+    write.text(&file.specifier.to_utf16())?;
+    write.text(&file.path.to_utf16())?;
+    write.bytes(&file.hash)?;
+    write.u32(file.size)?;
+    write.text(&file.media_type.to_utf16())
+}
+
+fn guest_shape(write: &mut Writer, shape: &GuestShape) -> Result<()> {
+    write.text(&shape.name.to_utf16())?;
+    write.text(&shape.kind.to_utf16())?;
+    super::count(write, shape.fields.len())?;
+    for field in &shape.fields {
+        guest_shape(write, field)?;
+    }
+    Ok(())
 }
 
 fn child_nodes(write: &mut Writer, children: &[TemplateNode], hash: &[u8; 32]) -> Result<()> {

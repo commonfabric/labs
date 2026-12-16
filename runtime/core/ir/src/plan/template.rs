@@ -66,6 +66,7 @@ tagged! {
         6 => Fragment { children: Vec<TemplateNode> },
         7 => Component { component: Text, properties: PlanTable<Text, Attribute>,
                          events: PlanTable<Text, EventBinding>, children: Vec<TemplateNode> },
+        9 => Guest { frame: Box<GuestFrame>, events: PlanTable<Text, EventBinding> },
         8 => MemberView { member: HoleId, interface: InterfaceId, view: ViewId },
     }
 }
@@ -129,6 +130,9 @@ tagged! {
         4 => Trusted { policy: PolicyId },
         5 => ComponentProperty { property: Text },
         6 => BlobSource,
+        7 => InsideLink,
+        8 => OutsideLink,
+        9 => Title,
     }
 }
 
@@ -202,5 +206,68 @@ impl TemplateDef {
             }
         }
         None
+    }
+}
+
+record! {
+    GuestFrame {
+        version: u32,
+        document: GuestFile,
+        script: GuestFile,
+        assets: Vec<GuestFile>,
+        grants: Vec<Text>,
+        bindings: Vec<GuestBinding>,
+    }
+}
+
+record! {
+    GuestFile {
+        specifier: Text,
+        path: Text,
+        hash: [u8; 32],
+        size: u32,
+        media_type: Text,
+    }
+}
+
+record! {
+    GuestBinding {
+        kind: Text,
+        name: Text,
+        hole: Option<HoleId>,
+        ty: TypeId,
+        shape: GuestShape,
+    }
+}
+
+// Each record slot carries its authored name. The verifier matches each
+// position and primitive against the plan type before registration.
+record! {
+    GuestShape {
+        name: Text,
+        kind: Text,
+        fields: Vec<GuestShape>,
+    }
+}
+
+pub fn guest_media_type(path: &[u8]) -> &'static str {
+    match path.rsplit(|b| *b == b'.').next().unwrap_or_default() {
+        b"html" | b"htm" => "text/html",
+        b"js" | b"mjs" => "text/javascript",
+        b"css" => "text/css",
+        b"svg" => "image/svg+xml",
+        b"json" => "application/json",
+        b"wasm" => "application/wasm",
+        b"png" => "image/png",
+        b"jpg" | b"jpeg" => "image/jpeg",
+        b"webp" => "image/webp",
+        b"gif" => "image/gif",
+        b"woff" => "font/woff",
+        b"woff2" => "font/woff2",
+        b"mp3" => "audio/mpeg",
+        b"wav" => "audio/wav",
+        b"mp4" => "video/mp4",
+        b"txt" => "text/plain",
+        _ => "application/octet-stream",
     }
 }

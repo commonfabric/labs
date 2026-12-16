@@ -4,87 +4,25 @@ import { readBrowserDevice } from "./row-device.fixture.ts";
 import { expect } from "@std/expect";
 import { existsSync } from "@std/fs/exists";
 
-import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   decodeServerMessage,
-  encodeMessage,
   FrameReader,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import {
-  addArguments,
-  committed,
-} from "../../row-client/conformance/matrix.ts";
-import { chrome, run } from "../../row-client/integration/browser.ts";
+import { chrome } from "../../row-client/integration/browser.ts";
 import { commitGesture } from "../../row-client/scripts/browser-transfers.ts";
-import { buildShell } from "../../row-client/src/boot/assets.ts";
-import { authenticateSocket } from "../../row-client/src/host/transport.ts";
 import {
   decodeDelegation,
-  parseDid,
   SigningKey,
 } from "../../row-client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/mod.ts";
-import { invite, publishFiles, withDirectory } from "./row-shell-directory.ts";
 import {
-  connect,
-  type Deployment,
-  receipt,
-  resolveRoot,
-} from "./row-shell-wire.ts";
-
-/** Builds the browser entry and the dedicated worker against the same checkout. */
-async function install(dir: string, identity: string) {
-  await Deno.mkdir(dir);
-  const wasm = "commonfabric_core_wasm.wasm";
-  const [{ js, worker }] = await Promise.all([
-    buildShell("../shell/test/row-shell-page.ts"),
-    run("bash", ["runtime/core/wasm/build-browser.sh", dir + "/" + wasm]),
-  ]);
-  const files = {
-    "index.html": new TextEncoder().encode(
-      `<!doctype html><meta charset=utf-8><link rel="icon" href="data:,">` +
-        `<meta name="server" content="${identity}"><main></main>` +
-        '<script type="module" src="/main.js"></script>',
-    ),
-    "main.js": js,
-    "worker.js": worker,
-    [wasm]: await Deno.readFile(dir + "/" + wasm),
-  };
-  for (const [name, bytes] of Object.entries(files)) {
-    if (name !== wasm) await Deno.writeFile(dir + "/" + name, bytes);
-  }
-  return publishFiles(dir, files);
-}
-
-/** The grouped template renders one button for each key already present. */
-async function seedCounter(
-  deployment: Deployment,
-  key: SigningKey,
-  address: string,
-) {
-  await using owner = await connect(deployment);
-  const { socket } = owner;
-  await authenticateSocket(socket, { key, identity: deployment.identity });
-  const space = parseDid(parseAddressStrict(address).space!)!.toHex();
-  const root = await resolveRoot(socket, { space, address });
-  const event = {
-    kind: "event" as const,
-    space,
-    instance: root.instance,
-    handler: root.handler,
-    planHash: root.description.planHash,
-    clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-    createdAtMs: Date.now(),
-    dependencies: [],
-    sessionValues: new Uint8Array(),
-    arguments: addArguments(7),
-  };
-  socket.send(encodeMessage(event));
-  committed(event, (await receipt(socket)).outcomes[0]);
-  return root;
-}
+  installBuild,
+  invite,
+  seedCounter,
+  withDirectory,
+} from "./row-shell-directory.ts";
 
 // Playwright's stable Chrome channel on headless Linux images.
 const unavailable = Deno.build.os === "linux" &&
@@ -151,7 +89,11 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
               });
             });
           });
-          expect((await page.goto(link.href))?.status()).toBe(200);
+          const shell = await page.goto(link.href);
+          expect(shell?.status()).toBe(200);
+          expect(shell?.headers()["content-security-policy"]).toBe(
+            "frame-src 'none'",
+          );
           expect(
             await page.evaluate(
               () => [
@@ -237,7 +179,7 @@ describe("row-shell-browser", { ignore: unavailable }, () => {
             },
           };
         },
-        install,
+        installBuild("../shell/test/row-shell-page.ts"),
       );
     }, ["--disable-updater-scheduler"]);
   });

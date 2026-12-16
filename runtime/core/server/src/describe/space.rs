@@ -26,8 +26,12 @@ pub struct ReferencedRow {
 }
 
 pub(crate) fn clearance(actor: PrincipalId, labels: &LabelStore) -> Clearance {
+    clearance_at(actor, labels, now() / 1000)
+}
+
+pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -> Clearance {
     Clearance::new(
-        &make_principal(now() / 1000, &[Atom::User(did(&actor.0))]),
+        &make_principal(time, &[Atom::User(did(&actor.0))]),
         &[],
         labels.position(),
     )
@@ -116,6 +120,9 @@ impl Resolver<'_> {
             request.instance.as_slice().try_into().ok()?,
             value.0.as_slice().try_into().ok()?,
         )?;
+        // Direct row requests bypass the view evaluator. Require the same
+        // verified installation before returning any data to the session.
+        crate::http::PlanAssets::from_store(store, row.plan_hash).ok()?;
         if let Some(fields) = &options.projection {
             let Type::Record(schema) = &row.ty else {
                 return None;

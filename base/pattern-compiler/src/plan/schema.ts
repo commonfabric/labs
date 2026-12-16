@@ -203,6 +203,8 @@ export type RowKind = Value<typeof rowKind>;
 const storageClass = tagged({
   Packed: [0],
   Column: [1],
+  CollaborativeText: [2],
+  Presence: [3],
 });
 
 /** Storage class. */
@@ -908,6 +910,9 @@ const sinkClass = tagged({
   Trusted: [4, { policy: u32 }],
   ComponentProperty: [5, { property: text }],
   BlobSource: [6],
+  InsideLink: [7],
+  OutsideLink: [8],
+  Title: [9],
 });
 
 /** Sink class. */
@@ -1263,6 +1268,7 @@ const operation = tagged({
     field: u32,
     reason: option(unavailableReason),
   }],
+  RowSeek: [108, { relation: u32, index: u32, values: list(u32), first: bool }],
   MyRole: [107, { viewer: u32, reference: option(u32) }],
 });
 
@@ -1554,6 +1560,38 @@ export const policyClause = record({
 /** Policy clause. */
 export type PolicyClause = Value<typeof policyClause>;
 
+/** Bridge field names and verified wire types in projection order. */
+type GuestShape = { name: string; kind: string; fields: readonly GuestShape[] };
+
+const guestShape: Codec<GuestShape> = record({
+  name: text,
+  kind: text,
+  fields: list(lazy<GuestShape>(() => guestShape)),
+});
+const guestFile = record({
+  specifier: text,
+  path: text,
+  hash: digest,
+  size: u32,
+  mediaType: text,
+});
+const guestFrame = record({
+  version: u32,
+  document: guestFile,
+  script: guestFile,
+  assets: list(guestFile),
+  grants: list(text),
+  bindings: list(
+    record({
+      kind: text,
+      name: text,
+      hole: option(u32),
+      ty: u32,
+      shape: guestShape,
+    }),
+  ),
+});
+
 const templateDef = record({
   view: u32,
   root: lazy<TemplateNode>(() => templateNode),
@@ -1601,6 +1639,11 @@ export type TemplateNode =
     readonly children: readonly TemplateNode[];
   }
   | {
+    readonly variant: "Guest";
+    readonly frame: Value<typeof guestFrame>;
+    readonly events: ReadonlyMap<string, EventBinding>;
+  }
+  | {
     readonly variant: "MemberView";
     readonly member: HoleId;
     readonly interface: InterfaceId;
@@ -1629,6 +1672,7 @@ const templateNode: Codec<TemplateNode> = tagged({
     events: map(text, eventBinding),
     children: list(lazy<TemplateNode>(() => templateNode)),
   }],
+  Guest: [9, { frame: guestFrame, events: map(text, eventBinding) }],
   MemberView: [8, { member: u32, interface: u32, view: u32 }],
 });
 
@@ -1805,6 +1849,13 @@ const operator = tagged({
     first: bool,
   }],
   Sort: [22, { from: queryEdge, compare: u32 }],
+  FirstRows: [24, {
+    from: queryEdge,
+    key: u32,
+    compare: option(u32),
+    site: digest,
+  }],
+  Present: [23, { field: fieldUse }],
   RecomputedSearch: [20, {
     from: queryEdge,
     target: queryArgument,
@@ -1850,6 +1901,7 @@ const relationWorkSites = map(digest, workCounts);
 const senderHandlers = set(u32);
 const refSites = map(u32, binding);
 const refOutputs = map(u32, u32);
+const indexReads = map(u32, record({ relation: u32, index: u32 }));
 
 /** Interface definition, including work at authored expression sites. */
 export interface InterfaceDef extends Value<typeof interfaceExports> {
@@ -1858,6 +1910,10 @@ export interface InterfaceDef extends Value<typeof interfaceExports> {
 
   /** Handlers that admit the `sender` role. Other handlers require `writer`. */
   readonly senderHandlers?: ReadonlySet<HandlerId>;
+  /** Queries backed by a declared ordered index. */
+  readonly indexReads?: Value<typeof indexReads>;
+  /** Handlers that return a reference for the gesturing client to open. */
+  readonly openedHandlers?: ReadonlySet<HandlerId>;
   /** Handlers that require space ownership at admission and commit. */
   readonly ownerHandlers?: ReadonlySet<HandlerId>;
   readonly reviewedWriters?: ReadonlySet<HandlerId>;
@@ -1891,6 +1947,14 @@ const interfaceDef: Codec<InterfaceDef> = {
     if (value.ownerHandlers?.size) {
       writer.tag(0xf8);
       senderHandlers.write(writer, value.ownerHandlers);
+    }
+    if (value.indexReads?.size) {
+      writer.tag(0xf7);
+      indexReads.write(writer, value.indexReads);
+    }
+    if (value.openedHandlers?.size) {
+      writer.tag(0xf6);
+      senderHandlers.write(writer, value.openedHandlers);
     }
   },
   read(reader) {
@@ -1941,6 +2005,22 @@ const interfaceDef: Codec<InterfaceDef> = {
         reader.fail("InvalidInteger", "empty owner handler set");
       }
       exports = { ...exports, ownerHandlers: handlers };
+    }
+    if (reader.peekTag() === 0xf7) {
+      reader.tag();
+      const reads = indexReads.read(reader);
+      if (!reads.size) {
+        reader.fail("InvalidInteger", "empty index read map");
+      }
+      exports = { ...exports, indexReads: reads };
+    }
+    if (reader.peekTag() === 0xf6) {
+      reader.tag();
+      const handlers = senderHandlers.read(reader);
+      if (!handlers.size) {
+        reader.fail("InvalidInteger", "empty opened handler set");
+      }
+      exports = { ...exports, openedHandlers: handlers };
     }
     return exports;
   },
