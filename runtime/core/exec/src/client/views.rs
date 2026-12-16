@@ -362,7 +362,6 @@ pub fn release_links(
     mut address: impl FnMut([u8; 32]) -> Option<String>,
     valid: impl Fn(&str) -> bool,
 ) {
-    use commonfabric_core_kernel::IntegrityAtom;
     for (&(view, _), output) in image {
         let mut released = PlanSet::new();
         for hole in plan
@@ -387,14 +386,10 @@ pub fn release_links(
                 let value = match (&hole.sink, &field.value) {
                     (SinkClass::InsideLink, Some(Stored::Ref(id))) => address(*id),
                     (SinkClass::OutsideLink, Some(Stored::Text(bytes))) => {
-                        let authored = field.labels.last().is_some_and(|label| {
-                            label.integrity.contains(&IntegrityAtom::DirectEventInput)
-                                && label.integrity.iter().any(|atom| {
-                                    matches!(atom, IntegrityAtom::AuthoredBy { sender, message_id: None }
-                                        if sender.starts_with("did:"))
-                                })
+                        let direct = field.labels.last().is_some_and(|label| {
+                            label.integrity.iter().any(crate::runtime::is_direct_event)
                         });
-                        let needs_review = !constant && !authored;
+                        let needs_review = !constant && !direct;
                         std::str::from_utf8(bytes)
                             .ok()
                             .filter(|url| valid(url))

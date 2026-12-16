@@ -99,10 +99,15 @@ impl RemoteRow {
 fn resolve(labels: &LabelDictionary, handle: &TimedLabel) -> Outcome<Evidence> {
     use commonfabric_core_kernel::{IntegrityAtom, Label};
     let label = labels.resolve(handle).map_err(|_| Failure::Refusal)?;
-    // A local event copy grants no automatic navigation at another host.
-    if label.integrity().contains(&IntegrityAtom::DirectEventInput) {
+    // A receiving host must review even a direct local copy.
+    let local = |atom: &IntegrityAtom| {
+        matches!(atom,
+        IntegrityAtom::ExternalIngest(commonfabric_core_kernel::ExternalIngest::Channel { channel, .. })
+            if channel == crate::runtime::DIRECT_EVENT)
+    };
+    if label.integrity().iter().any(local) {
         let mut integrity = label.integrity().to_vec();
-        integrity.retain(|atom| *atom != IntegrityAtom::DirectEventInput);
+        integrity.retain(|atom| !local(atom));
         let plain = Label {
             confidentiality: label.confidentiality().to_vec(),
             integrity,

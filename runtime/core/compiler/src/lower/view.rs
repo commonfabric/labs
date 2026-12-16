@@ -701,7 +701,12 @@ impl<'a> Lower<'a, '_> {
                                 .holes
                                 .iter()
                                 .find(|(_, hole)| {
-                                    same(p.values[hole.field.0 as usize].1.id, *value)
+                                    !matches!(
+                                        hole.sink,
+                                        SinkClass::InsideLink
+                                            | SinkClass::OutsideLink
+                                            | SinkClass::Title
+                                    ) && same(p.values[hole.field.0 as usize].1.id, *value)
                                 })
                                 .ok_or_else(|| {
                                     Error::error(

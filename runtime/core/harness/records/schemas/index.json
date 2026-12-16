@@ -158,11 +158,11 @@
   "records": [
     {
       "name": "Message",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "Request",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "Response",
@@ -186,7 +186,7 @@
     },
     {
       "name": "DescribeParams",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "CapabilityDescription",
@@ -194,7 +194,7 @@
     },
     {
       "name": "SessionOpenParams",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "SessionParams",
@@ -206,7 +206,7 @@
     },
     {
       "name": "SessionResult",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "SessionListResult",
@@ -214,11 +214,11 @@
     },
     {
       "name": "TurnStartParams",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "TurnMessageParams",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "TurnResult",
@@ -226,7 +226,7 @@
     },
     {
       "name": "EventsReadParams",
-      "revision": 2
+      "revision": 1
     },
     {
       "name": "EventsReadResult",
@@ -234,7 +234,7 @@
     },
     {
       "name": "EventsFollowParams",
-      "revision": 2
+      "revision": 1
     },
     {
       "name": "EventsFollowResult",
@@ -258,7 +258,7 @@
     },
     {
       "name": "Event",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "SentEvent",
@@ -270,7 +270,7 @@
     },
     {
       "name": "Snapshot",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "TerminalReport",
@@ -282,7 +282,7 @@
     },
     {
       "name": "HandleTable",
-      "revision": 2
+      "revision": 1
     },
     {
       "name": "UsageLedger",
@@ -298,11 +298,11 @@
     },
     {
       "name": "Profile",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "ProfileSet",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "ToolDescriptor",
@@ -310,11 +310,11 @@
     },
     {
       "name": "CallContext",
-      "revision": 2
+      "revision": 1
     },
     {
       "name": "ToolOutcome",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "Health",
@@ -322,11 +322,11 @@
     },
     {
       "name": "ToolList",
-      "revision": 3
+      "revision": 2
     },
     {
       "name": "CallRequest",
-      "revision": 2
+      "revision": 1
     },
     {
       "name": "EndpointError",

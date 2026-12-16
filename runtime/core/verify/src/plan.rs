@@ -364,11 +364,13 @@ impl<'a> VerifiedPlan<'a> {
             .filter(|h| h.bound || h.exported_verb.is_some())
     }
 
-    /// Captures can be signed by the same session as an input event.
-    /// A bound argument must be a control value at every binding site.
+    /// Returns whether every binding supplies this field from a text control.
+    /// Exported and indirect calls cannot establish that origin.
     pub fn person_input(&self, id: HandlerId, field: FieldId) -> bool {
         self.session_handler(id).is_some_and(|h| {
-            !h.bound || self.checks.get().person_inputs.get(&(id, field)) == Some(&true)
+            h.bound
+                && h.exported_verb.is_none()
+                && self.checks.get().person_inputs.get(&(id, field)) == Some(&true)
         })
     }
 

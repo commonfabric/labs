@@ -288,8 +288,7 @@ pub(crate) fn principal_labels(principal: PrincipalId) -> [Label; 7] {
     let name = subject(principal);
     let owner = private(&name);
     let authored = client::supplied_label(name.clone());
-    let mut direct = authored.clone();
-    direct.integrity.push(IntegrityAtom::DirectEventInput);
+    let direct = claim(commonfabric_core_exec::runtime::direct_event(name.clone()));
     let represented = claim(IntegrityAtom::RepresentsPrincipal { subject: name });
     // LANG-123 and LABEL-104 apply to private fields as well. The witness
     // belongs to the same label as the field's confidentiality.

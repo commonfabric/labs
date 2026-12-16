@@ -4608,6 +4608,185 @@ fn embedding_uses_the_repeatable_sink_declared_by_its_response() {
 }
 
 #[test]
+fn only_control_bindings_can_establish_person_input() {
+    let mut plan = query_fixture();
+    let TemplateNode::Element { tag, events, .. } =
+        &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+    else {
+        unreachable!()
+    };
+    *tag = "input".into();
+    let mut event = events.remove(&Text::from("click")).unwrap();
+    event.arguments.insert(
+        FIELD,
+        EventArgument::Payload {
+            name: "value".into(),
+        },
+    );
+    events.insert("input".into(), event.clone());
+    let direct = |plan: &ExecutablePlan| {
+        let budget = schema::Budget::default();
+        let inputs = Schema::new(plan, &[], &budget)
+            .unwrap()
+            .display_columns()
+            .unwrap();
+        inputs.get(&(RECEIVE, FIELD)) == Some(&true)
+    };
+    assert!(direct(&plan));
+    let site = SubPlanUseId(0);
+    let verb = Binding::Verb {
+        handler: RECEIVE,
+        state: Default::default(),
+    };
+    let mut escaped = plan.clone();
+    escaped.interface.verb_captures.insert(
+        site,
+        [(
+            InputId(0),
+            VerbCapture {
+                handler: RECEIVE,
+                input: InputId(1),
+            },
+        )]
+        .into(),
+    );
+    assert!(!direct(&escaped));
+    plan.sub_plans.insert(
+        site,
+        SubPlanUse {
+            site: SITE,
+            target: SubPlanTarget::Reference {
+                interface: InterfaceId(0),
+            },
+            mode: SubPlanMode::Once,
+            bindings: Default::default(),
+        },
+    );
+    let mut escaped = plan.clone();
+    escaped
+        .sub_plans
+        .get_mut(&site)
+        .unwrap()
+        .bindings
+        .insert(InputId(0), verb.clone());
+    assert!(!direct(&escaped));
+    let mut escaped = plan.clone();
+    let TemplateNode::Element { children, .. } =
+        &mut escaped.templates.get_mut(&TEMPLATE).unwrap().root
+    else {
+        unreachable!()
+    };
+    children.push(TemplateNode::Application {
+        sub_plan: site,
+        bindings: [(
+            InputId(0),
+            Binding::Query {
+                query: QUERY,
+                captured: [(REF_PARAM, verb)].into(),
+            },
+        )]
+        .into(),
+    });
+    assert!(!direct(&escaped));
+    for reference in [
+        Binding::Column { field: FIELD },
+        Binding::Input { input: InputId(0) },
+        Binding::Query {
+            query: QUERY,
+            captured: Default::default(),
+        },
+    ] {
+        let mut indirect = plan.clone();
+        let TemplateNode::Element { events, .. } =
+            &mut indirect.templates.get_mut(&TEMPLATE).unwrap().root
+        else {
+            unreachable!()
+        };
+        event.target = EventBindingTarget::VerbRef { reference };
+        events.insert("click".into(), event.clone());
+        assert!(!direct(&indirect));
+    }
+}
+
+#[test]
+fn computations_and_captured_verb_state_cannot_read_display_columns() {
+    let site = SubPlanUseId(0);
+    for sink in [SinkClass::OutsideLink, SinkClass::Title] {
+        let mut plan = query_fixture();
+        plan.templates.get_mut(&TEMPLATE).unwrap().holes.insert(
+            HoleId(0),
+            Hole {
+                field: FIELD,
+                ty: STRING,
+                sink,
+            },
+        );
+        let function = FunctionId(3);
+        let check = |plan: &ExecutablePlan| {
+            let budget = schema::Budget::default();
+            Schema::new(plan, &[], &budget).unwrap().display_columns()
+        };
+        event_mut(&mut plan)
+            .arguments
+            .insert(FIELD, EventArgument::Compute { function });
+        assert_eq!(check(&plan), Err(InvalidTemplate));
+        plan.templates.get_mut(&TEMPLATE).unwrap().root = TemplateNode::Application {
+            sub_plan: site,
+            bindings: Default::default(),
+        };
+        plan.interface.verb_captures.insert(
+            site,
+            [(
+                InputId(0),
+                VerbCapture {
+                    handler: HANDLE,
+                    input: InputId(0),
+                },
+            )]
+            .into(),
+        );
+        plan.sub_plans.insert(
+            site,
+            SubPlanUse {
+                site: SITE,
+                target: SubPlanTarget::Reference {
+                    interface: InterfaceId(0),
+                },
+                mode: SubPlanMode::Once,
+                bindings: Default::default(),
+            },
+        );
+        check(&plan).unwrap();
+        for binding in [
+            Binding::Compute { function },
+            Binding::Column { field: FIELD },
+        ] {
+            let captured = Binding::Verb {
+                handler: HANDLE,
+                state: [(REF_PARAM, binding.clone())].into(),
+            };
+            let defaults = &mut plan.sub_plans.get_mut(&site).unwrap().bindings;
+            defaults.insert(InputId(1), captured);
+            assert_eq!(check(&plan), Err(InvalidTemplate));
+            plan.sub_plans.get_mut(&site).unwrap().bindings.clear();
+            let TemplateNode::Application { bindings, .. } =
+                &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+            else {
+                unreachable!()
+            };
+            bindings.insert(InputId(0), binding);
+            assert_eq!(check(&plan), Err(InvalidTemplate));
+            let TemplateNode::Application { bindings, .. } =
+                &mut plan.templates.get_mut(&TEMPLATE).unwrap().root
+            else {
+                unreachable!()
+            };
+            bindings.clear();
+        }
+    }
+}
+
+#[test]
 fn display_destinations_own_their_columns_across_templates() {
     for (sink, ty) in [
         (SinkClass::InsideLink, ROW_REF),

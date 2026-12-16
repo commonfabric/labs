@@ -1142,11 +1142,13 @@ impl Machine<'_, '_, '_> {
         frame: &Frame<'_>,
         field: FieldId,
         value: &Datum,
+        branched: bool,
     ) -> Step<Option<IntegrityAtom>> {
         let Some(handler) = self.handler else {
             return Ok(None);
         };
-        if !matches!(*value.value, Value::Text(_))
+        if branched
+            || !matches!(*value.value, Value::Text(_))
             || !frame.path.is_empty()
             || self.plan.handlers[&handler].function != frame.function
         {
@@ -1155,6 +1157,12 @@ impl Machine<'_, '_, '_> {
         let body = frame.block;
         let prefix = &body.instructions[..frame.next - 1];
         self.charge(prefix.len() as u64)?;
+        if prefix
+            .iter()
+            .any(|i| matches!(i.operation, Operation::If { .. } | Operation::Loop { .. }))
+        {
+            return Ok(None);
+        }
         let producer = |id: ValueId| {
             let index = (id.0 as usize).checked_sub(body.parameters.len())?;
             prefix
@@ -1198,7 +1206,7 @@ impl Machine<'_, '_, '_> {
         }
         let label = Self::resolve(self.labels, &input.label)?;
         let [
-            atom @ IntegrityAtom::AuthoredBy {
+            IntegrityAtom::AuthoredBy {
                 sender,
                 message_id: None,
             },
@@ -1211,29 +1219,22 @@ impl Machine<'_, '_, '_> {
                 .environment
                 .session
                 .is_reader(&Text::from(sender.as_str())))
-        .then(|| atom.clone()))
+        .then(|| crate::runtime::direct_event(sender.clone())))
     }
 
+    // Admission observes the whole batch. Preserve only the local copy
+    // marker across that join. Policy claims must pass through attest().
     fn join_write(&mut self, observation: Option<&TimedLabel>, value: &mut Datum) -> Step<()> {
-        let prior = Self::resolve(self.labels, &value.label)?;
-        let author = prior
+        let marker = Self::resolve(self.labels, &value.label)?
             .integrity()
-            .contains(&IntegrityAtom::DirectEventInput)
-            .then(|| {
-                prior
-                    .integrity()
-                    .iter()
-                    .find(|a| matches!(a, IntegrityAtom::AuthoredBy { .. }))
-                    .cloned()
-            })
-            .flatten();
+            .iter()
+            .find(|a| crate::runtime::is_direct_event(a))
+            .cloned();
         Self::join_into(self.labels, observation, &mut value.label)?;
-        self.preserve_author(value, author)
-    }
-
-    fn preserve_author(&mut self, value: &mut Datum, author: Option<IntegrityAtom>) -> Step<()> {
-        let Some(author) = author else { return Ok(()) };
-        self.add_evidence(value, vec![author, IntegrityAtom::DirectEventInput])
+        if let Some(marker) = marker {
+            self.add_evidence(value, vec![marker])?;
+        }
+        Ok(())
     }
 
     /// For a direct copy, recover the value's certifications from the
@@ -1361,6 +1362,7 @@ impl Machine<'_, '_, '_> {
         link: &Datum,
         value: Datum,
     ) -> Step<()> {
+        let marker = self.direct_author(frame, field, &value, self.branch.is_some())?;
         let mut value = self.prepare_write(value)?;
         let mut row = self.existence(key, link)?.clone();
         let field_info = self
@@ -1372,9 +1374,10 @@ impl Machine<'_, '_, '_> {
         if *value.value == Value::Undefined && !field_info.ty.optional {
             return Err(Failure::invalid_value());
         }
-        let author = self.direct_author(frame, field, &value)?;
         value.label = self.operation_label()?;
-        self.preserve_author(&mut value, author)?;
+        if let Some(marker) = marker {
+            self.add_evidence(&mut value, vec![marker])?;
+        }
         self.attest(key, field, &mut value, false, None)?;
         let text = self.text_write(
             (key.clone(), field),
@@ -1405,6 +1408,8 @@ impl Machine<'_, '_, '_> {
         site: SiteId,
         record: Datum,
     ) -> Step<Value> {
+        // Preparing the write itself observes the payload for storage checks.
+        let branched = self.branch.is_some();
         let record = self.prepare_write(record)?;
         let Value::Record(fields) = &*record.value else {
             return Err(Failure::invalid_value());
@@ -1448,9 +1453,11 @@ impl Machine<'_, '_, '_> {
                 return Err(Failure::invalid_value());
             }
             Self::storable(&value)?;
-            let author = self.direct_author(frame, *field, &value)?;
+            let marker = self.direct_author(frame, *field, &value, branched)?;
             Self::join_into(self.labels, Some(&existence), &mut value.label)?;
-            self.preserve_author(&mut value, author)?;
+            if let Some(marker) = marker {
+                self.add_evidence(&mut value, vec![marker])?;
+            }
             self.attest(&key, *field, &mut value, true, None)?;
             values.insert(*field, value);
         }

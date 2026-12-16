@@ -166,7 +166,19 @@ impl Schema<'_> {
     // consumer may see the replacement or the original destination.
     pub(super) fn display_columns(&self) -> Check<PersonInputs> {
         let mut inputs = PersonInputs::new();
+        let mut escaped = PlanSet::new();
+        let mut indirect = false;
+        let mut bindings = Vec::new();
+        for sub in self.plan.sub_plans.values() {
+            bindings.extend(sub.bindings.values().map(|b| (None, b)));
+        }
+        for captures in self.plan.interface.verb_captures.values() {
+            for capture in captures.values() {
+                escaped.insert(capture.handler);
+            }
+        }
         let mut reserved = PlanSet::new();
+        let mut reserved_views = PlanSet::new();
         let display = |sink: &SinkClass| {
             matches!(
                 sink,
@@ -177,6 +189,7 @@ impl Schema<'_> {
             let mut title = false;
             for hole in template.holes.values() {
                 if display(&hole.sink) {
+                    reserved_views.insert(template.view);
                     require(
                         reserved.insert((template.view, hole.field)),
                         InvalidTemplate,
@@ -199,7 +212,7 @@ impl Schema<'_> {
             let check =
                 |id: &HoleId| ordinary(view, template.holes.get(id).ok_or(UnknownHole(*id))?.field);
             let mut nodes = vec![&template.root];
-            let mut bindings = vec![];
+            let mut bind = |binding| bindings.push((Some(view), binding));
             while let Some(node) = nodes.pop() {
                 let events = match node {
                     TemplateNode::Element {
@@ -273,8 +286,19 @@ impl Schema<'_> {
                         bindings: args,
                         sub_plan,
                     } => {
-                        bindings.extend(args.values());
-                        bindings.extend(self.plan.interface.ref_sites.get(sub_plan));
+                        args.values().for_each(&mut bind);
+                        if let Some(reference) = self.plan.interface.ref_sites.get(sub_plan) {
+                            bind(reference);
+                        }
+                        // Captured verbs name their owner by input ID. The
+                        // application overrides the site's default bindings.
+                        let defaults = &self.sub_plan(*sub_plan)?.bindings;
+                        self.charge(defaults.len())?;
+                        for (input, binding) in defaults {
+                            if !args.contains_key(input) {
+                                bind(binding);
+                            }
+                        }
                         continue;
                     }
                     TemplateNode::Text { .. } => continue,
@@ -313,13 +337,28 @@ impl Schema<'_> {
                         .values()
                         .chain(event.lookups.iter().flat_map(|l| l.parameters.values()))
                     {
-                        if let EventArgument::Column { field } = arg {
-                            ordinary(view, *field)?;
+                        match arg {
+                            EventArgument::Column { field } => ordinary(view, *field)?,
+                            EventArgument::Compute { function }
+                                if reserved_views.contains(&view) =>
+                            {
+                                self.check_display_compute(view, *function, &reserved)?;
+                            }
+                            _ => {}
                         }
                     }
                     match &event.target {
-                        EventBindingTarget::VerbRef { reference }
-                        | EventBindingTarget::FieldRef { reference } => bindings.push(reference),
+                        EventBindingTarget::VerbRef {
+                            reference: Binding::Verb { state, .. },
+                        } => {
+                            state.values().for_each(&mut bind);
+                        }
+                        EventBindingTarget::VerbRef { reference } => {
+                            // An indirect verb has no statically known local target.
+                            indirect = true;
+                            bind(reference);
+                        }
+                        EventBindingTarget::FieldRef { reference } => bind(reference),
                         EventBindingTarget::Reviewed { discloses, .. } => {
                             for id in discloses {
                                 check(id)?;
@@ -340,20 +379,78 @@ impl Schema<'_> {
                     }
                 }
             }
-            while let Some(binding) = bindings.pop() {
-                match binding {
-                    Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
-                        ordinary(view, *field)?
+        }
+        while let Some((view, binding)) = bindings.pop() {
+            self.charge(1)?;
+            match binding {
+                Binding::Column { field } | Binding::FieldRef { row: field, .. } => {
+                    if let Some(view) = view {
+                        ordinary(view, *field)?;
                     }
-                    Binding::Query { captured, .. }
-                    | Binding::Verb {
-                        state: captured, ..
-                    } => bindings.extend(captured.values()),
-                    _ => {}
+                }
+                Binding::Compute { function } => {
+                    if let Some(view) = view
+                        && reserved_views.contains(&view)
+                    {
+                        self.check_display_compute(view, *function, &reserved)?;
+                    }
+                }
+                Binding::Query { captured, .. } => {
+                    bindings.extend(captured.values().map(|b| (view, b)));
+                }
+                Binding::Verb { handler, state } => {
+                    escaped.insert(*handler);
+                    bindings.extend(state.values().map(|b| (view, b)));
+                }
+                _ => {}
+            }
+        }
+        inputs.retain(|(id, _), _| !indirect && !escaped.contains(id));
+        Ok(inputs)
+    }
+
+    /// Checks row projections in nested arms and callees. Slot numbers are
+    /// block-local, so an alias of the view row can occupy any slot.
+    fn check_display_compute(
+        &self,
+        view: ViewId,
+        function: FunctionId,
+        reserved: &PlanSet<(ViewId, FieldId)>,
+    ) -> Check {
+        let row_type = self.view(view)?.row_type;
+        let mut seen = PlanSet::new();
+        let mut functions = vec![function];
+        while let Some(id) = functions.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let function = self.function(id)?;
+            self.charge(1 + function.calls.len())?;
+            functions.extend(function.calls.iter().copied());
+            let mut blocks = vec![&function.body];
+            while let Some(block) = blocks.pop() {
+                self.charge(1 + block.parameters.len() + block.instructions.len())?;
+                let mut types = block.parameters.clone();
+                for instruction in &block.instructions {
+                    match &instruction.operation {
+                        Operation::RowGet { row, field }
+                            if types.get(row.0 as usize) == Some(&row_type) =>
+                        {
+                            require(!reserved.contains(&(view, *field)), InvalidTemplate)?;
+                        }
+                        Operation::Block { arm } => blocks.push(&arm.body),
+                        Operation::If { yes, no, .. } => blocks.extend([&yes.body, &no.body]),
+                        Operation::Loop { body, .. } => blocks.push(body),
+                        Operation::Switch { arms, default, .. } => {
+                            blocks.extend(arms.values().chain(default.as_deref()).map(|a| &a.body));
+                        }
+                        _ => {}
+                    }
+                    types.extend(instruction.result);
                 }
             }
         }
-        Ok(inputs)
+        Ok(())
     }
 
     fn text_binding(&self, input: InputId) -> Check<bool> {

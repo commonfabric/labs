@@ -1805,7 +1805,7 @@ fn jsx_styles_and_registered_elements_use_typed_sinks() {
     return {[UI]:
     <cf-theme><cf-screen><cf-card style={s.css}><cf-badge style={{backgroundColor:"red",opacity:1}}/>
     <cf-avatar style={badge}/><cf-profile-badge/><cf-code-editor language="ts"/><cf-cell-link/><cf-submit-input/><cf-markdown content={s.css}/>
-    <time dateTime="2026-01-01"/><progress value={s.n} max={100}/><a target="_blank" rel="noopener"/>
+    <time dateTime="2026-01-01"/><progress value={s.n} max={100}/><a href="https://example.org/">Site</a>
     <svg viewBox="0 0 10 10"><g><path d="M0 0"/><circle r="2"/><rect width="2"/><line x1="1"/></g></svg>
     <div style={{fontSize:`${s.n}px`,color:s.css}}/></cf-card></cf-screen></cf-theme>}});"#,
     ));
@@ -4523,7 +4523,10 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
         parity(&request(&capture.replace("discloses={[s.title]}", ""))),
         CompileResponse::Rejected(_)
     ));
-    let (_, mut plan) = accepted(&request(source));
+    let titled = source
+        .replace("handler,UI,", "handler,UI,TITLE,")
+        .replace("({[UI]", "({[TITLE]:s.title,[UI]");
+    let (_, mut plan) = accepted(&request(&titled));
     let t = plan.templates.values_mut().next().unwrap();
     let TemplateNode::Element { children, .. } = &mut t.root else {
         panic!()
@@ -4541,6 +4544,11 @@ fn t_label_38_t_client_24_reviewed_writers_and_disclosed_holes() {
         panic!()
     };
     assert_eq!(discloses.len(), 1);
+    assert_eq!(t.holes[&HoleId(0)].sink, SinkClass::Title);
+    assert_eq!(
+        t.holes[discloses.iter().next().unwrap()].sink,
+        SinkClass::Text
+    );
     event.target = EventBindingTarget::Handler { handler };
     assert!(verify_plan(&plan).is_err());
     for bad in [
@@ -4688,10 +4696,12 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
             })
             .collect::<Vec<_>>()
     };
+    // Suffixes retain the stored row type. Prefixes use the fused record
+    // window checked by exported_prefixes_keep_row_order_and_fuse_numeric_sort_keys.
     let (_, plan) = accepted(&request(&source(
-        "newest:s.items.toSorted((a,b)=>b.at-a.at).slice(0,5), \
-         first:s.items.toSorted((a,b)=>b.at-a.at).slice(0,20), \
-         oldest:s.items.toSorted((a,b)=>a.at-b.at).slice(0,5)",
+        "oldest:s.items.toSorted((a,b)=>b.at-a.at).slice(-5), \
+         earliest:s.items.toSorted((a,b)=>b.at-a.at).slice(-20), \
+         newest:s.items.toSorted((a,b)=>a.at-b.at).slice(-5)",
     )));
     let at = plan
         .relations
@@ -4730,7 +4740,7 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
     // Each export is a view of the collection's rows (PLAN-102): its query
     // is the window and a map of each row to the export's row type, with no
     // step that gathers the rows into one value.
-    for name in ["newest", "first", "oldest"] {
+    for name in ["oldest", "earliest", "newest"] {
         let (view, _) = plan
             .interface
             .outputs
@@ -4802,7 +4812,7 @@ fn a_window_over_a_number_field_declares_its_index_and_is_a_view() {
     // A sort by anything but the difference of one number field declares
     // no index, and a pass answers it.
     let (_, plan) = accepted(&request(&source(
-        "byKey:s.items.toSorted((a,b)=>a.key < b.key ? -1 : 1).slice(0,5)",
+        "byKey:s.items.toSorted((a,b)=>a.key < b.key ? -1 : 1).slice(-5)",
     )));
     assert_eq!(ordered(&plan), Vec::<Vec<OrderKey>>::new());
 }

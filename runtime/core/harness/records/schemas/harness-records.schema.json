@@ -3242,10 +3242,6 @@
             "prompt_slot_influence"
           ],
           "type": "object"
-        },
-        {
-          "const": "direct_event_input",
-          "type": "string"
         }
       ]
     },

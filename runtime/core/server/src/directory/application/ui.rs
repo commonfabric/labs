@@ -248,7 +248,8 @@ fn project_windows(
 
 /// Validates an absolute web destination without fetching it.
 fn web_url(url: &str) -> bool {
-    let Ok(uri) = url.parse::<axum::http::Uri>() else {
+    let destination = url.split_once('#').map_or(url, |(base, _)| base);
+    let Ok(uri) = destination.parse::<axum::http::Uri>() else {
         return false;
     };
     matches!(uri.scheme_str(), Some("http" | "https"))
@@ -920,40 +921,104 @@ mod tests {
     }
 
     #[test]
+    fn web_destinations_keep_fragments_out_of_the_authority() {
+        assert!(web_url("https://example.com#section@1"));
+        assert!(web_url("http://example.com/path?q=@#anchor"));
+        for invalid in [
+            "https://user@example.com#section",
+            "https://@example.com#section",
+            "https://example.com#back\\slash",
+            "https://#example.com",
+            "ftp://example.com#section",
+        ] {
+            assert!(!web_url(invalid), "{invalid}");
+        }
+    }
+
+    #[test]
     fn t_label_42_link_release() {
+        for (write, destination) in [
+            ("s.bookmark=e.value;", "<a href={s.bookmark}>Bookmark</a>"),
+            ("s.copy=e.value;", "<a href={s.copy}>Copy</a>"),
+            (
+                r#"s.bookmarks.push({url:e.value,label:"Saved"});"#,
+                "{s.bookmarks.map(b=><a href={b.url}>{b.label}</a>)}",
+            ),
+        ] {
+            check_link_copy(write, destination, false, LinkOutcome::Direct);
+        }
+    }
+
+    #[test]
+    fn t_label_42_exported_control_and_early_return_require_review() {
+        let link = "<a href={s.bookmark}>Bookmark</a>";
+        check_link_copy("s.bookmark=e.value;", link, true, LinkOutcome::Review);
+        check_link_copy(
+            "if(s.flag) return; s.bookmark=e.value;",
+            link,
+            false,
+            LinkOutcome::Review,
+        );
+    }
+
+    #[test]
+    fn t_label_42_control_input_does_not_authorize_an_authorship_write() {
+        check_link_copy(
+            "s.authField=e.value;",
+            "<a href={s.authField}>Auth</a>",
+            false,
+            LinkOutcome::NoWriter,
+        );
+        check_link_copy(
+            "s.required=e.value;",
+            "<a href={s.required}>Required</a>",
+            false,
+            LinkOutcome::MissingIntegrity,
+        );
+    }
+
+    enum LinkOutcome {
+        Direct,
+        Review,
+        NoWriter,
+        MissingIntegrity,
+    }
+
+    fn check_link_copy(write: &str, destination: &str, exported: bool, outcome: LinkOutcome) {
         use commonfabric_core_exec::{Datum, Value as V, runtime::apply_rows};
         use commonfabric_core_kernel::{ExternalIngest, IntegrityAtom};
-        let (plan, lock) = compile_links(
-            r#"
-import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy} from '@commonfabric/pattern-language';
+        let source = r#"
+import {handler,pattern,UI,type PatternState,type Default,type AuthoredByCurrentUser,type WriteAuthorizedBy,type RequiresIntegrity,type CurrentPrincipal} from '@commonfabric/pattern-language';
 type State = {
- secret:Default<string,"secret">; bookmark:string; composed:string; selected:string;
+ flag:Default<boolean,false>; secret:Default<string,"secret">; bookmark:string; composed:string; selected:string;
  attested:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
  copy:AuthoredByCurrentUser<WriteAuthorizedBy<string,typeof save>>;
+ authField:AuthoredByCurrentUser<string>;
+ required:RequiresIntegrity<string,readonly [{kind:"authored-by";subject:CurrentPrincipal}]>;
  bookmarks:Default<{url:string;label:string}[],[]>;
 };
-const save=handler<{url:string},State>((e,s)=>{
- s.bookmark=e.url;
- s.bookmarks.push({url:e.url,label:"Saved"});
+const save=handler<{value:string},State>((e,s)=>{
+ WRITE
  s.composed="https://x.test/"+s.secret;
- s.selected=s.secret==="secret"?e.url:"https://example.org/other";
+ s.selected=s.secret==="secret"?e.value:"https://example.org/other";
  s.attested="https://x.test/"+s.secret;
- s.copy=e.url;
 });
 export const Links=pattern((s:PatternState<State>)=>({
- save:save(s),
+ EXPORT
  [UI]:<div>
+ <input onInput={save(s)}/>
  <a href="https://example.org/">Site</a>
- <a href={s.bookmark}>Bookmark</a>
+ DESTINATION
  <a href={s.composed}>Composed</a>
  <a href={s.selected}>Selected</a>
  <a href={s.attested}>Attested</a>
- <a href={s.copy}>Copy</a>
- {s.bookmarks.map(b=><a href={b.url}>{b.label}</a>)}
  </div>
 }));
-"#,
-        );
+"#
+        .replace("WRITE", write)
+        .replace("DESTINATION", destination)
+        .replace("EXPORT", if exported { "save:save(s)," } else { "" });
+        let (plan, lock) = compile_links(&source);
         let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let identity = SpaceIdentity::new(&[7; 32]);
         let mut labels = LabelDictionary::new();
@@ -990,7 +1055,8 @@ export const Links=pattern((s:PatternState<State>)=>({
             params: vec![],
             window: Default::default(),
         };
-        for (channel, review) in [
+        assert_eq!(verified.person_input(handler, FieldId(0)), !exported);
+        for (channel, untrusted) in [
             ("person", 0),
             ("connector", 1),
             ("model", 1),
@@ -1040,6 +1106,27 @@ export const Links=pattern((s:PatternState<State>)=>({
             for &id in definition.state.values() {
                 args.push(eval.input(id, &mut labels).unwrap());
             }
+            let review = match outcome {
+                LinkOutcome::Direct => false,
+                LinkOutcome::Review => true,
+                LinkOutcome::NoWriter | LinkOutcome::MissingIntegrity => {
+                    use commonfabric_core_exec::runtime::RunFault;
+                    let run = eval
+                        .trace_handler(handler, args.clone(), 1, &mut labels, 1_000_000)
+                        .unwrap();
+                    let fault = run.result.unwrap_err().fault;
+                    if matches!(outcome, LinkOutcome::NoWriter) {
+                        assert_eq!(fault, RunFault::PolicyUnavailable);
+                    } else {
+                        assert!(matches!(fault, RunFault::WriteRefused(_)), "{fault:?}");
+                    }
+                    assert_eq!(
+                        eval.handler(handler, args, 1, &mut labels, 1_000_000),
+                        Err(commonfabric_core_exec::Refusal::Refused)
+                    );
+                    return;
+                }
+            };
             let changes = eval
                 .handler(handler, args, 1, &mut labels, 1_000_000)
                 .unwrap();
@@ -1063,7 +1150,7 @@ export const Links=pattern((s:PatternState<State>)=>({
             }
             actual.sort();
             let mut expected = vec!["0https://example.org/".to_owned()];
-            expected.extend(vec![format!("{review}{url}"); 3]);
+            expected.push(format!("{}{url}", untrusted.max(u8::from(review))));
             expected.push(format!("1{url}"));
             expected.extend(vec!["1https://x.test/secret".to_owned(); 2]);
             expected.sort();

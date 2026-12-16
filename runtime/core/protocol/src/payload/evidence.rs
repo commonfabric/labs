@@ -213,7 +213,6 @@ impl Binary for IntegrityAtom {
                 message_id: Binary::read(input)?,
             },
             2 => Self::ExternalIngest(Binary::read(input)?),
-            5 => Self::DirectEventInput,
             4 => Self::RepresentsPrincipal {
                 subject: Binary::read(input)?,
             },
@@ -229,7 +228,6 @@ impl Binary for IntegrityAtom {
             #[cfg(not(target_arch = "wasm32"))]
             Self::PromptSlotInfluence(_) => Err(Error::Encoding),
             Self::TransformedBy(_) => Err(Error::Encoding),
-            Self::DirectEventInput => out.byte(5),
             Self::PolicyCertified {
                 policy_id,
                 enforcer,
