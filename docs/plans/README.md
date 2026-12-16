@@ -11,9 +11,11 @@ a record: archive it to `docs/history/plans/` following the procedure in
 ## Current plans
 
 - [Improving pattern creation with an evaluation loop](pattern-creation-eval/README.md)
-  scores the patterns an agent writes for a set of invented situations, and
-  uses the scores to improve the prompt, the examples, the compiler's error
-  messages, the harness, and the pattern language.
+  splits pattern creation at a framework-agnostic spec seam into two evaluation
+  pipelines sharing one calibrated judge: one that improves spec generation and
+  research from invented situations, and one that starts from fixed curriculum
+  specs to improve the compiled row runtime's builder prompt, documentation,
+  examples, compiler error messages, harness, and pattern language.
 - [Sending a pattern's navigation to the document that raised it](navigate-to-the-raising-document.md)
   carries the document an event came from through to the navigation, in
   process and through a served intent's root event id, so that when several

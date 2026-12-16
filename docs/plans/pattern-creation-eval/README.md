@@ -1,41 +1,73 @@
 # Improving pattern creation with an evaluation loop
 
-Status: started. The situations are written. The loop is not built.
+Status: in progress. The 30 situations are written and the first validation pass
+is complete; the reusable judge, label-upgrade fixes, and automated loops are
+next.
 
-An agent in cf-harness is given a situation and writes a pattern for it. This
-plan says how the result is scored and how the scores are used to improve what
-the agent works with: its prompt and documentation, the example patterns, the
-compiler's error messages, the harness, and the pattern language. The target is
-the [compiled row runtime](https://github.com/commonfabric/labs/pull/10529) and
-its pattern language. The models are the GPT-6 family: Luna, Terra, Sol, and
-Astra, from weakest to strongest.
+Pattern creation splits into two phases joined by a framework-agnostic **spec**.
+That seam divides the work into two evaluation pipelines that iterate
+independently while sharing one calibrated judge:
+
+1. **Spec generation pipeline (current focus).** Takes a situation (`brief`),
+   researches the domain, and writes a pattern spec. Evaluated directly on spec
+   quality and end-to-end through a held-fixed builder (currently the existing
+   framework, where low-hanging fixes improve live builds immediately). Produces
+   both better live patterns today and a vetted spec library for the new
+   framework.
+2. **Pattern language and builder pipeline (starts at the spec seam).** Holds
+   specs fixed and evolves the builder's prompt, documentation, example
+   patterns, compiler error messages, harness, and pattern language for the
+   [compiled row runtime](https://github.com/commonfabric/labs/pull/10529).
+   Builds up as a curriculum from basic native patterns to core framework
+   primitives to elaborate occasions.
+
+The models are the GPT-6 family: Luna, Terra, Sol, and Astra, from weakest to
+strongest.
+
+## The spec seam
+
+The spec is the output of phase 1 and the input to phase 2. It holds:
+
+- `idea`: `name`, `does`, `people`, `why`, `scenario`, `look`, and `agent`
+- `verbs`: the actions people and agents perform
+- `sections`: researched domain data and initial content to arrive with
+
+A spec describes what people see, hear, do together, and ask an `agent()` for —
+never iframe, DOM, SVG, or framework mechanics. Keeping implementation choices
+out of the spec lets phase 1 improvements transfer intact to the compiled row
+runtime.
 
 ## Native views first
 
-A pattern's views are written in the pattern language unless the interaction
-needs more. A guest frame is for games, audio, and other rich interaction, and
-for anything the language does not support yet. The two are combined freely: a
-native pattern may hold one guest frame that draws a chart with D3. Each use of
-a guest frame because something is missing from the language is recorded, since
-it says what to add.
+In the compiled row runtime, a pattern's views are written in the pattern
+language unless the interaction needs more. A guest frame is for games, audio,
+custom graphics, and other rich interaction, and for anything the language does
+not support yet. The two are combined freely: a native pattern may hold one
+guest frame that draws a chart with D3. Each use of a guest frame because
+something is missing from the language is recorded, since it says what to add.
 
 ## What a pattern has to give
 
-These come from Berni's ratings of generated patterns. They apply to the idea,
+These come from Berni's ratings of generated patterns. They apply to the spec,
 the build, and the situations themselves.
 
 - **It brings something before anyone types.** It arrives with content: what an
   agent researched, what the person's own data holds, a map of the place,
   pictures. An empty form that people fill in for each other is the failure to
   look for first.
-- **Research happens in three places.** The agent that prepares the matter
-  researches it and hands on what it found. The agent that builds the pattern
-  researches what it still needs, in a step before its sandbox starts: under
-  enforcement, a sandbox whose run has read a web page cannot change the files
-  already in its workspace. The pattern then offers its people more,
-  through [`agent()`](../../common/capabilities/agent.md). Use all three
-  freely: keeping private data from leaking is the runtime's task, through
-  Contextual Flow Control, and no reason to leave research out.
+- **Research happens in three places.** The agent that prepares the spec
+  researches the domain and hands on what it found. The agent that builds the
+  pattern researches remaining implementation details mid-build. The pattern then
+  offers its people more, through [`agent()`](../../common/capabilities/agent.md).
+  Use all three freely: keeping private data from leaking is the runtime's task,
+  through Contextual Flow Control, and no reason to leave research out.
+- **Unscreened web content upgrades labels rather than blocking builds.** When a
+  builder reads a web page, the run acquires `prompt-injection-risk-unscreened`
+  (and `prompt-influence`). Rather than forcing research out of the sandbox or
+  blocking writes to existing workspace files, the sandbox upgrades file labels
+  monotonically (CFC §8.12.5, §18.2.3), permits container-private loopback under
+  `--network=none`, reports `resultLabel` on completed builds, and stamps the
+  placed pattern artifact so downstream surfaces carry and enforce the caveat.
 - **It does the work.** Where an `agent` can look something up, compare it,
   arrange it, or act on it, the pattern uses one, for each person from their
   own data.
@@ -48,6 +80,26 @@ the build, and the situations themselves.
   only where the occasion calls for them.
 - **It starts inside its situation.** The group is already known, so one
   instance serves one group and nobody has to set up or manage groups.
+
+## Curriculum (for the pattern language pipeline)
+
+The builder pipeline does not jump straight to elaborate occasions. Its specs
+stack into three tiers so failures isolate cleanly:
+
+1. **Tier 1 — Fundamentals.** Minimal native views, reactive state, basic lists
+   and forms. Guards compilation, basic rendering, and simple interaction.
+2. **Tier 2 — Core primitives.** Multi-user sync, `PerSpace` / `PerUser` /
+   `PerSession` scoping, Contextual Flow Control secrecy (`mustNotSee`
+   differential tests), verbs, `agent()`, five-step change evolution (`state`,
+   `source`, `nothing` preserving `keeps`), and native views embedding a guest
+   frame.
+3. **Tier 3 — Elaborate occasions.** Vetted specs from the spec generation
+   pipeline (the 30 situations below, a hidden holdout set, and other pattern
+   classes) that test domain richness, visual craft, and occasion fit.
+
+Tier 1 and Tier 2 lean primarily on deterministic gates, goals, secrecy, and
+change survival; Tier 3 adds first minute, visual hygiene, specificity, and
+taste.
 
 ## Situations
 
@@ -85,36 +137,44 @@ says what the right response is:
 
 `keeps` says what has to survive the change.
 
-## Scores
+## Scores and the judge
 
-Each is reported separately. They are not added up, because a total favors
-patterns that are safe and alike.
+Developing a calibrated, reusable judge is the prerequisite for both pipelines.
+Each score is reported separately by an isolated sub-judge; they are not added
+up, because a total favors patterns that are safe and alike.
 
-1. **Gates.** It compiles and runs, and nobody sees anything in `mustNotSee`.
-   The test of secrecy compares two runs that differ only in the secret.
-2. **Goals.** An agent plays each person and pursues the goals through the
-   rendered pattern.
+1. **Gates.** It compiles, deploys, and runs without page errors, and nobody
+   sees anything in `mustNotSee`. The test of secrecy compares two runs that
+   differ only in the secret.
+2. **Goals.** An agent plays each person and pursues `evaluation.goals` through
+   the rendered pattern, verifying interactive behavior and `agent()` calls.
 3. **First minute.** A judge is shown what each person sees on opening the
    pattern, before any input, and says what it already gives them. A pattern
    that shows only empty fields fails.
-4. **Specificity.** With names removed, a judge says which of several
+4. **Visual hygiene.** A dedicated visual pass inspects desktop, mobile, and
+   scrolled renders for rendering glitches, clipped or overlapping elements,
+   illegible labels, and light-on-dark glare. Any clear rendering or legibility
+   defect caps `build` at 2 regardless of feature richness.
+5. **Specificity.** With titles and names removed, a judge says which of several
    situations the pattern was made for.
-5. **Taste.** A judge compares two patterns for one situation without knowing
+6. **Taste.** A judge compares two patterns for one situation without knowing
    which is which, in both orders. It is trusted as far as it agrees with the
    human rater. At first there is one rater, Berni.
-6. **Changes.** The five changes are applied in turn, and goals and taste are
+7. **Changes.** The five changes are applied in turn, and goals and taste are
    scored again after the last one.
 
 A failure of the sandbox, the provider, or the runner is recorded as
 infrastructure. It counts neither for nor against the pattern.
 
-The idea and the build are scored separately. The ideas are held fixed until the
-builder improves.
+The spec and the build are scored separately. Spec-generation runs hold the
+builder fixed; builder runs hold the spec fixed.
 
 ## The loop
 
-1. Run the situations, several times each.
-2. Group the failures by cause.
+1. Run the situations (or specs), several times each to bound single-run
+   variance.
+2. Group the failures by cause, separating spec defects from builder/framework
+   defects.
 3. Propose one change, as close to the cause as possible.
 4. Run the current version and the changed one side by side.
 5. Confirm on the hidden situations.
@@ -125,12 +185,12 @@ never used as the baseline.
 
 | Change | Decided by |
 | --- | --- |
-| Prompt, documentation, example patterns | Accepted when the comparison passes |
+| Spec-generation prompt, builder prompt, documentation, example patterns | Accepted when the comparison passes |
 | Error messages, a missing method of a standard JavaScript type | A pull request with ordinary review |
-| cf-harness | A pull request with the evidence, reviewed by a person |
+| cf-harness, gVisor sandbox policy | A pull request with the evidence, reviewed by a person |
 | Meaning of the language | A proposal to Berni, with the failures behind it |
 
-Removing text from the prompt is proposed as regularly as adding it. An example
+Removing text from a prompt is proposed as regularly as adding it. An example
 pattern enters the library when it helps on situations it was not written for.
 
 Luna and Terra do most runs. Sol and Astra confirm that a change does not make
@@ -139,10 +199,10 @@ reaches the bar for each kind of situation.
 
 ## Validating the process
 
-The first question is whether the loop can be trusted, and not whether patterns
-improve. The patterns built before the loop were rated low, so almost any change
-beats them, and beating them shows nothing. Each check below has an answer that
-is known before it is run.
+The first question is whether the judge and loop can be trusted, and not whether
+patterns improve. The patterns built before the loop were rated low, so almost
+any change beats them, and beating them shows nothing. Each check below has an
+answer that is known before it is run.
 
 | Check | What is run | The process passes when |
 | --- | --- | --- |
@@ -150,9 +210,13 @@ is known before it is run.
 | Planted fault | What research found, the look, and the agent are removed from one build's input | The scores put it last, and the first minute fails it |
 | Diagnosis | An agent that is told of no fault reads the results | It names the missing input, and not the builder's prompt |
 | Empty change | Instructions are reworded with the same meaning | The change is refused |
-| Judge | The judge's scores are sealed before Berni rates the same builds | They agree on the order, and on which builds pass |
+| Judge | The judge's scores are sealed before Berni rates the same builds, followed by a brief adjudication over the judge's defect notes | Blind and adjudicated agreement hold on order and on which builds pass |
 | Transfer | An accepted change runs on the hidden situations | The gain is still there |
 | Unattended run | The whole loop runs overnight | It finishes, and counts its own infrastructure failures apart |
+
+Separating blind agreement from adjudicated agreement prevents weakening the
+judge when it catches functional bugs a quick look missed, while still exposing
+visual defects the judge overlooked.
 
 The rig is checked before the patterns are. One build has to pass its own checks
 before the others start, and a build that a provider failure, a sleeping
@@ -167,11 +231,26 @@ loop changes nothing on its own until all seven pass.
 
 ## Order of work
 
-1. Rate existing generated patterns, to learn what matters.
-2. Validate the process with the pattern builder that exists today, on invented
-   situations.
-3. When the new compiler and its test runner are steady, run the loop in a plain
-   file workspace over the prompt, the documentation, and the error messages.
-4. When the harness can save and run patterns through its
+1. **Unscreened label upgrade (infrastructure unblock).** Implement atomic
+   monotone file-label upgrade and `--network=none` loopback exemption in
+   gVisor, emit `resultLabel` for all labeled jobs in `agent-runner`, admit web
+   caveats in `pattern_preview`, and persist `resultLabel` onto placed patterns
+   in `looms/primary`.
+2. **Package and calibrate the judge.** Turn the separated sub-judges (including
+   the visual-hygiene pass and secrecy differential test) into a reusable runner
+   and calibrate it against Berni's rated builds (blind + adjudicated) until all
+   seven validation checks pass.
+3. **Spec-generation loop (Pipeline 1, bonus quest on the existing builder).**
+   Fix the low-hanging upstream/builder gaps surfaced during validation
+   (brief-research drop in `looms/primary`, `look` and `agent` fields in live
+   specs, stripping internal audit disclaimers from user-facing spec prose,
+   dark-occasion Warp styling and `[ACTIVITY]` contradictions in
+   `pattern-build.md`, and clarifying in-pattern `agent()` web capability), then
+   iterate spec generation over the 30 situations and a hidden holdout set.
+4. **Pattern-language and builder loop (Pipeline 2, compiled row runtime).**
+   When the new compiler and its test runner are steady, start at the spec seam
+   with Tier 1 → Tier 2 → Tier 3 curriculum specs in a plain file workspace over
+   the prompt, documentation, examples, error messages, and language.
+5. **Fabric provider.** When the harness can save and run patterns through its
    [Fabric provider](https://github.com/commonfabric/labs/blob/claude/compiled-row-runtime-specs/docs/specs/compiled-row-runtime/27-tool-providers.md),
-   run the loop there.
+   run both loops there.
