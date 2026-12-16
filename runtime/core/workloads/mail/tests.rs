@@ -485,6 +485,120 @@ export default pattern((state:PatternState<State>)=>{
 }
 
 #[test]
+fn undefined_search_observes_the_slice_bound_even_without_hits() {
+    use commonfabric_core_exec::{
+        Datum, Refusal, Value, World,
+        cfc::Session,
+        eval::{
+            Evaluator,
+            postings::{Postings, Site},
+        },
+    };
+    use commonfabric_core_ir::{identity::SpaceIdentity, plan::*};
+    use commonfabric_core_kernel::{Atom, Clearance, Label, LabelDictionary, make_principal};
+    use commonfabric_core_store::binding::Store;
+
+    let plan = compile_pattern(
+        r#"
+import {pattern,searchText,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {messages:Default<{subject:string}[],[]>; end:Default<number,5>};
+export default pattern((s:PatternState<State>)=>({
+    hits:searchText(s.messages,"",{fields:m=>[m.subject]}).slice(0,s.end)
+}));
+"#,
+    );
+    let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+    let (&id, query) = plan
+        .queries
+        .iter()
+        .find(|(_, q)| Site::windowed(&plan, q).is_some())
+        .unwrap();
+    // Source text requires a string. Supply the undefined value directly at
+    // the postings boundary and compare with the empty string's full window.
+    let mut empty = query.clone();
+    let Operator::RecomputedSearch { target, .. } = &mut empty.nodes[1].operator else {
+        unreachable!()
+    };
+    let unit = plan
+        .constants
+        .iter()
+        .position(|c| {
+            matches!(
+                c,
+                Constant::Value {
+                    value: Literal::Unit,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    *target = QueryArgument::Constant {
+        id: ConstantId(unit as u32),
+    };
+    let site = Site::windowed(&plan, &empty).unwrap();
+    let mut labels = LabelDictionary::new();
+    let public = labels.public();
+    let ada = Atom::User("Ada".into());
+    let viewer = Session::authenticated(
+        "Ada".into(),
+        public.clone(),
+        Clearance::new(
+            &make_principal(0, std::slice::from_ref(&ada)),
+            &[],
+            Default::default(),
+        ),
+        vec![],
+        vec![],
+        0,
+    );
+    let private = |user| Label {
+        confidentiality: vec![vec![user]],
+        ..Default::default()
+    };
+    let admitted = labels.intern(private(ada)).unwrap();
+    let withheld = labels.intern(private(Atom::User("other".into()))).unwrap();
+    let mut world = World {
+        existence: [(site.relation, public.clone())].into(),
+        ..Default::default()
+    };
+    let identity = SpaceIdentity::new(&[1; 32]);
+    Store::open_in_memory()
+        .unwrap()
+        .read(|snapshot| {
+            let source = Postings {
+                snapshot,
+                sites: &[(id, site)].into(),
+                classes: &Default::default(),
+                expired: &Default::default(),
+            };
+            for (label, expected) in [
+                (public.clone(), Ok((0, public))),
+                (admitted.clone(), Ok((0, admitted))),
+                (withheld, Err(Refusal::Refused)),
+            ] {
+                world.query_parameters.insert(
+                    (id, query.parameters[0].id),
+                    Datum::new(Value::Number(Number::new(5.0)), label),
+                );
+                let mut read = |indexed: bool| {
+                    let bindings = Default::default();
+                    let authority = Default::default();
+                    let mut eval = Evaluator::new(
+                        &verified, &world, &viewer, &identity, &bindings, &authority,
+                    );
+                    eval.postings = indexed.then_some(&source);
+                    eval.query(id, &[], &mut labels, 100_000, &mut Default::default())
+                        .map(|out| (out.rows.len(), out.existence))
+                };
+                assert_eq!(read(false), expected);
+                assert_eq!(read(true), expected);
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
 fn t_tgt_14_mail_text_search_uses_declared_columns() {
     use commonfabric_core_ir::plan::*;
     let plan = compile_pattern(include_str!("main.ts"));

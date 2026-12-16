@@ -23,6 +23,13 @@ fn definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
     bytes
 }
 
+fn directory_definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
+    let mut bytes = definition(lineage, hash, id);
+    // Publication identifies both the owner partition and the class layout.
+    bytes.extend(b"owner:existence+searched-fields");
+    bytes
+}
+
 impl ExecSpaceCore {
     /// Directory indexes partition each stored relation by instance owner.
     pub(crate) fn directory_site(
@@ -31,8 +38,7 @@ impl ExecSpaceCore {
         hash: PlanHash,
         query: QueryId,
     ) -> binding::Result<Option<Site>> {
-        let mut bytes = definition(plan.header.lineage, hash, query);
-        bytes.extend(b"owner");
+        let bytes = directory_definition(plan.header.lineage, hash, query);
         let Some(ordinal) = snapshot.text_site(&bytes)? else {
             return Ok(None);
         };
@@ -75,17 +81,22 @@ impl ExecSpaceCore {
             .queries
             .iter()
             .filter_map(|(&id, query)| Site::new(plan, query, 0).map(|site| (id, site)));
-        let mut published = store.read(|s| s.published_text_sites(&lineage.0))?;
+        let (mut published, relations) =
+            store.read(|s| Ok((s.published_text_sites(&lineage.0)?, s.relations())))?;
         for (id, mut site) in sites {
-            let mut bytes = definition(lineage, hash, id);
-            bytes.extend(b"owner");
+            let relation = key(plan, site.relation);
+            if !relations.contains(&relation) {
+                continue;
+            }
+            let bytes = directory_definition(lineage, hash, id);
             if let Some(ordinal) = published.remove(&bytes) {
                 site.index.id = ordinal;
             } else {
-                site.index.id = store.write(|w| w.directory_text_ordinal(&bytes))?;
-                let relation = key(plan, site.relation);
-                if prepare(store, relation, &site, &bytes)? {
-                    backfill(store, relation, &site, &bytes)?;
+                // A single document can exceed the WAL budget. Reads scan
+                // until all batches and the publication have committed.
+                match build_directory_site(store, relation, &mut site, &bytes) {
+                    Err(Error::WalBudgetExceeded) => continue,
+                    result => result?,
                 }
             }
             batch.sites.entry(lineage).or_default().insert(id, site);
@@ -118,6 +129,25 @@ impl DirectoryText {
 // The installed root set uses consecutive ordinals starting at zero.
 // Directory plans enter independently and qualify every part by owner.
 const DIRECTORY_BASE: u32 = 1 << 31;
+
+fn build_directory_site(
+    store: &mut Store,
+    relation: RelationKey,
+    site: &mut Site,
+    definition: &[u8],
+) -> binding::Result<()> {
+    site.index.id = store.write(|w| w.directory_text_ordinal(definition))?;
+    if !prepare(store, relation, site, definition)? {
+        return Ok(());
+    }
+    let result = backfill(store, relation, site, definition);
+    if matches!(result, Err(Error::WalBudgetExceeded)) {
+        // Drain committed chunks while the source still holds their text.
+        // A write during scan fallback can replace or delete those rows.
+        prepare(store, relation, site, definition)?;
+    }
+    result
+}
 
 fn backfill(
     store: &mut Store,
@@ -359,15 +389,19 @@ fn change(
     let Some(row) = old.or(new) else {
         return Ok(());
     };
+    let field_label = |row: &Row, field: FieldId| {
+        row.field_labels
+            .get(&field.0)
+            .copied()
+            .unwrap_or(row.labels.derived)
+    };
     if let (Some(a), Some(b)) = (old, new)
         && a.occurrence == b.occurrence
         && a.owner == b.owner
         && a.partition == b.partition
-        && a.labels == b.labels
-        && (site.index.id < DIRECTORY_BASE || a.field_labels == b.field_labels)
-        && site.fields.iter().all(|f| {
-            a.fields.get(&f.0) == b.fields.get(&f.0)
-                && a.field_labels.get(&f.0) == b.field_labels.get(&f.0)
+        && a.labels.existence == b.labels.existence
+        && site.fields.iter().all(|&f| {
+            a.fields.get(&f.0) == b.fields.get(&f.0) && field_label(a, f) == field_label(b, f)
         })
     {
         return Ok(());
@@ -380,18 +414,7 @@ fn change(
     let after = new.map(|row| site.texts(row)).transpose()?;
     let document = |(row, fields, owner): (&Row, _, _)| -> binding::Result<_> {
         let mut classes = vec![row.labels.existence];
-        classes.extend(site.fields.iter().map(|f| {
-            row.field_labels
-                .get(&f.0)
-                .copied()
-                .unwrap_or(row.labels.derived)
-        }));
-        // Directory grants also constrain columns outside the search key.
-        // Keep their classes for admission without joining them to the score.
-        if site.index.id >= DIRECTORY_BASE {
-            classes.push(row.labels.derived);
-            classes.extend(row.field_labels.values());
-        }
+        classes.extend(site.fields.iter().map(|&f| field_label(row, f)));
         let position = row
             .occurrence
             .as_deref()
@@ -561,6 +584,124 @@ mod tests {
                 .unwrap();
         }
         site
+    }
+
+    #[test]
+    fn directory_search_keeps_one_part_when_an_unsearched_label_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        let mut plan = search_plan();
+        let fields = &mut plan.relations.get_mut(&REL).unwrap().fields;
+        fields.insert(COUNT, fields[&KEY].clone());
+        let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+            unreachable!()
+        };
+        fields.insert(COUNT, fields[&KEY].clone());
+        store.install_plan(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let hash = executable_hash(&plan).unwrap();
+        let sites = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let site = &sites.sites[&plan.header.lineage][&QUERY];
+        let mut row = empty([1; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+        row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+        row.fields
+            .insert(COUNT.0, Stored::text(&Text::from("other")));
+        row.field_labels.insert(KEY.0, 1);
+        store
+            .write(|w| {
+                for id in [1, 2] {
+                    row.id = [id; 32];
+                    w.upsert(relation, &row)?;
+                    change(w, site, None, Some(&row))?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        // Replacing a posting first removes its membership, even if the
+        // replacement would restore the same part and entry number.
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch(
+            "CREATE TRIGGER no_reindex BEFORE DELETE ON search_members BEGIN
+               SELECT RAISE(ABORT, 'unexpected posting replacement');
+             END;",
+        )
+        .unwrap();
+        let mut relabeled = row.clone();
+        relabeled.field_labels.insert(COUNT.0, 2);
+        let mut derived = relabeled.clone();
+        derived.labels.derived = 3;
+        for (old, new) in [(&row, &relabeled), (&relabeled, &derived)] {
+            store
+                .write(|w| {
+                    w.upsert(relation, new)?;
+                    change(w, site, Some(old), Some(new))
+                })
+                .unwrap();
+        }
+        store
+            .read(|s| {
+                let parts = s.text_classes_for(site.index, &row.owner)?;
+                assert_eq!(parts.len(), 1);
+                assert_eq!(parts[0].1, [0, 1]);
+                assert_eq!(s.text_numbers(site.index, &row.owner)?.len(), 2);
+                assert!(!s.projection_admitted(relation, &row.owner, |id| id != 2)?);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn directory_search_waits_for_the_relation_and_a_complete_backfill() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        let plan = search_plan();
+        let hash = executable_hash(&plan).unwrap();
+        let ensure =
+            |store: &mut Store| ExecSpaceCore::ensure_directory_text(store, &plan, hash).unwrap();
+        assert!(ensure(&mut store).sites.is_empty());
+        store.install_plan(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let mut row = empty([1; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+        row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+        let index = ensure(&mut store).sites[&plan.header.lineage][&QUERY].index;
+        store
+            .write(|w| {
+                w.unpublish_text_site(index)?;
+                w.upsert(relation, &row)?;
+                row.id = [2; 32];
+                w.upsert(relation, &row)
+            })
+            .unwrap();
+        // Force one indivisible posting write past the WAL frame budget.
+        let db = rusqlite::Connection::open(store.path()).unwrap();
+        db.execute_batch(
+            "CREATE TABLE padding(data BLOB);
+             CREATE TRIGGER oversized AFTER INSERT ON search_members WHEN NEW.n=2 BEGIN
+               INSERT INTO padding VALUES(zeroblob(3145728));
+             END;",
+        )
+        .unwrap();
+        assert!(ensure(&mut store).sites.is_empty());
+        store
+            .read(|s| {
+                assert!(ExecSpaceCore::directory_site(s, &plan, hash, QUERY)?.is_none());
+                assert_eq!(s.scan_relation(relation)?.len(), 2);
+                Ok(())
+            })
+            .unwrap();
+        store.write(|w| w.delete(relation, &[1; 32])).unwrap();
+        db.execute_batch("DROP TRIGGER oversized").unwrap();
+        assert_eq!(
+            ensure(&mut store).sites[&plan.header.lineage][&QUERY].index,
+            index
+        );
+        assert_eq!(
+            store
+                .read(|s| s.text_numbers(index, &row.owner))
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

@@ -2618,6 +2618,12 @@ fn search_window(s: &Server, size: usize) -> u64 {
     }
     let count = s.ok(&["read", &format!("{app}/total")]);
     assert_eq!(scalar(&count).as_f64(), Some(1000.0), "{count}");
+    let cursor = parse_lenient(count["rows"][0].as_str().unwrap(), None).unwrap();
+    let Some(commonfabric_core_client::Entity::Row(id)) = cursor.entity() else {
+        panic!("Missing count row identity")
+    };
+    let rest = s.ok(&["read", &format!("{app}/total"), "--after", &hex::encode(id)]);
+    assert_eq!(rest["rows"], json!([]), "{rest}");
     let log = work(s, "subscribe", || {
         let reply = s.ok(&["read", &format!("{app}/hits")]);
         assert_eq!(reply["rows"].as_array().map(Vec::len), Some(5), "{reply}");

@@ -586,6 +586,76 @@ fn withheld_part_postings_and_rows_are_never_read() {
 }
 
 #[test]
+fn t_search_3_withheld_matches_cannot_make_a_readable_rare_word_common() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rare.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    // Only the rare-word rule can retain the oldest match beyond the recent window.
+    let visible = (0..10_002)
+        .map(|n| Note::new(n, if n == 0 { "rare" } else { "other" }, "common"))
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &visible);
+    let options = reference::Options {
+        any: true,
+        ..Default::default()
+    };
+    let mut viewer = Viewer::new(&[0]);
+    let mut run = |store: &Store| {
+        let result = search(
+            &mut store.reader().unwrap(),
+            &source(FIRST),
+            &mut viewer,
+            "rare common",
+            &options,
+            window(5),
+            RowMode::Strict,
+        )
+        .unwrap();
+        let stats: (usize, f64, f64, usize, usize) = Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT a.n_rows, 1.0*a.n_tokens/a.n_rows, 1.0*b.n_tokens/b.n_rows, r.df, c.df
+                 FROM search_parts p
+                 JOIN search_stats a USING(part) JOIN search_stats b USING(part)
+                 JOIN search_term_stats r USING(part) JOIN search_term_stats c USING(part)
+                 WHERE p.idx=? AND p.conf=0 AND a.field=0 AND b.field=1
+                   AND r.term='rare' AND c.term='common'",
+                [FIRST.id],
+                |row| row.try_into(),
+            )
+            .unwrap();
+        (result, stats)
+    };
+    let (before, stats) = run(&store);
+    assert_eq!(stats, (10_002, 1.0, 1.0, 1, 10_002));
+    assert_eq!(before.work.rows_scored, 10_001);
+    assert_eq!(before.hits[0].cursor.position, 0);
+    assert_reference(
+        &before,
+        &visible.iter().collect::<Vec<_>>(),
+        "rare common",
+        &options,
+        0,
+        5,
+    );
+    let hidden = (10_002..20_003)
+        .map(|n| {
+            let mut note = Note::new(n, "rare rare rare", "rare rare");
+            note.existence = 8;
+            note.contribution = 8;
+            note
+        })
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &hidden);
+    let (after, updated) = run(&store);
+    assert_eq!(updated, stats);
+    assert_eq!(result_bits(&after), result_bits(&before));
+    assert_eq!(after.label, before.label);
+    assert_eq!(after.work, before.work);
+}
+
+#[test]
 fn index_and_statistics_match_rebuild_through_changes_recovery_and_parking() {
     use commonfabric_core_store::park::{ParkSchedule, ParkedSpace, SpaceLifecycle};
 
@@ -1213,7 +1283,6 @@ fn check_text_reads(large: u64) {
         reader.take_work();
         let found = read(&mut reader, "needle");
         let work = reader.take_work();
-        eprintln!("{size} rows: {work:?}");
         assert_eq!(found.work.rows_scored, 1);
         assert_eq!(found.work.postings_read, 1);
         assert_eq!(work.rows_decoded, 1);

@@ -94,7 +94,13 @@ export function searchText<Row>(
   const entryNumbers = plainSearchNumbers(rows);
   const order = Array.from(frequencies.keys()).reverse();
   if (entryNumbers) {
-    order.sort((a, b) => Number(entryNumbers[b] - entryNumbers[a]));
+    order.sort((a, b) =>
+      entryNumbers[b] > entryNumbers[a]
+        ? 1
+        : entryNumbers[b] < entryNumbers[a]
+        ? -1
+        : 0
+    );
   }
   let recent = 0;
   const selected = new Set<number>();

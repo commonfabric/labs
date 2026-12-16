@@ -623,10 +623,10 @@ impl Read {
                 &Default::default(),
             )
             .ok()?;
-            prepared = Some(result);
-            if !reference {
+            if result.cursor_applied {
                 page.after = None;
             }
+            prepared = Some(result);
         }
         let mut eval = Evaluator::new(
             verified,

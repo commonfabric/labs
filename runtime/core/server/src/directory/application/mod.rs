@@ -268,9 +268,14 @@ impl Live {
             return Ok(self);
         };
         let missing_site = self.reader.borrow_mut().read(|s| {
+            let relations = s.relations();
             for (&id, query) in &plan.plan.queries {
-                if commonfabric_core_exec::eval::postings::Site::windowed(&plan.plan, query)
-                    .is_some()
+                if let Some(site) =
+                    commonfabric_core_exec::eval::postings::Site::windowed(&plan.plan, query)
+                    && relations.contains(&RelationKey {
+                        lineage: plan.plan.header.lineage,
+                        relation: site.relation,
+                    })
                     && ExecSpaceCore::directory_site(s, &plan.plan, plan.hash, id)?.is_none()
                 {
                     return Ok(true);
@@ -983,7 +988,8 @@ impl Execution<'_> {
             target.row.fields.insert(address.field.0, v.value.clone());
             target.row.field_labels.insert(address.field.0, v.label);
         }
-        if !seeks.is_empty() {
+        let mut search_classes = std::collections::BTreeSet::new();
+        if !seeks.is_empty() || pending_search.is_some() {
             let peer = peer?;
             let viewer = reads::Viewer {
                 store: &store,
@@ -993,7 +999,11 @@ impl Execution<'_> {
                 admits: &|l| peer.verified.admits_label(l),
                 delegated: &|l| peer.verified.admits_read_label(l),
             };
-            for &(relation, _) in seeks.keys() {
+            for relation in seeks
+                .keys()
+                .map(|&(relation, _)| relation)
+                .chain(pending_search.iter().map(|site| site.relation))
+            {
                 let key = RelationKey {
                     lineage: plan.header.lineage,
                     relation,
@@ -1005,32 +1015,14 @@ impl Execution<'_> {
                     return None;
                 }
             }
-        }
-        let mut search_classes = std::collections::BTreeSet::new();
-        if let Some(site) = &pending_search {
-            let peer = peer?;
-            let viewer = reads::Viewer {
-                store: &store,
-                clearance: &clearance,
-                has_read_grant: peer.verified.has_read_grant(),
-                grant: delegated.map(|p| crate::describe::clearance_at(p, &store, time)),
-                admits: &|l| peer.verified.admits_label(l),
-                delegated: &|l| peer.verified.admits_read_label(l),
-            };
-            reader
-                .read(|s| {
-                    for (_, components) in s.text_classes_for(site.index, &instance)? {
-                        if !components
-                            .iter()
-                            .all(|&id| viewer.admits_projection_class(id))
-                        {
-                            return Ok(None);
-                        }
-                        search_classes.extend(components.into_iter().take(site.fields.len() + 1));
-                    }
-                    Ok(Some(()))
-                })
-                .ok()??;
+            if let Some(site) = &pending_search {
+                for (_, components) in reader
+                    .read(|s| s.text_classes_for(site.index, &instance))
+                    .ok()?
+                {
+                    search_classes.extend(components);
+                }
+            }
         }
         let mut grouped_labels = vec![];
         let mut withheld_membership = None;

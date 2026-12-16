@@ -1835,7 +1835,9 @@ impl<'a> Lower<'a, '_> {
                     };
                     let mut indexed = false;
                     let rank = &self.plan.functions[function.0 as usize];
-                    if let Operator::Scan { relation } = pipe.nodes[from.node.0 as usize].operator
+                    if pipe.skip.is_none()
+                        && let Operator::Scan { relation } =
+                            pipe.nodes[from.node.0 as usize].operator
                         && let Some(&key) = rank.calls.first()
                         && let Some(columns) = self.plan.text_columns(key, relation)
                         && let Some(SearchSpec::Text { weights, .. }) = rank

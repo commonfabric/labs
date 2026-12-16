@@ -219,6 +219,8 @@ pub struct Prepared {
     observation: TimedLabel,
     hits: fts::Results,
     pub rows: Vec<binding::Row>,
+    /// The page cursor has already been applied to the ranked rows.
+    pub cursor_applied: bool,
 }
 
 pub struct Page<'a> {
@@ -305,9 +307,13 @@ impl Read<'_, '_> {
         let text = self.argument(&site.target, params)?;
         self.value(&text)?;
         if *text.value == Value::Undefined && site.ranked {
+            if let Some(spec) = slice(query) {
+                self.window_bounds(spec, params, 0)?;
+            }
             return Ok(Prepared {
                 query: id,
                 site: site.clone(),
+                cursor_applied: false,
                 observation: self.observation.clone(),
                 rows: vec![],
                 hits: fts::Results {
@@ -401,6 +407,7 @@ impl Read<'_, '_> {
             return Ok(Prepared {
                 query: id,
                 site: site.clone(),
+                cursor_applied: false,
                 observation: self.observation.clone(),
                 rows: vec![],
                 hits: fts::Results {
@@ -419,11 +426,7 @@ impl Read<'_, '_> {
             .map_err(|_| Refusal::Missing)?
         {
             let mut label = self.labels.public();
-            for (i, c) in components
-                .into_iter()
-                .take(site.fields.len() + 1)
-                .enumerate()
-            {
+            for (i, c) in components.into_iter().enumerate() {
                 if i == 0 {
                     known.insert(c);
                 }
@@ -485,6 +488,7 @@ impl Read<'_, '_> {
             return Ok(Prepared {
                 query: id,
                 site: site.clone(),
+                cursor_applied: false,
                 observation: self.observation.clone(),
                 hits: ranked.output,
                 rows: vec![],
@@ -496,6 +500,7 @@ impl Read<'_, '_> {
             hits.drain(..offset.min(hits.len()));
             hits.truncate(count);
         }
+        let mut cursor_applied = false;
         if let Some(page) = &page {
             if let Some(after) = page.after {
                 let at = hits
@@ -503,6 +508,7 @@ impl Read<'_, '_> {
                     .position(|hit| hit.cursor.row.id == after.as_bytes())
                     .ok_or(Refusal::Missing)?;
                 hits.drain(..=at);
+                cursor_applied = true;
             }
             hits.truncate(page.count);
         }
@@ -531,6 +537,7 @@ impl Read<'_, '_> {
         Ok(Prepared {
             query: id,
             site: site.clone(),
+            cursor_applied,
             hits,
             rows,
             observation: self.observation.clone(),
