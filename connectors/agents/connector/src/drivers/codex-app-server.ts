@@ -21,7 +21,7 @@ import {
   type CommandPermissions,
   permissionDecision,
 } from "./command-events.ts";
-import { CodexJsonlClient } from "./codex-jsonl-client.ts";
+import { CodexJsonlClient, CodexServerError } from "./codex-jsonl-client.ts";
 import { normalizeSourceId } from "../session-contract.ts";
 
 export interface CodexAppServerLaunch {
@@ -58,6 +58,7 @@ export function codexServerRequestPolicy(
 }
 
 /** The server requests `codexPermissionRequest()` describes. */
+const ACCOUNT_LIMITS_UPDATED = "account/rateLimits/updated";
 const CODEX_APPROVALS = new Set([
   "item/commandExecution/requestApproval",
   "item/fileChange/requestApproval",
@@ -141,6 +142,8 @@ export function codexPermissionRequest(
 /** The permission requests of one turn, with the items the turn announced. */
 interface CodexTurnPermissions extends CommandPermissions {
   items: Map<string, Record<string, unknown>>;
+  /** One promise per request not yet answered, settled once its answer is. */
+  answers: Set<Promise<void>>;
 }
 
 /**
@@ -402,16 +405,15 @@ export class CodexAppServerDriver implements AgentDriver {
     };
     this.#client = new CodexJsonlClient(launch.command, config.cwd, {
       env: this.#env,
-      handleServerRequest: (method, params) =>
-        this.#answerServerRequest(method, record(params)),
+      handleServerRequest: (method, params, answered) =>
+        this.#answerServerRequest(method, record(params), answered),
     });
     this.#client.onNotification((notification) => {
       const params = record(notification.params);
-      if (notification.method === "account/rateLimits/updated") {
+      if (notification.method === ACCOUNT_LIMITS_UPDATED) {
         // The limits belong to the account, so every running command hears.
-        const usage = codexUsage(notification.params);
         for (const events of this.#turnEvents.values()) {
-          events.sink(notification, { usage });
+          this.#route(events, notification);
         }
         return;
       }
@@ -425,8 +427,7 @@ export class CodexAppServerDriver implements AgentDriver {
       }
       const events = this.#turnEvents.get(threadId);
       if (!events) return;
-      if (events.turnId === undefined) events.held.push(notification);
-      else this.#deliver(events, notification);
+      this.#route(events, notification);
     });
     this.source = {
       id: normalizeSourceId(config.id),
@@ -556,6 +557,7 @@ export class CodexAppServerDriver implements AgentDriver {
         decide: options.onPermissionRequest,
         controller: new AbortController(),
         items: new Map<string, Record<string, unknown>>(),
+        answers: new Set<Promise<void>>(),
       }
       : undefined;
     if (permissions) this.#permissions.set(nativeSessionId, permissions);
@@ -641,8 +643,11 @@ export class CodexAppServerDriver implements AgentDriver {
         "Codex cancel is available only for a connector-owned turn",
       );
     }
-    // A request nobody will answer is answered `cancel` before the interrupt.
-    this.#permissions.get(nativeSessionId)?.controller.abort();
+    // A request nobody will answer is answered `cancel`, and Codex has that
+    // answer before the interrupt.
+    const permissions = this.#permissions.get(nativeSessionId);
+    permissions?.controller.abort();
+    await Promise.all(permissions?.answers ?? []);
     await this.#client.call("turn/interrupt", {
       threadId: nativeSessionId,
       turnId,
@@ -679,6 +684,18 @@ export class CodexAppServerDriver implements AgentDriver {
         expectedTurnId: turnId,
       });
     } catch (error) {
+      if (!(error instanceof CodexServerError)) {
+        // Codex never answered, so it may have taken the input.
+        return {
+          status: "unknown",
+          providerOperationId: turnId,
+          error: {
+            code: "steer-outcome-unknown",
+            message: String(error),
+            retryable: false,
+          },
+        };
+      }
       // Codex refuses a steer whose turn has ended; the input was not taken.
       return {
         status: "failed",
@@ -724,7 +741,17 @@ export class CodexAppServerDriver implements AgentDriver {
    * Delivers a thread's notification as an event of the command's turn. One
    * that names another turn of the thread is not the command's.
    */
+  /** Delivers `notification`, once Codex has named the command's turn. */
+  #route(events: CodexTurnEvents, notification: Record<string, unknown>) {
+    if (events.turnId === undefined) events.held.push(notification);
+    else this.#deliver(events, notification);
+  }
+
   #deliver(events: CodexTurnEvents, notification: Record<string, unknown>) {
+    if (notification.method === ACCOUNT_LIMITS_UPDATED) {
+      events.sink(notification, { usage: codexUsage(notification.params) });
+      return;
+    }
     const turnId = notifiedTurn(record(notification.params));
     if (turnId !== undefined && turnId !== events.turnId) return;
     events.sink(notification, { message: codexLiveMessage(notification) });
@@ -740,11 +767,14 @@ export class CodexAppServerDriver implements AgentDriver {
   async #answerServerRequest(
     method: string,
     params: Record<string, unknown>,
+    answered: Promise<void>,
   ): Promise<Record<string, unknown>> {
     const permissions = typeof params.threadId === "string"
       ? this.#permissions.get(params.threadId)
       : undefined;
     if (!permissions) return codexServerRequestPolicy(method);
+    permissions.answers.add(answered);
+    answered.then(() => permissions.answers.delete(answered));
     if (!CODEX_APPROVALS.has(method)) {
       const decision = await permissionDecision(
         permissions.decide,

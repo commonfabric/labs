@@ -16,9 +16,14 @@ import { CodexAppServerDriver } from "../../src/drivers/codex-app-server.ts";
  * - `steer me`: stays open until a `turn/steer`, then echoes the steering
  *   input as a user message and completes.
  * - `refuse steer`: stays open, and answers a `turn/steer` with an error.
+ * - `die on steer`: stays open, and exits at a `turn/steer` without answering.
+ * - `report limits`: announces the account's limits and completes.
+ * - `report limits early`: as `report limits`, but announces the turn and the
+ *   limits before it answers `turn/start`.
  *
- * A `turn/interrupt` completes an open turn as `interrupted`, except while a
- * server request is unanswered: that turn ends only with the answer.
+ * A `turn/interrupt` completes an open turn as `interrupted`. One that arrives
+ * while a server request is unanswered reports `params.answer` as
+ * `unanswered`, and the turn ignores the answer that follows.
  */
 const FAKE_CODEX_APP_SERVER = String.raw`#!/usr/bin/env python3
 import json, sys
@@ -38,6 +43,7 @@ turn = None
 turns = 0
 asked = None
 refuse = False
+die = False
 
 def complete(status, extra=None):
     global turn, asked
@@ -76,10 +82,15 @@ for line in sys.stdin:
         turn_id = "turn-" + str(turns)
         turn = (thread, turn_id)
         refuse = text == "refuse steer"
+        die = text == "die on steer"
         result = {"turn": {"id": turn_id}}
         scope = {"threadId": thread, "turnId": turn_id}
         started = {"method": "turn/started", "params": {"threadId": thread, "turn": {"id": turn_id, "status": "inProgress"}}}
-        if text == "stream early":
+        if text == "report limits early":
+            send(started)
+            send({"method": "account/rateLimits/updated", "params": {"rateLimits": RATE_LIMITS}})
+            after.append("complete")
+        elif text == "stream early":
             send(started)
             send({"method": "item/completed", "params": {"threadId": thread, "turnId": "turn-0", "item": {"id": "item-stale", "type": "agentMessage", "text": "earlier"}}})
         else:
@@ -108,6 +119,8 @@ for line in sys.stdin:
         elif text == "ask user":
             asked = 902
             after.append({"id": 902, "method": "item/tool/requestUserInput", "params": dict(scope, itemId="item-ask", questions=[])})
+    elif method == "turn/steer" and die:
+        sys.exit(0)
     elif method == "turn/steer":
         if turn is None or params.get("expectedTurnId") != turn[1] or refuse:
             send({"id": message["id"], "error": {"code": -32600, "message": "no active turn to steer"}})
@@ -116,14 +129,16 @@ for line in sys.stdin:
         after.append({"method": "item/completed", "params": {"threadId": turn[0], "turnId": turn[1], "item": {"id": "item-steer", "type": "userMessage", "content": params["input"]}}})
         after.append("complete")
     elif method == "turn/interrupt":
-        if turn is not None and asked is None:
-            after.append("interrupt")
+        if turn is not None:
+            after.append("interrupt" if asked is None else "interrupt unanswered")
     send({"id": message["id"], "result": result})
     for item in after:
         if item == "complete":
             complete("completed")
         elif item == "interrupt":
             complete("interrupted")
+        elif item == "interrupt unanswered":
+            complete("interrupted", {"answer": "unanswered"})
         else:
             send(item)
 `;

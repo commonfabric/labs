@@ -64,6 +64,9 @@ async function* lines(
   }
 }
 
+/** The error of a request the server answered with a JSON-RPC error. */
+export class CodexServerError extends Error {}
+
 export class CodexJsonlClient {
   readonly #command: string[];
   readonly #cwd?: string;
@@ -291,7 +294,9 @@ export class CodexJsonlClient {
           this.#pending.delete(message.id);
           if (hasError) {
             const error = message.error as JsonRpcError;
-            pending.reject(new Error(error.message || JSON.stringify(error)));
+            pending.reject(
+              new CodexServerError(error.message || JSON.stringify(error)),
+            );
           } else {
             pending.resolve(message.result);
           }

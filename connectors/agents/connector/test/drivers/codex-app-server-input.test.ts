@@ -1,6 +1,6 @@
 import { expect } from "@std/expect";
 
-import type { DriverEvent } from "../../src/types.ts";
+import type { CommandExecutionResult, DriverEvent } from "../../src/types.ts";
 import { startFakeCodexDriver } from "./fake-codex-app-server.ts";
 import { describe, it } from "@commonfabric/test-support/test";
 
@@ -82,6 +82,26 @@ describe("CodexAppServerDriver", () => {
           expect(refused.error?.code).toBe("steer-refused");
           expect(refused.error?.message).toContain("no active turn to steer");
           expect(result.status).toBe("failed");
+        } finally {
+          await f.stop();
+        }
+      });
+
+      it("returns a `steer-outcome-unknown` unknown outcome when Codex exits without answering the steer", async () => {
+        const f = await startFakeCodexDriver();
+        try {
+          const sent: Array<Promise<CommandExecutionResult>> = [];
+          const result = await f.driver.prompt("thread-1", {
+            text: "die on steer",
+          }, {
+            onCancellationReady: () => {
+              sent.push(f.driver.sendInput("thread-1", { text: "go left" }));
+            },
+          });
+          const [steered] = await Promise.all(sent);
+          expect(steered.status).toBe("unknown");
+          expect(steered.error?.code).toBe("steer-outcome-unknown");
+          expect(result.status).toBe("unknown");
         } finally {
           await f.stop();
         }

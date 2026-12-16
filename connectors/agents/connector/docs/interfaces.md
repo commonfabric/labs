@@ -705,7 +705,9 @@ for a turn started by this connector instance. Rename calls `thread/name/set`.
 `sendInput()` calls `turn/steer` with the input and, as `expectedTurnId`, the
 turn this connector instance started for the thread. Codex adds the input to
 that turn. A steer Codex refuses, as it does once the turn has ended, returns a
-failure with code `steer-refused`.
+failure with code `steer-refused`. A steer Codex never answers, because the app
+server exited or stopped first, returns an unknown outcome with code
+`steer-outcome-unknown`: Codex may have taken the input.
 
 With `onEvent`, the driver delivers the notifications whose `params.threadId`
 names the prompt's thread, from before `thread/resume` until `turn/completed`. A
@@ -713,8 +715,8 @@ notification that arrives before `turn/start` answers is held until the answer
 names the turn. A notification that names a different turn, as one does that
 another client of the same app server started, is not delivered; one that names
 no turn is. An `account/rateLimits/updated` notification names no thread and is
-delivered to every running command. Other notifications without a thread ID are
-not delivered.
+delivered to every running command, in its place among that command's other
+notifications. Other notifications without a thread ID are not delivered.
 
 The driver resumes threads and does not create them, so a thread's own approval
 policy and sandbox decide which actions ask for approval. A thread that has
@@ -729,16 +731,19 @@ running prompt has an `onPermissionRequest` callback go to that callback. The
 answer is the Codex decision the chosen option names, in the form the request's
 `availableDecisions` gave it. A file-change request names only its item, so the
 request's `input` takes the changes from the `item/started` notification for
-that item. Cancelling the prompt answers its undecided requests `cancel` before
-it sends `turn/interrupt`. Approval requests for any other thread are declined.
-Any other server request for such a thread reaches the callback with the
-request's method as `tool`, its `params` as `input`, and no options; the
-decision's `native` is sent as the request's result, and a decision without
-`native` refuses the request with a JSON-RPC error, as does any server request
-for a thread with no callback. The transport answers server requests without
-holding up the messages that follow them. When `allowDangerFullAccess` is true,
-connector-owned turns set approval policy to `never` and sandbox policy to
-`dangerFullAccess`.
+that item. Cancelling the prompt answers its undecided requests `cancel` and
+sends `turn/interrupt` only once those answers are written. Approval requests
+for any other thread are declined. Any other server request for such a thread
+reaches the callback with the request's method as `tool`, its `params` as
+`input`, and no options; the decision's `native` is sent as the request's
+result, and a decision without `native` refuses the request with a JSON-RPC
+error, as does any server request for a thread with no callback. The transport
+answers server requests without holding up the messages that follow them. An
+answer goes only to the app server process that asked: one decided after that
+process has gone is dropped, and a failure to write one to a running process
+ends the transport, which rejects all pending requests. When
+`allowDangerFullAccess` is true, connector-owned turns set approval policy to
+`never` and sandbox policy to `dangerFullAccess`.
 
 ### Agent Client Protocol
 

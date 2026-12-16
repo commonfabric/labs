@@ -88,6 +88,28 @@ describe("CodexAppServerDriver", () => {
         }
       });
 
+      it("delivers an `account/rateLimits/updated` notification that arrives before Codex names the turn after the turn's notifications that arrived before it", async () => {
+        const f = await startFakeCodexDriver();
+        try {
+          const events: DriverEvent[] = [];
+          await f.driver.prompt("thread-1", { text: "report limits early" }, {
+            onEvent: (event) => {
+              events.push(event);
+            },
+          });
+          expect(
+            events.map((event) => (event.native as { method: string }).method),
+          ).toEqual([
+            "turn/started",
+            "account/rateLimits/updated",
+            "turn/completed",
+          ]);
+          expect(events[1].usage?.limits).toEqual(LIMITS);
+        } finally {
+          await f.stop();
+        }
+      });
+
       it("delivers no `usage` with a thread's own notifications", async () => {
         const f = await startFakeCodexDriver();
         try {
