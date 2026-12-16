@@ -971,6 +971,17 @@ pub(crate) fn bind_inputs(
         return Some(());
     }
     let lock = PlanLock::parse(std::str::from_utf8(lock?).ok()?).ok()?;
+    bind_locked_inputs(plan, &lock, policy, bindings, rows, public)
+}
+
+pub(crate) fn bind_locked_inputs(
+    plan: &ExecutablePlan,
+    lock: &PlanLock,
+    policy: &mut BrowserPolicy,
+    bindings: &BTreeMap<InputId, Binding>,
+    rows: &mut Vec<ConfirmedRow>,
+    public: &commonfabric_core_kernel::TimedLabel,
+) -> Option<()> {
     let mut resolved = 0;
     for (path, &number) in &lock.relations.active {
         let relation = RelationId(number);

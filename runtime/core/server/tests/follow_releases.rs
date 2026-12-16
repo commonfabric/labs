@@ -1,5 +1,5 @@
-//! A directory reopened under a stricter prediction rule must still admit
-//! an owner save or a signed release without exposing the rejected root.
+//! Exercises Home upgrades across server restarts, including schema changes
+//! and recovery from a root rejected by the current verifier.
 #![cfg(not(target_arch = "wasm32"))]
 
 #[allow(dead_code)]
@@ -11,10 +11,13 @@ mod release_cli;
 #[path = "support/socket.rs"]
 mod socket;
 
+use commonfabric_core_compiler::{CompileResponse, LockMode, PlanLock, compile_in_process};
 use commonfabric_core_identity::SigningKey;
+use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_ir::plan::{
     PlanHash, Prediction, TemplateNode, decode_executable, executable_hash,
 };
+use commonfabric_core_server::directory::system::HOME_ROOT;
 use commonfabric_core_server::protocol::*;
 use commonfabric_core_store::{
     binding::{Row, SourcePlan, Store},
@@ -113,9 +116,7 @@ fn retain_rejected(path: &Path) -> Retained {
         )
     })
     .unwrap();
-    let lock =
-        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&files.lock).unwrap())
-            .unwrap();
+    let lock = PlanLock::parse(std::str::from_utf8(&files.lock).unwrap()).unwrap();
     let relation = RelationKey {
         lineage: root.lineage,
         relation: *plan.relations.keys().next().unwrap(),
@@ -309,4 +310,111 @@ async fn owner_save_repairs_rejected_home() {
 #[tokio::test]
 async fn automatic_release_repairs_rejected_home() {
     recover(true).await;
+}
+
+#[test]
+fn home_lineage_is_pinned_to_the_original_pattern_names() {
+    assert_eq!(
+        HOME_ROOT.plan.header.lineage.0,
+        content_hash(br#"["Home","InboxNotice","NoteCard","SpaceDetails","TaskCard"]"#)
+    );
+}
+
+#[test]
+fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the_follower() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    let s = Server::start(root, &cli);
+    let home = s.call(1, &["home", "create", "--lock", "home.lock"]);
+    let base = home["address"].as_str().unwrap();
+    let lineage = home["lineage"].as_str().unwrap();
+    let catalog = base.replace(&did(1), &did(9));
+
+    // Retiring a draft field and a collection reserves their IDs. Startup
+    // must allocate fresh IDs when the bundle declares them again.
+    for (file, source) in &HOME_ROOT.request.modules {
+        let earlier = source
+            .replace("spaceLabel: Draft;", "")
+            .replace("spaceLabel", "title")
+            .replace(
+                "directory: PerSpace<Private<Default<{ label: string }[], []>>>;",
+                "",
+            )
+            .replace("state.directory", "state.spaces")
+            .replace("home.label", "home.name");
+        fs::write(root.join(file), earlier).unwrap();
+    }
+    let earlier = s.call(
+        9,
+        &[
+            "save",
+            &catalog,
+            "main.tsx",
+            "--lock",
+            "home.lock",
+            "--update-lock",
+        ],
+    );
+    s.call(9, &["publish", &catalog, lineage, "--offer-source"]);
+    assert_eq!(
+        s.call(1, &["wake-followers", &catalog, lineage])["woken"],
+        1
+    );
+    assert_eq!(
+        s.call(1, &["resolve", &format!("{base}/~root")])["target"]["plan_hash"],
+        earlier["plan_hash"]
+    );
+    drop(s);
+
+    let mut request = HOME_ROOT.request.clone();
+    request.lock = Some(PlanLock::parse(earlier["lock"].as_str().unwrap()).unwrap());
+    request.lock_mode = LockMode::Update;
+    let CompileResponse::Analyzed {
+        executable: Some(updated),
+        ..
+    } = compile_in_process(&request)
+    else {
+        panic!("Cannot extend the Home lock")
+    };
+    let fresh = &HOME_ROOT.compiled.updated_lock;
+    let session = fresh.relations.active["entry#Home/PerSession"];
+    assert_ne!(
+        updated.updated_lock.fields[&session].active["spaceLabel"],
+        fresh.fields[&session].active["spaceLabel"]
+    );
+    assert_ne!(
+        updated.updated_lock.relations.active["entry#Home.directory"],
+        fresh.relations.active["entry#Home.directory"]
+    );
+    assert_ne!(updated.plan_hash, HOME_ROOT.hash().0);
+    let expected = hex::encode(updated.plan_hash);
+    for _ in 0..2 {
+        let s = Server::start(root, &cli);
+        let catalog = s.address(&catalog);
+        let publications = s.call(9, &["publications", &catalog]);
+        let head = publications["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edit| &edit["fields"])
+            .find(|row| row["1"] == lineage)
+            .unwrap();
+        assert_eq!(head["4"], hex::encode(3u64.to_le_bytes()));
+        assert_eq!(head["5"], expected);
+        assert_eq!(
+            s.call(1, &["wake-followers", &catalog, lineage])["woken"],
+            1
+        );
+        let resolved = s.call(1, &["resolve", &format!("{}/~root", s.address(base))]);
+        assert_eq!(
+            resolved["address"],
+            s.address(home["instance"].as_str().unwrap())
+        );
+        assert_eq!(resolved["target"]["plan_hash"], expected);
+        assert_eq!(
+            s.call(1, &["read", &format!("{}/~root/spaces", s.address(base))])["status"],
+            "first"
+        );
+    }
 }

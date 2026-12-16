@@ -17,7 +17,9 @@ use commonfabric_core_abi::{
     administration::{Condition, Options, Report},
     source::{self as wire, SaveResult, SourceMessage},
 };
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, PlanLock};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, CompiledPlan, LockMode, PlanLock,
+};
 use commonfabric_core_exec::space_instance::{
     self as core, AdminError, CompiledSave, SaveCondition, SaveRefusal, SaveRequest, Saved,
 };
@@ -635,10 +637,7 @@ struct Prepared {
     lock: PlanLock,
 }
 impl Prepared {
-    fn new(
-        request: &CompileRequest,
-        compiled: Box<commonfabric_core_compiler::CompiledPlan>,
-    ) -> HostResult<Self> {
+    fn new(request: &CompileRequest, compiled: Box<CompiledPlan>) -> HostResult<Self> {
         if request.lock_mode == LockMode::Check
             && request.lock.as_ref() != Some(&compiled.updated_lock)
         {
@@ -876,16 +875,14 @@ pub(super) fn replay(
 }
 
 impl Live {
-    /// Installs a bundled compile through the same owner, lock and revision
-    /// checks as a signed save. A restart may find a save awaiting publication.
-    pub(super) fn save_system(
-        &mut self,
-        session: core::Session,
+    /// Resolves the bundled plan against IDs reserved by earlier releases.
+    pub(super) fn compile_system(
+        &self,
         pattern: &super::system::Pattern,
-    ) -> HostResult<()> {
+    ) -> HostResult<(CompileRequest, Box<CompiledPlan>)> {
         let lineage = pattern.plan.header.lineage;
-        let current = self.core.running(lineage);
-        let prior = self
+        let mut request = pattern.request.clone();
+        request.lock = self
             .core
             .lineage_lock(lineage)?
             .map(|bytes| -> HostResult<_> {
@@ -893,15 +890,7 @@ impl Live {
                     .map_err(|_| "Invalid system lock".into())
             })
             .transpose()?;
-        let previous = prior
-            .as_ref()
-            .map(PlanLock::upgrade_snapshot)
-            .transpose()
-            .map_err(|_| "Invalid system lock")?;
-        // A new declaration must honor the reservations made by earlier releases.
-        let mut request = pattern.request.clone();
-        let compiled = if let Some(lock) = prior.as_ref() {
-            request.lock = Some(lock.clone());
+        let compiled = if request.lock.is_some() {
             request.lock_mode = LockMode::Update;
             let CompileResponse::Analyzed {
                 executable: Some(compiled),
@@ -914,6 +903,25 @@ impl Live {
         } else {
             Box::new(pattern.compiled.clone())
         };
+        Ok((request, compiled))
+    }
+
+    /// Installs a bundled compile through the same owner, lock and revision
+    /// checks as a signed save.
+    pub(super) fn save_system(
+        &mut self,
+        session: core::Session,
+        lineage: LineageId,
+        request: CompileRequest,
+        compiled: Box<CompiledPlan>,
+    ) -> HostResult<()> {
+        let current = self.core.running(lineage);
+        let previous = request
+            .lock
+            .as_ref()
+            .map(PlanLock::upgrade_snapshot)
+            .transpose()
+            .map_err(|_| "Invalid system lock")?;
         let mut prepared = Prepared::new(&request, compiled)?;
         let mut imports = std::mem::take(&mut prepared.installed);
         self.include_prior(lineage, &mut imports)?;
@@ -948,7 +956,7 @@ impl Live {
                     check: false,
                     branch: None,
                     now_ms: now() as i64,
-                    expected_plan_hash: Some(pattern.hash()),
+                    expected_plan_hash: Some(PlanHash(prepared.hash)),
                 },
                 || {
                     Ok(CompiledSave {

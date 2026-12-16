@@ -2337,7 +2337,7 @@ fn read_ui_releases_only_the_requested_view_for_nested_templates() {
 
 #[test]
 fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
-    use commonfabric_core_server::directory::system::{HOME, PROPOSALS};
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS};
     let s = Server::configured(9, json!({"operators":[did(1)]}));
     // Restart before installing. An unchanged bundle must still be release one.
     drop(s._process);
@@ -2352,11 +2352,11 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         "home.lock",
     ];
     let first = s.ok(&setup);
-    assert_eq!(first["lineage"], HOME.compiled.updated_lock.lineage);
+    assert_eq!(first["lineage"], HOME_ROOT.compiled.updated_lock.lineage);
     let base = first["address"].as_str().unwrap();
     let catalog = base.replace(&did(1), &did(9));
     let publisher = hex::encode(SigningKey::from_seed(&[9; 32]).did().digest());
-    for pattern in [&*HOME, &*PROPOSALS] {
+    for pattern in [&*HOME_ROOT, &*PROPOSALS] {
         let lineage = &pattern.compiled.updated_lock.lineage;
         assert_eq!(s.ok(&["wake-followers", &catalog, lineage])["woken"], 1);
     }
@@ -2372,7 +2372,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         .map(|e| &e["fields"])
         .collect();
     assert_eq!(rows.len(), 2);
-    for pattern in [&*HOME, &*PROPOSALS] {
+    for pattern in [&*HOME_ROOT, &*PROPOSALS] {
         let row = rows
             .iter()
             .find(|r| r["4"] == pattern.compiled.updated_lock.lineage)
@@ -2386,7 +2386,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         assert_eq!(row["11"], "0100000000000000");
         assert_eq!(row["17"], "current");
     }
-    let lineage = &HOME.compiled.updated_lock.lineage;
+    let lineage = &HOME_ROOT.compiled.updated_lock.lineage;
     assert_eq!(
         s.run(1, &["save", base, setup[2], "--lock", "home.lock"], 26)["class"],
         "guard"
@@ -2396,7 +2396,7 @@ fn bundled_home_follows_the_deployment_and_keeps_owner_choices() {
         fs::write(s.dir.path().join(file), text.replace("14px", "15px")).unwrap();
     }
     let next = s.run(9, &["save", &catalog, "main.tsx", "--lock", "home.lock"], 0);
-    assert_ne!(next["plan_hash"], hex::encode(HOME.hash().0));
+    assert_ne!(next["plan_hash"], hex::encode(HOME_ROOT.hash().0));
     s.run(9, &["publish", &catalog, lineage, "--offer-source"], 0);
     s.ok(&["wake-followers", &catalog, lineage]);
     let root = s.ok(&["resolve", &format!("{base}/~root")]);
@@ -2482,9 +2482,9 @@ async fn bundled_home_without_a_publication_stays_owner_managed() {
 
 #[test]
 fn custom_home_lock_opts_out_of_system_publications() {
-    use commonfabric_core_server::directory::system::HOME;
+    use commonfabric_core_server::directory::system::HOME_ROOT;
     let s = Server::start();
-    let mut lock = HOME.compiled.updated_lock.clone();
+    let mut lock = HOME_ROOT.compiled.updated_lock.clone();
     lock.lineage = hex::encode([42; 32]);
     fs::write(s.dir.path().join("custom.lock"), lock.to_json().unwrap()).unwrap();
     let home = s.ok(&["home", "create", "--lock", "custom.lock"]);

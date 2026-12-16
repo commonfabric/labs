@@ -265,11 +265,11 @@ impl Deployment {
             "validFor":self.config.valid_for_ms,
         });
         if self.system_patterns {
-            use crate::directory::system::{HOME, PROPOSALS};
+            use crate::directory::system::{HOME_ROOT, PROPOSALS};
             body["system_patterns"] = json!({
                 "publisher":self.key.did().as_str(),
                 "space":self.key.did().as_str(),
-                "home":HOME.compiled.updated_lock.lineage,
+                "home_root":HOME_ROOT.compiled.updated_lock.lineage,
                 "proposals":PROPOSALS.compiled.updated_lock.lineage,
             });
         }

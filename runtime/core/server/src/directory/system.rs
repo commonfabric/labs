@@ -67,7 +67,12 @@ impl Pattern {
 
 // Freeze the compiler's default lineages over the original sorted pattern
 // names. Adding a card must not give the system root a different identity.
-pub static HOME: LazyLock<Pattern> = LazyLock::new(|| {
+const HOME_LINEAGE: [u8; 32] = [
+    0xb1, 0xf0, 0x6a, 0x47, 0x4e, 0xd6, 0x4b, 0x95, 0x62, 0x47, 0xe8, 0x10, 0xe0, 0xc8, 0x56, 0x37,
+    0xf6, 0xeb, 0x01, 0xe8, 0x74, 0xea, 0xc3, 0x15, 0xf8, 0x23, 0xff, 0x19, 0xae, 0xd5, 0x81, 0x66,
+];
+
+pub static HOME_ROOT: LazyLock<Pattern> = LazyLock::new(|| {
     Pattern::compile(
         &[
             (
@@ -83,9 +88,7 @@ pub static HOME: LazyLock<Pattern> = LazyLock::new(|| {
                 include_str!("../../../../../patterns/system/home/model.ts"),
             ),
         ],
-        Some(content_hash(
-            br#"["Home","InboxNotice","NoteCard","SpaceDetails","TaskCard"]"#,
-        )),
+        Some(HOME_LINEAGE),
     )
 });
 pub static PROPOSALS: LazyLock<Pattern> = LazyLock::new(|| {

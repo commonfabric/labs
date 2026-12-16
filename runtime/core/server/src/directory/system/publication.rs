@@ -13,9 +13,10 @@ use commonfabric_core_identity::{
     SigningKey,
     releases::{Action, PublicationStatement, SignedStatement, Statement},
 };
+use commonfabric_core_ir::plan::PlanHash;
 use commonfabric_core_store::schema::outcome::Disposition;
 
-use super::{HOME, PROPOSALS, Pattern};
+use super::{HOME_ROOT, PROPOSALS, Pattern};
 use crate::{
     HostResult,
     directory::{Directory, create::checkpoint},
@@ -23,7 +24,7 @@ use crate::{
 };
 
 pub(crate) fn publish(directory: &Directory, key: &SigningKey) -> HostResult<()> {
-    publish_patterns(directory, key, &[&HOME, &PROPOSALS])
+    publish_patterns(directory, key, &[&HOME_ROOT, &PROPOSALS])
 }
 
 fn publish_patterns(
@@ -63,22 +64,27 @@ fn publish_patterns(
             .map_err(|e| format!("Publication lookup failed: {e:?}"))?
             .into_iter()
             .find(|v| v.publication.lineage == lineage.0);
-        if let Some(head) = &head {
-            if head.publication.publisher != session.principal
-                || head.publication.audience != Audience::Everyone
-            {
-                return Err("Unexpected system publication authority or audience".into());
-            }
-            if head.publication.plan == pattern.hash() {
-                continue;
-            }
+        if let Some(head) = &head
+            && (head.publication.publisher != session.principal
+                || head.publication.audience != Audience::Everyone)
+        {
+            return Err("Unexpected system publication authority or audience".into());
         }
+        let (request, compiled) = live.compile_system(pattern)?;
+        let effective_hash = PlanHash(compiled.plan_hash);
+        if head
+            .as_ref()
+            .is_some_and(|h| h.publication.plan == effective_hash)
+        {
+            continue;
+        }
+        // A restart may find a committed save awaiting publication.
         if live
             .core
             .running(lineage)
-            .is_none_or(|s| s.plan_hash != pattern.hash())
+            .is_none_or(|s| s.plan_hash != effective_hash)
         {
-            live.save_system(session, pattern)?;
+            live.save_system(session, lineage, request, compiled)?;
         }
         let candidate = live
             .core
@@ -100,7 +106,7 @@ fn publish_patterns(
             previous: previous.as_ref().map(SignedStatement::digest).transpose()?,
             chain: vec![],
             action: Action::Release {
-                plan: pattern.hash().0,
+                plan: candidate.saved.plan_hash.0,
                 subplans: candidate.subplans,
                 lock: candidate.lock,
                 bundle: Some(candidate.saved.bundle_id.ok_or("Missing system bundle")?),
@@ -149,7 +155,7 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
         )
         .unwrap()
     };
-    let modules: Vec<_> = HOME
+    let modules: Vec<_> = HOME_ROOT
         .request
         .modules
         .iter()
@@ -160,9 +166,9 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
             .iter()
             .map(|(file, text)| (*file, text.as_str()))
             .collect::<Vec<_>>(),
-        Some(HOME.plan.header.lineage.0),
+        Some(HOME_ROOT.plan.header.lineage.0),
     );
-    assert_ne!(earlier.hash(), HOME.hash());
+    assert_ne!(earlier.hash(), HOME_ROOT.hash());
     {
         let dir = open();
         publish_patterns(&dir, &key, &[&earlier, &PROPOSALS]).unwrap();
@@ -177,7 +183,7 @@ async fn startup_publishes_only_changed_bundles_and_parks_the_catalog() {
     let core = &turn.slot.live.as_ref().unwrap().core;
     let heads = core.publications(PrincipalId(id)).unwrap();
     assert_eq!(heads.len(), 2);
-    for (pattern, number) in [(&*HOME, 2), (&*PROPOSALS, 1)] {
+    for (pattern, number) in [(&*HOME_ROOT, 2), (&*PROPOSALS, 1)] {
         let head = &heads
             .iter()
             .find(|h| h.publication.lineage == pattern.plan.header.lineage.0)

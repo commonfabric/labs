@@ -135,7 +135,10 @@ impl Homes {
                 .insert(id, Home::Ready(Arc::new(snapshot)));
             return Ok(());
         }
-        let seed = install::bindings(store, root.lineage)?;
+        let seed = install::bindings(
+            store,
+            assets.entries[&root.plan].installed.verified().executable(),
+        )?;
         let mut host = BrowserBindings::new(assets, vec![PrincipalId(id)], seed);
         host.roots.space = id;
         host.roots.roles = SpaceRoles::new(store.members());

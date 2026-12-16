@@ -205,33 +205,33 @@ pub async fn home(
     discover: bool,
 ) -> Result<Value> {
     use commonfabric_core_client::releases::{Mode, Settings};
-    use commonfabric_core_server::directory::system::{HOME, PROPOSALS, PROPOSALS_SOURCE};
+    use commonfabric_core_server::directory::system::{HOME_ROOT, PROPOSALS, PROPOSALS_SOURCE};
 
     let lock = read_lock(path)?;
     let source = match entry {
         Some(path) => bundle(path, None, lock),
         None => Ok(SourceBundle {
-            entry: HOME.request.entry.clone(),
-            modules: HOME.request.modules.clone(),
+            entry: HOME_ROOT.request.entry.clone(),
+            modules: HOME_ROOT.request.modules.clone(),
             lock,
         }),
     };
     let system = discover
         && client
-            .system_source("home", HOME.plan.header.lineage.0)
+            .system_source("home_root", HOME_ROOT.plan.header.lineage.0)
             .is_some()
-        && source
-            .as_ref()
-            .is_ok_and(|b| b.entry == HOME.request.entry && b.modules == HOME.request.modules)
+        && source.as_ref().is_ok_and(|b| {
+            b.entry == HOME_ROOT.request.entry && b.modules == HOME_ROOT.request.modules
+        })
         && source
             .as_ref()
             .ok()
             .and_then(|b| b.lock.as_deref())
             .map(parse_lock)
             .transpose()?
-            .is_none_or(|lock| lock.lineage == HOME.compiled.updated_lock.lineage);
+            .is_none_or(|lock| lock.lineage == HOME_ROOT.compiled.updated_lock.lineage);
     let mut home = home_root(client, source, path, system).await?;
-    let system = system && home["lineage"] == HOME.compiled.updated_lock.lineage;
+    let system = system && home["lineage"] == HOME_ROOT.compiled.updated_lock.lineage;
     let base = client.home_address()?;
     let lock = &PROPOSALS.compiled.updated_lock;
     let lineage = fixed(&lock.lineage)?;
@@ -291,7 +291,10 @@ pub async fn home(
             hold_ms: 0,
             keeps_source: true,
         };
-        for (name, id) in [("home", HOME.plan.header.lineage.0), ("proposals", lineage)] {
+        for (name, id) in [
+            ("home_root", HOME_ROOT.plan.header.lineage.0),
+            ("proposals", lineage),
+        ] {
             if let Some(source) = client.system_source(name, id)
                 // Setup respects an owner's replacement or withdrawal.
                 && client.catalog_row(&base, "follows", id).await?.is_none()
@@ -342,7 +345,7 @@ async fn home_root(
     }
     // The owner catalog remains available when the root cannot execute.
     if exists && system {
-        let lineage = commonfabric_core_server::directory::system::HOME
+        let lineage = commonfabric_core_server::directory::system::HOME_ROOT
             .plan
             .header
             .lineage
@@ -377,7 +380,7 @@ async fn home_root(
             LockMode::Check
         } else if system {
             LockMode::InitWithLineage(
-                commonfabric_core_server::directory::system::HOME
+                commonfabric_core_server::directory::system::HOME_ROOT
                     .plan
                     .header
                     .lineage

@@ -54,6 +54,18 @@ pub fn release_bytes(store: &Store, hash: PlanHash) -> binding::Result<Option<Ve
     }
 }
 
+/// Returns the retained lock for an installed release, including releases
+/// whose followers declined the source bundle.
+pub fn release_lock(store: &Store, hash: PlanHash) -> binding::Result<Option<Vec<u8>>> {
+    let Some(mut row) = generation(store, hash)?.filter(|row| row.position != 0) else {
+        return Ok(None);
+    };
+    match row.fields.remove(&2) {
+        Some(Value::Bytes(lock)) => Ok(Some(lock)),
+        _ => Err(INVALID),
+    }
+}
+
 /// The admin install and its audit digest are committed in the same batch.
 pub struct ReleaseLink {
     pub batch: u64,
