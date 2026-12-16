@@ -246,6 +246,9 @@ struct Runner<'a> {
     seed: [u8; 32],
     time: i64,
     staged: Map<(usize, usize, controls::Draft), Json>,
+    /// A control's own open or expanded state where the view binds none, as
+    /// the component keeps it between presses in one actor's page.
+    toggled: Map<(usize, usize, usize, String), bool>,
 }
 
 impl Runner<'_> {

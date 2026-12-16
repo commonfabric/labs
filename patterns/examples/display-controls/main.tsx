@@ -17,6 +17,8 @@ type Input = {
   picks: Default<number, 0>;
   expanded: Default<boolean, false>;
   open: Default<boolean, false>;
+  notes: Default<boolean, false>;
+  extra: Default<boolean, false>;
 };
 
 // deno-lint-ignore ban-types -- A chip's events and a list item's click carry no data.
@@ -42,13 +44,26 @@ const toggle = handler<{ open: boolean }, Input>((event, s) => {
   s.open = event.open;
 });
 
-/** An interactive chip, a plain one, two list items and a collapsible. */
+const note = handler<{ expanded: boolean }, Input>((event, s) => {
+  s.notes = event.expanded;
+});
+
+const more = handler<{ open: boolean }, Input>((event, s) => {
+  s.extra = event.open;
+});
+
+/**
+ * An interactive chip, a plain one, three list items and two collapsibles.
+ * "Notes" and "Extra" leave their state to the component.
+ */
 export const DisplayControls = pattern((s: PatternState<Input>) => ({
   taps: s.taps,
   removals: s.removals,
   picks: s.picks,
   expanded: s.expanded,
   open: s.open,
+  notes: s.notes,
+  extra: s.extra,
   [UI]: (
     <cf-vstack gap="2" style="padding:1rem">
       <cf-chip
@@ -65,11 +80,18 @@ export const DisplayControls = pattern((s: PatternState<Input>) => ({
         expanded={s.expanded}
         oncf-click={pick(s)}
         oncf-expand={expand(s)}
-      />
+      >
+        <span slot="detail">Detail</span>
+      </cf-list-item>
+      <cf-list-item label="Notes" expandable oncf-expand={note(s)} />
       <cf-list-item label="Locked" disabled oncf-click={pick(s)} />
       <cf-collapsible open={s.open} oncf-toggle={toggle(s)}>
         <cf-text slot="trigger">More</cf-text>
         <p>Details</p>
+      </cf-collapsible>
+      <cf-collapsible oncf-toggle={more(s)}>
+        <cf-text slot="trigger">Extra</cf-text>
+        <p>Extra details</p>
       </cf-collapsible>
     </cf-vstack>
   ),

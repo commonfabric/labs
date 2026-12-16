@@ -161,14 +161,17 @@ the draft. The binding can forward the event with
 `oncf-send={(event) => submit(event.detail)}`.
 
 An interactive `cf-chip` and every `cf-list-item` are buttons named by their
-label, and a removable chip adds a button named `Remove` and the chip's name.
-The trigger of a `cf-collapsible`, the child in its `trigger` slot, is a button
-too. A press sends the events the component sends for it, each as its own
-gesture: a chip's `cf-click` and `click`, its remove button's `cf-remove`, a
-list item's `cf-expand` with the new `expanded` state when it is expandable and
-then its `cf-click` and `click`, and a trigger's own `click` and then the
-collapsible's `cf-toggle` with the new `open` state. A disabled list item or
-collapsible sends nothing, and the first refused event ends the press.
+label, or by their default-slot text where they have some. A removable chip adds
+a button named `Remove` followed by the chip's name, such as `Remove Alice`. The
+trigger of a `cf-collapsible`, the child in its `trigger` slot, is a button too.
+A press sends the events the component sends for it, each as its own gesture: a
+chip's `cf-click` and `click`, its remove button's `cf-remove`, a list item's
+`cf-expand` with the new `expanded` state when it is expandable and then its
+`cf-click` and `click`, and a trigger's own events and then the collapsible's
+`cf-toggle` with the new `open` state. Where the view binds no `expanded` or
+`open`, the state is the component's own and flips with each press of the same
+actor. A disabled list item sends nothing, a disabled collapsible does not
+toggle, and the first refused event ends the press.
 
 Import `controlTest` from the test module to type a test with reviewed buttons.
 It declares a native `test` with two additional step forms.

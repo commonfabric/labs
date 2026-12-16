@@ -24,6 +24,9 @@ struct Observation {
 struct PressEvent<'a> {
     binding: &'a EventBinding,
     data: Map<String, Json>,
+    /// A state field the view does not bind, which the component flips and
+    /// keeps itself.
+    kept: Option<&'static str>,
 }
 
 struct RenderedControl<'a> {
@@ -290,7 +293,10 @@ impl<'a> Tree<'a> {
         {
             return Ok(String::new());
         }
-        let flag = |name: &str| -> Result<bool> { Ok(attr(name)?.is_some_and(|v| v != "false")) };
+        // An absent or undefined attribute is false.
+        let flag = |name: &str| -> Result<bool> {
+            Ok(attr(name)?.is_some_and(|v| !v.is_empty() && v != "false"))
+        };
         let tag_name = text(tag);
         // A chip and a list item draw their own button, so a press reaches
         // the events the component sends for it (CLIENT-30).
@@ -304,6 +310,7 @@ impl<'a> Tree<'a> {
                             .iter()
                             .map(|(name, value)| (name.to_string(), value.clone()))
                             .collect(),
+                        kept: None,
                     })
                 })
                 .collect()
@@ -322,7 +329,15 @@ impl<'a> Tree<'a> {
                     order.push(("cf-expand", Some(data)));
                 }
                 order.extend([("cf-click", None), ("click", None)]);
-                Some(press(&order))
+                let mut presses = press(&order);
+                if attr("expanded")?.is_none() {
+                    for p in &mut presses {
+                        if p.data.contains_key("expanded") {
+                            p.kept = Some("expanded");
+                        }
+                    }
+                }
+                Some(presses)
             }
             _ => None,
         };
@@ -353,6 +368,7 @@ impl<'a> Tree<'a> {
                     Ok(PressEvent {
                         binding,
                         data: [("open".to_string(), json!(!flag("open")?))].into(),
+                        kept: attr("open")?.is_none().then_some("open"),
                     })
                 })
                 .transpose()?
@@ -372,30 +388,48 @@ impl<'a> Tree<'a> {
             content: String::new(),
             presses,
         });
-        let content = if tag_name == "cf-collapsible" {
+        // Only a chip's or list item's default slot replaces its label; its
+        // other slots render beside the label or outside the button.
+        let mut own = String::new();
+        let content = if matches!(
+            tag_name.as_str(),
+            "cf-collapsible" | "cf-chip" | "cf-list-item"
+        ) {
             let mut content = String::new();
             for child in children {
                 let before = self.controls.len();
-                content.push_str(&self.visit(row, t, child)?);
-                if self.slot(row, t, child)?.as_deref() == Some("trigger")
+                let text = self.visit(row, t, child)?;
+                content.push_str(&text);
+                let slot = self.slot(row, t, child)?;
+                if slot.is_none() {
+                    own.push_str(&text);
+                }
+                if tag_name == "cf-collapsible"
+                    && slot.as_deref() == Some("trigger")
                     && let Some(trigger) = self.controls.get_mut(before)
                 {
                     if trigger.role.is_empty() {
                         trigger.role = "button".into();
                     }
-                    let mut presses = trigger
-                        .events
-                        .get(&Text::from("click"))
-                        .map(|binding| PressEvent {
-                            binding,
-                            data: Map::new(),
-                        })
-                        .into_iter()
-                        .collect::<Vec<_>>();
+                    // A control used as the trigger sends its own events
+                    // first, then the click reaches the collapsible.
+                    let mut presses = trigger.presses.take().unwrap_or_else(|| {
+                        trigger
+                            .events
+                            .get(&Text::from("click"))
+                            .map(|binding| PressEvent {
+                                binding,
+                                data: Map::new(),
+                                kept: None,
+                            })
+                            .into_iter()
+                            .collect()
+                    });
                     if let Some(toggle) = &toggle {
                         presses.push(PressEvent {
                             binding: toggle.binding,
                             data: toggle.data.clone(),
+                            kept: toggle.kept,
                         });
                     }
                     trigger.presses = Some(presses);
@@ -405,11 +439,15 @@ impl<'a> Tree<'a> {
         } else {
             self.children(row, t, children)?
         };
+        let named = match tag_name.as_str() {
+            "cf-chip" | "cf-list-item" if own.trim().is_empty() => shown.unwrap_or_default(),
+            "cf-chip" | "cf-list-item" => own,
+            _ => content.clone(),
+        };
         let node = &mut self.controls[index];
         node.name = label
             .as_deref()
-            .or(shown.as_deref().filter(|_| content.trim().is_empty()))
-            .unwrap_or(&content)
+            .unwrap_or(&named)
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
@@ -560,6 +598,9 @@ impl Runner<'_> {
             .iter()
             .filter(|c| c.matches(&target.role, &target.name));
         let hit = found.next();
+        let position = hit
+            .and_then(|hit| tree.controls.iter().position(|c| std::ptr::eq(c, hit)))
+            .unwrap_or(usize::MAX);
         if hit.is_none() && matches!(action, Activation::Lacks) {
             return Ok(None);
         }
@@ -631,10 +672,17 @@ impl Runner<'_> {
                         }
                         EventArgument::Constant { value } => tree.constant(*value)?,
                         EventArgument::Payload { name } => {
-                            let v = press
-                                .data
-                                .get(&text(name))
-                                .ok_or_else(|| format!("missing field {}", text(name)))?;
+                            let name = text(name);
+                            let kept = press.kept.filter(|kept| *kept == name).map(|kept| {
+                                let key = (actor, index, position, kept.to_string());
+                                let next = !self.toggled.get(&key).copied().unwrap_or(false);
+                                self.toggled.insert(key, next);
+                                json!(next)
+                            });
+                            let v = kept
+                                .as_ref()
+                                .or_else(|| press.data.get(&name))
+                                .ok_or_else(|| format!("missing field {name}"))?;
                             value::datum(&plan, fields[&id].ty, v, &tree.public)?
                         }
                         _ => return Err("unresolved event argument".into()),

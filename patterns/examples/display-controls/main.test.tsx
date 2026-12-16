@@ -38,6 +38,22 @@ export const items =
     ];
   });
 
+/** A component that keeps its own state flips it on each press. */
+export const kept = test("toggles state the view does not bind", (t) => {
+  const ada = t.owner("Ada");
+  const controls = DisplayControls({});
+  return [
+    ada.presses(button("Notes")),
+    ada.sees(controls.notes, true),
+    ada.presses(button("Notes")),
+    ada.sees(controls.notes, false),
+    ada.presses(button("Extra")),
+    ada.sees(controls.extra, true),
+    ada.presses(button("Extra")),
+    ada.sees(controls.extra, false),
+  ];
+});
+
 /** The trigger is the collapsible's button, and a press toggles it. */
 export const collapsible = test("opens and closes a collapsible", (t) => {
   const ada = t.owner("Ada");

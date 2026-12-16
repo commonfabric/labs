@@ -340,6 +340,7 @@ pub(super) fn open<'a>(
         seed,
         time: START,
         staged: Map::new(),
+        toggled: Map::new(),
     })
 }
 
