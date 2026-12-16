@@ -84,12 +84,12 @@ control in the DOM. A name by itself supplies no gesture evidence.
 The display controls `cf-text`, `cf-heading`, `cf-separator`, `cf-chip` and
 `cf-list-item` take plain values of the component's own types, such as a text's
 `variant` and `tone` from their named lists and a heading's numeric `level`. A
-cell-typed value, a name outside a list, and a component attribute the table
-does not declare are each a compile error. The attributes every element takes,
-such as `className`, `slot`, `role` and `aria-label`, are accepted too. The
-authoring declarations give a chip's `cf-click` and `cf-remove` no event data, a
-list item's `cf-click` `{ label: string }`, and its `cf-expand`
-`{ expanded: boolean }`.
+name outside a list and a component attribute the table does not declare are
+each a compile error. The attributes every element takes, such as `className`,
+`slot`, `role` and `aria-label`, are accepted too. A handler bound to one of
+their events reads only the data the control sends: none for a chip's `cf-click`
+and `cf-remove`, so such a handler may take `void`; `label` for a list item's
+`cf-click`; `expanded` for its `cf-expand`.
 
 The component table accepts `cf-empty-state`, `cf-link-preview`,
 `cf-message-input` and `cf-image-input`. Their property bindings require public

@@ -62,6 +62,7 @@ const SELECT_CHANGE: &str =
 const TEXT_CHANGE: &str = "?EventHandler< { value: string; oldValue: string; name: string } >";
 const TEXT_KEYDOWN: &str = "?EventHandler<{ key: string; value: string; shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey: boolean; name: string; }>";
 const TIMING: &str = "?\"immediate\" | \"debounce\" | \"throttle\" | \"blur\"";
+const NO_DATA_EVENT: &str = "?((event: Record<string, never>) => void) | (() => void)";
 const TEXT_VARIANT: &str = concat!(
     r#"?| "caption" | "body-compact" | "body" | "body-large" | "heading-sm" "#,
     r#"| "heading-md" | "heading-lg""#
@@ -743,8 +744,8 @@ pub fn language() -> Table {
                 ("size", r#"?"xs" | "sm" | "md" | "lg" | "xl""#),
                 ("removable", "?boolean"),
                 ("interactive", "?boolean"),
-                ("oncf-remove", "?(event: Record<string, never>) => void"),
-                ("oncf-click", "?(event: Record<string, never>) => void"),
+                ("oncf-remove", NO_DATA_EVENT),
+                ("oncf-click", NO_DATA_EVENT),
             ],
         ),
         (

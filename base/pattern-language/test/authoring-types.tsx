@@ -746,6 +746,9 @@ const countChip = handler<{}, Picked>((_, state) => {
 const needsValue = handler<{ value: string }, Picked>((event, state) => {
   state.picked = event.value;
 });
+const clear = handler<void, Picked>((_, state) => {
+  state.picked = "";
+});
 
 /** The display controls take plain values and bind their own events. */
 export const displayControls = (state: Picked) => {
@@ -764,8 +767,9 @@ export const displayControls = (state: Picked) => {
         removable
         interactive
         oncf-click={count}
-        oncf-remove={() => count({})}
+        oncf-remove={clear(state)}
       />
+      <cf-chip label="Bob" oncf-remove={() => count({})} />
       <cf-list-item
         label="Settings"
         description="Preferences"
@@ -782,6 +786,10 @@ export const displayControls = (state: Picked) => {
       <cf-heading level="2" />
       {/* @ts-expect-error A list item's click carries its label, not a value. */}
       <cf-list-item oncf-click={needsValue(state)} />
+      {/* @ts-expect-error A chip's click carries no label. */}
+      <cf-chip oncf-click={pickLabel(state)} />
+      {/* @ts-expect-error A list item's expansion carries no label. */}
+      <cf-list-item oncf-expand={pickLabel(state)} />
     </div>
   );
 };

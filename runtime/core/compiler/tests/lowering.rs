@@ -3372,11 +3372,15 @@ interface State {count:number; picked:string; open:boolean}
 const add=handler<{},State>((_,s)=>{s.count=s.count+1;});
 const pick=handler<{label:string},State>((e,s)=>{s.picked=e.label;});
 const expand=handler<{expanded:boolean},State>((e,s)=>{s.open=e.expanded;});
+const clear=handler<void,State>((_,s)=>{s.picked="";});
+const fill=handler<{value:string},State>((e,s)=>{s.picked=e.value;});
 export default pattern((s:PatternState<State>)=>{const up=add(s);return {[UI]:<div>
 <cf-heading level={2} noMargin className="title">Title</cf-heading>
 <cf-text variant="caption" tone={s.count > 2 ? "error" : "muted"} block truncate slot="header" role="status" aria-label="Count">{s.count}</cf-text>
 <cf-separator orientation="vertical" decorative/>
 <cf-chip label={s.picked} color="primary" size="sm" removable interactive oncf-remove={up} oncf-click={() => up({})}/>
+<cf-chip label="Clear" removable oncf-remove={clear(s)}/>
+<cf-list-item label="Count" oncf-click={up}/>
 <cf-list-item label="Settings" description={s.picked} expandable expanded={s.open} disabled={false} oncf-click={pick(s)} oncf-expand={expand(s)}><span slot="detail">Detail</span></cf-list-item>
 </div>}});"#;
     let (_, plan) = accepted(&request(source));
@@ -3419,12 +3423,14 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);return {[UI]:<d
             "color interactive label removable size",
             "cf-click cf-remove",
         ),
+        ("cf-chip", "label removable", "cf-remove"),
         ("cf-heading", "class level noMargin", ""),
         (
             "cf-list-item",
             "description disabled expandable expanded label",
             "cf-click cf-expand",
         ),
+        ("cf-list-item", "label", "cf-click"),
         ("cf-separator", "decorative orientation", ""),
         (
             "cf-text",
@@ -3458,6 +3464,12 @@ export default pattern((s:PatternState<State>)=>{const up=add(s);return {[UI]:<d
         ("label={s.picked}", "label={s.count}"),
         ("oncf-click={pick(s)}", "oncf-click={s.picked}"),
         ("oncf-remove={up}", "oncf-remove={s.open}"),
+        // A handler reads only data its control's event sends.
+        ("oncf-click={pick(s)}", "oncf-click={fill(s)}"),
+        ("oncf-click={pick(s)}", "oncf-click={expand(s)}"),
+        ("oncf-expand={expand(s)}", "oncf-expand={pick(s)}"),
+        ("oncf-remove={up}", "oncf-remove={pick(s)}"),
+        ("oncf-click={up}", "oncf-click={clear(s)}"),
         (
             "<cf-separator orientation",
             r#"<cf-separator data-store="a" orientation"#,

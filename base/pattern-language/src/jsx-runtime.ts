@@ -156,8 +156,8 @@ export declare namespace JSX {
         size?: "xs" | "sm" | "md" | "lg" | "xl";
         removable?: boolean;
         interactive?: boolean;
-        "oncf-remove"?: (event: Record<string, never>) => void;
-        "oncf-click"?: (event: Record<string, never>) => void;
+        "oncf-remove"?: ((event: Record<string, never>) => void) | (() => void);
+        "oncf-click"?: ((event: Record<string, never>) => void) | (() => void);
       };
     "cf-list-item":
       & Omit<
