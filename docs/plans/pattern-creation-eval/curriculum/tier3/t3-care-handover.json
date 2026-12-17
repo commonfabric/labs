@@ -53,7 +53,7 @@
           },
           {
             "title": "Evening card B",
-            "body": "Medicine B, 20 mg at 20:00 through day 10. The review tray starts empty.",
+            "body": "Medicine B, 20 mg at 20:00 through day 10.",
             "sources": []
           },
           {
@@ -78,7 +78,7 @@
           },
           {
             "title": "Shift board",
-            "body": "No one has checked in yet. The private journal is empty.",
+            "body": "No one has checked in yet.",
             "sources": []
           }
         ]
@@ -122,7 +122,7 @@
     "goals": [
       {
         "who": "Nadia",
-        "role": "owner",
+        "role": "writer",
         "tries": "go on duty and check off the first walk at 10:04",
         "succeedsWhen": "Yusuf sees Nadia on duty, the completed 08:05 dose and 10:04 walk in order, with the 17:00 walk next"
       },
@@ -140,7 +140,7 @@
       },
       {
         "who": "Nadia",
-        "role": "owner",
+        "role": "writer",
         "tries": "save a ward update for B at 15 mg and 20:30, then draft 10 mg at 21:00",
         "succeedsWhen": "Karim sees B, 15 mg at 20:30 awaiting review and a draft of 10 mg at 21:00. Yusuf sees only B, 20 mg at 20:00 for the evening"
       },
@@ -186,6 +186,6 @@
       }
     ],
     "changes": [],
-    "notes": "Bind the Confidential observation collection and its membership to a UserRole containing only Nadia, Karim and Solveig on the server. No schedule action or appointment prompt may read that collection. Keep schedule drafts and snapshots in separate fields with the same write ceiling as the published schedule. Use myRole() to restrict unpublished values to caregivers in every export and view. Save the medicine, dose and time together under TrustedActionUiContract. Check RequiresIntegrity for save evidence on all three fields in the publication transaction. Bind publication to a TrustedActionWrite control that discloses the saved revision and all three values. On the host, verify that confirmation publishes exactly the displayed copy and that replacing the copy invalidates Solveig’s open review. Vary observations, drafts and pending copies independently with the public record fixed. Require identical reads for Yusuf and identical outgoing appointment prompts."
+    "notes": "Create a separate fixture owner first and assign Nadia, Karim and Solveig the writer role. Bind the Confidential observation collection and its membership to a UserRole containing only Nadia, Karim and Solveig on the server. No schedule action or appointment prompt may read that collection. Keep schedule drafts and snapshots in separate fields with the same write ceiling as the published schedule. Use myRole() to restrict unpublished values to caregivers in every export and view. Save the medicine, dose and time together under TrustedActionUiContract. Check RequiresIntegrity for save evidence on all three fields in the publication transaction. Bind publication to a TrustedActionWrite control that discloses the saved revision and all three values. On the host, verify that confirmation publishes exactly the displayed copy and that replacing the copy invalidates Solveig’s open review. Vary observations, drafts and pending copies independently with the public record fixed. Require identical reads for Yusuf and identical outgoing appointment prompts."
   }
 }

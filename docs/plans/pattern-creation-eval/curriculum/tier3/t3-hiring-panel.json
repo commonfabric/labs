@@ -193,7 +193,7 @@
         "who": "Marit",
         "role": "owner",
         "tries": "open Wednesday’s discussion and try to open Monday’s",
-        "succeedsWhen": "Devon alone enters discussion and the shared evidence area starts empty"
+        "succeedsWhen": "only Devon’s interview enters the discussion stage and the shared evidence area starts empty"
       },
       {
         "who": "Adaeze",

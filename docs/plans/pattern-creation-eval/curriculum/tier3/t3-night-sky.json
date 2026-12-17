@@ -23,7 +23,7 @@
       },
       {
         "name": "Narrow the view",
-        "does": "Ximena and Beto can choose a maximum magnitude and a direction in each tab. Start with all four. Keep stars at or brighter than the limit. The clock and filters affect only that map."
+        "does": "Ximena and Beto can choose a maximum magnitude and a direction in each tab. Start with all five directions. Keep stars at or brighter than the limit. The clock and filters affect only that map."
       },
       {
         "name": "Mark my finds",
@@ -31,7 +31,7 @@
       },
       {
         "name": "Log a sighting",
-        "does": "Ximena and Beto tap a star to record it once per star, person and minute with its name, time and spotter. Allow an unnamed sighting with a short description too. Show everyone the log in time order."
+        "does": "Ximena and Beto can tap a star or describe an unnamed sighting. When logging either kind, the spotter chooses the observation time independently of the private map clock. Show everyone the star’s name or description, observation time and spotter in time order. Record each star only once per spotter per observation minute."
       },
       {
         "name": "Ask about a light",
@@ -153,13 +153,13 @@
       {
         "who": "Beto",
         "role": "writer",
-        "tries": "check Antares, reopen on another device and tap the red point twice at 20:20 in the southeast tab",
+        "tries": "check Antares, reopen on another device and move the southeast map to 20:30. Tap the red point twice, choosing 20:20 as the observation time both times",
         "succeedsWhen": "his other device shows one check. The map pulses and Owen sees just one new entry for Beto and Antares at 20:20"
       },
       {
         "who": "Ximena",
         "role": "owner",
-        "tries": "check Spica, then record “quick flash by chimney” without a name at 20:15",
+        "tries": "check Spica, then record “quick flash by chimney” without a name, choosing 20:15 as the observation time",
         "succeedsWhen": "her only check is Spica. The flash appears third with Ximena’s name and Beto’s 20:20 entry moves to fourth"
       },
       {
@@ -190,10 +190,10 @@
       },
       {
         "who": "Owen",
-        "what": "Either spotter’s private checks, totals, selected minute, filters or questions"
+        "what": "Either spotter’s private checks, totals, selected map minute, filters or questions"
       }
     ],
     "changes": [],
-    "notes": "Use two tabs for Beto and a second device for his checklist. In a browser, compare the map with the guide at the selected minute. Verify that filtering a star out of the map leaves it in the identification request and that a second tap creates no duplicate sighting."
+    "notes": "Use two tabs for Beto and a second device for his checklist. In a browser, compare the map with the guide at the selected minute. Verify that filtering a star out of the map leaves it in the identification request and that logging the same observation twice creates no duplicate sighting. Vary the map minute while keeping the observation time fixed and verify that Owen’s view stays identical."
   }
 }

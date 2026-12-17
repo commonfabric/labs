@@ -32,7 +32,7 @@
       },
       {
         "name": "Compare mornings",
-        "does": "In each tab pick a day for counting and choose all, mild, frosty or snowy mornings to inspect. Show dates and counts side by side in calendar order with the same bird order. Keep the whole winter picture and leave interpretation to the children."
+        "does": "Start each tab with December 4 selected and all mornings in view. Pick a day for counting and choose all, mild, frosty or snowy mornings to inspect. Show dates and counts side by side in calendar order with the same bird order. Keep the whole winter picture and leave interpretation to the children."
       },
       {
         "name": "Meet a new bird",
@@ -60,7 +60,7 @@
           },
           {
             "title": "December 4 · frosty",
-            "body": "2 blackbirds, 6 great tits, 1 robin, 1 magpie. Start here with all mornings in view.",
+            "body": "2 blackbirds, 6 great tits, 1 robin, 1 magpie.",
             "sources": []
           }
         ]
@@ -160,6 +160,10 @@
       {
         "who": "Ms. Okafor",
         "what": "In the mild tab, the other tab’s selected December 2 watch or frosty filter setting"
+      },
+      {
+        "who": "Ms. Okafor",
+        "what": "In the frosty tab, the other tab’s selected December 3 watch or mild filter setting"
       },
       {
         "who": "Tomas",

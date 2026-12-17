@@ -170,8 +170,8 @@
       {
         "who": "Roux",
         "role": "owner",
-        "tries": "lock the seven songs and try to move the opener",
-        "succeedsWhen": "Priya sees a locked set with Copper Wire first and even Roux’s move fails"
+        "tries": "restore Glasshouse to 96 bpm, lock the seven songs and try to move the opener",
+        "succeedsWhen": "Priya sees a locked set with Copper Wire first and Glasshouse at 96 bpm. Even Roux’s move fails"
       },
       {
         "who": "Cass",
@@ -183,7 +183,7 @@
         "who": "Ode",
         "role": "writer",
         "tries": "start the clock and click on Glasshouse, mute after five minutes, pause for ten seconds and resume",
-        "succeedsWhen": "clicks and flashes are 600 milliseconds apart. Music starts at 30:00. The silent needle keeps time through the pause at 30:00. After 30 more minutes the clock holds at zero"
+        "succeedsWhen": "clicks and flashes are 625 milliseconds apart. Music starts at 30:00. The silent needle keeps time through the pause at 30:00. After 30 more minutes the clock holds at zero"
       },
       {
         "who": "Priya",
