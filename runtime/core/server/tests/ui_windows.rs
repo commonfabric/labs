@@ -227,11 +227,17 @@ fn seed_page(dir: &std::path::Path, size: u64) -> (commonfabric_core_compiler::P
 
 #[tokio::test]
 async fn a_declared_page_is_admitted_beyond_the_scan_budget() {
+    use commonfabric_core_server::protocol::{
+        ClientMessage, Refusal, RefusalMessage, ServerMessage, SubscribeMessage, ViewWindow,
+    };
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
     let data = tempfile::tempdir().unwrap();
     let size = 131_073;
     let (lock, hash) = seed_page(data.path(), size);
     let (addr, stop, task) = installed::serve(data.path()).await;
-    let (tab, first) = socket::connect_view(
+    let (mut tab, first) = socket::connect_view(
         addr,
         7,
         hash,
@@ -242,6 +248,34 @@ async fn a_declared_page_is_admitted_beyond_the_scan_budget() {
     .await;
     let (ranks, _) = projection(&first.rows, None);
     assert_eq!(ranks, (size - 19..=size).rev().collect::<Vec<_>>());
+    // A stale cursor on the declared page reaches Refusal::Missing,
+    // which the subscription protocol reports as NotFound.
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 2,
+        request_id: 43,
+        space: installed::id(7).to_vec(),
+        instance: tab.instance.to_vec(),
+        view: lock.views.active["entry#Inbox.page"],
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![255; 32],
+            count: 20,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    });
+    tab.send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        socket::receive(&mut tab).await,
+        ServerMessage::Refusal(RefusalMessage {
+            request_id: 43,
+            reason: Refusal::NotFound,
+            ..
+        })
+    ));
     drop(tab);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

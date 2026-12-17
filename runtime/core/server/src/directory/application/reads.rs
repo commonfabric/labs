@@ -632,6 +632,7 @@ pub(super) fn configured_window(
 /// Resolves the same singleton and default as the evaluator. A missing
 /// value, an expired binding or withheld provenance requires ordinary evaluation.
 pub(super) fn prefix(
+    plan: &ExecutablePlan,
     window: &SortedWindow,
     policy: &super::BrowserPolicy,
     rows: &[super::ConfirmedRow],
@@ -642,6 +643,12 @@ pub(super) fn prefix(
         Some((_, Bound::Value(v))) => v,
         Some((_, Bound::Input(input))) => {
             let addr = policy.inputs.get(input)?;
+            // Browser controls replace session defaults after candidate selection.
+            if plan.relations.get(&addr.relation)?.scope == Scope::PerSession
+                || plan.interface.field_scopes.get(addr) == Some(&Scope::PerSession)
+            {
+                return None;
+            }
             let row = &rows.iter().find(|r| r.relation == addr.relation)?.row;
             if row.expiry.is_some_and(|end| end < policy.time as i64)
                 || !viewer.allows(row.labels.existence)

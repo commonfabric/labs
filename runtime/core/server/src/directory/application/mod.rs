@@ -1097,7 +1097,7 @@ impl Execution<'_> {
                 admits: &|label| peer.verified.admits_label(label),
                 delegated: &|label| peer.verified.admits_read_label(label),
             };
-            let prefix = reads::prefix(&window, &policy, &rows, &viewer);
+            let prefix = reads::prefix(plan, &window, &policy, &rows, &viewer);
             let selected = reader
                 .read(|snapshot| {
                     if configured {

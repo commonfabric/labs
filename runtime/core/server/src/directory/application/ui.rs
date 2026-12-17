@@ -989,6 +989,141 @@ mod tests {
     }
 
     #[test]
+    fn session_filters_select_distinct_pages_for_one_principal() {
+        use commonfabric_core_store::schema::RelationKey;
+        let (plan, lock) = compile_links(
+            r#"
+import {pattern,type PatternState,type Default,type PerSession} from "@commonfabric/pattern-language";
+type Item = {rank:number,key:number};
+export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:PerSession<Default<number,1>>}>)=>({
+    page:s.items.filter(r=>r.key===s.selected).toSorted((a,b)=>b.rank-a.rank).slice(0,20)
+}));
+"#,
+        );
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let root = ViewId(lock.views.active["entry#Feed.page"]);
+        let relation = plan.interface.index_reads[&plan.views[&root].query].relation;
+        let named = reads::view(&plan, root, &[], Some(20), &Default::default()).unwrap();
+        let load =
+            reads::loaded(&plan, Some(lock.to_json().unwrap().as_bytes()), named, None).unwrap();
+        let window = &load.windows[&relation];
+        let key = RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        };
+        let fields = &lock.fields[&relation.0].active;
+        let instance = [2; 32];
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_plan(&plan).unwrap();
+        let indexes = store.indexes(key).unwrap();
+        store
+            .write(|w| {
+                for n in [1, 2] {
+                    let mut row = crate::exec_core::empty([n; 32], instance, 0, &indexes);
+                    row.occurrence = Some(u64::from(n).to_be_bytes().to_vec());
+                    row.fields
+                        .insert(fields["rank"], Value::number(n as f64 * 11.));
+                    row.fields.insert(fields["key"], Value::number(n as f64));
+                    w.upsert(key, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let mut classes = LabelStore::open(&store).unwrap();
+        classes
+            .write(&mut store, |tx| tx.intern_class(Label::default()))
+            .unwrap();
+        let mut labels = LabelDictionary::new();
+        let mut policy = BrowserPolicy {
+            instance,
+            partition: 1,
+            ..Default::default()
+        };
+        let mut inputs = vec![];
+        bind_locked_inputs(
+            &plan,
+            &lock,
+            &mut policy,
+            &Default::default(),
+            &mut inputs,
+            &labels.public(),
+        )
+        .unwrap();
+        let selected = &policy.inputs[&InputId(lock.exports.active["input:entry#Feed.selected"])];
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: instance.to_vec(),
+            plan: verified.hash(),
+            view: root,
+            params: vec![],
+            window: commonfabric_core_exec::subs::ViewWindow {
+                after: None,
+                count: Some(20),
+            },
+        };
+        for n in [1, 2] {
+            let member = BrowserSession {
+                id: vec![n],
+                ..link_member(1)
+            };
+            let (session, display) = policy.session(&member, 0, &labels).unwrap();
+            let viewer = reads::Viewer {
+                store: &classes,
+                clearance: &display,
+                has_read_grant: false,
+                grant: None,
+                admits: &|_| true,
+                delegated: &|_| false,
+            };
+            let control = views::Field {
+                wrapped: false,
+                value: Some(Value::number(n as f64)),
+                labels: vec![Label::default()],
+                references: Default::default(),
+            };
+            let controls = Arc::new(Mutex::new([(selected.clone(), control)].into()));
+            let prefix = reads::prefix(&plan, window, &policy, &inputs, &viewer);
+            let page = prefix.as_ref().and_then(|prefix| {
+                store
+                    .read(|s| reads::window_rows(s, &viewer, key, window, 0, &instance, prefix))
+                    .unwrap()
+            });
+            let scan = || store.read(|s| s.scan_relation(key)).unwrap();
+            let mut evaluate = |rows: Vec<commonfabric_core_store::binding::Row>| {
+                let mut world = client::materialize(
+                    &policy,
+                    &plan,
+                    inputs
+                        .clone()
+                        .into_iter()
+                        .chain(rows.into_iter().map(|row| ConfirmedRow {
+                            relation,
+                            row: row.into(),
+                        })),
+                    &mut labels,
+                    &Default::default(),
+                )
+                .unwrap();
+                apply_controls(&controls, &plan, &policy, &mut world, &mut labels).unwrap();
+                let identity = SpaceIdentity::new(&[7; 32]);
+                let bindings = Default::default();
+                let authority = Default::default();
+                let eval = Evaluator::new(
+                    &verified, &world, &session, &identity, &bindings, &authority,
+                );
+                view_image(&plan, &request, &eval, &display, &mut labels, true).unwrap()
+            };
+            let full = evaluate(scan());
+            let narrowed = evaluate(page.unwrap_or_else(scan));
+            assert_eq!(narrowed, full);
+            let rows = &narrowed[&(root, 0)].rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].id, Id::from_bytes([n; 32]));
+        }
+    }
+
+    #[test]
     fn an_empty_configured_page_observes_the_confidential_filter() {
         check_page(Page::Empty);
     }

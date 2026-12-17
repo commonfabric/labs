@@ -456,7 +456,7 @@ impl Read {
                         // A full scan can exhaust the evaluator budget even
                         // when the declared page fits (VIEW-14). Keep those
                         // index operations and scan every other relation.
-                        if result.0.is_some()
+                        if let Some(reference) = reference
                             && full.1.is_some_and(|(error, _)| {
                                 matches!(
                                     error.bound,
@@ -468,7 +468,6 @@ impl Read {
                                     ))
                                 )
                             })
-                            && let Some(reference) = reference
                         {
                             full = compute(Some(reference));
                         }
