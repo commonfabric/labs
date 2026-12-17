@@ -37,7 +37,7 @@ const NUMBERS = [
 ] as const;
 
 /** The lists of a report, in the order the controller writes them. */
-const LISTS = ["reason", "deleted", "trimmed", "errors"] as const;
+const LISTS = ["reason", "deleted", "trimmed", "errors", "idleVms", "bootingVms"] as const;
 
 /** What a report says, by the names the controller gives its fields. */
 export type ReportFields =
@@ -47,14 +47,20 @@ export type ReportFields =
 
 /**
  * Returns a report as the controller writes it: of kind 2, a pass that
- * succeeded, by a controller that acts and hears its relay, unless `fields`
+ * succeeded, by a controller that acts and is connected to its relay, unless `fields`
  * says otherwise, with each number `fields` leaves out unknown. With
  * `fixed`, the fixed section is that many bytes long, cut short or padded
- * with bytes the dashboard does not know; with `extra`, further lists follow.
+ * with bytes the dashboard does not know; with `lists`, only that many of its
+ * lists are written, as an earlier controller writes; with `extra`, further
+ * lists follow.
  */
 export function encodeReport(
   fields: ReportFields = {},
-  { fixed, extra = [] }: { readonly fixed?: number; readonly extra?: readonly (readonly string[])[] } = {},
+  { fixed, lists: written = LISTS.length, extra = [] }: {
+    readonly fixed?: number;
+    readonly lists?: number;
+    readonly extra?: readonly (readonly string[])[];
+  } = {},
 ): Uint8Array {
   const whole = new Uint8Array(8 + 4 * NUMBERS.length);
   const view = new DataView(whole.buffer);
@@ -62,7 +68,7 @@ export function encodeReport(
   NUMBERS.forEach((name, k) => view.setUint32(8 + 4 * k, fields[name] ?? 0xffffffff));
   const section = new Uint8Array(fixed ?? whole.length).fill(0xaa);
   section.set(whole.subarray(0, Math.min(whole.length, section.length)));
-  const lists = [...LISTS.map((name) => fields[name] ?? []), ...extra];
+  const lists = [...LISTS.slice(0, written).map((name) => fields[name] ?? []), ...extra];
   const parts: number[] = [];
   const add = (bytes: Iterable<number>) => {
     for (const byte of bytes) parts.push(byte);
@@ -83,22 +89,18 @@ export function encodeReport(
 
 /**
  * Returns what the dashboard reads of a report of a pass that succeeded, by
- * a controller that acts and hears its relay, giving no numbers but those
+ * a controller that acts and is connected to its relay, giving no numbers but those
  * `fields` gives.
  */
 export function controllerReport(fields: Partial<ControllerReport> = {}): ControllerReport {
   return {
     at: null,
-    began: null,
     failure: null,
     observing: false,
     relay: true,
-    busy: null,
-    idle: null,
+    idleVms: null,
+    bootingVms: null,
     requested: null,
-    handoff: null,
-    trimmed: 0,
-    target: null,
     rogue: null,
     requestsLeft: null,
     notes: [],

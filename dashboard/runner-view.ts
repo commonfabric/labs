@@ -4,7 +4,7 @@
  * board changes, and the jobs' balls on two more, one for the balls of jobs
  * on the board and one over it for those leaving it, moved and drawn every
  * frame while any moves. `followRunners()` connects the page to the server's
- * socket and feeds what it hears to a `RunnersView`.
+ * socket and feeds what it receives to a `RunnersView`.
  *
  * Everything here runs in the browser, handed to it by name by
  * runners-page.ts, so each declaration uses only the others, those of the
@@ -64,7 +64,7 @@ export interface RunnersElements {
   readonly effects: HTMLCanvasElement;
   readonly legend: HTMLElement;
   readonly tooltip: HTMLElement;
-  /** The badge that says, as on the dashboard's other live pages, whether the page hears the server. */
+  /** The badge that says, as on the dashboard's other live pages, whether the page is connected to the server. */
   readonly badge: HTMLElement;
   /**
    * The line that says how the relay, GitHub's API and the controller of
@@ -72,7 +72,7 @@ export interface RunnersElements {
    * `latency` and `failures`.
    */
   readonly status: HTMLElement;
-  /** Whether the relay is heard. */
+  /** Whether the relay is connected. */
   readonly relay: HTMLElement;
   /** The chart of how late each recent delivery arrived, as a bar for each. */
   readonly chart: HTMLElement;
@@ -700,7 +700,8 @@ export class RunnersView {
       context.lineWidth = 1;
       // A runner out of service is dashed, and an offline one in service red
       // and crossed out. A place holding an idle runner is outlined most
-      // strongly, and one holding a VM with no runner online yet less so, in
+      // strongly, one holding a VM with no runner online yet less so, in
+      // dashes around a dot, and one held for a VM requested least, in
       // dashes.
       const offline = !slot.online && !slot.outOfService;
       context.strokeStyle = offline
@@ -710,7 +711,7 @@ export class RunnersView {
         : slot.occupant === "vm"
         ? color("text-muted")
         : color("text-faint");
-      context.setLineDash(slot.outOfService || slot.occupant === "vm" ? [2, 2] : []);
+      context.setLineDash(slot.outOfService || slot.occupant === "vm" || slot.occupant === "requested" ? [2, 2] : []);
       context.stroke();
       context.setLineDash([]);
       if (offline) {
@@ -718,6 +719,11 @@ export class RunnersView {
         context.moveTo(rect.x + 4, rect.y + 4);
         context.lineTo(rect.x + rect.width - 4, rect.y + rect.height - 4);
         context.stroke();
+      } else if (slot.occupant === "vm") {
+        context.beginPath();
+        context.arc(rect.x + rect.width / 2, rect.y + rect.height / 2, Math.max(1, rect.width / 8), 0, 2 * Math.PI);
+        context.fillStyle = color("text-muted");
+        context.fill();
       } else if (slot.job === null && layout.size >= 12) {
         context.font = RunnersView.#font("slot");
         const fits = context.measureText(slot.label).width <= layout.size;
@@ -929,6 +935,7 @@ export class RunnersView {
     if (!slot.online) return "offline";
     if (slot.job !== null) return "running a job";
     if (slot.occupant === "vm") return "VM starting up";
+    if (slot.occupant === "requested") return "VM requested";
     return slot.place && slot.occupant === null ? "free" : "idle";
   }
 
@@ -950,7 +957,7 @@ export class RunnersView {
 
 /**
  * Shows `trouble` on the status line of `elements`: whether the relay is
- * heard, and, when any requests to GitHub's API failed recently, how many,
+ * connected, and, when any requests to GitHub's API failed recently, how many,
  * with what the latest was when pointed at.
  */
 export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
@@ -959,7 +966,7 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
   elements.relay.textContent = trouble.silent ? "relay silent" : "relay";
   elements.relay.title = trouble.silent
     ? "The GitHub webhook relay has fallen silent, so jobs may have started or ended unseen."
-    : "The GitHub webhook relay is heard. Each bar is a recent delivery, as tall as it was late after GitHub " +
+    : "Connected to the GitHub webhook relay. Each bar is a recent delivery, as tall as it was late after GitHub " +
       "made it, and the time beside them is how late the latest was. GitHub or the relay may be delivering " +
       "slowly, or the dashboard's clock may be wrong.";
   elements.failures.hidden = trouble.failures === 0;
@@ -973,11 +980,11 @@ export function showTrouble(elements: RunnersElements, trouble: Trouble): void {
  * Shows on the status line of `elements` how the controller of
  * `CONTROLLED_POOL` is, as `state` says: nothing when the dashboard follows
  * none, its name behind a green dot while all is well, and otherwise what is
- * wrong, behind a red dot, marked `bad`, when the controller is not heard,
- * its latest pass failed, or runners it did not register take the fleet's
- * jobs, and behind an orange one, marked `warn`, when it does not hear the
- * relay, only observes, or has fewer than `CONTROLLER_REQUESTS_LOW` GitHub
- * requests left. Pointed at, it says more.
+ * wrong, behind a red dot, marked `bad`, when the dashboard is not connected to
+ * the controller, its latest pass failed, or runners it did not register take
+ * the fleet's jobs, and behind an orange one, marked `warn`, when it is not
+ * connected to the relay, only observes, or has fewer than
+ * `CONTROLLER_REQUESTS_LOW` GitHub requests left. Pointed at, it says more.
  */
 export function showController(elements: RunnersElements, state: ControllerState | null): void {
   const shown = elements.controller;
@@ -986,18 +993,17 @@ export function showController(elements: RunnersElements, state: ControllerState
   const { latest } = state;
   const time = latest?.at ?? null;
   const clock = time === null ? null : new Date(time).toLocaleTimeString();
-  const at = clock === null ? "" : ` at ${clock}`;
+  const stamp = clock === null ? "" : `${clock}: `;
   // A failure names the step the pass had reached, a colon and a space, and
   // why it failed.
   const failure = latest?.failure ?? null;
   const step = failure?.match(/^(.*?): (.*)$/s) ?? null;
-  const failed = (clock === null ? "" : `${clock}: `) +
-    (step === null ? `${failure}` : `${step[1]} failed, ${step[2]}`);
+  const failed = stamp + (step === null ? `${failure}` : `${step[1]} failed, ${step[2]}`);
   const rogue = latest?.rogue ?? 0;
   const left = latest?.requestsLeft ?? Infinity;
   // Each thing that can be wrong, whether it is, whether it is serious, a
   // few words for the line, and a sentence for when the line is pointed at.
-  const wrong = (state.heard
+  const wrong = (state.connected
     ? [
       {
         is: failure !== null,
@@ -1009,42 +1015,41 @@ export function showController(elements: RunnersElements, state: ControllerState
         is: rogue > 0,
         serious: true,
         words: `${counted(rogue, "rogue runner")} detected`,
-        sentence: `${counted(rogue, "runner")} that it did not register can take the fleet's jobs.`,
+        sentence: `${counted(rogue, "runner")} not registered by the controller can take the fleet's jobs.`,
       },
       {
         is: latest?.relay === false,
         serious: false,
         words: "GitHub stream lost",
-        sentence: "It has lost its stream of GitHub's webhook deliveries, so it sees new jobs only when it counts the queue.",
+        sentence: "The stream of GitHub's webhook deliveries is lost.",
       },
       {
         is: latest?.observing === true,
         serious: false,
         words: "observe-only mode",
-        sentence: "It only observes the fleet, and changes nothing.",
+        sentence: "Controller is in observe-only mode.",
       },
       {
         is: left < CONTROLLER_REQUESTS_LOW,
         serious: false,
         words: `${counted(left, "GitHub request")} left`,
-        sentence: `It has ${counted(left, "request")} left of its GitHub allowance for this hour.`,
+        sentence: `${counted(left, "request")} ${left === 1 ? "is" : "are"} left of the GitHub allowance for this hour.`,
       },
     ]
     : [{
       is: true,
       serious: true,
-      words: "not heard",
-      sentence: `The dashboard does not hear it.${latest === null ? "" : ` Its latest pass ended${at}.`}`,
+      words: "not connected",
+      sentence: `Not connected.${clock === null ? "" : `\n${stamp}Last report`}`,
     }]).filter((item) => item.is);
   const bad = wrong.some((item) => item.serious);
-  const notes = latest === null || latest.notes.length === 0 ? "" : `\nIt noted: ${latest.notes.join("; ")}`;
+  const notes = latest === null ? "" : latest.notes.map((note) => `\n${note}`).join("");
   shown.classList.toggle("bad", bad);
   shown.classList.toggle("warn", wrong.length > 0 && !bad);
   shown.textContent = wrong.length === 0
     ? `${CONTROLLED_POOL} controller`
     : `${CONTROLLED_POOL} controller: ${wrong.map((item) => item.words).join(", ")}`;
-  shown.title = `The controller that sizes the ${CONTROLLED_POOL} fleet. ` +
-    (wrong.length === 0 ? `Its last pass${at} succeeded.` : wrong.map((item) => item.sentence).join("\n")) + notes;
+  shown.title = (wrong.length === 0 ? `${stamp}Success` : wrong.map((item) => item.sentence).join("\n")) + notes;
 }
 
 /**
@@ -1115,20 +1120,20 @@ export function openedSocket(url: string): Promise<WebSocket> {
 export const SOCKET_CHECK_MS = 15_000;
 
 /**
- * Connects the runners page to the server's socket at `url`, each socket
- * opened by `openSocket`, which resolves once the socket is open, and shows the board in `elements` as what it hears
- * changes it, starting afresh with the first snapshot. A page served by
- * another version of the server than `version` reloads. While no socket is
- * open, the badge says OFFLINE, the status line is hidden, and the board
- * shows no jobs, as nothing says which are queued or running, and nothing of
- * what the controller of `CONTROLLED_POOL` reported.
- * A socket that closes after carrying something is opened again at once.
- * Every `SOCKET_CHECK_MS`, as the main dashboard page checks its stream, the
- * page opens a socket if it has none, and gives up on one that has carried
+ * Connects the runners page to the server's socket at `url`, each socket opened
+ * by `openSocket`, which resolves once the socket is open, and shows the board
+ * in `elements` as each message it receives changes it, starting afresh with
+ * the first snapshot. A page served by another version of the server than
+ * `version` reloads. While no socket is open, the badge says OFFLINE, the
+ * status line is hidden, and the board shows no jobs, as nothing says which are
+ * queued or running, and nothing of what the controller of `CONTROLLED_POOL`
+ * reported. A socket that closes after carrying something is opened again at
+ * once. Every `SOCKET_CHECK_MS`, as the main dashboard page checks its stream,
+ * the page opens a socket if it has none, and gives up on one that has carried
  * nothing for three times that, as one left open after the computer slept or
  * the network moved does, or that has not finished opening in that time.
- * `every` runs those checks, and `now` tells the time in milliseconds.
- * Throws for a message it does not understand.
+ * `every` runs those checks, and `now` tells the time in milliseconds. Throws
+ * for a message it does not understand.
  */
 export function followRunners(
   url: string,
@@ -1152,7 +1157,7 @@ export function followRunners(
   // opening; each attempt to open one is numbered, so that one given up on
   // that opens later is closed.
   let socket: PageSocket | "opening" | null = null;
-  let heardAt = 0;
+  let receivedAt = 0;
   let attempts = 0;
   // What a delivery changes is shown with the next frame, so that many
   // deliveries arriving together are laid out once.
@@ -1175,29 +1180,31 @@ export function followRunners(
       RUNNER_MAXIMUMS,
       (runId) => tracker.pullRequest(runId),
       recent,
-      // What the controller reported counts only while it is heard, and its
-      // latest pass succeeded.
-      controller?.heard && controller.latest?.failure === null ? { [CONTROLLED_POOL]: controller.latest } : {},
+      // What the controller reported counts only while the dashboard is
+      // connected to it: the latest pass that succeeded, so that one that
+      // failed moves nothing.
+      controller?.connected && controller.pass !== null ? { [CONTROLLED_POOL]: controller.pass } : {},
     );
     view.show(board, (id) => tracker.outcome(id), afresh, regrow);
     shown = true;
   };
-  // The badge says LIVE while the page hears the server, as the page that
-  // arrived over a working connection does at first, and OFFLINE otherwise.
-  const live = (hearing: boolean) => {
-    elements.badge.textContent = hearing ? "● LIVE" : "● OFFLINE";
-    elements.badge.classList.toggle("offline", !hearing);
+  // The badge says LIVE while the page is connected to the server, as the page
+  // that arrived over a working connection does at first, and OFFLINE
+  // otherwise.
+  const live = (connected: boolean) => {
+    elements.badge.textContent = connected ? "● LIVE" : "● OFFLINE";
+    elements.badge.classList.toggle("offline", !connected);
   };
-  const lost = (heard: boolean) => {
+  const lost = (received: boolean) => {
     socket = null;
     tracker.forget();
     controller = null;
     elements.status.hidden = true;
     live(false);
     show(false);
-    if (heard) void connect();
+    if (received) void connect();
   };
-  const hear = (message: RunnersMessage) => {
+  const receive = (message: RunnersMessage) => {
     if (message.type === "snapshot") {
       if (message.version !== version) {
         location.reload();
@@ -1245,7 +1252,7 @@ export function followRunners(
   const connect = async () => {
     const attempt = ++attempts;
     socket = "opening";
-    heardAt = now();
+    receivedAt = now();
     let opened: PageSocket;
     try {
       opened = await openSocket(url);
@@ -1258,24 +1265,24 @@ export function followRunners(
       return;
     }
     socket = opened;
-    heardAt = now();
+    receivedAt = now();
     tellVisible(opened);
-    let heard = false;
+    let received = false;
     opened.addEventListener("message", (event) => {
       if (socket !== opened) return;
-      heard = true;
-      heardAt = now();
+      received = true;
+      receivedAt = now();
       live(true);
-      hear(JSON.parse(String(event.data)));
+      receive(JSON.parse(String(event.data)));
     });
     opened.addEventListener("close", () => {
-      if (socket === opened) lost(heard);
+      if (socket === opened) lost(received);
     });
   };
   every(() => {
     if (socket === null) {
       void connect();
-    } else if (now() - heardAt > 3 * SOCKET_CHECK_MS) {
+    } else if (now() - receivedAt > 3 * SOCKET_CHECK_MS) {
       const dead = socket;
       attempts++;
       lost(false);

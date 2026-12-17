@@ -6,8 +6,8 @@
  * relay delivery about a job or a run says, as it arrives, so that the page
  * follows the same changes the server does.
  *
- * What the relay delivers is complete only from when a connection to it is
- * first heard, and GitHub does not promise to make every delivery, so the
+ * What the relay delivers is complete only from when a connection to it first
+ carries anything,  and GitHub does not promise to make every delivery, so the
  * jobs under way are read from GitHub's API afresh whenever the relay does
  * not vouch for what was last read: when a page opens, on a delivery, or on
  * the server's tick while a page is open, but at most every five minutes.
@@ -22,7 +22,7 @@
  * `FAILURE_WINDOW_MS` and whether the relay is silent, rather than each
  * failure, and how late each delivery arrived after GitHub made it. They are
  * told what the controller that sizes the `cf-spot` fleet reported of each of
- * its passes, and whether the dashboard hears it.
+ * its passes, and whether the dashboard is connected to it.
  */
 
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
@@ -315,13 +315,13 @@ export class RunnersFeed {
     this.#recentFile = files.recent === undefined ? undefined : new CacheFile(files.recent);
     this.#labelsFile = files.labels === undefined ? undefined : new CacheFile(files.labels);
     webhooks.listen((delivery) => {
-      this.#hear(newsOf(delivery.event, delivery.payload));
+      this.#take(newsOf(delivery.event, delivery.payload));
       // A delivery cannot arrive before it was made, so one that seems to,
       // by the two clocks, arrived on time.
       if (delivery.made !== undefined) {
         this.#broadcast({ type: "delivery", latency: Math.max(0, Date.now() - delivery.made) });
       }
-      // Any delivery shows the relay heard, which pages told it was silent
+      // Any delivery shows the relay connected, which pages told it was silent
       // are told.
       this.#tellTrouble();
     });
@@ -379,7 +379,7 @@ export class RunnersFeed {
         console.error("runners page: serving a socket failed:", describeFailure(error))
       );
     });
-    socket.addEventListener("message", (event) => this.hear(socket, event.data));
+    socket.addEventListener("message", (event) => this.receive(socket, event.data));
     socket.addEventListener("close", () => this.forget(socket));
     return response;
   }
@@ -426,7 +426,7 @@ export class RunnersFeed {
    * whether a reader can see it; anything else is not from a runners page,
    * and is ignored.
    */
-  hear(socket: RunnersSocket, data: unknown): void {
+  receive(socket: RunnersSocket, data: unknown): void {
     let message: unknown;
     try {
       message = typeof data === "string" ? JSON.parse(data) : undefined;
@@ -638,9 +638,10 @@ export class RunnersFeed {
 
   /**
    * Helper for the methods that decide whether to read the jobs under way,
-   * which returns whether the relay vouches for the last read that
-   * succeeded: whether the connection it was read under is still heard, and
-   * the read is younger than the relay vouches for.
+   * which returns whether the relay vouches for the last read that succeeded:
+   * whether the connection it was read under is still open, has carried a
+   * delivery, and has not fallen silent, and the read is younger than the
+   * relay vouches for.
    */
   get #current(): boolean {
     return this.#webhooks.vouchesFor(this.#readUnder, this.#readAt);
@@ -764,7 +765,7 @@ export class RunnersFeed {
    * connection, since GitHub does not promise to make every delivery, unless
    * a read was tried within `REREAD_MS`.
    */
-  #hear(news: News | undefined): void {
+  #take(news: News | undefined): void {
     if (news === undefined) return;
     void this.#load();
     if (this.#sockets.size === 0) {

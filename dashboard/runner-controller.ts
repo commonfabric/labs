@@ -27,10 +27,10 @@ import { describeFailure } from "@commonfabric/js-values/describe-failure";
 import type { ControllerReport, ControllerState } from "./runner-board.ts";
 
 /**
- * How long ago the latest pass of a controller that acts may have ended for
- * the dashboard to hear it, and how long a connection to it may carry nothing
- * before it is ended: twice the longest two passes can end apart. A pass
- * starts a minute after the last at most, and takes 90 seconds at most.
+ * How long ago the latest pass of a controller that acts may have ended for the
+ * dashboard to count as connected to it, and how long a connection to it may
+ * carry nothing before it is ended: twice the longest two passes can end apart.
+ * A pass starts a minute after the last at most, and takes 90 seconds at most.
  */
 export const CONTROLLER_QUIET_MS = 2 * (60_000 + 90_000);
 
@@ -100,26 +100,22 @@ export async function readReport(
   };
   const time = length >= 8 ? fixed.getBigUint64(0) : 0xffffffffffffffffn;
   const at = time === 0xffffffffffffffffn ? null : Number(time);
-  const [, , trimmed = [], errors = []] = lists;
+  const [, , , errors = [], idleVms = null, bootingVms = null] = lists;
   // The VMs the controller counts against what the jobs need are those busy,
   // idle or starting, those in a state it does not know, and those its
   // instance group has yet to make; the pass then adds more.
   const [busy, idle, booting, have, grown] = [number(0), number(1), number(2), number(14), number(8)];
   const requested = busy === null || idle === null || booting === null || have === null || grown === null
     ? null
-    : have - busy - idle - booting + grown;
+    : Math.max(0, have - busy - idle - booting + grown);
   return {
     at,
-    began: at === null ? null : at - (number(11) ?? 0),
-    failure: kind === 3 ? errors[0] ?? "the pass failed for a reason it did not give" : null,
+    failure: kind === 3 ? errors[0] ?? "failed, with no reason given" : null,
     observing: role === 1,
     relay: relay === 2 ? true : relay === 1 ? false : null,
-    busy,
-    idle,
+    idleVms,
+    bootingVms,
     requested,
-    handoff: number(5),
-    trimmed: trimmed.length,
-    target: number(7),
     rogue: number(15),
     requestsLeft: number(10),
     notes: kind === 3 ? [] : errors,
@@ -133,8 +129,9 @@ export class RunnerController {
   #frames: FrameReader | undefined;
   #opening: Promise<void> | undefined;
   #refused = false;
-  #heardAt = -Infinity;
+  #readAt = -Infinity;
   #latest: ControllerReport | null = null;
+  #pass: ControllerReport | null = null;
 
   /**
    * Constructs an instance which opens its connections through `connect`, or
@@ -145,19 +142,26 @@ export class RunnerController {
   }
 
   /**
-   * What the dashboard knows of the controller, or `null` when it follows
-   * none. The controller is heard while a connection to it is open and its
-   * latest pass ended, by its own clock, less than `CONTROLLER_QUIET_MS` ago,
-   * or `OBSERVER_QUIET_MS` for a controller that only observes. The
+   * What the dashboard knows of the controller, or `null` when it follows none.
+   * The dashboard is connected while a connection to the controller is open and
+   * its latest pass ended, by its own clock, less than `CONTROLLER_QUIET_MS`
+   * ago, or `OBSERVER_QUIET_MS` for a controller that only observes. The
    * controller opens each connection with its last pass that succeeded, which
    * may be long past, so it is when the pass ended that counts, not when the
-   * report arrived.
+   * report arrived. The latest pass that succeeded is given only while it ended
+   * as recently as that.
    */
   get state(): ControllerState | null {
     if (this.#connect === undefined) return null;
-    const latest = this.#latest;
-    const at = latest?.at ?? null;
-    return { heard: this.#frames !== undefined && at !== null && Date.now() - at < this.#quietMs, latest };
+    const recent = (report: ControllerReport | null) => {
+      const at = report?.at ?? null;
+      return at !== null && Date.now() - at < this.#quietMs;
+    };
+    return {
+      connected: this.#frames !== undefined && recent(this.#latest),
+      latest: this.#latest,
+      pass: recent(this.#pass) ? this.#pass : null,
+    };
   }
 
   /**
@@ -177,12 +181,12 @@ export class RunnerController {
    * before it failed too. An open connection that has carried nothing for
    * `CONTROLLER_QUIET_MS`, or `OBSERVER_QUIET_MS` for a controller that only
    * observes, is ended, for the next call to replace. Its latest pass is no
-   * newer, so the controller is no longer heard by then.
+   * newer, so the dashboard no longer counts as connected by then.
    */
   connect(): Promise<void> {
     const frames = this.#frames;
     if (frames !== undefined) {
-      if (Date.now() - this.#heardAt >= this.#quietMs) frames.cancel();
+      if (Date.now() - this.#readAt >= this.#quietMs) frames.cancel();
       return Promise.resolve();
     }
     const connect = this.#connect;
@@ -190,7 +194,7 @@ export class RunnerController {
     this.#opening ??= connect().then(
       (connection) => {
         this.#refused = false;
-        void this.#hear(connection);
+        void this.#read(connection);
       },
       (error) => {
         if (this.#refused) return;
@@ -218,24 +222,25 @@ export class RunnerController {
    * end. The report a connection opens with, the controller's last pass that
    * succeeded, is held only if that pass ended after the one held, so that a
    * failure since is kept; when either does not say when it ended, the one
-   * held is kept.
+   * held is kept. The latest report of a pass that succeeded is held as well.
    */
-  async #hear(connection: RelayConnection): Promise<void> {
+  async #read(connection: RelayConnection): Promise<void> {
     const frames = new FrameReader(connection.readable);
     this.#frames = frames;
-    this.#heardAt = Date.now();
+    this.#readAt = Date.now();
     let first = true;
     try {
       for (;;) {
         const report = await readReport(frames);
         if (report === undefined) break;
-        this.#heardAt = Date.now();
+        this.#readAt = Date.now();
         const held = this.#latest;
         const at = report?.at ?? null;
         const older = first && held !== null && (at === null || held.at === null || at < held.at);
         first = false;
         if (report === null || older) continue;
         this.#latest = report;
+        if (report.failure === null) this.#pass = report;
         this.#tell();
       }
     } catch (error) {
@@ -252,7 +257,7 @@ export class RunnerController {
     this.#tell();
   }
 
-  /** Helper for `#hear()`, which calls every listener. */
+  /** Helper for `#read()`, which calls every listener. */
   #tell(): void {
     for (const listener of this.#listeners) listener();
   }

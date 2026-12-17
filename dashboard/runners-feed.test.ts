@@ -34,7 +34,7 @@ const CALM: Trouble = { silent: false, failures: 0, latest: null };
 /** What the feed tells pages while the relay is silent and nothing else is wrong. */
 const SILENT: Trouble = { silent: true, failures: 0, latest: null };
 
-/** What the feed tells pages after `failures` failed requests, the latest `latest`, with the relay heard. */
+/** What the feed tells pages after `failures` failed requests, the latest `latest`, with the relay connected. */
 function failed(latest: string, failures = 1): Trouble {
   return { silent: false, failures, latest };
 }
@@ -548,7 +548,7 @@ describe("runners-feed", () => {
         expect(github.repositoryReads).toBe(2);
       });
 
-      it("takes in only the end of a job from a delivery heard while no page is open, and reads nothing for it", async () => {
+      it("takes in only the end of a job from a delivery received while no page is open, and reads nothing for it", async () => {
         await relay.open();
         await relay.end();
 
@@ -597,7 +597,7 @@ describe("runners-feed", () => {
         ]]);
       });
 
-      describe("a new relay connection heard while a page is open", () => {
+      describe("a new relay connection carrying a delivery while a page is open", () => {
         // The jobs are read under one connection, the connection ends, and,
         // once a read may be tried again, on the next connection job 11 is
         // delivered, which starts a read that GitHub answers with no runs,
@@ -638,8 +638,8 @@ describe("runners-feed", () => {
         });
       });
 
-      describe("the relay heard again after pages were told it was silent", () => {
-        it("tells every page once that the relay is heard, for a `ping`", async () => {
+      describe("the relay connected again after pages were told it was silent", () => {
+        it("tells every page once that the relay is connected, for a `ping`", async () => {
           const socket = new FakeSocket();
           await feed.serve(socket);
           expect(socket.trouble).toEqual(SILENT);
@@ -651,7 +651,7 @@ describe("runners-feed", () => {
           expect(socket.troubles).toEqual([CALM]);
         });
 
-        it("tells every page that the relay is heard for a `push`", async () => {
+        it("tells every page that the relay is connected for a `push`", async () => {
           const socket = new FakeSocket();
           await feed.serve(socket);
 
@@ -683,13 +683,13 @@ describe("runners-feed", () => {
 
         it("is in every snapshot, as what the dashboard knows of it", async () => {
           const { feed, fake } = await controlled();
-          await fake.report({ kind: 1, idle: 2, targetAfter: 40 });
+          await fake.report({ kind: 1, idleVms: ["a", "b"], bootingVms: [] });
           const socket = new FakeSocket();
 
           await feed.serve(socket);
 
           expect(socket.snapshots[0].controller).toEqual(fake.controller.state);
-          expect(fake.controller.state?.latest?.target).toBe(40);
+          expect(fake.controller.state?.latest?.idleVms).toEqual(["a", "b"]);
         });
 
         it("is told of to every open page as each report arrives", async () => {
@@ -697,12 +697,12 @@ describe("runners-feed", () => {
           const socket = new FakeSocket();
           await feed.serve(socket);
 
-          await fake.report({ idle: 2 });
+          await fake.report({ idleVms: ["a", "b"] });
           await fake.report({ kind: 3, errors: ["list runners: timed out"] });
 
-          expect(socket.controllers.map((state) => [state?.latest?.idle, state?.latest?.failure])).toEqual([
-            [2, null],
-            [null, "list runners: timed out"],
+          expect(socket.controllers.map((state) => [state?.latest?.idleVms, state?.latest?.failure])).toEqual([
+            [["a", "b"], null],
+            [[], "list runners: timed out"],
           ]);
         });
 
@@ -727,7 +727,7 @@ describe("runners-feed", () => {
           await tick();
           await tick();
 
-          expect(socket.controllers.map((state) => state?.heard)).toEqual([false]);
+          expect(socket.controllers.map((state) => state?.connected)).toEqual([false]);
           expect(fake.connections).toBe(1);
         });
 
@@ -742,8 +742,8 @@ describe("runners-feed", () => {
           const second = new FakeSocket();
           await feed.serve(second);
 
-          expect(first.controllers.map((state) => state?.heard)).toEqual([false]);
-          expect(second.snapshots[0].controller?.heard).toBe(false);
+          expect(first.controllers.map((state) => state?.connected)).toEqual([false]);
+          expect(second.snapshots[0].controller?.connected).toBe(false);
         });
       });
     });
@@ -838,7 +838,7 @@ describe("runners-feed", () => {
           }]);
         });
 
-        it("reads the jobs again for a page while the relay is not heard once `REREAD_MS` has passed since the last read was tried, and not before", async () => {
+        it("reads the jobs again for a page while the relay is not connected once `REREAD_MS` has passed since the last read was tried, and not before", async () => {
           using time = new FakeTime(NOW);
           await feed.serve(new FakeSocket());
 
@@ -893,7 +893,7 @@ describe("runners-feed", () => {
           expect(github.repositoryReads).toBe(2);
         });
 
-        it("tells of the relay's silence until the relay is heard", async () => {
+        it("tells of the relay's silence until the relay is connected again", async () => {
           const before = new FakeSocket();
           await feed.serve(before);
           await relay.open();
@@ -904,7 +904,7 @@ describe("runners-feed", () => {
           expect(after.snapshots[0].trouble).toEqual(CALM);
         });
 
-        it("reads the jobs once for pages opening during a read under the relay connection still heard", async () => {
+        it("reads the jobs once for pages opening during a read under the relay connection still open", async () => {
           await relay.open();
           github.runs.set(REPO, [apiRun(1)]);
           github.jobsOf.set(1, [apiJob(11, 1)]);
@@ -1288,7 +1288,7 @@ describe("runners-feed", () => {
         });
       });
 
-      describe("hear()", () => {
+      describe("receive()", () => {
         // Each case lets the jobs and runners read when the page opened go
         // out of date, so that whether the page is taken for seen shows in
         // whether a tick reads them again.
@@ -1298,7 +1298,7 @@ describe("runners-feed", () => {
           const socket = await openPage();
           time.tick(REREAD_MS);
 
-          feed.hear(socket, JSON.stringify({ type: "visible", visible: false }));
+          feed.receive(socket, JSON.stringify({ type: "visible", visible: false }));
           await feed.tick();
           for (
             const data of [
@@ -1309,14 +1309,14 @@ describe("runners-feed", () => {
               new TextEncoder().encode(JSON.stringify({ type: "visible", visible: true })),
             ]
           ) {
-            feed.hear(socket, data);
+            feed.receive(socket, data);
           }
           await feed.tick();
           expect(socket.pings).toBe(2);
           expect([github.repositoryReads, github.runnerReads]).toEqual([1, 1]);
 
           const read = socket.nextSnapshot();
-          feed.hear(socket, JSON.stringify({ type: "visible", visible: true }));
+          feed.receive(socket, JSON.stringify({ type: "visible", visible: true }));
           await read;
           expect([github.repositoryReads, github.runnerReads]).toEqual([2, 2]);
         });
@@ -1590,8 +1590,8 @@ describe("runners-feed", () => {
         it("tells every page how many requests failed in the last `FAILURE_WINDOW_MS` once that changes, and the latest", async () => {
           using time = new FakeTime(NOW);
           const socket = await openPage();
-          // Lets `ms` pass with the relay heard every minute.
-          const heard = async (ms: number) => {
+          // Lets `ms` pass with a delivery every minute.
+          const delivering = async (ms: number) => {
             for (let left = ms; left > 0; left -= 60_000) {
               time.tick(Math.min(60_000, left));
               await relay.deliver("ping", {});
@@ -1599,17 +1599,17 @@ describe("runners-feed", () => {
           };
           github.failRepositories = new Error("HTTP 500");
           await feed.prime();
-          await heard(60_000);
+          await delivering(60_000);
           github.failRepositories = new Error("HTTP 502");
           await feed.prime();
           github.failRepositories = undefined;
           expect(socket.trouble).toEqual(failed("The jobs under way could not be read: HTTP 502", 2));
           const told = socket.troubles.length;
 
-          await heard(FAILURE_WINDOW_MS - 60_000 - 1);
+          await delivering(FAILURE_WINDOW_MS - 60_000 - 1);
           expect(socket.troubles.length).toBe(told);
 
-          await heard(1);
+          await delivering(1);
           expect(socket.troubles.slice(told)).toEqual([failed("The jobs under way could not be read: HTTP 502")]);
 
           // A failure that stops being recent is told of on the tick too.
@@ -1757,7 +1757,7 @@ describe("runners-feed", () => {
           expect(github.repositoryReads).toBe(2);
         });
 
-        it("looks deep for runs long under way until a read under the relay connection heard succeeds", async () => {
+        it("looks deep for runs long under way until a read under the open relay connection succeeds", async () => {
           using time = new FakeTime(NOW);
           await feed.prime();
           await relay.open();

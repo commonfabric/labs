@@ -12,6 +12,7 @@ import {
   type ControllerReport,
   isSystemLabel,
   type LargerRunner,
+  MISSING_PLACE_MS,
   MOST_PLACES,
   newSteadiness,
   type Pool,
@@ -260,8 +261,9 @@ describe("runner-board", () => {
               occupant: null,
             })),
             jobs: [],
-            idle: 0,
-            starting: 0,
+            idle: [],
+            booting: [],
+            requested: 0,
           }],
           queue: [],
         }]);
@@ -420,7 +422,7 @@ describe("runner-board", () => {
         expect(box.title).toBe("");
         expect(box.slots).toBeNull();
         expect(box.jobs.map((token) => token.id)).toEqual([7]);
-        expect(box.idle).toBe(1);
+        expect(box.idle).toEqual(["linux-autoscale-p4m8-2c1d"]);
       });
 
       it("counts no runner out of service idle", () => {
@@ -429,13 +431,14 @@ describe("runner-board", () => {
           { ...runner("linux-autoscale-p4m8-2c1d", AUTOSCALED), outOfService: true },
         ]);
 
-        expect(boxOf(built, AUTOSCALED_POOL, "cf-build, linux-autoscale").idle).toBe(1);
+        expect(boxOf(built, AUTOSCALED_POOL, "cf-build, linux-autoscale").idle).toEqual(["linux-autoscale-x7k2-9f3a"]);
       });
 
       it("counts every online runner of a pool with no jobs idle", () => {
         const built = board([], autoscaledRunners());
 
-        expect(boxOf(built, AUTOSCALED_POOL, "cf-build, linux-autoscale").idle).toBe(2);
+        expect(boxOf(built, AUTOSCALED_POOL, "cf-build, linux-autoscale").idle)
+          .toEqual(["linux-autoscale-x7k2-9f3a", "linux-autoscale-p4m8-2c1d"]);
       });
 
       it("pools a runner that a running job names, unlisted, by the labels the job asked for", () => {
@@ -448,7 +451,7 @@ describe("runner-board", () => {
         ]);
         const box = boxOf(built, "labelled gpu", "gpu");
         expect(box.jobs.map((token) => token.id)).toEqual([7]);
-        expect(box.idle).toBe(0);
+        expect(box.idle).toEqual([]);
       });
 
       it("pools the runner of a job that asked for a runner group by that group", () => {
@@ -1010,19 +1013,48 @@ describe("runner-board", () => {
 
       expect(memory.pools).toEqual([]);
       expect(memory.places.size).toBe(0);
+      expect(memory.requested.size).toBe(0);
       expect(memory.counts.size).toBe(0);
     });
   });
 
   describe("buildBoard() given what a fleet's controller reported", () => {
+    const BOX = "cf-build, linux-autoscale";
+
     it("gives the report to the pool it names, however written, and to no other", () => {
-      const fleet = controllerReport({ idle: 5 });
+      const fleet = controllerReport({ idleVms: ["a"], bootingVms: [], requested: 0 });
       const listed = [...autoscaledRunners(), ...macRunners()];
 
       const built = board([], listed, [], {}, { "CF-Build, Linux-Autoscale": fleet });
 
       expect(built.pools.map((pool) => [pool.id, pool.fleet])).toEqual([[MAC_POOL, null], [AUTOSCALED_POOL, fleet]]);
       expect(board([], listed, [], {}, { "cf-other": fleet }).pools.map((pool) => pool.fleet)).toEqual([null, null]);
+    });
+
+    it("gives the pool's box the machines idle and booting, and the VMs requested, that the controller names", () => {
+      const fleet = controllerReport({ idleVms: ["a", "b"], bootingVms: ["c"], requested: 3 });
+
+      const box = boxOf(board([], autoscaledRunners(), [], {}, { [BOX]: fleet }), AUTOSCALED_POOL, BOX);
+
+      expect([box.idle, box.booting, box.requested]).toEqual([["a", "b"], ["c"], 3]);
+    });
+
+    it("counts a machine running a job as busy, whatever the controller said of it", () => {
+      const [first, second] = autoscaledRunners().map((runner) => runner.name);
+      const fleet = controllerReport({ idleVms: [first, "a"], bootingVms: [second, "a", "b"], requested: 0 });
+      const jobs = [first, second].map((name, k) => running(k + 1, name, { labels: ["self-hosted", "cf-build"] }));
+
+      const box = boxOf(board(jobs, autoscaledRunners(), [], {}, { [BOX]: fleet }), AUTOSCALED_POOL, BOX);
+
+      expect([box.idle, box.booting]).toEqual([["a"], ["b"]]);
+    });
+
+    it("gives the box the idle runners GitHub lists, and no machines booting or requested, when the controller names none", () => {
+      const fleet = controllerReport({ idleVms: null, bootingVms: null, requested: 3 });
+
+      const box = boxOf(board([], autoscaledRunners(), [], {}, { [BOX]: fleet }), AUTOSCALED_POOL, BOX);
+
+      expect([box.idle, box.booting, box.requested]).toEqual([autoscaledRunners().slice(0, 2).map((runner) => runner.name), [], null]);
     });
   });
 
@@ -1039,7 +1071,7 @@ describe("runner-board", () => {
 
       expect(box.slots).toEqual([1, 2].map((id, place) => ({
         id: `${AUTOSCALED_POOL}\n${BOX}#${place}`,
-        name: `${BOX} place ${place + 1}`,
+        name: [first, second][place],
         label: "",
         online: true,
         outOfService: false,
@@ -1050,11 +1082,12 @@ describe("runner-board", () => {
       expect(box.jobs).toEqual([]);
     });
 
-    it("leaves a box with no jobs, which has never had any, without places", () => {
-      const box = steadied([]);
+    it("gives each idle runner of a box whose capacity is not known a place, and leaves one with no machine without places", () => {
+      const offline = autoscaledRunners().map((listed) => ({ ...listed, online: false }));
 
-      expect(box.slots).toBeNull();
-      expect(box.idle).toBe(2);
+      expect(steadied([]).slots?.map((slot) => [slot.occupant, slot.name]))
+        .toEqual([["runner", first], ["runner", second]]);
+      expect(boxOf(steadyBoard(board([], offline), newSteadiness()), AUTOSCALED_POOL, BOX).slots).toBeNull();
     });
 
     it("keeps a job's place when another leaves, and gives the empty place to the next job", () => {
@@ -1068,79 +1101,180 @@ describe("runner-board", () => {
       expect(slotJobs(steadied([], memory))).toEqual([null, null, null]);
     });
 
-    describe("the idle runners and starting VMs in a box of places", () => {
-      // What holds each of the six places of the box, given `jobs` and the
-      // controller's report `fleet`, which hands no jobs out unless it says,
-      // or none.
-      const occupants = (jobs: ActiveJob[], fleet?: Partial<ControllerReport>) => {
+    describe("the machines in a box of places", () => {
+      // What holds each place of the box, of six, given `jobs` and the
+      // controller's report `fleet`, or none, after what `memory` remembers:
+      // a job's ID, `runner` or `vm` and the machine's name, `requested`, or
+      // `null`.
+      const occupants = (jobs: ActiveJob[], fleet?: Partial<ControllerReport>, memory = newSteadiness()) => {
         const fleets: Record<string, ControllerReport> = fleet === undefined
           ? {}
-          : { [BOX]: controllerReport({ handoff: 0, ...fleet }) };
+          : { [BOX]: controllerReport({ at: 1, idleVms: [], bootingVms: [], requested: 0, ...fleet }) };
         const built = board(jobs, autoscaledRunners(), [], { [BOX]: 6 }, fleets);
-        return boxOf(steadyBoard(built, newSteadiness()), AUTOSCALED_POOL, BOX).slots
-          ?.map((slot) => slot.job?.id ?? slot.occupant);
+        return boxOf(steadyBoard(built, memory), AUTOSCALED_POOL, BOX).slots?.map((slot) =>
+          slot.job?.id ?? (slot.occupant === "runner" || slot.occupant === "vm" ? `${slot.occupant} ${slot.name}` : slot.occupant)
+        );
       };
 
-      it("puts the idle runners GitHub lists in the first empty places when no controller is heard", () => {
-        expect(occupants([on(1, first)])).toEqual([1, "runner", null, null, null, null]);
+      it("puts each idle runner GitHub lists in a place of its own when the dashboard is connected to no controller", () => {
+        expect(occupants([on(1, first)])).toEqual([1, `runner ${second}`, null, null, null, null]);
       });
 
-      it("puts the controller's idle runners in the first empty places, and its starting VMs after them", () => {
-        expect(occupants([on(1, first)], { busy: 1, idle: 2, target: 4 })).toEqual([1, "runner", "runner", "vm", null, null]);
+      it("puts each idle runner and VM booting the controller names in a place of its own", () => {
+        expect(occupants([on(1, first)], { idleVms: ["a", "b"], bootingVms: ["c"] }))
+          .toEqual([1, "runner a", "runner b", "vm c", null, null]);
       });
 
-      it("counts them as the pass left them: without the idle runners it trimmed, every other VM it wants that has no runner working starting", () => {
-        expect(occupants([], { busy: 0, idle: 3, trimmed: 2, target: 4 })).toEqual(["runner", "vm", "vm", "vm", null, null]);
+      it("keeps each machine in its place as it goes from booting to idle to running a job, and empties it when it goes", () => {
+        const memory = newSteadiness();
+        expect(occupants([], { bootingVms: [first, "b"] }, memory)).toEqual([`vm ${first}`, "vm b", null, null, null, null]);
+        expect(occupants([], { idleVms: ["b"], bootingVms: [first] }, memory))
+          .toEqual([`vm ${first}`, "runner b", null, null, null, null]);
+        expect(occupants([on(5, first)], { idleVms: ["b"] }, memory)).toEqual([5, "runner b", null, null, null, null]);
+        expect(occupants([], { idleVms: ["b"] }, memory)).toEqual([null, "runner b", null, null, null, null]);
       });
 
-      it("gives the box the number of its idle runners and VMs starting, whether or not each has a place", () => {
-        const countsOf = (capacity: number) => {
-          const { idle, starting } = boxOf(
-            steadyBoard(
-              board([on(1, first)], autoscaledRunners(), [], { [BOX]: capacity }, {
-                [BOX]: controllerReport({ busy: 1, idle: 5, handoff: 0, trimmed: 1, target: 9 }),
-              }),
-              newSteadiness(),
-            ),
-            AUTOSCALED_POOL,
-            BOX,
+      it("keeps the place of a machine missing from one board while the place stays empty", () => {
+        const memory = newSteadiness();
+        occupants([], { idleVms: [first, "b"], requested: 1 }, memory);
+        // The controller counts `first` busy before the board has its job.
+        // `c`, the VM that was requested, takes the place it held.
+        expect(occupants([], { at: 2, idleVms: ["b"], bootingVms: ["c"], requested: 0 }, memory))
+          .toEqual([null, "runner b", "vm c", null, null, null]);
+        expect(occupants([on(5, first)], { at: 2, idleVms: ["b"], bootingVms: ["c"], requested: 0 }, memory))
+          .toEqual([5, "runner b", "vm c", null, null, null]);
+      });
+
+      it("gives a machine missing from the board's place to another only when no other empty place is left", () => {
+        const memory = newSteadiness();
+        const box = (fleet: Partial<ControllerReport>) =>
+          steadyBoard(board([], autoscaledRunners(), [], { [BOX]: 2 }, { [BOX]: controllerReport({ at: 1, idleVms: [], bootingVms: [], requested: 0, ...fleet }) }), memory);
+        box({ idleVms: ["a", "b"] });
+        box({ idleVms: ["b"] });
+        const names = (fleet: Partial<ControllerReport>) =>
+          boxOf(box(fleet), AUTOSCALED_POOL, BOX).slots?.map((slot) => slot.occupant === null ? null : slot.name);
+        expect(names({ idleVms: ["b", "c"] })).toEqual(["c", "b"]);
+        expect(names({ idleVms: ["a", "b", "c"] })).toEqual(["c", "b", "a"]);
+      });
+
+      it("lets a machine missing from the board keep its place only for `MISSING_PLACE_MS` of the controller's passes", () => {
+        const memory = newSteadiness();
+        occupants([], { idleVms: ["a", "b"] }, memory);
+        occupants([], { idleVms: ["b"] }, memory);
+
+        expect(occupants([], { at: MISSING_PLACE_MS, idleVms: ["b"], bootingVms: ["c"] }, memory))
+          .toEqual([null, "runner b", "vm c", null, null, null]);
+        expect(occupants([], { at: 1 + MISSING_PLACE_MS, idleVms: ["b"], bootingVms: ["c", "d"] }, memory))
+          .toEqual(["vm d", "runner b", "vm c", null, null, null]);
+      });
+
+      it("gives a place a VM requested held only to a machine the controller names, not to a busy one the board learns of late", () => {
+        const memory = newSteadiness();
+        occupants([], { bootingVms: ["a"], requested: 2 }, memory);
+
+        expect(occupants([on(9, first)], { bootingVms: ["a"], requested: 2 }, memory))
+          .toEqual(["vm a", "requested", "requested", 9, null, null]);
+        expect(occupants([on(9, first)], { at: 2, bootingVms: ["a", "b"], requested: 1 }, memory))
+          .toEqual(["vm a", "vm b", "requested", 9, null, null]);
+      });
+
+      it("keeps every place while the dashboard is not connected to the controller, and the places of VMs requested empty", () => {
+        const memory = newSteadiness();
+        const steady = (fleet?: Partial<ControllerReport>) => {
+          const fleets: Record<string, ControllerReport> = fleet === undefined
+            ? {}
+            : { [BOX]: controllerReport({ idleVms: [], bootingVms: [], requested: 0, ...fleet }) };
+          const slots = boxOf(steadyBoard(board([], [], [], { [BOX]: 6 }, fleets), memory), AUTOSCALED_POOL, BOX).slots;
+          return slots?.map((slot) =>
+            slot.occupant === "runner" || slot.occupant === "vm" ? `${slot.occupant} ${slot.name}` : slot.occupant
           );
-          return [idle, starting];
         };
+        steady({ at: 1, idleVms: ["a"], bootingVms: ["b", "c"] });
+        expect(steady({ at: 2, idleVms: ["a"], bootingVms: ["b"], requested: 1 }))
+          .toEqual(["runner a", "vm b", null, "requested", null, null]);
 
-        expect([countsOf(3), countsOf(0)]).toEqual([[4, 4], [4, 4]]);
+        expect(steady()).toEqual([null, null, null, null, null, null]);
+        expect(steady({ at: 3, idleVms: ["a", "b"], requested: 1 }))
+          .toEqual(["runner a", "runner b", null, "requested", null, null]);
       });
 
-      it("counts no more of them than there are empty places", () => {
-        expect(occupants([on(1, first)], { busy: 1, idle: 4, target: 20 })).toEqual([1, "runner", "runner", "runner", "runner", "vm"]);
+      it("keeps a machine's place as it goes from idle to running a job, and names it there", () => {
+        const memory = newSteadiness();
+        occupants([], { idleVms: ["x", first] }, memory);
+        const built = board([on(7, first)], autoscaledRunners(), [], { [BOX]: 6 }, {
+          [BOX]: controllerReport({ idleVms: ["x", first], bootingVms: [], requested: 0 }),
+        });
+        const slots = boxOf(steadyBoard(built, memory), AUTOSCALED_POOL, BOX).slots ?? [];
+
+        expect(slots.slice(0, 2).map((slot) => [slot.job?.id ?? null, slot.occupant, slot.name]))
+          .toEqual([[null, "runner", "x"], [7, null, first]]);
       });
 
-      it("takes the jobs that started after the pass began from the idle runners first, then from the starting VMs", () => {
-        const began = 1_000;
-        const started = (id: number, since: number, name: string) => ({ ...on(id, name), since });
-
-        expect(occupants([started(1, began - 1, first), started(2, began + 1, second)], { began, busy: 1, idle: 2, target: 5 }))
-          .toEqual([1, 2, "runner", "vm", "vm", null]);
-        expect(
-          occupants([started(1, began + 1, first), started(2, began + 1, second), started(3, began + 1, third)], {
-            began,
-            busy: 0,
-            idle: 2,
-            target: 4,
-          }),
-        ).toEqual([1, 2, 3, "vm", null, null]);
+      it("gives a machine new to the box the first place a VM requested held, and never moves a VM requested", () => {
+        const memory = newSteadiness();
+        expect(occupants([], { requested: 3 }, memory)).toEqual(["requested", "requested", "requested", null, null, null]);
+        expect(occupants([], { at: 2, bootingVms: ["a"], requested: 2 }, memory))
+          .toEqual(["vm a", "requested", "requested", null, null, null]);
+        expect(occupants([], { at: 3, bootingVms: ["a", "b"], requested: 3 }, memory))
+          .toEqual(["vm a", "vm b", "requested", "requested", "requested", null]);
+        expect(occupants([], { at: 4, bootingVms: ["b"], requested: 1 }, memory))
+          .toEqual([null, "vm b", "requested", null, null, null]);
       });
 
-      it("counts the runners handed jobs that do not yet read as busy as working, neither idle nor starting", () => {
-        expect(occupants([on(1, first)], { busy: 0, idle: 3, handoff: 1, target: 4 }))
-          .toEqual([1, "runner", "runner", "vm", null, null]);
+      it("puts more VMs requested in the first empty places no missing machine keeps, and fewer by emptying the last of them", () => {
+        const memory = newSteadiness();
+        occupants([], { idleVms: ["a", "b", "c"] }, memory);
+        expect(occupants([], { at: 2, idleVms: ["b"], requested: 3 }, memory))
+          .toEqual([null, "runner b", null, "requested", "requested", "requested"]);
+        expect(occupants([], { at: 3, idleVms: ["b"], requested: 1 }, memory))
+          .toEqual([null, "runner b", null, "requested", null, null]);
       });
 
-      it("puts the idle runners GitHub lists in the first empty places when the report does not say how many VMs the controller wants, or how many runners are busy, idle or handed jobs", () => {
-        const unsaid = [{ idle: 3, target: 4 }, { idle: 3, busy: 0 }, { busy: 0, target: 4 }, { idle: 3, busy: 0, target: 4, handoff: null }];
-        for (const fleet of unsaid) {
-          expect(occupants([on(1, first)], fleet)).toEqual([1, "runner", null, null, null, null]);
-        }
+      it("gives a place of its own to a job running on a machine not known, and to a second job said to run on one machine", () => {
+        const memory = newSteadiness();
+        const unknown = running(3, "", { labels: ["self-hosted", "cf-build", "linux-autoscale"], runner: null, runnerGroup: null });
+        expect(occupants([on(1, first), on(2, first), unknown], { idleVms: [second] }, memory))
+          .toEqual([1, 2, 3, `runner ${second}`, null, null]);
+        expect(occupants([on(2, first), unknown], { idleVms: [second] }, memory))
+          .toEqual([2, null, 3, `runner ${second}`, null, null]);
+      });
+
+      it("gives a place a VM requested held to a VM the controller names when it does not say how many it requested", () => {
+        const memory = newSteadiness();
+        occupants([], { bootingVms: ["a"], requested: 2 }, memory);
+
+        expect(occupants([], { at: 2, bootingVms: ["a", "b"], requested: null }, memory))
+          .toEqual(["vm a", "vm b", null, null, null, null]);
+      });
+
+      it("puts VMs requested only in empty places, however many the controller asks for", () => {
+        expect(occupants([on(1, first)], { requested: 4_000_000_000 }))
+          .toEqual([1, "requested", "requested", "requested", "requested", "requested"]);
+      });
+
+      it("gives a place a VM requested held to no idle runner GitHub lists while the controller is not connected", () => {
+        const memory = newSteadiness();
+        const listed = (names: string[]) => names.map((name) => ({ owner: "acme", name, labels: autoscaledRunners()[0].labels, online: true, outOfService: false }));
+        const steady = (runners: string[], fleet?: Partial<ControllerReport>) => {
+          const fleets: Record<string, ControllerReport> = fleet === undefined
+            ? {}
+            : { [BOX]: controllerReport({ idleVms: [], bootingVms: [], requested: 0, ...fleet }) };
+          const slots = boxOf(steadyBoard(board([], listed(runners), [], { [BOX]: 6 }, fleets), memory), AUTOSCALED_POOL, BOX).slots;
+          return slots?.map((slot) =>
+            slot.occupant === "runner" || slot.occupant === "vm" ? `${slot.occupant} ${slot.name}` : slot.occupant
+          );
+        };
+        steady([], { at: 1, idleVms: ["a"], requested: 1 });
+
+        expect(steady(["a", "b"])).toEqual(["runner a", null, "runner b", null, null, null]);
+        expect(steady(["a", "b"], { at: 2, idleVms: ["a", "b"], requested: 1 }))
+          .toEqual(["runner a", "requested", "runner b", null, null, null]);
+      });
+
+      it("gives the box more places when its machines need them", () => {
+        const names = Array.from({ length: 8 }, (_, k) => `vm-${k}`);
+
+        expect(occupants([], { idleVms: names })).toEqual(names.map((name) => `runner ${name}`));
       });
     });
 
