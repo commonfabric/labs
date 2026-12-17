@@ -76,11 +76,19 @@ leaves only from committed state.
 
 A request holds its sink, its payload and the payload's digest, the label of
 the payload, the principal it is issued for, an idempotency key, an expiry,
-and its state.
+its state, and—when enqueued directly by a session event carrying a retry key
+or by a local rule firing caused by one or more session events in this space
+([SERVER-27, SERVER-28](11-server-host.md#the-sequencers-queue),
+[VIEW-64](07-queries-views-and-rules.md#rules))—the originating session
+event(s)' `(principal, target, client_event_id, created_at_ms)` retry
+record(s) and settled outcome(s) (empty only for demand-wake or clock-tick
+firings with no session-event ancestor).
 
-- **EFFECT-8.** A handler enqueues a request by writing a row to `outbox` in
-  the transaction that commits its other writes. A refused event enqueues
-  nothing.
+- **EFFECT-8.** A handler enqueues a request by writing a row to `outbox`
+  (including any originating session event retry record(s) and settled
+  outcome(s) from that batch or carried on the local rule activation that
+  ran the handler) in the transaction that commits its other writes. A
+  refused event enqueues nothing.
 - **EFFECT-9.** The payload's label includes the handler's branch label
   (LABEL-30). The commit check compares it with the sink's ceiling, and a
   request above the ceiling refuses the event.
@@ -96,9 +104,13 @@ and its state.
      still flows to the sink's ceiling, that the principal's authority and
      grants still hold, and that the request has not expired or been
      canceled.
-  3. **Reserve.** An attempt record is written and synced. It binds the
-     endpoint, the payload digest, the authorization, and the idempotency
-     key.
+  3. **Reserve.** An attempt record is written and synced (and journaled in
+     [SERVER-48](11-server-host.md#configuration-deployment-and-backup)
+     before step 4). It binds the endpoint, the payload digest, the
+     authorization, the idempotency key, and every originating session event
+     retry record and settled outcome carried on the `outbox` row so a backup
+     restore restores each initiating caller's `events` retry row alongside
+     the attempt (SERVER-49).
   4. **Send.** The server host adds the credential and passes the request to
      the connector.
   5. **Record.** A create-only egress record is committed: what was sent,

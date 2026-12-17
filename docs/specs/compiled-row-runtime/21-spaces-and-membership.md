@@ -29,11 +29,17 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
 ### What a space is
 
 - **SPACE-1.** A space's identifier is the identifier of a key, in the
-  formats of [IDENT-1](22-identity-and-delegation.md#principals). A _home
-  space_ is the space whose identifier is a person's principal identifier.
-  Every other space has a key made for it. That key signs the space's
-  genesis and is then discarded, and no message is accepted afterwards
-  because that key signed it.
+  formats of [IDENT-1](22-identity-and-delegation.md#principals) (1,952
+  bytes for an ML-DSA-65 key). Its compact 32-byte _space digest_
+  `space_digest = SHA256("cf-space-id-v2\0" || space_id)` binds session
+  interaction signatures ([CLIENT-112](09-client-and-rendering.md)) and
+  compact `micro` and `seal` routing ([SERVER-8](11-server-host.md)) to that
+  full identifier; the server directory indexes `space_digest` alongside the
+  full identifier when the directory entry is created (SPACE-6) and loaded at
+  startup. A _home space_ is the space whose identifier is a person's
+  principal identifier. Every other space has a key made for it. That key
+  signs the space's genesis and is then discarded, and no message is accepted
+  afterwards because that key signed it.
 - **SPACE-2.** The _genesis_ of a space is a signed statement with these
   parts and no others:
 
@@ -240,32 +246,41 @@ struct MembershipChange {
   ([SHARE-9](23-sharing-and-invitations.md#redemption)) is the one other
   way an entry is added.
 - **SPACE-25.** The space instance has no template, so evidence for one of
-  its reviewed verbs is not the evidence of
-  [CLIENT-65](09-client-and-rendering.md#trusted-actions). The client sends
-  `review` with the space and the verb, and the server returns `nonce` with
-  a nonce and the time it lapses, and records with the nonce the space, the
-  verb, and the session's principal. The evidence is a signature by the
-  session's signing key over the space, the verb's permanent identifier, the
-  digest of the event's arguments in the encoding of the `abi` crate, the
-  nonce, the time of the gesture, and the kind of surface that showed the
-  arguments. The tags are 1 for `shell`, 2 for `terminal`, and 3 for
-  `native` (proposed, pending Q22). The server verifies each covered field
-  against the nonce's record and the event that carries the evidence, builds
-  none of it (LABEL-25), and consumes the nonce in the transaction that
-  commits ([CLIENT-69](09-client-and-rendering.md#trusted-actions)). A
-  client produces this evidence only on a surface of its own that showed the
-  person every argument, and what the verb's requirement adds, and on which
-  the person then acted. The shell shows its control outside every pattern's
-  elements (CLIENT-73). The command line prompts on a terminal and produces
-  no evidence when its input is not a terminal. A native host shows its own
-  control outside every pattern's DOM and web view. Only the person's
-  explicit confirmation there authorizes the host to sign `native` evidence
-  for `grant`, `revoke`, `delete`, `invite`, or `recover`. A nonce is
-  sent only to a session whose principal's role admits the verb, and a nonce
-  that has lapsed is removed. A session with an `acts-for` link is sent no
-  nonce ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)).
-  The space log retains the surface and evidence digest for each reviewed
-  verb. When membership changes, the record of SPACE-20 also holds them.
+  its reviewed verbs is not the template evidence of
+  [CLIENT-65](09-client-and-rendering.md#trusted-actions).
+  The evidence is a zero-round-trip signature (`"cf-space-gesture-v2\0"`)
+  by the session's signing key, referencing the session's key slot
+  ([CONN-26](17-connection-and-compatibility.md#opening-a-session)), over
+  the session anchor, the 32-byte `space_digest` (SPACE-1), the verb's
+  permanent identifier, the digest of the event's arguments in the encoding
+  of the `abi` crate, the client event identifier, the per-space event
+  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture, and the
+  kind of surface that showed the arguments. The tags are 1 for `shell`, 2
+  for `terminal`, and 3 for `native` (proposed, pending Q22). No pre-flight
+  `review` or `nonce` message is sent, and no space-instance verb carries a
+  `sealed_burst` attachment ([CALL-2](20-invocation-and-outcomes.md): any
+  open pattern burst seals standalone before `cf-space-act` sends its
+  space-verb run, and a space-verb `event` carrying `sealed_burst` is
+  `rejected` as `invalid`).
+  The server verifies each covered field against the session's
+  authenticated key, its `session_anchor`, and the event that carries the
+  evidence, builds none of it (LABEL-25), and consumes the gesture digest
+  in the transaction that commits
+  ([CLIENT-69](09-client-and-rendering.md#trusted-actions)).
+  A client produces this evidence only on a surface of its own that showed
+  the person every argument, and what the verb's requirement adds, and on
+  which the person then acted: the shell's surface outside every pattern's
+  elements (CLIENT-73), a native host's own control outside every pattern's
+  DOM and web view (where only the person's explicit confirmation authorizes
+  `native` evidence for `grant`, `revoke`, `delete`, `invite`, or `recover`),
+  or the command line's prompt on a terminal. The command line produces none
+  when its input is not a terminal. Evidence presented by a principal whose
+  role does not admit the verb, or on a session with an `acts-for` link
+  ([IDENT-15](22-identity-and-delegation.md#acting-for-a-principal)), is
+  refused. The space log retains the surface and evidence digest for each
+  reviewed verb, and the record of SPACE-20 holds them when membership
+  changes; this holds for every reviewed verb the space instance has, in
+  this module and in others.
 - **SPACE-19.** `leave` is admitted from any principal that has an entry
   of its own, with no evidence. It removes that entry and leaves the
   `everyone` entry as it is, so a principal that leaves a space that
@@ -276,10 +291,10 @@ struct MembershipChange {
   evidence digest and surface. It belongs to the monotone plane. A
   redelivered event records nothing a second time
   ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). The
-  relation, this record, a consumed nonce, an invitation, and a redemption
-  are rows of the space's file, written in that transaction. No part of a
-  space's state is kept in a file beside it, apart from the restore journal
-  that the directory keeps ([SERVER-48](11-server-host.md)).
+  relation, this record, a consumed gesture digest, an invitation, and a
+  redemption are rows of the space's file, written in that transaction. No
+  part of a space's state is kept in a file beside it, apart from the
+  restore journal that the directory keeps ([SERVER-48](11-server-host.md)).
 - **SPACE-21.** A stored plan writes nothing of the member relation and
   reads four things of it. A policy names the space, and a declared
   policy tests the acting principal's own role. A verb declares the
@@ -412,16 +427,18 @@ struct MembershipChange {
 - **T-SPACE-12. Evidence for a verb with no template.** For `grant`,
   `revoke`, `delete`, `invite`, and `recover`, an event whose evidence
   was signed over other arguments, over another verb, over another
-  space, with a nonce issued to another principal, with a lapsed or spent
-  nonce, or by a key that is not the session's signing key is refused
-  before and after a restart. Changing the signed surface also fails.
-  A native confirmation of `grant`, `revoke`, `invite`, or `delete` commits
-  and its log record retains `native` across reopening. For `delete`, the
-  test reopens the final batch before the directory removes the file
-  (SPACE-22). Canceling the confirmation sends no event. A `grant` confirmed
-  at the command line's prompt commits, and its record states `terminal`.
-  The command line sends no event when its input is piped or closed.
-  A session with an `acts-for` link is sent no nonce.
+  space, under another session's anchor, outside the retry window,
+  replayed under a second client event identifier, or signed by a key that
+  is not the session's signing key is refused, and each is refused again
+  after a restart. Changing the signed surface also fails. A native
+  confirmation of `grant`, `revoke`, `invite`, or `delete` commits in one
+  message with zero pre-flight round trips and its log record retains
+  `native` across reopening. For `delete`, the test reopens the final batch
+  before the directory removes the file (SPACE-22). Canceling the
+  confirmation sends no event. A `grant` confirmed at the command line's
+  prompt commits in one message with zero pre-flight round trips, and its
+  record states `terminal`. The command line run with its input closed sends
+  no event. Evidence sent on a session with an `acts-for` link is refused.
 - **T-SPACE-13. The member list.** A reader subscribes to `members` and
   is sent every entry with its subject and its role, the `everyone` entry
   and an entry with the `sender` role included. A principal whose role is

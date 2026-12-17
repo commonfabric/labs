@@ -60,7 +60,7 @@ same time.
 | C.5 Resolution and names | M5, C.2, C.4 | `resolve`, and the `names` relation |
 | C.6 Describing and reading | M4, C.5 | `describe`, the `once` flag, projections, `row` |
 | C.7 Outcomes | M3, C.2 | Results, what a sender is shown, the `outcome` query |
-| C.8 Spaces and members | M6, C.7 | `create`, the member relation, the space instance |
+| C.8 Spaces and members | M6.4, C.7 | `create`, the member relation, the space instance |
 | C.9 Identity and delegation | C.8 | Statements, chains, revocation |
 | C.10 Invitations and senders | C.9, M8 for evidence | Invitations, redemption, the `sender` role |
 | C.11 Administration | M7, C.8, and M11.3 for branches | Revisions, conditions, lineages, instances, branches |
@@ -91,10 +91,11 @@ same time.
          role, makes every check of what a principal may do, and the
          member relation has its place in the monotone plane (SPACE-9,
          SPACE-15).
-      5. A principal is an ML-DSA-65 identifier, every signature is
-         verified through the identity library, a session keeps its
-         signing key apart from its principal, and no field's limit is
-         below a signature's length (IDENT-1, IDENT-4, IDENT-23).
+      5. A principal is an ML-DSA-65 identifier, every signature
+         (self-describing or key-indexed) is verified through the identity
+         library, a session keeps its signing key apart from its principal,
+         and no field's limit is below a signature's length (IDENT-1,
+         IDENT-4, IDENT-23).
 - **Read first.** The requirements named above, with their sections.
   The hybrid identity specification (`docs/specs/hybrid-identity.md`,
   which pull request commonfabric/labs#10546 adds).
@@ -118,11 +119,30 @@ same time.
 
 ### C.1 Vectors and the row-client driver
 
-- [ ] **Goal.** One file of vectors for every message kind, one for
-      addresses, one for delegations and control statements, and one for
-      release statements, retractions, deprecations, and hand-overs, each
-      with accepted and refused cases, and a row client in Rust and in
-      TypeScript that tests use to drive a server.
+- [ ] **Goal.** One file of vectors for every message kind (including
+      opening `micro` frames for both instance and complete rotated
+      row-bound targets showing every `CONN-6` envelope byte without
+      `request_id`, `session_slot`, `burst_slot`, `burst_seq`,
+      `space_digest`, `plan_hash`, `instance`, `handler`, `owning_row`,
+      `burst_id`, `after_burst_id`, `created_at_ms`, and 16-byte MAC within
+      `<= 256` bytes of framing overhead apart from `step_bytes`, plus
+      `step_bytes`; continuation `micro` frames showing the `CONN-6`
+      envelope without `request_id`, `session_slot`, `burst_slot`,
+      `burst_seq`, and 16-byte MAC within `<= 36` bytes of framing overhead
+      apart from `step_bytes`, plus `step_bytes`; `seal`; standalone
+      single-event burst recovery with `client_event_id = burst_id`,
+      optional `after_burst_id`, and `sealed_burst = None`; implicit
+      `LiveBurst` and `ReplayBurst` events; a rejected `~space/grant`
+      carrying `sealed_burst`; installing `save` signatures; recovery
+      responses and outcomes for `budget` with bound `batch-pair`,
+      `expired-burst`, and `stale-render`; and a mixed trace of per-burst
+      `CLIENT-113` hash-chain steps from $H_0$ showing the exact
+      `step_bytes_i` input and resulting head $H_i$ at each step), one for
+      addresses, one for self-describing and key-indexed signatures,
+      delegations, and control statements, and one for release statements,
+      retractions, deprecations, and hand-overs, each with accepted and
+      refused cases, and a row client in Rust and in TypeScript that tests
+      use to drive a server.
 - **Read first.** CONN-2, CONN-6, ADDR-13, IDENT-1, FOLLOW-3 to FOLLOW-6.
 - **Files owned.** `runtime/core/abi/vectors/`,
   `runtime/row-client/src/driver/`.
@@ -143,9 +163,18 @@ same time.
   in `runtime/core/abi/`, `runtime/row-client/src/host/transport.ts`.
 - **Rules.** Every message gains its kind, its length, and a list of
   tagged fields before any other package adds a message. No code path
-  that decides compatibility reads a build identifier.
-- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14. T-CONN-13
-  with C.19.
+  that decides compatibility reads a build identifier. C.2 runs with
+  direct-principal sessions (including two distinct direct principals on one
+  connection in T-CONN-16, and the person-session, session-number isolation,
+  and bound cases of T-CONN-14); T-CONN-6's sender-only `outcome`-first
+  restore case completes in C.8, its reviewed-action gesture-claim restore
+  case in [M8.6](m8-client.md), and its effect-dispatch count assertion in
+  [M9.2](m9-effects-and-agents.md),
+  and the delegation-chain expiry bound
+  of T-CONN-7 and the second profile session with a control statement and
+  chain-refusal sub-cases of T-CONN-14 complete in C.9.
+- **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14,
+  T-CONN-16. T-CONN-13 with C.19.
 
 ### C.3 Builds and assets
 
@@ -182,7 +211,8 @@ same time.
   Client and rendering: CLIENT-18.
 - **Files owned.** `runtime/core/server/src/resolve/`,
   `runtime/core/store/src/names/`.
-- **Tests.** T-ADDR-3 to T-ADDR-7, T-ADDR-9, T-ADDR-10.
+- **Tests.** T-ADDR-3 to T-ADDR-7, T-ADDR-9, T-ADDR-10, and T-CALL-12's
+  address-resolution cases.
 
 ### C.6 Describing and reading
 
@@ -208,7 +238,20 @@ same time.
 - **Files owned.** `runtime/core/store/src/events/`, the outcome types in
   `runtime/core/abi/`, `runtime/row-client/src/host/pending-events.ts`.
 - **Rules.** The cases of T-CALL that need an effect are completed in
-  [M9](m9-effects-and-agents.md), and the ones that need the command line
+  [M9](m9-effects-and-agents.md), the authorized second-principal cases of
+  T-CALL-2 and T-CALL-3 and the space member-removal case of T-CALL-6 in C.8
+  (single-owner retry isolation and label-access withdrawal are tested
+  here), the live plan-upgrade queue and restart cases of T-CALL-9 and
+  T-CALL-11 in [M7.12](m7-compiler.md) and
+  [M11.2](m11-lifecycle-and-rewrite.md) (argument-contract comparison on
+  hand-written plans is tested here), the live reviewed-gesture and
+  speculative-burst cases of T-CALL-8 and T-CALL-11 in
+  [M8.6](m8-client.md) (with T-CALL-11's effect-dispatch restore assertion in
+  [M9.2](m9-effects-and-agents.md); their outcome records and wire reason
+  encodings are tested here), T-CALL-12's address-resolution cases with C.5, T-CALL-14's
+  live two-server freshness-fence refusal and retry in
+  [M10.5](m10-two-servers.md) (the `unavailable` outcome record is tested
+  here), and the command-line and setup-tool cases of T-CALL-1 and T-CALL-4
   in C.12. Each is written here.
 - **Tests.** T-CALL-1 to T-CALL-14.
 
@@ -225,10 +268,21 @@ same time.
   `runtime/core/server/src/directory/`.
 - **Rules.** After this package no space is made by configuration, and
   the setup tool sends `create`. The reviewed verbs need evidence, which
-  [M8](m8-client.md) supplies for the shell: T-SPACE-7 is written here
-  and passes then. The evidence of SPACE-25 needs no template and is
-  built here.
-- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13.
+  [M8.6](m8-client.md) supplies for the shell: T-SPACE-7's shell surface is
+  completed there. The evidence of SPACE-25 needs no template and is built
+  here for `grant`, `revoke`, and `delete` (driving T-LABEL-43's
+  10,000-member wave before M6.6), while T-SPACE-5's statement-removal case
+  and the delegation cases of T-SPACE-7 and T-SPACE-12 complete in C.9, the
+  `sender`-role case of T-SPACE-3 and the `invite`, `sender`, and
+  invitation-view cases of T-SPACE-12 and T-SPACE-13 in C.10, saving a
+  pattern in [M7.12](m7-compiler.md) and C.11, terminal prompts in C.12, and
+  point-in-time `LIFE-24` recovery (`recover`) in
+  [M11.3](m11-lifecycle-and-rewrite.md).
+- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, T-CONN-6's
+  sender-only `outcome`-first restore case, the authorized
+  second-principal cases of T-CALL-2 and T-CALL-3, T-CALL-6's space
+  member-removal case, and T-LABEL-43's 10,000-member `~space/grant` and
+  `~space/revoke` wave cases.
 
 ### C.9 Identity and delegation
 
@@ -246,8 +300,10 @@ same time.
   no ruling, and each of their sites carries its marker (rule 7 of
   [the plan](README.md)). IDENT-24 is ruled by the owner: it holds with no
   setting, and its sites carry no marker.
-- **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14.
-  T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
+- **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14,
+  the delegation-chain and profile control-statement cases of T-CONN-7 and
+  T-CONN-14, T-SPACE-5's statement-removal case, and the delegation cases of
+  T-SPACE-7 and T-SPACE-12. T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
 
 ### C.10 Invitations and senders
 
@@ -261,7 +317,9 @@ same time.
 - **Rules.** The compiler lowers `AdmitsSender` into the requirements of
   the plan's interface (SHARE-22). The server evaluates no export of a
   pattern to decide who may call a verb.
-- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12, T-SHARE-13.
+- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12, T-SHARE-13, T-SPACE-3's
+  `sender`-role case, and the `invite`, `sender`, and invitation-view cases
+  of T-SPACE-12 and T-SPACE-13.
 
 ### C.11 Administration
 
@@ -276,7 +334,8 @@ same time.
 - **Rules.** The branch cases need
   [M11.3](m11-lifecycle-and-rewrite.md). T-LIFE-22 is written here and
   passes then.
-- **Tests.** T-LIFE-16 to T-LIFE-20, T-LIFE-22.
+- **Tests.** T-LIFE-16 to T-LIFE-20, T-LIFE-22, and T-SPACE-5's
+  second-owner `save` case.
 
 ### C.12 The command line
 
@@ -302,7 +361,9 @@ same time.
   FOLLOW-53 are added when [M11.9](m11-lifecycle-and-rewrite.md) serves
   their verbs and views. The test command is C.20's. A live document
   describes each command.
-- **Tests.** T-LIFE-11, T-ADDR-2, T-FOLLOW-16.
+- **Tests.** T-LIFE-11, T-ADDR-2, T-FOLLOW-16, the command-line and
+  setup-tool cases of T-CALL-1 and T-CALL-4, and T-SPACE-12's
+  terminal-prompt case.
 
 ### C.13 The inspector and the mount
 

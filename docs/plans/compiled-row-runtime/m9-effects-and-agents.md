@@ -68,10 +68,15 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
       handler or rule enqueues an outbox row in its commit. A connector
       delivers it after the commit is durable and records the response as an
       event.
+- **Needs.** M9.1, and [C.7 and C.8](contracts-lane.md) for the
+  restore-journal retry cases.
 - **Read first.** Effects and agents: "Sinks", "The outbox". Labels and
   policy: LABEL-8, and the commit check on outbox entries.
 - **Files owned.** `runtime/core/exec/src/outbox/` and the connector
   interface in `runtime/core/server/`.
+- **Tests.** The effect-dispatch restore-journal cases of T-SERVER-14,
+  T-CONN-6, and T-CALL-11 against the test sink of M9.1 (covering reviewed
+  actions, direct-outbox ordinary verbs, and rule-triggered outbox requests).
 
 ### M9.3 Connectors
 
@@ -166,7 +171,9 @@ M9.5, M9.6, and M9.8 need M9.4. M9.7 last.
 
 ## Gate
 
-- M9.1 passes, including after a restart at each step.
+- M9.1 passes, including after a restart at each step, and M9.2 passes the
+  effect-dispatch restore-journal cases of T-SERVER-14, T-CONN-6, and
+  T-CALL-11.
 - No request reaches a sink whose ceiling its label does not flow to, in
   any test.
 - M9.3 to M9.6 and M9.8 are merged, and the product's connectors pass

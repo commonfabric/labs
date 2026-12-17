@@ -26,29 +26,38 @@ therefore proposed, and each is a row of [Rulings needed](#rulings-needed).
 
 ### Principals
 
-- **IDENT-1.** A principal is the identifier of an ML-DSA-65 key, and a
-  signature by a principal is that key followed by its ML-DSA-65
-  signature, both as the hybrid identity specification
-  (`docs/specs/hybrid-identity.md`) defines an ML-DSA-65 identifier and
-  an ML-DSA-65 principal's signature. One identity library implements
-  them, in TypeScript and in Rust, and each implementation reads that
-  specification's vectors. The server, the core's hosts, and every client
-  this repository ships verify signatures and statements with that
-  library and with no other code. A space's identifier is such an
-  identifier too
+- **IDENT-1.** A principal is the identifier of an ML-DSA-65 key. A
+  _self-describing signature_ by a principal is that 1,952-byte key
+  identifier followed by its 3,309-byte ML-DSA-65 signature, as the hybrid
+  identity specification (`docs/specs/hybrid-identity.md`) defines an
+  ML-DSA-65 identifier and an ML-DSA-65 principal's signature; on an
+  authenticated session or in a space's batch log, a _key-indexed session
+  signature_ pairs a `session_slot` ([CONN-26](17-connection-and-compatibility.md))
+  or `signer_id` ([STORE-86](06-store-and-commit.md)) with the same raw
+  3,309-byte ML-DSA-65 signature verified against the bound ML-DSA-65 key
+  ([CLIENT-112](09-client-and-rendering.md), D52). One identity library
+  implements both representations, in TypeScript and in Rust, and each
+  implementation reads that specification's vectors. The server, the core's
+  hosts, and every client this repository ships verify signatures and
+  statements with that library and with no other code. A space's identifier
+  is such an identifier too
   ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)).
 - **IDENT-23.** The engine accepts no other identifier and no other
   signature. An identifier of an Ed25519 key names no principal and no
   space. A bare Ed25519 signature, a signature in the bound form, a
   binding statement, and a replacement statement are refused wherever a
   signature is read: when a session opens, in a genesis, in a delegation,
-  in a revocation, in evidence of a gesture, and in a server's
-  description. Every key that the engine or a client of it makes is an
-  ML-DSA-65 key: a person's, a device's, a space's, a profile's, an
-  agent's, and a deployment's. A principal signs what opens an exchange
-  or outlasts one, which are the statements in that list, and signs no
-  event. No limit on the length of a field or a message is below what
-  `open` needs for a chain of four delegations
+  in a revocation, in an event, installing `save`, or batch seal, in
+  evidence of a gesture, and in a server's description. Every key that the
+  engine or a client of it makes is an ML-DSA-65 key: a person's, a
+  device's, a space's, a profile's, an agent's, and a deployment's.
+  Statements that open an exchange or outlast one (`open`, a genesis, a
+  delegation, a revocation, and a server's description) carry
+  self-describing signatures by their principal's key, while session
+  events, installing `save` messages, batch seals, and gesture evidence
+  carry key-indexed signatures by the session's authenticated signing key
+  (IDENT-4, CLIENT-112). No limit on the length of a field or a message is
+  below what `open` needs for a chain of four delegations
   ([IDENT-7](#a-delegation)).
 - **IDENT-2.** A principal is a person, a profile, an agent, or a service.
   The identifier does not say which, and no check reads the kind. The four

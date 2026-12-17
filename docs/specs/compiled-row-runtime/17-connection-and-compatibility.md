@@ -121,8 +121,12 @@ named features.
 
 A client connects to the socket. The server sends `challenge` at once.
 The client responds with `open`, and the server with `welcome` or
-`refused`. A client may send its first subscriptions and events directly
-after `open`, and the server reads them only after it has sent `welcome`.
+`refused`. Because `session_anchor` is derived from `challenge` and `open`
+and the initial session on a connection deterministically uses
+`session_slot = 0` (CONN-26), a client may pipeline its first `subscribe`
+and signed `event` messages directly after `open` (while `micro` frames
+wait for `welcome`'s `micro_mac_key` and burst limits), and the server
+reads them only after it has sent `welcome`.
 
 | Message | Direction | Carries |
 | --- | --- | --- |
@@ -153,13 +157,18 @@ after `open`, and the server reads them only after it has sent `welcome`.
   [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal).
 - **CONN-9.** `welcome` carries the session's principal, the session's
   expiry, a nonce for renewal, the retry window
-  ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the
+  ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)) and
+  reviewed-render validity window `render_validity_ms`
+  ([CLIENT-68](09-client-and-rendering.md#trusted-actions)), the
   limits the server applies to the session (the largest message, the
   largest event and the largest value of
   [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
   largest window, the rates of
   [SERVER-24](11-server-host.md#the-sequencers-queue), and the bounds on
-  presence of [SERVER-59](11-server-host.md#presence)), a keyed token for
+  presence of [SERVER-59](11-server-host.md#presence) and on unsealed
+  micro-frame chains of [CLIENT-115 and CLIENT-116](09-client-and-rendering.md)),
+  the session's key slot and transport key material for zero-round-trip
+  signed interactions (CONN-26), a keyed token for
   requests outside the socket (CONN-13), and a signature by the
   deployment's key over the client's nonce and the session's principal.
   A client that holds the deployment's identity verifies the signature
@@ -196,6 +205,25 @@ after `open`, and the server reads them only after it has sent `welcome`.
   the session does ([CLIENT-64](09-client-and-rendering.md)). The server
   serves nothing that depends on a space or a principal to a request
   without one.
+- **CONN-26.** From the handshake's server identity, challenge nonce,
+  client nonce, and authenticated ML-DSA-65 signing key (CONN-8, CONN-9),
+  client and server derive the 32-byte `session_anchor`
+  (`SHA256("cf-session-v2\0" || server_did || challenge_nonce ||
+  client_nonce || signing_key_bytes)`) that every discrete event signature,
+  gesture signature, and batch-seal signature binds to this session
+  ([CLIENT-65, CLIENT-112, CLIENT-115](09-client-and-rendering.md)).
+  `session_slot` is deterministic per connection (`0` for the initial
+  `open`, and `1, 2, ...` in order for subsequent sessions opened via
+  `further` on the same connection under CONN-24, echoed in `welcome`)
+  indexing the session's authenticated public key on that connection so
+  pipelined and steady-state event frames omit the 1,952-byte public key;
+  `welcome` also supplies a 32-byte per-session `micro_mac_key` for
+  16-byte `micro` frame keyed hashes (CLIENT-113, LABEL-79) and states
+  `seal_age_ms`, `max_unsealed_frames`, `max_unsealed_bytes`, and
+  `seal_deadline_ms` (CLIENT-115, CLIENT-116). A renewal (CONN-14) keeps
+  `session_anchor` and `session_slot`, and a new session on a reconnect
+  may reuse `session_slot = 0` on the new connection with a fresh
+  `session_anchor` and `micro_mac_key`.
 
 ```rust
 // Shown for illustration only.
@@ -214,10 +242,13 @@ struct Open {
 
 struct Welcome {
     principal: PrincipalId,
+    session_slot: u16,
     expires: u64,
     renewal_nonce: [u8; 16],
     retry_window_ms: u64,
+    render_validity_ms: u64,
     limits: Limits,
+    micro_mac_key: [u8; 32],
     token: Vec<u8>,
     server_signature: Signature,
 }
@@ -234,11 +265,15 @@ struct Welcome {
 - **CONN-15.** A new connection is a new session with a new challenge.
   Nothing of an earlier session is restored by the server. The client
   subscribes again with the generation and the positions it last applied
-  ([SERVER-18](11-server-host.md#sessions)) and sends its unsettled
-  events again with the same identifiers
-  ([CLIENT-17](09-client-and-rendering.md#the-protocol)). The recorded
-  outcomes are found because a retry key is scoped to the principal and
-  not to the session
+  ([SERVER-18](11-server-host.md#sessions)); once it has excluded an
+  unjournaled restore gap since `sent_generation` (from `first` or via
+  `outcome` under CALL-18), it re-signs and resends its
+  unsettled ordinary events with the same identifiers and retained logical
+  invocations ([CLIENT-17, CLIENT-112](09-client-and-rendering.md#the-protocol),
+  [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)), and for
+  any uncertain reviewed action always queries `outcome` first (CALL-18) without
+  re-signing gesture evidence. The recorded outcomes are found because a
+  retry key is scoped to the principal and not to the session
   ([CALL-20](20-invocation-and-outcomes.md#finding-an-outcome-again)).
 - **CONN-24.** A connection carries one session or several. After a
   `welcome`, a client sends `further`, the server sends a `challenge` with a
@@ -257,13 +292,23 @@ struct Welcome {
   configuration bounds the sessions of a connection, and `welcome` states
   the bound.
 - **CONN-16.** A `first` and a `frame` state the space's generation
-  ([STORE-70](06-store-and-commit.md#positions)). A client that holds rows
-  of an earlier generation discards them and what it derived from them,
-  subscribes without positions, and sends again every event that had not
-  settled. A client that holds rows at a later position than the server
-  offers within one generation treats the server as a different
-  generation and reports it, because a store has been replaced without
-  its generation being raised.
+  ([STORE-70](06-store-and-commit.md#positions)), and `first` also states any
+  `journal_gap_gen` ([SERVER-49](11-server-host.md)). A client that holds
+  rows of an earlier generation discards them and what it derived from them
+  and subscribes without positions; if a pending key cannot exclude a
+  forced-restore gap (`journal_gap_gen` is set and either `sent_generation`
+  is unknown or `sent_generation < journal_gap_gen`, checked via `first` or—for
+  a sender-only session with no subscription—via `outcome` under CALL-18
+  before any resend), that uncertain event enters `Unknowable` (CALL-10)
+  rather than replaying blindly, whereas across a journaled restore with no
+  gap after `sent_generation` the client resends unsettled ordinary events
+  (hitting any effect-or-monotone retry record restored by `SERVER-49`) and
+  queries `outcome` first for any uncertain reviewed action without
+  re-signing old gesture evidence (CONN-15, CLIENT-112, CALL-10, CALL-18:
+  receiving `Settled` where `SERVER-49` restored the journaled retry record).
+  A client that holds rows at a later position than the server offers within
+  one generation treats the server as a different generation and reports it,
+  because a store has been replaced without its generation being raised.
 
 ### Ending a session
 
@@ -279,8 +324,16 @@ struct Welcome {
 | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
 
   After `closing` the server admits no event from the session. An event
-  the session sent that was not admitted gets no outcome, and the client
-  sends it again on its next session.
+  the session sent that was not admitted gets no outcome: on its next
+  session the client excludes any unjournaled restore gap since
+  `sent_generation` (via `first` or `outcome`) before re-signing and sending
+  unsettled ordinary events, and for an uncertain reviewed action always
+  queries `outcome` first as
+  [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event) specifies
+  (applying `Settled`, waiting on `Admitted`, entering `Unknowable` when
+  `NotRecorded` falls before `trimmed_before_ms` or cannot exclude a
+  `journal_gap_gen`, and presenting the action for a fresh gesture only when
+  `NotRecorded` proves non-execution, CONN-15, CONN-16, CLIENT-112).
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization
@@ -345,6 +398,7 @@ struct Welcome {
 | A session that reads slowly is closed, and its pending events are resent as a storm | CONN-18 | T-CONN-11 | E-008 |
 | A client written in another language decodes rows with its own reading of the format | CONN-2 | T-CONN-1 | E-009 |
 | The description or a refusal tells a caller with no role which spaces a server holds | CONN-4, CONN-11 | T-CONN-12 | E-043 |
+| An event or batch signature signed in an earlier session is replayed on a new connection, or two sessions on one connection share a `session_anchor` or `micro` transport key | CONN-24, CONN-26 | T-CONN-16 | |
 
 ## Tests
 
@@ -381,7 +435,17 @@ struct Welcome {
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
   its next session the client discards them, receives the restored rows,
-  and sends its unsettled events once. A store file replaced by an older
+  and sends its unsettled ordinary events once; a sender-only session with no
+  subscription (such as `cf call`) queries `outcome` before resending on
+  reconnect, settling once across a journaled restore and entering
+  `Unknowable` without resending across an operator-forced restore with
+  `journal_gap_gen`; and for a reviewed action that
+  committed and dispatched an effect after the backup and lost its
+  acknowledgment before the restore, `SERVER-49` restores the journaled
+  retry record so `outcome` returns `Settled` on the new generation with no
+  re-prompt and no second effect (whereas across an operator-forced restore
+  with `journal_gap_gen` a missing earlier-generation key enters
+  `Unknowable`). A store file replaced by an older
   copy without a raised generation is reported by the client and not
   merged.
 - **T-CONN-7. Renewal and the token.** A session renewed before its
@@ -414,7 +478,8 @@ struct Welcome {
 - **T-CONN-12. Nothing about spaces.** The description, the liveness
   check, `challenge`, `welcome`, and every `refused` are compared between
   two deployments that differ only in the spaces they hold: they are
-  equal apart from nonces, times, and signatures.
+  equal apart from nonces, per-session transport keys and tokens, times,
+  and signatures.
 - **T-CONN-13. One form.** Start `cf serve` with the documented
   configuration. For each setting in
   [SERVER-42](11-server-host.md#configuration-deployment-and-backup),
@@ -445,6 +510,17 @@ struct Welcome {
   the shared wire protocol on their own. Neither depends directly or
   transitively on the server, executor, compiler or SQLite. The command
   line links source preparation separately.
+- **T-CONN-16. Session anchor, key slots, and micro-frame transport keys.**
+  Two sessions opened on one connection (CONN-24) receive distinct
+  `session_slot` values (`0` and `1`), `session_anchor` digests, and
+  `micro_mac_key` secrets, and an event pipelined directly after the
+  initial `open` on `session_slot = 0` verifies once `welcome` is sent. A
+  third session opened after a reconnect reuses `session_slot = 0` on the
+  new connection with a fresh `session_anchor` and `micro_mac_key`: an
+  event or batch seal signed under the first session's anchor is refused on
+  the second session and on the reconnected session, a `renew` keeps the
+  first session's `session_anchor` and `session_slot` valid, and a `micro`
+  frame authenticated with another session's `micro_mac_key` is refused.
 
 ## Interfaces to other modules
 
