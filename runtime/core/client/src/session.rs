@@ -63,7 +63,10 @@ impl Default for ClientConfig {
 }
 
 impl ClientConfig {
-    fn tls(&self) -> Result<Arc<TlsConfig>> {
+    /// The TLS configuration for `wss://` sessions: the web PKI roots and
+    /// `ca_roots`, with the ring provider named explicitly, so it holds in
+    /// a binary that links another rustls provider too.
+    pub fn tls(&self) -> Result<Arc<TlsConfig>> {
         let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for pem in &self.ca_roots {
             let count = roots.len();
