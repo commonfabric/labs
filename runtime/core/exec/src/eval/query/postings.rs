@@ -249,7 +249,8 @@ pub struct Page<'a> {
 
 impl Evaluator<'_> {
     /// Resolves the same inputs and observes the same labels as graph
-    /// evaluation before requesting the directory's winning rows.
+    /// evaluation before requesting the directory's winning rows. Returns
+    /// None when ranking requires a complete projection at this snapshot.
     pub fn prepare_search(
         &self,
         source: &Postings,
@@ -257,7 +258,7 @@ impl Evaluator<'_> {
         arguments: &[Datum],
         page: Page,
         labels: &mut LabelDictionary,
-    ) -> Result<Prepared, Refusal> {
+    ) -> Result<Option<Prepared>, Refusal> {
         let site = source.sites.get(&id).ok_or(Refusal::Missing)?;
         let query = &self.plan.queries[&id];
         let budget = 16_777_216;
@@ -317,7 +318,7 @@ impl Read<'_, '_> {
         id: QueryId,
         params: &Params,
         page: Option<Page>,
-    ) -> Result<Prepared, Refusal> {
+    ) -> Result<Option<Prepared>, Refusal> {
         let query = &self.evaluator.plan.queries[&id];
         self.existence(site.relation)?;
         let text = self.argument(&site.target, params)?;
@@ -326,7 +327,7 @@ impl Read<'_, '_> {
             if let Some(spec) = slice(query) {
                 self.window_bounds(spec, params, 0)?;
             }
-            return Ok(Prepared {
+            return Ok(Some(Prepared {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
@@ -338,7 +339,7 @@ impl Read<'_, '_> {
                     work: Default::default(),
                     audit_required: false,
                 },
-            });
+            }));
         }
         let Value::Text(text) = &*text.value else {
             return Err(Refusal::InvalidInput);
@@ -358,47 +359,33 @@ impl Read<'_, '_> {
             any: *any,
             prefix: *prefix,
         };
-        if site.scan_only {
+        let scan = |read: &mut Self| {
             let terms =
-                commonfabric_core_oplib::search::query_terms(text, options.prefix, &mut self.fuel)
+                commonfabric_core_oplib::search::query_terms(text, options.prefix, &mut read.fuel)
                     .map_err(search::fault)?;
-            let mut hits = self.scan_search(source, site, &terms, &options)?;
+            let mut hits = read.scan_search(
+                source,
+                site,
+                &terms,
+                &options,
+                site.ranked && !counts(read.evaluator.plan, query),
+            )?;
             if let Some(spec) = slice(query) {
-                let (offset, count) = self.window_bounds(spec, params, hits.hits.len())?;
+                let (offset, count) = read.window_bounds(spec, params, hits.hits.len())?;
                 hits.hits.drain(..offset.min(hits.hits.len()));
                 hits.hits.truncate(count);
             }
-            if site.ranked && !counts(self.evaluator.plan, query) {
-                for hit in &mut hits.hits {
-                    let id = Id::from_bytes(
-                        hit.cursor
-                            .row
-                            .id
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| Refusal::InvalidInput)?,
-                    );
-                    hit.spans = self
-                        .search_document(
-                            site,
-                            &RowKey {
-                                relation: site.relation,
-                                id,
-                            },
-                            &terms,
-                            true,
-                        )?
-                        .spans;
-                }
-            }
-            return Ok(Prepared {
+            Ok(Some(Prepared {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
-                observation: self.observation.clone(),
+                observation: read.observation.clone(),
                 rows: vec![],
                 hits,
-            });
+            }))
+        };
+        if site.scan_only {
+            return scan(self);
         }
         if let Some(page) = &page
             && page.reference
@@ -462,7 +449,7 @@ impl Read<'_, '_> {
                 hits.drain(..offset.min(hits.len()));
                 hits.truncate(count);
             }
-            return Ok(Prepared {
+            return Ok(Some(Prepared {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
@@ -474,7 +461,7 @@ impl Read<'_, '_> {
                     work: Default::default(),
                     audit_required: false,
                 },
-            });
+            }));
         }
         let mut readable = BTreeMap::new();
         let mut known = BTreeSet::new();
@@ -541,32 +528,32 @@ impl Read<'_, '_> {
             lineage: self.evaluator.plan.header.lineage,
             relation: site.relation,
         };
-        let mut ranked = source
-            .snapshot
-            .rank_partitions(
-                &sources,
-                &mut fts::Access {
-                    known_existence: &known,
-                    readable: &readable,
-                    dictionary: self.labels,
-                    mode: fts::RowMode::Strict,
-                },
-                text,
-                &options,
-            )
-            .map_err(|e| match e {
-                fts::SearchError::Operation(op) => search::fault(op),
-                _ => Refusal::Refused,
-            })?;
+        let mut ranked = match source.snapshot.rank_partitions(
+            &sources,
+            &mut fts::Access {
+                known_existence: &known,
+                readable: &readable,
+                dictionary: self.labels,
+                mode: fts::RowMode::Strict,
+            },
+            text,
+            &options,
+        ) {
+            Ok(ranked) => ranked,
+            Err(fts::SearchError::NeedsRebuild) if page.is_some() => return Ok(None),
+            Err(fts::SearchError::NeedsRebuild) => return scan(self),
+            Err(fts::SearchError::Operation(op)) => return Err(search::fault(op)),
+            Err(_) => return Err(Refusal::Refused),
+        };
         if counts(self.evaluator.plan, query) {
-            return Ok(Prepared {
+            return Ok(Some(Prepared {
                 query: id,
                 site: site.clone(),
                 cursor_applied: false,
                 observation: self.observation.clone(),
                 hits: ranked.output,
                 rows: vec![],
-            });
+            }));
         }
         let hits = &mut ranked.output.hits;
         if let Some(spec) = slice(query) {
@@ -608,14 +595,14 @@ impl Read<'_, '_> {
                 Ok(texts)
             })
             .map_err(|_| Refusal::Refused)?;
-        Ok(Prepared {
+        Ok(Some(Prepared {
             query: id,
             site: site.clone(),
             cursor_applied,
             hits,
             rows,
             observation: self.observation.clone(),
-        })
+        }))
     }
 
     pub(super) fn search_hits(

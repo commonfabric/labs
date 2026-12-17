@@ -123,17 +123,10 @@ impl Ranked {
 impl Query<'_> {
     fn rank(&self, db: &Connection, access: &mut Access<'_>) -> Result<Ranked, SearchError> {
         let mut fuel = Fuel::new(u64::MAX);
-        let mut terms = search::query_terms(self.query, self.options.prefix, &mut fuel)?;
-        // Longer document tokens have only a distinguishing prefix in FTS5.
-        // An unrepresentable operand cannot contribute a posting list.
-        if self.options.any {
-            terms.retain(|term| term.text.len() <= search::MAX_TERM_BYTES);
-        } else if terms
+        let terms = search::query_terms(self.query, self.options.prefix, &mut fuel)?;
+        let oversized = terms
             .iter()
-            .any(|term| term.text.len() > search::MAX_TERM_BYTES)
-        {
-            terms.clear();
-        }
+            .any(|term| term.text.len() > search::MAX_TERM_BYTES);
         let fields = self.sources.first().map_or(0, |source| source.index.fields);
         let mut output = Results {
             hits: Vec::new(),
@@ -211,6 +204,14 @@ impl Query<'_> {
                         population = population.checked_add(row.get(1)?).ok_or(Fault::Range)?;
                     }
                 }
+                // A truncated posting cannot decide equality or a longer prefix.
+                // Preserve every operand and score the whole query by scan.
+                if oversized {
+                    if population != 0 {
+                        return Err(SearchError::NeedsRebuild);
+                    }
+                    continue;
+                }
                 let mut counts = Vec::with_capacity(terms.len());
                 for (i, term) in terms.iter().enumerate() {
                     let count = if term.prefix {
@@ -252,9 +253,7 @@ impl Query<'_> {
         if population != 0 && !terms.is_empty() {
             let defaults = vec![1.0; fields];
             let weights = self.options.weights.as_deref().unwrap_or(&defaults);
-            if weights.len() != fields || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
-                return Err(Fault::Range.into());
-            }
+            self.options.validate_weights(fields)?;
             let averages = totals
                 .iter()
                 .map(|total| *total as f64 / population as f64)

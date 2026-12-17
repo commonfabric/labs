@@ -59,10 +59,17 @@ impl ExecSpaceCore {
         query: QueryId,
     ) -> binding::Result<Option<Site>> {
         let bytes = directory_definition(plan.header.lineage, hash, query);
-        let Some(ordinal) = snapshot.text_site(&bytes)? else {
+        if let Some(ordinal) = snapshot.text_site(&bytes)? {
+            return Ok(Site::new(plan, &plan.queries[&query], ordinal));
+        }
+        let Some(ordinal) = snapshot.retired_directory_text_site(&bytes)? else {
             return Ok(None);
         };
-        Ok(Site::new(plan, &plan.queries[&query], ordinal))
+        let mut site = Site::new(plan, &plan.queries[&query], ordinal);
+        if let Some(site) = &mut site {
+            site.scan_only = true;
+        }
+        Ok(site)
     }
 
     /// Installs missing sites before admitting a directory write. A new
@@ -104,6 +111,7 @@ impl ExecSpaceCore {
             .filter_map(|(&id, query)| Site::new(plan, query, 0).map(|site| (id, site)));
         let (mut published, relations) =
             store.read(|s| Ok((s.published_text_sites(&lineage.0)?, s.relations())))?;
+        let mut installed = BTreeSet::new();
         for (id, mut site) in sites {
             let relation = key(plan, site.relation);
             if !relations.contains(&relation) {
@@ -112,14 +120,21 @@ impl ExecSpaceCore {
             let bytes = directory_definition(lineage, hash, id);
             if let Some(ordinal) = published.remove(&bytes) {
                 site.index.id = ordinal;
+            } else if let Some(ordinal) = store.read(|s| s.retired_directory_text_site(&bytes))? {
+                site.index.id = ordinal;
+                site.scan_only = true;
             } else {
                 // A single document can exceed the WAL budget. Reads scan
                 // until all batches and the publication have committed.
                 match build_directory_site(store, relation, &mut site, &bytes) {
-                    Err(Error::WalBudgetExceeded | Error::TextIndexRetired) => continue,
+                    Err(Error::WalBudgetExceeded) => continue,
+                    Err(Error::TextIndexRetired) => site.scan_only = true,
                     result => result?,
                 }
             }
+            // Maintenance during another site's backfill can retire an
+            // ordinal that was published at the start of installation.
+            installed.insert(site.index.id);
             batch.sites.entry(lineage).or_default().insert(id, site);
         }
         batch.retire = published.into_values().collect();
@@ -127,7 +142,9 @@ impl ExecSpaceCore {
         // event uses the new plan, even when the new plan has no searches.
         let unfinished = store.read(|s| s.unfinished_directory_text_sites(&lineage.0))?;
         for &id in batch.retire.iter().chain(&unfinished) {
-            store.clear_text_site(id)?;
+            if !installed.contains(&id) {
+                store.clear_text_site(id)?;
+            }
         }
         Ok(batch)
     }
@@ -243,6 +260,10 @@ pub(super) fn install(
             // A single oversized projection can exceed even an indivisible
             // batch. Keep the scan evaluator until the index can be published.
             let rebuild = match prepare(store, &site, &definition) {
+                Err(Error::TextIndexRetired) => {
+                    site.scan_only = true;
+                    false
+                }
                 Err(Error::WalBudgetExceeded) => {
                     // A reset can roll back along with the publication change.
                     // Retire the old definition before any writes use the new plan.
@@ -591,9 +612,9 @@ mod tests {
         let mut row = empty([1; 32], [0; 32], 0, &store.indexes(relation).unwrap());
         row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
         let index = ensure(&mut store).sites[&plan.header.lineage][&QUERY].index;
+        store.clear_text_site(index.id).unwrap();
         store
             .write(|w| {
-                w.unpublish_text_site(index)?;
                 w.upsert(relation, &row)?;
                 row.id = [2; 32];
                 w.upsert(relation, &row)
@@ -851,7 +872,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_backfill_numbers_by_id_and_keeps_entry_order_through_rebuild() {
+    fn directory_text_retirement_keeps_entry_order_through_reopen_and_explicit_reset() {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path().join("db")).unwrap();
         let plan = search_plan();
@@ -892,6 +913,45 @@ mod tests {
             .unwrap();
         let appended = numbers(&store);
         assert!(appended[&[1; 32]] > before[&[4; 32]]);
+        drop(store);
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        let installed = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        let retired = &installed.sites[&plan.header.lineage][&QUERY];
+        assert!(retired.scan_only);
+        assert_eq!(retired.index, site.index);
+        assert!(store.read(|s| s.text_site_retired(site.index.id)).unwrap());
+        assert!(
+            store
+                .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))
+                .unwrap()
+                .unwrap()
+                .scan_only
+        );
+        let definition = directory_definition(plan.header.lineage, hash, QUERY);
+        assert!(matches!(
+            store.write(|w| w.prepare_text_site(site.index, &definition)),
+            Err(Error::TextIndexRetired)
+        ));
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        overlay.upserts.push((relation, row(5)));
+        let batch = ExecSpaceCore::directory_text(&mut store, Some(&plan), hash, &overlay).unwrap();
+        let retired = &batch.sites[&plan.header.lineage][&QUERY];
+        assert!(retired.scan_only);
+        store
+            .write(|w| {
+                w.upsert(relation, &row(5))?;
+                change(w, retired, None, Some(&row(5)))
+            })
+            .unwrap();
+        let mut appended = appended;
+        let next = store
+            .read(|s| s.text_number(REL.0, &[5; 32]))
+            .unwrap()
+            .unwrap();
+        assert!(next > appended[&[1; 32]]);
+        assert!(store.read(|s| s.text_site_retired(site.index.id)).unwrap());
+        appended.insert([5; 32], next);
+        store.clear_text_site(site.index.id).unwrap();
         ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
         store.write(|w| w.retire_text_sites(0)).unwrap();
         let published = store
@@ -1258,6 +1318,158 @@ mod tests {
             });
             query.output.node = NodeId(2);
         }
+        let other = "x".repeat(2048);
+        check_retired_search(
+            plan,
+            size,
+            |n| {
+                if windowed || n + 1 == size {
+                    "alpha"
+                } else {
+                    &other
+                }
+            },
+            Ok(1),
+        );
+    }
+
+    #[test]
+    fn oversized_text_terms_match_materialized_search() {
+        let word = "a".repeat(32_751);
+        for (target, prefix, mode, document) in [
+            (word.clone(), false, TextMatch::All, word.clone()),
+            (word.clone(), true, TextMatch::All, format!("{word}more")),
+            (
+                format!("tail {word}"),
+                false,
+                TextMatch::All,
+                format!("{word} tail"),
+            ),
+            (
+                format!("{word} missing"),
+                true,
+                TextMatch::Any,
+                word.clone(),
+            ),
+        ] {
+            let mut plan = search_plan();
+            plan.constants[0] = Constant::Value {
+                ty: TypeId(1),
+                value: Literal::String {
+                    value: target.as_str().into(),
+                },
+            };
+            let Operator::TextSearch {
+                prefix: p, mode: m, ..
+            } = &mut plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator
+            else {
+                unreachable!()
+            };
+            *p = prefix;
+            *m = mode;
+            check_retired_search(plan, 1, |_| &document, Ok(1));
+        }
+    }
+
+    #[test]
+    fn oversized_directory_text_page_requests_a_complete_projection() {
+        use commonfabric_core_exec::eval::postings::Page;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("db")).unwrap();
+        let mut plan = search_plan();
+        let word = Text::from("a".repeat(32_751).as_str());
+        plan.constants[0] = Constant::Value {
+            ty: TypeId(1),
+            value: Literal::String {
+                value: word.clone(),
+            },
+        };
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let hash = executable_hash(&plan).unwrap();
+        store.install_plan(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let mut row = empty([1; 32], [2; 32], 0, &store.indexes(relation).unwrap());
+        row.fields.insert(KEY.0, Stored::text(&word));
+        store.write(|w| w.upsert(relation, &row)).unwrap();
+        let installed = ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash).unwrap();
+        store
+            .read(|snapshot| {
+                let mut dictionary = LabelDictionary::new();
+                let classes = BTreeMap::new();
+                let first = baseline(&plan);
+                let world =
+                    client::materialize(&first.policy, &plan, [], &mut dictionary, &classes)
+                        .unwrap();
+                let (session, _) = first
+                    .policy
+                    .session(&first.session, 0, &dictionary)
+                    .unwrap();
+                let identity = SpaceIdentity::new(&[9; 32]);
+                let bindings = BTreeMap::new();
+                let authority = BTreeMap::new();
+                let evaluator = Evaluator::new(
+                    &verified, &world, &session, &identity, &bindings, &authority,
+                );
+                let postings = Postings {
+                    snapshot,
+                    sites: &installed.sites[&plan.header.lineage],
+                    classes: &classes,
+                    expired: &Default::default(),
+                };
+                let page = Page {
+                    owner: &row.owner,
+                    after: None,
+                    count: 1,
+                    reference: false,
+                };
+                assert!(
+                    evaluator
+                        .prepare_search(&postings, QUERY, &[], page, &mut dictionary)
+                        .unwrap()
+                        .is_none()
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn retired_text_nonmatches_reject_invalid_weights() {
+        for weight in [0.0, -1.0] {
+            let mut plan = search_plan();
+            let IndexDef::Text { fields, .. } = plan
+                .relations
+                .get_mut(&REL)
+                .unwrap()
+                .indexes
+                .get_mut(&SearchIndexId(0))
+                .unwrap()
+            else {
+                unreachable!()
+            };
+            fields[0].weight = Number::new(weight);
+            check_retired_search(
+                plan.clone(),
+                1,
+                |_| "other",
+                Err(commonfabric_core_exec::Refusal::InvalidInput),
+            );
+            check_retired_search(plan.clone(), 0, |_| "other", Ok(0));
+            plan.constants[0] = Constant::Value {
+                ty: TypeId(1),
+                value: Literal::String { value: "".into() },
+            };
+            check_retired_search(plan, 1, |_| "other", Ok(0));
+        }
+    }
+
+    fn check_retired_search<'a>(
+        plan: ExecutablePlan,
+        size: u64,
+        word: impl Fn(u64) -> &'a str,
+        expected_count: Result<usize, commonfabric_core_exec::Refusal>,
+    ) {
         let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("db");
@@ -1282,12 +1494,7 @@ mod tests {
                         id[..8].copy_from_slice(&n.to_be_bytes());
                         let mut row = empty(id, [0; 32], 0, &indexes);
                         row.occurrence = Some((size - n).to_be_bytes().to_vec());
-                        let word = if windowed || n + 1 == size {
-                            "alpha"
-                        } else {
-                            "other"
-                        };
-                        row.fields.insert(KEY.0, Stored::text(&Text::from(word)));
+                        row.fields.insert(KEY.0, Stored::text(&Text::from(word(n))));
                         w.upsert(relation, &row)?;
                         change(w, &site, None, Some(&row))?;
                     }
@@ -1330,22 +1537,31 @@ mod tests {
                     let mut evaluator = Evaluator::new(
                         &verified, &world, &session, &identity, &bindings, &authority,
                     );
-                    evaluator.postings = Some(&postings);
-                    let output = evaluator
-                        .query(
-                            QUERY,
-                            &[],
-                            &mut dictionary,
-                            16_777_216,
-                            &mut EvalCounters::default(),
-                        )
-                        .unwrap();
-                    Ok(output.rows.into_iter().map(|r| r.id).collect::<Vec<_>>())
+                    let mut evaluate = |source| {
+                        evaluator.postings = source;
+                        evaluator
+                            .query(
+                                QUERY,
+                                &[],
+                                &mut dictionary,
+                                16_777_216,
+                                &mut EvalCounters::default(),
+                            )
+                            .map(|output| output.rows.into_iter().map(|r| r.id).collect::<Vec<_>>())
+                    };
+                    let actual = evaluate(Some(&postings));
+                    if size <= 1 {
+                        assert_eq!(actual, evaluate(None));
+                    }
+                    Ok(actual)
                 })
                 .unwrap()
         };
         let expected = read(&store, &Default::default());
-        assert_eq!(expected.len(), 1);
+        assert_eq!(
+            expected.as_ref().map(Vec::len),
+            expected_count.as_ref().copied()
+        );
         store.write(|w| w.unpublish_text_site(site.index)).unwrap();
         store.park().unwrap();
         let store = Store::open(&path).unwrap();

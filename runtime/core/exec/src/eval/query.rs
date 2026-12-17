@@ -415,7 +415,9 @@ impl Read<'_, '_> {
             && (site.scan_only || !source.expired.contains(&site.relation))
         {
             results.push(vec![]);
-            let prepared = self.select(source, site, id, &params, None)?;
+            let prepared = self
+                .select(source, site, id, &params, None)?
+                .ok_or(Refusal::Missing)?;
             results.push(self.search_hits(&prepared, query)?);
         }
         #[cfg(not(target_arch = "wasm32"))]

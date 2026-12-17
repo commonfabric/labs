@@ -9,6 +9,18 @@ pub use super::search_types::*;
 /// Whether this build consumes materialized text documents.
 pub const LOCAL_SCAN: bool = true;
 
+impl Options {
+    /// Checks field weights once a query has both terms and documents.
+    pub fn validate_weights(&self, fields: usize) -> Result<(), Fault> {
+        if let Some(weights) = &self.weights
+            && (weights.len() != fields || weights.iter().any(|w| !w.is_finite() || *w <= 0.0))
+        {
+            return Err(Fault::Range);
+        }
+        Ok(())
+    }
+}
+
 /// Compute normalized-query IDF from viewer-readable document counts.
 pub fn inverse_frequencies(rows: usize, documents: &[usize]) -> Result<Vec<f64>, Fault> {
     inverse_frequencies_with_fuel(rows, documents, &mut Fuel::new(u64::MAX))
@@ -217,13 +229,10 @@ pub fn search_numbered(
     fuel.charge(field_work)?;
     let defaults = vec![1.0; fields];
     let weights = options.weights.as_deref().unwrap_or(&defaults);
-    if weights.len() != fields
-        || weights
-            .iter()
-            .any(|weight| !weight.is_finite() || *weight <= 0.0)
-        || rows
-            .iter()
-            .any(|fields_in_row| fields_in_row.len() != fields)
+    options.validate_weights(fields)?;
+    if rows
+        .iter()
+        .any(|fields_in_row| fields_in_row.len() != fields)
     {
         return Err(Fault::Range);
     }

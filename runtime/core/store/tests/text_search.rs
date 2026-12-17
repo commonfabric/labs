@@ -892,37 +892,23 @@ fn long_words_preserve_prefixes_exact_matches_and_field_lengths() {
     }
     let oversized = format!("{boundary}x");
     for prefix in [false, true] {
-        let options = reference::Options {
-            prefix,
-            ..Default::default()
-        };
-        let result = search(
-            &mut reader,
-            &source(FIRST),
-            &mut viewer,
-            &oversized,
-            &options,
-            window(10),
-            RowMode::Strict,
-        )
-        .unwrap();
-        assert!(result.hits.is_empty());
         let mixed = format!("tail {oversized}");
-        let options = reference::Options {
-            any: true,
-            ..options
-        };
-        let result = search(
-            &mut reader,
-            &source(FIRST),
-            &mut viewer,
-            &mixed,
-            &options,
-            window(10),
-            RowMode::Strict,
-        )
-        .unwrap();
-        assert_reference(&result, &[&notes[0], &notes[1]], &mixed, &options, 0, 10);
+        for (query, any) in [(&oversized, false), (&mixed, false), (&mixed, true)] {
+            let result = search(
+                &mut reader,
+                &source(FIRST),
+                &mut viewer,
+                query,
+                &reference::Options {
+                    any,
+                    prefix,
+                    ..Default::default()
+                },
+                window(10),
+                RowMode::Strict,
+            );
+            assert!(matches!(result, Err(SearchError::NeedsRebuild)));
+        }
     }
     store
         .write(|writer| change(writer, FIRST, Some(&notes[0]), None))
@@ -2026,6 +2012,62 @@ fn short_leases_finish_indivisible_and_deferred_text_merges() {
         Store::open(&path).unwrap().park().unwrap();
     }
     assert_eq!(counts(), [1; 5]);
+}
+
+#[test]
+fn retired_text_cleanup_releases_only_orphaned_entry_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    create(&mut store, SECOND);
+    let notes = (0..300)
+        .map(|id| Note::new(id, "alpha", ""))
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &notes);
+    seed(&mut store, SECOND, &notes[1..2]);
+    let number = |store: &Store, i: usize| {
+        store
+            .read(|s| {
+                s.text_number(
+                    NOTES.relation.0,
+                    notes[i].key.id.as_slice().try_into().unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    let before = [0, 1, 2].map(|i| number(&store, i).unwrap());
+    store
+        .write(|w| {
+            w.unpublish_text_site(FIRST)?;
+            // Reproduce a source deletion that bypassed text maintenance.
+            for note in &notes[..2] {
+                w.delete(NOTES, note.key.id.as_slice().try_into().unwrap())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(number(&store, 0), Some(before[0]));
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    for _ in 0..32 {
+        let progress = store
+            .retain_and_reclaim(binding::Retention {
+                keep_from: 0,
+                now_ms: 0,
+                retry_window_ms: 0,
+                vacuum_pages: 64,
+            })
+            .unwrap();
+        if !progress.cleanup_pending {
+            break;
+        }
+    }
+    assert_eq!(number(&store, 0), None);
+    assert_eq!(number(&store, 1), Some(before[1]));
+    assert_eq!(number(&store, 2), Some(before[2]));
+    seed(&mut store, FIRST, &notes[..1]);
+    assert!(number(&store, 0).unwrap() > before[2]);
 }
 
 #[test]

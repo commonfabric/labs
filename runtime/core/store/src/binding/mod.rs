@@ -909,7 +909,7 @@ impl Store {
     pub(crate) fn purge_retired_text(&mut self, index: crate::search::Index) -> Result<()> {
         let mut limit = 256;
         loop {
-            match self.transact(|db, _| db.run(|c| index.purge(c, limit))) {
+            match self.transact(|db, catalog| db.run(|c| index.purge(c, limit, &catalog.schemas))) {
                 Err(Error::WalBudgetExceeded) if limit > 1 => limit /= 4,
                 Ok(false) => continue,
                 result => return result.map(|_| ()),
@@ -937,18 +937,18 @@ impl Store {
         &mut self,
         pass: &mut TextPass,
         frames: i32,
-        f: impl FnOnce(&Database) -> Result<T>,
+        f: impl FnOnce(&Database, &Catalog) -> Result<T>,
     ) -> Result<T> {
         pass.remaining -= 1;
         let next = u64::from(self.text_merges.next).to_le_bytes();
-        let result = self.transact_bounded(frames, |db, _| {
+        let result = self.transact_bounded(frames, |db, catalog| {
             if pass.save_rotation {
                 db.execute(
                     "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
                     [next],
                 )?;
             }
-            f(db)
+            f(db, catalog)
         })?;
         pass.save_rotation = false;
         Ok(result)
@@ -977,8 +977,8 @@ impl Store {
                         MergeStep::Cleanup(limit) => limit,
                         _ => 64,
                     };
-                    match self.text_transaction(pass, WAL_BATCH_FRAMES, |db| {
-                        db.run(|c| index.purge(c, limit))
+                    match self.text_transaction(pass, WAL_BATCH_FRAMES, |db, catalog| {
+                        db.run(|c| index.purge(c, limit, &catalog.schemas))
                     }) {
                         Ok(true) => {
                             self.text_merges.pending.remove(&index.id);
@@ -1000,7 +1000,7 @@ impl Store {
             }
             let (pages, frames) = match step {
                 MergeStep::Retire => {
-                    self.text_transaction(pass, WAL_BATCH_FRAMES, |db| {
+                    self.text_transaction(pass, WAL_BATCH_FRAMES, |db, _| {
                         unpublish_text_site(db, index.id)
                     })?;
                     step = MergeStep::Cleanup(64);
@@ -1010,7 +1010,7 @@ impl Store {
                 MergeStep::SingleTerm => (1, COMMIT_PAGES),
                 MergeStep::Cleanup(_) => (1, WAL_BATCH_FRAMES),
             };
-            match self.text_transaction(pass, frames, |db| db.run(|c| index.merge(c, pages))) {
+            match self.text_transaction(pass, frames, |db, _| db.run(|c| index.merge(c, pages))) {
                 Ok(true) => {
                     progressed = true;
                     step = MergeStep::Pages(pages);
@@ -2064,6 +2064,9 @@ impl Writer<'_> {
         index: crate::search::Index,
         definition: &[u8],
     ) -> Result<bool> {
+        if self.write_op(has_search_formats)? && self.text_site_retired(index.id)? {
+            return Err(Error::TextIndexRetired);
+        }
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
@@ -2132,14 +2135,35 @@ impl Snapshot<'_> {
                 .is_empty())
     }
 
-    /// Finds interrupted builds and retirements even when the current plan
-    /// no longer uses those directory ordinals.
-    pub fn unfinished_directory_text_sites(&self, lineage: &[u8; 32]) -> Result<Vec<u32>> {
-        if self.db.query(
+    /// Resolves retirement by the complete directory definition. A changed
+    /// executable or storage format receives its own ordinal.
+    pub fn retired_directory_text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
+        if !self.has_directory_text_sites()? {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query(
+                "SELECT idx FROM search_formats JOIN directory_text_sites USING(idx)
+             WHERE ready=-1 AND definition=?",
+                [definition],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    fn has_directory_text_sites(&self) -> Result<bool> {
+        Ok(self.db.query(
             "SELECT count(*) FROM sqlite_schema WHERE name IN ('directory_text_sites','search_formats')",
             [],
             |r| r.get::<_, usize>(0),
-        )? != [2] {
+        )? == [2])
+    }
+
+    /// Finds interrupted builds and retirements even when the current plan
+    /// no longer uses those directory ordinals.
+    pub fn unfinished_directory_text_sites(&self, lineage: &[u8; 32]) -> Result<Vec<u32>> {
+        if !self.has_directory_text_sites()? {
             return Ok(Vec::new());
         }
         self.db.query(

@@ -1,9 +1,12 @@
 //! Keeps the search tables in the same transaction as their source rows.
 
+use std::collections::BTreeMap;
+
 use commonfabric_core_oplib::{Fuel, search::MAX_TERM_BYTES, tokenize};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
 use crate::binding::{Error, Result, Store, TextMaintenance, Writer};
+use crate::schema::{RelationKey, Schema};
 
 use super::{Document, Index, fts5, sqlite_version};
 
@@ -56,8 +59,8 @@ CREATE TABLE IF NOT EXISTS search_formats (
 );";
 
 impl Store {
-    /// Erases a retired projection without reading source rows that may have
-    /// changed or disappeared. Shared row numbers survive the rebuild.
+    /// Erases a retired projection in bounded batches. Shared numbers and
+    /// numbers of rows still in the collection survive the rebuild.
     pub fn clear_text_site(&mut self, id: u32) -> Result<()> {
         let index = Index { id, fields: 1 };
         self.write(|w| w.unpublish_text_site(index))?;
@@ -83,7 +86,12 @@ impl Index {
     /// Erases one batch, leaving the table itself as the durable work marker.
     /// Keep the FTS5 configuration and structure records until DROP can
     /// reopen the contentless table even after a crash during teardown.
-    pub(crate) fn purge(self, db: &Connection, mut limit: usize) -> Result<bool> {
+    pub(crate) fn purge(
+        self,
+        db: &Connection,
+        mut limit: usize,
+        schemas: &BTreeMap<RelationKey, Schema>,
+    ) -> Result<bool> {
         if !self.has_storage(db)? {
             return Ok(true);
         }
@@ -130,8 +138,74 @@ impl Index {
                 return Ok(false);
             }
         }
+        if !self.reconcile_numbers(db, limit, schemas)? {
+            return Ok(false);
+        }
         fts5::register(db)?;
         db.execute_batch(&format!("DROP TABLE {table}"))?;
+        Ok(true)
+    }
+
+    /// A prior cleanup may already have removed the membership. Walk the
+    /// number table backwards so new appends cannot prolong retirement.
+    fn reconcile_numbers(
+        self,
+        db: &Connection,
+        limit: usize,
+        schemas: &BTreeMap<RelationKey, Schema>,
+    ) -> Result<bool> {
+        let key = format!("text_cleanup/{}", self.id);
+        let through = db
+            .query_row("SELECT v FROM meta WHERE k=?", [&key], |row| {
+                row.get::<_, [u8; 8]>(0)
+            })
+            .optional()?
+            .map_or(i64::MAX, i64::from_le_bytes);
+        let mut select = db.prepare_cached(
+            "SELECT n, relation, id, EXISTS (
+                SELECT 1 FROM search_members m WHERE m.n=search_rows.n AND
+                (m.idx<0 OR EXISTS (
+                    SELECT 1 FROM search_formats f WHERE f.idx=m.idx AND f.ready>=0)))
+             FROM search_rows WHERE n<=? ORDER BY n DESC LIMIT ?",
+        )?;
+        let rows = select
+            .query_map(params![through, limit], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, bool>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        'numbers: for (n, relation, id, shared) in &rows {
+            if *shared {
+                continue;
+            }
+            // Numbers are shared across lineages with the same relation ID.
+            for (&source, schema) in schemas {
+                if source.relation.0 == *relation
+                    && db
+                        .prepare_cached(&format!(
+                            "SELECT 1 FROM {} WHERE id=?",
+                            schema.table(source)
+                        ))?
+                        .exists([id])?
+                {
+                    continue 'numbers;
+                }
+            }
+            db.prepare_cached("DELETE FROM search_rows WHERE n=?")?
+                .execute([n])?;
+        }
+        if rows.len() == limit {
+            db.execute(
+                "INSERT OR REPLACE INTO meta(k,v) VALUES (?,?)",
+                params![key, (rows[limit - 1].0 - 1).to_le_bytes()],
+            )?;
+            return Ok(false);
+        }
+        db.execute("DELETE FROM meta WHERE k=?", [key])?;
         Ok(true)
     }
 }
@@ -396,6 +470,10 @@ impl Index {
     fn clear(self, db: &Connection) -> Result<()> {
         db.pragma_update(None, "secure_delete", true)?;
         db.execute_batch(&format!("DROP TABLE IF EXISTS {};", self.table()))?;
+        db.execute(
+            "DELETE FROM meta WHERE k=?",
+            [format!("text_cleanup/{}", self.id)],
+        )?;
         // Entry order is durable even while the last site is being rebuilt.
         db.execute(
             "DELETE FROM search_term_stats WHERE part IN (SELECT part FROM search_parts WHERE idx = ?)",
