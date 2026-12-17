@@ -581,14 +581,20 @@ they typed.
   the collapsed tombstone position if `coord` was deleted later in that
   burst, keeping relative commit order among siblings attached to the same
   `(span_token, coord, side)` and among provisional roots before their
-  target `span_token` commits), and a change inside text that another edit
-  deleted becomes an insertion where the deletion began. The mapping is a
-  function of the committed edits (including their `span_token` slices,
-  tombstones, anchors, and commit positions) alone, is written in this
-  specification's terms and tested against CodeMirror's change sets for
-  unanchored edits, and is the same in both builds. An edit is refused as
-  stale only when the store no longer holds the edits since its version
-  (STORE-79).
+  target `span_token` commits; when that target `span_token` later commits
+  after one or more orphan children attached to it, the commit's `DATA-82`
+  change set inserts the parent slices around any single or already-ordered
+  children and records a slice relocation `(old_child_start, new_child_start,
+  len)` for any out-of-order child slice so unconfirmed editor edits inside
+  that slice translate by `new_child_start - old_child_start` rather than
+  collapsing), and a change inside text
+  that another edit deleted becomes an insertion where the deletion began.
+  The mapping is a function of the committed edits (including their
+  `span_token` slices, tombstones, anchors, and commit positions) alone, is
+  written in this specification's terms and tested against CodeMirror's
+  change sets for unanchored edits, and is the same in both builds. An edit
+  is refused as stale only when the store no longer holds the edits since
+  its version (STORE-79).
 - **DATA-83.** A handler edits a text field with `applyChanges`, stated
   against the text it read. A handler runs at one position, so its edit
   has nothing to be mapped through. An assignment to a text field is the
@@ -599,8 +605,12 @@ they typed.
   offset in it, and a side. It is stored in a field typed `Anchor`, in any
   row. In the transaction that commits an edit, the core moves every
   anchor of that field through the edit: text inserted before an anchor
-  moves it, text inserted at an anchor goes on the anchor's side, and an
-  anchor inside deleted text moves to where the deletion began. A _range_ is
+  moves it, text inserted at an anchor goes on the anchor's side, an anchor
+  inside an already-committed orphan child slice that relocates when its
+  parent `span_token` commits (DATA-82) translates by that child slice's
+  offset delta (`new_child_start - old_child_start`) rather than collapsing,
+  and an anchor inside deleted text moves to where the deletion began. A
+  _range_ is
   two anchors, the first with its side after and the second before, so
   text typed at the start of a range is inside it and text typed at its
   end is outside.

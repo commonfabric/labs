@@ -165,9 +165,11 @@ same time.
   tagged fields before any other package adds a message. No code path
   that decides compatibility reads a build identifier. C.2 runs with
   direct-principal sessions (including two distinct direct principals on one
-  connection in T-CONN-14 and T-CONN-16); the delegation-chain expiry bound
-  of T-CONN-7 and the profile control-statement and chain-refusal sub-cases
-  of T-CONN-14 complete in C.9.
+  connection in T-CONN-16, and the person-session, session-number isolation,
+  and bound cases of T-CONN-14); T-CONN-6's reviewed-action restore case
+  completes in [M8.6](m8-client.md), and the delegation-chain expiry bound
+  of T-CONN-7 and the second profile session with a control statement and
+  chain-refusal sub-cases of T-CONN-14 complete in C.9.
 - **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14,
   T-CONN-16. T-CONN-13 with C.19.
 
@@ -233,9 +235,11 @@ same time.
 - **Files owned.** `runtime/core/store/src/events/`, the outcome types in
   `runtime/core/abi/`, `runtime/row-client/src/host/pending-events.ts`.
 - **Rules.** The cases of T-CALL that need an effect are completed in
-  [M9](m9-effects-and-agents.md), T-CALL-6's space member-removal case in
-  C.8 (label-access withdrawal is tested here), the live plan-upgrade queue
-  and restart cases of T-CALL-9 and T-CALL-11 in [M7.12](m7-compiler.md) and
+  [M9](m9-effects-and-agents.md), the authorized second-principal cases of
+  T-CALL-2 and T-CALL-3 and the space member-removal case of T-CALL-6 in C.8
+  (single-owner retry isolation and label-access withdrawal are tested
+  here), the live plan-upgrade queue and restart cases of T-CALL-9 and
+  T-CALL-11 in [M7.12](m7-compiler.md) and
   [M11.2](m11-lifecycle-and-rewrite.md) (argument-contract comparison on
   hand-written plans is tested here), the live reviewed-gesture and
   speculative-burst cases of T-CALL-8 and T-CALL-11 in
@@ -260,18 +264,20 @@ same time.
   `runtime/core/server/src/directory/`.
 - **Rules.** After this package no space is made by configuration, and
   the setup tool sends `create`. The reviewed verbs need evidence, which
-  [M8](m8-client.md) supplies for the shell: T-SPACE-7's shell surface is
+  [M8.6](m8-client.md) supplies for the shell: T-SPACE-7's shell surface is
   completed there. The evidence of SPACE-25 needs no template and is built
   here for `grant`, `revoke`, and `delete` (driving T-LABEL-43's
-  10,000-member wave before M6.6), while the sub-cases of T-SPACE-5,
-  T-SPACE-7, T-SPACE-8, T-SPACE-12, and T-SPACE-13 that exercise
-  delegations and statements complete in C.9, invitations and `sender` in
-  C.10, saving a pattern in [M7](m7-compiler.md) and C.11, terminal prompts
-  in C.12, and point-in-time `LIFE-24` recovery (`recover`) in
+  10,000-member wave before M6.6), while T-SPACE-5's statement-removal case
+  and the delegation cases of T-SPACE-7 and T-SPACE-12 complete in C.9, the
+  `sender`-role case of T-SPACE-3 and the `invite`, `sender`, and
+  invitation-view cases of T-SPACE-12 and T-SPACE-13 in C.10, saving a
+  pattern in [M7.12](m7-compiler.md) and C.11, terminal prompts in C.12, and
+  point-in-time `LIFE-24` recovery (`recover`) in
   [M11.3](m11-lifecycle-and-rewrite.md).
-- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, T-CALL-6's
-  space member-removal case, and T-LABEL-43's 10,000-member `~space/grant`
-  and `~space/revoke` wave cases.
+- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, the authorized
+  second-principal cases of T-CALL-2 and T-CALL-3, T-CALL-6's space
+  member-removal case, and T-LABEL-43's 10,000-member `~space/grant` and
+  `~space/revoke` wave cases.
 
 ### C.9 Identity and delegation
 
@@ -291,8 +297,8 @@ same time.
   setting, and its sites carry no marker.
 - **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14,
   the delegation-chain and profile control-statement cases of T-CONN-7 and
-  T-CONN-14, and the delegation and statement-removal cases of T-SPACE-5,
-  T-SPACE-7, and T-SPACE-12. T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
+  T-CONN-14, T-SPACE-5's statement-removal case, and the delegation cases of
+  T-SPACE-7 and T-SPACE-12. T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
 
 ### C.10 Invitations and senders
 
@@ -306,9 +312,9 @@ same time.
 - **Rules.** The compiler lowers `AdmitsSender` into the requirements of
   the plan's interface (SHARE-22). The server evaluates no export of a
   pattern to decide who may call a verb.
-- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12, T-SHARE-13, and the
-  `invite`, `sender`, and invitation-view cases of T-SPACE-12 and
-  T-SPACE-13.
+- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12, T-SHARE-13, T-SPACE-3's
+  `sender`-role case, and the `invite`, `sender`, and invitation-view cases
+  of T-SPACE-12 and T-SPACE-13.
 
 ### C.11 Administration
 

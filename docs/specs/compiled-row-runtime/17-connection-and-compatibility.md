@@ -156,7 +156,9 @@ reads them only after it has sent `welcome`.
   [IDENT-26](22-identity-and-delegation.md#acting-for-a-principal).
 - **CONN-9.** `welcome` carries the session's principal, the session's
   expiry, a nonce for renewal, the retry window
-  ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)), the
+  ([CALL-22](20-invocation-and-outcomes.md#finding-an-outcome-again)) and
+  reviewed-render validity window `render_validity_ms`
+  ([CLIENT-68](09-client-and-rendering.md#trusted-actions)), the
   limits the server applies to the session (the largest message, the
   largest event and the largest value of
   [CALL-30](20-invocation-and-outcomes.md#what-an-outcome-holds), the
@@ -243,6 +245,7 @@ struct Welcome {
     expires: u64,
     renewal_nonce: [u8; 16],
     retry_window_ms: u64,
+    render_validity_ms: u64,
     limits: Limits,
     micro_mac_key: [u8; 32],
     token: Vec<u8>,
@@ -286,12 +289,18 @@ struct Welcome {
   configuration bounds the sessions of a connection, and `welcome` states
   the bound.
 - **CONN-16.** A `first` and a `frame` state the space's generation
-  ([STORE-70](06-store-and-commit.md#positions)). A client that holds rows
-  of an earlier generation discards them and what it derived from them,
-  subscribes without positions, resends unsettled ordinary events, and
-  queries `outcome` first for any uncertain reviewed action without
-  re-signing old gesture evidence (CONN-15, CLIENT-112). A client that
-  holds rows at a later position than the server offers within one
+  ([STORE-70](06-store-and-commit.md#positions)), and `first` also states any
+  `journal_gap_gen` ([SERVER-49](11-server-host.md)). A client that holds
+  rows of an earlier generation discards them and what it derived from them
+  and subscribes without positions; if `sent_generation < journal_gap_gen`,
+  its uncertain events from before the unjournaled restore gap enter
+  `Unknowable` (CALL-10) rather than replaying blindly, whereas across a
+  journaled restore it resends unsettled ordinary events (hitting any
+  effect-or-monotone retry record restored by `SERVER-49`) and queries
+  `outcome` first for any uncertain reviewed action without re-signing old
+  gesture evidence (CONN-15, CLIENT-112, CALL-10, CALL-18: receiving
+  `Settled` where `SERVER-49` restored the journaled retry record). A client
+  that holds rows at a later position than the server offers within one
   generation treats the server as a different generation and reports it,
   because a store has been replaced without its generation being raised.
 
@@ -418,7 +427,13 @@ struct Welcome {
 - **T-CONN-6. A changed generation.** A space is restored from a backup
   while a client is connected and holds rows from after the backup. On
   its next session the client discards them, receives the restored rows,
-  and sends its unsettled events once. A store file replaced by an older
+  and sends its unsettled ordinary events once; for a reviewed action that
+  committed and dispatched an effect after the backup and lost its
+  acknowledgment before the restore, `SERVER-49` restores the journaled
+  retry record so `outcome` returns `Settled` on the new generation with no
+  re-prompt and no second effect (whereas across an operator-forced restore
+  with `journal_gap_gen` a missing earlier-generation key enters
+  `Unknowable`). A store file replaced by an older
   copy without a raised generation is reported by the client and not
   merged.
 - **T-CONN-7. Renewal and the token.** A session renewed before its

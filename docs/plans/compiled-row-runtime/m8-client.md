@@ -117,8 +117,9 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - **Tests.** T-LABEL-11, T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-STORE-30,
   T-STORE-31's speculative-burst cases, T-VIEW-28's provisional-delta
   cases, T-LABEL-43's speculative-bound cases, T-SPACE-7's shell surface,
-  the live reviewed-gesture and speculative-burst cases of T-CALL-8 and
-  T-CALL-11, and the cases of T-CLIENT-20 and T-LABEL-38 for evidence.
+  T-CONN-6's reviewed-action restore case, the live reviewed-gesture and
+  speculative-burst cases of T-CALL-8 and T-CALL-11, and the cases of
+  T-CLIENT-20 and T-LABEL-38 for evidence.
 
 ### M8.8 The UI package and the shell without the replaced packages
 
@@ -297,8 +298,9 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
 - M8.6 is merged with T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-SPACE-7's
-  shell surface, and the live reviewed-gesture and speculative-burst cases
-  of T-CALL-8 and T-CALL-11 passing in a browser, and D52's
+  shell surface, T-CONN-6's reviewed-action restore case, and the live
+  reviewed-gesture and speculative-burst cases of T-CALL-8 and T-CALL-11
+  passing in a browser, and D52's
   signed-interaction and speculative-burst targets, wire bounds, and TGT-21
   work-count and unrelated-history scaling checks (across 100, 1,000, and
   10,000 rows of unrelated history with the visible window fixed) hold

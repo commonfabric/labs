@@ -471,28 +471,36 @@ relies on are taken outside the code they measure:
   closed to reads, to events, and to the dispatcher until SERVER-49 has
   reconciled it.
 - **SERVER-48.** The directory keeps a _restore journal_ for each space. It
-  is append-only and holds the three things a restored file must not
-  forget: every change to the monotone plane of
+  is append-only and holds the things a restored file must not forget: every
+  change to the monotone plane of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation) (a grant, a
   revocation, a change to the access-control list, a consumed claim), the
   reservation and the egress record of every effect attempt
-  ([EFFECT-11](10-effects-and-agents.md)), and the bound of every reserved
-  block of ingress identifiers (STORE-13). An entry is written and synced
-  after the space's own transaction is durable, and before the batch is
-  acknowledged, any confirmed subscriber delta or cross-space head of the
-  batch is released, an effect it reserved is sent, or an identifier of the
-  block is handed out. A batch that changes none of these writes nothing
-  to the directory. After a crash between the two syncs the space holds an
-  entry the journal lacks, and opening the space appends it.
+  ([EFFECT-11](10-effects-and-agents.md)), the `(principal, target,
+  client_event_id)` retry record and settled outcome of each event in that
+  batch that made a monotone-plane change or reserved an effect attempt, and
+  the bound of every reserved block of ingress identifiers (STORE-13). An
+  entry is written and synced after the space's own transaction is durable,
+  and before the batch is acknowledged, any confirmed subscriber delta or
+  cross-space head of the batch is released, an effect it reserved is sent,
+  or an identifier of the block is handed out. A batch that changes none of
+  these writes nothing to the directory. After a crash between the two syncs
+  the space holds an entry the journal lacks, and opening the space appends
+  it.
 - **SERVER-49.** Restoring a space raises its generation and then applies
-  the journal to the restored file. Each plane entry the file lacks is
-  written, so a revocation made and a claim consumed after the backup hold
-  again. Each attempt the journal shows as reserved or recorded is handled
-  as [EFFECT-12](10-effects-and-agents.md) handles an attempt it finds, so
-  nothing that left is sent again. The ingress bound is raised to the
-  journal's. Only then does the space open. A space restored with no
-  journal, or with a journal older than its file, opens only by an
-  operator's decision, which is recorded.
+  the journal to the restored file. Each plane entry and journaled `events`
+  retry record the file lacks is written, so a revocation made, a claim
+  consumed, and the settled outcome of any reviewed or effect-dispatching
+  event committed after the backup hold again (`outcome` under
+  [CALL-18](20-invocation-and-outcomes.md) returns that settled outcome in
+  the new generation). Each attempt the journal shows as reserved or
+  recorded is handled as [EFFECT-12](10-effects-and-agents.md) handles an
+  attempt it finds, so nothing that left is sent again. The ingress bound is
+  raised to the journal's. Only then does the space open. A space restored
+  with no journal, or with a journal older than its file, opens only by an
+  operator's decision, which is recorded in `meta` as `journal_gap_gen =
+  new_gen` so `outcome` queries for missing keys from `< journal_gap_gen`
+  report that non-execution cannot be proven (CALL-18).
 
 ## Failure modes this design rules out
 

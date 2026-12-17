@@ -628,9 +628,11 @@ A _position_ is a point in a space's order of commits.
   contiguous unit against independent insertions at the same offset by the
   earliest committed member of the group, and placing each anchored child at
   `(coord, side)` of its target `span_token`), live sealing and every
-  post-disconnect or post-restart commit permutation produce consistent,
-  monotonic text order, `Text.version`, and anchors and no durable commit
-  ever depends on an unsealed micro-frame.
+  post-disconnect or post-restart commit permutation converge to the anchor
+  tree's exact character order (preserving commit order across independent
+  groups, and relocating any orphan-child slices and their DATA-84 anchors
+  in place when their target `span_token` commits late), `Text.version`, and
+  anchors and no durable commit ever depends on an unsealed micro-frame.
 - **STORE-89.** When a session seals an open micro-frame burst with an
   ML-DSA-65 batch signature ([CLIENT-115](09-client-and-rendering.md)), or
   recovers an expired or disconnected burst as a single ordinary `event`
@@ -777,15 +779,21 @@ around it.
 Every table that only grows has a rule that shortens it.
 
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
-  record is kept. A trim advances the floor and removes, in bounded
-  transactions off the commit path, the `batch_log` records, `change_index`
-  entries, and `events` rows below it, the `blobs` rows nothing holds any
-  longer, and any `signers` rows referenced by no retained `batch_log`
-  record and no active session (never reusing a trimmed `signer_id`). The
-  database uses incremental vacuuming, and a trim returns the pages it
-  freed, so the file shrinks when its content does.
-- **STORE-65.** The retry window is no longer than the history window, so
-  an outcome is kept for as long as STORE-17 lets its event arrive.
+  record is kept. A trim advances the floor by age on SERVER-16's clock
+  (never by batch count alone, so another principal's private writes cannot
+  shorten the retained time window) and removes, in bounded transactions off
+  the commit path, the `batch_log` records, `change_index` entries, and
+  `events` rows older than the history window, the `blobs` rows nothing
+  holds any longer, and any `signers` rows referenced by no retained
+  `batch_log` record and no active session (never reusing a trimmed
+  `signer_id`). The database uses incremental vacuuming, and a trim returns
+  the pages it freed, so the file shrinks when its content does.
+- **STORE-65.** Both the retry window and the reviewed-render validity
+  window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
+  no longer than the history window, so an outcome is kept for as long as
+  STORE-17 lets its event arrive and the historical render state needed by
+  CLIENT-72 is kept throughout `render_validity_ms` independent of private
+  activity in other partitions.
 - **STORE-66.** An integrity record is removed from the dictionary when no
   stored row and no retained log record refers to it. Confidentiality
   classes are kept.
