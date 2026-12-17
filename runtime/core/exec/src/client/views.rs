@@ -642,7 +642,7 @@ fn application_support(
         }
     }
     while let Some((key, depth)) = pending.pop_front() {
-        let row = match pack_reference(evaluator, display, &key, labels) {
+        let row = match support_row(evaluator, display, &key, labels, None) {
             Ok(row) => row,
             // An absent target and a denied target produce the same delivery.
             Err(Refusal::Refused) => continue,
@@ -656,19 +656,20 @@ fn application_support(
     Ok(support)
 }
 
-/// Packs a referenced space row after checking membership, existence and
-/// every stored field against the session and display clearances.
+/// Packs the requested columns of a delivered row in the session's partition.
+/// Both session and display clearances must admit the entire selection.
 pub fn pack_reference(
     evaluator: &Evaluator,
     display: &Clearance,
     key: &RowKey,
     labels: &mut LabelDictionary,
+    selected: &PlanKeys<FieldUse>,
 ) -> Result<Row, Refusal> {
-    support_row(evaluator, display, key, labels, None)
+    support_row(evaluator, display, key, labels, Some(selected))
 }
 
-// Applications follow shared rows. Member views select bound fields from the
-// provider's own partition. Both clearances must admit the whole selection.
+// Application references can follow only shared rows. Member views and
+// direct exports select columns in the session's own partition.
 pub(super) fn support_row(
     evaluator: &Evaluator,
     display: &Clearance,
@@ -705,7 +706,8 @@ pub(super) fn support_row(
         }
     }
     let mut fields = PlanTable::new();
-    for (&field, value) in &target.fields {
+    // Absence is observable and carries the same declared floor as a value.
+    for (&field, column) in &plan.relations[&key.relation].fields {
         if selected.is_some_and(|s| {
             !s.contains(&FieldUse {
                 relation: key.relation,
@@ -714,12 +716,12 @@ pub(super) fn support_row(
         }) {
             continue;
         }
-        let ty = &plan.relations[&key.relation].fields[&field].ty;
+        let ty = &column.ty;
         let value = crate::cfc::project_field(
             evaluator.world,
             (key.relation, field),
             ty,
-            Some(value),
+            target.fields.get(&field),
             labels,
         )?;
         for c in clearances {

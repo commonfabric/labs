@@ -309,6 +309,15 @@ impl<'a> Lower<'a, '_> {
 
     /// The verifier needs a local proof even when an earlier guard returned.
     pub(super) fn present(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
+        self.present_or(f, v, None)
+    }
+
+    pub(super) fn present_or(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        default: Option<ConstantId>,
+    ) -> Result<Value> {
         let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
             return Ok(v);
         };
@@ -324,12 +333,20 @@ impl<'a> Lower<'a, '_> {
             v.trace.clone(),
         );
         let mut no = self.branch_frame(f, 1)?;
-        no.block.exit = Exit::InvalidValue;
+        let fallback = if let Some(constant) = default {
+            Some(
+                no.push(value, Operation::Constant { constant }, Trace::new())
+                    .id,
+            )
+        } else {
+            no.block.exit = Exit::InvalidValue;
+            None
+        };
         Ok(f.push(
             value,
             Operation::If {
                 condition: condition.id,
-                no: Box::new(no.arm(value, None)),
+                no: Box::new(no.arm(value, fallback)),
                 yes: Box::new(yes.arm(value, Some(got.id))),
             },
             v.trace,

@@ -124,8 +124,18 @@ impl Snapshot {
                 .names
                 .get(&ScopeName::Field(key.relation.0))
                 .ok_or("missing row names")?;
-            let row =
-                views::pack_reference(&evaluator, &self.display, key, labels).map_err(debug)?;
+            let selected = names
+                .keys()
+                .map(|name| {
+                    let &id = ids.get(name).ok_or("missing row column")?;
+                    Ok(FieldUse {
+                        relation: key.relation,
+                        field: FieldId(id),
+                    })
+                })
+                .collect::<Result<PlanKeys<_>>>()?;
+            let row = views::pack_reference(&evaluator, &self.display, key, labels, &selected)
+                .map_err(debug)?;
             let mut values = PlanTable::new();
             for (&id, field) in &row.fields {
                 let ty = &relation.fields[&FieldId(id)].ty;
@@ -781,9 +791,12 @@ impl Runner<'_> {
             s => s,
         };
         let q = &plan.queries[&plan.views[&view].query];
+        // Maps and windows deliver one row per element. A scalar projection
+        // can instead carry the entire array in a single column.
+        let operator = &q.nodes[q.output.node.0 as usize].operator;
         let (item, many) = match shape {
             Shape::Array(item)
-                if !matches!(q.identity, ElementIdentity::Untraced) || output.rows.len() != 1 =>
+                if matches!(operator, Operator::Map { .. } | Operator::Window { .. }) =>
             {
                 (item.as_ref(), true)
             }
@@ -798,10 +811,7 @@ impl Runner<'_> {
                 || column.name != out.name
                 || !matches!(plan.types[ty.0 as usize], TypeDef::Record { .. })
                 || plan.relations.values().any(|r| r.row_type == out.row_type)
-                || matches!(
-                    q.nodes[q.output.node.0 as usize].operator,
-                    Operator::Window { .. }
-                ));
+                || matches!(operator, Operator::Window { .. }));
         let ids = out
             .fields
             .values()
@@ -1666,10 +1676,27 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
     blob(&mut rest)
 }
 
-#[test]
-fn local_and_inline_rows_commit_the_same_values_and_field_labels() {
+#[cfg(test)]
+fn compile_scenario(pattern: &str, test: &str) -> TestPlan {
     use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
 
+    compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.tsx".into(), pattern.into()),
+            ("main.test.ts".into(), test.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap()
+}
+
+#[test]
+fn local_and_inline_rows_commit_the_same_values_and_field_labels() {
     let pattern = r#"import {Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole} from "@commonfabric/pattern-language";
 type State = {
   recipient: Principal;
@@ -1699,19 +1726,7 @@ export const add = test("append", t => {
     ben.sees(app.items, []),
   ];
 });"#;
-    let plan = compile_test_bundle(&CompileRequest {
-        entry: "main.test.ts".into(),
-        modules: [
-            ("main.tsx".into(), pattern.into()),
-            ("main.test.ts".into(), test.into()),
-        ]
-        .into(),
-        lock: None,
-        lock_mode: LockMode::Init,
-        edits: Default::default(),
-        limits: Default::default(),
-    })
-    .unwrap();
+    let plan = compile_scenario(pattern, test);
     let test = &plan.tests[0];
     let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
     let (denied, allowed) = test.steps.split_last().unwrap();
@@ -1743,6 +1758,58 @@ export const add = test("append", t => {
         !runner
             .labels
             .resolve(&title.label)
+            .unwrap()
+            .confidentiality()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_default_selected_by_confidential_absence_keeps_the_source_label() {
+    let plan = compile_scenario(
+        r#"import { Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+type Readers = readonly [UserRole<"recipient">];
+type State = {
+  recipient: Principal;
+  secret?: Confidential<number, Readers>;
+  items: MaxConfidentiality<Default<{ priority: Default<number, 1> }[], []>, Readers>;
+};
+const add = handler<void, State>((_, s) => {
+  const next = { priority: s.secret };
+  s.items.push(next);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("private priority", t => {
+  const ada = t.owner("Ada");
+  const app = List({ recipient: ada });
+  return [
+    ada.sends(app.add, undefined),
+    ada.sees(app.items, [{ priority: 1 }]),
+  ];
+});"#,
+    );
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    for step in &test.steps {
+        runner.step(&step.action).unwrap();
+    }
+    let snap = runner.snapshot(0, 0).unwrap();
+    let source = runner.instances[0].source;
+    let priority = snap
+        .world
+        .rows
+        .iter()
+        .find_map(|(key, row)| {
+            let columns = &source.names[&ScopeName::Field(key.relation.0)];
+            row.fields.get(&FieldId(*columns.get("priority")?))
+        })
+        .unwrap();
+    assert!(
+        !runner
+            .labels
+            .resolve(&priority.label)
             .unwrap()
             .confidentiality()
             .is_empty()

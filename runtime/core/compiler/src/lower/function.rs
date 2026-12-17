@@ -2708,19 +2708,18 @@ impl<'a> Lower<'a, '_> {
         relation: RelationId,
         name: &str,
         span: Span,
-    ) -> Result<(u32, TypeId)> {
+    ) -> Result<(u32, TypeId, Option<ConstantId>)> {
         let field = *self.lock.fields[&relation.0]
             .active
             .get(name)
             .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
-        let ty = self.plan.relations[&relation].fields[&FieldId(field)]
-            .ty
-            .clone();
-        Ok((field, self.read_type(&ty)))
+        let column = &self.plan.relations[&relation].fields[&FieldId(field)];
+        let default = column.default;
+        Ok((field, self.read_type(&column.ty.clone()), default))
     }
 
     /// Evaluates the argument once and translates local record slots to
-    /// durable field IDs. The caller supplies defaults and checks the write.
+    /// durable field IDs. The caller fills omitted columns and checks the write.
     fn creation_fields(
         &mut self,
         f: &mut Frame,
@@ -2739,8 +2738,18 @@ impl<'a> Lower<'a, '_> {
                     .static_name()
                     .filter(|_| !p.computed)
                     .ok_or_else(|| self.plan_error(&f.file, p.span, "use named fields"))?;
-                let (field, ty) = self.row_field(f, relation, &key, p.span)?;
-                let value = self.expected(f, &p.value, ty)?;
+                let (field, ty, default) = self.row_field(f, relation, &key, p.span)?;
+                let value = if default.is_some()
+                    && matches!(
+                        self.graph.checked(&f.file, p.value.span())?,
+                        Ty::Optional(_) | Ty::Undefined
+                    ) {
+                    let optional = self.optional(ty);
+                    let value = self.expected(f, &p.value, optional)?;
+                    self.present_or(f, value, default)?
+                } else {
+                    self.expected(f, &p.value, ty)?
+                };
                 trace.extend(value.trace);
                 fields.push(RecordEntry {
                     field,
@@ -2776,7 +2785,7 @@ impl<'a> Lower<'a, '_> {
             _ => None,
         };
         for (index, key) in names.iter().enumerate() {
-            let (field, ty) = self.row_field(f, relation, key, span)?;
+            let (field, ty, default) = self.row_field(f, relation, key, span)?;
             let value = match (&record, &entries) {
                 (_, Some(entries)) => {
                     let Some(&id) = entries.get(&(index as u32)) else {
@@ -2792,7 +2801,13 @@ impl<'a> Lower<'a, '_> {
                 (Some(record), None) => self.member(f, record.clone(), key, span)?,
                 (None, None) => self.event_field(f, key, span)?,
             };
-            let value = self.cast_value(f, value, ty, span)?;
+            let value = if default.is_some()
+                && matches!(self.plan.types[value.ty.0 as usize], TypeDef::Optional { value } if value == ty)
+            {
+                self.present_or(f, value, default)?
+            } else {
+                self.cast_value(f, value, ty, span)?
+            };
             trace.extend(value.trace);
             fields.push(RecordEntry {
                 field,

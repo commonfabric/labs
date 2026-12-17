@@ -1771,3 +1771,159 @@ export const access = test("field access", t => {
     assert_eq!(failure["detail"], "Refused");
     assert_eq!(failure["step"], "ben.sees(app.items, [])");
 }
+
+#[test]
+fn direct_exports_protect_optional_field_presence() {
+    for row in [r#"{ title: "A" }"#, r#"{ title: "A", note: "private" }"#] {
+        let dir = scenario(
+            r#"import { Confidential, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+type State = {
+  recipient: Principal;
+  items: { title: string; note?: Confidential<string, readonly [UserRole<"recipient">]> }[];
+};
+export default pattern((s: PatternState<State>) => ({ items: s.items, count: s.items.length }));"#,
+            &r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const access = test("optional field access", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = List({ recipient: ada, items: [ROW] });
+  return [
+    ada.sees(app.items, [ROW]),
+    ben.sees(app.count, 1),
+    ben.sees(app.items, []),
+  ];
+});"#
+                .replace("ROW", row),
+        );
+        let report: Value =
+            serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+        let failure = &report["tests"][0]["failure"];
+        assert_eq!(failure["detail"], "Refused", "{report}");
+        assert_eq!(failure["step"], "ben.sees(app.items, [])");
+    }
+}
+
+#[test]
+fn direct_exports_follow_user_and_session_partitions() {
+    let dir = scenario(
+        r#"import { Default, handler, pattern, PatternState, PerSession, PerUser } from "@commonfabric/pattern-language";
+type Items = Default<{ title: string }[], []>;
+type State = { saved: PerUser<Items>; drafts: PerSession<Items> };
+const add = handler<{ title: string }, State>(({ title }, s) => {
+  s.saved.push({ title });
+  s.drafts.push({ title });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), saved: s.saved, drafts: s.drafts,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const partitions = test("private lists", t => {
+  const ada = t.owner("Ada");
+  const second = ada.session("second");
+  const ben = t.writer("Ben");
+  const app = List({});
+  return [
+    ada.sends(app.add, { title: "A" }),
+    ada.sees(app.saved, [{ title: "A" }]),
+    ada.sees(app.drafts, [{ title: "A" }]),
+    second.sees(app.saved, [{ title: "A" }]),
+    second.sees(app.drafts, []),
+    ben.sees(app.saved, []),
+    ben.sees(app.drafts, []),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn guarded_windows_always_export_arrays() {
+    let dir = scenario(
+        r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string; rank: number }[]; shown: number; enabled: boolean };
+export default pattern((s: PatternState<State>) => {
+  const cards = s.items.map(i => ({ title: i.title, rank: i.rank }));
+  const best = s.enabled ? cards.toSorted((a, b) => b.rank - a.rank).slice(0, s.shown) : [];
+  return { best };
+});"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const windows = test("guarded windows", t => {
+  const ada = t.owner("Ada");
+  const empty = List({ items: [{ title: "A", rank: 1 }, { title: "B", rank: 2 }], shown: 2, enabled: false });
+  const one = List({ items: [{ title: "A", rank: 1 }, { title: "B", rank: 2 }], shown: 1, enabled: true });
+  const both = List({ items: [{ title: "A", rank: 1 }, { title: "B", rank: 2 }], shown: 2, enabled: true });
+  return [
+    ada.sees(empty.best, []),
+    ada.sees(one.best, [{ title: "B", rank: 2 }]),
+    ada.sees(both.best, [{ title: "B", rank: 2 }, { title: "A", rank: 1 }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn record_push_defaults_only_absent_event_fields() {
+    let dir = scenario(
+        r#"import { Default, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: Default<{ title: string; priority: Default<number, 1> }[], []> };
+type Draft = { title: string; priority?: number };
+const add = handler<Draft, State>((event, s) => { s.items.push(event); });
+const inline = handler<Draft, State>(({ title, priority }, s) => {
+  s.items.push({ title, priority });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), inline: inline(s), items: s.items,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const priorities = test("optional priority", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [
+    ada.sends(app.add, { title: "A" }),
+    ada.sends(app.add, { title: "B", priority: 0 }),
+    ada.sends(app.inline, { title: "C" }),
+    ada.sees(app.items, [
+      { title: "A", priority: 1 }, { title: "B", priority: 0 }, { title: "C", priority: 1 },
+    ]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn record_push_checks_restricted_fields_only_when_initialized() {
+    let dir = scenario(
+        r#"import { Default, handler, pattern, PatternState, WriteAuthorizedBy } from "@commonfabric/pattern-language";
+type Draft = { title: string; note?: string };
+type State = { items: Default<{ title: string; note?: WriteAuthorizedBy<string, typeof approve> }[], []> };
+function make(title: string): Draft { return { title }; }
+const approve = handler<Draft, State>((event, s) => { s.items.push(event); });
+const inline = handler<Draft, State>(({ title }, s) => { s.items.push({ title }); });
+const helper = handler<Draft, State>(({ title }, s) => { s.items.push(make(title)); });
+const copy = handler<Draft, State>((event, s) => { s.items.push(event); });
+export default pattern((s: PatternState<State>) => ({
+  approve: approve(s), inline: inline(s), helper: helper(s), copy: copy(s), items: s.items,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const writes = test("optional write policy", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [
+    ada.sends(app.inline, { title: "A" }),
+    ada.sends(app.helper, { title: "B" }),
+    ada.sends(app.copy, { title: "C" }),
+    ada.sends(app.copy, { title: "D", note: "signed" }).refused("policy"),
+    ada.sends(app.approve, { title: "D", note: "signed" }),
+    ada.sees(app.items, [{ title: "A" }, { title: "B" }, { title: "C" }, { title: "D", note: "signed" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
