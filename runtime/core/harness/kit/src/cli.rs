@@ -35,6 +35,8 @@ usage:
   harness-kit wrap-runsc RECORD COMMAND [ARGUMENT...]
       Runs COMMAND and appends to RECORD one line with the times it started
       and exited.
+  harness-kit floors [--samples N] [--quick]
+      Measures the harness against the kit controls.
   harness-kit coverage
       Checks that each clause and requirement has a scenario, a stated other
       check, or an entry in the owed list.

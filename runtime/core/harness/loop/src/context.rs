@@ -100,7 +100,7 @@ impl Context {
 
     /// Moves into the context the queued parts of the events before the
     /// position `through`.
-    fn release(&mut self, through: u64) {
+    pub(crate) fn release(&mut self, through: u64) {
         let held = self
             .queued
             .iter()

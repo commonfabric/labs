@@ -549,23 +549,28 @@ impl Run {
             live,
             flight,
         };
-        // The context already holds the current turn. On recovery a
-        // replacement can leave gaps in that turn. Only the run state
-        // needs the missing events (open calls, usage and evidence).
+        // A replacement retains prompts but omits the responses that
+        // consumed them. Release those prompts in log order before the
+        // replacement builds its prompt prefix.
         let mut next = stored.run_from;
         for event in store.context_events(&run.live.id).map_err(failure::store)? {
+            if event.position > next {
+                for missing in store
+                    .events(&run.live.id, next, event.position - next)
+                    .map_err(failure::store)?
+                {
+                    run.fold(&missing).map_err(failure::corrupt)?;
+                    if let EventBody::ModelMessage(message) = &missing.body
+                        && let Some(through) = message.raw.as_ref().and_then(|raw| raw.through)
+                    {
+                        run.context.release(through);
+                    }
+                }
+            }
             run.context
                 .apply(&event, &|content| run.files.value(content))
                 .map_err(failure::corrupt)?;
             if event.position >= next {
-                if event.position > next {
-                    for missing in store
-                        .events(&run.live.id, next, event.position - next)
-                        .map_err(failure::store)?
-                    {
-                        run.fold(&missing).map_err(failure::corrupt)?;
-                    }
-                }
                 run.fold(&event).map_err(failure::corrupt)?;
                 next = event.position + 1;
             }

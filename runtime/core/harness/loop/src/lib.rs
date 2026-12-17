@@ -16,18 +16,16 @@
 #[cfg(all(feature = "faults", not(debug_assertions)))]
 compile_error!("The feature `faults` is for tests, and no release has it.");
 
-/// Boundaries used by the measurement process to count resident
-/// contexts and time the encoding of a request at its gateway.
+/// Context lifetimes for the idle-session test.
 #[derive(Clone, Copy, Debug)]
 pub enum Work {
     Load,
     Drop,
-    Encode,
 }
 
 pub static OBSERVER: std::sync::OnceLock<fn(Work)> = std::sync::OnceLock::new();
 
-pub fn observe(work: Work) {
+pub(crate) fn observe(work: Work) {
     if let Some(observer) = OBSERVER.get() {
         observer(work);
     }

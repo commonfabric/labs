@@ -4,145 +4,18 @@
 use std::fs;
 
 use harness_records::{
-    Attribution, CancelRequested, ContextReplaced, ContextReplacement, CredentialBinding,
-    Disposition, EnforcementMode, EventBody, EventKind, HandleEntry, HandleSource, IdempotencyKey,
-    InputSummary, Label, Limits, ModelChoice, ModelMessage, ModelSnapshot, NetworkPosture, Profile,
-    Referent, ReplacementMethod, RunEnded, RunOutcome, RunUsage, SessionOpened, ShownOutcome,
-    ShownView, TerminalReport, ToolCallOutcome, ToolCallRecord, TurnStarted, UsageTotal,
+    CancelRequested, ContextReplaced, EnforcementMode, EventBody, EventKind, HandleEntry,
+    HandleSource, Referent, ReplacementMethod, RunEnded, RunOutcome, RunUsage, TerminalReport,
+    TurnStarted, UsageTotal,
     usage::{CostGap, CostTotal, EstimateTotal},
 };
-use serde_json::Map;
 
 use super::*;
 
-fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
-    Snapshot {
-        schema: Stamp::current(),
-        session: id.into(),
-        opened: Timestamp(1),
-        idempotency_key: key.map(IdempotencyKey::from),
-        profile_name: None,
-        profile: Profile {
-            instructions: None,
-            model: ModelChoice {
-                gateway: "gateway".into(),
-                model: "model".into(),
-                controls: Map::new(),
-                native_tools: Vec::new(),
-            },
-            limits: Limits {
-                model_requests: 10,
-                tool_calls: 10,
-                elapsed_ms: 1000,
-                output_bytes: 1000,
-                model_attempts: std::num::NonZeroU32::MIN,
-                context_tokens: None,
-                cost: None,
-            },
-            ceiling: Label::default(),
-            enforcement: EnforcementMode::EnforceExplicit,
-            context_replacement: ContextReplacement::Never {},
-            providers: Vec::new(),
-            loop_tools: Vec::new(),
-            child_profiles: Vec::new(),
-            mounts: Vec::new(),
-            working_directory: "/".into(),
-            network: NetworkPosture::None {},
-            skills: Vec::new(),
-            owes: Vec::new(),
-            owed_reminders: None,
-            attachments: None,
-            idle_ms: None,
-            pending_ms: None,
-        },
-        model: ModelSnapshot {
-            gateway: "gateway".into(),
-            adapter: "adapter".into(),
-            format: harness_records::WireFormat::Responses,
-            model: "model".into(),
-            context_tokens: None,
-            native_tools: Vec::new(),
-            controls: Map::new(),
-            compacts: false,
-        },
-        credential: CredentialBinding {
-            owner: "owner".into(),
-            source: "source".into(),
-            account: None,
-        },
-        workspace: "/workspace".into(),
-        providers: Vec::new(),
-        tools: Vec::new(),
-        reduced_assurance: Vec::new(),
-        attribution: Attribution::default(),
-        parent: None,
-        caller: None,
-        child_profiles: std::collections::BTreeMap::new(),
-    }
-}
-
-fn new_event(body: EventBody) -> NewEvent {
-    NewEvent {
-        time: Timestamp(2),
-        turn: None,
-        run: None,
-        body,
-        labels: None,
-    }
-}
-
-fn new_session(id: &str, key: Option<&str>) -> NewSession {
-    NewSession {
-        snapshot: snapshot(id, key),
-        opened: new_event(EventBody::SessionOpened(SessionOpened { profile: None })),
-        salt: None,
-    }
-}
-
-/// A model's message whose text is `bytes` long.
-fn message(bytes: usize) -> NewEvent {
-    new_event(EventBody::ModelMessage(ModelMessage {
-        response: "response".into(),
-        attempt: "attempt".into(),
-        text: Some("m".repeat(bytes)),
-        calls: Vec::new(),
-        raw: None,
-    }))
-}
-
-/// A tool call's outcome whose view is `bytes` long.
-fn outcome(bytes: usize) -> NewEvent {
-    new_event(EventBody::ToolCallOutcome(Box::new(ToolCallOutcome {
-        record: ToolCallRecord {
-            call: "call".into(),
-            response: "response".into(),
-            ordinal: 0,
-            tool: "tool".into(),
-            provider: None,
-            effect: None,
-            input: InputSummary {
-                text: "{}".into(),
-                bytes: 2,
-                bound: 256,
-            },
-            outcome: ShownOutcome {
-                disposition: Disposition::Ok,
-                view: Some(ShownView {
-                    text: "o".repeat(bytes),
-                    fields: None,
-                    attachments: Vec::new(),
-                    cut: None,
-                }),
-            },
-            started: Timestamp(2),
-            ended: Timestamp(3),
-            decisions: Vec::new(),
-            delegate: None,
-            receipts: Vec::new(),
-        },
-        raw: None,
-    })))
-}
+use crate as store;
+#[path = "../tests/support/events.rs"]
+mod events;
+use events::*;
 
 fn turn_started(turn: &str, run: &str) -> NewEvent {
     new_event(EventBody::TurnStarted(TurnStarted {
@@ -185,17 +58,6 @@ fn run_ended(session: &str, turn: &str, run: &str) -> NewEvent {
     })))
 }
 
-/// A directory of this user alone, as a work root is (AGENT-37).
-fn work_root() -> tempfile::TempDir {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    builder.tempdir().unwrap()
-}
-
 fn open(root: &Path) -> Store {
     Store::open(
         root,
@@ -205,12 +67,6 @@ fn open(root: &Path) -> Store {
         },
     )
     .unwrap()
-}
-
-async fn opened(store: &Store, id: &str) -> SessionId {
-    let created = store.create(new_session(id, None)).await.unwrap();
-    assert!(matches!(created, Created::New(_)));
-    id.into()
 }
 
 #[tokio::test]
@@ -1187,31 +1043,4 @@ async fn t_htest_4_waiting_sessions_share_a_durable_commit() {
         assert_eq!(reopened.events(id, 1, 1).unwrap().len(), 1);
     }
     println!("{commits} commit for {} waiting sessions", sessions.len());
-}
-
-#[tokio::test]
-async fn t_htest_3_one_hundred_steps_fit_the_write_budget() {
-    let root = work_root();
-    let store = Store::open(
-        root.path(),
-        StoreOptions {
-            checkpoint_pages: u32::MAX,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let session = opened(&store, "growth").await;
-    let growth = log_growth(&store, &session, 100).await;
-    let written = growth.iter().sum::<u64>();
-    let events = store.events(&session, 1, 201).unwrap();
-    assert_eq!(events.len(), 200);
-    let bytes = events
-        .iter()
-        .map(|event| serde_json::to_vec(event).unwrap().len() as u64)
-        .sum::<u64>();
-    assert!(
-        written <= 4 * bytes,
-        "{written} WAL bytes for {bytes} event bytes"
-    );
-    println!("{written} WAL bytes for {bytes} event bytes");
 }

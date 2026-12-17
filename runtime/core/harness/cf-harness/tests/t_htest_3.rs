@@ -1,7 +1,10 @@
 //! Structural work of a real turn, observed at the store and model boundaries.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
+#[allow(unsafe_code)]
+#[path = "../../store/tests/support/sqlite.rs"]
+mod sqlite;
 mod support;
 
 use harness_binary::{
@@ -11,28 +14,20 @@ use harness_binary::{
 };
 use harness_kit::binary::Connection;
 use harness_loop::Work;
-use harness_store::StoreWork;
+use harness_records::SessionId;
 use serde_json::json;
 use std::{
     os::unix::net::UnixStream,
-    sync::{Mutex, OnceLock, mpsc},
+    sync::{
+        OnceLock,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
 };
 use support::*;
 
-#[derive(Default)]
-struct Counts {
-    rows: usize,
-    syncs: usize,
-    encodings: usize,
-    contexts: usize,
-}
-
-static COUNTS: OnceLock<Mutex<Counts>> = OnceLock::new();
+static CONTEXTS: AtomicUsize = AtomicUsize::new(0);
 static DROPPED: OnceLock<mpsc::Sender<()>> = OnceLock::new();
-
-fn counts() -> std::sync::MutexGuard<'static, Counts> {
-    COUNTS.get_or_init(Default::default).lock().unwrap()
-}
 
 #[test]
 fn t_htest_3_a_read_step_and_an_idle_session() {
@@ -41,32 +36,68 @@ fn t_htest_3_a_read_step_and_an_idle_session() {
     let mut tool = bakery();
     tool.calls[0].outcome.view.as_mut().unwrap().text =
         vec![harness_records::Span::Text("b".repeat(10240))];
-    let world = World::with_endpoint(vec![held(response), held(says("Done."))], tool, 0);
+    let world = World::with_endpoint(
+        (0..10)
+            .flat_map(|_| [held(response.clone()), held(says("Done."))])
+            .collect(),
+        tool,
+        0,
+    );
     world.configure(
         &json!({"gateways":{"kit":{"credential":{"kind":"none","owner":null,"variable":null}}}}),
     );
-    let home = Home::open(Some(world.place.home().into())).unwrap();
-    let config = home.configuration().unwrap();
     let (tx, rx) = mpsc::channel();
     DROPPED.set(tx).unwrap();
     harness_loop::OBSERVER
         .set(|work| match work {
-            Work::Load => counts().contexts += 1,
+            Work::Load => {
+                CONTEXTS.fetch_add(1, Ordering::SeqCst);
+            }
             Work::Drop => {
-                counts().contexts -= 1;
+                CONTEXTS.fetch_sub(1, Ordering::SeqCst);
                 DROPPED.get().unwrap().send(()).unwrap();
             }
-            Work::Encode => counts().encodings += 1,
         })
         .unwrap();
-    harness_store::OBSERVER
-        .set(|work| match work {
-            StoreWork::Read(n) => counts().rows += n,
-            StoreWork::Sync => counts().syncs += 1,
-            StoreWork::Durable(_) => {}
-        })
-        .unwrap();
+    sqlite::install(None);
+    let session = serve(&world, |client| {
+        let session = client.open(None).unwrap().session;
+        measure(&world, client, &session, 0, 0, &rx);
+        session
+    });
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let mut total = 1;
+    let mut work = Vec::new();
+    for (batch, size) in [10, 1000, 10000].into_iter().enumerate() {
+        let populated = runtime.block_on(seed(&world, &session, total, size));
+        total = size;
+        serve(&world, |client| {
+            let keys: Vec<_> = populated.iter().map(|(id, _)| id.as_str()).collect();
+            client.connect(None, &keys).unwrap();
+            for (index, (id, last)) in populated.into_iter().enumerate() {
+                work.push(measure(
+                    &world,
+                    client,
+                    &id,
+                    1 + batch * 3 + index,
+                    last,
+                    &rx,
+                ));
+            }
+        });
+    }
+    // An index range scan can return one row and still walk the log.
+    // Allow the variation of landing at the end of the index.
+    let least = *work.iter().min().unwrap();
+    assert!(
+        least > 0 && work.iter().all(|&steps| steps <= least + least / 10),
+        "{work:?}"
+    );
+}
 
+fn serve<T>(world: &World, test: impl FnOnce(&mut Client) -> T) -> T {
+    let home = Home::open(Some(world.place.home().into())).unwrap();
+    let config = home.configuration().unwrap();
     let (caller, server) = UnixStream::pair().unwrap();
     server.set_nonblocking(true).unwrap();
     let server_thread = std::thread::spawn(move || {
@@ -92,51 +123,88 @@ fn t_htest_3_a_read_step_and_an_idle_session() {
     let mut client = Client {
         connection: Connection::new(caller.try_clone().unwrap(), caller.try_clone().unwrap()),
     };
-    let session = client.open(None).unwrap().session;
-    counts().rows = 0;
-    client.say(&session, &"p".repeat(256 * 1024)).unwrap();
-    assert!(world.gateway.wait_for_step(0, LIMIT));
-    assert_eq!(counts().contexts, 1);
-    let read = counts().rows;
-    assert_eq!(read, client.get(&session).unwrap().next_position as usize);
-    counts().syncs = 0;
-    world.gateway.release(0);
-    assert!(world.gateway.wait_for_step(1, LIMIT));
-    assert_eq!(counts().syncs, 2);
-    assert_eq!(counts().encodings, world.gateway.recorded().len());
-    assert_eq!(world.endpoint.as_ref().unwrap().calls().len(), 1);
-    world.gateway.release(1);
-    rx.recv_timeout(LIMIT).unwrap();
-    assert_eq!(counts().contexts, 0);
-    let end = client.get(&session).unwrap().next_position;
-    counts().rows = 0;
-    let follow = client.follow(&session, end - 1);
-    let events = client.events(&follow, |events| !events.is_empty());
-    assert_eq!(events[0]["kind"], "run-completed");
-    assert_eq!(counts().rows, 1);
+    let result = test(&mut client);
     caller.shutdown(std::net::Shutdown::Write).unwrap();
     client.connection.end();
     drop(client);
     server_thread.join().unwrap();
 
-    tokio::runtime::Runtime::new()
-        .unwrap()
-        .block_on(check_growth(&world, &session));
+    result
 }
 
-/// Keep the same 256 KiB turn prompt across replacements. Copy the step
-/// from the running harness and vary history and session count independently.
-async fn check_growth(world: &World, session: &harness_records::SessionId) {
+fn measure(
+    world: &World,
+    client: &mut Client,
+    session: &SessionId,
+    index: usize,
+    replacement: u64,
+    rx: &mpsc::Receiver<()>,
+) -> usize {
+    let first = index * 2;
+    let prompt = "p".repeat(256 * 1024);
+    sqlite::take();
+    client
+        .say(session, if index == 0 { &prompt } else { "continue" })
+        .unwrap();
+    assert!(world.gateway.wait_for_step(first, LIMIT));
+    assert_eq!(CONTEXTS.load(Ordering::SeqCst), 1);
+    let read = sqlite::take();
+    let next = client.get(session).unwrap().next_position;
+    // Cold sessions additionally read the opening kind for integrity and
+    // the last event's conversation label. One prompt precedes the summary.
+    let expected = if index == 0 {
+        next
+    } else {
+        2 + 1 + next - replacement
+    };
+    assert_eq!(read.rows as u64, expected, "{session}");
+    assert_eq!(read.scans, 0);
+    assert!(read.syncs > 0);
+    let request = &world.gateway.recorded()[first];
+    let view = request.view(world.gateway.names()).unwrap();
+    assert!(view.texts().contains(&prompt.as_str()));
+    if index != 0 {
+        assert!(view.texts().iter().any(|text| {
+            serde_json::from_str::<serde_json::Value>(text).is_ok_and(|v| v["summary"] == "summary")
+        }));
+    }
+    sqlite::take();
+    world.gateway.release(first);
+    assert!(world.gateway.wait_for_step(first + 1, LIMIT));
+    let step = sqlite::take();
+    assert_eq!(step.syncs, 2);
+    assert!(step.written() > 0);
+    let requests = world.gateway.recorded();
+    assert_eq!(requests.len(), first + 2);
+    for request in &requests[first..] {
+        assert_eq!(request.wire_bodies().unwrap(), 1);
+    }
+    assert_eq!(world.endpoint.as_ref().unwrap().calls().len(), index + 1);
+    world.gateway.release(first + 1);
+    rx.recv_timeout(LIMIT).unwrap();
+    assert_eq!(CONTEXTS.load(Ordering::SeqCst), 0);
+    let end = client.get(session).unwrap().next_position;
+    sqlite::take();
+    let follow = client.follow(session, end - 1);
+    let events = client.events(&follow, |events| !events.is_empty());
+    assert_eq!(events[0]["kind"], "run-completed");
+    let follow = sqlite::take();
+    assert_eq!((follow.rows, follow.scans), (1, 0));
+    read.instructions_since_sync
+}
+
+/// Seed fresh histories at each size so the measured turns all start with
+/// the same retained prompt, replacement and terminal event.
+async fn seed(
+    world: &World,
+    session: &SessionId,
+    total: usize,
+    size: usize,
+) -> Vec<(SessionId, u64)> {
+    use futures_util::{StreamExt, stream};
     use harness_records::{ContextReplaced, EventBody, EventKind, ReplacementMethod};
     use harness_store::{NewEvent, NewSession, Store, StoreOptions};
-    let store = Store::open(
-        world.store().parent().unwrap(),
-        StoreOptions {
-            sync: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
+    let store = Store::open(world.store().parent().unwrap(), StoreOptions::default()).unwrap();
     let snapshot = store.session(session).unwrap().unwrap().snapshot;
     let events = store.events(session, 0, 100).unwrap();
     let copy = |kind| {
@@ -150,52 +218,43 @@ async fn check_growth(world: &World, session: &harness_records::SessionId) {
         }
     };
     let mut populated = Vec::new();
-    let mut total = 1;
-    for size in [10, 1000, 10000] {
-        while total < size {
+    stream::iter(total..size)
+        .for_each_concurrent(128, |number| {
             let mut snapshot = snapshot.clone();
-            snapshot.session = format!("growth-{total}").into();
-            let id = snapshot.session.clone();
-            store
-                .create(NewSession {
-                    snapshot,
-                    opened: copy(EventKind::SessionOpened),
-                    salt: None,
-                })
-                .await
-                .unwrap();
-            total += 1;
-            if let Some(steps) = [10, 200, 2000].get(populated.len()) {
-                let mut history = vec![copy(EventKind::TurnStarted)];
-                for _ in 0..*steps {
-                    history.push(copy(EventKind::ModelMessage));
-                    history.push(copy(EventKind::ToolCallOutcome));
-                }
-                history.push(NewEvent {
-                    body: EventBody::ContextReplaced(ContextReplaced {
-                        method: ReplacementMethod::Summary,
-                        summary: Some("summary".into()),
-                        raw: None,
-                    }),
-                    ..copy(EventKind::ModelMessage)
-                });
-                let last = history.len() as u64;
-                store.record(&id, history).unwrap();
-                store.sync().await.unwrap();
-                populated.push((id, last));
+            snapshot.session = format!("growth-{number}").into();
+            snapshot.idempotency_key = Some(snapshot.session.as_str().into());
+            let new = NewSession {
+                snapshot,
+                opened: copy(EventKind::SessionOpened),
+                salt: None,
+            };
+            let store = &store;
+            async move {
+                store.create(new).await.unwrap();
             }
+        })
+        .await;
+    for (index, steps) in [10, 200, 2000].into_iter().enumerate() {
+        let id: SessionId = format!("growth-{}", total + index).into();
+        let mut history = vec![copy(EventKind::TurnStarted)];
+        for _ in 0..steps {
+            history.push(copy(EventKind::ModelMessage));
+            history.push(copy(EventKind::ToolCallOutcome));
         }
-        for (id, last) in &populated {
-            counts().rows = 0;
-            let restored = store.context_events(id).unwrap();
-            assert_eq!(
-                restored.iter().map(|e| e.position).collect::<Vec<_>>(),
-                [1, *last]
-            );
-            assert_eq!(counts().rows, 2, "{id} with {size} sessions");
-            counts().rows = 0;
-            assert_eq!(store.events(id, *last, 100).unwrap().len(), 1);
-            assert_eq!(counts().rows, 1, "{id} with {size} sessions");
-        }
+        history.push(NewEvent {
+            body: EventBody::ContextReplaced(ContextReplaced {
+                method: ReplacementMethod::Summary,
+                summary: Some("summary".into()),
+                raw: None,
+            }),
+            ..copy(EventKind::ModelMessage)
+        });
+        let last = history.len() as u64;
+        history.push(copy(EventKind::RunCompleted));
+        store.record(&id, history).unwrap();
+        store.sync().await.unwrap();
+        populated.push((id, last));
     }
+    assert_eq!(store.sessions().unwrap().len(), size);
+    populated
 }

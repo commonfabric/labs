@@ -851,10 +851,7 @@ impl ModelGateway {
                 Outgoing {
                     path,
                     headers: &headers,
-                    body: {
-                        harness_loop::observe(harness_loop::Work::Encode);
-                        body.to_string().into_bytes()
-                    },
+                    body: serde_json::to_vec(&body).expect("a JSON value serializes"),
                     reading,
                 },
                 parts,

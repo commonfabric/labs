@@ -11,7 +11,7 @@ use std::{
     env, fs,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    os::unix::net::UnixStream,
+    os::unix::net::{UnixListener, UnixStream},
     path::PathBuf,
     process::Command,
     time::{Duration, Instant},
@@ -130,7 +130,7 @@ fn floors(r: &mut Report, n: usize) {
         times(n, || {
             assert!(
                 Command::new(env::current_exe().unwrap())
-                    .arg("--exit")
+                    .args(["floors", "--exit"])
                     .status()
                     .unwrap()
                     .success()
@@ -278,26 +278,16 @@ fn endpoint(script: Vec<Value>) -> World {
     world
 }
 
-fn measured(world: &World, sync: bool, trace: bool) -> Serving {
-    let mut cmd = harness_kit::binary::command(
-        &meter(),
-        &world.place,
-        if sync { "durable" } else { "no-sync" },
-    );
-    // The measurement host receives the same home and environment as serve.
-    cmd.arg(if trace { "trace" } else { "quiet" });
-    if trace {
-        cmd.stderr(fs::File::create(world.place.home().join("trace")).unwrap());
-    }
-    world.serve_command(cmd)
-}
-
 fn steps(r: &mut Report, n: usize, sync: bool) {
     let world = endpoint((0..n).flat_map(|i| [read_step(i), says("Done.")]).collect());
     let mut serving = if sync {
         world.serve()
     } else {
-        measured(&world, false, false)
+        world.serve_command(harness_kit::binary::command(
+            &meter(),
+            &world.place,
+            "no-sync",
+        ))
     };
     let prompt = "p".repeat(256 * 1024);
     for _ in 0..n {
@@ -334,7 +324,7 @@ fn steps(r: &mut Report, n: usize, sync: bool) {
 }
 
 pub fn run() {
-    let mut args = env::args().skip(1);
+    let mut args = env::args().skip(2);
     let mut n = None;
     let mut quick = false;
     while let Some(arg) = args.next() {
@@ -342,7 +332,7 @@ pub fn run() {
             "--exit" => return,
             "--quick" => quick = true,
             "--samples" => n = Some(args.next().unwrap().parse::<usize>().unwrap()),
-            _ => panic!("Usage: harness_floors [--samples N] [--quick]"),
+            _ => panic!("Usage: harness-kit floors [--samples N] [--quick]"),
         }
     }
     let n = n.unwrap_or(if quick { 5 } else { 300 });
@@ -364,20 +354,63 @@ pub fn run() {
     r.print(quick);
 }
 
-fn trace(world: &World) -> Vec<(Duration, String)> {
-    fs::read_to_string(world.place.home().join("trace"))
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let (ns, event) = line.split_once(' ').unwrap();
-            (clock::at_time_of_day(ns.parse().unwrap()), event.into())
-        })
-        .collect()
+struct Trace {
+    syncs: Vec<Duration>,
+    rows: usize,
+    scans: usize,
+}
+
+impl Trace {
+    // The process sends one byte per successful VFS sync. Timestamp
+    // its release on the same clock as the gateway and follower.
+    fn start(world: &World) -> (Serving, std::thread::JoinHandle<Self>) {
+        let root = TempDir::new("sync").unwrap();
+        let path = root.path().join("control");
+        let listener = UnixListener::bind(&path).unwrap();
+        let mut cmd = harness_kit::binary::command(&meter(), &world.place, "durable");
+        cmd.arg(path);
+        let serving = world.serve_command(cmd);
+        let control = std::thread::spawn(move || {
+            let _root = root;
+            let (mut channel, _) = listener.accept().unwrap();
+            let mut syncs = Vec::new();
+            loop {
+                let mut tag = [0];
+                channel.read_exact(&mut tag).unwrap();
+                if tag == *b"E" {
+                    break;
+                }
+                assert_eq!(tag, *b"S");
+                syncs.push(clock::now());
+                channel.write_all(b"+").unwrap();
+            }
+            let mut line = String::new();
+            channel.read_to_string(&mut line).unwrap();
+            let counts: Vec<usize> = line
+                .split_whitespace()
+                .map(|n| n.parse().unwrap())
+                .collect();
+            let [count, rows, scans] = counts[..] else {
+                panic!("missing SQLite counts")
+            };
+            assert_eq!(count, syncs.len());
+            Self { syncs, rows, scans }
+        });
+        (serving, control)
+    }
+
+    fn between(&self, from: Duration, to: Duration) -> Vec<Duration> {
+        self.syncs
+            .iter()
+            .copied()
+            .filter(|&t| from <= t && t <= to)
+            .collect()
+    }
 }
 
 fn structural(r: &mut Report) {
     let world = endpoint(vec![read_step(0), says("Done.")]);
-    let mut serving = measured(&world, true, true);
+    let (mut serving, control) = Trace::start(&world);
     let client = &mut serving.client;
     let id = client.open(Some("count")).unwrap().session;
     client.say(&id, &"p".repeat(256 * 1024)).unwrap();
@@ -386,41 +419,35 @@ fn structural(r: &mut Report) {
     assert_eq!(events.last().unwrap()["kind"], "run-completed");
     let from = events.last().unwrap()["position"].as_u64().unwrap();
     assert!(serving.end().success());
-    let work = trace(&world);
-    let enc: Vec<_> = work
+    let requests = world.gateway.recorded();
+    assert_eq!(requests.len(), 2);
+    let syncs = control
+        .join()
+        .unwrap()
+        .between(requests[0].left.unwrap(), requests[1].arrived);
+    assert_eq!(syncs.len(), 2);
+    r.count("read step syncs", syncs.len() as f64, "waits", "2");
+    let bodies = requests
         .iter()
-        .enumerate()
-        .filter(|(_, (_, s))| s == "Encode")
-        .map(|(i, _)| i)
-        .collect();
-    let syncs = work[enc[0]..enc[1]]
-        .iter()
-        .filter(|(_, s)| s == "Sync")
-        .count();
-    r.count("read step syncs", syncs as f64, "waits", "2");
+        .map(|request| request.wire_bodies().unwrap())
+        .sum::<usize>();
+    assert_eq!(bodies, requests.len());
     r.count(
-        "request encodings",
-        enc.len() as f64 / world.gateway.recorded().len() as f64,
+        "JSON bodies on wire",
+        bodies as f64 / requests.len() as f64,
         "per request",
         "1",
     );
     // Start with an empty trace so that reading the first follow's backlog
     // cannot count toward an incremental follow.
-    let mut serving = measured(&world, true, true);
+    let (mut serving, control) = Trace::start(&world);
     serving.client.connect(None, &["count"]).unwrap();
     let follow = serving.client.follow(&id, from);
     serving.client.events(&follow, |e| e.len() == 1);
     assert!(serving.end().success());
-    let rows = trace(&world)
-        .iter()
-        .filter_map(|(_, s)| {
-            s.strip_prefix("Read(")?
-                .strip_suffix(')')?
-                .parse::<f64>()
-                .ok()
-        })
-        .sum();
-    r.count("one-event follow", rows, "rows", "1");
+    let trace = control.join().unwrap();
+    assert_eq!((trace.rows, trace.scans), (1, 0));
+    r.count("one-event follow", trace.rows as f64, "rows", "1");
     let output = Command::new(meter())
         .arg("growth")
         .arg(world.store().parent().unwrap())
@@ -435,10 +462,26 @@ fn structural(r: &mut Report) {
     let written = result["written"].as_f64().unwrap();
     let bytes = result["events"].as_f64().unwrap();
     r.count(
-        "WAL over 100 steps",
+        "SQLite writes over 100 steps",
         written,
         "bytes",
         &format!("≤{:.0}", 4. * bytes),
+    );
+    r.count(
+        "WAL writes",
+        result["wal"].as_f64().unwrap(),
+        "bytes",
+        "included",
+    );
+    r.count(
+        "database writes",
+        result["database"].as_f64().unwrap(),
+        "bytes",
+        "included",
+    );
+    assert!(
+        written <= 4. * bytes,
+        "{written} written for {bytes} event bytes"
     );
     r.count("event bodies over 100 steps", bytes, "bytes", "denominator");
     r.count("write amplification", written / bytes, "×", "≤4");
@@ -459,42 +502,48 @@ fn structural(r: &mut Report) {
 fn encode_and_follow(r: &mut Report, n: usize) {
     let mut body = Vec::new();
     let mut latency = Vec::new();
-    for chunk in (0..n).step_by(10) {
-        let k = (n - chunk).min(10);
-        let world = plain(vec![says("Done."); 2 * k]);
-        let mut serving = measured(&world, true, true);
+    // A fresh store for each pair keeps unrelated checkpoints out of
+    // the interval used to identify the response and outcome syncs.
+    for i in 0..n {
+        let world = endpoint(vec![says("Done."), read_step(i), says("Done.")]);
+        let (mut serving, control) = Trace::start(&world);
         let client = &mut serving.client;
-        for size in [1024, 1024 * 1024] {
-            let text = "a".repeat(size);
-            for _ in 0..k {
-                let session = client.open(None).unwrap().session;
-                let follow = client.follow(&session, 1);
-                client.say(&session, &text).unwrap();
-                let events = client.events(&follow, |e| e.iter().any(is_end));
-                assert_eq!(events.last().unwrap()["kind"], "run-completed");
-            }
-        }
-        let times = client.connection.arrivals();
-        let received = client.connection.received();
-        assert!(serving.end().success());
-        let work = trace(&world);
-        let enc = work.iter().filter(|(_, s)| s == "Encode");
-        for ((start, _), req) in enc.zip(world.gateway.recorded()).skip(k) {
-            assert!(req.body.len() >= 1024 * 1024);
-            body.push(ms(req.arrived - *start) * 1048576. / req.body.len() as f64);
-        }
-        let durable = work.iter().filter(|(_, s)| s == "Durable(2)");
-        let followed = received
+        let session = client.open(None).unwrap().session;
+        let follow = client.follow(&session, 1);
+        let text = "a".repeat(1024);
+        let start = clock::now();
+        client.say(&session, &text).unwrap();
+        let events = client.events(&follow, |e| e.iter().any(is_end));
+        assert_eq!(events.last().unwrap()["kind"], "run-completed");
+        let turn_start = client
+            .connection
+            .received()
             .iter()
-            .zip(times)
-            .filter(|(v, _)| v["event"]["position"] == 1);
-        for ((start, _), (_, end)) in durable.zip(followed).take(k) {
-            latency.push(ms(end - *start));
-        }
+            .position(|frame| frame["follow"] == follow && frame["event"]["kind"] == "turn-started")
+            .unwrap();
+        let arrived = client.connection.arrivals()[turn_start];
+
+        let large = client.open(None).unwrap().session;
+        client.say(&large, &"a".repeat(1024 * 1024)).unwrap();
+        let events = client.after_runs(&large, 1);
+        assert_eq!(events.last().unwrap()["kind"], "run-completed");
+        assert!(serving.end().success());
+        let trace = control.join().unwrap();
+        let requests = world.gateway.recorded();
+        assert_eq!(requests.len(), 3);
+        let syncs = trace.between(start, requests[0].arrived);
+        assert_eq!(syncs.len(), 1);
+        latency.push(ms(arrived - syncs[0]));
+
+        let req = &requests[2];
+        assert!(req.body.len() >= 1024 * 1024);
+        let syncs = trace.between(requests[1].left.unwrap(), req.arrived);
+        assert_eq!(syncs.len(), 2);
+        body.push(ms(req.arrived - syncs[1]) * 1048576. / req.body.len() as f64);
     }
     assert_eq!((body.len(), latency.len()), (n, n));
     r.time(
-        "encode to gateway receipt per MiB",
+        "outcome sync to gateway receipt per MiB",
         body,
         "JSON 1 MiB",
         Some((2., 5.)),
@@ -524,9 +573,11 @@ fn replay(r: &mut Report, n: usize) {
     );
     let mut values = Vec::new();
     for _ in 0..n {
-        let mut serving = world.serve();
-        let client = &mut serving.client;
-        client.connect(None, &["replay"]).unwrap();
+        let serving = world.listen();
+        let mut client = serving.open();
+        client
+            .connect(Some(serving.secret("default")), &["replay"])
+            .unwrap();
         let start = Instant::now();
         let follow = client.follow(&id, 1);
         client
@@ -538,10 +589,11 @@ fn replay(r: &mut Report, n: usize) {
             .expect("replay incomplete");
         values.push(ms(start.elapsed()));
         assert_eq!(client.connection.frames().len(), count);
-        assert!(serving.end().success());
+        drop(client);
+        assert!(serving.terminate().success());
     }
     r.time(
-        "follow 10,000 × 1 KiB",
+        "Unix socket follow 10,000 × 1 KiB",
         values,
         "Unix RTT",
         Some((100., 250.)),
@@ -604,26 +656,47 @@ fn startup(r: &mut Report, n: usize) {
     );
 }
 
+const JOBS: usize = 100;
+
+fn job_id(view: &harness_kit::wire::RequestView) -> Result<usize, String> {
+    view.texts()
+        .into_iter()
+        .find_map(|text| text.strip_prefix("job-"))
+        .and_then(|marker| marker.split_once(' ')?.0.parse().ok())
+        .filter(|&id| id < JOBS)
+        .ok_or_else(|| "Missing concurrent job identifier".into())
+}
+
 fn concurrent(r: &mut Report, n: usize) {
-    const JOBS: usize = 100;
     let mut values = Vec::new();
     let mut memory = Vec::new();
     let mut largest_request = 0;
-    // Hold only the initial replies, until all the sessions are in
-    // flight. Each session then runs three steps without a caller pause.
     const STEPS: usize = 3;
+    // Keep serving reads to faster sessions until every session's third
+    // measured step has reached the gateway. Only then can any run end.
+    const LIMIT_PER_JOB: usize = 32;
     for _ in 0..n.div_ceil(JOBS * STEPS) {
-        let script = (0..JOBS * STEPS)
-            .map(|i| {
-                if i < JOBS {
-                    held(read_step(i))
-                } else {
-                    read_step(i)
-                }
+        let script = (0..JOBS * LIMIT_PER_JOB)
+            .map(|i| match i / JOBS {
+                0 => held(read_step(i)),
+                round if round == LIMIT_PER_JOB - 1 => says("Done."),
+                _ => read_step(i),
             })
-            .chain(vec![says("Done."); JOBS])
             .collect();
         let world = endpoint(script);
+        let mut rounds = [0; JOBS];
+        world.gateway.route(move |view| {
+            let job = job_id(view)?;
+            let round = rounds[job];
+            rounds[job] += 1;
+            if rounds.iter().all(|&r| r > STEPS) {
+                Ok((LIMIT_PER_JOB - 1) * JOBS + job)
+            } else if round >= LIMIT_PER_JOB - 1 {
+                Err("Concurrent session exhausted its script".into())
+            } else {
+                Ok(round * JOBS + job)
+            }
+        });
         let mut serving = world.serve();
         let sessions: Vec<_> = (0..JOBS)
             .map(|_| serving.client.open(None).unwrap().session)
@@ -637,10 +710,14 @@ fn concurrent(r: &mut Report, n: usize) {
         }
         assert!(world.gateway.wait_for_requests(JOBS, LIMIT));
         memory.push((rss(&serving) - idle) / JOBS as f64);
-        for i in 0..JOBS {
-            world.gateway.release(i);
-        }
-        assert!(world.gateway.wait_for_requests((STEPS + 1) * JOBS, LIMIT));
+        world.gateway.release_all(0..JOBS);
+        // Keep transcript retrieval outside the sample window.
+        assert!(
+            world
+                .gateway
+                .wait_for_step((LIMIT_PER_JOB - 1) * JOBS, LIMIT)
+        );
+
         for id in &sessions {
             let events = serving.client.after_runs(id, 1);
             assert_eq!(events.last().unwrap()["kind"], "run-completed");
@@ -648,7 +725,7 @@ fn concurrent(r: &mut Report, n: usize) {
         assert!(serving.end().success());
         let requests = world.gateway.recorded();
         let received = world.endpoint.as_ref().unwrap().received();
-        assert_eq!(requests.len(), (STEPS + 1) * JOBS);
+        assert!(world.gateway.problems().is_empty());
         largest_request = largest_request.max(requests.iter().map(|r| r.body.len()).max().unwrap());
         let calls: std::collections::HashMap<_, _> = received
             .iter()
@@ -657,26 +734,27 @@ fn concurrent(r: &mut Report, n: usize) {
                 Some((c.input["step"].as_u64().unwrap() as usize, hit.wait()))
             })
             .collect();
-        assert_eq!(calls.len(), STEPS * JOBS);
-        let mut last = std::collections::HashMap::new();
+        assert_eq!(calls.len() + JOBS, requests.len());
+        let mut per_job: [Vec<_>; JOBS] = std::array::from_fn(|_| Vec::new());
         for req in &requests {
             let view = req.view(world.gateway.names()).unwrap();
-            let marker = view
-                .texts()
-                .into_iter()
-                .find(|s| s.starts_with("job-"))
-                .unwrap();
-            let id = marker.split_whitespace().next().unwrap().to_owned();
-            let Some(previous) = last.insert(id, req) else {
-                continue;
-            };
-            let i = previous.step.unwrap();
-            let span = Span {
-                from: previous.left.unwrap(),
-                to: req.arrived,
-            };
-            let wait = calls[&i];
-            values.push(ms(clock::harness_time(span, &[wait]).harness));
+            per_job[job_id(&view).unwrap()].push(req);
+        }
+        let last_sample = per_job.iter().map(|job| job[STEPS].arrived).max().unwrap();
+        for (id, job) in per_job.iter().enumerate() {
+            let done = job.last().unwrap();
+            assert_eq!(done.step, Some((LIMIT_PER_JOB - 1) * JOBS + id));
+            assert!(done.left.unwrap() >= last_sample);
+            assert!(job.len() > STEPS);
+            for (round, pair) in job.windows(2).take(STEPS).enumerate() {
+                let i = round * JOBS + id;
+                assert_eq!(pair[0].step, Some(i));
+                let span = Span {
+                    from: pair[0].left.unwrap(),
+                    to: pair[1].arrived,
+                };
+                values.push(ms(clock::harness_time(span, &[calls[&i]]).harness));
+            }
         }
     }
     r.time(

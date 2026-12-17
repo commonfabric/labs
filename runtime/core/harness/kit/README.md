@@ -41,6 +41,25 @@ deployments that supply a real browser.
 | Profiles scenarios start from      | `scenarios/profiles/*.json`      |
 | Owed list and other checks         | `owed.json`, `other-checks.json` |
 
+## Measurements
+
+From `runtime/core`, build the process and SQLite meter beside the kit.
+
+```sh
+cargo build --locked --release -p harness-binary --bin cf-harness --example harness_meter
+cargo run --frozen --release -p harness-kit -- floors --samples 5 --quick
+```
+
+Omit both options for 300 samples. The kit writes JSON to stdout and a table to
+stderr. The gateway counts complete JSON bodies on the wire. This cannot detect
+a serialization discarded before transmission. The interval from the tool
+outcome's SQLite sync to gateway receipt includes preparing, encoding and
+sending the next request. The follower interval runs from the turn start's
+SQLite sync to receipt of the event by the kit. The kit timestamps each sync
+when it acknowledges the VFS notification over a separate socket. Replay uses
+the deployed Unix socket. Each of 100 concurrent sessions runs at least three
+steps and keeps running until all 300 samples have arrived.
+
 ## Commands
 
 Run each from `runtime/core`.

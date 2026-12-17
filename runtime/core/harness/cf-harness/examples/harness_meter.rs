@@ -1,9 +1,14 @@
-//! Private measurement process for harness_floors. It provides the SQLite
+//! Private measurement process for harness-kit floors. It provides the SQLite
 //! control, prepares a replay log and serves the regular stdio protocol with
 //! store options that are unavailable from a deployed command line.
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "../../store/tests/support/sqlite.rs"]
+mod io_meter;
+
+#[cfg(not(target_arch = "wasm32"))]
 mod native {
+    use super::io_meter;
     use harness_binary::{
         connection::{self, Access, Admission},
         home::Home,
@@ -11,11 +16,21 @@ mod native {
     };
     use harness_records::{EventBody, ModelMessage, Timestamp};
     use harness_store::{NewEvent, Store, StoreOptions};
-    use std::{env, path::Path, time::Instant};
+    use std::{
+        env,
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        path::Path,
+        sync::Mutex,
+        time::Instant,
+    };
 
     fn sqlite(root: &Path, n: usize) {
         let db = rusqlite::Connection::open(root.join("floor.sqlite")).unwrap();
-        db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0; CREATE TABLE log(body BLOB);").unwrap();
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; CREATE TABLE log(body BLOB);",
+        )
+        .unwrap();
         let mut append = db
             .prepare("INSERT INTO log VALUES (zeroblob(1024))")
             .unwrap();
@@ -74,14 +89,8 @@ mod native {
 
     async fn growth(root: &Path) {
         use harness_records::{ContextReplaced, ReplacementMethod};
-        let store = Store::open(
-            root,
-            StoreOptions {
-                checkpoint_pages: u32::MAX,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        io_meter::install(None);
+        let store = Store::open(root, StoreOptions::default()).unwrap();
         let session = store.sessions().unwrap().pop().unwrap().id;
         let events = store.events(&session, 0, 100).unwrap();
         let sample = |kind| {
@@ -96,15 +105,7 @@ mod native {
         };
         let response = sample(harness_records::EventKind::ModelMessage);
         let outcome = sample(harness_records::EventKind::ToolCallOutcome);
-        let wal = || {
-            std::fs::metadata(root.join("store.sqlite-wal"))
-                .unwrap()
-                .len()
-        };
-        // Warm the WAL header before taking its size.
-        store.record(&session, vec![response.clone()]).unwrap();
-        store.sync().await.unwrap();
-        let before = wal();
+        io_meter::take();
         let mut bytes = 0;
         for _ in 0..100 {
             for e in [&response, &outcome] {
@@ -113,7 +114,11 @@ mod native {
                 bytes += serde_json::to_vec(&written[0]).unwrap().len();
             }
         }
-        let written = wal() - before;
+        // Closing joins the writer and includes the final checkpoint.
+        drop(store);
+        let writes = io_meter::take();
+        assert!(writes.database > 0 && writes.wal > 0);
+        let store = Store::open(root, StoreOptions::default()).unwrap();
         let replacement = NewEvent {
             body: EventBody::ContextReplaced(ContextReplaced {
                 method: ReplacementMethod::Summary,
@@ -126,24 +131,34 @@ mod native {
             .record(&session, vec![replacement, response, outcome])
             .unwrap();
         store.sync().await.unwrap();
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static ROWS: AtomicUsize = AtomicUsize::new(0);
-        harness_store::OBSERVER
-            .set(|work| {
-                if let harness_store::StoreWork::Read(n) = work {
-                    ROWS.fetch_add(n, Ordering::Relaxed);
-                }
-            })
-            .unwrap();
+        io_meter::take();
         let context = store.context_events(&session).unwrap();
         let at = context
             .iter()
             .position(|e| matches!(e.body, EventBody::ContextReplaced(_)))
             .unwrap();
+        let reads = io_meter::take();
+        assert_eq!(reads.rows, context.len());
+        assert_eq!((at, reads.rows - at), (1, 3));
         println!(
             "{}",
-            serde_json::json!({"written":written,"events":bytes,"since":ROWS.load(Ordering::Relaxed)-at,"prompts":at})
+            serde_json::json!({
+                "written":writes.written(), "database":writes.database, "wal":writes.wal,
+                "events":bytes, "since":reads.rows-at, "prompts":at
+            })
         );
+    }
+
+    static CONTROL: Mutex<Option<UnixStream>> = Mutex::new(None);
+
+    // Wait for the kit to observe the sync before SQLite can wake a
+    // follower or let the next model request leave.
+    fn synced() -> std::io::Result<()> {
+        if let Some(channel) = CONTROL.lock().unwrap().as_mut() {
+            channel.write_all(b"S")?;
+            channel.read_exact(&mut [0])?;
+        }
+        Ok(())
     }
 
     pub async fn run() {
@@ -162,11 +177,15 @@ mod native {
             sync: args[1] == "durable",
             ..StoreOptions::default()
         };
+        let trace = args[1] == "durable";
+        if trace {
+            io_meter::install(Some(synced));
+        }
         let service =
             Service::open_with_store(&home, &configuration, &Injected::default(), options).unwrap();
-        if args[4] == "trace" {
-            harness_loop::OBSERVER.set(trace).unwrap();
-            harness_store::OBSERVER.set(trace).unwrap();
+        if trace {
+            *CONTROL.lock().unwrap() = Some(UnixStream::connect(&args[4]).unwrap());
+            io_meter::take();
         }
         let access = Access {
             admission: Admission::Trusted(Grant::standard_io(&configuration)),
@@ -181,20 +200,16 @@ mod native {
         )
         .await;
         service.stop().await.unwrap();
-        for (ns, event) in TRACE.lock().unwrap().drain(..) {
-            eprintln!("{ns} {event}");
+        if trace {
+            let counts = io_meter::take();
+            let mut channel = CONTROL.lock().unwrap().take().unwrap();
+            writeln!(
+                channel,
+                "E{} {} {}",
+                counts.syncs, counts.rows, counts.scans
+            )
+            .unwrap();
         }
-    }
-
-    // Avoid writing to the file in the interval being measured.
-    static TRACE: std::sync::Mutex<Vec<(u128, String)>> = std::sync::Mutex::new(Vec::new());
-
-    fn trace(work: impl std::fmt::Debug) {
-        let ns = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        TRACE.lock().unwrap().push((ns, format!("{work:?}")));
     }
 }
 
