@@ -1509,7 +1509,7 @@ async fn warm_foreign_wish_provider_reads_while_the_writer_is_busy() -> HostResu
     foreign_windows(
         r#"
 import {pattern, type PatternState, type Default, type Wish} from "@commonfabric/pattern-language";
-type State={name:Default<string,"Note">; alias?:Wish<string,"home","alias">};
+type State={name:Default<string,"Note">; alias?:Wish<string,"space","alias">};
 export const Note=pattern((s:PatternState<State>)=>({ title:s.alias??s.name }));
 "#,
         Check::Windows,
