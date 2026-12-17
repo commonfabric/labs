@@ -227,10 +227,11 @@ describe("runner-controller", () => {
 
     it("returns `undefined` when the stream ends partway through a report", async () => {
       const whole = encodeReport(FULL);
+      const counted = 5 + ((whole[3] << 8) | whole[4]) + 1;
 
       // Lengths that end in the head, in the fixed section, just after the
       // count of lists, inside a list's count, and inside the last string.
-      for (const length of [0, 3, 5, 40, 78, 79, whole.length - 1]) {
+      for (const length of [0, 3, 5, 40, counted, counted + 1, whole.length - 1]) {
         expect(await reports(whole.subarray(0, length))).toEqual([]);
       }
     });
