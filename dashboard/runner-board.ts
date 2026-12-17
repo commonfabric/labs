@@ -939,7 +939,7 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       };
       // Only a VM the controller names as idle or booting can be one it had
       // requested; any other machine was there when its pass began.
-      const named = new Set(box.requested === null ? [] : [...box.idle, ...box.booting]);
+      const named = new Set((pool.fleet?.idleVms ?? null) === null ? [] : [...box.idle, ...box.booting]);
       const unplaced = machines.filter((machine) => {
         const place = memory.places.get(`${boxKey}\n${machine.key}`);
         if (place === undefined || place >= count || taken[place] !== null) return true;

@@ -1239,6 +1239,14 @@ describe("runner-board", () => {
           .toEqual([2, null, 3, `runner ${second}`, null, null]);
       });
 
+      it("gives a place a VM requested held to a VM the controller names when it does not say how many it requested", () => {
+        const memory = newSteadiness();
+        occupants([], { bootingVms: ["a"], requested: 2 }, memory);
+
+        expect(occupants([], { at: 2, bootingVms: ["a", "b"], requested: null }, memory))
+          .toEqual(["vm a", "vm b", null, null, null, null]);
+      });
+
       it("puts VMs requested only in empty places, however many the controller asks for", () => {
         expect(occupants([on(1, first)], { requested: 4_000_000_000 }))
           .toEqual([1, "requested", "requested", "requested", "requested", "requested"]);
