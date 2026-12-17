@@ -6,6 +6,7 @@ import {
   encodeDelegation,
   fullScope,
   issueDelegation,
+  parseDid,
   SigningKey,
   verifyPrincipalSignature,
 } from "../identity/mod.ts";
@@ -16,12 +17,16 @@ import {
   encodeControl,
   encodeMessage,
 } from "../protocol/mod.ts";
+import {
+  attachSession,
+  decodeSigned,
+  sessionAnchor,
+} from "../trusted/interaction.ts";
 import { RowDriver } from "./mod.ts";
 
 const empty = new Uint8Array();
-const space = "01".repeat(32);
 const instance = "02".repeat(32);
-const session = 0x8102_0304;
+const session = 0x8102;
 
 /** Runs a single WebSocket peer with a FIFO of incoming binary messages. */
 async function loopback(
@@ -74,6 +79,7 @@ describe("RowDriver", () => {
       await loopback(async (socket, peer, read) => {
         const server = new SigningKey();
         const person = new SigningKey();
+        const space = parseDid(person.did)!.toHex();
         const profile = new SigningKey();
         const device = new SigningKey();
         const identity = server.did;
@@ -102,29 +108,55 @@ describe("RowDriver", () => {
             ),
             open.signature,
           )).toBe(true);
-          return open;
-        };
-        const welcome = (id: number, principal: string, clientNonce: Bytes) =>
-          peer.send(encodeControl({
-            kind: "welcome",
-            session: id,
-            maxSessions: 3,
-            principal,
-            expires: id ? 4000n : 60000n,
-            renewalNonce: nonce(id ? 9 : 8),
-            retryWindowMs: 100n,
-            token: new Uint8Array(32),
-            limits: { message: 65536, window: 50, eventsPerSecond: 1 },
-            serverSignature: server.sign(
-              Uint8Array.of(
-                ...utf8("cf-row/welcome\0"),
-                ...clientNonce,
-                ...utf8(principal),
-              ),
+          return {
+            ...open,
+            anchor: sessionAnchor(
+              identity,
+              nonce(n),
+              open.clientNonce,
+              key.publicKey,
             ),
-          }));
+          };
+        };
+        const welcome = (
+          id: number,
+          principal: string,
+          { clientNonce, anchor }: Awaited<ReturnType<typeof challenge>>,
+        ) =>
+          peer.send(attachSession(
+            encodeControl({
+              kind: "welcome",
+              session: id,
+              maxSessions: 3,
+              principal,
+              expires: id ? 4000n : 60000n,
+              renewalNonce: nonce(id ? 9 : 8),
+              retryWindowMs: 100n,
+              token: new Uint8Array(32),
+              limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+              serverSignature: server.sign(
+                Uint8Array.of(
+                  ...utf8("cf-row/welcome\0"),
+                  ...clientNonce,
+                  ...utf8(principal),
+                ),
+              ),
+            }),
+            {
+              sessionSlot: id,
+              sessionAnchor: anchor,
+              welcome: {
+                microMacKey: new Uint8Array(32),
+                sealAgeMs: 500,
+                maxUnsealedFrames: 2,
+                maxUnsealedBytes: 1024,
+                sealDeadlineMs: 1000,
+                renderValidityMs: 100n,
+              },
+            },
+          ));
         const first = RowDriver.authenticate(socket, space, person, identity);
-        welcome(0, person.did, (await challenge(1, person)).clientNonce);
+        welcome(0, person.did, await challenge(1, person));
         const a = await first;
         expect(a.session).toBe(0);
         expect(a.maxSessions).toBe(3);
@@ -149,7 +181,7 @@ describe("RowDriver", () => {
         const proof = await challenge(2, device);
         expect(proof.chain).toEqual(chain.map(encodeDelegation));
         expect(proof.readsFor).toEqual(encodeDelegation(readsFor));
-        welcome(session, profile.did, proof.clientNonce);
+        welcome(session, profile.did, proof);
         const b = await next;
         expect(b.session).toBe(session);
         expect(b.principal).toBe(profile.did);
@@ -167,7 +199,7 @@ describe("RowDriver", () => {
 
         const extra = b.openFurtherSession(person);
         expect(decodeControl(await read())).toEqual({ kind: "further" });
-        welcome(8, person.did, (await challenge(4, person)).clientNonce);
+        welcome(8, person.did, await challenge(4, person));
         const c = await extra;
         await expect(a.openFurtherSession(person)).rejects.toThrow(
           "Session limit",
@@ -217,12 +249,19 @@ describe("RowDriver", () => {
           deltas: [{ delta: Uint8Array.of(2) }],
         });
 
-        const event = a.event(1, empty, "ab".repeat(32), { instance });
+        b.bindSpaceKey(person.publicKey);
+        const event = a.event(1, empty, "ab".repeat(32), {
+          instance,
+          planHash: "03".repeat(32),
+        });
         const results = Promise.all([a.invoke(event), b.invoke(event)]);
-        for (const id of [undefined, session]) {
-          const request = decodeClientMessage(await read());
+        // If a wire assertion fails, teardown closes both pending calls.
+        results.catch(() => {});
+        for (const id of [0, session]) {
+          const request = decodeSigned(await read());
           if (request.kind !== "event") throw new Error("Expected event");
-          expect(request.session).toBe(id);
+          expect(request.sessionSlot).toBe(id);
+          expect(request.clientEventId.toHex()).toBe(event.clientEventId);
           peer.send(
             encodeMessage({
               ...frame,

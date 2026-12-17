@@ -4,10 +4,15 @@ import { fromFileUrl, join } from "@std/path";
 import { describe, it } from "@commonfabric/test-support/test";
 
 import { withServer } from "../../integration/browser.ts";
-import { createSpace, instantiate } from "../../integration/directory.ts";
+import {
+  createSpace,
+  instantiate,
+  invalidReview,
+} from "../../integration/directory.ts";
 import { buildFixture } from "../../scripts/native-fixture.ts";
 import { spaceDatabase } from "../../scripts/space-path.ts";
-import { SigningKey } from "../identity/mod.ts";
+import { bindSigningSocket } from "../host/transport.ts";
+import { parseDid, SigningKey } from "../identity/mod.ts";
 import {
   decodeClientMessage,
   decodeDescription,
@@ -16,6 +21,7 @@ import {
   encodeResolution,
   FrameWriter,
 } from "../protocol/mod.ts";
+import { decodeSigned } from "../trusted/interaction.ts";
 import { RowDriver } from "./mod.ts";
 
 /** Writes the add verb's single integer field in event-record order. */
@@ -121,6 +127,8 @@ describe("RowDriver", () => {
             ? decodeResolution(bytes)
             : bytes[5] === 22
             ? decodeDescription(bytes)
+            : bytes[5] === 41 || bytes[5] === 42
+            ? decodeSigned(bytes)
             : decodeClientMessage(bytes);
           sent.push(m);
           const seq = BigInt(sent.length);
@@ -143,7 +151,9 @@ describe("RowDriver", () => {
               deltas: [],
               outcomes: [{
                 kind: "rejected",
-                clientEventId: m.clientEventId,
+                clientEventId: typeof m.clientEventId === "string"
+                  ? m.clientEventId
+                  : m.clientEventId.toHex(),
                 reason: { class: "not-found" },
               }],
             }));
@@ -175,11 +185,23 @@ describe("RowDriver", () => {
     const socket = new WebSocket("ws://127.0.0.1:" + server.addr.port);
     socket.binaryType = "arraybuffer";
     await new Promise<void>((resolve) => socket.onopen = () => resolve());
-    const driver = RowDriver.directory(
+    const key = new SigningKey();
+    bindSigningSocket(
       socket,
-      "01".repeat(32),
-      new SigningKey(),
+      {
+        kind: "welcome",
+        principal: key.did,
+        expires: 60000n,
+        renewalNonce: new Uint8Array(16),
+        retryWindowMs: 100n,
+        token: new Uint8Array(32),
+        limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+        serverSignature: new Uint8Array(),
+      },
+      { sessionSlot: 0, sessionAnchor: new Uint8Array(32) },
+      key,
     );
+    const driver = RowDriver.directory(socket, parseDid(key.did)!.toHex(), key);
     try {
       await driver.resolve("cf://example.org", { branch });
       await expect(driver.describe(instance, { branch })).rejects.toThrow(
@@ -195,7 +217,11 @@ describe("RowDriver", () => {
       });
       expect(event.branch).toBe(branch);
       await expect(driver.queryOutcome(event)).rejects.toThrow("branch event");
-      await driver.call(5, new Uint8Array(), { instance, branch });
+      await driver.call(5, new Uint8Array(), {
+        instance,
+        branch,
+        planHash: "03".repeat(32),
+      });
       await driver.save(
         {
           entry: "main.tsx",
@@ -210,7 +236,11 @@ describe("RowDriver", () => {
         { kind: "describe", instance, branch },
         { kind: "subscribe", once: true, instance, branch, view: 4 },
         { kind: "subscribe", subId: 1, instance, branch, view: 4 },
-        { kind: "event", handler: 5, instance, branch },
+        {
+          kind: "event",
+          target: { handler: 5, instance: Uint8Array.fromHex(instance) },
+          branch,
+        },
         { kind: "save", branch },
       ]);
     } finally {
@@ -247,7 +277,7 @@ describe("RowDriver", () => {
         const badArgs = driver.event(0, new Uint8Array());
         const badProof = {
           ...driver.event(0, argumentsForAdd()),
-          evidence: Uint8Array.of(1),
+          evidence: invalidReview(driver.root, first),
         };
         const [invalid, denied] = await Promise.all([
           driver.invoke(badArgs),

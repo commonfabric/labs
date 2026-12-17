@@ -3,7 +3,11 @@
 import { assert, assertEquals } from "@std/assert";
 
 import { formatAddress, parseAddressLenient } from "../src/address/mod.ts";
-import { instantiate, receive } from "../integration/directory.ts";
+import {
+  instantiate,
+  invalidReview,
+  receive,
+} from "../integration/directory.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import {
   authenticateSocket,
@@ -458,6 +462,7 @@ async function call(driver: Driver, value: number) {
   const after = await driver.subscribe(2);
   assert(after.kind === "first");
   assertEquals(after.positions.space, result.positions.space);
+  return after;
 }
 
 /** Drops the submitting socket before reading a reply. A separate follower
@@ -889,14 +894,14 @@ export async function runMatrix(
     }));
   await test("call", () =>
     usingDriver(d, connect, async (driver) => {
-      await call(driver, 20);
+      const after = await call(driver, 20);
       const invalid = driver.event(0, new Uint8Array());
       const reply = await driver.invoke(invalid);
       assert(reply.kind === "rejected" && reply.reason.class === "invalid");
       assertEquals((await driver.queryOutcome(invalid)).kind, "not-recorded");
       const refused = {
         ...driver.event(0, addArguments(21)),
-        evidence: Uint8Array.of(1),
+        evidence: invalidReview(driver.root, after),
       };
       const denial = await driver.invoke(refused);
       assert(denial.kind === "refused" && denial.reason.class === "evidence");

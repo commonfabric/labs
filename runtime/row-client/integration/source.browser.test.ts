@@ -11,6 +11,7 @@ import { buildFixture } from "../scripts/native-fixture.ts";
 import { buildShell } from "../src/boot/assets.ts";
 import {
   decodeClientMessage,
+  decodeOutcomeQuery,
   decodeServerMessage,
 } from "../src/protocol/mod.ts";
 import { chrome, root, run, unitOnly, withShell } from "./browser.ts";
@@ -130,7 +131,14 @@ async function open(
     socket.on("socketerror", (error) => errors.push(String(error)));
     socket.on("framesent", ({ payload }) => {
       if (typeof payload === "string") errors.push("Expected binary request");
-      else requests.push(decodeClientMessage(new Uint8Array(payload)).kind);
+      else {
+        const bytes = new Uint8Array(payload);
+        requests.push(
+          bytes[5] === 24
+            ? decodeOutcomeQuery(bytes).kind
+            : decodeClientMessage(bytes).kind,
+        );
+      }
     });
   });
   const opened = page.waitForEvent("websocket");
@@ -143,9 +151,10 @@ async function open(
   const socket = await opened;
   await page.locator('body[data-ready="true"]').waitFor();
   expect(await page.locator("main").textContent()).toBe("Title");
-  const first = Uint8Array.fromBase64(
-    JSON.parse((await page.locator("#first").textContent())!).state.first,
-  );
+  const { state } = JSON.parse((await page.locator("#first").textContent())!);
+  const first = Uint8Array.fromBase64(state.first);
+  const sub = decodeClientMessage(Uint8Array.fromBase64(state.request));
+  if (sub.kind !== "subscribe") throw new Error("Expected subscription");
   expect(decodeServerMessage(first).kind).toBe("first");
   expect(html).not.toContain(marker);
   expect(html).not.toContain(bundleHash);
@@ -157,7 +166,7 @@ async function open(
   };
   const traffic = () => wire(new URL(socket.url()).pathname);
   expect(requests).toEqual([]);
-  return { sizes, traffic, requests, errors };
+  return { sizes, traffic, requests, errors, sub, socket };
 }
 
 /** Checks the negotiated extension and isolates the first binary reply. */
@@ -173,9 +182,9 @@ function firstReply({ inbound }: ReturnType<Wire>) {
 }
 
 /** Preserves the module and lock bytes across Playwright's JSON boundary. */
-function fetchSource(page: Page, hash: string) {
-  return page.evaluate(async (hash) => {
-    const result = await document.sourceHost.fetchSource(hash);
+function fetchSource(page: Page, hash: string, space?: string) {
+  return page.evaluate(async ({ hash, space }) => {
+    const result = await document.sourceHost.fetchSource(hash, space);
     if (result.kind !== "found") return result;
     return {
       ...result,
@@ -186,7 +195,7 @@ function fetchSource(page: Page, hash: string) {
       lock: result.lock?.toBase64(),
       debug: result.debug?.toBase64(),
     };
-  }, hash);
+  }, { hash, space });
 }
 
 /** Submits the editor's snapshot on the mounted host's connection. */
@@ -205,6 +214,16 @@ function savePattern(
         ? { kind: "first" }
         : { kind: "expectedRevision", revision: BigInt(condition.revision) },
     });
+    if (
+      result.kind === "recovered" && result.outcome.kind === "committed" &&
+      result.outcome.result.kind === "value" &&
+      result.outcome.result.value.kind === "bytes"
+    ) {
+      return {
+        kind: "recovered" as const,
+        planHash: result.outcome.result.value.value.toHex(),
+      };
+    }
     return result.kind === "accepted"
       ? { ...result, lock: result.lock.toBase64() }
       : result;
@@ -340,24 +359,55 @@ describe("source", { ignore: unitOnly }, () => {
           diagnostic: invalid.diagnostics[0],
         });
 
-        // LABEL-96 follows live plan delivery for non-owners; LIFE-72 admits
-        // the space owner to a saved lineage before any subscription carries it.
-        const edited = await savePattern(owner, edit, lock, {
-          kind: "expectedRevision",
-          revision: 1,
-        });
-        expect(edited.kind).toBe("accepted");
-        if (edited.kind !== "accepted") {
+        // Keep both readers off the replacement plan. Before delivery,
+        // LABEL-96 denies the guest and LIFE-72 admits the lineage owner.
+        await Promise.all([
+          other.evaluate(
+            (id) => document.sourceHost.unmount(id),
+            guest.sub.subId,
+          ),
+          fresh.evaluate(
+            (id) => document.sourceHost.unmount(id),
+            stored.sub.subId,
+          ),
+        ]);
+        const beforeEdit = cold.requests.length;
+        const [, edited] = await Promise.all([
+          Promise.all([guest, stored].map(({ socket }) =>
+            socket.waitForEvent(
+              "framereceived",
+              ({ payload }) =>
+                typeof payload === "string" && JSON.parse(payload).reset,
+            )
+          )),
+          savePattern(owner, edit, lock, {
+            kind: "expectedRevision",
+            revision: 1,
+          }),
+        ]);
+        expect(cold.requests.slice(beforeEdit).filter((k) => k === "save"))
+          .toEqual(["save"]);
+        if (edited.kind === "recovered") {
+          expect(cold.requests.slice(beforeEdit)).toContain("outcome");
+        }
+        if (
+          edited.kind !== "accepted" &&
+          !(edited.kind === "recovered" && "planHash" in edited)
+        ) {
           throw new Error("Expected accepted edit");
         }
         editedHash = edited.planHash;
         expect(editedHash).not.toBe(planHash);
-        expect(await fetchSource(other, editedHash)).toEqual({
+        expect(await fetchSource(other, editedHash, guest.sub.space)).toEqual({
           kind: "refused",
           planHash: editedHash,
           reason: "refused",
         });
-        expect((await fetchSource(owner, editedHash)).kind).toBe("found");
+        expect((await fetchSource(fresh, editedHash, stored.sub.space)).kind)
+          .toBe("found");
+        expect([...guest.requests, ...stored.requests]).not.toContain(
+          "subscribe",
+        );
         expect([...guest.errors, ...cold.errors, ...stored.errors]).toEqual([]);
       });
 

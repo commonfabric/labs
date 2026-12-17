@@ -9,8 +9,15 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import type { HistorySession } from "../demo/history.ts";
+import { relay } from "../demo/serve.ts";
 import { binarySocket, handshake } from "../demo/ws-deflate.ts";
-import { MAX_FRAME_BYTES } from "../src/protocol/binary.ts";
+import {
+  type Bytes,
+  encodeMessage,
+  encodePresence,
+  MAX_FRAME_BYTES,
+} from "../src/protocol/mod.ts";
 
 /** Uses the example nonce from RFC 6455 section 1.3. */
 function offer(extension?: string) {
@@ -113,6 +120,149 @@ describe("ws-deflate", () => {
       }
     });
   });
+
+  /** Lets each test open the replacement and observe both requests. */
+  function relayConnection(history?: HistorySession) {
+    const requests = [1, 2].map((subId) =>
+      encodeMessage({ kind: "unsubscribe", subId })
+    );
+    const sent: Bytes[] = [];
+    const flushed = Promise.withResolvers<void>();
+    const replacement = Promise.withResolvers<WebSocket>();
+    function engine() {
+      const socket = Object.assign(new EventTarget(), {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        close() {
+          Object.assign(socket, { readyState: WebSocket.CLOSED });
+        },
+        send(bytes: Bytes) {
+          socket.bufferedAmount += bytes.length;
+          sent.push(bytes);
+          if (sent.length === requests.length) flushed.resolve();
+        },
+      });
+      return socket as WebSocket;
+    }
+    const original = engine();
+    const session = relay(
+      original,
+      () => {},
+      () => replacement.promise,
+      history,
+    );
+    const replies: Buffer[] = [];
+    const browser = new Duplex({
+      read() {},
+      write(packet, _, done) {
+        replies.push(packet);
+        done();
+      },
+    });
+    const headers = offer();
+    headers.set("cookie", session.cookie);
+    session.connect(new Request("http://localhost", { headers }), browser);
+    return {
+      original,
+      browser,
+      replies,
+      requests,
+      sent,
+      async reconnect() {
+        replacement.resolve(engine());
+        await flushed.promise;
+      },
+    };
+  }
+
+  it("holds browser traffic until the replacement engine can receive it in order", async () => {
+    const { original, browser, replies, requests, sent, reconnect } =
+      relayConnection();
+    try {
+      original.close();
+      original.onclose!(new CloseEvent("close"));
+      const readable = Promise.withResolvers<void>();
+      browser.once("readable", readable.resolve);
+      const presence = encodePresence({
+        kind: "present",
+        subId: 3,
+        label: new Uint8Array(),
+        room: {
+          space: "01".repeat(32),
+          ownerKind: "instance",
+          owner: "02".repeat(32),
+          field: 1,
+          channel: "caret",
+        },
+      });
+      browser.push(Buffer.concat(
+        [...requests, presence].map((b) => masked(0x82, Buffer.from(b))),
+      ));
+      await readable.promise;
+      expect(browser.writableEnded).toBe(false);
+      expect(sent).toEqual([]);
+      await reconnect();
+      expect(replies[1].subarray(2).toString()).toBe('{"reset":true}');
+      expect(sent).toEqual(requests);
+      expect(browser.writableEnded).toBe(false);
+    } finally {
+      browser.destroy();
+    }
+  });
+
+  for (const action of ["confirm", "cancel"]) {
+    it(`holds binary frames sent with a recovery \`${action}\` until the engine reconnects`, async () => {
+      const decision = Promise.withResolvers<boolean>();
+      const review = Promise.withResolvers<void>();
+      let reviewing = false;
+      const { original, browser, requests, sent, reconnect } = relayConnection({
+        activeId: 1n,
+        get reviewing() {
+          return reviewing;
+        },
+        confirm: decision.resolve,
+        close: () => Promise.resolve(),
+        route: (bytes) => bytes,
+        async command(message, send) {
+          if (message !== "recover") throw new Error("Expected recovery");
+          reviewing = true;
+          send({ review: { space: "bakery", position: 1n } });
+          review.resolve();
+          await decision.promise;
+          reviewing = false;
+          return {
+            ticks: [],
+            active: undefined,
+            branches: [],
+            outcomes: undefined,
+          };
+        },
+      });
+      try {
+        browser.push(masked(0x81, Buffer.from("recover")));
+        await review.promise;
+        expect(original.readyState).toBe(WebSocket.CLOSED);
+        const readable = Promise.withResolvers<void>();
+        browser.once("readable", readable.resolve);
+        const frames = requests.map((bytes) =>
+          masked(0x82, Buffer.from(bytes))
+        );
+        const reply = masked(0x81, Buffer.from(action));
+        if (action === "confirm") frames.unshift(reply);
+        else frames.splice(1, 0, reply);
+        browser.push(Buffer.concat(frames));
+        await readable.promise;
+        expect(browser.writableEnded).toBe(false);
+        expect(await decision.promise).toBe(action === "confirm");
+        expect(sent).toEqual([]);
+        await reconnect();
+        expect(sent).toEqual(requests);
+        expect(browser.writableEnded).toBe(false);
+      } finally {
+        browser.destroy();
+      }
+    });
+  }
 
   describe("binarySocket()", () => {
     it("leaves small frames plain and resets compression at each message boundary", () => {

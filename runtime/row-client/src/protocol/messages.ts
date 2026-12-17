@@ -176,6 +176,9 @@ export interface SaveReport {
 
 /** A request to compile and install a bundle in one space. */
 export interface SavePattern extends Session {
+  /** Original installation time carried to the signer across retries. */
+  readonly createdAtMs?: bigint;
+
   readonly branch?: bigint;
   readonly condition?: SaveCondition;
 

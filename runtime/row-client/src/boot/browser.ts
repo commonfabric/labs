@@ -154,6 +154,8 @@ export const host = new BrowserHost({
   root,
   document: first.document,
   sessionId: config.session,
+  // A relay reset replaces the signing session while the browser socket stays open.
+  recoverSaves: () => socket?.readyState === WebSocket.OPEN,
   codec: {
     ...codec,
     encodeGesture(gesture) {

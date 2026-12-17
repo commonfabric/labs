@@ -327,6 +327,10 @@ export function writeAdministration(m: SourceFrame, fields: [number, Bytes][]) {
   };
   if (m.kind === "save") {
     if (m.branch !== undefined) fields.push(branchField(m.branch));
+    if (m.createdAtMs !== undefined) {
+      const time = m.createdAtMs;
+      add(16, (w) => w.u64(time));
+    }
     const c = m.condition;
     if (c) {
       add(7, (w) => {
@@ -394,6 +398,7 @@ export function readAdministration(
 ): SourceFrame {
   const seen = new Set<number>();
   let branch: bigint | undefined, revision: bigint | undefined;
+  let createdAtMs: bigint | undefined;
   let guests: string[] | undefined;
   let edits: SavePattern["edits"];
   let condition: SaveCondition | undefined, report: SaveReport | undefined;
@@ -405,7 +410,7 @@ export function readAdministration(
       m.kind === "bundle"
         ? tag !== 10
         : m.kind === "save"
-        ? tag !== 14 && (tag < 6 || tag > 9)
+        ? tag !== 16 && tag !== 14 && (tag < 6 || tag > 9)
         : tag !== 15 && (tag < 8 || tag > 12)
     ) return;
     if (seen.has(tag)) throw new TypeError("Duplicate administration field");
@@ -446,6 +451,9 @@ export function readAdministration(
       case 11:
         bundleId = f.bytes(32).toHex();
         break;
+      case 16:
+        createdAtMs = f.u64();
+        break;
       case 15:
         guests = f.list(() => text(f.text()));
         if (!guests.length) throw new TypeError("Empty guest inventory");
@@ -477,6 +485,7 @@ export function readAdministration(
     ...m,
     ...route,
     ...(branch !== undefined && { branch }),
+    ...(createdAtMs !== undefined && { createdAtMs }),
     ...(revision !== undefined && { revision }),
     ...(condition && { condition }),
     ...(edits && { edits }),

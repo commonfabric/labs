@@ -2,9 +2,7 @@
 
 import { newestBuild } from "./reload.ts";
 
-const boot = typeof document === "undefined"
-  ? null
-  : document.getElementById("boot");
+const boot = document.getElementById("boot");
 if (boot && history.state?.cfUpdate) {
   const config = JSON.parse(boot.textContent!);
   const build = await newestBuild(
@@ -26,7 +24,10 @@ if (boot && history.state?.cfUpdate) {
   } finally {
     URL.revokeObjectURL(entry);
   }
-} else {
+} else if (boot) {
   // deno-lint-ignore cf-imports/no-inline-module-import -- Only the selected build may adopt the page and its socket.
-  await import("../../demo/main.ts");
+  await import("./browser.ts");
+} else {
+  // deno-lint-ignore cf-imports/no-inline-module-import -- A static page uses the dedicated worker asset.
+  await import("../../demo/native.ts");
 }

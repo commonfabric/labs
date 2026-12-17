@@ -5,6 +5,7 @@ import { dirname, join, resolve } from "@std/path";
 import { sha256 } from "@commonfabric/content-hash";
 import {
   decodeExecutablePlan,
+  type ExecutablePlan,
   parsePlanLock,
 } from "@commonfabric/pattern-compiler/plan";
 
@@ -291,6 +292,46 @@ function stop(child: Deno.ChildProcess) {
   }
 }
 
+/** Finds the main composer's title in the template that owns the send.
+ * Hole numbers are local to each conditional arm of the same view. */
+function composerTitle(
+  plan: ExecutablePlan,
+  handler: number,
+  action: string,
+  hole: number,
+) {
+  for (const template of plan.templates.values()) {
+    const nodes = [template.root];
+    while (nodes.length) {
+      const node = nodes.pop()!;
+      if ("children" in node) {
+        for (const child of node.children) nodes.push(child);
+      }
+      if (!("events" in node)) continue;
+      for (const event of node.events.values()) {
+        const { target } = event;
+        if (
+          target.variant !== "Reviewed" || target.handler !== handler ||
+          String(target.node) !== action || !target.discloses.has(hole)
+        ) continue;
+        // The composer sets both erase and inThread to false.
+        if (
+          event.arguments.size !== 2 ||
+          ![...event.arguments.values()].every((arg) => {
+            if (arg.variant !== "Constant") return false;
+            const c = plan.constants[arg.value];
+            return c.variant === "Value" && c.value.variant === "Bool" &&
+              !c.value.value;
+          })
+        ) continue;
+        const column = template.holes.get(hole)?.field;
+        if (column !== undefined) return { view: template.view, column };
+      }
+    }
+  }
+  throw new Error("Missing composer title binding");
+}
+
 /** Keeps each parked directory immutable while a measured server owns its copy. */
 export async function install(
   base: string,
@@ -555,16 +596,14 @@ export async function install(
     }
     const fields = app.lock.fields[session].active;
     const plan = decodeExecutablePlan(await Deno.readFile(app.plans[0]));
-    const columns = new Map<number, number>();
-    for (const [view, { template }] of plan.views) {
-      if (template === undefined) continue;
-      const column = plan.templates.get(template)?.holes.get(metadata.holes[0])
-        ?.field;
-      if (column !== undefined) columns.set(view, column);
-    }
     chat = {
       ...metadata,
-      columns,
+      title: composerTitle(
+        plan,
+        submit,
+        metadata.send.action,
+        metadata.holes[0],
+      ),
       session,
       draft: fields.draft,
       editing: fields.editing,

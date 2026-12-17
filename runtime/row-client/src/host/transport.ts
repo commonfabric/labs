@@ -115,7 +115,7 @@ class SocketSigner {
   readonly #pending = new Map<number, Lookup>();
   #request = 0xffff_ffff;
   #seq = 0n;
-  skipped?: () => void;
+  skipped?: (seq: bigint) => void;
 
   constructor(
     readonly socket: WebSocket,
@@ -156,7 +156,7 @@ class SocketSigner {
         throw new Error("Space signing coordinates unavailable");
       }
       this.#pending.delete(reply.requestId);
-      this.skipped?.();
+      this.skipped?.(reply.seq);
       pending.ready.resolve();
       return true;
     } else if (bytes[5] === 6) {
@@ -291,8 +291,19 @@ class SocketSigner {
         this.binding,
         this.key,
         ++this.#seq,
-        createdAtMs,
+        request.createdAtMs ?? createdAtMs,
       );
+  }
+
+  /** Releases every write sharing the expired lookup. A late resolution
+   * still advances the direct consumer's sequence as an unmatched reply. */
+  cancelLookup(pending: Promise<void>, reason: Error) {
+    for (const [id, lookup] of this.#pending) {
+      if (lookup.ready.promise !== pending) continue;
+      this.#pending.delete(id);
+      lookup.ready.reject(reason);
+      return;
+    }
   }
 
   end(error: Error) {
@@ -361,16 +372,37 @@ export function bindBootstrapKey(
   }
 }
 
+/** Accounts for private resolutions in a direct socket consumer's transcript. */
+export function onSigningLookup(
+  socket: WebSocket,
+  consumed: (seq: bigint) => void,
+) {
+  const signer = signers.get(socket);
+  if (!signer) throw new Error("Missing signing session");
+  signer.skipped = consumed;
+}
+
 /** Signs a direct socket invocation on the same sequence as the host. */
 export async function signSocketInvocation(
   socket: WebSocket,
   request: Invocation,
   reviewed: boolean | "terminal" = false,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const signer = signers.get(socket);
   if (!signer) throw new Error("Missing signing session");
   const pending = signer.prepare(request);
-  if (pending) await pending;
+  if (pending) {
+    const cancel = () => signer.cancelLookup(pending, signal!.reason);
+    signal?.addEventListener("abort", cancel);
+    try {
+      await pending;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
+    signal?.throwIfAborted();
+  }
   return signer.sign(request, reviewed);
 }
 

@@ -64,8 +64,18 @@ export interface RowPeer {
     spaceId: string;
     root: { instanceId: string; rootViewId: number };
   };
+  /** Signs logical writes at the authenticated socket boundary. */
+  sign?(
+    request: EventMessage | SavePattern,
+    signal: AbortSignal,
+  ): Promise<Bytes>;
+
   send(bytes: Bytes): void;
-  listen(deliver: (bytes: Bytes) => void, close: () => void): void;
+  listen(
+    deliver: (bytes: Bytes) => void,
+    close: () => void,
+    consumed?: (seq: bigint) => void,
+  ): void;
   close(): void;
 }
 
@@ -93,13 +103,19 @@ export class MountSession {
   constructor(peer: RowPeer, lost: () => void) {
     this.#peer = peer;
     this.#lost = lost;
-    peer.listen((bytes) => {
-      try {
-        this.#receive(bytes);
-      } catch {
-        this.close(new MountError("EIO"));
-      }
-    }, () => this.close());
+    peer.listen(
+      (bytes) => {
+        try {
+          this.#receive(bytes);
+        } catch {
+          this.close(new MountError("EIO"));
+        }
+      },
+      () => this.close(),
+      (seq) => {
+        if (seq !== ++this.#seq) this.close(new MountError("EIO"));
+      },
+    );
   }
 
   /** Only transport loss permits an automatic reconnect. */
@@ -201,10 +217,8 @@ export class MountSession {
   /** Reuses the save identity across sessions and only refreshes request correlation. */
   async save(input: SavePattern) {
     const requestId = ++this.#id;
-    const result = await this.#request(
-      requestId,
-      encodeMessage({ ...input, requestId }),
-    );
+    const request = { ...input, requestId };
+    const result = await this.#exchange(this.#requests, requestId, request);
     if (
       result.kind !== "saved" ||
       result.clientEventId !== undefined &&
@@ -230,22 +244,7 @@ export class MountSession {
 
   /** Waits for the matching outcome even when unrelated frames arrive. */
   async invoke(event: EventMessage) {
-    this.check();
-    const id = event.clientEventId;
-    if (this.#events.has(id)) throw new MountError("EAGAIN");
-    const pending = Promise.withResolvers<EventOutcome>();
-    this.#events.set(id, pending);
-    const timeout = setTimeout(
-      () => pending.reject(new MountError("EAGAIN")),
-      30000,
-    );
-    try {
-      this.#send(encodeMessage(event));
-      return await pending.promise;
-    } finally {
-      clearTimeout(timeout);
-      this.#events.delete(id);
-    }
+    return await this.#exchange(this.#events, event.clientEventId, event);
   }
 
   /** Releases the connection and every pending wait. */
@@ -259,20 +258,49 @@ export class MountSession {
     this.#peer.close();
   }
 
-  async #request(id: number, bytes: Bytes) {
+  #request(id: number, bytes: Bytes) {
+    return this.#exchange(this.#requests, id, bytes);
+  }
+
+  /** One deadline covers signing, transmission and the correlated reply. */
+  async #exchange<K, T>(
+    waits: Map<K, Awaiting<T>>,
+    id: K,
+    request: Bytes | EventMessage | SavePattern,
+  ) {
     this.check();
-    const pending = Promise.withResolvers<Reply>();
-    this.#requests.set(id, pending);
-    const timeout = setTimeout(
-      () => pending.reject(new MountError("EAGAIN")),
-      30000,
-    );
+    if (waits.has(id)) throw new MountError("EAGAIN");
+    const pending = Promise.withResolvers<T>();
+    waits.set(id, pending);
+    const signing = new AbortController();
+    const timeout = setTimeout(() => {
+      const error = new MountError("EAGAIN");
+      pending.reject(error);
+      signing.abort(error);
+    }, 30000);
     try {
-      this.#send(bytes);
+      if (request instanceof Uint8Array) {
+        this.#send(request);
+      } else if (
+        !this.#peer.sign || (request.kind === "save" && request.check)
+      ) {
+        this.#send(encodeMessage(request));
+      } else {
+        this.#peer.sign(request, signing.signal).then(
+          (bytes) => {
+            if (!signing.signal.aborted && !this.#error) this.#send(bytes);
+          },
+          (error) =>
+            pending.reject(
+              error instanceof MountError ? error : new MountError("EIO"),
+            ),
+        );
+      }
       return await pending.promise;
     } finally {
       clearTimeout(timeout);
-      this.#requests.delete(id);
+      signing.abort(this.#error);
+      waits.delete(id);
     }
   }
 

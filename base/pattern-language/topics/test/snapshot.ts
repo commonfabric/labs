@@ -13,7 +13,6 @@ import {
 import {
   type Bytes,
   decodeServerMessage,
-  encodeMessage,
   FrameReader,
   FrameWriter,
 } from "@commonfabric/row-client/protocol";
@@ -24,6 +23,7 @@ import {
   openSession,
   type SessionSigners,
 } from "../../../../runtime/row-client/demo/session.ts";
+import { signSocketInvocation } from "../../../../runtime/row-client/src/host/transport.ts";
 
 /** Public fields of a board export needed by the four creation verbs. */
 export interface SnapshotTopic {
@@ -243,8 +243,9 @@ export async function seed(
           end++;
         }
         const batch = rows.slice(i, end);
-        const clientEventId = crypto.randomUUID().replaceAll("-", "");
-        const message = encodeMessage({
+        const clientEventId = crypto.getRandomValues(new Uint8Array(32))
+          .toHex();
+        const message = await signSocketInvocation(socket, {
           kind: "event",
           clientEventId,
           handler: verb,
