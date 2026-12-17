@@ -186,7 +186,7 @@ impl SpaceInstance {
     }
 
     pub(super) fn owners(&self) -> impl Iterator<Item = super::PrincipalId> + '_ {
-        self.subjects.iter().filter_map(|&subject| match subject {
+        self.queue_roles().filter_map(|(subject, _)| match subject {
             Subject::Principal(id) if self.role(id) == Some(Role::Owner) => Some(id),
             _ => None,
         })

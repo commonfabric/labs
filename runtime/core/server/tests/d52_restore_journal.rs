@@ -858,3 +858,104 @@ async fn failed_stream_append_cannot_certify_a_backup_after_writer_drop() -> Hos
     assert_eq!(error.to_string(), "Stale restore journal");
     Ok(())
 }
+
+#[tokio::test]
+async fn missing_initial_marker_prevents_the_space_commit() -> HostResult<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let grant = signed(
+        &mut owner,
+        target,
+        61,
+        SpaceVerb::Grant(person(2), Role::Reader),
+        1,
+    )
+    .await;
+    let journal = sharded_path(&root.join("restore"), target.0);
+    let saved = temp.path().join("saved");
+    fs::rename(&journal, &saved)?;
+    fs::create_dir(&journal)?;
+    owner
+        .send(Message::Binary(
+            ClientMessage::Event(grant).encode()?.into(),
+        ))
+        .await?;
+    let _ = timeout(LIMIT, owner.next()).await?;
+    drop(owner);
+    fs::remove_dir(&journal)?;
+    fs::rename(saved, journal)?;
+    server.stop().await;
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    assert_eq!(
+        rusqlite::Connection::open(db)?.query_row(
+            "SELECT count(*) FROM events WHERE retry_key=?",
+            [[61u8; 32]],
+            |r| r.get::<_, usize>(0)
+        )?,
+        0
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_admin_capture_after_streaming_leave_stays_incomplete() -> HostResult<()> {
+    use rusqlite::Connection;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let target = (id(1), create(&mut owner, &genesis(1, 1, 7)).await);
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    let journal = sharded_path(&root.join("restore"), target.0);
+    let backup = temp.path().join("backup");
+    Connection::open(&db)?.execute("VACUUM INTO ?", [backup.to_str().unwrap()])?;
+    let mut reader = server.connect(2).await;
+    commit(&mut reader, target, 55, SpaceVerb::Leave).await;
+    Connection::open(journal.with_extension("entries"))?.execute_batch(
+        "CREATE TRIGGER fail_revoke BEFORE INSERT ON statements WHEN NEW.kind='revocations' BEGIN
+         SELECT RAISE(ABORT,'injected revocation failure'); END;",
+    )?;
+    let revocation = commonfabric_core_identity::Revocation::sign(
+        &key(1),
+        key(1).did().clone(),
+        Target::Delegate(key(3).did().clone()),
+    )?;
+    let args = commonfabric_core_abi::space::arguments(
+        &[(1, call::Value::Bytes(revocation.encode()?))].into(),
+    )
+    .unwrap();
+    let revoke = event(target, 62, SpaceVerbId::RevokeDelegation, args, None);
+    owner
+        .send(Message::Binary(
+            ClientMessage::Event(revoke).encode()?.into(),
+        ))
+        .await?;
+    let _ = timeout(LIMIT, owner.next()).await?;
+    drop((owner, reader));
+    server.stop().await;
+    assert_eq!(
+        Connection::open(&db)?.query_row("SELECT count(*) FROM revocations", [], |r| r
+            .get::<_, usize>(0))?,
+        1
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(journal)?)?["streaming"],
+        true
+    );
+    assert_eq!(
+        Directory::restore_backup(&root, target.0, &backup, false)
+            .unwrap_err()
+            .to_string(),
+        "Stale restore journal"
+    );
+    Ok(())
+}

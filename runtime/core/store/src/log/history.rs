@@ -209,7 +209,11 @@ fn read_batch_from(db: &Database, batch: u64, materialize: bool) -> Result<Optio
         .map(|bytes| {
             let (mut record, external) = decode_at(batch, &bytes)?;
             let references = if external {
-                super::arguments::restore(materialize.then_some(db), &mut record)?
+                super::arguments::restore(
+                    materialize.then_some(db),
+                    &mut record,
+                    bytes.starts_with(super::codec::EVIDENCE_PREFIX),
+                )?
             } else {
                 vec![]
             };

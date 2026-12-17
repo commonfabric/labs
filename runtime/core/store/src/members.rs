@@ -461,6 +461,18 @@ impl Store {
         self.write(|w| w.change_member(None, subject, role, Cause::Projection, None, None))
     }
 
+    /// The last membership transition, skipping invitation-only positions.
+    pub fn last_member_change(&self) -> Result<Option<Change>> {
+        let sql = "SELECT detail FROM authority_log
+                   WHERE detail IS NOT NULL ORDER BY position DESC LIMIT 1";
+        self.db()
+            .query(sql, [], |r| r.get::<_, Vec<u8>>(0))?
+            .pop()
+            .as_deref()
+            .map(decode)
+            .transpose()
+    }
+
     /// Reads the ordered owner view, before host authorization.
     pub fn member_changes(&self) -> Result<Vec<Change>> {
         self.db()

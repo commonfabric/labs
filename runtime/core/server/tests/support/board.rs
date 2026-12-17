@@ -50,7 +50,7 @@ pub fn seed(
         .collect::<Vec<_>>();
     inputs.retain(|[_, r, f]| !wishes.contains(&(*r, *f)));
     let mut members = std::collections::BTreeMap::new();
-    if let Some((&input, interface)) =
+    while let Some((&input, interface)) =
         plan.inputs
             .iter()
             .find_map(|(id, def)| match plan.types[def.ty.0 as usize] {
@@ -62,7 +62,14 @@ pub fn seed(
     {
         let contract = &plan.interface.requires[&interface];
         use commonfabric_core_server::exec_core::MemberInput;
-        let field = contract.outputs.first_key_value().unwrap().0.0;
+        let field = contract
+            .outputs
+            .iter()
+            .find(|(_, f)| f.name.current.index_key() == b"title")
+            .or_else(|| contract.outputs.first_key_value())
+            .unwrap()
+            .0
+            .0;
         let input = input.0;
         let [_, r, f] = *inputs.iter().find(|v| v[0] == input).unwrap();
         inputs.retain(|v| (v[1], v[2]) != (r, f));
@@ -75,8 +82,14 @@ pub fn seed(
         provider.header.lineage = LineageId([10; 32]);
         let path = dir.join("note.plan");
         fs::write(&path, encode_executable(&provider).unwrap()).unwrap();
-        paths.push(path);
-        let collection = [8; 32];
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+        let collection = if compiled.updated_lock.fields[&r].active.get("archive") == Some(&f) {
+            [9; 32]
+        } else {
+            [8; 32]
+        };
         members.insert(
             input,
             MemberInput {
@@ -102,8 +115,22 @@ pub fn seed(
 }
 
 /// Bind the card to the shared title written by the rename handler.
-fn project_card(dir: &Path, plan: &ExecutablePlan, lock: &commonfabric_core_compiler::PlanLock) {
+fn project_card(
+    dir: &Path,
+    plan: &ExecutablePlan,
+    lock: &commonfabric_core_compiler::PlanLock,
+    count: u8,
+) {
     use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::{
+        events::{
+            Admission, AdmissionConfig, EventTarget, IngressReservations, PrincipalId,
+            ReadAdmission,
+        },
+        log::EventOutcome,
+        sequencer::{BatchLimits, BatchOptions, EventOverlay, Sequencer},
+        space::SpaceEvent,
+    };
     use commonfabric_core_store::{
         instances::{Instance, InterfaceSource},
         schema::key::Kind,
@@ -143,33 +170,138 @@ fn project_card(dir: &Path, plan: &ExecutablePlan, lock: &commonfabric_core_comp
         .find_map(|input| match plan.types[input.ty.0 as usize] {
             TypeDef::Reference {
                 kind: RefKind::Members { interface },
-            } => Some(FieldId(
-                plan.interface.requires[&interface]
-                    .outputs
-                    .first_key_value()
-                    .unwrap()
-                    .0
-                    .0,
-            )),
+            } => plan.interface.requires[&interface]
+                .outputs
+                .iter()
+                .find(|(_, f)| f.name.current.index_key() == b"title")
+                .map(|(id, _)| FieldId(id.0)),
             _ => None,
         })
         .unwrap();
+    // The subscriber renders the card. A separate export reads the archive.
+    let mut collections = vec![(Id::from_bytes([8; 32]), 1u8)];
+    if lock
+        .exports
+        .active
+        .contains_key("input:entry#default.archive")
+    {
+        collections.push((Id::from_bytes([9; 32]), count));
+    } else {
+        assert_eq!(count, 1);
+    }
+    let config = AdmissionConfig::default();
+    let block = IngressReservations::open(&mut store, config.block_size, 0, |_| Ok(()))
+        .unwrap()
+        .take_block(&mut store)
+        .unwrap();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let target = EventTarget {
+        instance: *commonfabric_core_server::resolve::space_instance(&store)
+            .unwrap()
+            .as_bytes(),
+        handler: commonfabric_core_exec::space_instance::SpaceVerbId::Bind as u32,
+        owning_row: None,
+    };
+    let Admission::New(admission) = ReadAdmission::open(&store, config, block)
+        .unwrap()
+        .admit(
+            PrincipalId(installed::id(1)),
+            target,
+            Some(vec![count; 32]),
+            time,
+            time,
+        )
+        .unwrap()
+        .unwrap()
+    else {
+        panic!()
+    };
+    let binding = InterfaceSource {
+        lineage: source.lineage.0,
+        relation: relation.0,
+        row: row.id,
+        columns: [(field.0, column.0)].into(),
+    };
+    let inputs = collections
+        .iter()
+        .map(|(id, n)| (id.as_bytes(), n))
+        .collect::<Vec<_>>();
+    let digest = commonfabric_core_ir::bundle::content_hash(
+        &rmp_serde::to_vec(&(inputs, member.id.as_bytes(), &binding)).unwrap(),
+    );
+    let event = SpaceEvent {
+        admission: &admission,
+        space: installed::id(7),
+        signer: None,
+        review: None,
+        provenance: None,
+        arguments_digest: digest,
+        now_ms: time,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let copy = tmp.path().join("replay.sqlite");
+    rusqlite::Connection::open(store.path())
+        .unwrap()
+        .execute("VACUUM INTO ?", [copy.to_str().unwrap()])
+        .unwrap();
+    let report = Sequencer::open(&mut store, BatchLimits::default())
+        .unwrap()
+        .submit_space(
+            &event,
+            EventOverlay::new(EventOutcome::Accepted(vec![])),
+            BatchOptions::default(),
+            |tx| {
+                for &(collection, count) in &collections {
+                    for i in 0..count {
+                        let occurrence = if i == 0 {
+                            member.id
+                        } else {
+                            Id::from_bytes([i; 32])
+                        };
+                        tx.writer.project_interface(
+                            collection,
+                            occurrence,
+                            &member,
+                            binding.clone(),
+                            &[(field, Kind::Text)].into(),
+                        )?;
+                    }
+                }
+                Ok(Value::Unit.into())
+            },
+        )
+        .unwrap();
+    let mut replay = Store::open(&copy).unwrap();
     store
-        .write(|w| {
-            w.project_interface(
-                Id::from_bytes([8; 32]),
-                member.id,
-                &member,
-                InterfaceSource {
-                    lineage: source.lineage.0,
-                    relation: relation.0,
-                    row: row.id,
-                    columns: [(field.0, column.0)].into(),
-                },
-                &[(field, Kind::Text)].into(),
+        .read(|s| {
+            Sequencer::open(&mut replay, BatchLimits::default())?.replay_batch(
+                s,
+                report.durable.generation,
+                report.durable.batch,
+                &mut |_, _, _| panic!(),
+                BatchOptions::default(),
             )
         })
         .unwrap();
+    for (collection, count) in collections {
+        let rows = |db: &Store, batch| {
+            db.read(|s| {
+                s.projected_interfaces(collection, field, Some(batch), &[], |k, id| s.get(k, id))
+            })
+            .unwrap()
+        };
+        assert!(rows(&replay, report.durable.batch - 1).is_empty());
+        assert!(rows(&store, report.durable.batch - 1).is_empty());
+
+        assert_eq!(rows(&store, report.durable.batch).len(), count as usize);
+        assert_eq!(
+            rows(&replay, report.durable.batch),
+            rows(&store, report.durable.batch)
+        );
+    }
     store.park().unwrap();
 }
 
@@ -178,6 +310,16 @@ pub async fn populate(
     plan: &ExecutablePlan,
     lock: &commonfabric_core_compiler::PlanLock,
     size: u64,
+) -> Value {
+    populate_members(dir, plan, lock, size, 1).await
+}
+
+pub async fn populate_members(
+    dir: &Path,
+    plan: &ExecutablePlan,
+    lock: &commonfabric_core_compiler::PlanLock,
+    size: u64,
+    count: u8,
 ) -> Value {
     use super::socket::key;
     use commonfabric_core_client::{Client, Credentials, Entity, Journal, at, parse_lenient};
@@ -261,7 +403,7 @@ pub async fn populate(
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
     if cards {
-        project_card(dir, plan, lock);
+        project_card(dir, plan, lock, count);
     }
     let store = Store::open(installed::path(dir, 7)).unwrap();
     let key = RelationKey {

@@ -229,49 +229,54 @@ fn append(db: &Database, output: &mut Vec<Piece>, bytes: &[u8]) -> Result<()> {
 
 const INVALID: Error = Error::Format("Invalid logged argument reference");
 
+fn values(record: &mut BatchRecord, evidence: bool) -> impl Iterator<Item = &mut Vec<u8>> {
+    record.events.iter_mut().flat_map(move |event| {
+        event
+            .arguments
+            .iter_mut()
+            .map(|arg| &mut arg.value)
+            .chain(event.evidence.iter_mut().filter(move |_| evidence))
+    })
+}
+
 /// Encodes the durable record, keeping standalone batch encodings self-contained.
 pub(crate) fn store(db: &Database, record: &mut BatchRecord) -> Result<Vec<u8>> {
-    if !record
-        .events
-        .iter()
-        .flat_map(|event| &event.arguments)
-        .any(|arg| arg.value.len() > 2 * INLINE_UNITS)
+    let evidence = record.events.iter().any(|e| {
+        e.evidence
+            .as_ref()
+            .is_some_and(|v| v.len() > 2 * INLINE_UNITS)
+    });
+    if !evidence
+        && !record
+            .events
+            .iter()
+            .flat_map(|event| &event.arguments)
+            .any(|arg| arg.value.len() > 2 * INLINE_UNITS)
     {
         return Ok(record.encode()?);
     }
     let mut inputs = Vec::new();
-    for arg in record
-        .events
-        .iter_mut()
-        .flat_map(|event| &mut event.arguments)
-    {
-        let stored =
-            rmp_serde::to_vec(&(arg.value.len(), pieces(db, &arg.value)?)).map_err(|_| INVALID)?;
-        inputs.push(std::mem::replace(&mut arg.value, stored));
+    for arg in values(record, evidence) {
+        let stored = rmp_serde::to_vec(&(arg.len(), pieces(db, arg)?)).map_err(|_| INVALID)?;
+        inputs.push(std::mem::replace(arg, stored));
     }
-    let encoded = codec::encode_external(record)?;
-    for (arg, input) in record
-        .events
-        .iter_mut()
-        .flat_map(|event| &mut event.arguments)
-        .zip(inputs)
-    {
-        arg.value = input;
+    let encoded = codec::encode_external(record, evidence)?;
+    for (arg, input) in values(record, evidence).zip(inputs) {
+        *arg = input;
     }
     Ok(encoded)
 }
 
 /// Rehydrates argument bytes for replay and identifies each reference for trim.
-pub(super) fn restore(db: Option<&Database>, record: &mut BatchRecord) -> Result<Vec<[u8; 32]>> {
+pub(super) fn restore(
+    db: Option<&Database>,
+    record: &mut BatchRecord,
+    evidence: bool,
+) -> Result<Vec<[u8; 32]>> {
     let mut hashes = Vec::new();
-    for arg in record
-        .events
-        .iter_mut()
-        .flat_map(|event| &mut event.arguments)
-    {
-        let (len, pieces): (usize, Vec<Piece>) =
-            rmp_serde::from_slice(&arg.value).map_err(|_| INVALID)?;
-        if rmp_serde::to_vec(&(len, &pieces)).map_err(|_| INVALID)? != arg.value {
+    for arg in values(record, evidence) {
+        let (len, pieces): (usize, Vec<Piece>) = rmp_serde::from_slice(arg).map_err(|_| INVALID)?;
+        if rmp_serde::to_vec(&(len, &pieces)).map_err(|_| INVALID)? != *arg {
             return Err(INVALID);
         }
         let mut bytes = Vec::new();
@@ -299,7 +304,7 @@ pub(super) fn restore(db: Option<&Database>, record: &mut BatchRecord) -> Result
             if bytes.len() != len {
                 return Err(INVALID);
             }
-            arg.value = bytes;
+            *arg = bytes;
         }
     }
     Ok(hashes)

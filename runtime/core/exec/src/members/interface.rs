@@ -88,6 +88,8 @@ impl<F: FnMut(PlanHash) -> Result<Option<Vec<u8>>>> Plans<F> {
 
 /// A verified member's export at the writer's current position.
 pub struct Projection {
+    /// Physical source of a direct row projection, when the export preserves identity.
+    pub source: Option<(commonfabric_core_store::schema::RelationKey, Id)>,
     pub existence: u32,
     pub fields: BTreeMap<FieldId, ResultField>,
 }
@@ -246,12 +248,24 @@ impl Interface {
                 .map(|(&id, f)| (id, f.kind))
                 .collect();
             self.index(writer, occurrence, Some(&row))?;
-            writer.put_interface(
+            let source = projection.source.map(|(key, id)| {
+                commonfabric_core_store::instances::InterfaceSource {
+                    lineage: key.lineage.0,
+                    relation: key.relation.0,
+                    row: *id.as_bytes(),
+                    columns: map
+                        .iter()
+                        .map(|(local, remote)| (local.0, remote.0))
+                        .collect(),
+                }
+            });
+            writer.write_interface(
                 self.collection,
                 occurrence,
                 &row,
                 &kinds,
                 &Vec::from_iter(inputs),
+                source,
             )?;
             Ok(Refresh {
                 occurrence,
@@ -559,6 +573,24 @@ impl Projection {
             fields.insert(field, result);
         }
         Ok(Self {
+            source: match (plan.queries[&plan.views[&view].query].nodes.as_slice(), row) {
+                (
+                    [
+                        QueryNode {
+                            operator: Operator::Scan { relation },
+                            ..
+                        },
+                    ],
+                    Ok(row),
+                ) => Some((
+                    commonfabric_core_store::schema::RelationKey {
+                        lineage: plan.header.lineage,
+                        relation: *relation,
+                    },
+                    row.id,
+                )),
+                _ => None,
+            },
             existence: class(&existence)?,
             fields,
         })

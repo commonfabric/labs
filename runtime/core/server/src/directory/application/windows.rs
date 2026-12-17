@@ -509,16 +509,29 @@ pub(super) enum Review<'a> {
 // The wire slot is the ordinal of the containing list window. Region
 // templates inherit their parent's slot and the subscription root uses zero.
 fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Option<views::Slot> {
-    let mut work = vec![(plan.views.get(&root)?.template?, 0)];
+    review_path(plan, root, target).map(|p| p.0)
+}
+
+fn review_path(
+    plan: &ExecutablePlan,
+    root: ViewId,
+    target: TemplateId,
+) -> Option<(views::Slot, std::collections::BTreeSet<ViewId>)> {
+    let mut work = vec![(
+        plan.views.get(&root)?.template?,
+        0,
+        std::collections::BTreeSet::from([root]),
+    )];
     let mut seen = std::collections::BTreeSet::new();
     let mut found = None;
-    while let Some((id, slot)) = work.pop() {
+    while let Some((id, slot, mut path)) = work.pop() {
         if !seen.insert((id, slot)) {
             continue;
         }
         let template = plan.templates.get(&id)?;
+        path.insert(template.view);
         if id == target {
-            if found.replace((template.view, slot)).is_some() {
+            if found.replace(((template.view, slot), path)).is_some() {
                 return None;
             }
             continue;
@@ -530,11 +543,13 @@ fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Optio
                 | TemplateNode::Component { children, .. }
                 | TemplateNode::Fragment { children } => nodes.extend(children),
                 TemplateNode::List { window, item, .. } => {
-                    work.push((*item, views::window_id(plan, window).ok()?))
+                    work.push((*item, views::window_id(plan, window).ok()?, path.clone()))
                 }
-                TemplateNode::Region { arms, default, .. } => {
-                    work.extend(arms.values().chain(default).map(|id| (*id, slot)))
-                }
+                TemplateNode::Region { arms, default, .. } => work.extend(
+                    arms.values()
+                        .chain(default)
+                        .map(|id| (*id, slot, path.clone())),
+                ),
                 _ => {}
             }
         }
@@ -642,7 +657,10 @@ impl Live {
             &bindings,
             &authority,
         );
+        let (_, selected) = review_path(plan, request.view, id)?;
         let members = ui::collection(
+            &projection.classes,
+            &selected,
             self,
             peer,
             &installed,
@@ -654,6 +672,14 @@ impl Live {
                 .as_ref()
                 .map(|b| (b, &projection.contextual)),
         )?;
+        let mut scoped;
+        if let Some(ui::Members::Configured(provider)) = &members
+            && !provider.deferred.is_empty()
+        {
+            scoped = eval.world.clone();
+            scoped.deferred.extend_from_slice(&provider.deferred);
+            eval.world = &scoped;
+        }
         if let Some(members) = &members {
             eval.query_bindings = Some(members.bindings());
         }
@@ -666,6 +692,7 @@ impl Live {
                 &display,
                 labels,
                 ui::is_directory(&installed),
+                Some(&selected),
             )?
             .ok()?;
         let owners = projected::owners(&eval, &request, display, &image, labels).ok()?;

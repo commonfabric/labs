@@ -1088,6 +1088,7 @@ impl Store {
                 text_appends: RefCell::default(),
                 text_merges: RefCell::default(),
                 text_resets: RefCell::default(),
+                committing_batch: Cell::new(None),
                 space_changes: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
@@ -1451,7 +1452,6 @@ fn current_metadata(db: &Database) -> Result<bool> {
          AND EXISTS (SELECT 1 FROM pragma_table_info('invitations') WHERE name='space_name')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='sender_rows' AND type='table')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='file_refs' AND type='table')
-         AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='retire_reviewed_origin' AND type='trigger')
          AND EXISTS (SELECT 1 FROM sqlite_schema WHERE name='event_provenance' AND type='table')
          AND (SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN
               ('publications','release_statements','follows','standing_follows','upgrade_records','follow_log'))=6",
@@ -1491,6 +1491,7 @@ pub struct Writer<'a> {
     text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
     pub(crate) text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
+    pub(crate) committing_batch: Cell<Option<u64>>,
     pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,

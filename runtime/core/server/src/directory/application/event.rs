@@ -854,6 +854,7 @@ impl Live {
         }
         let mut changed = false;
         let mut session_changed = false;
+        let mut journal_guard = None;
         let outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
                 let EventOutcome::Invocation { receipt, .. } = EventOutcome::decode(&outcome)?
@@ -1136,6 +1137,14 @@ impl Live {
                             .plane_records
                             .iter()
                             .any(|p| matches!(p, PlaneRecord::ConsumedClaim { .. }));
+                        journal_guard = consumes_claim
+                            .then(|| {
+                                crate::directory::restore::Journal::begin(
+                                    &mut self.application.journal,
+                                    &store,
+                                )
+                            })
+                            .transpose()?;
                         let mut decision = overlay.0.commit_decision.clone();
                         let report = match commit_batch(
                             paired.clone(),
@@ -1245,6 +1254,9 @@ impl Live {
         } else {
             None
         };
+        if let Some(previous) = journal_guard {
+            crate::directory::restore::Journal::complete(&mut self.application.journal, previous);
+        }
         Ok((self, outcome, publication))
     }
 
@@ -1814,6 +1826,7 @@ impl Execution<'_> {
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
         }
         let mut claim = None;
+        let mut render_slice = None;
         if let Input::Verb(peer, message, _, settings) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
@@ -1850,7 +1863,7 @@ impl Execution<'_> {
                 )
             });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
-                let id = crate::directory::gesture::verify_gesture(
+                let approval = crate::directory::gesture::verify_gesture(
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,
@@ -1863,6 +1876,8 @@ impl Execution<'_> {
                 )
                 .map_err(|_| review_failure(peer, message))?
                 .ok_or_else(|| review_failure(peer, message))?;
+                let id = approval.id;
+                render_slice = approval.slice;
                 let consumed = ConsumedClaim {
                     class: self.application.public,
                     id,
@@ -2306,6 +2321,7 @@ impl Execution<'_> {
             });
         }
         let mut effects = Effects::default();
+        effects.render_slice = render_slice;
         if let Input::Issue(_, rule, ..) = input
             && let RulePrincipal::Writer {
                 agent: false,
@@ -3739,6 +3755,25 @@ fn commit_batch(
         events.push(event);
         overlay
     });
+    let mut queued = queued;
+    if let Some((peer, Some(message), _)) = caller
+        && let Some((_, anchor)) = peer.verified.interaction
+        && let Some(bytes) = message.evidence.as_deref()
+        && let Ok(envelope) = commonfabric_core_protocol::interaction::Signed::decode(bytes)
+    {
+        // The signature covers the argument digest. Arguments and the detached
+        // signature already have their own slots in this event.
+        let payload = envelope
+            .payload(anchor, None, commonfabric_core_identity::sha256)
+            .map_err(|_| binding::Error::Format("Invalid review payload"))?;
+        let mut evidence = b"CFRE\x01".to_vec();
+        evidence.extend((payload.len() as u32).to_le_bytes());
+        evidence.extend(payload);
+        if let Some(slice) = &effects.render_slice {
+            evidence.extend(slice);
+        }
+        queued.evidence = Some(evidence);
+    }
     events.push(queued);
     let mut signatures = BTreeMap::new();
     let mut signer_keys = BTreeMap::new();

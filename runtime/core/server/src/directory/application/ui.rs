@@ -351,7 +351,10 @@ impl Members<'_> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collection<'a>(
+    classes: &LabelStore,
+    views: &BTreeSet<ViewId>,
     live: &Live,
     peer: &Peer,
     installed: &InstancePlan,
@@ -379,57 +382,82 @@ pub(super) fn collection<'a>(
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
         let seed = install::bindings(live.core.store(), &installed.plan).ok()?;
-        let provider = live
-            .reader
-            .borrow_mut()
-            .read(|snapshot| {
-                Ok(crate::exec_core::Provider::configured(
-                    eval,
-                    assets,
-                    snapshot,
-                    labels,
-                    &seed,
-                    |collection, order, labels| {
-                        let batch = installed.branch.as_ref().map(|(view, _)| view.base_batch);
-                        snapshot.projected_interfaces(collection, order, batch, |key, id| {
-                            if let Some((branch, contextual)) = branch {
-                                // Contextual edits live in the directory branch log. The
-                                // projection has already applied its current policy checks.
-                                if key.lineage == installed.plan.header.lineage
-                                    && installed.plan.relations.contains_key(&key.relation)
-                                    && context::contextual(&installed.plan, key.relation)
-                                {
-                                    return Ok(contextual.get(&(key, *id)).cloned());
-                                }
-                                let clearance =
-                                    crate::describe::clearance_at(principal, labels, time);
-                                branch
-                                    .get(store, principal, &clearance, key, id)
-                                    .map(|row| row.cloned())
-                                    .map_err(|_| {
-                                        commonfabric_core_store::binding::Error::Format(
-                                            "Unreadable branch member",
-                                        )
-                                    })
-                            } else {
-                                snapshot.get(key, id)
+        let provider = crate::exec_core::Provider::configured(
+            eval,
+            assets,
+            classes,
+            views,
+            labels,
+            &seed,
+            |collection, order, labels| {
+                live.reader.borrow_mut().read(|snapshot| {
+                    let batch = installed.branch.as_ref().map(|(view, _)| view.base_batch);
+                    let removed = installed
+                        .branch
+                        .as_ref()
+                        .map_or(&[][..], |(_, image)| image.removed.as_slice());
+                    snapshot.projected_interfaces(collection, order, batch, removed, |key, id| {
+                        if let Some((branch, contextual)) = branch {
+                            // Contextual edits live in the directory branch log. The
+                            // projection has already applied its current policy checks.
+                            if key.lineage == installed.plan.header.lineage
+                                && installed.plan.relations.contains_key(&key.relation)
+                                && context::contextual(&installed.plan, key.relation)
+                            {
+                                return Ok(contextual.get(&(key, *id)).cloned());
                             }
-                        })
-                    },
-                    |classes, id| {
-                        crate::exec_core::roots::check_local_labels(
-                            &peer.verified,
-                            actor,
-                            reader,
-                            classes,
-                            time,
-                            std::iter::once(id),
-                        )
-                    },
+                            let clearance = crate::describe::clearance_at(principal, labels, time);
+                            branch
+                                .member_source(store, principal, &clearance, key, id)
+                                .map_err(|_| {
+                                    commonfabric_core_store::binding::Error::Format(
+                                        "Unreadable branch member",
+                                    )
+                                })
+                        } else {
+                            snapshot.get(key, id)
+                        }
+                    })
+                })
+            },
+            |classes, id| {
+                crate::exec_core::roots::check_local_labels(
+                    &peer.verified,
+                    actor,
+                    reader,
+                    classes,
+                    time,
+                    std::iter::once(id),
                 )
-                .ok())
-            })
-            .ok()??;
+            },
+            &mut |member, interface, field, labels| {
+                let id = *member.instance.as_bytes();
+                let mut child = live.instance_plan(
+                    peer,
+                    id,
+                    installed.branch.as_ref().map(|(v, _)| v.branch_id),
+                )?;
+                if child.hash != member.plan {
+                    return None;
+                }
+                child.ui = Some(Ui::load(store, &child.plan, id)?);
+                let mut data =
+                    live.execution()
+                        .project_for(principal, Some(peer), id, &child, true)?;
+                let assets = live.application.assets(store, member.plan).ok()?;
+                let provider = assets.root(member.plan)?.installed.verified();
+                let address = member
+                    .resolve_text(eval.plan(), &provider, &data.world, interface, field, false)
+                    .ok()?;
+                let (caller, _) = data.policy.session(&data.session, 0, &data.labels).ok()?;
+                let value = data
+                    .world
+                    .project_text(&mut data.labels, caller.clearance(), &provider, address)
+                    .ok()?;
+                commonfabric_core_exec::across::transfer(&value, &data.labels, labels).ok()
+            },
+        )
+        .ok()?;
         return Some(Some(Members::Configured(provider)));
     }
     if !is_directory(installed) {
@@ -946,7 +974,11 @@ impl Browser {
                 .application
                 .assets(live.core.store(), installed.hash)
                 .ok()?;
+            let mut views = super::reads::mounted(plan, request.view, false)?.0;
+            views.insert(request.view);
             collection(
+                &projection.classes,
+                &views,
                 live,
                 peer,
                 installed,
@@ -961,12 +993,20 @@ impl Browser {
         } else {
             None
         };
+        let mut scoped;
+        if let Some(Members::Configured(provider)) = &members
+            && !provider.deferred.is_empty()
+        {
+            scoped = eval.world.clone();
+            scoped.deferred.extend_from_slice(&provider.deferred);
+            eval.world = &scoped;
+        }
         if let Some(members) = &members {
             eval.query_bindings = Some(members.bindings());
         }
         let mut image = projection
             .mounted
-            .image(live, request, &eval, &display, labels, project)?
+            .image(live, request, &eval, &display, labels, project, None)?
             .inspect_err(|&error| *failure = Some((error, error.visible(world, &display, labels))))
             .ok()?;
         windows.origins = projection.origins;
@@ -1339,6 +1379,7 @@ impl ReadFailure {
 }
 
 impl MountedSearch {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn image(
         &self,
         live: &Live,
@@ -1347,9 +1388,18 @@ impl MountedSearch {
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
         directory: bool,
+        selected: Option<&BTreeSet<ViewId>>,
     ) -> Option<Result<views::Image, ReadFailure>> {
         let mut render = |evaluator: &Evaluator| {
-            view_image(eval.plan(), request, evaluator, display, labels, directory)
+            view_image(
+                eval.plan(),
+                request,
+                evaluator,
+                display,
+                labels,
+                directory,
+                selected,
+            )
         };
         if self.sites.is_empty() {
             return Some(render(eval));
@@ -1382,6 +1432,7 @@ pub(super) fn view_image(
     display: &commonfabric_core_kernel::Clearance,
     labels: &mut LabelDictionary,
     directory: bool,
+    selected: Option<&BTreeSet<ViewId>>,
 ) -> Result<views::Image, ReadFailure> {
     let params = request
         .params
@@ -1391,6 +1442,15 @@ pub(super) fn view_image(
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
+        if let Some(window) = nested
+            && selected.is_some_and(|set| !set.contains(&id))
+        {
+            image.insert(
+                (id, views::window_id(plan, window)?),
+                views::Output::default(),
+            );
+            return Ok(vec![]);
+        }
         let query = plan.views[&id].query;
         let args = if nested.is_none()
             || plan.queries[&query]
@@ -1656,7 +1716,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Per
                 let eval = Evaluator::new(
                     &verified, &world, &session, &identity, &bindings, &authority,
                 );
-                view_image(&plan, &request, &eval, &display, &mut labels, true).unwrap()
+                view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap()
             };
             let full = evaluate(scan());
             let narrowed = evaluate(page.unwrap_or_else(scan));
@@ -1862,7 +1922,7 @@ export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Def
             let bindings = Default::default();
             let authority = Default::default();
             let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
-            view_image(&plan, &request, &eval, &display, &mut labels, true)
+            view_image(&plan, &request, &eval, &display, &mut labels, true, None)
         };
         let full = evaluate(false);
         let narrowed = evaluate(true);
@@ -2134,7 +2194,7 @@ export const Links=pattern((s:PatternState<State>)=>({
                 &verified, &world, &session, &identity, &bindings, &authority,
             );
             let mut image =
-                view_image(&plan, &request, &eval, &display, &mut labels, true).unwrap();
+                view_image(&plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display.clone(), &image, &mut labels).unwrap();
             views::release_links(&plan, &mut image, |_| unreachable!(), outside_url);
             let mut actual = vec![];
@@ -2345,7 +2405,8 @@ export const Links=pattern((s:PatternState<State>)=>({
                 params: vec![],
                 window: Default::default(),
             };
-            let mut image = view_image(plan, &request, &eval, &display, &mut labels, true).unwrap();
+            let mut image =
+                view_image(plan, &request, &eval, &display, &mut labels, true, None).unwrap();
             views::check_window(eval, &request, display, &image, &mut labels).unwrap();
             let mut resolved = vec![];
             views::release_links(

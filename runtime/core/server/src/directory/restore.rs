@@ -26,6 +26,7 @@ pub(super) struct Restore {
     attempts: Vec<Attempt>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     streaming: bool,
+    plane_counts: std::collections::BTreeMap<String, u64>,
     retry_ingresses: std::collections::BTreeSet<i64>,
 }
 
@@ -458,6 +459,19 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     if bound < state.ingress || gap < state.journal_gap_gen {
         return Ok(false);
     }
+    for (table, _) in PLANE {
+        let first = u64::from(matches!(table, "grants" | "policies"));
+        let (count, min, max): (u64, Option<u64>, Option<u64>) = log.query_row(
+            "SELECT count(*),min(id),max(id) FROM plane WHERE kind=?",
+            [table],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if count < state.plane_counts.get(table).copied().unwrap_or_default()
+            || count > 0 && (min != Some(first) || max != Some(first + count - 1))
+        {
+            return Ok(false);
+        }
+    }
     let mut rows = log.prepare(
         "SELECT r.ingress FROM retries r JOIN lookup_keys k USING(ingress,principal) ORDER BY r.ingress",
     )?;
@@ -525,6 +539,14 @@ fn retain_retries(log: &Connection, state: &mut Restore) -> HostResult<()> {
 
 fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
     retain_retries(log, state)?;
+    for (table, _) in PLANE {
+        let count: u64 =
+            log.query_row("SELECT count(*) FROM plane WHERE kind=?", [table], |row| {
+                row.get(0)
+            })?;
+        let expected = state.plane_counts.entry(table.to_owned()).or_default();
+        *expected = (*expected).max(count);
+    }
     let mut history = log.prepare("SELECT record FROM history ORDER BY position")?;
     let mut rows = history.query([])?;
     let mut n = 0;
@@ -583,6 +605,40 @@ pub(super) struct Journal {
 }
 
 impl Journal {
+    // Arm before entering the space transaction. Any error return leaves the
+    // interval uncertified, even if later calls succeed and the writer closes.
+    pub(super) fn begin(slot: &mut Option<Self>, store: &binding::Store) -> HostResult<bool> {
+        let journal = match slot {
+            Some(journal) => journal,
+            None => {
+                let Some(path) = location(store.path())? else {
+                    return Ok(false);
+                };
+                let mut state = checkpoint_state(&path)?;
+                let incomplete = state.streaming;
+                state.streaming = true;
+                replace(&path, &serde_json::to_vec(&state)?)?;
+                let log = entries(&path)?;
+                log.execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;",
+                )?;
+                slot.insert(Self {
+                    path,
+                    log,
+                    source: reader(store.path())?,
+                    incomplete,
+                })
+            }
+        };
+        Ok(std::mem::replace(&mut journal.incomplete, true))
+    }
+
+    pub(super) fn complete(slot: &mut Option<Self>, previous: bool) {
+        if let Some(journal) = slot {
+            journal.incomplete = previous;
+        }
+    }
+
     pub(super) fn append(
         slot: &mut Option<Self>,
         store: &binding::Store,
@@ -599,31 +655,7 @@ impl Journal {
     }
 
     fn append_batch(slot: &mut Option<Self>, store: &binding::Store, batch: u64) -> HostResult<()> {
-        let journal = match slot {
-            Some(journal) => journal,
-            None => {
-                let Some(path) = location(store.path())? else {
-                    return Ok(());
-                };
-                let mut state = checkpoint_state(&path)?;
-                let incomplete = state.streaming;
-                state.streaming = true;
-                replace(&path, &serde_json::to_vec(&state)?)?;
-                let log = entries(&path)?;
-                log.execute_batch(
-                    "PRAGMA journal_mode=WAL; PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;",
-                )?;
-                slot.insert(Self {
-                    path,
-                    log,
-                    source: reader(store.path())?,
-                    incomplete,
-                })
-            }
-        };
-        // Only a successful sync can certify this append. Any earlier gap
-        // survives later successes and a clean writer shutdown.
-        let incomplete = std::mem::replace(&mut journal.incomplete, true);
+        let Some(journal) = slot else { return Ok(()) };
         let db = &journal.source;
         let tx = journal.log.transaction()?;
         // Leave changes membership and reviewed application calls consume
@@ -649,14 +681,33 @@ impl Journal {
             return Err("Missing retry record for restore journal".into());
         }
         tx.commit()?;
-        journal.incomplete = incomplete;
         Ok(())
     }
 
     fn finish(&self) -> HostResult<()> {
+        // Keep checkpoint I/O outside the per-commit sync budget.
+        self.log.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
+        if self.incomplete {
+            return Ok(());
+        }
         let mut state = checkpoint_state(&self.path)?;
         merge(&self.log, &mut state)?;
-        state.streaming = self.incomplete;
+        // Compare the independent grant head before certifying the interval.
+        // A missing tail has no following record to expose a discontinuity.
+        let grants: u64 =
+            self.source
+                .query_row("SELECT coalesce(max(id),0) FROM grants", [], |r| r.get(0))?;
+        if state
+            .plane_counts
+            .get("grants")
+            .copied()
+            .unwrap_or_default()
+            < grants
+            || !covers(&self.log, &state)?
+        {
+            return Err("Incomplete restore journal".into());
+        }
+        state.streaming = false;
         replace(&self.path, &serde_json::to_vec(&state)?)
     }
 }
@@ -683,12 +734,9 @@ pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<
         return Ok(());
     }
     let mut state = checkpoint_state(&path)?;
-    let count = state.retry_ingresses.len();
-    retain_retries(&tx, &mut state)?;
+    merge(&tx, &mut state)?;
     tx.commit()?;
-    if count != state.retry_ingresses.len() {
-        replace(&path, &serde_json::to_vec(&state)?)?;
-    }
+    replace(&path, &serde_json::to_vec(&state)?)?;
     Ok(())
 }
 
@@ -1269,6 +1317,7 @@ impl super::Directory {
             covers(&reader(&sidecar)?, &state)?
         } else {
             state.ingress == 0
+                && state.plane_counts.values().all(|&n| n == 0)
                 && state.retry_ingresses.is_empty()
                 && state.attempts.is_empty()
                 && state.revocations.is_empty()
@@ -1306,6 +1355,7 @@ impl super::Directory {
         }
         if !covered {
             state.retry_ingresses.clear();
+            state.plane_counts.clear();
         }
         merge(&log, &mut state)?;
         state.streaming = false;

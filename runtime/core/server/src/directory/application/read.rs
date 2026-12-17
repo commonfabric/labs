@@ -993,15 +993,22 @@ impl Read {
         eval.prepared_search = prepared.as_ref();
         let template = installed.plan.views[&view].template.is_some();
 
-        let mut image =
-            match mounted.image(live, &subscription, &eval, &display, &mut labels, template)? {
-                Ok(image) => image,
-                Err(reached) => {
-                    let visible = reached.visible(&world, &display, &mut labels);
-                    *failure = Some((reached, visible));
-                    return None;
-                }
-            };
+        let mut image = match mounted.image(
+            live,
+            &subscription,
+            &eval,
+            &display,
+            &mut labels,
+            template,
+            None,
+        )? {
+            Ok(image) => image,
+            Err(reached) => {
+                let visible = reached.visible(&world, &display, &mut labels);
+                *failure = Some((reached, visible));
+                return None;
+            }
+        };
         self.destinations.borrow_mut().release(
             live,
             peer,

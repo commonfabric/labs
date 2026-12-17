@@ -302,6 +302,48 @@ impl Branch {
         Ok(row)
     }
 
+    /// Resolves a member under live floors. A private column withholds its
+    /// value, while the row's own labels still guard the entire occurrence.
+    pub fn member_source(
+        &self,
+        store: &Store,
+        actor: PrincipalId,
+        clearance: &Clearance,
+        relation: RelationKey,
+        id: &RowId,
+    ) -> Result<Option<Row>> {
+        use labels::LabelPosition::*;
+        self.current(store)?;
+        authorize(store, actor, Role::Reader)?;
+        let Some(mut row) = self.lookup(relation, id).cloned() else {
+            return Ok(None);
+        };
+        let mut policy = Policy::load(store, &self.overrides)?;
+        policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
+        if !policy.failures.is_empty() {
+            return Err(Error::Floors(policy.failures));
+        }
+        // Projections construct their own order from the authorized fields.
+        row.visibility.clear();
+        let mut withheld = Vec::new();
+        for (position, class) in labels::row_label_positions(&row) {
+            if !policy.readable(class, clearance)? {
+                match position {
+                    Field(field) | RefLink(field) | RefSupplier(field) | RefRequirement(field) => {
+                        withheld.push(field)
+                    }
+                    _ => return Err(Error::Unauthorized(actor)),
+                }
+            }
+        }
+        for field in withheld {
+            row.fields.remove(&field);
+            row.reference_labels.remove(&field);
+            row.field_labels.remove(&field);
+        }
+        Ok(Some(row))
+    }
+
     // LIFE-22. Authority is never part of the base image.
     // LABEL-52. The authenticated executor resolves the grantee at each use.
     pub fn allows(

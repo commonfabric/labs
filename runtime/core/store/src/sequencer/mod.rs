@@ -827,6 +827,7 @@ impl<'a> Sequencer<'a> {
                 .latest(prepared.events.iter().map(|(event, _)| event.ingress));
             let outcome = self.store.write_batch(|writer| {
                 verify_head(writer.db(), self.state.epoch, &self.state.durable)?;
+                writer.committing_batch.set(Some(prepared.positions.batch));
                 if let BatchMode::Replay(_, plans) = mode {
                     writer.write_op(|db| {
                         for (hash, plan) in plans {

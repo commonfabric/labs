@@ -7,6 +7,40 @@ use commonfabric_core_oplib::{search, vector};
 use super::{Datum, Failure, Frame, Machine, RunFault, Slot, Step, Value};
 use crate::runtime::{Change, CollectionEdit, Destination, Read, Reference, numeric};
 
+// The compiled member loop pairs each handle with its exported fields.
+// It copies even unused columns. Forward a refused leaf through that copy
+// only when no other instruction or branch can inspect this slot. A later
+// field read (including a predicate or sort key) still refuses.
+#[cfg(not(target_arch = "wasm32"))]
+fn member_copy(frame: &Frame<'_>) -> bool {
+    use Operation::*;
+    if !matches!(
+        frame.block.instructions[frame.next - 1].operation,
+        RowGet { .. }
+    ) {
+        return false;
+    }
+    let leaf = ValueId(frame.slots.len() as u32);
+    let Exit::Branch { target } = &frame.block.exit else {
+        return false;
+    };
+    if target.arguments.contains(&leaf) {
+        return false;
+    }
+    let mut copied = false;
+    for instruction in &frame.block.instructions[frame.next..] {
+        match &instruction.operation {
+            RowGet { row, .. } if *row != leaf => {}
+            RecordNew { fields } => copied |= fields.iter().any(|e| e.value == leaf),
+            ArrayPush { array, value } if *array != leaf && *value != leaf => {}
+            Constant { .. } => {}
+            IntArithmetic { left, right, .. } if *left != leaf && *right != leaf => {}
+            _ => return false,
+        }
+    }
+    copied
+}
+
 impl Machine<'_, '_, '_> {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     pub(super) fn constant(&mut self, id: ConstantId) -> Step<Datum> {
@@ -98,6 +132,10 @@ impl Machine<'_, '_, '_> {
                             .iter()
                             .any(|(_, leaf)| std::rc::Rc::ptr_eq(&leaf.value, &item.value)) =>
                 {
+                    self.charge((frame.block.instructions.len() - frame.next) as u64)?;
+                    if member_copy(frame) {
+                        return self.select_field(item);
+                    }
                     Err(Failure::read_refused())
                 }
                 Some(item) => self.select_field(item),

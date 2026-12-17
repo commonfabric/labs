@@ -427,67 +427,80 @@ impl Live {
         {
             return Ok(Outcome::Receipt(Box::new(r)));
         }
-        self.core.set_authenticated_call(
-            Call {
-                instance: self.instance,
-                key: m.client_event_id.clone(),
-                digest: presented.map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-                created: m.created_at_ms as i64,
-                provenance: peer.provenance(),
-            },
-            peer.verified.invocation_proof(m),
-        );
-        let result = self.execute_space(peer, m, branch, compiled, presented);
-        self.core.set_call(None);
-        let receipt = match result {
-            Ok(r) => r,
-            Err(
-                AdminError::Store(e)
-                | AdminError::History(commonfabric_core_store::history::Error::Store(e)),
-            ) => return Err(e.into()),
-            Err(e) => {
-                let class = match e {
-                    AdminError::Refused(c) => c,
-                    AdminError::Save(r) => r.class(),
-                    _ => ReasonClass::Guard,
-                };
-                if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
-                {
-                    return Ok(rejected(class));
+        let guarded = branch.is_none() && matches!(m.handler, 1..=8 | 19 | 20);
+        let previous = guarded
+            .then(|| {
+                super::restore::Journal::begin(&mut self.application.journal, self.core.store())
+            })
+            .transpose()?;
+        let outcome = (|| {
+            self.core.set_authenticated_call(
+                Call {
+                    instance: self.instance,
+                    key: m.client_event_id.clone(),
+                    digest: presented
+                        .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                    created: m.created_at_ms as i64,
+                    provenance: peer.provenance(),
+                },
+                peer.verified.invocation_proof(m),
+            );
+            let result = self.execute_space(peer, m, branch, compiled, presented);
+            self.core.set_call(None);
+            let receipt = match result {
+                Ok(r) => r,
+                Err(
+                    AdminError::Store(e)
+                    | AdminError::History(commonfabric_core_store::history::Error::Store(e)),
+                ) => return Err(e.into()),
+                Err(e) => {
+                    let class = match e {
+                        AdminError::Refused(c) => c,
+                        AdminError::Save(r) => r.class(),
+                        _ => ReasonClass::Guard,
+                    };
+                    if branch.is_some()
+                        || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
+                    {
+                        return Ok(rejected(class));
+                    }
+                    self.core.set_authenticated_call(
+                        Call {
+                            instance: self.instance,
+                            key: m.client_event_id.clone(),
+                            digest: presented
+                                .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                            created: m.created_at_ms as i64,
+                            provenance: peer.provenance(),
+                        },
+                        peer.verified.invocation_proof(m),
+                    );
+                    let refusal = self.core.refuse(actor, verb, class, now() as i64);
+                    self.core.set_call(None);
+                    refusal?
                 }
-                self.core.set_authenticated_call(
-                    Call {
-                        instance: self.instance,
-                        key: m.client_event_id.clone(),
-                        digest: presented
-                            .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-                        created: m.created_at_ms as i64,
-                        provenance: peer.provenance(),
-                    },
-                    peer.verified.invocation_proof(m),
-                );
-                let refusal = self.core.refuse(actor, verb, class, now() as i64);
-                self.core.set_call(None);
-                refusal?
+            };
+            let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
+            if guarded && matches!(receipt.disposition, call::Disposition::Committed { .. }) {
+                if verb == SpaceVerbId::Leave {
+                    super::restore::Journal::append(
+                        &mut self.application.journal,
+                        self.core.store(),
+                        positions.batch,
+                    )?;
+                } else {
+                    super::restore::capture(self.core.store(), self.instance)?;
+                }
             }
-        };
-        let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
-        if branch.is_none()
-            && matches!(m.handler, 1..=8 | 19 | 20)
-            && matches!(receipt.disposition, call::Disposition::Committed { .. })
+            self.position = positions.space_position + 1;
+            Ok(Outcome::Receipt(Box::new(receipt)))
+        })();
+        if outcome.is_ok()
+            && let Some(previous) = previous
         {
-            if verb == SpaceVerbId::Leave {
-                super::restore::Journal::append(
-                    &mut self.application.journal,
-                    self.core.store(),
-                    positions.batch,
-                )?;
-            } else {
-                super::restore::capture(self.core.store(), self.instance)?;
-            }
+            super::restore::Journal::complete(&mut self.application.journal, previous);
         }
-        self.position = positions.space_position + 1;
-        Ok(Outcome::Receipt(Box::new(receipt)))
+        outcome
     }
 
     fn execute_space(

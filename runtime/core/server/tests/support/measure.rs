@@ -35,6 +35,7 @@ pub struct Work {
     pub journal_reads: usize,
     pub journal_rows: usize,
     pub space_rows: usize,
+    pub all_space_rows: usize,
     pub directory_bytes: usize,
     pub other_syncs: usize,
     pub wakes: Vec<[u8; 32]>,
@@ -99,6 +100,7 @@ unsafe extern "C" fn trace(_: u32, _: *mut c_void, stmt: *mut c_void, _: *mut c_
             if !path.is_null() {
                 let name = CStr::from_ptr(path).to_bytes();
                 work.journal_rows += usize::from(name.ends_with(b".entries"));
+                work.all_space_rows += usize::from(name.ends_with(b"/space.sqlite"));
                 if name.ends_with(b"/space.sqlite") && APPENDING.get() {
                     work.space_rows += 1;
                 }

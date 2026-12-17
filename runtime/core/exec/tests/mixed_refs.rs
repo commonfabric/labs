@@ -390,6 +390,124 @@ mod durable {
     }
 
     #[test]
+    fn maintained_member_resolves_fork_edits_and_tombstones_before_ordering() -> Result<()> {
+        let dir = Directory::new();
+        let mut store = dir.open("members");
+        let plan = plan(0);
+        store.install_plan(&plan)?;
+        let member = Member {
+            instance: id(1),
+            plan: executable_hash(&plan).unwrap(),
+        };
+        let mut plans = Plans::new(1, |_| Ok(Some(encode_executable(&plan).unwrap())));
+        let mut relation = interface();
+        relation.commit(&mut store, |interface, w| {
+            put(w, member.instance, 1)?;
+            Ok((
+                (),
+                interface.maintain(w, id(2), member, &mut plans, |verified, _, instance, _| {
+                    Ok(evaluate(verified, instance, text(1)))
+                })?,
+            ))
+        })?;
+        let (batch, mut fork) = store.read(|s| {
+            Ok((
+                s.image_positions()?.batch,
+                s.get(SOURCE, member.instance.as_bytes())?.unwrap(),
+            ))
+        })?;
+        use commonfabric_core_store::{
+            log::EventOutcome,
+            sequencer::{
+                BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer,
+            },
+        };
+        // Replace the same occurrence on main in the next commit. Its old
+        // source must remain addressable at the fork's batch.
+        let replacement = Member {
+            instance: id(3),
+            ..member
+        };
+        let mut fresh = fork.clone();
+        fresh.id = *replacement.instance.as_bytes();
+        fresh.fields.insert(KEY.0, text(3));
+        let event = QueuedEvent {
+            ingress: 1,
+            principal: [3; 32],
+            target: vec![1],
+            retry_key: None,
+            plan_hash: member.plan.0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: 12,
+            random_seed: [1; 32],
+        };
+        let mut refresh = None;
+        let report = Sequencer::open(&mut store, BatchLimits::default())?.submit(
+            vec![event],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                edit.upserts.push((SOURCE, fresh.clone()));
+                Ok(edit)
+            },
+            BatchOptions {
+                write_plane: Some(Box::new(|w, _| {
+                    refresh = Some(relation.maintain(
+                        w,
+                        id(2),
+                        replacement,
+                        &mut plans,
+                        |verified, _, instance, _| {
+                            Ok(evaluate(
+                                verified,
+                                instance,
+                                w.get(SOURCE, instance.as_bytes())?.unwrap().fields[&KEY.0].clone(),
+                            ))
+                        },
+                    )?);
+                    Ok(())
+                })),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(report.durable.batch, batch + 1);
+        relation.publish(refresh.unwrap());
+        fork.fields.insert(KEY.0, text(2));
+        store.read(|s| {
+            for (at, expected) in [(Some(batch), text(2)), (None, text(3))] {
+                let rows = s.projected_interfaces(id(55), TITLE, at, &[], |key, row| {
+                    assert_eq!(key, SOURCE);
+                    if at.is_some() {
+                        assert_eq!(row, member.instance.as_bytes());
+                        Ok(Some(fork.clone()))
+                    } else {
+                        assert_eq!(row, replacement.instance.as_bytes());
+                        s.get(key, row)
+                    }
+                })?;
+                assert_eq!(
+                    rows[0].1.fields[&TITLE.0],
+                    commonfabric_core_store::instances::InterfaceCell::Value(Labeled {
+                        value: expected,
+                        label: 0
+                    })
+                );
+            }
+            assert!(
+                s.projected_interfaces(
+                    id(55),
+                    TITLE,
+                    Some(batch),
+                    &[*member.instance.as_bytes()],
+                    |_, _| panic!("removed member was read")
+                )?
+                .is_empty()
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
     fn t_data_12_10000_distinct_verified_plans_warm_and_after_park() {
         let dir = Directory::new();
         let mut store = dir.open("members");
@@ -737,6 +855,7 @@ mod durable {
                             &mut plans,
                             |_, _, _, _| {
                                 Ok(Projection {
+                                    source: None,
                                     existence: 0,
                                     fields: [(KEY, value)].into(),
                                 })
@@ -1484,6 +1603,7 @@ mod durable {
                         &mut plans,
                         |_, _, _, _| {
                             Ok(Projection {
+                                source: None,
                                 existence: 0,
                                 fields: [(
                                     KEY,
@@ -1749,6 +1869,7 @@ mod durable {
                             &mut plans,
                             |_, _, _, _| {
                                 Ok(Projection {
+                                    source: None,
                                     existence: 0,
                                     fields: [(KEY, Ok(field))].into(),
                                 })

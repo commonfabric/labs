@@ -198,21 +198,29 @@ impl Policy {
         clearance: &commonfabric_core_kernel::Clearance,
         actor: PrincipalId,
     ) -> Result<()> {
-        let first = self.labels.next_class(0)?;
         for (_, class) in labels::row_label_positions(row) {
-            let effective = match class.checked_sub(first) {
-                Some(index) => self
-                    .staged
-                    .get(index as usize)
-                    .cloned()
-                    .ok_or(labels::Error::Write("Unknown rehearsal label"))?,
-                None => self.class(class)?,
-            };
-            if !clearance.allows(&effective) {
+            if !self.readable(class, clearance)? {
                 return Err(Error::Unauthorized(actor));
             }
         }
         Ok(())
+    }
+
+    pub fn readable(
+        &self,
+        class: LabelClassId,
+        clearance: &commonfabric_core_kernel::Clearance,
+    ) -> Result<bool> {
+        let first = self.labels.next_class(0)?;
+        let effective = match class.checked_sub(first) {
+            Some(index) => self
+                .staged
+                .get(index as usize)
+                .cloned()
+                .ok_or(labels::Error::Write("Unknown rehearsal label"))?,
+            None => self.class(class)?,
+        };
+        Ok(clearance.allows(&effective))
     }
 
     fn intern(&mut self, label: FactoredLabel) -> Result<LabelClassId> {

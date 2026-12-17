@@ -18,7 +18,7 @@ fn blob(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend(bytes);
 }
 
-fn digest(bindings: &[Binding<'_>], labeled: bool, hash: Hash) -> Option<Digest> {
+fn canonical(bindings: &[Binding<'_>], labeled: bool) -> Option<Vec<u8>> {
     let mut sorted: Vec<_> = bindings.iter().collect();
     sorted.sort_unstable_by_key(|b| b.name);
     if sorted.windows(2).any(|p| p[0].name == p[1].name) {
@@ -34,14 +34,19 @@ fn digest(bindings: &[Binding<'_>], labeled: bool, hash: Hash) -> Option<Digest>
             blob(&mut bytes, b.threshold);
         }
     }
-    Some(hash(&bytes))
+    Some(bytes)
+}
+
+/// Canonical CLIENT-72 render slice retained alongside the authenticated invocation.
+pub fn snapshot_bytes(bindings: &[Binding<'_>]) -> Option<Vec<u8>> {
+    canonical(bindings, true)
 }
 
 pub fn snapshot_digest(bindings: &[Binding<'_>], hash: Hash) -> Option<Digest> {
-    digest(bindings, true, hash)
+    Some(hash(&snapshot_bytes(bindings)?))
 }
 pub fn discloses_digest(bindings: &[Binding<'_>], hash: Hash) -> Option<Digest> {
-    digest(bindings, false, hash)
+    Some(hash(&canonical(bindings, false)?))
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

@@ -104,10 +104,16 @@ impl InterfaceSource {
         }
         target.existence = row.labels.existence;
         for (&field, source) in &self.columns {
-            let value = row
-                .fields
-                .get(source)
-                .ok_or(Error::Format("Missing member field"))?;
+            let Some(value) = row.fields.get(source) else {
+                target.fields.insert(
+                    field,
+                    InterfaceCell::Mark {
+                        label: row.labels.existence,
+                        terminal: Some(Terminal::Refused),
+                    },
+                );
+                continue;
+            };
             let label = row
                 .field_labels
                 .get(source)
@@ -152,6 +158,13 @@ impl Writer<'_> {
         let current = self
             .get(source.key(), &source.row)?
             .ok_or(Error::Format("Missing member row"))?;
+        if source
+            .columns
+            .values()
+            .any(|column| !current.fields.contains_key(column))
+        {
+            return Err(Error::Format("Missing member field"));
+        }
         source.project(&current, &mut row)?;
         self.write_interface(
             collection,
@@ -175,7 +188,25 @@ impl Writer<'_> {
         self.write_interface(collection, occurrence, row, kinds, inputs, None)
     }
 
-    fn write_interface(
+    pub(crate) fn replay_interface(
+        &self,
+        collection: Id,
+        occurrence: Id,
+        bytes: &[u8],
+        inputs: Vec<u32>,
+    ) -> Result<()> {
+        let v: Version = decode(bytes)?;
+        self.write_interface(
+            collection,
+            occurrence,
+            &v.row,
+            &v.kinds.into_iter().map(|(f, k)| (FieldId(f), k)).collect(),
+            &inputs.into_iter().map(RelationId).collect::<Vec<_>>(),
+            v.source,
+        )
+    }
+
+    pub fn write_interface(
         &self,
         collection: Id,
         occurrence: Id,
@@ -191,8 +222,12 @@ impl Writer<'_> {
             let c = collection.as_bytes();
             let o = occurrence.as_bytes();
             let version = Version { row: row.clone(), kinds: kinds.iter().map(|(id, kind)| (id.0, *kind)).collect(), source };
+            let bytes = encode(&version)?;
+            self.record_space_change(|| crate::space::replay::Mutation::Interface(
+                *c, *o, bytes.clone(), inputs.iter().map(|r| r.0).collect(),
+            ));
             db.execute("INSERT OR REPLACE INTO interface_versions VALUES(?,?,?,?)",
-                params![c,o,crate::log::meta(db, "batch")?,encode(&version)?])?;
+                params![c, o, self.interface_batch()?, bytes])?;
             db.execute("INSERT INTO interface_rows VALUES(?,?,?) ON CONFLICT DO UPDATE SET payload=excluded.payload",
                 params![c,o,encode(row)?])?;
             db.execute("DELETE FROM interface_keys WHERE collection=? AND occurrence=?", params![c,o])?;
@@ -213,6 +248,13 @@ impl Writer<'_> {
         })
     }
 
+    // Settlement runs before the sequencer advances the durable head.
+    fn interface_batch(&self) -> Result<u64> {
+        self.committing_batch
+            .get()
+            .map_or_else(|| crate::log::meta(self.db(), "batch"), Ok)
+    }
+
     /// Removes one occurrence without affecting another link to its instance.
     pub fn delete_interface(&self, collection: Id, occurrence: Id) -> Result<()> {
         self.write_op(|db| {
@@ -221,9 +263,15 @@ impl Writer<'_> {
                 params![
                     collection.as_bytes(),
                     occurrence.as_bytes(),
-                    crate::log::meta(db, "batch")?
+                    self.interface_batch()?
                 ],
             )?;
+            self.record_space_change(|| {
+                crate::space::replay::Mutation::RemoveInterface(
+                    *collection.as_bytes(),
+                    *occurrence.as_bytes(),
+                )
+            });
             let ids = params![collection.as_bytes(), occurrence.as_bytes()];
             db.execute(
                 "DELETE FROM interface_keys WHERE collection=? AND occurrence=?",
@@ -265,6 +313,7 @@ impl Snapshot<'_> {
         collection: Id,
         order: FieldId,
         batch: Option<u64>,
+        removed: &[[u8; 32]],
         mut resolve: impl FnMut(RelationKey, &[u8; 32]) -> Result<Option<crate::binding::Row>>,
     ) -> Result<Vec<(Id, InterfaceRow)>> {
         let mut entries = BTreeMap::new();
@@ -300,6 +349,9 @@ impl Snapshot<'_> {
                     kinds,
                     source,
                 } = decode(&bytes)?;
+                if removed.contains(&row.instance) {
+                    return Ok(true);
+                }
                 if let Some(source) = source {
                     let Some(current) = resolve(source.key(), &source.row)? else {
                         return Ok(true);

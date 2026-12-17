@@ -165,9 +165,10 @@ pub(super) fn session_independent(plan: &ExecutablePlan) -> bool {
 /// Collects every possible list and conditional arm before evaluating the
 /// selectors. A static child receives only the captured host collections
 /// and references. Its own view numbers belong to a separate namespace.
-fn mounted(
+pub(super) fn mounted(
     plan: &ExecutablePlan,
     root: ViewId,
+    resolve_relations: bool,
 ) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
     let mut views = BTreeSet::new();
     let mut relations = BTreeSet::new();
@@ -204,8 +205,9 @@ fn mounted(
                 }
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = plan.sub_plans.get(sub_plan)?;
-                    if plan.interface.ref_sites.contains_key(sub_plan)
-                        || !matches!(site.target, SubPlanTarget::Plan { .. })
+                    if resolve_relations
+                        && (plan.interface.ref_sites.contains_key(sub_plan)
+                            || !matches!(site.target, SubPlanTarget::Plan { .. }))
                     {
                         return None;
                     }
@@ -224,12 +226,17 @@ fn mounted(
                             }
                             // A computed capture can consult state outside
                             // the containing view's input summary.
-                            Binding::Compute { .. } => return None,
+                            Binding::Compute { .. } if resolve_relations => return None,
+                            Binding::Compute { .. } => {}
                             Binding::Query { query, captured } => {
-                                relations.extend(sources(plan, &plan.queries.get(query)?.inputs)?);
+                                if resolve_relations {
+                                    relations
+                                        .extend(sources(plan, &plan.queries.get(query)?.inputs)?);
+                                }
                                 captures.extend(captured.values());
                             }
                             Binding::Verb { state, .. } => captures.extend(state.values()),
+                            Binding::Input { .. } if !resolve_relations => {}
                             Binding::Input { input } => include_type_targets(
                                 plan,
                                 vec![plan.inputs.get(input)?.ty],
@@ -240,14 +247,17 @@ fn mounted(
                             | Binding::Constant { .. } => {}
                         }
                     }
-                    include_type_targets(
-                        plan,
-                        vec![plan.views.get(&template.view)?.row_type],
-                        &mut relations,
-                    )?;
+                    if resolve_relations {
+                        include_type_targets(
+                            plan,
+                            vec![plan.views.get(&template.view)?.row_type],
+                            &mut relations,
+                        )?;
+                    }
                 }
-                TemplateNode::MemberView { .. } => return None,
-                TemplateNode::Guest { .. }
+                TemplateNode::MemberView { .. } if resolve_relations => return None,
+                TemplateNode::MemberView { .. }
+                | TemplateNode::Guest { .. }
                 | TemplateNode::Text { .. }
                 | TemplateNode::Hole { .. } => {}
             }
@@ -338,7 +348,7 @@ pub(super) fn view(
     count: Option<u32>,
     projected: &BTreeMap<QueryId, SortedWindow>,
 ) -> Option<Named> {
-    let (views, mut relations) = mounted(plan, root)?;
+    let (views, mut relations) = mounted(plan, root, true)?;
     let mut shared = BTreeSet::new();
     let mut windows = BTreeMap::new();
     let mut search = None;
