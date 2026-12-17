@@ -228,11 +228,17 @@ same time.
 - **Files owned.** `runtime/core/store/src/events/`, the outcome types in
   `runtime/core/abi/`, `runtime/row-client/src/host/pending-events.ts`.
 - **Rules.** The cases of T-CALL that need an effect are completed in
-  [M9](m9-effects-and-agents.md), the live reviewed-gesture and
+  [M9](m9-effects-and-agents.md), the live plan-upgrade queue and restart
+  cases of T-CALL-9 and T-CALL-11 in [M7](m7-compiler.md) and
+  [M11.2](m11-lifecycle-and-rewrite.md) (argument-contract comparison on
+  hand-written plans is tested here), the live reviewed-gesture and
   speculative-burst cases of T-CALL-8 and T-CALL-11 in
   [M8.6](m8-client.md) (their outcome records and wire reason encodings are
-  tested here), and the ones that need the command line in C.12. Each is
-  written here.
+  tested here), T-CALL-12's address-resolution cases with C.5, T-CALL-14's
+  live two-server freshness-fence refusal and retry in
+  [M10.5](m10-two-servers.md) (the `unavailable` outcome record is tested
+  here), and the command-line and setup-tool cases of T-CALL-1 and T-CALL-4
+  in C.12. Each is written here.
 - **Tests.** T-CALL-1 to T-CALL-14.
 
 ### C.8 Spaces and members
@@ -248,9 +254,15 @@ same time.
   `runtime/core/server/src/directory/`.
 - **Rules.** After this package no space is made by configuration, and
   the setup tool sends `create`. The reviewed verbs need evidence, which
-  [M8](m8-client.md) supplies for the shell: T-SPACE-7 is written here
-  and passes then. The evidence of SPACE-25 needs no template and is
-  built here.
+  [M8](m8-client.md) supplies for the shell: T-SPACE-7's shell surface is
+  completed there. The evidence of SPACE-25 needs no template and is built
+  here for `grant`, `revoke`, and `delete` (driving T-LABEL-43's
+  10,000-member wave before M6.6), while the sub-cases of T-SPACE-5,
+  T-SPACE-7, T-SPACE-8, T-SPACE-12, and T-SPACE-13 that exercise
+  delegations and statements complete in C.9, invitations and `sender` in
+  C.10, saving a pattern in [M7](m7-compiler.md) and C.11, terminal prompts
+  in C.12, and point-in-time `LIFE-24` recovery (`recover`) in
+  [M11.3](m11-lifecycle-and-rewrite.md).
 - **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, and
   T-LABEL-43's 10,000-member `~space/grant` and `~space/revoke` wave cases.
 

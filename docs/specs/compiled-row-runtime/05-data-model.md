@@ -568,12 +568,16 @@ they typed.
   through the edits committed since, and then applied: text inserted at
   the same offset by two edits keeps the order of their commits, except
   where one of the two edits carries a provisional-span anchor `(span_id,
-  sub_offset)` matching a span `span_id` of the other edit (which takes
-  precedence over commit order in both arrival orders: placing the anchored
-  insertion before that span at `sub_offset == 0`, after it at `sub_offset
-  >= len`, and splitting the span at `sub_offset` into `[0..sub_offset)`
-  before and `[sub_offset..len)` after the anchored insertion when `0 <
-  sub_offset < len`, clamping `sub_offset` to the span's surviving length),
+  sub_offset)` matching an immutable per-action `insert_id`'s `span_id` of
+  the other edit (which takes precedence over commit order in both arrival
+  orders: letting `effective_sub_offset =
+  sub_offset.saturating_sub(trimmed_prefix_len).min(surviving_len)` on that
+  span, placing the anchored insertion at the span's `base_offset` when
+  `surviving_len == 0`, before the surviving span at `effective_sub_offset ==
+  0`, after it at `effective_sub_offset == surviving_len`, and splitting the
+  surviving span at `effective_sub_offset` into `[0..effective_sub_offset)`
+  before and `[effective_sub_offset..surviving_len)` after the anchored
+  insertion when `0 < effective_sub_offset < surviving_len`),
   and a change inside text that another edit deleted becomes an insertion
   where the deletion began. The mapping is a function of the two edits
   (including their span identifiers and anchors) alone, is written in this

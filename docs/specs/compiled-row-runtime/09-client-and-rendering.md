@@ -840,18 +840,21 @@ collaboration were compared against the real-time targets:
   tick. For a `Text` field (DATA-81), provisional deltas identify each
   active provisional insertion span by `(span_id, base_offset, len)` (where
   `span_id` is the 16-byte opaque HMAC token derived from the space's mint
-  secret, `burst_id`, and `span_ordinal`, STORE-88), and every text change
+  secret, `abi(principal, target)`, the retry key, and the span's immutable
+  per-action `insert_id`, preserved with `trimmed_prefix_len` and deleted-span
+  tombstones through burst coalescing, STORE-88), and every text change
   formed while viewing an active provisional overlay—whether sent in a
   `micro` frame or in an ordinary discrete `event` by an idle writer, and
   retained across retries (CALL-10)—carries its durable `base_version` range
   together with optional `anchor = (span_id, sub_offset)` (`0` before that
   span, `len` after it, or `0 < sub_offset < len` inside an unconfirmed
   insertion); under DATA-82 and STORE-88, that durable `span_id` anchor
-  survives a disconnect or server restart before either writer commits and
-  produces identical text order across live sealing and both post-restart
-  retry orders. Trusted surfaces continue to render strictly from
-  `confirmed_rows` (CLIENT-51), so an unsealed remote edit never alters a
-  reviewed action's disclosure set.
+  survives earlier-span deletions in the same burst, equal retry keys across
+  principals, and a disconnect or server restart before either writer
+  commits, producing identical text order across live sealing and both
+  post-restart retry orders. Trusted surfaces continue to render strictly
+  from `confirmed_rows` (CLIENT-51), so an unsealed remote edit never alters
+  a reviewed action's disclosure set.
 - **CLIENT-115.** A client seals its open `micro` burst with one ML-DSA-65
   signature over `"cf-batch-sig-v2\0"`, `session_anchor`, `space_digest`
   (SPACE-1), `plan_hash`, `abi(target)`, `burst_id`,
@@ -886,9 +889,12 @@ collaboration were compared against the real-time targets:
   the client seals `burst_id` standalone first and then resends the ordinary
   event without `sealed_burst`, whereas for a reviewed action—whose signed
   gesture evidence covered the rejected `sealed_burst` descriptor—the client
-  seals `burst_id` standalone first, waits for its confirmed delta to
-  refresh the shell's trusted surface, and obtains a fresh gesture for the
-  known-unadmitted reviewed action). Once
+  seals `burst_id` standalone first, waits for `burst_id`'s durable
+  `Outcome` frame under CALL-9, applies any accompanying confirmed delta or
+  VIEW-93 seal promotion in that frame—refreshing the confirmed surface only
+  if its subscription had been dropped or marked for resynchronization,
+  since an unchanged subscription receives no delta under VIEW-50—and then
+  obtains a fresh gesture for the known-unadmitted reviewed action). Once
   admitted, the coalesced burst runs first under `(principal, target_burst,
   retry_key = burst_id)` and the discrete invocation runs second in the same
   batch under `(principal, target_event, retry_key = client_event_id)`
@@ -928,7 +934,10 @@ collaboration were compared against the real-time targets:
   `LiveBurst` is rejected on the same session with `expired-burst` (for
   example after a `busy` retry crossed `seal_deadline_ms`) or
   `budget(batch-pair)`, so CALL-7 guarantees neither key ran, by settling
-  `burst_id` standalone first, refreshing the confirmed trusted surface, and
+  `burst_id` standalone first, waiting for `burst_id`'s durable `Outcome`
+  frame (CALL-9, applying any accompanying confirmed delta or VIEW-93
+  promotion without blocking when an unchanged subscription emits no delta
+  under VIEW-50, and refreshing the confirmed surface if needed), and
   obtaining a fresh gesture for the known-unadmitted reviewed action (and if
   a later burst on that `Text` field is already open, rebasing or rotating
   it cleanly). Across a reconnect with
@@ -1607,11 +1616,16 @@ process, with the registered `cf-*` components.
   `"Z"` at offset 0, A sealing before B yields live `"ZaXYb"` and confirmed
   `"ZaXYb"`, B sealing before A yields confirmed `"ZaYb"` and live
   `"ZaXYb"` followed by confirmed `"ZaXYb"` when A seals (and equally when A
-  disconnects after B commits and replays `burst_id` on a new session, as
-  well as when A provisionally inserts `"XZ"`, B forms `"Y"` at sub-offset 1
-  inside `"XZ"`'s `span_id`, and the server restarts before either commits,
-  producing `"aXYZb"` under both post-restart retry orders `B then A` and `A
-  then B` via DATA-82 and STORE-88 span splitting), and A expiring without
+  disconnects after B commits and replays `burst_id` on a new session; when
+  A provisionally inserts `"P"` at offset 0 and `"XZ"` at offset 1 in one
+  burst, B forms `"Y"` at sub-offset 1 inside `"XZ"`'s `span_id`, A deletes
+  `"P"` in that same burst, and the server restarts before either commits,
+  preserving `"XZ"`'s immutable `insert_id` to produce `"aXYZb"` under both
+  post-restart retry orders `B then A` and `A then B`; and when two
+  principals choose the identical 16-byte `burst_id` on the same target to
+  insert `"XZ"` and `"MW"` at the same offset while a third writer anchors
+  `"Y"` inside the first principal's `span_id`, splitting only `"XZ"` into
+  `"XYZ"` while leaving `"MW"` intact), and A expiring without
   replay yields live and confirmed `"ZaYb"`, with `Text.version` and
   occurrence rules matching an uninterrupted seal across an intervening
   durable write. When a slider burst ending at `10` loses its `seal` and
@@ -1629,10 +1643,13 @@ process, with the registered `cf-*` components.
   and recovers via that standalone single `event`, as does a late `seal`
   rejected as `expired-burst`; when a reviewed `send` carrying `LiveBurst`
   is rejected on the same session—either as `expired-burst` after a `busy`
-  delay past `seal_deadline_ms` or as `budget` with bound `batch-pair`—the
-  client commits `burst_id` standalone first, refreshes the confirmed
-  trusted surface, and commits `send` on a fresh gesture; an equivocating
-  `seal` closes the session with `protocol`; and disconnects both before
+  delay past `seal_deadline_ms` or as `budget` with bound `batch-pair`
+  (including when the burst edited a field outside every subscription window
+  the writer holds, so `burst_id`'s standalone commit returns an
+  outcome-only `frame` with zero subscription deltas under CALL-9 and
+  VIEW-50)—the client awaits `burst_id`'s durable outcome frame, refreshes
+  the confirmed surface when changed, and commits `send` on a fresh gesture;
+  an equivocating `seal` closes the session with `protocol`; and disconnects both before
   admission and after commit of a piggybacked burst recover cleanly under
   `burst_id` and `client_event_id` without duplicating text or re-signing
   old gesture evidence.

@@ -597,33 +597,42 @@ A _position_ is a point in a space's order of commits.
   ([CLIENT-113](09-client-and-rendering.md)). The live root layers each
   active burst's verified speculative overlay on top of the durable root by
   copying only changed chunks (STORE-34), maintaining for each edited `Text`
-  field an arrival-ordered list of provisional spans `(burst_id,
-  span_ordinal, span_id, base_offset, len)` anchored to `durable_root`'s
-  `Text` version (`base_version`), where `span_ordinal` indexes the
-  contiguous insertion ranges `0, 1, ...` of `burst_id`'s canonical
-  coalesced `DATA-82` change set and `span_id =
-  Trunc128(HMAC-SHA256(space_mint_secret, "cf-text-span-v2\0" || burst_id ||
-  be32(span_ordinal)))` is a 16-byte opaque token derived from the space's
-  durable mint secret ([SPACE-6](21-spaces-and-membership.md)) that hides
-  `burst_id` while surviving a disconnect or server restart (CLIENT-114).
-  Entering a micro-frame into the live root via `apply_provisional` writes
-  zero bytes to SQLite, `batch_log`, `change_index`, or `outbox`. One-shot
-  reads (VIEW-10), rules (VIEW-63), and every read from another space
-  (XSPACE-14) read the durable root alone. Durable sequencer batches always
-  run against the durable root; every committed `Text` edit (whether from an
-  ordinary `event`, a sealed burst, or a replayed burst under
-  `client_event_id = burst_id`) records in the retained edit history of
-  STORE-79 and `batch_log` both the derived `span_id` of each insertion span
-  it commits (computed from `space_mint_secret`, its retry key, and
-  `span_ordinal`) and any `(span_id, sub_offset)` provisional-span anchor
-  carried by its changes. Under `DATA-82`'s anchor precedence, a matching
-  `(span_id, sub_offset)` orders the two edits identically during live
-  rebasing and across both post-disconnect or post-restart retry orders
-  (whether the anchored edit commits before the provisional writer retries
-  `burst_id` or after, splitting the `span_id` span at `sub_offset` when `0
-  < sub_offset < len`), so live sealing and recovery produce identical text,
-  `Text.version`, and anchors and no durable commit ever depends on an
-  unsealed micro-frame.
+  field an arrival-ordered list of provisional spans `(principal, target,
+  burst_id, insert_id, span_id, base_offset, len, trimmed_prefix_len)`
+  anchored to `durable_root`'s `Text` version (`base_version`), where
+  `insert_id` (`0, 1, ...`) is an immutable monotonic per-action identifier
+  assigned when a span is first inserted and preserved in the coalesced
+  `Text` edit argument (recording `trimmed_prefix_len` if a later step in
+  the same burst trims characters from the front of that span, and keeping a
+  zero-length tombstone `(insert_id, base_offset, "", trimmed_prefix_len)`
+  if a later step deletes that span completely, so removing an earlier span
+  never renumbers a later published span's `insert_id`), and `span_id =
+  Trunc128(HMAC-SHA256(space_mint_secret, "cf-text-span-v2\0" ||
+  abi(principal, target) || retry_key || be32(insert_id)))` is a 16-byte
+  opaque token derived from the space's durable mint secret
+  ([SPACE-6](21-spaces-and-membership.md)) over the canonical acting
+  `principal`, `target`, retry key (`burst_id` or `client_event_id`), and
+  `insert_id` that hides `principal` and `burst_id` while distinguishing
+  equal retry keys across principals or targets and surviving a disconnect
+  or server restart (CLIENT-114). Entering a micro-frame into the live root
+  via `apply_provisional` writes zero bytes to SQLite, `batch_log`,
+  `change_index`, or `outbox`. One-shot reads (VIEW-10), rules (VIEW-63),
+  and every read from another space (XSPACE-14) read the durable root alone.
+  Durable sequencer batches always run against the durable root; every
+  committed `Text` edit (whether from an ordinary `event`, a sealed burst,
+  or a replayed burst under `client_event_id = burst_id`) records in the
+  retained edit history of STORE-79 and `batch_log` both the derived
+  `(span_id, trimmed_prefix_len)` of each `insert_id` entry (tombstones
+  included, computed from `space_mint_secret`, `abi(principal, target)`, its
+  retry key, and `insert_id`) and any `(span_id, sub_offset)`
+  provisional-span anchor carried by its changes. Under `DATA-82`'s anchor
+  precedence, a matching `(span_id, sub_offset)` orders the two edits
+  identically during live rebasing and across both post-disconnect or
+  post-restart retry orders (whether the anchored edit commits before the
+  provisional writer retries `burst_id` or after, splitting the surviving
+  `span_id` span at `effective_sub_offset`), so live sealing and recovery
+  produce identical text, `Text.version`, and anchors and no durable commit
+  ever depends on an unsealed micro-frame.
 - **STORE-89.** When a session seals an open micro-frame burst with an
   ML-DSA-65 batch signature ([CLIENT-115](09-client-and-rendering.md)), or
   recovers an expired or disconnected burst as a single ordinary `event`

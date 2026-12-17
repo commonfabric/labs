@@ -136,8 +136,9 @@ M10.6 last.
       on, and the source confirms them before the commit is acknowledged.
 - **Read first.** Across spaces and servers: "Two commits", the fence.
 - **Files owned.** The fence in `runtime/core/store/`.
-- **Tests.** M10.1's revocation cases. A fence that fails leaves nothing
-  written but the event's outcome.
+- **Tests.** M10.1's revocation cases, and T-CALL-14's live remote-fence
+  refusal and retry. A fence that fails leaves nothing written but the
+  event's outcome.
 
 ### M10.6 The figures
 

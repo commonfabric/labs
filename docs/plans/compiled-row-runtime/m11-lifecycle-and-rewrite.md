@@ -121,7 +121,8 @@ M11.1's parity harness and M11.6's skill exist.
 - **Read first.** Lifecycle and migration: "Undo and branches". Labels and
   policy: LABEL-51 to LABEL-53.
 - **Files owned.** `runtime/core/store/src/history/`.
-- **Tests.** T-LIFE-8.
+- **Tests.** T-LIFE-8, and the point-in-time recovery cases of T-SPACE-5,
+  T-SPACE-8, and T-SPACE-12.
 - **Done when.** M11.1's tests of undo, branch, merge, and recovery pass.
 
 ### M11.4 The transition tool
