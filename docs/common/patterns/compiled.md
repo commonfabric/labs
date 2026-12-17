@@ -41,28 +41,47 @@ export default pattern((state: PatternState<State>) => ({
 }));
 ```
 
-The pattern body describes views. Read fields directly and derive lists with
-operations such as `.filter()` and `.map()`. Make changes inside synchronous
-handlers. Binding `add(state)` supplies the state. Returning that binding as
-`add` also exposes a verb to clients. Omit the named export for a control
-that should be reachable only through the UI.
+Keep views and derived values pure. Read fields directly and derive lists
+with `.toSorted(compare)`, `.toReversed()`, `.filter()`, `.map()` and `.slice()`.
+Sorting stored rows requires a comparator.
+Never mutate an array in a view or derived value with `.sort()`, `.reverse()`,
+`.splice()` or `.push()`.
+
+Make changes in synchronous handlers. Type handler and callback parameters
+explicitly. Use string literal unions or tagged records for state variants.
+Binding `add(state)` supplies the state. Returning that binding as `add` also
+exposes a verb to clients. Omit the named export for a control that should
+be reachable only through the UI.
+
+Declare a stored collection as `Default<Row[], []>`. Supply starting rows
+through creation inputs or an initializer handler. In a handler, append an
+inline object literal with `rows.push({ flavor: "plum" })` or remove a row
+with `rows.remove(row)`. Never reassign the collection field.
 
 ## Choose the lifetime and the readers
 
 | Scope | Use it for |
 |---|---|
 | `PerSpace<T>` | A count shared by the space. This is the default scope. |
-| `PerUser<T>` | A saved preference that follows the principal across sessions. |
-| `PerSession<T>` | A local draft or selection for this session. |
+| `PerUser<T>` | Personal settings or notes that follow a person across tabs and sessions. |
+| `PerSession<T>` | A draft or selection local to one tab. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+Store a tab's selection by stable row ID or row reference so sorting or
+filtering the list preserves the selection.
+
+Omit `Default` inside `Presence<T>` when publishing should require an explicit
+action. With `Default`, the session automatically publishes the default value
+when it first reads the room
+([LANG-131](../../specs/compiled-row-runtime/02-pattern-language.md#declarations-by-type)).
 The [live status example](../../../patterns/examples/presence-status/main.tsx)
 shows one entry per session, including separate tabs of the same principal.
 In `cf test`, publishing renews the session's one-hour presence lease.
 Use `wait({ hours: 1 })` to expire idle entries.
 
 Scope decides which state is selected. A confidentiality label limits who can
-read a value and follows it into derived results. For a private draft use
+read a value and follows it into derived results. Put the scope wrapper
+outside `Confidential` and `Default` innermost. For a private note use
 `PerUser<Confidential<Default<string, "">, Private>>` where `Private` is
 `readonly [{ type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal }]`.
 Protect the collection itself if even the existence of an entry is private.
@@ -79,11 +98,24 @@ space and change its membership.
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 
-By default, `handler` requires writer access. Writers and owners can run it,
-and readers are automatically blocked. Use `RequiresOwner<Event>` only for
-owner-only actions that must also exclude writers.
-`myRole()` can guide the view. For a write requiring review, wrap the
-protected field in `TrustedActionWrite<T, typeof commit>`, bind the named
+For one editing role and read-only viewers, use ordinary handlers even if
+only one person edits. By default, `handler` requires `writer` access. It
+admits `owner` and `writer` and refuses `reader`. Reserve `RequiresOwner<Event>`
+for a second editing tier with owner-only actions that exclude writers.
+
+`AdmitsSender<Event>` sets the minimum role to `sender`. All four roles
+(`sender`, `reader`, `writer` and `owner`) qualify, subject to deployment
+configuration and policy. If only one designated principal may send the verb,
+take `context` as the handler's third argument and check `context.issuer`
+against that principal before writing.
+
+To choose which controls to show, get `viewer` from the pattern body's second
+argument with `(state: PatternState<State>, { viewer })`. Import `myRole` from
+`@commonfabric/pattern-language` and call `myRole()` to read the viewer's role
+in the current space.
+
+For a write requiring review, wrap the protected field in
+`TrustedActionWrite<T, typeof commit>`, bind the named
 handler to the reviewed control and configure the deployment's
 [reviewed action](../../development/cf.md#reviewed-pattern-actions).
 A direct call lacks the required gesture evidence.
@@ -106,9 +138,13 @@ A direct call lacks the required gesture evidence.
   `position`. Bind `oncf-marker-click` to a handler taking `{ index: number }`.
 - For a sandboxed view, declare a component with
   `guest<Contract>({ document: "./index.html", script: "./guest.js" })`.
-  Define the contract's inputs and verbs, pass inputs as props and bind
-  each verb to its corresponding event prop, such as `onIncrement`. Keep
-  state changes in the pattern and draw links outside the frame.
+  Keep state, ordinary controls and links in the native pattern. In the
+  [guest counter](../../../patterns/examples/guest-counter/main.tsx), the
+  contract defines `inputs` and `verbs`. Pass inputs as props and bind each
+  verb as `on<VerbName>`, such as `onIncrement`. Only declared contract props
+  reach the guest. The host accepts `title`, `aria-label` and `aria-describedby`
+  on the frame element. Put other HTML attributes such as `style` on a native
+  wrapper.
 
 ## Test the two access levels
 
