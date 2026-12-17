@@ -13189,6 +13189,12 @@ describe("CfHarnessPromptLoop sandboxed writes' exit status", () => {
       detail: WITHHELD_EXIT_STATUS_DETAIL,
     }));
     expect(withheld.observations).toEqual([]);
+
+    // A write the sandbox released public was measured: nothing is recorded,
+    // and in particular it is not taken for an unlabelled output.
+    const unlabelled = await runCalls([mediatedResult(0, {})], WRITE);
+    expect(unlabelled.content).toMatchObject({ path: "/workspace/notes.txt" });
+    expect(unlabelled.observations).toEqual([]);
   });
 
   it("adds the labels of every step of a successful edit to the model's context", async () => {

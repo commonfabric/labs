@@ -590,9 +590,11 @@ export const isLoomRetrievalToolSuccessOutput = (
 /**
  * The model-context observation a retrieval result contributes: the join of
  * its admitted rows' labels over the output channel, marked truncated when
- * the result bounded a string or left rows out, or nothing when no row was
- * admitted. Withheld rows contribute nothing, since nothing of them reached
- * the model.
+ * the result bounded a string or left rows out, and an empty label when no
+ * row was admitted or every admitted row was public: the rows were measured,
+ * so the result is not unlabelled. Withheld rows contribute nothing, since
+ * nothing of them reached the model. An error is not observed: its message
+ * may be the host's.
  */
 export const loomRetrievalModelContextObservation = (
   output: unknown,
@@ -602,7 +604,7 @@ export const loomRetrievalModelContextObservation = (
   if (!isLoomRetrievalToolSuccessOutput(output)) return undefined;
   const label = output.cfc.observedLabel;
   const assumed = output.cfc.labelAssumed === true;
-  return label === undefined && !assumed ? undefined : {
+  return {
     toolCallId,
     toolId: resultRef.toolId,
     outputId: resultRef.outputId,

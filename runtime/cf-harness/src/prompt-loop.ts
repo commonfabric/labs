@@ -2530,7 +2530,6 @@ const SELF_LABELLED_OUTPUT_TOOL_IDS: ReadonlySet<string> = new Set([
   "acquire_skill",
   "read_skill_resource",
   "search_patterns",
-  "read_piece_source",
   "research",
   "assign_slug",
   "record_feedback",
@@ -2581,14 +2580,20 @@ const outcomeObservations = (
   resultRef: ToolResultRef,
   toolCallId: string,
 ): HarnessCfcModelContextObservationInput[] => {
-  const label = sandboxedOutcomeOf(resultRef.toolId, output)?.outcomeLabel;
-  return label === undefined ? [] : [{
-    toolCallId,
-    toolId: resultRef.toolId,
-    outputId: resultRef.outputId,
-    channels: ["output"],
-    label,
-  }];
+  // an outcome the sandbox released public is observed with an empty label,
+  // so it is not taken for an unlabelled output; one released with no
+  // mediation behind it (`rawOutcome`) has no label to observe
+  const outcome = sandboxedOutcomeOf(resultRef.toolId, output);
+  return outcome === undefined ||
+      (outcome.outcomeLabel === undefined && outcome.rawOutcome === true)
+    ? []
+    : [{
+      toolCallId,
+      toolId: resultRef.toolId,
+      outputId: resultRef.outputId,
+      channels: ["output"],
+      label: outcome.outcomeLabel ?? { confidentiality: [] },
+    }];
 };
 
 /**
@@ -6623,12 +6628,16 @@ export class CfHarnessPromptLoop {
       };
     }
     if (
-      (toolId === "read_value" || toolId === "pattern_preview") &&
+      (toolId === "read_value" || toolId === "pattern_preview" ||
+        toolId === "read_piece_source") &&
       isObjectNotArray(output)
     ) {
-      // The label stays on the artifact and the model-context observation.
+      // The label stays on the artifact and the model-context observation; a
+      // value measured public is observed with an empty label.
       const { cfc, ...publicOutput } = output;
-      const label = isObjectNotArray(cfc) ? cfc.observedLabel : undefined;
+      const label = isObjectNotArray(cfc)
+        ? cfc.observedLabel ?? { confidentiality: [] }
+        : undefined;
       return {
         output: stripInternalToolFields(publicOutput),
         ...(label !== undefined

@@ -2355,15 +2355,25 @@ describe("loom-commands tools", () => {
       ).toThrow(TypeError);
     });
 
-    it("returns `undefined` for a withheld answer, an undelivered command, or a non-object", () => {
+    it("observes a withheld or public answer and an undelivered command as public, and nothing for an output it cannot read", () => {
       for (
         const output of [
           { status: "executed", cfc: { version: 1 } },
-          { status: "executed" },
           { status: "failed_to_deliver" },
-          "text",
+          { status: "error" },
         ]
       ) {
+        expect(
+          loomCommandModelContextObservation(output, resultRef, "call-1"),
+        ).toEqual({
+          toolCallId: "call-1",
+          toolId: resultRef.toolId,
+          outputId: resultRef.outputId,
+          channels: ["output"],
+          label: { confidentiality: [] },
+        });
+      }
+      for (const output of [{ status: "executed" }, "text"]) {
         expect(
           loomCommandModelContextObservation(output, resultRef, "call-1"),
         ).toBeUndefined();
@@ -2759,6 +2769,44 @@ describe("loom-commands tools", () => {
         "/command",
         "/command",
       ]);
+    });
+
+    it("keeps the label known after an answer measured public or withheld by the ceiling, so later writes still fit", async () => {
+      for (
+        const [answer, ceiling] of [
+          [
+            JSON.stringify({ ok: true, ifc: { confidentiality: [] } }),
+            undefined,
+          ],
+          [JSON.stringify({ ok: true, ifc: { confidentiality: [HEALTH] } }), [
+            OWNER,
+          ]],
+        ] as const
+      ) {
+        const { engine } = engineWith(answer, {
+          cfcEnforcementMode: "enforce-explicit",
+          promptConfidentiality: [],
+          ...(ceiling !== undefined ? { ceiling: [...ceiling] } : {}),
+          manifest: () =>
+            JSON.stringify({
+              commands: [{
+                id: "loom.compose",
+                effect: "write",
+                sink: { confidentiality: [OWNER] },
+              }],
+            }),
+        });
+        const result = await callEach(engine, contextTask, [
+          { command: "loom.compose", args: {} },
+          { command: "loom.compose", args: {} },
+        ]);
+        expect(runCommandDecisions(result)).toEqual([FITS, FITS]);
+        expect(
+          harnessCfcModelContextLabelAssumed(
+            engine.getRunState().cfcModelContext,
+          ),
+        ).toBe(false);
+      }
     });
 
     it("keeps the label known across answers that declare their reads, so a run writes again and again", async () => {

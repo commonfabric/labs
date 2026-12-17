@@ -494,7 +494,7 @@ describe("loom-retrieval tools", () => {
       expect(labelled?.label).toEqual({ confidentiality: [OWNER] });
     });
 
-    it("yields no observation when nothing was admitted", async () => {
+    it("yields a public observation when nothing was admitted", async () => {
       const { context } = contextWith({
         ceiling,
         stdout: searchPayload([hit("m-3", { confidentiality: "not-a-list" })]),
@@ -508,7 +508,13 @@ describe("loom-retrieval tools", () => {
           { toolId: "loom_search", outputId: output.outputId },
           "call-1",
         ),
-      ).toBeUndefined();
+      ).toEqual({
+        toolCallId: "call-1",
+        toolId: "loom_search",
+        outputId: output.outputId,
+        channels: ["output"],
+        label: { confidentiality: [] },
+      });
     });
 
     it("withholds a row without `ifc` when the query's label is above the ceiling, and records the query's label when it fits", async () => {

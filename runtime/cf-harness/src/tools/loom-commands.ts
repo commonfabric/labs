@@ -1427,23 +1427,33 @@ const measureBatch = async (
 /**
  * The model-context observation a command's answer contributes: its label
  * over the output channel and the reads it declared, marked truncated when
- * the answer was bounded, or nothing when the answer was withheld or never
- * arrived. A batch contributes one observation, the join of its executed
- * calls' labels and their reads in the calls' order.
+ * the answer was bounded. A batch contributes one observation, the join of
+ * its executed calls' labels and their reads in the calls' order. An answer
+ * measured public, or withheld by the ceiling, is observed with an empty
+ * label, as is a call that never ran or whose answer never arrived: what the
+ * model sees of it the harness wrote. So none of them is taken for an
+ * unlabelled output (`unobservedOutputObservations` in the prompt loop).
  */
 export const loomCommandModelContextObservation = (
   output: unknown,
   resultRef: Pick<ToolResultRef, "toolId" | "outputId">,
   toolCallId: string,
 ): HarnessCfcModelContextObservationInput | undefined => {
+  if (!isRecord(output)) return undefined;
   if (
-    !isRecord(output) ||
     (output.status !== "executed" && output.status !== "batch") ||
-    !isRecord(output.cfc) ||
-    (output.cfc.observedLabel === undefined &&
-      output.cfc.reads === undefined && output.cfc.labelAssumed !== true)
+    !isRecord(output.cfc)
   ) {
-    return undefined;
+    // a refusal or a lost answer: text the harness wrote, with no label
+    return output.status === "failed_to_deliver" || output.status === "error"
+      ? {
+        toolCallId,
+        toolId: resultRef.toolId,
+        outputId: resultRef.outputId,
+        channels: ["output"],
+        label: { confidentiality: [] },
+      }
+      : undefined;
   }
   const { observedLabel } = output.cfc;
   const reads = output.cfc.reads === undefined

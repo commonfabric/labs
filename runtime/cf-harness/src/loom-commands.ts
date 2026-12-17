@@ -328,6 +328,11 @@ export const loomCommandEntryOfRow = (
 };
 
 /**
+ * The catalog is the host's description of its commands and holds no owner
+ * data: `list_commands` shows it to the model with no label and records no
+ * observation (`SELF_LABELLED_OUTPUT_TOOL_IDS` in the prompt loop), so a host
+ * that put the owner's data in a row would have it read as public.
+ *
  * Reads a manifest's command rows as the catalog an agent sees: every row
  * the host listed, in its order, but those that cannot be read as a command,
  * which are left out and counted.
