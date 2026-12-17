@@ -816,6 +816,18 @@ export function newSteadiness(): Steadiness {
   return { pools: [], places: new Map(), requested: new Map(), missing: new Map(), passes: new Map(), counts: new Map() };
 }
 
+/** Returns a copy of `memory`, which `steadyBoard()` can change without changing `memory`. */
+export function copySteadiness(memory: Steadiness): Steadiness {
+  return {
+    pools: [...memory.pools],
+    places: new Map(memory.places),
+    requested: new Map(memory.requested),
+    missing: new Map(memory.missing),
+    passes: new Map(memory.passes),
+    counts: new Map(memory.counts),
+  };
+}
+
 /**
  * Returns `board` as it was last shown, as far as it can be: its pools and
  * boxes in the order they were first shown, those that are new after them; and

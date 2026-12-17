@@ -12,6 +12,7 @@
  */
 
 import {
+  copySteadiness,
   type Board,
   boardTokens,
   buildBoard,
@@ -240,9 +241,18 @@ export class RunnersView {
    * leaves, pools are set out in order, and queues drop into their heaps from
    * just above. Shown to `regrow`, the board lets its circles grow again; a
    * queue's heap still sizes its balls as `HeapWorld.plan()` says. While the system
-   * asks for less motion, the board changes without moving anything.
+   * asks for less motion, the board changes without moving anything. A board
+   * not to `remember`, as one shown while the page knows nothing, is shown
+   * without changing where the boards after it put their pools, boxes and
+   * machines.
    */
-  show(board: Board, outcome: (id: number) => Outcome | undefined, afresh: boolean, regrow = false): void {
+  show(
+    board: Board,
+    outcome: (id: number) => Outcome | undefined,
+    afresh: boolean,
+    regrow = false,
+    remember = true,
+  ): void {
     const still = this.#still();
     const animate = !afresh && !still;
     if (!animate) this.#gone = [];
@@ -256,7 +266,7 @@ export class RunnersView {
     }
     const now = this.#now();
     const { width, height } = this.#size();
-    const steadied = steadyBoard(board, this.#steadiness);
+    const steadied = steadyBoard(board, remember ? this.#steadiness : copySteadiness(this.#steadiness));
     const present = new Set(boardTokens(board).map((token) => token.id));
     const ending = [...this.#balls.values()].filter((ball) =>
       !present.has(ball.token.id) && outcome(ball.token.id) !== undefined
@@ -1125,15 +1135,17 @@ export const SOCKET_CHECK_MS = 15_000;
  * in `elements` as each message it receives changes it, starting afresh with
  * the first snapshot. A page served by another version of the server than
  * `version` reloads. While no socket is open, the badge says OFFLINE, the
- * status line is hidden, and the board shows no jobs, as nothing says which are
- * queued or running, and nothing of what the controller of `CONTROLLED_POOL`
- * reported. A socket that closes after carrying something is opened again at
- * once. Every `SOCKET_CHECK_MS`, as the main dashboard page checks its stream,
- * the page opens a socket if it has none, and gives up on one that has carried
- * nothing for three times that, as one left open after the computer slept or
- * the network moved does, or that has not finished opening in that time.
- * `every` runs those checks, and `now` tells the time in milliseconds. Throws
- * for a message it does not understand.
+ * status line is hidden, and the board shows no jobs and no runners, as nothing
+ * says which jobs are queued or running or which runners are idle, and nothing
+ * of what the controller of `CONTROLLED_POOL` reported; the next socket's
+ * snapshot shows the board's pools, boxes and machines where they were before.
+ * A socket that closes after carrying something is opened again at once. Every
+ * `SOCKET_CHECK_MS`, as the main dashboard page checks its stream, the page
+ * opens a socket if it has none, and gives up on one that has carried nothing
+ * for three times that, as one left open after the computer slept or the
+ * network moved does, or that has not finished opening in that time. `every`
+ * runs those checks, and `now` tells the time in milliseconds. Throws for a
+ * message it does not understand.
  */
 export function followRunners(
   url: string,
@@ -1152,6 +1164,8 @@ export function followRunners(
   // How many kinds of job that ran lately the board last showed.
   let kinds = 0;
   let snapshotShown = false;
+  // Whether the page holds a snapshot from the socket open now.
+  let current = false;
   let pending = 0;
   // The socket open or opening, and when it last carried anything or started
   // opening; each attempt to open one is numbered, so that one given up on
@@ -1185,7 +1199,7 @@ export function followRunners(
       // failed moves nothing.
       controller?.connected && controller.pass !== null ? { [CONTROLLED_POOL]: controller.pass } : {},
     );
-    view.show(board, (id) => tracker.outcome(id), afresh, regrow);
+    view.show(board, (id) => tracker.outcome(id), afresh, regrow, current);
     shown = true;
   };
   // The badge says LIVE while the page is connected to the server, as the page
@@ -1195,9 +1209,14 @@ export function followRunners(
     elements.badge.textContent = connected ? "● LIVE" : "● OFFLINE";
     elements.badge.classList.toggle("offline", !connected);
   };
+  // Without a socket the page knows nothing of the jobs, the runners or the
+  // controller, so it shows none of them.
   const lost = (received: boolean) => {
     socket = null;
+    current = false;
     tracker.forget();
+    runners = [];
+    larger = [];
     controller = null;
     elements.status.hidden = true;
     live(false);
@@ -1214,6 +1233,7 @@ export function followRunners(
       runners = message.runners;
       larger = message.larger;
       controller = message.controller;
+      current = true;
       showTrouble(elements, message.trouble);
       showController(elements, controller);
       show(!snapshotShown, true);
