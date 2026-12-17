@@ -6,10 +6,21 @@
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
 use std::{
     fs,
     net::{Ipv4Addr, SocketAddr},
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -22,17 +33,25 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_server::{
     HostResult,
     auth::{Auth, did},
-    directory::CreationPolicy,
+    directory::{CreationPolicy, sharded_path},
     http::serve_directory,
     interconnect::{
-        self, GateRefusal, GateTable, HostMsg, Interconnect, MAX_FRAME_BYTES, MAX_HOST_FRAME,
-        StreamOpenHeader, WireError,
+        self, GateRefusal, GateTable, HostMsg, Interconnect, InterconnectGate, MAX_FRAME_BYTES,
+        MAX_HOST_FRAME, StreamOpenHeader, WireError, WritePermit,
     },
     lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
     protocol::*,
 };
+use futures_util::{SinkExt, StreamExt, future::BoxFuture, poll};
 use rustls::crypto::aws_lc_rs::kx_group;
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{oneshot, watch},
+    task::JoinHandle,
+    time::timeout,
+};
+use tokio_tungstenite::tungstenite::Message;
 
 type Identity = (
     Vec<rustls::pki_types::CertificateDer<'static>>,
@@ -99,10 +118,68 @@ impl Ca {
     }
 }
 
+/// The gate a test sets, which counts what it admits and can seal a space
+/// at a chosen point of a stream's opening.
+#[derive(Default)]
+struct Gate {
+    table: GateTable,
+    /// How many requests the gate has admitted.
+    admitted: watch::Sender<usize>,
+    /// Seals the space once this many more checks have passed. Zero is never.
+    seal_after: AtomicUsize,
+}
+
+impl std::ops::Deref for Gate {
+    type Target = GateTable;
+    fn deref(&self) -> &GateTable {
+        &self.table
+    }
+}
+
+impl Gate {
+    fn admit(
+        &self,
+        admission: Result<WritePermit, GateRefusal>,
+    ) -> Result<WritePermit, GateRefusal> {
+        admission.inspect(|_| self.admitted.send_modify(|n| *n += 1))
+    }
+}
+
+impl InterconnectGate for Gate {
+    fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
+        self.table.check(space, epoch)?;
+        let armed = self
+            .seal_after
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if armed == Ok(1) {
+            self.table.seal(space);
+        }
+        Ok(())
+    }
+
+    fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+        self.admit(self.table.admit_write(space, epoch))
+    }
+
+    fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+        self.admit(self.table.admit_local(space))
+    }
+
+    fn changes(&self, space: &str) -> watch::Receiver<()> {
+        self.table.changes(space)
+    }
+
+    fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
+        self.table.drained(space)
+    }
+}
+
 /// A signed directory serving the interconnect, whose gate the test sets.
 struct Host {
     addr: SocketAddr,
-    gate: Arc<GateTable>,
+    /// Where the session socket and the HTTP routes listen.
+    http: SocketAddr,
+    gate: Arc<Gate>,
     sessions: Sessions,
     /// Issues host certificates; routers trust it.
     hosts: Ca,
@@ -110,12 +187,16 @@ struct Host {
     routers: Ca,
     stop: oneshot::Sender<()>,
     task: JoinHandle<HostResult<()>>,
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
 }
 
 impl Host {
     async fn start() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        Self::serve(tempfile::tempdir().unwrap()).await
+    }
+
+    /// Serves the directory under `dir`, which another host may have left.
+    async fn serve(dir: tempfile::TempDir) -> Self {
         let public = dir.path().join("public");
         fs::create_dir_all(&public).unwrap();
         let (hosts, routers) = (Ca::new("hosts"), Ca::new("routers"));
@@ -128,7 +209,7 @@ impl Host {
             interconnect::transport(1 << 20, 8 << 20, 64),
         )
         .unwrap();
-        let gate = Arc::new(GateTable::default());
+        let gate = Arc::new(Gate::default());
         let endpoint = Interconnect::bind(
             SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
             config,
@@ -141,9 +222,13 @@ impl Host {
             .with_interconnect(endpoint);
         let sessions = auth.sessions();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http = listener.local_addr().unwrap();
         let (stop, done) = oneshot::channel();
         let policy = CreationPolicy {
             creators: [(did(&id(1)), 4)].into(),
+            max_file_bytes: 16,
+            max_pending_file_bytes: 64,
+            upload_lifetime_ms: 60_000,
             ..Default::default()
         };
         let task = tokio::spawn(serve_directory(
@@ -162,14 +247,21 @@ impl Host {
         ));
         Self {
             addr,
+            http,
             gate,
             sessions,
             hosts,
             routers,
             stop,
             task,
-            _dir: dir,
+            dir,
         }
+    }
+
+    /// The file holding space `n`'s rows.
+    fn database(&self, n: u8) -> PathBuf {
+        let data = self.dir.path().join("directory/data");
+        sharded_path(&data, id(n)).join("space.sqlite")
     }
 
     async fn stop(self) {
@@ -270,11 +362,6 @@ impl Route {
         }
     }
 
-    async fn exchange(&mut self, message: Vec<u8>) -> Vec<u8> {
-        self.send(message).await;
-        self.crab().await
-    }
-
     /// The stream's refusal, after which the host sends nothing more.
     async fn refused(&mut self) -> GateRefusal {
         let refusal = match self.next().await {
@@ -283,6 +370,25 @@ impl Route {
         };
         assert_eq!(self.next().await, None);
         refusal
+    }
+}
+
+/// A session that answers each request in turn.
+trait Session {
+    async fn exchange(&mut self, message: Vec<u8>) -> Vec<u8>;
+}
+
+impl Session for Route {
+    async fn exchange(&mut self, message: Vec<u8>) -> Vec<u8> {
+        self.send(message).await;
+        self.crab().await
+    }
+}
+
+impl Session for socket::Socket {
+    async fn exchange(&mut self, message: Vec<u8>) -> Vec<u8> {
+        self.send(Message::Binary(message.into())).await.unwrap();
+        self.next().await.unwrap().unwrap().into_data().to_vec()
     }
 }
 
@@ -304,7 +410,7 @@ fn create(n: u8) -> Vec<u8> {
 }
 
 /// Creates space `n` on `route`, returning its instance.
-async fn created(route: &mut Route, n: u8) -> [u8; 32] {
+async fn created(route: &mut impl Session, n: u8) -> [u8; 32] {
     let reply = route.exchange(create(n)).await;
     let Ok(Created {
         result: CreateResult::Created { space_instance, .. },
@@ -345,7 +451,12 @@ fn grant(n: u8) -> SpaceVerb<'static> {
 
 /// An event for `verb`, signed by principal 1 over the nonce the host
 /// issued for it.
-async fn signed(route: &mut Route, target: Target, n: u8, verb: SpaceVerb<'_>) -> EventMessage {
+async fn signed(
+    route: &mut impl Session,
+    target: Target,
+    n: u8,
+    verb: SpaceVerb<'_>,
+) -> EventMessage {
     let review = Review {
         space_id: target.0,
         request_id: 5,
@@ -387,7 +498,7 @@ fn event(
     }
 }
 
-async fn invoke(route: &mut Route, event: &EventMessage) -> FrameMessage {
+async fn invoke(route: &mut impl Session, event: &EventMessage) -> FrameMessage {
     let reply = route
         .exchange(ClientMessage::Event(event.clone()).encode().unwrap())
         .await;
@@ -396,7 +507,12 @@ async fn invoke(route: &mut Route, event: &EventMessage) -> FrameMessage {
     frame
 }
 
-async fn commit(route: &mut Route, target: Target, n: u8, verb: SpaceVerb<'_>) -> EventMessage {
+async fn commit(
+    route: &mut impl Session,
+    target: Target,
+    n: u8,
+    verb: SpaceVerb<'_>,
+) -> EventMessage {
     let event = signed(route, target, n, verb).await;
     let frame = invoke(route, &event).await;
     assert!(
@@ -407,7 +523,7 @@ async fn commit(route: &mut Route, target: Target, n: u8, verb: SpaceVerb<'_>) -
 }
 
 /// What the host recorded for `event`.
-async fn settled(route: &mut Route, target: Target, event: &EventMessage) -> SettledState {
+async fn settled(route: &mut impl Session, target: Target, event: &EventMessage) -> SettledState {
     let query = OutcomeQuery {
         request_id: 7,
         space_id: target.0,
@@ -666,6 +782,293 @@ async fn the_gate_refuses_new_streams_and_ends_open_ones_before_their_next_write
         GateRefusal::GateClosed { current: None }
     );
     host.stop().await;
+}
+
+/// A read-only connection whose `data_version` moves with every commit that
+/// another connection makes to the same file.
+struct Commits(rusqlite::Connection);
+
+impl Commits {
+    fn to(path: &Path) -> Self {
+        let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY;
+        Self(rusqlite::Connection::open_with_flags(path, flags).unwrap())
+    }
+
+    fn version(&self) -> i64 {
+        self.0
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .unwrap()
+    }
+}
+
+fn copy(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let to = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), to).unwrap();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sealed_space_drains_once_its_admitted_writes_have_committed() {
+    let host = Host::start().await;
+    let space = space(10);
+    host.gate.open(space.as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut setup = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut setup, 10).await);
+    commit(&mut setup, target, 1, grant(3)).await;
+    let mut writes = vec![];
+    for n in 2..6 {
+        writes.push(signed(&mut setup, target, n, grant(n + 10)).await);
+    }
+    let refused = writes.pop().unwrap();
+    assert_eq!(host.gate.in_flight(space.as_str()), 0);
+
+    // Another connection holds the database's write lock, so the admitted
+    // writes wait inside the space's task.
+    let lock = rusqlite::Connection::open(host.database(10)).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let before = *host.gate.admitted.borrow();
+    let mut routes = vec![];
+    for write in &writes {
+        let mut route = Route::open(&connection, 1, 10, 1).await;
+        let event = ClientMessage::Event(write.clone()).encode().unwrap();
+        route.send(event).await;
+        routes.push(route);
+    }
+    let mut admitted = host.gate.admitted.subscribe();
+    let all = admitted.wait_for(|n| *n == before + writes.len());
+    timeout(socket::LIMIT, all).await.unwrap().unwrap();
+
+    host.gate.seal(space.as_str());
+    let mut drained = host.gate.drained(space.as_str());
+    assert!(poll!(&mut drained).is_pending());
+    assert_eq!(host.gate.in_flight(space.as_str()), writes.len());
+    let mut late = Route::open(&connection, 1, 10, 1).await;
+    let closed = GateRefusal::GateClosed { current: Some(1) };
+    assert_eq!(late.refused().await, closed);
+    assert!(poll!(&mut drained).is_pending());
+
+    lock.execute_batch("ROLLBACK").unwrap();
+    drop(lock);
+    timeout(socket::LIMIT, drained).await.unwrap();
+    let commits = Commits::to(&host.database(10));
+    let version = commits.version();
+    // The final cut, taken while the host still runs.
+    let moved = tempfile::tempdir().unwrap();
+    copy(
+        &host.dir.path().join("directory"),
+        &moved.path().join("directory"),
+    );
+
+    // Each stream ends refused, whether or not its outcome reached it, and
+    // nothing a client sends afterwards commits.
+    for (route, write) in routes.iter_mut().zip(&writes) {
+        let event = ClientMessage::Event(write.clone()).encode().unwrap();
+        let _ = interconnect::write_frame(&mut route.send, &event).await;
+        let refusal = loop {
+            match route.next().await {
+                Some(HostMsg::Crab(_)) => (),
+                Some(HostMsg::Refused(refusal)) => break refusal,
+                None => panic!("The stream ended without a refusal"),
+            }
+        };
+        assert_eq!(refusal, closed);
+    }
+    let (mut local, _) =
+        socket::open_kind(format!("ws://{}/ws", host.http), 1, ClientKind::Row).await;
+    let frame = invoke(&mut local, &refused).await;
+    assert!(matches!(frame.outcomes[0].kind, Outcome::Busy { .. }));
+    assert_eq!(commits.version(), version);
+    drop(local);
+
+    // The next host serves the cut, and recognizes a router's retry of every
+    // write the first host admitted.
+    let next = Host::serve(moved).await;
+    next.gate.open(space.as_str(), 2);
+    let (_endpoint, connection) = next.router().await;
+    let mut route = Route::open(&connection, 1, 10, 2).await;
+    for write in &writes {
+        assert!(matches!(
+            settled(&mut route, target, write).await,
+            SettledState::Found(call::Outcome {
+                disposition: Disposition::Committed { .. },
+                ..
+            })
+        ));
+    }
+    let commits = Commits::to(&next.database(10));
+    let version = commits.version();
+    for write in &writes {
+        let frame = invoke(&mut route, write).await;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+    }
+    assert_eq!(commits.version(), version);
+    assert!(matches!(
+        settled(&mut route, target, &refused).await,
+        SettledState::NotRecorded { .. }
+    ));
+    assert_eq!(next.gate.in_flight(space.as_str()), 0);
+    next.stop().await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_seal_during_a_streams_opening_refuses_it_while_idle() {
+    let host = Host::start().await;
+    let space = space(10);
+    let (_endpoint, connection) = host.router().await;
+    // The seal lands after each check the server makes as the stream opens.
+    for epoch in 1..=2 {
+        host.gate.open(space.as_str(), epoch);
+        host.gate.seal_after.store(epoch as usize, Ordering::SeqCst);
+        let mut idle = Route::open(&connection, 1, 10, epoch).await;
+        assert_eq!(
+            timeout(socket::LIMIT, idle.refused()).await.unwrap(),
+            GateRefusal::GateClosed {
+                current: Some(epoch)
+            }
+        );
+        assert_eq!(host.gate.seal_after.load(Ordering::SeqCst), 0);
+    }
+    host.stop().await;
+}
+
+/// Uploads one byte to space `n`, returning the HTTP status.
+async fn upload(host: &Host, token: [u8; 32], n: u8) -> u16 {
+    let mut stream = TcpStream::connect(host.http).await.unwrap();
+    let head = format!(
+        "POST /api/upload HTTP/1.1\r\nHost: {}\r\nContent-Length: 1\r\n\
+         Authorization: Bearer {}\r\nX-CF-Space: {}\r\n\
+         Content-Type: image/png\r\nConnection: close\r\n\r\nx",
+        host.http,
+        socket::hex(&token),
+        socket::hex(&id(n)),
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    let mut reply = vec![];
+    stream.read_to_end(&mut reply).await.unwrap();
+    std::str::from_utf8(&reply[9..12]).unwrap().parse().unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gate_refuses_spaces_to_the_session_socket_and_uploads() {
+    let host = Host::start().await;
+    let space = space(10);
+    let url = format!("ws://{}/ws", host.http);
+    let (mut local, token) = socket::open_kind(url, 1, ClientKind::Row).await;
+    let refused_creation = |reply: &[u8]| {
+        matches!(
+            Created::decode(reply).unwrap().result,
+            CreateResult::Busy { .. }
+        )
+    };
+    // The host has no view of the space yet.
+    assert!(refused_creation(&local.exchange(create(10)).await));
+    assert_eq!(upload(&host, token, 10).await, 503);
+    assert!(!host.database(10).exists());
+
+    host.gate.open(space.as_str(), 1);
+    let target = (id(10), created(&mut local, 10).await);
+    commit(&mut local, target, 1, grant(3)).await;
+    assert_eq!(upload(&host, token, 10).await, 200);
+    let write = signed(&mut local, target, 2, grant(4)).await;
+    timeout(socket::LIMIT, host.gate.drained(space.as_str()))
+        .await
+        .unwrap();
+
+    let files = host.database(10).with_file_name("files.sqlite");
+    let commits = [Commits::to(&host.database(10)), Commits::to(&files)];
+    let versions = || commits.each_ref().map(Commits::version);
+    let before = versions();
+    for close in [GateTable::seal, GateTable::forget] {
+        close(&host.gate, space.as_str());
+        let frame = invoke(&mut local, &write).await;
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Busy { .. }));
+        assert!(refused_creation(&local.exchange(create(10)).await));
+        let query = OutcomeQuery {
+            request_id: 7,
+            space_id: target.0,
+            target: write.outcome_target().unwrap(),
+            client_event_id: write.client_event_id.clone().try_into().unwrap(),
+        };
+        for request in [subscription(target, 2), query.encode().unwrap()] {
+            let reply = ServerMessage::decode(&local.exchange(request).await).unwrap();
+            assert!(
+                matches!(
+                    reply,
+                    ServerMessage::Refusal(RefusalMessage {
+                        reason: Refusal::Busy { .. },
+                        ..
+                    })
+                ),
+                "{reply:?}"
+            );
+        }
+        assert_eq!(upload(&host, token, 10).await, 503);
+        assert_eq!(host.gate.in_flight(space.as_str()), 0);
+        assert_eq!(versions(), before);
+    }
+
+    // The refusals ran nothing, so the same event commits once readmitted.
+    host.gate.open(space.as_str(), 2);
+    let frame = invoke(&mut local, &write).await;
+    assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    assert_eq!(upload(&host, token, 10).await, 200);
+    let after = versions();
+    assert!(after[0] != before[0] && after[1] != before[1]);
+    drop(local);
+    host.stop().await;
+}
+
+#[tokio::test]
+async fn a_gate_table_counts_permits_and_never_goes_back_an_epoch() {
+    let gate = GateTable::default();
+    let (name, other) = ("space", "other");
+    let unknown = GateRefusal::GateClosed { current: None };
+    assert_eq!(gate.admit_local(name).unwrap_err(), unknown);
+    assert_eq!(gate.admit_write(name, 0).unwrap_err(), unknown);
+    assert!(poll!(gate.drained(name)).is_ready());
+
+    gate.open(name, 5);
+    gate.open(other, 5);
+    let stale = GateRefusal::StaleEpoch { current: 5 };
+    assert_eq!(gate.admit_write(name, 4).unwrap_err(), stale);
+    let routed = gate.admit_write(name, 5).unwrap();
+    let local = gate.admit_local(name).unwrap();
+    assert_eq!((gate.in_flight(name), gate.in_flight(other)), (2, 0));
+    gate.seal(name);
+    let sealed = GateRefusal::GateClosed { current: Some(5) };
+    assert_eq!(gate.admit_write(name, 5).unwrap_err(), sealed);
+    assert_eq!(gate.admit_local(name).unwrap_err(), sealed);
+    let mut drained = gate.drained(name);
+    assert!(poll!(gate.drained(other)).is_ready());
+    drop(routed);
+    assert!(poll!(&mut drained).is_pending());
+    // Forgetting the space forgets neither its writes nor its epoch.
+    gate.forget(name);
+    assert!(poll!(&mut drained).is_pending());
+    assert_eq!(gate.in_flight(name), 1);
+    drop(local);
+    assert!(poll!(&mut drained).is_ready());
+
+    let reopened = std::panic::AssertUnwindSafe(|| gate.open(name, 4));
+    assert!(std::panic::catch_unwind(reopened).is_err());
+    for epoch in [4, 5] {
+        assert_eq!(gate.check(name, epoch), Err(unknown));
+    }
+    gate.open(name, 5);
+    assert_eq!(gate.check(name, 5), Ok(()));
+    assert_eq!(gate.check(other, 5), Ok(()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

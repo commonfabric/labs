@@ -398,7 +398,9 @@ impl Shared {
         for (remote, watch) in watches {
             let host = self.clone();
             self.tasks.spawn(async move {
-                let mut turn = host.turn(source).await;
+                let Some(mut turn) = host.turn_once_admitted(source).await else {
+                    return;
+                };
                 let result = tokio::task::spawn_blocking(move || -> HostResult<()> {
                     let wake = if host.catalog.pending_revocation(remote, &watch)? {
                         watch.revocation()
