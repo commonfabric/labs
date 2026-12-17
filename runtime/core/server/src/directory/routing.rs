@@ -3198,7 +3198,7 @@ mod tests {
 import {pattern, handler, UI, type Default, type PerSession, type PatternState} from "@commonfabric/pattern-language";
 type State = {draft:PerSession<Default<string,"">>, title:Default<string,"">};
 const edit = handler<void,State>((_,s)=>{s.draft="private";});
-const save = handler<void,State>((_,s)=>{s.draft="";s.title="shared";});
+const save = handler<void,State>((_,s)=>{s.draft="";s.title="published";});
 export const Form=pattern((s:PatternState<State>)=>({
     [UI]:<div><button onClick={edit(s)}>Edit</button><button onClick={save(s)}>Save</button>
         <span>{s.draft} {s.title}</span></div>
