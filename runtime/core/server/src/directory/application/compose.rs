@@ -16,6 +16,26 @@ type Space = [u8; 32];
 pub(in crate::directory) type ForeignReads =
     BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
 
+// A nested read can use the remaining reservations. Active ancestors
+// hold their turns outside the map, so a cycle still finds them busy.
+struct SourceLoan<'a> {
+    consumer: &'a Worker,
+    provider: &'a Worker,
+}
+
+impl<'a> SourceLoan<'a> {
+    fn new(consumer: &'a Worker, provider: &'a Worker) -> Self {
+        consumer.sources.swap(&provider.sources);
+        Self { consumer, provider }
+    }
+}
+
+impl Drop for SourceLoan<'_> {
+    fn drop(&mut self) {
+        self.consumer.sources.swap(&self.provider.sources);
+    }
+}
+
 /// The receipt keeps the observed position even after the writer retires
 /// its head. The watcher needs only the identity of that head.
 #[derive(Clone)]
@@ -250,26 +270,23 @@ impl Live {
     // A cold miss may need installation metadata. The turn belongs to
     // the lookup and drops before evaluating the consumer, even on refusal.
     pub(super) fn source(&self, space: Space) -> Option<super::super::create::Turn> {
-        let turn = self.acquire_source(space)?;
+        let (turn, _) = self.acquire_source(space)?;
         self.observe(space)?;
         Some(turn)
     }
 
-    fn acquire_source(&self, space: Space) -> Option<super::super::create::Turn> {
+    fn acquire_source(&self, space: Space) -> Option<(super::super::create::Turn, bool)> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
-        let Some(mut turn) = worker
-            .sources
-            .borrow_mut()
-            .remove(&space)
-            .or_else(|| directory.available(space))
-        else {
+        let reservation = worker.sources.borrow_mut().remove(&space);
+        let reserved = reservation.is_some();
+        let Some(mut turn) = reservation.or_else(|| directory.available(space)) else {
             worker.busy_sources.borrow_mut().insert(space);
             return None;
         };
         turn.slot.wake(&directory, space).ok()?;
-        Some(turn)
+        Some((turn, reserved))
     }
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
@@ -395,7 +412,7 @@ impl Live {
                 }
                 return Some(source.expiry);
             }
-            let remote = self.acquire_source(address.space)?;
+            let (remote, reserved) = self.acquire_source(address.space)?;
             let live = remote.slot.live.as_deref()?;
             let result = self.project_provider(
                 peer,
@@ -407,7 +424,12 @@ impl Live {
             );
             // Loading a cold relation can republish the same batch. Record
             // the resulting head while we still own the provider turn.
-            self.observe(address.space)?;
+            let observed = self.observe(address.space);
+            // Another edge in this refresh may need the same cold source.
+            if reserved {
+                worker.sources.borrow_mut().insert(address.space, remote);
+            }
+            observed?;
             result
         } else {
             self.project_provider(peer, host, reader, edge, None, labels)
@@ -490,7 +512,10 @@ impl Live {
             // Isolate this composition's reads from the provider's own events.
             let previous = live.application.observed.take();
             let busy = live.application.busy_sources.take();
-            let projection = live.compose_projection(peer, &target, true, current, 0);
+            let projection = {
+                let _loan = SourceLoan::new(&self.application, &live.application);
+                live.compose_projection(peer, &target, true, current, 0)
+            };
             exports.sources = live.application.observed.replace(previous);
             if !live.application.busy_sources.replace(busy).is_empty() {
                 self.application
@@ -1625,6 +1650,11 @@ async fn diamond_retries_the_same_event_when_the_shared_source_advances() -> Hos
     foreign_windows(SHELF, Check::Diamond).await
 }
 
+#[tokio::test]
+async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() -> HostResult<()> {
+    foreign_windows(SHELF, Check::Triangle).await
+}
+
 #[cfg(test)]
 enum Check {
     Windows,
@@ -1633,6 +1663,7 @@ enum Check {
     Basis,
     Transitive,
     Diamond,
+    Triangle,
 }
 
 #[cfg(test)]
@@ -1718,7 +1749,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         None,
     )
     .await?;
-    let note = install(&mut client, 10, provider).await?;
+    let mut note = install(&mut client, 10, provider).await?;
     if matches!(check, Check::Freshness) {
         let hash = client.describe_labeled(&note).await?.plan_hash;
         let Some(Entity::Row(id)) = note.entity() else {
@@ -1728,7 +1759,8 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id)?;
     }
     let diamond = matches!(check, Check::Diamond);
-    let replacement = install(
+    let triangle = matches!(check, Check::Triangle);
+    let mut replacement = install(
         &mut client,
         14,
         if diamond {
@@ -1738,16 +1770,35 @@ type State={name:Default<string,"Before">};
 const rename=handler<void,State>((_,s)=>{s.name="After";});
 export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.name}));
 "#
+        } else if triangle {
+            SHELF
         } else {
             include_str!("../../../../../../patterns/system/loom/note.tsx")
         },
     )
     .await?;
+    if triangle {
+        // Both shelves can be the leaf. Make the first handle in composition
+        // order point to the second, regardless of the generated space IDs.
+        let handle = |address: &Address| {
+            let Some(Entity::Row(id)) = address.entity() else {
+                panic!()
+            };
+            commonfabric_core_store::instances::ExternalInstance {
+                space: space(address).unwrap(),
+                instance: Id::from_bytes(*id),
+            }
+            .handle()
+        };
+        if handle(&replacement) < handle(&note) {
+            std::mem::swap(&mut note, &mut replacement);
+        }
+    }
     let mut providers = vec![note.clone()];
     if diamond {
         providers.push(install(&mut client, 17, provider).await?);
     }
-    if matches!(check, Check::Transitive | Check::Diamond) {
+    if matches!(check, Check::Transitive | Check::Diamond | Check::Triangle) {
         for (i, shelf) in providers.iter().enumerate() {
             let append = parse_lenient(&format!("{shelf}/append"), None)?;
             let args = json!({"piece":replacement.to_string()});
@@ -1756,6 +1807,9 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
                 .await?;
             assert_eq!(reply["status"], "committed", "{reply}");
         }
+    }
+    if triangle {
+        providers.push(replacement.clone());
     }
     let book = install(
         &mut client,
@@ -1862,6 +1916,64 @@ export const Book = pattern((s:PatternState<State>)=>({
     async fn exchange(socket: &mut socket::Socket, bytes: Vec<u8>) -> ServerMessage {
         socket.send(Message::Binary(bytes.into())).await.unwrap();
         socket::receive(socket).await
+    }
+
+    fn titles(reply: ServerMessage) -> Vec<String> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        use commonfabric_core_store::schema::Value;
+
+        let ServerMessage::First(first) = reply else {
+            panic!("{reply:?}")
+        };
+        let changes = decode_projection(&first.rows, false).unwrap();
+        changes
+            .values()
+            .flatten()
+            .filter_map(|edit| match edit {
+                Edit::Update { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|fields| fields.values().flatten())
+            .map(|field| match &field.value {
+                Some(Value::Text(bytes)) => String::from_utf8(bytes.clone()).unwrap(),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    if triangle {
+        let shelf = space(&note)?;
+        let leaf = space(&replacement)?;
+        let first = exchange(&mut socket, subscribe("headings", false, 1)).await;
+        assert_eq!(titles(first), ["Empty", "Empty"]);
+        let mut consumer = shared.turn(space(&book)?).await;
+        let mut turns = BTreeMap::new();
+        for source in [shelf, leaf] {
+            let mut turn = shared.turn(source).await;
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.foreign.get_mut().clear();
+            turns.insert(source, turn);
+        }
+        // Run one refresh synchronously so a deferred read fails here
+        // before the directory can schedule another attempt.
+        consumer.slot.update(|mut live| {
+            live.application.foreign.get_mut().clear();
+            *live.application.sources.get_mut() = turns;
+            let mut live = live.refresh_home(shelf, &shared.policy)?;
+            assert!(live.application.busy_sources.get_mut().is_empty());
+            assert_eq!(live.application.observed.get_mut().len(), 2);
+            assert!(live.application.sources.get_mut().contains_key(&leaf));
+            shared.finish_sources(&mut live)?;
+            Ok(live)
+        })?;
+        drop(consumer);
+        let held = [shared.turn(shelf).await, shared.turn(leaf).await];
+        let warm = exchange(&mut socket, subscribe("headings", true, 2)).await;
+        assert_eq!(titles(warm), ["Empty", "Empty"]);
+        drop(held);
+        stop.cancel();
+        server.await??;
+        return Ok(());
     }
 
     let busy = |reply, sub_id, request_id| {
@@ -2068,6 +2180,12 @@ export const Book = pattern((s:PatternState<State>)=>({
                 })
                 .collect::<Vec<_>>();
             assert_eq!(record.remote_basis, expected);
+            drop(turn);
+            if diamond && nonce == 33 {
+                // The retry duplicates the first shelf alongside the two originals.
+                let retry = exchange(&mut socket, subscribe("headings", true, 2)).await;
+                assert_eq!(titles(retry), ["After", "After", "After"]);
+            }
         }
         drop(writers);
         stop.cancel();
