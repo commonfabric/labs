@@ -925,13 +925,66 @@ fn backpressure_clears_a_refused_wish_and_resyncs_its_sibling() -> HostResult<()
 }
 
 #[test]
+fn reconnecting_one_subscription_leaves_its_siblings_request_in_the_old_session() {
+    use commonfabric_core_exec::{Refusal, client::BrowserCore};
+
+    let mut browser = BrowserCore::default();
+    let mut a = baseline(&fixture());
+    let mut b = a.clone();
+    b.subscription.id = 2;
+    b.request_id = 2;
+    b.sequence = 2;
+    browser.first(a.clone()).unwrap();
+    browser.first(b.clone()).unwrap();
+
+    a.session.id = vec![2];
+    a.request_id = 3;
+    a.sequence = 3;
+    browser.first(a).unwrap();
+    b.sequence = 4;
+    assert_eq!(browser.first(b.clone()), Err(Refusal::InvalidInput));
+    b.session.id = vec![2];
+    assert_eq!(browser.first(b.clone()), Err(Refusal::InvalidInput));
+    b.request_id = 4;
+    browser.first(b).unwrap();
+}
+
+#[test]
+fn a_live_replacement_keeps_the_refused_window_request_consumed() {
+    use commonfabric_core_exec::{Refusal, client::BrowserCore};
+
+    let mut browser = BrowserCore::default();
+    let mut first = baseline(&fixture());
+    browser.first(first.clone()).unwrap();
+    browser.refusal(2, 1, 3, false, true).unwrap();
+    first.sequence = 3;
+    browser.first(first.clone()).unwrap();
+    first.sequence = 4;
+    first.request_id = 3;
+    assert_eq!(browser.first(first), Err(Refusal::InvalidInput));
+    assert_eq!(
+        browser.refusal(4, 1, 2, false, true),
+        Err(Refusal::InvalidInput)
+    );
+}
+
+#[test]
+fn overflow_clears_the_confirmed_window_after_a_refused_move() -> HostResult<()> {
+    check_export_refusal(Pressure::DroppedRemoval {
+        refused_window: true,
+    })
+}
+
+#[test]
 fn refusal_clears_both_items_after_overflow_drops_a_removal() -> HostResult<()> {
-    check_export_refusal(Pressure::DroppedRemoval)
+    check_export_refusal(Pressure::DroppedRemoval {
+        refused_window: false,
+    })
 }
 
 enum Pressure {
     None,
-    DroppedRemoval,
+    DroppedRemoval { refused_window: bool },
     Full,
     AlreadyInvalidated,
     AfterRemoval,
@@ -997,11 +1050,8 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         independent,
         producer_plan().interface.outputs.remove(&VIEW).unwrap(),
     );
-    let dropped = matches!(pressure, Pressure::DroppedRemoval);
-    let resync = matches!(
-        pressure,
-        Pressure::DroppedRemoval | Pressure::AlreadyInvalidated
-    );
+    let dropped = matches!(pressure, Pressure::DroppedRemoval { .. });
+    let resync = dropped || matches!(pressure, Pressure::AlreadyInvalidated);
     let view = if dropped { wish_list(&mut plan) } else { VIEW };
     let mut db = Store::open(dir.path().join("space"))?;
     db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
@@ -1179,7 +1229,7 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
             }
         };
         let queued = match pressure {
-            Pressure::DroppedRemoval => vec![prior.unwrap(), fill(), delivery],
+            Pressure::DroppedRemoval { .. } => vec![prior.unwrap(), fill(), delivery],
             Pressure::Full => vec![fill(), delivery],
             Pressure::AlreadyInvalidated => vec![fill(), fill(), delivery],
             Pressure::AfterRemoval => vec![delivery, fill(), fill()],
@@ -1226,15 +1276,34 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
             }
         }
         assert!(paint(&mut browser, messages.next().unwrap())?.len() > 14);
+        let mut offset = 0;
+        if let Pressure::DroppedRemoval {
+            refused_window: true,
+        } = pressure
+        {
+            use commonfabric_core_server::protocol::{Refusal, RefusalMessage};
+            let mut bytes = ServerMessage::Refusal(RefusalMessage {
+                seq: 3,
+                sub_id: 1,
+                request_id: 9,
+                reason: Refusal::Refused,
+            })
+            .encode()?;
+            bytes[5] = 0x36; // The host marks a window refusal for the browser core.
+            assert!(browser.deliver(&bytes).starts_with(b"CRAB\x01\x00"));
+            assert!(browser.tick(&tick).starts_with(b"CRAB\x01\x00"));
+            offset = 1;
+        }
         let mut removal = messages.next().expect("missing terminal removal");
         if resync {
             let ServerMessage::First(first) = &mut removal else {
                 panic!("missing empty replacement");
             };
+            first.seq += offset;
             assert_eq!((first.sub_id, first.request_id), (1, 8));
             if dropped {
                 // The WebSocket transport correlates a live replacement with
-                // the last request the browser sent.
+                // the last confirmed request.
                 first.request_id = 7;
             }
         } else {
@@ -1247,6 +1316,7 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         let ServerMessage::First(first) = &mut replacement else {
             panic!("missing sibling resync");
         };
+        first.seq += offset;
         assert_eq!(first.sub_id, 2);
         if dropped {
             // A different view cannot reuse the retired list's request ID.
@@ -1259,7 +1329,7 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         }
         paint(&mut browser, replacement)?;
         assert!(messages.next().is_none());
-        (render, 5)
+        (render, 5 + offset)
     };
     let hole_update = |render: &[u8]| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();

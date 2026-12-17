@@ -256,7 +256,10 @@ fn apply_session(
 struct Snapshot {
     views: views::Image,
     policy: BrowserPolicy,
-    request_id: u32,
+    session: BrowserSession,
+    // A refused window consumes its ID but leaves the confirmed window in place.
+    confirmed_request_id: u32,
+    latest_request_id: u32,
     request: BrowserSubscription,
     confirmed: image::Confirmed,
     support: PlanSet<Id>,
@@ -477,17 +480,22 @@ impl BrowserCore {
             &self.classes,
         )?;
         let id = request.id;
-        if first.request_id == 0
-            || self.snapshots.get(&id).is_some_and(|old| {
-                // A live resync keeps the transport's last client request ID.
-                // Only the same subscription on this session may reuse it.
-                old.request_id > first.request_id
-                    || (old.request_id == first.request_id
-                        && (old.request != request
-                            || self.session.as_ref() != Some(&first.session)))
-            })
-        {
+        if first.request_id == 0 {
             return Err(Refusal::InvalidInput);
+        }
+        let mut latest_request_id = first.request_id;
+        if let Some(old) = self.snapshots.get(&id)
+            && first.request_id <= old.latest_request_id
+        {
+            // A live resync reuses the transport's last confirmed request.
+            if first.request_id != old.confirmed_request_id
+                || old.request != request
+                || old.session != first.session
+                || self.session.as_ref() != Some(&first.session)
+            {
+                return Err(Refusal::InvalidInput);
+            }
+            latest_request_id = old.latest_request_id;
         }
         let mut views = views::Image::new();
         views::apply(&mut views, &changes)?;
@@ -497,7 +505,9 @@ impl BrowserCore {
         let snapshot = Snapshot {
             views,
             policy: first.policy,
-            request_id: first.request_id,
+            session: first.session.clone(),
+            confirmed_request_id: first.request_id,
+            latest_request_id,
             request,
             confirmed,
             support: support_ids,
@@ -537,7 +547,9 @@ impl BrowserCore {
             let Some(snapshot) = self.snapshots.get(&delta.subscription) else {
                 return Err(Refusal::Missing);
             };
-            if delta.request_id.is_some_and(|id| id <= snapshot.request_id)
+            if delta
+                .request_id
+                .is_some_and(|id| id <= snapshot.latest_request_id)
                 || delta.space_position < snapshot.space_position
                 || delta.user_position < snapshot.user_position
                 || replacement.contains_key(&delta.subscription)
@@ -814,7 +826,8 @@ impl BrowserCore {
                 snapshot.policy = policy;
             }
             if let Some(id) = request_id {
-                snapshot.request_id = id;
+                snapshot.latest_request_id = id;
+                snapshot.confirmed_request_id = id;
                 if let Some(window) = window {
                     snapshot.request.window = window;
                 }
@@ -883,10 +896,10 @@ impl BrowserCore {
         if !busy {
             if window {
                 let snapshot = self.snapshots.get_mut(&sub).ok_or(Refusal::Missing)?;
-                if request <= snapshot.request_id {
+                if request <= snapshot.latest_request_id {
                     return Err(Refusal::InvalidInput);
                 }
-                snapshot.request_id = request;
+                snapshot.latest_request_id = request;
             } else {
                 self.remove_subscription(sub);
             }
