@@ -149,6 +149,12 @@ pub trait Provider: Send + Sync {
     /// in words for the snapshot (TOOL-11, AH-TOOL-7).
     fn authority(&self) -> Option<String>;
 
+    /// Inputs the host sent to a stateful origin. The loop includes them
+    /// in the ingest stamp independently of anything the origin states.
+    fn retained_inputs(&self) -> Option<harness_records::Label> {
+        None
+    }
+
     /// The effect class of one call, for a tool whose descriptor says that
     /// its class depends on its input. The loop calls it before the gate
     /// (TOOL-4).

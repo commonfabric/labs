@@ -376,6 +376,7 @@ pub fn exit(child: &mut Child, limit: Duration) -> Result<ExitStatus, DriverErro
 struct Lines {
     /// Each message the harness sent, as it was sent.
     received: Vec<Value>,
+    arrivals: Vec<Duration>,
     /// Original framing for byte comparisons of event streams (T-RUN-6).
     frames: Vec<String>,
     /// Each line that was no JSON.
@@ -418,6 +419,11 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Arrival times on the kit clock in the order returned by received.
+    pub fn arrivals(&self) -> Vec<Duration> {
+        self.shared.lock().arrivals.clone()
+    }
+
     /// A client of the control protocol on two streams.
     pub fn new(writer: impl Write + Send + 'static, reader: impl Read + Send + 'static) -> Self {
         let shared = Arc::new(Shared {
@@ -430,9 +436,11 @@ impl Connection {
             move || {
                 for line in BufReader::new(reader).lines() {
                     let Ok(line) = line else { break };
+                    let arrived = crate::clock::now();
                     match serde_json::from_str(&line) {
                         Ok(value) => {
                             let mut lines = shared.lock();
+                            lines.arrivals.push(arrived);
                             lines.received.push(value);
                             if lines
                                 .received

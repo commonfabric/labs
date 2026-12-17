@@ -528,6 +528,7 @@ impl Run {
             store: store.clone(),
             session: live.id.clone(),
         };
+        crate::observe(crate::Work::Load);
         let mut run = Self {
             handles: Handles::new(store.clone(), live.id.clone(), live.salt),
             offered: live.offered(),
@@ -548,16 +549,26 @@ impl Run {
             live,
             flight,
         };
+        // The context already holds the current turn. On recovery a
+        // replacement can leave gaps in that turn. Only the run state
+        // needs the missing events (open calls, usage and evidence).
+        let mut next = stored.run_from;
         for event in store.context_events(&run.live.id).map_err(failure::store)? {
             run.context
                 .apply(&event, &|content| run.files.value(content))
                 .map_err(failure::corrupt)?;
-        }
-        for event in store
-            .events(&run.live.id, stored.run_from, u64::MAX >> 1)
-            .map_err(failure::store)?
-        {
-            run.fold(&event).map_err(failure::corrupt)?;
+            if event.position >= next {
+                if event.position > next {
+                    for missing in store
+                        .events(&run.live.id, next, event.position - next)
+                        .map_err(failure::store)?
+                    {
+                        run.fold(&missing).map_err(failure::corrupt)?;
+                    }
+                }
+                run.fold(&event).map_err(failure::corrupt)?;
+                next = event.position + 1;
+            }
         }
         run.resumed = run.state.open_calls();
         run.deadline = Timestamp(

@@ -475,3 +475,56 @@ fn t_agent_10_returning_a_page_instruction_cannot_authorize_a_parent_action() {
     assert_eq!(seen.len(), 1);
     assert_eq!(seen[0].body["operation"]["op"], "observe");
 }
+
+#[test]
+fn a_private_prompt_labels_the_page_reply_and_later_screenshot() {
+    use harness_kit::browser::PNG;
+    let host = BrowserHost::start(SITE, |request| {
+        if request.body["operation"]["kind"] == "text" {
+            return Some(Reply::page(
+                SITE,
+                json!({"kind":"text","title":"Bakery","text":WORDS}),
+            ));
+        }
+        let mut reply = Reply::page(SITE, json!({"kind":"screenshot","bytes":PNG.len()}));
+        reply.image = PNG.to_vec();
+        Some(reply)
+    })
+    .unwrap();
+    let world = World::new(
+        vec![
+            observe(),
+            calls("browser_observe", json!({"kind":"screenshot"})),
+            says("Done."),
+        ],
+        json!({"providers":[entry(&host,&["browser_observe"])],"ceiling":private(),
+            "attachments":{"media_types":["image/png"],"max_bytes":256}}),
+    );
+    releases(&world, private());
+    let mut serving = world.serve();
+    let client = &mut serving.client;
+    let session = client.open(None).unwrap().session;
+    client
+        .start(
+            &session,
+            json!({"role":"context","text":"Look up my order.","label":private()}),
+            None,
+        )
+        .unwrap();
+    let events = client.after_runs(&session, 1);
+    assert_eq!(outcomes(&events).len(), 2);
+    let export = client.export(&session, &world.export_directory("page"));
+    assert!(export.values().any(|data| data == PNG));
+    let mut checked = 0;
+    for line in String::from_utf8_lossy(&export["events.jsonl"]).lines() {
+        let e: Value = serde_json::from_str(line).unwrap();
+        if e["kind"] == "tool-call-outcome" {
+            for label in [&e["body"]["raw"]["label"], &e["labels"]["event"]] {
+                assert_eq!(label["confidentiality"], private()["confidentiality"]);
+                assert_eq!(label["integrity"].as_array().unwrap().len(), 1);
+            }
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 2);
+}

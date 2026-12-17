@@ -66,6 +66,7 @@ pub struct Browsing {
     release: Label,
     session: OnceLock<Session>,
     page: AsyncMutex<Option<Page>>,
+    inputs: Mutex<Label>,
     active: Mutex<Option<(CallId, Canceled)>>,
     closed: Canceled,
 }
@@ -92,6 +93,7 @@ impl Browsing {
             release,
             session: OnceLock::new(),
             page: AsyncMutex::new(None),
+            inputs: Mutex::default(),
             active: Mutex::new(None),
             closed: Canceled::new(),
         })
@@ -103,6 +105,7 @@ impl Browsing {
         };
         if call.context.session != session.id
             || call.context.ceiling != session.ceiling
+            || !within_ceiling(&call.context.conversation.0, &session.ceiling.0)
             || !within_ceiling(&self.policy.page.0, &session.ceiling.0)
             || !self.policy.tools.contains(call.tool)
         {
@@ -161,6 +164,11 @@ impl Browsing {
             let Some(mut page) = slot.take() else {
                 return Ok(failed(Class::interrupted()));
             };
+            // The host may have acted even if no reply arrives. Blind
+            // transfers destroy the page before another call can use it.
+            if !blind {
+                harness_loop::include_inputs(&mut self.inputs.lock().unwrap(), &sent);
+            }
             let Some(outcome) = page
                 .perform(&self.policy, &operation, session.png_limit, &call)
                 .await?
@@ -250,6 +258,10 @@ impl Provider for Browsing {
                 detail: None,
             }
         })
+    }
+
+    fn retained_inputs(&self) -> Option<Label> {
+        Some(self.inputs.lock().unwrap().clone())
     }
 
     fn authority(&self) -> Option<String> {

@@ -398,6 +398,7 @@ impl Writer {
                 }
                 Owed::Durable(id, next) => {
                     if let Some(tail) = tails.get(&id) {
+                        crate::observe(crate::StoreWork::Durable(next));
                         tail.durable.send_replace(next);
                     }
                 }

@@ -851,7 +851,10 @@ impl ModelGateway {
                 Outgoing {
                     path,
                     headers: &headers,
-                    body: body.to_string().into_bytes(),
+                    body: {
+                        harness_loop::observe(harness_loop::Work::Encode);
+                        body.to_string().into_bytes()
+                    },
                     reading,
                 },
                 parts,

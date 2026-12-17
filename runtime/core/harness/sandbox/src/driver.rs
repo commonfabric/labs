@@ -11,7 +11,7 @@ use std::{
 };
 
 use harness_loop::{Canceled, Fault};
-use harness_records::{CallContext, EnforcementMode};
+use harness_records::{CallContext, EnforcementMode, Label};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::{
@@ -31,6 +31,7 @@ const CONTROL: Duration = Duration::from_secs(15);
 struct Terminal {
     id: String,
     cwd: String,
+    inputs: Label,
     init: Child,
     _bundle: TempDir,
 }
@@ -39,6 +40,7 @@ pub(super) struct Driver {
     runtime: Arc<Runtime>,
     pub mounts: Mounts,
     mode: EnforcementMode,
+    release: Option<Label>,
     scratch: TempDir,
     terminals: BTreeMap<String, Terminal>,
     sequence: u64,
@@ -50,6 +52,7 @@ impl Driver {
         mounts: Mounts,
         mode: EnforcementMode,
         work: &Path,
+        release: Option<Label>,
     ) -> Result<Self, Fault> {
         let scratch = tempfile::Builder::new()
             .prefix("runsc-")
@@ -62,6 +65,7 @@ impl Driver {
             runtime,
             mounts,
             mode,
+            release,
             scratch,
             terminals: BTreeMap::new(),
             sequence: 0,
@@ -156,6 +160,7 @@ impl Driver {
         let mut terminal = Terminal {
             id,
             cwd: self.mounts.cwd.clone(),
+            inputs: Default::default(),
             init,
             _bundle: bundle,
         };
@@ -265,6 +270,9 @@ impl Driver {
             .ok()
             .and_then(|bytes| cfc::result(&bytes, id));
         if !status.success() && label.is_none() && matches!(status.code(), None | Some(125..=128)) {
+            if exec {
+                return Err(fault("Missing terminal attestation."));
+            }
             return Err(fault(
                 String::from_utf8_lossy(&errors)
                     .chars()
@@ -282,11 +290,23 @@ impl Driver {
 
     pub async fn run(
         &mut self,
-        request: Request,
+        mut request: Request,
         call: CallContext,
         tool: &str,
         stop: &Canceled,
     ) -> Result<Option<Output>, Fault> {
+        // Mounts and earlier terminal inputs are known only here. Check the
+        // complete label before starting a container or modifying its state.
+        if let Some(terminal) = request
+            .terminal
+            .as_ref()
+            .and_then(|name| self.terminals.get(name))
+        {
+            harness_loop::include_inputs(&mut request.label, &terminal.inputs);
+        }
+        if !cfc::admits(&request.label, &call.ceiling, self.release.as_ref()) {
+            return Ok(None);
+        }
         self.sequence += 1;
         let (dir, id, cwd) = if let Some(name) = &request.terminal {
             // An exec result is a snapshot. Background processes can still
@@ -306,12 +326,10 @@ impl Driver {
                 let terminal = self.start(stop).await?;
                 self.terminals.insert(name.clone(), terminal);
             }
-            let terminal = &self.terminals[name];
-            (
-                self.directory("calls", "x-")?,
-                terminal.id.clone(),
-                terminal.cwd.clone(),
-            )
+            let directory = self.directory("calls", "x-")?;
+            let terminal = self.terminals.get_mut(name).unwrap();
+            harness_loop::include_inputs(&mut terminal.inputs, &request.label);
+            (directory, terminal.id.clone(), terminal.cwd.clone())
         } else {
             let dir = self.directory("bundles", "c-")?;
             self.runtime
@@ -332,14 +350,22 @@ impl Driver {
         )
         .map_err(fault)?;
         let mut result = self.launch(dir.path(), &id, &request, &cwd, stop).await;
-        if let Some(name) = request.terminal {
+        if let Ok(output) = &mut result {
+            output.label = cfc::observation(
+                output.label.take(),
+                &request.label,
+                request.terminal.is_some(),
+            );
+        }
+        if let Some(ref name) = request.terminal {
             if let Ok(output) = &mut result
+                && output.label.is_some()
                 && !stop.is_canceled()
             {
                 if let Some(cwd) = output.take_cwd() {
-                    self.terminals.get_mut(&name).unwrap().cwd = cwd;
+                    self.terminals.get_mut(name).unwrap().cwd = cwd;
                 }
-            } else if let Some(terminal) = self.terminals.remove(&name) {
+            } else if let Some(terminal) = self.terminals.remove(name) {
                 self.stop(terminal).await?;
             }
         } else if self.runtime.pasta.is_none() {
@@ -347,6 +373,11 @@ impl Driver {
         } else if self.state().join(&id).exists() {
             // Only pasta's own namespace understands the pids in this root.
             fs::remove_dir_all(self.state().join(id)).map_err(fault)?;
+        }
+        // Even a diagnostic session must not publish bytes or a file
+        // from a persistent guest without its public attestation.
+        if request.terminal.is_some() && result.as_ref().is_ok_and(|out| out.label.is_none()) {
+            return Ok(None);
         }
         result.map(Some)
     }

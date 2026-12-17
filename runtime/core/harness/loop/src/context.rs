@@ -76,6 +76,12 @@ fn part_item(part: &RecordedPart) -> ContextItem {
     }
 }
 
+impl Drop for Context {
+    fn drop(&mut self) {
+        crate::observe(crate::Work::Drop);
+    }
+}
+
 impl Context {
     fn push(&mut self, item: ContextItem) {
         let size = size(&item);

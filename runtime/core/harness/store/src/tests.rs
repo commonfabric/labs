@@ -1158,3 +1158,60 @@ fn agent_37_a_root_that_another_user_can_reach_is_refused() {
     assert!(!files::is_private(501, 0o40700, 0));
     assert!(!files::is_private(501, 0o40740, 501));
 }
+
+#[tokio::test]
+async fn t_htest_4_waiting_sessions_share_a_durable_commit() {
+    let root = work_root();
+    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let mut sessions = Vec::new();
+    for n in 0..100 {
+        sessions.push(opened(&store, &format!("job-{n}")).await);
+    }
+    let release = store.hold();
+    let before = store.commits();
+    let mut waits = Vec::new();
+    for id in &sessions {
+        store.record(id, vec![message(4096)]).unwrap();
+        waits.push(store.sync());
+    }
+    drop(release);
+    for wait in waits {
+        wait.await.unwrap();
+    }
+    let commits = store.commits() - before;
+    assert!(commits < sessions.len() as u64);
+    assert_eq!(commits, 1);
+    drop(store);
+    let reopened = Store::open(root.path(), StoreOptions::default()).unwrap();
+    for id in &sessions {
+        assert_eq!(reopened.events(id, 1, 1).unwrap().len(), 1);
+    }
+    println!("{commits} commit for {} waiting sessions", sessions.len());
+}
+
+#[tokio::test]
+async fn t_htest_3_one_hundred_steps_fit_the_write_budget() {
+    let root = work_root();
+    let store = Store::open(
+        root.path(),
+        StoreOptions {
+            checkpoint_pages: u32::MAX,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let session = opened(&store, "growth").await;
+    let growth = log_growth(&store, &session, 100).await;
+    let written = growth.iter().sum::<u64>();
+    let events = store.events(&session, 1, 201).unwrap();
+    assert_eq!(events.len(), 200);
+    let bytes = events
+        .iter()
+        .map(|event| serde_json::to_vec(event).unwrap().len() as u64)
+        .sum::<u64>();
+    assert!(
+        written <= 4 * bytes,
+        "{written} WAL bytes for {bytes} event bytes"
+    );
+    println!("{written} WAL bytes for {bytes} event bytes");
+}

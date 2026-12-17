@@ -27,6 +27,24 @@
 compile_error!("The feature `faults` is for tests, and no release has it.");
 
 mod files;
+
+/// Optional boundary observations for a dedicated measurement process.
+/// Only positions and row counts leave the store.
+#[derive(Clone, Copy, Debug)]
+pub enum StoreWork {
+    Read(usize),
+    Sync,
+    Durable(u64),
+}
+
+pub static OBSERVER: std::sync::OnceLock<fn(StoreWork)> = std::sync::OnceLock::new();
+
+fn observe(work: StoreWork) {
+    if let Some(observer) = OBSERVER.get() {
+        observer(work);
+    }
+}
+
 mod removal;
 mod writer;
 
@@ -1075,6 +1093,7 @@ impl Store {
     /// (AGENT-46).
     pub fn sync(&self) -> impl Future<Output = Result<(), StoreError>> + Send + 'static {
         let (done, reply) = oneshot::channel();
+        observe(StoreWork::Sync);
         let sent = self.send(Command::Sync { done });
         let store = self.clone();
         async move {
@@ -1110,6 +1129,7 @@ impl Store {
                 |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
             )?
             .collect::<Result<Vec<_>, _>>()?;
+        observe(StoreWork::Read(rows.len()));
         let mut events = Vec::with_capacity(rows.len());
         for (index, (row_key, body)) in rows.into_iter().enumerate() {
             let position = from + index as u64;
@@ -1155,6 +1175,7 @@ impl Store {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
+            observe(StoreWork::Read(rows.len()));
             for (row_key, body) in rows {
                 let position = (row_key - key(no, 0)) as u64;
                 events.push(decode_event(session, position, &body)?);

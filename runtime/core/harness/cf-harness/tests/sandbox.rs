@@ -477,3 +477,55 @@ esac"#,
     harness_audit::audit(&path, None).unwrap();
     assert_eq!(world.gateway.recorded().len(), 1);
 }
+
+#[test]
+fn a_reused_terminal_rejects_nonpublic_native_output_even_in_observe_mode() {
+    let mut settings = profile();
+    settings["enforcement"] = json!("observe");
+    let step = |command| calls("bash", json!({"command":command,"terminal":"bread"}));
+    let world = World::new(vec![step("first"), step("second"), says("Done.")], settings);
+    let output = script(
+        &world,
+        r#"
+case " $* " in
+  *" run "*)
+    for id in "$@"; do :; done
+    echo "$id" > "$0.id"
+    read -r line || :
+    ;;
+  *" state "*)
+    test -f "$0.id" || exit 1
+    echo '{"status":"running"}'
+    ;;
+  *" exec "*)
+    id=$(cat "$0.id")
+    if test -f "$0.first"; then
+      test "$id" = "$(cat "$0.first")"
+      taint='{"confidentiality":[{"user":"baker"}]}'
+      echo "private-terminal-data"
+      echo "private-terminal-error" >&2
+      touch "$0.second"
+    else
+      echo "$id" > "$0.first"
+      taint='{}'
+      echo "public-terminal-data"
+    fi
+    printf '{"version":1,"containerId":"%s","cfcTaint":{"xattrJSON":%s}}\n' "$id" "$taint" >&4
+    ;;
+  *" delete "*) rm -f "$0.id" ;;
+esac"#,
+    )
+    .output()
+    .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let requests = world.gateway.recorded();
+    assert_eq!(requests.len(), 3);
+    assert!(world.place.home().join("runsc.second").exists());
+    assert!(!world.place.home().join("runsc.id").exists());
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("public-terminal-data"));
+    assert!(!String::from_utf8_lossy(&requests[2].body).contains("private-terminal-"));
+}
