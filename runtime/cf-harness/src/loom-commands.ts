@@ -12,7 +12,11 @@
  */
 
 import type { JSONObject, JSONValue } from "@commonfabric/api";
+import type { CfcAtom } from "@commonfabric/api/cfc";
+import type { CfcConfClause } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
+
+import { isCfcAtomShape, isCfcClauseShape } from "./cfc-label-shape.ts";
 
 import type {
   HarnessCallableDescriptor,
@@ -63,7 +67,57 @@ export interface LoomCommandEntry extends HarnessCallableDescriptor {
    * schema), which a call may leave out though the schema requires them.
    */
   hostFilled?: string[];
+
+  /**
+   * The label of what the command writes into, as the host declares it on
+   * the row (`sink`): `confidentiality` is the most a value written there
+   * may carry, the readers of the place it lands, and `integrity` is what a
+   * value must carry to be written there. A row that declares none, or one
+   * that cannot be read, has no sink, and its writes are authorized by the
+   * prompt slot alone.
+   */
+  sink?: LoomCommandSink;
 }
+
+/** The label a command's writes land under (see {@link LoomCommandEntry}). */
+export interface LoomCommandSink {
+  confidentiality: readonly CfcConfClause[];
+  integrity: readonly CfcAtom[];
+}
+
+/**
+ * A row's `sink` as a {@link LoomCommandSink}, or `undefined` when the row
+ * declares none or one that cannot be read. Its confidentiality must be a
+ * list: a sink with no ceiling would admit a write of anything the run has
+ * read, and a row says that only by listing no clause the run's reads exceed.
+ */
+const loomCommandSinkOf = (value: unknown): LoomCommandSink | undefined => {
+  if (!isRecord(value)) return undefined;
+  if (
+    !Object.keys(value).every((key) =>
+      key === "confidentiality" || key === "integrity"
+    )
+  ) {
+    return undefined;
+  }
+  const { confidentiality, integrity } = value;
+  if (
+    !Array.isArray(confidentiality) ||
+    !confidentiality.every(isCfcClauseShape)
+  ) {
+    return undefined;
+  }
+  if (
+    integrity !== undefined &&
+    (!Array.isArray(integrity) || !integrity.every(isCfcAtomShape))
+  ) {
+    return undefined;
+  }
+  return {
+    confidentiality: structuredClone(confidentiality),
+    integrity: structuredClone((integrity ?? []) as CfcAtom[]),
+  };
+};
 
 /** A host's command manifest, read as the entries an agent may call. */
 export interface LoomCommandCatalog {
@@ -180,7 +234,7 @@ const boundedText = (value: unknown, max: number): string | undefined =>
 export const loomCommandEntryOfRow = (
   row: Record<string, unknown>,
 ): LoomCommandEntry | undefined => {
-  const { id, inputs, scope, outputs, effect } = row;
+  const { id, inputs, scope, outputs, effect, sink } = row;
   if (
     typeof id !== "string" || id.length > HARNESS_COMMAND_ID_MAX_LENGTH ||
     !HARNESS_COMMAND_ID_PATTERN.test(id)
@@ -216,6 +270,7 @@ export const loomCommandEntryOfRow = (
       )
       .map(([name]) => name)
     : [];
+  const declaredSink = loomCommandSinkOf(sink);
   return {
     name: id,
     ...(title !== undefined ? { title } : {}),
@@ -231,6 +286,7 @@ export const loomCommandEntryOfRow = (
       : "global",
     ...(outputNames.length > 0 ? { outputs: outputNames } : {}),
     ...(hostFilled.length > 0 && inputSchema !== true ? { hostFilled } : {}),
+    ...(declaredSink !== undefined ? { sink: declaredSink } : {}),
   };
 };
 

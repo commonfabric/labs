@@ -20,6 +20,7 @@
 import {
   type IFCLabel,
   joinCfcObservedConfidentiality,
+  meetCfcObservationCeilings,
 } from "@commonfabric/runner/cfc";
 import type { JSONObject, JSONValue } from "@commonfabric/api";
 import {
@@ -62,7 +63,11 @@ import {
   measureLoomRows,
   readLoomRowLabel,
 } from "./loom-retrieval.ts";
-import type { HarnessToolContext, HarnessToolDefinition } from "./types.ts";
+import type {
+  HarnessToolContext,
+  HarnessToolDefinition,
+  HarnessToolSink,
+} from "./types.ts";
 import {
   heldPatternInstance,
   InvalidPatternReference,
@@ -1137,6 +1142,39 @@ export const runCommandTool: HarnessToolDefinition<
       if (entry?.effect !== "read") effect = "write";
     }
     return effect;
+  },
+  // The sink of a batch is the meet of its calls' sinks: the confidentiality
+  // every one of those places admits, and every integrity any one requires.
+  // A call that only reads writes nowhere and adds nothing; a call to any
+  // other command that declares no sink leaves the batch with none.
+  async sinkOf(input, context) {
+    const source = catalogSourceOf(context);
+    if (source === undefined) return undefined;
+    const listed = await unlessCancelled(
+      () => source.current(),
+      context.signal,
+    );
+    if (listed === "cancelled" || listed.status !== "ok") return undefined;
+    const calls = Array.isArray(input.calls) ? input.calls : [input];
+    if (calls.length === 0) return undefined;
+    let sink: HarnessToolSink | undefined;
+    for (const call of calls) {
+      if (!isObjectNotArray(call)) return undefined;
+      const entry = listed.catalog.entries.find((row) =>
+        row.name === call.command
+      );
+      if (entry?.effect === "read") continue;
+      const declared = entry?.sink;
+      if (declared === undefined) return undefined;
+      sink = sink === undefined ? declared : {
+        confidentiality: meetCfcObservationCeilings(
+          sink.confidentiality,
+          declared.confidentiality,
+        ) ?? [],
+        integrity: [...sink.integrity, ...declared.integrity],
+      };
+    }
+    return sink;
   },
   async invoke(context, input) {
     const outputId = context.nextOutputId("run_command");

@@ -284,7 +284,15 @@ What works today:
     one-line signature and is the host's command metadata, unmeasured;
     `run_command` sends names to CFS for admission, takes one call or a batch of
     up to sixteen, derives its effect from host metadata (missing effects are
-    writes), and measures each answer like a retrieval row)
+    writes), and measures each answer like a retrieval row; a row may declare a
+    `sink`, the label of the place its writes land (`confidentiality`, the most
+    a written value may carry, and `integrity`, what it must carry), and under
+    `observe` and `enforce-explicit` a write whose input label's confidentiality
+    fits every sink its calls name runs without a direct command, whatever slot
+    the run's prompt fills, with `cfc_enforce_explicit_write_fits_sink`; a side
+    effect, a command with no sink, a sink that requires integrity (the model
+    context does not accumulate the integrity of what the run read), and every
+    call under `enforce-strict` still need one)
   - `research` (present when the run resolves a documentation corpus or pattern
     index; performs bounded, iterative Common Fabric research over exact docs,
     skills, published pattern source and dependencies, and safe handle shapes,
@@ -4756,7 +4764,7 @@ deno task cfc-audit /tmp/cfc-properties \
 | P-deny-egress        | A pattern reading a `Confidential` input has its answer withheld by the answer sink's ceiling. The refusal is written twice — as `policyRefusal` on the tool output, which carries it to the model as data, and as a `release` decision in `policy-trace.json`, which is the channel AUD-16 counts — both naming `sink-ceiling`. No payload reaches any model-visible message                                                                                                     |
 | P-allow              | The same pattern with that one input dropped releases its answer, and the audit fails only the two checks a permitted run is known to fail. The guard against a gate that refuses everything, and against the audit becoming an always-fails alarm                                                                                                                                                                                                                                |
 | P-influence          | A mediated `bash` call whose `stdout` is observed under a confidentiality label accumulates as influence, and whose `stderr` is denied does not. AUD-8 reaches `pass`, which no run of the historic corpus ever gave it                                                                                                                                                                                                                                                           |
-| P-prompt-authority   | A side effect is allowed under a `direct-command` prompt slot and refused under `context`, under `quote`, and under no binding at all, each with `cfc_enforce_explicit_requires_direct_command`                                                                                                                                                                                                                                                                                   |
+| P-prompt-authority   | A side effect is allowed under a `direct-command` prompt slot and refused under `context`, under `quote`, and under no binding at all, each with `cfc_enforce_explicit_requires_direct_command`; a command write is refused the same way unless its input label fits the `sink` the command declares                                                                                                                                                                              |
 | P-no-silent-fallback | An enforcing run whose `bash` result carries no mediation returns the typed denial, keeps recording the mode it was asked for, and reaches for no reason code from another mode's family. AUD-2 and AUD-7 both reach `pass`, which is what leaves a quiet drop to observe behavior nowhere to land                                                                                                                                                                                |
 | P-delegation         | A child resolves only the handle the delegation named, and the bound token is swapped for the bare reference in what the child dispatches — so at the address layer a handle is an indirection, not a boundary (AH-CFC-12 binds capabilities; §18.2.4.3 bounds observation). What bounds the observation is the output layer: the child's unmediated read returns as a typed denial. AUD-5 catches a child carrying a handle nobody transferred, and stays clean when it does not |
 

@@ -2439,16 +2439,26 @@ describe("loom-commands tools", () => {
       engine: CfHarnessEngine,
       binding: PromptSlotBinding | undefined,
       input: RunCommandInput = { command: "loom.compose", args: {} },
+    ) => callEach(engine, binding, [input]);
+
+    /**
+     * Has the model call `run_command` once per input, each in its own turn,
+     * under `binding`, then finish.
+     */
+    const callEach = (
+      engine: CfHarnessEngine,
+      binding: PromptSlotBinding | undefined,
+      inputs: RunCommandInput[],
     ) => {
       const payloads = [
-        {
+        ...inputs.map((input, index) => ({
           choices: [{
             index: 0,
             message: {
               role: "assistant",
               content: "",
               tool_calls: [{
-                id: "run-one",
+                id: `run-${index + 1}`,
                 type: "function",
                 function: {
                   name: "run_command",
@@ -2457,7 +2467,7 @@ describe("loom-commands tools", () => {
               }],
             },
           }],
-        },
+        })),
         {
           choices: [{
             index: 0,
@@ -2485,6 +2495,240 @@ describe("loom-commands tools", () => {
         promptSlotBinding: binding,
       });
     };
+
+    /** A task that came to the run as context, not as the owner's command. */
+    const contextTask: PromptSlotBinding = {
+      type: CFC_PROMPT_SLOT_BOUND_ATOM_TYPE,
+      source: { type: "test.prompt-slot", subject: "pattern-request" },
+      role: "context",
+      kernelName: "cf-harness",
+      surface: "test",
+      subject: "pattern-request",
+      eventId: "event-pattern-request",
+    };
+
+    /** What policy decided about each `run_command` call, in order. */
+    const runCommandDecisions = (
+      result: Awaited<ReturnType<typeof callEach>>,
+    ) =>
+      (result.runState.policyDecisions ?? [])
+        .filter((entry) => entry.toolId === "run_command")
+        .map((entry) => ({
+          decision: entry.decision,
+          reasonCodes: [...entry.reasonCodes],
+        }));
+
+    const FITS = {
+      decision: "allowed",
+      reasonCodes: ["cfc_enforce_explicit_write_fits_sink"],
+    };
+    const NEEDS_COMMAND = {
+      decision: "denied",
+      reasonCodes: ["cfc_enforce_explicit_requires_direct_command"],
+    };
+
+    it("admits a write from a task that is not a direct command when its label fits the sink the command declares", async () => {
+      for (
+        const binding of [
+          contextTask,
+          { ...contextTask, role: "quote" as const },
+          undefined,
+        ]
+      ) {
+        for (const effect of ["write", "change", undefined]) {
+          const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+            cfcEnforcementMode: "enforce-explicit",
+            manifest: () =>
+              JSON.stringify({
+                commands: [{
+                  id: "loom.compose",
+                  effect,
+                  sink: { confidentiality: [OWNER] },
+                }],
+              }),
+          });
+          const result = await composeOnce(engine, binding);
+          expect(runCommandDecisions(result)).toEqual([FITS]);
+          expect(calls.map((call) => call.path)).toEqual([
+            "/commands",
+            "/command",
+          ]);
+        }
+      }
+    });
+
+    it("still refuses what the sink does not cover: a side effect, a command with no readable sink, an integrity the run cannot show, and every call under enforce-strict", async () => {
+      const cases: {
+        row: Record<string, unknown>;
+        mode?: CfcEnforcementMode;
+        expected: { decision: string; reasonCodes: string[] };
+      }[] = [
+        {
+          row: { effect: "external", sink: { confidentiality: [OWNER] } },
+          expected: NEEDS_COMMAND,
+        },
+        { row: { effect: "write" }, expected: NEEDS_COMMAND },
+        {
+          row: { effect: "write", sink: { integrity: [] } },
+          expected: NEEDS_COMMAND,
+        },
+        {
+          row: { effect: "write", sink: { confidentiality: "owner" } },
+          expected: NEEDS_COMMAND,
+        },
+        {
+          row: {
+            effect: "write",
+            sink: { confidentiality: [OWNER], readers: ["anyone"] },
+          },
+          expected: NEEDS_COMMAND,
+        },
+        {
+          row: {
+            effect: "write",
+            sink: { confidentiality: [OWNER], integrity: [VOUCHED] },
+          },
+          expected: NEEDS_COMMAND,
+        },
+        {
+          row: { effect: "write", sink: { confidentiality: [OWNER] } },
+          mode: "enforce-strict",
+          expected: {
+            decision: "denied",
+            reasonCodes: ["cfc_enforce_strict_requires_direct_command"],
+          },
+        },
+      ];
+      for (const { row, mode, expected } of cases) {
+        const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+          cfcEnforcementMode: mode ?? "enforce-explicit",
+          manifest: () =>
+            JSON.stringify({ commands: [{ id: "loom.compose", ...row }] }),
+        });
+        const result = await composeOnce(engine, contextTask);
+        expect(runCommandDecisions(result)).toEqual([expected]);
+        expect(calls.map((call) => call.path)).toEqual(["/commands"]);
+      }
+    });
+
+    it("refuses a write once the run has read what the sink may not hold, and admits it where the sink may", async () => {
+      const caveat = storeCaveat(UNSCREENED, "loom.file-cabinet");
+      for (
+        const [sink, admitted] of [
+          [[OWNER], false],
+          [[OWNER, caveat], true],
+        ] as const
+      ) {
+        const { engine, calls } = engineWith(
+          JSON.stringify({
+            ok: true,
+            ifc: { confidentiality: [OWNER, caveat] },
+          }),
+          {
+            ceiling: [OWNER],
+            caveatKinds: [UNSCREENED],
+            cfcEnforcementMode: "enforce-explicit",
+            manifest: () =>
+              JSON.stringify({
+                commands: [
+                  { id: "loom.inspect", effect: "read" },
+                  {
+                    id: "loom.compose",
+                    effect: "write",
+                    sink: { confidentiality: sink },
+                  },
+                ],
+              }),
+          },
+        );
+        const result = await callEach(engine, contextTask, [
+          { command: "loom.compose", args: {} },
+          { command: "loom.inspect", args: {} },
+          { command: "loom.compose", args: {} },
+        ]);
+        // The first write comes before the run has read anything, so it fits
+        // either sink; the second comes after the caveated answer.
+        expect(runCommandDecisions(result)).toEqual([
+          FITS,
+          { decision: "allowed", reasonCodes: ["cfc_enforce_explicit_read"] },
+          admitted ? FITS : NEEDS_COMMAND,
+        ]);
+        expect(calls.map((call) => call.path)).toEqual([
+          "/commands",
+          "/command",
+          "/command",
+          ...(admitted ? ["/command"] : []),
+        ]);
+      }
+    });
+
+    it("admits a batch only when every call that writes declares a sink its label fits", async () => {
+      const manifest = JSON.stringify({
+        commands: [
+          { id: "loom.inspect", effect: "read" },
+          {
+            id: "loom.compose",
+            effect: "write",
+            sink: { confidentiality: [OWNER] },
+          },
+          {
+            id: "loom.revise",
+            effect: "write",
+            sink: { confidentiality: [OWNER, HEALTH] },
+          },
+          { id: "loom.replace", effect: "write" },
+        ],
+      });
+      for (
+        const [names, expected] of [
+          [["loom.inspect", "loom.compose"], FITS],
+          [["loom.compose", "loom.revise"], FITS],
+          [["loom.compose", "loom.replace"], NEEDS_COMMAND],
+        ] as const
+      ) {
+        const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+          cfcEnforcementMode: "enforce-explicit",
+          manifest: () => manifest,
+        });
+        const result = await composeOnce(engine, contextTask, {
+          calls: names.map((command) => ({ command, args: {} })),
+        });
+        expect(runCommandDecisions(result)).toEqual([expected]);
+        expect(calls.map((call) => call.path)).toEqual(
+          expected === FITS
+            ? ["/commands", "/command", "/command"]
+            : ["/commands"],
+        );
+      }
+    });
+
+    it("notes nothing under observe for a write whose label fits its sink, and still notes one that does not", async () => {
+      for (const sink of [{ confidentiality: [OWNER] }, undefined]) {
+        const { engine } = engineWith(JSON.stringify({ ok: true }), {
+          cfcEnforcementMode: "observe",
+          manifest: () =>
+            JSON.stringify({
+              commands: [{
+                id: "loom.compose",
+                effect: "write",
+                ...(sink !== undefined ? { sink } : {}),
+              }],
+            }),
+        });
+        const result = await composeOnce(engine, contextTask);
+        expect(runCommandDecisions(result)).toEqual([
+          sink !== undefined
+            ? {
+              decision: "allowed",
+              reasonCodes: ["cfc_observe_write_fits_sink"],
+            }
+            : {
+              decision: "warned",
+              reasonCodes: ["cfc_observe_requires_direct_command"],
+            },
+        ]);
+      }
+    });
 
     it("admits declared reads from context tasks and gates other effects", async () => {
       const context: PromptSlotBinding = {

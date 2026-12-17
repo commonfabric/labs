@@ -81,6 +81,7 @@ import type { FabricValue } from "@commonfabric/data-model";
 import {
   type CfcConfClause,
   type CfcLabelView,
+  cfcObservationFitsCeiling,
   type CfcPostureReport,
   type IFCLabel,
   inheritedCfcPostureReport,
@@ -2983,6 +2984,35 @@ export class CfHarnessEngine {
       this.#createToolContext(signal, sideEffectsAuthorized),
     ) ??
       tool.descriptor.effectClass;
+  }
+
+  /**
+   * Whether the labels admit what one call writes: the tool declares the
+   * label of the place the call writes into (`HarnessTool.sinkOf`), and what
+   * the call writes, which may carry everything the run's model context has
+   * observed and its prompt slot's influence (the label a tool sees as its
+   * input's), has a confidentiality that fits the place's. A place that
+   * requires integrity is not admitted: the model context accumulates the
+   * confidentiality of what the run read but not its integrity, so nothing
+   * here can show that a written value carries what such a place requires.
+   * `false` when the tool declares no such place for the call.
+   */
+  async builtinToolWriteFitsSink(
+    toolId: BuiltinToolId,
+    input: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const tool = getBuiltinTool(toolId) ?? getBrowsingTool(toolId);
+    if (tool === undefined) throw new Error(`unknown builtin tool: ${toolId}`);
+    const sink = await tool.sinkOf?.(
+      input,
+      this.#createToolContext(signal, false),
+    );
+    if (sink === undefined || sink.integrity.length > 0) return false;
+    return cfcObservationFitsCeiling(
+      this.#researchTaskCfcLabel()?.confidentiality ?? [],
+      sink.confidentiality,
+    );
   }
 
   /**

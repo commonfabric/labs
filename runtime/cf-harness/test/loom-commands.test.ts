@@ -245,6 +245,48 @@ describe("loom-commands", () => {
       ).toEqual({ type: "object", properties: { title: { type: "string" } } });
     });
 
+    it("keeps the sink a row declares, with no integrity when it names none", () => {
+      const reader = "https://cfc.test/atom/owner";
+      const vouched = { type: "https://cfc.test/atom/vouched", by: "host" };
+      expect(
+        loomCommandEntryOfRow({
+          id: "a.b",
+          sink: { confidentiality: [reader, { anyOf: [reader, "x"] }] },
+        })?.sink,
+      ).toEqual({
+        confidentiality: [reader, { anyOf: [reader, "x"] }],
+        integrity: [],
+      });
+      expect(
+        loomCommandEntryOfRow({
+          id: "a.b",
+          sink: { confidentiality: [], integrity: [vouched] },
+        })?.sink,
+      ).toEqual({ confidentiality: [], integrity: [vouched] });
+    });
+
+    it("leaves out a sink it cannot read: no confidentiality list, a malformed clause or atom, or a field it does not know", () => {
+      for (
+        const sink of [
+          undefined,
+          "owner",
+          [],
+          {},
+          { integrity: [] },
+          { confidentiality: "owner" },
+          { confidentiality: [7] },
+          { confidentiality: [{ anyOf: [] }] },
+          { confidentiality: [], integrity: "vouched" },
+          { confidentiality: [], integrity: [{ anyOf: ["a"] }] },
+          { confidentiality: [], readers: [] },
+        ]
+      ) {
+        const entry = loomCommandEntryOfRow({ id: "a.b", sink });
+        expect(entry).toBeDefined();
+        expect(entry?.sink).toBeUndefined();
+      }
+    });
+
     it("shows an argument schema that is not an object, or is too large, as open", () => {
       expect(loomCommandEntryOfRow({ id: "a.b", inputs: [1] })?.inputSchema)
         .toBe(true);
