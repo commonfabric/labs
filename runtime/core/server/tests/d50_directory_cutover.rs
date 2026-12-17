@@ -509,6 +509,153 @@ async fn private_draft_sends_zero_peer_frames_before_the_next_public_edit() {
     task.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn ordinary_session_handler_sends_zero_peer_frames() {
+    let data = tempfile::tempdir().unwrap();
+    let source = r#"
+import {pattern, handler, UI, type Default, type PerSpace, type PerSession, type PatternState} from "@commonfabric/pattern-language";
+type State = {
+    count: PerSpace<Default<number,0>>;
+    hidden: PerSpace<Default<number,0>>;
+    draft: PerSession<Default<string,"draft">>;
+};
+const draft = handler<void,State>((_,s)=>{s.draft="private";});
+const hide = handler<void,State>((_,s)=>{s.hidden=1;});
+const bump = handler<void,State>((_,s)=>{s.count=s.count+1;});
+export const Board=pattern((s:PatternState<State>)=>({
+    [UI]:<div>
+        <a href="https://example.com">Link</a>
+        <button onClick={draft(s)}>Edit</button>
+        <button onClick={hide(s)}>Hide</button>
+        <button onClick={bump(s)}>Bump</button>
+        <span>{s.draft} {s.count}</span>
+    </div>
+}));
+"#;
+    let (lock, _, hash) = seed(data.path(), 7, source, &[1, 2]);
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let view = lock.views.active["entry#Board.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut peer, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    // Two demands use the synchronous release path.
+    let second = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 2,
+        request_id: 43,
+        space: installed::id(7).to_vec(),
+        instance: peer.instance.to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    });
+    peer.send(Message::Binary(second.encode().unwrap().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        socket::receive(&mut peer).await,
+        ServerMessage::First(_)
+    ));
+    bump(&mut author, hash, lock.handlers.active["entry#draft"], 1).await;
+    assert!(
+        values(&delta(&mut author, true).await, true).contains(&Value::text(&"private".into()))
+    );
+    // A shared write outside the projection must also leave the peer silent.
+    bump(&mut author, hash, lock.handlers.active["entry#hide"], 2).await;
+    delta(&mut author, true).await;
+    bump(&mut author, hash, lock.handlers.active["entry#bump"], 3).await;
+    delta(&mut author, true).await;
+    let ServerMessage::Frame(frame) = socket::receive(&mut peer).await else {
+        panic!()
+    };
+    assert_eq!(frame.deltas.len(), 2);
+    for d in frame.deltas {
+        assert!(values(&d.delta, true).contains(&Value::number(1.)));
+    }
+    drop((author, peer));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn delegation_then_row_write_advances_the_attached_browser() {
+    use commonfabric_core_exec::space_instance::SpaceVerbId;
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
+
+    let data = tempfile::tempdir().unwrap();
+    let (lock, plan, hash) = seed(data.path(), 7, COUNTER, &[7, 2]);
+    let store = Store::open(installed::path(data.path(), 7)).unwrap();
+    let instance = commonfabric_core_server::resolve::space_instance(&store).unwrap();
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let (mut owner, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        7,
+        false,
+        lock.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    let mut row = row_tab(addr, owner.instance, lock.views.active["entry#Board.count"]).await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let link = Delegation::issue(
+        &socket::key(7),
+        socket::key(4).did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        now - 1000,
+        Some(now + 60000),
+    )
+    .unwrap();
+    let record = ClientMessage::Event(EventMessage {
+        space: installed::id(7).to_vec(),
+        instance: instance.as_bytes().to_vec(),
+        handler: SpaceVerbId::RecordDelegation as u32,
+        client_event_id: vec![9; 32],
+        plan: None,
+        created_at_ms: now as f64,
+        arguments: commonfabric_core_abi::space::arguments(
+            &[(1, call::Value::Bytes(link.encode().unwrap()))].into(),
+        )
+        .unwrap(),
+        evidence: None,
+        session_values: vec![],
+        owning_row: None,
+        dependencies: vec![],
+    });
+    owner
+        .send(Message::Binary(record.encode().unwrap().into()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        socket::outcome(&mut owner, &[9; 32]).await,
+        Outcome::Committed { .. }
+    ));
+    bump(
+        &mut row,
+        hash,
+        plan.interface.verbs.keys().next().unwrap().0,
+        1,
+    )
+    .await;
+    delta(&mut row, true).await;
+    let update = tokio::time::timeout(socket::LIMIT, delta(&mut owner, false))
+        .await
+        .unwrap();
+    assert!(update.windows(8).any(|v| v == 1f64.to_le_bytes()));
+    drop((owner, row));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
 #[test]
 fn parking_releases_the_last_published_head_even_with_a_reader() {
     use commonfabric_core_exec::space_instance::PrincipalId;
@@ -595,6 +742,92 @@ export const Home = pattern((s:PatternState<State>)=>({
         .unwrap();
     assert!(values(&changed, true).contains(&Value::text(&"Grace".into())));
     drop((tab, writer));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn saving_an_attached_home_replaces_the_watched_export_immediately() {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        source::{LockMode, SourceBundle, SourceMessage},
+    };
+    use futures_util::StreamExt;
+    let data = tempfile::tempdir().unwrap();
+    let source = r#"
+import {pattern, UI, type PatternState, type Default, type PerSpace} from "@commonfabric/pattern-language";
+type State = {name:PerSpace<Default<string,"Ada">>};
+export const Home = pattern((s:PatternState<State>)=>({
+    alias:s.name, [UI]:<span>{s.name}</span>
+}));"#;
+    let (home, _, hash) = seed(data.path(), 1, source, &[1]);
+    let (board, _, consumer) = seed(data.path(), 7, BOARD, &[1]);
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let (mut admin, _) = socket::open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let save = |text: String, condition, n| {
+        SourceMessage::SavePattern {
+            request_id: n as u32,
+            space: installed::id(1).to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Check,
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [("main.tsx".into(), text)].into(),
+                lock: Some(home.to_json().unwrap().into_bytes()),
+            },
+        }
+        .encode_with(&Options {
+            condition: Some(condition),
+            client_event_id: Some(vec![n; 32]),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    async fn submit(admin: &mut socket::Socket, bytes: Vec<u8>) {
+        admin.send(Message::Binary(bytes.into())).await.unwrap();
+        let (message, o) =
+            SourceMessage::decode_with(&admin.next().await.unwrap().unwrap().into_data()).unwrap();
+        assert!(
+            matches!(
+                message,
+                SourceMessage::SavePatternResult {
+                    outcome: Some(_),
+                    ..
+                }
+            ),
+            "{message:?} {o:?}"
+        );
+    }
+    submit(
+        &mut admin,
+        save(source.into(), Condition::ExpectedRevision(1), 1),
+    )
+    .await;
+    let (writer, _) = socket::connect_view(
+        addr,
+        1,
+        hash,
+        1,
+        false,
+        home.views.active["entry#Home.[UI]"],
+    )
+    .await;
+    let (mut tab, _) = socket::connect_view(
+        addr,
+        7,
+        consumer,
+        1,
+        false,
+        board.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    let edit = source.replace("alias:s.name", r#"alias:s.name+" Lovelace""#);
+    submit(&mut admin, save(edit, Condition::ExpectedRevision(1), 2)).await;
+    let changed = tokio::time::timeout(socket::LIMIT, delta(&mut tab, false))
+        .await
+        .unwrap();
+    assert!(values(&changed, true).contains(&Value::text(&"Ada Lovelace".into())));
+    drop((admin, writer, tab));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

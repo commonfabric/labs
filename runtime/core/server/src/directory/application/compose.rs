@@ -13,7 +13,15 @@ use commonfabric_core_kernel::Label;
 use std::sync::Weak;
 
 type Space = [u8; 32];
-pub(in crate::directory) type ForeignReads = BTreeMap<(Space, Space, Id), Foreign>;
+pub(in crate::directory) type ForeignReads =
+    BTreeMap<(Space, Space, Id, PlanHash, InterfaceId), Foreign>;
+
+/// The receipt keeps the observed position even after the writer retires
+/// its head. The watcher needs only the identity of that head.
+pub(in crate::directory) struct Observation {
+    pub head: Weak<PublishedSpaceHead>,
+    pub basis: commonfabric_core_store::log::RemoteBasisEntry,
+}
 
 /// Reader-specific bindings for one immutable source cut. A new source
 /// head invalidates both the authorization and the prepared inputs.
@@ -22,10 +30,41 @@ pub(in crate::directory) struct Foreign {
     program: Program,
     identity: Arc<SpaceIdentity>,
     audience: Label,
+    expiry: Option<i64>,
+    exports: Option<PreparedExports>,
     rows: Vec<ProviderRow>,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
     members: Option<Vec<commonfabric_core_exec::runtime::SpaceMember>>,
+}
+
+/// Rules, wishes and nested instances supply inputs beyond the stored rows.
+/// Cache only the requested exports, with their component labels, and recheck
+/// the reader's clearance on every delivery.
+#[derive(Default)]
+struct PreparedExports {
+    fields: BTreeMap<String, client::views::Field>,
+    homes: BTreeMap<Space, Option<Weak<crate::exec_core::roots::Snapshot>>>,
+    sources: BTreeMap<Space, Weak<PublishedSpaceHead>>,
+}
+
+impl PreparedExports {
+    fn current(&self, worker: &Worker) -> bool {
+        self.homes
+            .iter()
+            .all(|(&id, old)| match (old, worker.homes.get(id)) {
+                (Some(old), Some(current)) => old.ptr_eq(&Arc::downgrade(&current)),
+                (None, None) => true,
+                _ => false,
+            })
+            && self.sources.iter().all(|(&id, old)| {
+                worker
+                    .directory
+                    .upgrade()
+                    .and_then(|directory| directory.heads.get(id))
+                    .is_some_and(|current| old.ptr_eq(&Arc::downgrade(&current)))
+            })
+    }
 }
 
 // Keep only keys for durable rows. Defaults and bound input columns
@@ -67,6 +106,7 @@ impl ProviderRow {
 impl Foreign {
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
         head.is_some_and(|head| self.head.ptr_eq(&Arc::downgrade(head)))
+            && self.expiry.is_none_or(|end| end >= (now() / 1000) as i64)
     }
     fn frame(&self, head: &PublishedSpaceHead, peer: &Peer) -> Option<(Frame, LabelDictionary)> {
         let mut labels = LabelDictionary::new();
@@ -196,10 +236,18 @@ impl Live {
 
     pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
         let head = self.application.directory.upgrade()?.heads.get(space)?;
-        self.application
-            .observed
-            .borrow_mut()
-            .insert(space, Arc::downgrade(&head));
+        let positions = head.root.positions();
+        self.application.observed.borrow_mut().insert(
+            space,
+            Observation {
+                head: Arc::downgrade(&head),
+                basis: commonfabric_core_store::log::RemoteBasisEntry {
+                    space_id: space,
+                    generation: positions.generation,
+                    position: positions.batch,
+                },
+            },
+        );
         Some(head)
     }
 
@@ -223,10 +271,20 @@ impl Live {
                 .remote_dependencies
                 .borrow_mut()
                 .insert(address.space);
-            let key = (peer.id, address.space, address.instance);
+            let key = (
+                peer.id,
+                address.space,
+                address.instance,
+                reader.hash(),
+                interface,
+            );
             if let Some(head) = self.observe(address.space)
                 && let Some(source) = worker.foreign.borrow().get(&key)
                 && source.current(Some(&head))
+                && source
+                    .exports
+                    .as_ref()
+                    .is_none_or(|exports| exports.current(worker))
                 && (!reader.reads_space_members() || source.members.is_some())
             {
                 if !peer.active() || peer.verified.live(now()).is_err() {
@@ -241,25 +299,43 @@ impl Live {
                 }
                 let audience = labels.intern(source.audience.clone()).ok()?;
                 *label = labels.observe(label, &audience).ok()?;
-                let (frame, mut dictionary) = source.frame(&head, peer)?;
+
                 let site = crate::exec_core::composition::ReferenceSite {
                     handle,
                     interface,
                     label: label.clone(),
                     role,
                 };
-                frame
-                    .project_reference(
+                if let Some(exports) = &source.exports {
+                    let pd = source.program.declaration();
+                    Frame::project_exports(
                         reader,
                         site,
-                        &source.program.declaration(),
-                        &source.identity,
+                        &pd,
+                        &did(&peer.session.principal.0),
                         labels,
-                        Some((&mut dictionary, audience.clone())),
                         &mut host.world,
                         &host.session,
+                        |name, ty, labels| {
+                            exports.fields.get(name)?.restore(&pd.plan, ty, labels).ok()
+                        },
                     )
                     .ok()?;
+                } else {
+                    let (frame, mut dictionary) = source.frame(&head, peer)?;
+                    frame
+                        .project_reference(
+                            reader,
+                            site,
+                            &source.program.declaration(),
+                            &source.identity,
+                            labels,
+                            Some((&mut dictionary, audience.clone())),
+                            &mut host.world,
+                            &host.session,
+                        )
+                        .ok()?;
+                }
                 if reader.reads_space_members() {
                     let members = commonfabric_core_exec::runtime::MemberSnapshot::new(
                         source.members.as_deref()?,
@@ -301,6 +377,29 @@ impl Live {
         if !reader.accepts_slot(interface, &pd.plan) {
             return None;
         }
+        let mut exports = PreparedExports::default();
+        if external.is_some()
+            && (!target.plan.interface.requires.is_empty()
+                || target.plan.inputs.values().any(|slot| {
+                    slot.wish
+                        .as_ref()
+                        .is_some_and(|wish| wish.source == WishSource::Home)
+                }))
+        {
+            for person in [Some(peer.session.principal), peer.verified.read_home()]
+                .into_iter()
+                .flatten()
+            {
+                exports.homes.insert(
+                    person.0,
+                    self.application
+                        .homes
+                        .get(person.0)
+                        .as_ref()
+                        .map(Arc::downgrade),
+                );
+            }
+        }
         let mut nested = if external.is_some() {
             let mut execution = live.execution();
             execution.capture_provider = true;
@@ -331,8 +430,55 @@ impl Live {
             None
         };
         let identity = live.application.identity.clone();
-        if let Some(address) = external
-            && let Some(rows) = nested.provider_rows.take()
+        let prepared = external.is_some() && nested.provider_rows.is_none();
+        let site = || crate::exec_core::composition::ReferenceSite {
+            handle,
+            interface,
+            label: label.clone(),
+            role,
+        };
+        let mut cacheable = true;
+        if prepared {
+            let observed = live.application.observed.borrow();
+            for source in &nested.dependencies {
+                if let Some(observation) = observed.get(source) {
+                    exports.sources.insert(*source, observation.head.clone());
+                }
+            }
+            cacheable = live.application.busy_sources.borrow().is_empty();
+            let mut counters = Default::default();
+            Frame::project_exports(
+                reader,
+                site(),
+                &pd,
+                &nested.session.principal,
+                labels,
+                &mut host.world,
+                &host.session,
+                |name, ty, labels| {
+                    let export = frame
+                        .export(&pd, &identity, &mut nested.labels, name, &mut counters)
+                        .ok()?;
+                    let value = commonfabric_core_exec::across::transfer_observing(
+                        &export.datum,
+                        &nested.labels,
+                        labels,
+                        &audience,
+                    )
+                    .ok()?;
+                    match client::views::Field::pack(&pd.plan, ty, &value, labels) {
+                        Ok(field) => {
+                            exports.fields.insert(name.to_owned(), field);
+                        }
+                        Err(_) => cacheable = false,
+                    }
+                    Some(value)
+                },
+            )
+            .ok()?;
+        }
+        if cacheable
+            && let Some(address) = external
             && let Some(head) = self
                 .application
                 .directory
@@ -341,6 +487,7 @@ impl Live {
                 .get(address.space)
             && head.root.positions().space_position == nested.positions.space
         {
+            let rows = nested.provider_rows.take().unwrap_or_default();
             let classes = rows
                 .iter()
                 .flat_map(|r| {
@@ -373,38 +520,36 @@ impl Live {
                 program: provider.clone(),
                 identity: identity.clone(),
                 audience: super::super::views::members_label(live),
+                expiry: nested.provider_expiry,
+                exports: prepared.then_some(exports),
                 rows,
                 policy: nested.policy.clone(),
                 classes,
                 members: entries,
             };
-            self.application
-                .foreign
-                .borrow_mut()
-                .insert((peer.id, address.space, id), cached);
+            self.application.foreign.borrow_mut().insert(
+                (peer.id, address.space, id, reader.hash(), interface),
+                cached,
+            );
         }
         if let Some(address) = external {
             self.observe(address.space);
             drop(remote);
         }
-        let site = crate::exec_core::composition::ReferenceSite {
-            handle,
-            interface,
-            label: label.clone(),
-            role,
-        };
-        frame
-            .project_reference(
-                reader,
-                site,
-                &pd,
-                &identity,
-                labels,
-                Some((&mut nested.labels, audience)),
-                &mut host.world,
-                &host.session,
-            )
-            .ok()?;
+        if !prepared {
+            frame
+                .project_reference(
+                    reader,
+                    site(),
+                    &pd,
+                    &identity,
+                    labels,
+                    Some((&mut nested.labels, audience)),
+                    &mut host.world,
+                    &host.session,
+                )
+                .ok()?;
+        }
         if let Some(members) = members {
             host.world.instance_members.insert(
                 handle,
@@ -571,6 +716,11 @@ impl Live {
             )?;
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
+            current.provider_expiry = current
+                .provider_expiry
+                .into_iter()
+                .chain(nested.provider_expiry)
+                .min();
             current.dependencies.extend(nested.dependencies);
             for (row, field, interface, mark) in edges {
                 // Nested occurrences have no column of their own to bind.
@@ -1250,6 +1400,37 @@ mod socket;
 
 #[tokio::test]
 async fn foreign_windows_pin_warm_heads_and_release_the_last_watcher() -> HostResult<()> {
+    foreign_windows(
+        include_str!("../../../../../../patterns/system/loom/note.tsx"),
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn warm_foreign_wish_provider_reads_while_the_writer_is_busy() -> HostResult<()> {
+    foreign_windows(
+        r#"
+import {pattern, type PatternState, type Default, type Wish} from "@commonfabric/pattern-language";
+type State={name:Default<string,"Note">; alias?:Wish<string,"home","alias">};
+export const Note=pattern((s:PatternState<State>)=>({ title:s.alias??s.name }));
+"#,
+        false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn foreign_commit_records_the_published_source_position() -> HostResult<()> {
+    foreign_windows(
+        include_str!("../../../../../../patterns/system/loom/note.tsx"),
+        true,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn foreign_windows(provider: &str, check_basis: bool) -> HostResult<()> {
     use crate::{
         auth::Auth,
         compile::{CompileConfig, CompileMode},
@@ -1331,12 +1512,7 @@ async fn foreign_windows_pin_warm_heads_and_release_the_last_watcher() -> HostRe
         None,
     )
     .await?;
-    let note = install(
-        &mut client,
-        10,
-        include_str!("../../../../../../patterns/system/loom/note.tsx"),
-    )
-    .await?;
+    let note = install(&mut client, 10, provider).await?;
     let replacement = install(
         &mut client,
         14,
@@ -1352,12 +1528,16 @@ import {pattern, handler, isUnavailable, type PatternState, type InstanceRef,
 type Entry = {piece:InstanceRef<{title:string}>};
 type State = {entries:Default<Entry[], []>};
 const append = handler<Entry, State>(({piece},s)=>{s.entries.push({piece});});
+const duplicate = handler<void,State>((_,s)=>{
+    const first=s.entries.at(0);
+    if(first!==undefined) s.entries.push({piece:first.piece});
+});
 const retarget = handler<Entry, State>(({piece},s)=>{
     const first=s.entries.at(0);
     if(first!==undefined) first.piece=piece;
 });
 export const Book = pattern((s:PatternState<State>)=>({
-    append:append(s), retarget:retarget(s),
+    append:append(s), retarget:retarget(s), duplicate:duplicate(s),
     headings:s.entries.map(row=>row.piece.title),
     available:s.entries.map(row=>isUnavailable(row.piece.title) ? "unavailable" : row.piece.title)
 }));
@@ -1472,6 +1652,51 @@ export const Book = pattern((s:PatternState<State>)=>({
         ),
         "A warm foreign handle must read the published source while its writer is busy"
     );
+    if check_basis {
+        let message = ClientMessage::Event(crate::protocol::EventMessage {
+            space: space(&book)?.to_vec(),
+            instance: instance.to_vec(),
+            handler: view("duplicate"),
+            client_event_id: vec![33; 32],
+            plan: Some(description.plan_hash.0),
+            created_at_ms: now() as f64,
+            arguments: commonfabric_core_protocol::argument::encode_arguments(&Default::default())
+                .unwrap(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        });
+        let reply = exchange(&mut socket, message.encode()?).await;
+        assert!(
+            matches!(&reply,ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Committed{..})),
+            "{reply:?}"
+        );
+        let turn = shared.turn(space(&book)?).await;
+        let store = turn.slot.live.as_ref().unwrap().core.store();
+        let record = store
+            .read(|s| {
+                let pos = s.image_positions()?;
+                commonfabric_core_store::log::read_batch(s, pos.generation, pos.batch)
+            })?
+            .unwrap();
+        let source = space(&note)?;
+        let head = shared.heads.get(source).unwrap();
+        let pos = head.root.positions();
+        assert_eq!(
+            record.remote_basis,
+            [commonfabric_core_store::log::RemoteBasisEntry {
+                space_id: source,
+                generation: pos.generation,
+                position: pos.batch,
+            }]
+        );
+        drop(turn);
+        drop(held);
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     drop(held);
     let retry = loop {
         match exchange(&mut socket, window.clone()).await {

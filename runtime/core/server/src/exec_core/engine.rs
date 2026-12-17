@@ -677,10 +677,9 @@ impl ExecSpaceCore {
         Ok(image.sequenced().clone())
     }
 
-    /// A dispatcher turn can publish several harness requests before
-    /// returning the writer. Recover the exact net keys from each synced
-    /// record. Only the final cut has readable row values in the store.
-    pub(crate) fn connector_report(&mut self, store: &Store) -> HostResult<Option<BatchReport>> {
+    /// Recovers the net keys from batches committed outside the row queue.
+    /// Only the final cut has readable row values in the store.
+    pub(crate) fn external_report(&mut self, store: &Store) -> HostResult<Option<BatchReport>> {
         let image = self.image.as_mut().ok_or("Missing directory image")?;
         let before = image.sequenced().positions().clone();
         let head = store.read(|s| s.image_positions())?;
@@ -688,13 +687,13 @@ impl ExecSpaceCore {
             return Ok(None);
         }
         if head.generation != before.generation || head.batch <= before.batch {
-            return Err("Invalid connector batch position".into());
+            return Err("Invalid external batch position".into());
         }
         let mut changed = BTreeSet::new();
         for batch in before.batch + 1..=head.batch {
             let record = store
                 .read(|s| commonfabric_core_store::log::read_batch(s, head.generation, batch))?
-                .ok_or("Missing connector batch")?;
+                .ok_or("Missing external batch")?;
             changed.extend(
                 record
                     .prior_rows
@@ -713,6 +712,9 @@ impl ExecSpaceCore {
                     },
                     changes: vec![],
                 })?;
+                // Advance the private image between durable records. Readers
+                // see only the final cut with all changed keys installed.
+                image.publish_durable();
             }
         }
         self.bindings.root = Some(image.sequenced().clone());

@@ -947,7 +947,7 @@ impl Shared {
             admission
         };
         let home = slot.home(id);
-        let write = match &request {
+        let mut write = match &request {
             Request::View(ClientMessage::Event(event), _) => {
                 !crate::exec_core::is_refresh(event)
                     && !slot.live.as_ref().is_some_and(|l| {
@@ -1019,7 +1019,9 @@ impl Shared {
             Request::View(ClientMessage::Unsubscribe(m), _) => Some(m.sub_id),
             _ => None,
         };
-        let result = self.serve(slot, peer, request, extensions, compiled, admission);
+        let result = self.serve(
+            slot, peer, request, extensions, compiled, admission, &mut write,
+        );
         if let Some(sub) = unsubscribe
             && !peer.subs.lock().unwrap().contains_key(&sub)
         {
@@ -1114,7 +1116,7 @@ impl Shared {
         live.application
             .foreign
             .get_mut()
-            .retain(|&(peer, source, instance), entry| {
+            .retain(|&(peer, source, instance, ..), entry| {
                 let handle = commonfabric_core_store::instances::ExternalInstance {
                     space: source,
                     instance,
@@ -1144,7 +1146,7 @@ impl Shared {
                 || observed.get(&source).is_some_and(|old| {
                     self.heads
                         .get(source)
-                        .is_none_or(|head| !old.ptr_eq(&Arc::downgrade(&head)))
+                        .is_none_or(|head| !old.head.ptr_eq(&Arc::downgrade(&head)))
                 })
             {
                 retry.insert(source);
@@ -1419,6 +1421,7 @@ impl Shared {
                 .is_some_and(|(row, _)| super::system::standalone(row.plan))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn serve(
         &self,
         slot: &mut SpaceSlot,
@@ -1427,6 +1430,7 @@ impl Shared {
         extensions: Options,
         compiled: super::source::Compilations,
         admission: Admission,
+        write: &mut bool,
     ) -> HostResult<()> {
         let presented = admission.presented;
         let Some(live) = slot.live.as_mut() else {
@@ -1697,6 +1701,10 @@ impl Shared {
             }
             Request::Source(m) if access.is_owner() => {
                 let (reply, changed) = live.source_request(peer, m, &extensions, compiled.save)?;
+                if changed && branch.is_none() && live.engine.is_some() {
+                    let root = live.reader.get_mut().read(|s| s.root_instance())?;
+                    live.retire_replaced_root(root)?;
+                }
                 if let Some(bytes) = reply {
                     peer.send(bytes);
                 } else {
@@ -2142,15 +2150,15 @@ impl Shared {
                 {
                     peer.ids.lock().unwrap().sent(id, instance);
                 }
-                if changed
-                    && !matches!(
-                        verb,
-                        SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
-                    )
-                    && branch.is_none()
-                {
+                if matches!(
+                    verb,
+                    SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
+                ) {
+                    slot.update(|live| live.sync_external(&self.policy))?;
+                } else if changed && branch.is_none() {
                     live.retire_engine()?;
                 }
+                let live = slot.live.as_mut().expect("live directory entry");
                 if committed
                     && changed
                     && matches!(verb, SpaceVerbId::Grant | SpaceVerbId::Redeem)
@@ -2230,29 +2238,27 @@ impl Shared {
                     peer.refuse(&request);
                     return Ok(());
                 }
-                let Ok(instance) = m.instance.as_slice().try_into() else {
+                if m.instance.len() != 32 {
                     peer.refuse(&request);
                     return Ok(());
-                };
-
+                }
                 return slot.update(|live| {
                     let effects = live.application.effects.clone();
-                    let (mut live, kind, changed) =
+                    let (mut live, kind, publication) =
                         live.application_event(peer, m, &self.policy, &effects, branch)?;
                     let event = EventOutcome {
                         client_event_id: m.client_event_id.clone(),
                         kind,
                     };
+                    if matches!(publication, Some(Publication::Session(..))) {
+                        *write = false;
+                    }
                     live.publish(
                         peer,
                         Some(event),
-                        changed,
+                        publication.is_some(),
                         branch,
-                        if crate::exec_core::is_refresh(m) {
-                            Publication::Session(peer.id, instance)
-                        } else {
-                            Publication::Application(instance)
-                        },
+                        publication.unwrap_or(Publication::Private),
                     )?;
                     Ok(live)
                 });
@@ -2303,7 +2309,7 @@ impl Shared {
     }
 }
 
-enum Publication {
+pub(super) enum Publication {
     Releases,
     Home(SpaceId),
     Merge,
@@ -2311,7 +2317,7 @@ enum Publication {
     Private,
     Rebind(SpaceId),
     Application(SpaceId),
-    Session(SpaceId, SpaceId),
+    Session(SpaceId),
 }
 
 impl Live {
@@ -2441,15 +2447,18 @@ impl Live {
                     // A membership or plan change can end an application read
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
-                        (Some(read), Publication::Home(home)) if read.dependencies.contains(home) => {}
+                        (Some(read), Publication::Home(home))
+                            if read.dependencies.contains(home) => {}
                         (Some(read), Publication::Home(home))
                             if peer.uses_home(*home)
                                 && read.current(self, &peer, demand.branch).is_some_and(|p| {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
                         (_, Publication::Home(_)) => return true,
-                        (_, Publication::Session(owner, _)) if peer.id != *owner => return true,
-                        (Some(read), Publication::Application(instance) | Publication::Session(_,instance)) => {
+                        (
+                            Some(read),
+                            Publication::Application(instance) | Publication::Session(instance),
+                        ) => {
                             if read.instance() != *instance && !read.dependencies.contains(instance)
                                 || branch != demand.branch
                             {
@@ -2476,7 +2485,9 @@ impl Live {
                             ended.push((sub, demand.request));
                             return false;
                         }
-                        (None, Publication::Application(_) | Publication::Session(..)) => return true,
+                        (None, Publication::Application(_) | Publication::Session(..)) => {
+                            return true;
+                        }
                         (None, Publication::Releases) if !matches!(demand.view, 15 | 16) => {
                             return true;
                         }
@@ -2489,28 +2500,41 @@ impl Live {
                         }
                         _ => {}
                     }
-                    let source_update = matches!(publication,Publication::Home(source)
-                        if demand.application.as_ref().is_some_and(|r|r.dependencies.contains(&source)));
                     let tables = &mut batch.dictionaries;
-                    let before = (tables.plans.len(),tables.identifiers.len(),tables.labels.len());
+                    let before = (
+                        tables.plans.len(),
+                        tables.identifiers.len(),
+                        tables.labels.len(),
+                    );
                     let released = if let Some(mut read) = demand.application.take() {
                         use super::application::Released;
-                        let result = read.release_with(self,&peer,demand,sub,tables,true,Some(&mut fanout),background);
+                        let result = read.release_with(
+                            self,
+                            &peer,
+                            demand,
+                            sub,
+                            tables,
+                            true,
+                            Some(&mut fanout),
+                            background,
+                        );
                         demand.application = Some(read);
                         match result {
                             Some(Released::Pending(job)) => {
-                                pending.push((peer.clone(),sub,job));
+                                pending.push((peer.clone(), sub, job));
                                 return true;
                             }
                             Some(Released::Ready(bytes)) => Some(bytes),
                             None => None,
                         }
                     } else {
-                        demand.release(self,&peer,sub,tables,true)
+                        demand.release(self, &peer, sub, tables, true)
                     };
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
-                        if source_update && demand.application.as_ref().is_some_and(|r|r.unchanged) {
+                        if outcome.is_none()
+                            && demand.application.as_ref().is_some_and(|r| r.unchanged)
+                        {
                             tables.plans.truncate(before.0);
                             tables.identifiers.truncate(before.1);
                             tables.labels.truncate(before.2);
@@ -2558,7 +2582,9 @@ impl Live {
                     retained.insert(id, subscriber);
                 }
             }
-            subscribers.retain(|_, subscriber| publish(subscriber, None));
+            if !matches!(publication, Publication::Session(..)) {
+                subscribers.retain(|_, subscriber| publish(subscriber, None));
+            }
             for (peer, sub, job) in pending {
                 let subscriber = subscribers.get_mut(&peer.id).expect("retained subscriber");
                 let demand = subscriber.demands.get_mut(&sub).expect("pending demand");

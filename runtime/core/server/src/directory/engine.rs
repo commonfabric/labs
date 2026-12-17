@@ -488,6 +488,18 @@ impl Live {
         }
     }
 
+    /// A queue's image and search ordinals belong to its installed root.
+    pub(super) fn retire_replaced_root(&mut self, root: Option<Instance>) -> HostResult<()> {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| Some(engine.root) != root)
+        {
+            self.retire_engine()?;
+        }
+        Ok(())
+    }
+
     pub(super) fn engine_turn(
         mut self,
         peer: &Arc<Peer>,
@@ -527,11 +539,7 @@ impl Live {
         let actor = peer.session.principal;
         let writing =
             matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
-        // A source save can replace the executable while the engine is
-        // paused. Its image and search ordinals belong to the old root.
-        if self.engine.as_ref().is_some_and(|e| e.root != root) {
-            self.retire_engine()?;
-        }
+        self.retire_replaced_root(Some(root))?;
         let mut store = self.core.into_store()?;
         if self.engine.is_none() {
             let directory = self
@@ -1459,7 +1467,13 @@ mod recovery {
         exercise(Case::Harness)
     }
 
+    #[tokio::test]
+    async fn consecutive_harness_batches_publish_in_one_turn() -> HostResult<()> {
+        exercise(Case::TwoBatches)
+    }
+
     enum Case {
+        TwoBatches,
         Harness,
         Automatic,
         Connector,
@@ -1504,7 +1518,7 @@ mod recovery {
         store: Store,
         principal: PrincipalId,
         root: Instance,
-        publish: bool,
+        publish: Option<u8>,
     ) -> HostResult<(Store, crate::connectors::OutboxDispatcher, u64)> {
         use commonfabric_core_store::{
             events::{Admission, EventAdmission, EventTarget, reserved_bound},
@@ -1531,7 +1545,7 @@ mod recovery {
         let indexes = store.indexes(relation)?;
         let mut sequencer = Sequencer::open(&mut store, Default::default())?;
         let time = sequencer.coarse_time_ms();
-        let key = [4; 32];
+        let key = [publish.unwrap_or(4); 32];
         // An unavailable destination produces a terminal reply without row changes.
         let binding = Binding {
             grant: [6; 32],
@@ -1546,11 +1560,11 @@ mod recovery {
             vec![source.queue(root.plan.0, vec![], None, time, [0; 32])],
             &mut |_: &_, _: &mut OverlayView<'_>| {
                 let mut overlay = EventOverlay::new(log::EventOutcome::Accepted(vec![]));
-                if publish {
+                if let Some(n) = publish {
                     overlay.upserts.push((
                         relation,
                         commonfabric_core_store::binding::Row {
-                            id: [77; 32],
+                            id: [n; 32],
                             partition: 0,
                             owner: instance,
                             issuer: None,
@@ -1558,7 +1572,7 @@ mod recovery {
                             expiry: None,
                             version: 1,
                             occurrence: None,
-                            fields: confirmed(77, 1).row.fields,
+                            fields: confirmed(n, 1).row.fields,
                             field_labels: Default::default(),
                             reference_labels: Default::default(),
                             visibility: indexes.iter().map(|&index| (index, 0)).collect(),
@@ -1824,7 +1838,7 @@ mod recovery {
             turn.slot.wake(shared, id)?;
             turn.slot.update(|mut live| {
                 let (store, dispatcher, previous) =
-                    suspend_connector(live.core.into_store()?, principal, root, false)?;
+                    suspend_connector(live.core.into_store()?, principal, root, None)?;
                 suspended = Some((dispatcher, previous));
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
@@ -1840,14 +1854,18 @@ mod recovery {
                 ServerMessage::First(_)
             ));
         }
-        if matches!(case, Case::Harness) {
+        if matches!(case, Case::Harness | Case::TwoBatches) {
             let mut turn = shared.available(id).unwrap();
             // The dispatcher can publish a durable batch independently of
             // the directory's writer. The queued response commits next.
             let mut suspended = None;
             turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                if matches!(case, Case::TwoBatches) {
+                    store = suspend_connector(store, principal, root, Some(76))?.0;
+                }
                 let (store, dispatcher, previous) =
-                    suspend_connector(live.core.into_store()?, principal, root, true)?;
+                    suspend_connector(store, principal, root, Some(77))?;
                 suspended = Some((dispatcher, previous));
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
@@ -1868,17 +1886,12 @@ mod recovery {
                 lineage,
                 relation: REL,
             };
-            assert!(
-                shared
-                    .heads
-                    .get(id)
-                    .unwrap()
-                    .root
-                    .relation(key)
-                    .unwrap()
-                    .slot(&[77; 32])
-                    .is_some()
-            );
+            let head = shared.heads.get(id).unwrap();
+            let rows = head.root.relation(key).unwrap();
+            assert!(rows.slot(&[77; 32]).is_some());
+            if matches!(case, Case::TwoBatches) {
+                assert!(rows.slot(&[76; 32]).is_some());
+            }
             assert!(
                 matches!(ServerMessage::decode(&second.try_recv()?.0)?, ServerMessage::Frame(frame) if !frame.deltas.is_empty())
             );

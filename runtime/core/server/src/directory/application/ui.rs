@@ -679,7 +679,7 @@ impl Destinations {
                     if let Some(address) = live.link_address(peer, *id, &mut targets) {
                         if let Some(&space) = targets.iter().find(|&t| t != id) {
                             let observed = live.application.observed.borrow();
-                            foreign.insert(*id, (space, observed.get(&space)?.clone()));
+                            foreign.insert(*id, (space, observed.get(&space)?.head.clone()));
                         }
                         next.0.insert(*id, address);
                     }

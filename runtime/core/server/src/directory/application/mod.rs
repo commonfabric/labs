@@ -67,8 +67,7 @@ pub(super) struct Worker {
     pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
-    pub observed:
-        RefCell<BTreeMap<super::SpaceId, std::sync::Weak<crate::exec_core::PublishedSpaceHead>>>,
+    pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
@@ -278,6 +277,7 @@ struct MountedSearch {
 
 struct Projection {
     provider_rows: Option<Vec<ConfirmedRow>>,
+    provider_expiry: Option<i64>,
     narrowed: bool,
     pins: crate::exec_core::WindowTargets,
     handles: Vec<commonfabric_core_exec::RowKey>,
@@ -1306,7 +1306,17 @@ impl Execution<'_> {
         }
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
+        // A nested provider can expire before its parent. Demand responses
+        // also use the current coarse time to select a freshness bucket.
+        let mut provider_expiry = plan
+            .rules
+            .values()
+            .any(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
+            .then_some(time as i64);
         for row in &rows {
+            if let Some(end) = row.row.expiry {
+                provider_expiry = Some(provider_expiry.map_or(end, |old| old.min(end)));
+            }
             // Class validation already visits the loaded rows. Record only
             // candidates for typed edge resolution on this same pass.
             let indexed = self
@@ -1432,8 +1442,7 @@ impl Execution<'_> {
             && withheld_membership.is_empty()
             && plan.interface.requires.is_empty()
             && plan.rules.is_empty()
-            && plan.inputs.values().all(|d| d.wish.is_none())
-            && plan.interface.field_scopes.is_empty())
+            && plan.inputs.values().all(|d| d.wish.is_none()))
         .then(|| rows.clone());
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(instance));
@@ -1621,6 +1630,7 @@ impl Execution<'_> {
         }
         Some(Projection {
             provider_rows,
+            provider_expiry,
             narrowed: loaded.is_some(),
             pins,
             handles,

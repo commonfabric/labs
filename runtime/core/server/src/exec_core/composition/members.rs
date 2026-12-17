@@ -35,21 +35,64 @@ impl Frame {
         world: &mut World,
         session: &Session,
     ) -> HostResult<()> {
+        if self.hash != provider.plan.hash() {
+            return Err("Mismatched instance".into());
+        }
+        let mut source_labels = source_labels;
+        let mut counters = EvalCounters::default();
+        Self::project_exports(
+            reader,
+            site,
+            provider,
+            &self.actor.principal,
+            labels,
+            world,
+            session,
+            |name, _, labels| {
+                if let Some((source, audience)) = source_labels.as_mut() {
+                    self.export(provider, identity, source, name, &mut counters)
+                        .ok()
+                        .and_then(|p| {
+                            commonfabric_core_exec::across::transfer_observing(
+                                &p.datum, source, labels, audience,
+                            )
+                            .ok()
+                        })
+                } else {
+                    self.export(provider, identity, labels, name, &mut counters)
+                        .ok()
+                        .map(|p| p.datum)
+                }
+            },
+        )
+    }
+
+    /// Applies the same interface, occurrence and clearance checks to live
+    /// and cached exports. Each lookup returns a value in the reader's dictionary.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn project_exports(
+        reader: &VerifiedPlan,
+        site: ReferenceSite,
+        provider: &Declaration,
+        principal: &str,
+        labels: &mut LabelDictionary,
+        world: &mut World,
+        session: &Session,
+        mut lookup: impl FnMut(&str, &FieldType, &mut LabelDictionary) -> Option<Datum>,
+    ) -> HostResult<()> {
         let ReferenceSite {
             handle,
             interface,
             role,
             label,
         } = site;
-        if self.hash != provider.plan.hash() || !reader.accepts_slot(interface, &provider.plan) {
+        if !reader.accepts_slot(interface, &provider.plan) {
             return Err("Mismatched instance".into());
         }
         if !role.can_read() {
             return Err("Unavailable instance".into());
         }
         let mut projected = Vec::new();
-        let mut source_labels = source_labels;
-        let mut counters = EvalCounters::default();
         for (&field, required) in &reader.interface.requires[&interface].outputs {
             let slot = (handle, interface, Some(field));
             let optional_inner = match reader.types[required.ty.ty.0 as usize] {
@@ -94,20 +137,7 @@ impl Frame {
                             TypeDef::Optional { .. }
                         );
                     let name = String::from_utf16(&output.name.current.to_utf16())?;
-                    let datum = if let Some((source, audience)) = source_labels.as_mut() {
-                        self.export(provider, identity, source, &name, &mut counters)
-                            .ok()
-                            .and_then(|p| {
-                                commonfabric_core_exec::across::transfer_observing(
-                                    &p.datum, source, labels, audience,
-                                )
-                                .ok()
-                            })
-                    } else {
-                        self.export(provider, identity, labels, &name, &mut counters)
-                            .ok()
-                            .map(|p| p.datum)
-                    };
+                    let datum = lookup(&name, &column.ty, labels);
                     datum.map(|d| {
                         if wrap_some && !matches!(*d.value, Value::Undefined | Value::Some(_)) {
                             let l = d.label.clone();
@@ -132,7 +162,7 @@ impl Frame {
         // fields have been checked.
         world
             .instance_roles
-            .insert(handle, (self.actor.principal.as_str().into(), role));
+            .insert(handle, (principal.into(), role));
         let view = (handle, interface, None);
         let flag = |b| Datum::new(Value::Bool(b), label.clone());
         world.member_unavailable.insert(view, flag(false));

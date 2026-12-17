@@ -7,7 +7,7 @@ use crate::{
     auth::did,
     connectors::{OutboxDispatcher, Registry},
     describe::verb_role,
-    directory::{CreationPolicy, views::InstancePlan},
+    directory::{CreationPolicy, routing::Publication, views::InstancePlan},
     exec_core::ExecSpaceCore,
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
@@ -390,12 +390,12 @@ impl Live {
         settings: &CreationPolicy,
         registry: &Registry,
         branch: Option<u64>,
-    ) -> HostResult<(Self, Outcome, bool)> {
+    ) -> HostResult<(Self, Outcome, Option<Publication>)> {
         let actor = peer.session.principal;
         let Some((instance, mut installed, handler, required)) =
             self.authorize(peer, message, branch)
         else {
-            return Ok((self, rejected(ReasonClass::NotFound), false));
+            return Ok((self, rejected(ReasonClass::NotFound), None));
         };
         if peer.access(&self).is_none_or(|r| r < required)
             || !self.core.admits_verb(actor, Some(required))
@@ -406,7 +406,7 @@ impl Live {
                 } else {
                     ReasonClass::NotFound
                 };
-            return Ok((self, rejected(class), false));
+            return Ok((self, rejected(class), None));
         }
         let mut staged_issues = false;
         let opened = peer.engine && installed.plan.interface.opened_handlers.contains(&handler);
@@ -426,7 +426,7 @@ impl Live {
                     || !q.workers.contains(&peer.session.session_signing_key)
             })
         {
-            return Ok((self, rejected(ReasonClass::Policy), false));
+            return Ok((self, rejected(ReasonClass::Policy), None));
         }
         let ui = installed.ui.as_ref();
         if ui.is_none()
@@ -437,7 +437,7 @@ impl Live {
             || !message.dependencies.is_empty()
             || message.client_event_id.len() < 16
         {
-            return Ok((self, rejected(ReasonClass::Invalid), false));
+            return Ok((self, rejected(ReasonClass::Invalid), None));
         }
         let controls = ui.and_then(|_| {
             let id = branch.unwrap_or(0);
@@ -448,12 +448,12 @@ impl Live {
         });
         if crate::exec_core::is_refresh(message) && ui.is_some() {
             let Some(controls) = controls else {
-                return Ok((self, rejected(ReasonClass::NotFound), false));
+                return Ok((self, rejected(ReasonClass::NotFound), None));
             };
             let Some((edits, position)) =
                 self.refresh_controls(peer, message, instance, &installed, branch)
             else {
-                return Ok((self, rejected(ReasonClass::Invalid), false));
+                return Ok((self, rejected(ReasonClass::Invalid), None));
             };
             controls.lock().expect("branch controls").extend(edits);
             let outcome = Outcome::Receipt(Box::new(call::Outcome {
@@ -470,7 +470,7 @@ impl Live {
                     minted: vec![],
                 },
             }));
-            return Ok((self, outcome, true));
+            return Ok((self, outcome, Some(Publication::Session(instance))));
         }
         let target = EventTarget {
             instance,
@@ -487,11 +487,11 @@ impl Live {
         {
             let mut outcome = Outcome::Receipt(receipt);
             self.filter_receipt(peer, message, &mut outcome)?;
-            return Ok((self, outcome, false));
+            return Ok((self, outcome, None));
         }
         let time = (now() / 1000 * 1000) as i64;
         if peer.verified.live(now()).is_err() || !peer.active() {
-            return Ok((self, rejected(ReasonClass::Policy), false));
+            return Ok((self, rejected(ReasonClass::Policy), None));
         }
         // Intern public and actor-private certification shapes. The executor alone
         // attaches witnesses after checking the actual writer and review.
@@ -615,6 +615,7 @@ impl Live {
             return Err("Missing ingress reservation".into());
         };
         let mut changed = false;
+        let mut session_changed = false;
         let outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
                 let EventOutcome::Invocation { receipt, .. } = EventOutcome::decode(&outcome)?
@@ -623,7 +624,7 @@ impl Live {
                 };
                 Outcome::Receipt(receipt)
             }
-            Admission::Refused(_) => return Ok((self, rejected(ReasonClass::Expired), false)),
+            Admission::Refused(_) => return Ok((self, rejected(ReasonClass::Expired), None)),
             Admission::InFlight { .. } => return Err("Unexpected concurrent admission".into()),
             Admission::New(entry) => {
                 let mut seed = [0; 32];
@@ -653,7 +654,7 @@ impl Live {
                     Ok(message) => message,
                     Err(class) => {
                         self.application.reserved()?.release(&entry);
-                        return Ok((self, rejected(*class), false));
+                        return Ok((self, rejected(*class), None));
                     }
                 };
                 if proposals
@@ -665,7 +666,7 @@ impl Live {
                         ))
                 {
                     self.application.reserved()?.release(&entry);
-                    return Ok((self, rejected(ReasonClass::Policy), false));
+                    return Ok((self, rejected(ReasonClass::Policy), None));
                 }
                 let mut execution = self.execution();
                 if queue.is_some() {
@@ -679,7 +680,7 @@ impl Live {
                     )?;
                     if execution.request.is_none() {
                         self.application.reserved()?.release(&entry);
-                        return Ok((self, rejected(ReasonClass::Policy), false));
+                        return Ok((self, rejected(ReasonClass::Policy), None));
                     }
                 }
                 let notice = execution.request.as_ref().map(|q| *q.row.id.as_bytes());
@@ -692,7 +693,7 @@ impl Live {
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
                         self.application.reserved()?.release(&entry);
-                        return Ok((self, rejected(ReasonClass::Policy), false));
+                        return Ok((self, rejected(ReasonClass::Policy), None));
                     };
                     // RULING-PENDING(LABEL-92) The same authenticated session
                     // supplies the arguments and session inputs (CLIENT-53).
@@ -715,7 +716,7 @@ impl Live {
                         limit: call::Limit::EventBytes,
                         value: limits.max_bytes as u64,
                     });
-                    return Ok((self, Outcome::Rejected { reason }, false));
+                    return Ok((self, Outcome::Rejected { reason }, None));
                 }
                 let queued = entry.queue(
                     installed.hash.0,
@@ -918,7 +919,7 @@ impl Live {
                     && let (Some(ui), Some(controls)) = (ui, controls)
                 {
                     let edits = ui.edits.take();
-                    changed |= !edits.is_empty();
+                    session_changed |= !edits.is_empty();
                     controls.lock().expect("live controls").extend(edits);
                 }
                 if branch.is_none()
@@ -927,7 +928,7 @@ impl Live {
                     && !flags.is_empty()
                 {
                     peer.columns.lock().expect("session flags").extend(flags);
-                    changed = true;
+                    session_changed = true;
                 }
                 if changed && let Some(target) = destination {
                     self.publish_response(target)?;
@@ -956,7 +957,14 @@ impl Live {
                 receipt.observation = None;
             }
         }
-        Ok((self, outcome, changed))
+        let publication = if changed {
+            Some(Publication::Application(instance))
+        } else if session_changed {
+            Some(Publication::Session(instance))
+        } else {
+            None
+        };
+        Ok((self, outcome, publication))
     }
 
     fn resolve_arguments(
@@ -2045,22 +2053,6 @@ impl Execution<'_> {
         }
 
         effects.external = external;
-        for (&space_id, turn) in self.application.sources.borrow().iter() {
-            if let Some(live) = turn.slot.live.as_ref() {
-                let head = live
-                    .reader
-                    .borrow_mut()
-                    .read(|s| s.image_positions())
-                    .map_err(|_| ReasonClass::Unavailable)?;
-                effects
-                    .basis
-                    .push(commonfabric_core_store::log::RemoteBasisEntry {
-                        space_id,
-                        generation: live.generation,
-                        position: head.batch,
-                    });
-            }
-        }
         // A forwarding verb has no local write. Admit its target under the
         // original principal and commit the receiver's overlay with the
         // original invocation receipt. Mixed or recursive sends fail closed.
@@ -2143,6 +2135,32 @@ impl Execution<'_> {
         } else {
             (instance, installed, required, policy)
         };
+        // A forwarded handler can read additional sources. Record each cut
+        // once, in log order, before the directory releases its reservations.
+        let mut basis = self
+            .application
+            .observed
+            .borrow()
+            .iter()
+            .map(|(&space, observed)| (space, observed.basis.clone()))
+            .collect::<BTreeMap<_, _>>();
+        for (&space_id, turn) in self.application.sources.borrow().iter() {
+            if let Some(live) = turn.slot.live.as_ref()
+                && let std::collections::btree_map::Entry::Vacant(slot) = basis.entry(space_id)
+            {
+                let head = live
+                    .reader
+                    .borrow_mut()
+                    .read(|s| s.image_positions())
+                    .map_err(|_| ReasonClass::Unavailable)?;
+                slot.insert(commonfabric_core_store::log::RemoteBasisEntry {
+                    space_id,
+                    generation: live.generation,
+                    position: head.batch,
+                });
+            }
+        }
+        effects.basis = basis.into_values().collect();
         let plan = &installed.plan;
         let writes = run
             .changes
@@ -2448,6 +2466,12 @@ impl Execution<'_> {
         } else {
             None
         };
+        // A session override on an existing shared occurrence leaves the
+        // durable row and its space position untouched.
+        let session_only = !plan.interface.field_scopes.is_empty()
+            && run.changes.iter().all(|entry| matches!(&entry.change,
+                Change::Set(key,field,_) if plan.relations[&key.relation].scope == Scope::PerSpace
+                    && plan.interface.field_scopes.get(&FieldUse {relation:key.relation, field:*field}) == Some(&Scope::PerSession)));
         let mut indexes = BTreeMap::new();
         for k in changed {
             if borrowed.contains(&k.relation) {
@@ -2457,7 +2481,7 @@ impl Execution<'_> {
             let def = &plan.relations[&k.relation];
             let partition = match def.scope {
                 Scope::PerSpace => {
-                    space = true;
+                    space = !session_only;
                     0
                 }
                 Scope::PerUser => {
@@ -2641,6 +2665,9 @@ impl Execution<'_> {
                         client::encode_field(plan, def.fields[&field].ty.ty, v)?,
                     );
                 }
+            }
+            if session_only {
+                continue;
             }
             let keys = match indexes.entry(relation) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
@@ -3051,15 +3078,13 @@ impl Live {
         self.apply_responses(settings, &registry, publications, replies)
     }
 
-    fn apply_responses(
+    /// Brings the attached queue and directory image to the same durable cut.
+    pub(in crate::directory) fn sync_external(
         mut self,
         settings: &CreationPolicy,
-        registry: &Registry,
-        publications: std::collections::BTreeSet<[u8; 32]>,
-        replies: Vec<Response>,
     ) -> HostResult<Self> {
         if let Some(report) =
-            self.with_space_engine(|engine| engine.connector_report(self.core.store()))?
+            self.with_space_engine(|engine| engine.external_report(self.core.store()))?
         {
             let store = Self::install_batch(
                 &mut self.engine,
@@ -3070,6 +3095,17 @@ impl Live {
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
+        Ok(self)
+    }
+
+    fn apply_responses(
+        mut self,
+        settings: &CreationPolicy,
+        registry: &Registry,
+        publications: std::collections::BTreeSet<[u8; 32]>,
+        replies: Vec<Response>,
+    ) -> HostResult<Self> {
+        self = self.sync_external(settings)?;
         for instance in publications {
             self.publish_response(instance)?;
         }
