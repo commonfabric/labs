@@ -583,8 +583,8 @@ impl ColdCatchup {
         let mut work = BTreeMap::new();
         let mut pending = nodes.iter().peekable();
         'nodes: while let Some(&node) = pending.peek() {
-            let mut prefixes = vec![];
-            let mut updates = vec![];
+            let mut incremental = vec![];
+            let mut grouped = vec![];
             let start = Instant::now();
             for input in &node.inputs {
                 checkpoint(turns)?;
@@ -657,16 +657,23 @@ impl ColdCatchup {
                 };
                 checkpoint(turns)?;
                 let spans = update.seek(&snapshot, &input.ranges, &derived, delta, now, turns)?;
-                if let (Some(turns), Some(old)) = (turns, &old) {
-                    prefixes.extend(update.split_prefixes(&snapshot, old, spans, turns)?);
+                if let (Some(turns), Some(old)) = (turns, &old)
+                    && plan.changes_after.is_some()
+                {
+                    // Each source cut, including the final one, needs its own
+                    // transaction budget and matching watermark.
+                    incremental.extend(update.split_prefixes(&snapshot, old, spans, turns)?);
+                    incremental.push(update);
+                } else {
+                    grouped.push(update);
                 }
-                updates.push(update);
             }
-            if updates.is_empty() {
+            if incremental.is_empty() && grouped.is_empty() {
                 pending.next();
                 continue;
             }
-            for updates in prefixes.into_iter().map(|u| vec![u]).chain([updates]) {
+            let grouped = (!grouped.is_empty()).then_some(grouped);
+            for updates in incremental.into_iter().map(|u| vec![u]).chain(grouped) {
                 checkpoint(turns)?;
                 let outputs = engine.reevaluate(node.id, &reads[&node.id].snapshot(), &updates)?;
                 match demand {
@@ -995,6 +1002,13 @@ mod tests {
     }
 
     fn setup(root: &std::path::Path) -> ([Node; 2], Projection) {
+        setup_nodes(root, [SOURCE, HUB])
+    }
+
+    fn setup_nodes<const N: usize>(
+        root: &std::path::Path,
+        ids: [SpaceId; N],
+    ) -> ([Node; N], Projection) {
         let plan = fixture::fixture();
         let relation = RelationKey {
             lineage: plan.header.lineage,
@@ -1005,7 +1019,7 @@ mod tests {
             live: None,
             interrupt: false,
         };
-        let mut nodes = [SOURCE, HUB].map(|id| {
+        let mut nodes = ids.map(|id| {
             let path = root.join(id[0].to_string());
             let mut store = Store::open(&path).unwrap();
             store.install_plan(&plan).unwrap();
@@ -1027,8 +1041,9 @@ mod tests {
                 inputs: vec![],
             }
         });
-        nodes[1].inputs.push(Input {
-            source: (SOURCE, KEY),
+        let (hub, sources) = nodes.split_last_mut().unwrap();
+        hub.inputs.extend(sources.iter().map(|source| Input {
+            source: (source.id, KEY),
             bucket_ms: None,
             ranges: vec![BoundRange {
                 relation,
@@ -1038,7 +1053,7 @@ mod tests {
                 lower: vec![],
                 upper: vec![],
             }],
-        });
+        }));
         (nodes, engine)
     }
 
@@ -1208,6 +1223,50 @@ mod tests {
         assert_eq!(observed, [0, 1, 3, 4]);
         let hub = ParkedRead::open(&nodes[1].path).unwrap();
         assert_eq!(hub.snapshot().get(relation, &live.id).unwrap(), Some(live));
+    }
+
+    #[test]
+    fn background_commits_independent_incremental_inputs_within_the_payload_budget() {
+        let root = tempfile::tempdir().unwrap();
+        let (nodes, mut engine) = setup_nodes(root.path(), [[3; 32], [4; 32], [5; 32], HUB]);
+        run(&nodes, &mut engine).unwrap();
+        let (hub, sources) = nodes.split_last().unwrap();
+        let baseline = ParkedRead::open(&hub.path).unwrap();
+        let snapshot = baseline.snapshot();
+        // Each incremental revision carries 768 KiB. Together they exceed 2 MiB.
+        for source in sources {
+            let mark = snapshot.watermark(source.id, KEY).unwrap().unwrap();
+            assert_eq!(mark.export_rev, 0);
+            ParkedRead::open(&source.path)
+                .unwrap()
+                .catch_up(|w| {
+                    let mut changes = vec![];
+                    for i in 0..CHUNK as u8 {
+                        let id = source.id[0] * CHUNK as u8 + i;
+                        let mut row = engine.row(id, 1);
+                        row.occurrence = Some(vec![id; 48 * 1024]);
+                        w.upsert(engine.relation, &row)?;
+                        changes.push((row.id, true));
+                    }
+                    w.advance_derived_export(KEY, Some(&changes))?;
+                    Ok(())
+                })
+                .unwrap();
+        }
+        drop(baseline);
+
+        run(&nodes, &mut engine).unwrap();
+        let read = ParkedRead::open(&hub.path).unwrap();
+        let snapshot = read.snapshot();
+        for source in sources {
+            let mark = snapshot.watermark(source.id, KEY).unwrap().unwrap();
+            assert_eq!(mark.export_rev, 1);
+            for i in 0..CHUNK as u8 {
+                let id = source.id[0] * CHUNK as u8 + i;
+                let row = snapshot.get(engine.relation, &[id; 32]).unwrap().unwrap();
+                assert_eq!(row.occurrence, Some(vec![id; 48 * 1024]));
+            }
+        }
     }
 
     #[test]
