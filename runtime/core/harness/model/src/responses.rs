@@ -51,9 +51,9 @@ pub(crate) fn affinity_override(model: &ModelChoice) -> Result<Option<&str>, Str
             let Some(key) = value.as_str() else {
                 return Err(format!("`{name}` is not a string"));
             };
-            if key.is_empty() || key.bytes().any(|byte| byte.is_ascii_control()) {
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii() && !b.is_ascii_control()) {
                 return Err(format!(
-                    "`{name}` is empty or contains an ASCII control character"
+                    "`{name}` must be a nonempty printable ASCII string"
                 ));
             }
             if key.trim_ascii() != key {
@@ -1058,7 +1058,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cache_keys_allow_spaces_only_inside_the_key() {
+    fn cache_keys_require_printable_ascii_and_allow_only_interior_spaces() {
         for name in ["cache_affinity_key", "prompt_cache_key"] {
             let mut model = ModelChoice {
                 gateway: "codex".into(),
@@ -1066,7 +1066,7 @@ mod tests {
                 controls: Map::new(),
                 native_tools: vec![],
             };
-            for key in [" shared", "shared ", "   ", "\tshared", "shared\t"] {
+            for key in [" shared", "shared ", "   ", "\tshared", "shared\t", "café"] {
                 model.controls.insert(name.into(), key.into());
                 assert!(affinity_override(&model).is_err(), "{name} = {key:?}");
             }

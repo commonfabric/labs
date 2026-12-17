@@ -1262,6 +1262,7 @@ async fn an_invalid_cache_key_is_refused_at_selection_and_before_sending() {
         for value in [
             json!(""),
             json!(" shared"),
+            json!("café"),
             json!("shared "),
             json!("   "),
             json!("\tshared"),

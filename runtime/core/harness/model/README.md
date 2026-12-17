@@ -100,7 +100,7 @@ models. The controls a profile may state are `reasoning_effort` and
 To share a prompt cache across sessions with a common prefix, set
 `model.controls.cache_affinity_key` to the same string in each profile.
 `prompt_cache_key` is an alias. If both are set, `cache_affinity_key` wins. Each
-supplied key must be nonempty, contain no ASCII control characters, and have no
+supplied key must be nonempty, use only printable ASCII characters, and have no
 leading or trailing ASCII whitespace. The default is the session identifier. The
 adapter shortens keys over 64 bytes to a prefix and a SHA-256 suffix. It sends
 the key as `prompt_cache_key` in the Responses request and as the Codex

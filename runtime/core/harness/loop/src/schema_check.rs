@@ -11,7 +11,7 @@ use std::{cmp::Ordering, collections::HashSet};
 use serde_json::{Number, Value};
 
 /// The keywords the check applies. A `$ref` is followed where it names a
-/// place in its own schema.
+/// schema position in its own document.
 const KEYWORDS: &[&str] = &[
     "type",
     "enum",
@@ -127,8 +127,10 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
     fn walk<'a>(
         schema: &'a Value,
         at: &str,
+        positions: &mut HashSet<String>,
         pending: &mut Vec<(&'a str, String)>,
     ) -> Option<String> {
+        positions.insert(format!("#{at}"));
         let object = match schema {
             Value::Bool(_) => return None,
             Value::Object(object) => object,
@@ -146,12 +148,14 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
                     .flatten()
                     .find_map(|(name, member)| {
                         let name = name.replace('~', "~0").replace('/', "~1");
-                        walk(member, &format!("{below}/{name}"), pending)
+                        walk(member, &format!("{below}/{name}"), positions, pending)
                     }),
-                "items" | "additionalProperties" | "not" => walk(value, &below, pending),
+                "items" | "additionalProperties" | "not" => walk(value, &below, positions, pending),
                 "anyOf" | "oneOf" | "allOf" => {
                     value.as_array().into_iter().flatten().enumerate().find_map(
-                        |(index, member)| walk(member, &format!("{below}/{index}"), pending),
+                        |(index, member)| {
+                            walk(member, &format!("{below}/{index}"), positions, pending)
+                        },
                     )
                 }
                 "$ref" => {
@@ -168,19 +172,16 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
         None
     }
 
-    // A reference can turn an annotation into a schema. Follow references
-    // separately so a long chain cannot exhaust the call stack.
-    let mut pending = vec![("#", String::new())];
-    let mut visited = HashSet::new();
-    while let Some((reference, at)) = pending.pop() {
-        if !visited.insert(reference) {
-            continue;
-        }
-        let Some(target) = referenced(schema, reference) else {
-            return Some(format!("{at}: names no place in this schema"));
-        };
-        if let Some(problem) = walk(target, &reference[1..], &mut pending) {
-            return Some(problem);
+    // Only schema positions participate in rebasing. Check references after
+    // the walk so forward and recursive references can name any such position.
+    let mut positions = HashSet::new();
+    let mut pending = Vec::new();
+    if let Some(problem) = walk(schema, "", &mut positions, &mut pending) {
+        return Some(problem);
+    }
+    for (reference, at) in pending {
+        if !positions.contains(reference) {
+            return Some(format!("{at}: expected a local schema reference"));
         }
     }
     None
@@ -530,7 +531,7 @@ mod tests {
         );
         assert_eq!(
             unsupported(&json!({ "$ref": "https://example.com/schema" })),
-            Some("/$ref: names no place in this schema".into())
+            Some("/$ref: expected a local schema reference".into())
         );
     }
 
@@ -561,20 +562,30 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_makes_its_target_in_an_annotation_a_schema() {
-        let mut schema = json!({
-            "$defs": { "A": { "default": { "pattern": "^yes$" } } },
-        });
-        assert_eq!(unsupported(&schema), None);
-        schema["$ref"] = json!("#/$defs/A/default");
-        assert_eq!(
-            unsupported(&schema),
-            Some("/$defs/A/default/pattern".into())
-        );
+    fn references_can_only_target_schema_positions() {
+        for map in ["$defs", "definitions"] {
+            let literal = json!({ "$ref": "#/properties/result" });
+            let mut schema = json!({
+                "properties": { "result": true },
+                (map): { "A": {
+                    "default": literal, "const": literal, "enum": [literal], "examples": [literal],
+                    "properties": { "default": { "anyOf": [true] } }
+                } },
+                "$ref": format!("#/{map}/A/properties/default/anyOf/0"),
+            });
+            assert_eq!(unsupported(&schema), None);
+            for path in ["default", "const", "enum/0", "examples/0"] {
+                schema["$ref"] = json!(format!("#/{map}/A/{path}"));
+                assert_eq!(
+                    unsupported(&schema),
+                    Some("/$ref: expected a local schema reference".into())
+                );
+            }
+        }
     }
 
     #[test]
-    fn admission_follows_mutually_recursive_references_once() {
+    fn admission_accepts_mutually_recursive_references() {
         let schema = json!({
             "$ref": "#/$defs/A",
             "$defs": {
