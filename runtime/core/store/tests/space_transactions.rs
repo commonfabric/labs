@@ -452,6 +452,9 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
     let mut store = Store::open(&path).unwrap();
     owner(&mut store);
     store.prepare_instances().unwrap();
+    let mut copy = Store::open_in_memory().unwrap();
+    owner(&mut copy);
+    copy.prepare_instances().unwrap();
     let id = Id::from_bytes([5; 32]);
     let instance = Instance {
         id,
@@ -565,6 +568,35 @@ fn lifecycle_writes_and_full_receipts_roll_back_together_and_survive_reopen() {
         resume(db);
         submit(&mut store, &call, execute).unwrap();
         assert_eq!(store.admin_changes(0).unwrap().len(), before.len() + 1);
+        store
+            .read(|snapshot| {
+                Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    before.len() as u64 + 1,
+                    &mut |_, _, _| panic!("unexpected pattern event"),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            copy.admin_changes(0).unwrap(),
+            store.admin_changes(0).unwrap()
+        );
+        assert_eq!(
+            copy.read(|s| s.instance(id)).unwrap(),
+            store.read(|s| s.instance(id)).unwrap()
+        );
+        if matches!(verb, 9 | 10) {
+            assert_eq!(
+                copy.read(|s| s.bindings(id)).unwrap(),
+                store.read(|s| s.bindings(id)).unwrap()
+            );
+        }
+        assert_eq!(
+            copy.merge_replay(42, 1).unwrap(),
+            store.merge_replay(42, 1).unwrap()
+        );
         assert_eq!(
             store
                 .event_provenance(admission.ingress())
@@ -683,6 +715,9 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
             root_lineage: None,
         })
         .unwrap();
+    let mut copy = Store::open_in_memory().unwrap();
+    copy.initialize_space(store.space_genesis().unwrap().unwrap())
+        .unwrap();
     let issue = || {
         Delegation::issue(
             &key,
@@ -727,6 +762,19 @@ fn home_space_records_and_both_revocation_scopes_follow_the_receipt() {
         submit(&mut store, &call, apply).unwrap();
         store.park().unwrap();
         store = Store::open(&path).unwrap();
+        store
+            .read(|snapshot| {
+                Sequencer::open(&mut copy, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    n as u64 + 1,
+                    &mut |_, _, _| panic!("unexpected pattern event"),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        assert!(copy.delegations(issuer).unwrap() == store.delegations(issuer).unwrap());
+        assert!(copy.revocations(issuer).unwrap() == store.revocations(issuer).unwrap());
         assert!(store.delegations(issuer).unwrap() == [link.clone()]);
         assert_eq!(store.revocations(issuer).unwrap().len(), n);
         assert_eq!(store.delegation_revoked(&link).unwrap(), n > 0);
@@ -921,4 +969,98 @@ fn admin_changes_preserve_multiple_changes_in_batch_order() {
         ]
     );
     assert!(store.admin_changes(1).unwrap().is_empty());
+}
+
+#[test]
+fn committed_space_verbs_replay_mutations_receipts_and_signatures() -> Result<()> {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("space.sqlite");
+    let mut source = Store::open(&path)?;
+    owner(&mut source);
+    let mut copy = Store::open_in_memory()?;
+    owner(&mut copy);
+    let grant = fresh(&mut source, OWNER, 1, 1);
+    let mut call = event(&grant);
+    call.review = Some(review(&mut source, &grant, 42));
+    review(&mut copy, &grant, 42);
+    submit(&mut source, &call, |tx| {
+        tx.set_member(Subject::Principal(USER), Some(Role::Writer))?;
+        Ok(Value::Unit.into())
+    })?;
+    let name = fresh(&mut source, OWNER, 90, 2);
+    let proof = Provenance {
+        delegate: USER,
+        delegation_ids: vec![[1; 16]],
+    };
+    let mut call = event(&name);
+    call.provenance = Some(&proof);
+    submit(&mut source, &call, |tx| {
+        assert_eq!(
+            tx.writer
+                .bind_name(OWNER, Role::Owner, "item", Some(Id::from_bytes([3; 32])))?,
+            names::Change::Applied
+        );
+        Ok(Value::Unit.into())
+    })?;
+    let replay = |dest: &mut Store, batch| {
+        source.read(|snapshot| {
+            Sequencer::open(dest, BatchLimits::default())?.replay_batch(
+                snapshot,
+                0,
+                batch,
+                &mut |_, _, _| panic!("space verb ran a compiled plan"),
+                BatchOptions::default(),
+            )
+        })
+    };
+    for batch in 1..=2 {
+        let report = replay(&mut copy, batch)?;
+        let original = source.read(|s| read_batch(s, 0, batch))?.unwrap();
+        let restored = copy.read(|s| read_batch(s, 0, batch))?.unwrap();
+        assert_eq!(original, restored);
+        assert_eq!(
+            report.durable.space_position,
+            original.header.space_position
+        );
+        let id = original.events[0].signer_id.unwrap();
+        assert_eq!(
+            copy.read(|s| commonfabric_core_store::signers::by_id(s, id))?,
+            Some([6; 1952])
+        );
+        assert_eq!(
+            restored.events[0].signature,
+            Some(vec![8; commonfabric_core_identity::SIGNATURE_LEN])
+        );
+    }
+    assert_eq!(copy.review_nonce([42; 32], 100)?, None);
+    assert_eq!(copy.members().me(USER), source.members().me(USER));
+    assert_eq!(copy.member_changes()?[1], source.member_changes()?[1]);
+    assert_eq!(
+        copy.read(|s| s.names(Role::Owner))?,
+        source.read(|s| s.names(Role::Owner))?
+    );
+    assert_eq!(copy.event_provenance(name.ingress())?, Some(proof));
+    assert_eq!(
+        copy.space_receipt(OWNER, target(90), &[2])?,
+        source.space_receipt(OWNER, target(90), &[2])?
+    );
+    let original = source.read(|s| read_batch(s, 0, 1))?.unwrap();
+    let db = Connection::open(&path)?;
+    for (index, mut broken) in [original.clone(), original].into_iter().enumerate() {
+        let event = &mut broken.events[0];
+        if index == 0 {
+            event.plan_hash = [9; 32];
+        } else {
+            event.signature.as_mut().unwrap()[0] ^= 1;
+        }
+        db.execute(
+            "UPDATE batch_log SET record=? WHERE batch=1",
+            [broken.encode()?],
+        )?;
+        let mut dest = Store::open_in_memory()?;
+        owner(&mut dest);
+        assert!(replay(&mut dest, 1).is_err());
+        assert!(dest.members().me(USER).is_none());
+    }
+    Ok(())
 }

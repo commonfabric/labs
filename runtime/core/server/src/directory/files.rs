@@ -23,6 +23,13 @@ use hmac::Mac;
 use rusqlite::{Connection, params};
 use std::rc::Rc;
 
+pub(crate) struct Delivery {
+    pub request: SubscribeMessage,
+    pub file: BlobRef,
+    pub hash: commonfabric_core_ir::plan::PlanHash,
+    pub controls: super::application::Controls,
+}
+
 pub(crate) struct Location {
     pub instance: SpaceId,
     pub view: u32,
@@ -246,9 +253,12 @@ impl Shared {
         if !peer.active() || !peer.read_access(live)?.can_read() {
             return None;
         }
-        let verify = |request: SubscribeMessage, branch, sent: &BlobRef| {
+        let verify = |request: SubscribeMessage, branch, sent: &BlobRef, engine| {
             let mut fresh =
                 Demand::new(live, peer, &request, &ReadOptions::default(), branch, None)?;
+            if let Some((hash, controls)) = engine {
+                fresh.application.as_mut()?.for_fetch(hash, controls)?;
+            }
             fresh.release(
                 live,
                 peer,
@@ -277,12 +287,17 @@ impl Shared {
                         positions: None,
                         include_changes: false,
                     };
-                    verify(request, demand.branch, sent)
+                    verify(request, demand.branch, sent, None)
                 })
             })
             .or_else(|| {
-                let (request, sent) = live.engine.as_ref()?.delivered_file(peer, &at)?;
-                verify(request, None, &sent)
+                let delivery = live.engine.as_ref()?.delivered_file(peer, &at)?;
+                verify(
+                    delivery.request,
+                    None,
+                    &delivery.file,
+                    Some((delivery.hash, delivery.controls)),
+                )
             })?;
         let db = connector(live.core.store()).ok()?;
         let bytes = db

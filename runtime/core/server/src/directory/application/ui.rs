@@ -201,7 +201,7 @@ pub(super) fn local_rows(
 }
 
 type Key = ([u8; 32], u64, [u8; 32], PlanHash);
-pub(super) type Controls = BTreeMap<FieldUse, views::Field>;
+pub(crate) type Controls = BTreeMap<FieldUse, views::Field>;
 type State = Arc<Mutex<Controls>>;
 
 pub(super) fn is_directory(installed: &InstancePlan) -> bool {
@@ -728,11 +728,29 @@ pub(super) struct Browser {
     held: Vec<[u8; 32]>,
     providers: BTreeMap<[u8; 32], State>,
     controls: State,
+    detached: bool,
     rows: BTreeMap<[u8; 32], RelationId>,
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
 }
 
 impl Read {
+    /// A fetch uses a private copy of the delivering engine demand's controls.
+    pub(in crate::directory) fn for_fetch(
+        &mut self,
+        hash: PlanHash,
+        controls: Controls,
+    ) -> Option<()> {
+        if self.hash != hash {
+            return None;
+        }
+        let Some(browser) = self.browser.as_mut() else {
+            return controls.is_empty().then_some(());
+        };
+        browser.controls = Arc::new(Mutex::new(controls));
+        browser.detached = true;
+        Some(())
+    }
+
     pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
         Some(std::mem::take(&mut self.browser.as_mut()?.session_inputs))
     }
@@ -749,6 +767,7 @@ impl Browser {
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
             controls: Default::default(),
+            detached: false,
             rows: Default::default(),
             window: None,
         }
@@ -762,6 +781,9 @@ impl Browser {
         instance: [u8; 32],
         hash: PlanHash,
     ) {
+        if self.detached {
+            return;
+        }
         let mut mounts = live.application.mounts.borrow_mut();
         if let Some(controls) = mounts.get(peer, branch, instance, hash) {
             self.controls = controls;

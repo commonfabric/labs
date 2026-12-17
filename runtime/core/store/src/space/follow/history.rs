@@ -11,7 +11,7 @@ pub struct FollowHistory {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(super) enum Change {
+pub(crate) enum Change {
     Follow {
         id: Hash,
         origin: Origin,

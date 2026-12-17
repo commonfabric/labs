@@ -330,6 +330,15 @@ impl Writer<'_> {
         instance: Instance,
         bindings: &BTreeMap<InputId, Binding>,
     ) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Create(
+                *instance.id.as_bytes(),
+                instance.plan.0,
+                instance.owner.map(|id| *id.as_bytes()),
+                instance.lineage.0,
+                bindings.iter().map(|(id, b)| (id.0, b.clone())).collect(),
+            )
+        });
         self.write_op(|db| {
             db.execute(
                 "INSERT INTO instances(id,plan,owner,lineage) VALUES(?,?,?,?)",
@@ -373,6 +382,9 @@ impl Writer<'_> {
         if matches!(binding.source, Source::Instance(_) | Source::Verb(_)) {
             return Err(Error::Format("Handle rebinding requires a fresh capture"));
         }
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Bind(*instance.as_bytes(), input.0, binding.clone())
+        });
         self.write_op(|db| {
             let prior = db.query(
                 "SELECT payload FROM bindings WHERE instance=? AND input=?",
@@ -433,6 +445,7 @@ impl Writer<'_> {
 
     /// Removes the state and descendant instances of a deleted owner.
     pub fn remove_owned(&self, owner: Id) -> Result<()> {
+        self.record_space_change(|| crate::space::replay::Mutation::Remove(*owner.as_bytes()));
         self.write_op(|db| {
             let mut pending = vec![owner];
             while let Some(id) = pending.pop() {

@@ -293,6 +293,11 @@ pub enum PlaneRecord {
         #[serde(with = "serde_bytes")]
         record: Vec<u8>,
     },
+    Space {
+        #[serde(with = "serde_bytes")]
+        record: Vec<u8>,
+        digest: [u8; 32],
+    },
 }
 
 /// The sole history record for a commit (STORE-31).

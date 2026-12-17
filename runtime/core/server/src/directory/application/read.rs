@@ -55,7 +55,7 @@ pub(crate) struct Read {
     delivery: Option<Delivery>,
     pub(super) browser: Option<super::ui::Browser>,
     instance: [u8; 32],
-    hash: commonfabric_core_ir::plan::PlanHash,
+    pub(super) hash: commonfabric_core_ir::plan::PlanHash,
     pub(super) slot: ViewId,
     recipient: Recipient,
     pub positions: Positions,
@@ -117,9 +117,9 @@ fn occurrence<'a>(
 impl Read {
     pub(in crate::directory) fn change_trigger(&self) -> bool {
         self._plan.views.get(&self.slot).is_some_and(|v| {
-            self._plan.rules.values().any(|r| {
-                r.query == v.query
-                    && matches!(r.trigger, commonfabric_core_ir::plan::RuleTrigger::Change)
+            self._plan.rules.iter().any(|(&id, r)| {
+                matches!(r.trigger, commonfabric_core_ir::plan::RuleTrigger::Change)
+                    && (r.query == v.query || self._plan.queries[&v.query].issues(&self._plan, id))
             })
         })
     }

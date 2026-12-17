@@ -529,7 +529,7 @@ impl ColdCatchup {
         now: u64,
         engine: &mut impl ColdEngine,
     ) -> HostResult<BTreeMap<SpaceId, Work>> {
-        self.execute(nodes, demand, now, engine, None)
+        self.execute(nodes, demand, now, engine, None, None)
     }
 
     /// Start on an idle worker. Dropping the continuation stops the worker at
@@ -546,7 +546,7 @@ impl ColdCatchup {
         let turns = Turns { permits, results };
         let worker = thread::Builder::new().spawn_scoped(scope, move || {
             if turns.wait().is_ok() {
-                let work = self.execute(nodes, Demand::Sustained, now, engine, Some(&turns));
+                let work = self.execute(nodes, Demand::Sustained, now, engine, Some(&turns), None);
                 let _ = turns.results.send(work.map(Some));
             }
         })?;
@@ -565,6 +565,7 @@ impl ColdCatchup {
         now: u64,
         engine: &mut impl ColdEngine,
         turns: Option<&Turns>,
+        mut live: Option<(SpaceId, &mut binding::Store)>,
     ) -> HostResult<CatchupWork> {
         let mut depth = BTreeMap::new();
         for n in nodes {
@@ -732,7 +733,7 @@ impl ColdCatchup {
                             }
                         } else {
                             *total += read.take_work();
-                            *total += read.catch_up(|writer| {
+                            let persist = |writer: &Writer<'_>| {
                                 engine.persist(node.id, writer, &updates)?;
                                 writer.trim_export_changes()?;
                                 for u in &updates {
@@ -742,7 +743,14 @@ impl ColdCatchup {
                                     publish(writer, key, delta)?;
                                 }
                                 Ok(())
-                            })?;
+                            };
+                            if let Some((_, store)) = live.as_mut().filter(|(id, _)| *id == node.id)
+                            {
+                                drop(read);
+                                store.write(persist)?;
+                            } else {
+                                *total += read.catch_up(persist)?;
+                            }
                             reads.insert(node.id, ParkedRead::open(&node.path)?);
                         }
                     }
@@ -761,14 +769,21 @@ impl ColdCatchup {
             *total += read.take_work();
             if engine.owes_skip_audit(id) {
                 use commonfabric_core_store::sequencer::Sequencer;
-                let (mut store, mut state) = read.promote(Default::default())?;
-                let mut writer = Sequencer::resume(&mut store, &mut state);
+                let (mut parked, mut state);
+                let mut writer =
+                    if let Some((_, store)) = live.as_mut().filter(|(space, _)| *space == id) {
+                        drop(read);
+                        Sequencer::open(store, Default::default())?
+                    } else {
+                        (parked, state) = read.promote(Default::default())?;
+                        Sequencer::resume(&mut parked, &mut state)
+                    };
                 let batch = writer.durable().batch;
                 engine.commit_skip_audit(id, &mut writer)?;
                 if writer.durable().batch == batch {
                     return Err("Skip audit did not commit".into());
                 }
-                *total += store.take_work();
+                *total += writer.store().take_work();
             }
         }
         Ok(work)
@@ -1147,6 +1162,96 @@ mod tests {
             Some(engine.row(0, 2))
         );
         assert_eq!(directory.open_spaces(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_leaf_reads_updated_rows_through_an_open_hub() -> HostResult<()> {
+        use commonfabric_core_identity::SigningKey;
+        use commonfabric_core_store::events::PrincipalId;
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(
+            root.path(),
+            crate::directory::CreationPolicy {
+                default: Some(3),
+                ..Default::default()
+            },
+        )?;
+        let create = |n| -> HostResult<SpaceId> {
+            let key = SigningKey::from_seed(&[n; 32]);
+            let id = key.did().digest();
+            let mut g = commonfabric_core_abi::space::Genesis {
+                space_id: id,
+                first_owner: id,
+                root: None,
+                created_at_ms: 0,
+                signature: vec![],
+            };
+            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            directory.create(PrincipalId(id), &g)?;
+            Ok(id)
+        };
+        let (source, hub, leaf) = (create(1)?, create(2)?, create(3)?);
+        directory.park_idle(Duration::ZERO)?;
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        let plan = fixture::fixture();
+        let engine = Projection {
+            relation: RelationKey {
+                lineage: plan.header.lineage,
+                relation: fixture::REL,
+            },
+            live: None,
+            interrupt: false,
+            publishes: true,
+        };
+        for id in [source, hub, leaf] {
+            let mut store = Store::open(path(id))?;
+            store.install_plan(&plan)?;
+            store.park()?;
+        }
+        for (input, output) in [(source, hub), (hub, leaf)] {
+            directory.bind_cold_projection(
+                output,
+                vec![Input {
+                    source: (input, KEY),
+                    bucket_ms: None,
+                    ranges: vec![BoundRange {
+                        relation: engine.relation,
+                        index: Index::Owner,
+                        visibility: 0,
+                        prefix: vec![],
+                        lower: vec![],
+                        upper: vec![],
+                    }],
+                }],
+                engine.clone(),
+            )?;
+        }
+        let write = |value| {
+            ParkedRead::open(path(source))?.catch_up(|w| {
+                w.upsert(engine.relation, &engine.row(0, value))?;
+                w.advance_export(KEY)?;
+                Ok(())
+            })
+        };
+        let open = |id| -> HostResult<Row> {
+            let mut turn = directory.shared.available(id).unwrap();
+            turn.slot.wake(&directory.shared, id)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            Ok(live
+                .core
+                .store()
+                .read(|s| s.get(engine.relation, &[0; 32]))?
+                .unwrap())
+        };
+        write(1)?;
+        assert_eq!(open(hub)?, engine.row(0, 1));
+        assert_eq!(directory.open_spaces(), 1);
+        write(2)?;
+        assert_eq!(open(leaf)?, engine.row(0, 2));
+        assert_eq!(open(hub)?, engine.row(0, 2));
+        assert_eq!(directory.open_spaces(), 2);
         Ok(())
     }
 

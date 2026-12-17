@@ -250,10 +250,7 @@ impl Engine {
         &self,
         peer: &Peer,
         at: &super::files::Location,
-    ) -> Option<(
-        crate::protocol::SubscribeMessage,
-        commonfabric_core_store::schema::BlobRef,
-    )> {
+    ) -> Option<super::files::Delivery> {
         self.core
             .borrow()
             .delivered_file(self.clients.get(&peer.id)?.session.acting.id, at)

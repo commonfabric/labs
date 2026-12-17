@@ -1430,7 +1430,7 @@ impl Shared {
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
-        let mut parked = BTreeSet::new();
+        let mut rule_targets = BTreeSet::new();
         if let Some(head) = self.heads.get(home) {
             let p = head.root.positions();
             let cut = (p.generation, p.space_position);
@@ -1440,28 +1440,28 @@ impl Shared {
                 if let Err(error) = self.cold.lock().unwrap().advanced(home, &self.catalog) {
                     eprintln!("Cannot schedule cold catch-up: {error}");
                 }
-                match self.catalog.parked_wakes(home) {
-                    Ok(ids) => parked.extend(ids),
-                    Err(e) => eprintln!("Cannot read parked dependencies: {e}"),
+                match self.catalog.rule_wakes(home, true) {
+                    Ok(ids) => rule_targets.extend(ids),
+                    Err(e) => eprintln!("Cannot read rule dependencies: {e}"),
                 }
             }
         }
         let ranks = {
             let mut watchers = self.watchers.lock().unwrap();
-            if !watchers.contains_key(&home) && parked.is_empty() {
+            if !watchers.contains_key(&home) && rule_targets.is_empty() {
                 return;
             }
             super::wave::WaveCoordinator::delivery_ranks(home, |source| {
                 let mut targets = if source == home {
-                    parked.clone()
+                    rule_targets.clone()
                 } else {
-                    match self.catalog.parked_wakes(source) {
+                    match self.catalog.rule_wakes(source, true) {
                         Ok(ids) => {
-                            parked.extend(&ids);
+                            rule_targets.extend(&ids);
                             ids.into_iter().collect()
                         }
                         Err(e) => {
-                            eprintln!("Cannot read parked dependencies: {e}");
+                            eprintln!("Cannot read rule dependencies: {e}");
                             BTreeSet::new()
                         }
                     }
@@ -1484,7 +1484,12 @@ impl Shared {
                 let turns = group
                     .into_iter()
                     .map(|(id, inputs)| {
-                        directory.refresh_sources(id, inputs, BTreeSet::new(), parked.contains(&id))
+                        directory.refresh_sources(
+                            id,
+                            inputs,
+                            BTreeSet::new(),
+                            rule_targets.contains(&id),
+                        )
                     })
                     .collect::<Vec<_>>();
                 for turn in turns {
@@ -1530,7 +1535,16 @@ impl Shared {
                 if turn.slot.live.is_some()
                     && let Err(e) = turn.slot.update(|mut live| {
                         *live.application.sources.get_mut() = turns;
+                        let mut trigger = false;
+                        if wake {
+                            for &source in &homes {
+                                trigger |= directory.catalog.triggers_rule(source, id)?;
+                            }
+                        }
                         let mut live = live.refresh_home(homes, &directory.policy)?;
+                        if trigger {
+                            live = live.fire_space_issues(&directory.policy)?;
+                        }
                         directory.finish_sources(&mut live)?;
                         Ok(live)
                     })
@@ -3821,6 +3835,13 @@ export const Form=pattern((s:PatternState<State>)=>({
 
     #[tokio::test]
     async fn grouped_commit_wakes_parked_rule_consumers_at_each_rank() -> HostResult<()> {
+        for open_hub in [false, true] {
+            check_rule_delivery(open_hub).await?;
+        }
+        Ok(())
+    }
+
+    async fn check_rule_delivery(open_hub: bool) -> HostResult<()> {
         use super::super::catalog::EdgeKind;
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
@@ -3846,15 +3867,82 @@ export const Form=pattern((s:PatternState<State>)=>({
             Ok(id)
         };
         let (source, hub, consumer) = (create(7)?, create(8)?, create(9)?);
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let code = r#"
+import {pattern, handler, once, type PatternState, type PerSpace, type Default} from "@commonfabric/pattern-language";
+interface State { stamp:PerSpace<Default<string,"">> }
+const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
+export const Work=pattern((s:PatternState<State>)=>{
+ const send=save(s);
+ const saved=once(send,{text:"delivered"});
+ return {send,stamp:s.stamp,pending:saved.pending};
+});"#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), code.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!("Invalid rule fixture")
+        };
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+        let lineage = plan.header.lineage;
+        let (&relation, fields) = compiled
+            .updated_lock
+            .fields
+            .iter()
+            .find(|(_, f)| f.active.contains_key("stamp"))
+            .unwrap();
+        let stamp = fields.active["stamp"];
+        let key = commonfabric_core_store::schema::RelationKey {
+            lineage,
+            relation: commonfabric_core_ir::plan::RelationId(relation),
+        };
+        let actor = Session {
+            principal: PrincipalId(consumer),
+            session_signing_key: consumer,
+            acts_for: false,
+        };
+        {
+            let mut turn = shared.turn(consumer).await;
+            let live = turn.slot.live.as_mut().unwrap();
+            live.save_system(actor, lineage, request, compiled)?;
+            live.core
+                .instantiate_event(
+                    actor,
+                    lineage,
+                    &Default::default(),
+                    false,
+                    crate::lifecycle::now() as i64,
+                    Some((&[33; 32], live.position + 1)),
+                )
+                .unwrap();
+            assert!(live.core.store().read(|s| s.scan_relation(key))?.is_empty());
+        }
         let mut turn = shared.turn(source).await;
+        let intermediate = if open_hub {
+            Some(shared.turn(hub).await)
+        } else {
+            None
+        };
         directory.park_idle(std::time::Duration::ZERO)?;
+        drop(intermediate);
         shared
             .catalog
             .replace_edges(hub, &[(source, EdgeKind::DerivedExport)])?;
         shared
             .catalog
             .replace_edges(consumer, &[(hub, EdgeKind::RuleTrigger)])?;
-        assert_eq!(directory.open_spaces(), 1);
+        assert_eq!(directory.open_spaces(), if open_hub { 2 } else { 1 });
         let live = turn.slot.live.as_mut().unwrap();
         let instance = live.instance;
         // Start with a durable head whose cut has yet to be announced.
@@ -3864,6 +3952,14 @@ export const Form=pattern((s:PatternState<State>)=>({
         shared.tasks.close();
         shared.tasks.wait().await;
         assert_eq!(directory.open_spaces(), 3);
+        let turn = shared.turn(consumer).await;
+        let live = turn.slot.live.as_ref().unwrap();
+        let rows = live.core.store().read(|s| s.scan_relation(key))?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].fields[&stamp],
+            commonfabric_core_store::schema::Value::text(&"delivered".into())
+        );
         Ok(())
     }
 

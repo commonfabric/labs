@@ -465,6 +465,7 @@ impl binding::Writer<'_> {
     /// Writes a branch base inside the creating event's transaction. The
     /// host pins the base and opens the branch after commit.
     pub fn fork_branch(&self, id: u64, base_batch: u64) -> binding::Result<()> {
+        self.record_space_change(|| crate::space::replay::Mutation::Fork(id, base_batch));
         self.write_op(|db| {
             if !(log::meta(db, "history_floor")?..=log::head_batch(db)?).contains(&base_batch) {
                 return Err(binding::Error::Format(
@@ -500,6 +501,9 @@ impl binding::Writer<'_> {
         step: u64,
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
+        });
         self.write_op(|db| {
             if db.execute(
                 "INSERT INTO merge_replay SELECT ?,?,? FROM meta WHERE k=?",
@@ -515,6 +519,7 @@ impl binding::Writer<'_> {
     /// Closes the branch in a discard or final merge transaction. Retires
     /// the branch's private blob references while keeping replay receipts.
     pub fn discard_branch(&self, id: u64) -> binding::Result<()> {
+        self.record_space_change(|| crate::space::replay::Mutation::Discard(id));
         self.write_op(|db| {
             // A stale handle or replay receipt must never refer to a new fork.
             db.execute(

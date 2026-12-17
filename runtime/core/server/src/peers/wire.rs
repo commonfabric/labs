@@ -55,6 +55,7 @@ pub enum Kind {
     RuleWatch,
     RuleWake,
     RoleCheck,
+    RuleEndAck,
 }
 
 impl Kind {
@@ -83,6 +84,7 @@ impl Kind {
             RuleWatch,
             RuleWake,
             RoleCheck,
+            RuleEndAck,
         ]
         .into_iter()
         .find(|k| *k as u8 == tag)

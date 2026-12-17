@@ -28,6 +28,7 @@ pub enum Control {
     TopologyUpdate(Key, Topology),
     RuleWatch(RuleWatch),
     RuleWake(RuleWake),
+    RuleEndAck(RuleWatch),
     RoleCheck(RoleCheck),
 }
 
@@ -47,6 +48,7 @@ impl Control {
                 Self::TopologyUpdate(id, t)
             }
             Kind::RuleWatch => Self::RuleWatch(decode(data)?),
+            Kind::RuleEndAck => Self::RuleEndAck(decode(data)?),
             Kind::RuleWake => Self::RuleWake(decode(data)?),
             Kind::RoleCheck => Self::RoleCheck(decode(data)?),
             _ => return Err(Refusal),
@@ -83,6 +85,13 @@ impl Peer {
     pub fn rule_watch(&self, w: &RuleWatch) -> Outcome<RuleWake> {
         decode(&self.send(Kind::RuleWatch, encode(w)?)?.wait()?)
     }
+    pub(crate) fn confirm_revocation(&self, w: &RuleWatch) -> crate::HostResult<()> {
+        self.send(Kind::RuleEndAck, encode(w).map_err(|_| "Invalid rule end")?)
+            .and_then(|pending| pending.wait())
+            .map_err(|_| "Rule end acknowledgment failed")?;
+        Ok(())
+    }
+
     pub(crate) fn rule_wake(&self, w: &RuleWake) -> Outcome<RuleWatch> {
         decode(&self.send(Kind::RuleWake, encode(w)?)?.wait()?)
     }

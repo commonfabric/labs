@@ -3,6 +3,7 @@
 mod delegation;
 pub mod follow;
 pub(crate) mod genesis;
+pub(crate) mod replay;
 
 pub use genesis::Genesis;
 
@@ -54,7 +55,7 @@ CREATE TABLE IF NOT EXISTS merge_replay(
     PRIMARY KEY(branch,step)) WITHOUT ROWID;";
 
 /// Principal and ordered delegation chain supplied by the authenticated host.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Provenance {
     pub delegate: PrincipalId,
     pub delegation_ids: Vec<DelegationId>,
@@ -115,6 +116,25 @@ pub struct SpaceTransaction<'a, 'db> {
 pub(crate) type Settlement<'a> =
     Box<dyn FnOnce(&Writer<'_>, &mut LoggedEvent, &SpacePositions) -> Result<()> + 'a>;
 
+pub(crate) fn attach_provenance(
+    options: &mut BatchOptions<'_>,
+    ingress: u64,
+    provenance: Option<Provenance>,
+) {
+    let plane = options.write_plane.take();
+    options.write_plane = Some(Box::new(move |writer, records| {
+        if let Some(proof) = &provenance {
+            writer.record_provenance(ingress, proof)?;
+        }
+        if let Some(write) = plane {
+            write(writer, records)?;
+        } else if !records.is_empty() {
+            return Err(Error::Format("Missing space plane writer"));
+        }
+        Ok(())
+    }));
+}
+
 impl Sequencer<'_> {
     /// Commits one admitted space verb with its overlay, receipt, provenance
     /// and optional nonce. A refused overlay skips the handler. An error
@@ -168,20 +188,7 @@ impl Sequencer<'_> {
             .max(self.coarse_time_ms())
             .max(event.now_ms);
         let batch_time_ms = options.coarse_time_ms;
-        let plane = options.write_plane.take();
-        let provenance = event.provenance.cloned();
-        let ingress = admission.ingress();
-        options.write_plane = Some(Box::new(move |writer, records| {
-            if let Some(proof) = &provenance {
-                writer.record_provenance(ingress, proof)?;
-            }
-            if let Some(write) = plane {
-                write(writer, records)?;
-            } else if !records.is_empty() {
-                return Err(Error::Format("Missing space plane writer"));
-            }
-            Ok(())
-        }));
+        attach_provenance(&mut options, admission.ingress(), event.provenance.cloned());
         self.submit_one(
             input,
             overlay,
@@ -189,6 +196,11 @@ impl Sequencer<'_> {
             Box::new(move |writer, logged, positions| {
                 genesis::check_space(writer.db(), event.space)?;
                 let applied = logged.outcome.applied();
+                if applied {
+                    writer
+                        .space_changes
+                        .replace(Some(replay::Changes::new(event)));
+                }
                 let disposition = if applied {
                     let tx = SpaceTransaction {
                         writer,
@@ -513,6 +525,7 @@ impl Writer<'_> {
 
     /// Records the child in the same directory journal as signed creations.
     pub fn record_admin(&self, batch: u64, actor: PrincipalId, change: AdminChange) -> Result<()> {
+        self.record_space_change(|| replay::Mutation::Admin(actor, change.clone()));
         self.write_op(|db| {
             let bytes = rmp_serde::to_vec(&change)
                 .map_err(|_| Error::Format("Invalid administration record"))?;

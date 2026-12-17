@@ -34,6 +34,15 @@ pub struct RuleWake {
 }
 
 impl RuleWatch {
+    pub(crate) fn revocation(&self) -> RuleWake {
+        RuleWake {
+            cursor: self.clone(),
+            events: vec![],
+            through: Default::default(),
+            revoked: true,
+        }
+    }
+
     pub fn renew(&self, s: &Snapshot<'_>) -> HostResult<RuleWake> {
         let head = s.image_positions()?;
         self.reconcile(
@@ -243,7 +252,9 @@ impl Peer {
             let completed = w.drain(db, peer, wake, |events, label| {
                 commit(&registered, events, label)
             })?;
-            if !revoked && completed != registered {
+            if revoked {
+                self.confirm_revocation(&completed)?;
+            } else if completed != registered {
                 // Register the durable cursor before the source trims. Any
                 // concurrent arrivals remain pending until their own drain.
                 let next = self.rule_watch(&completed).map_err(watch_error)?;
@@ -252,6 +263,7 @@ impl Peer {
                 }
                 if next.revoked {
                     db.cancel_watch(peer, &completed, false)?;
+                    self.confirm_revocation(&completed)?;
                 }
             }
         }
@@ -275,12 +287,8 @@ impl Peer {
             let wake = if authorized(&w) {
                 w.renew(s)?
             } else {
-                RuleWake {
-                    cursor: w.clone(),
-                    events: vec![],
-                    through: BTreeMap::new(),
-                    revoked: true,
-                }
+                db.defer_revocation(peer, &w)?;
+                w.revocation()
             };
             if before_trim || wake.revoked || !wake.events.is_empty() {
                 self.push_watch(db, &wake)?;
@@ -297,7 +305,10 @@ impl Peer {
         let mut ack = self.rule_wake(wake).map_err(watch_error)?;
         let mut expected = wake.cursor.clone();
         if wake.revoked {
-            return db.cancel_watch(peer, &expected, true);
+            if !ack.same_watch(&expected) {
+                return Err("Mismatched revocation acknowledgment".into());
+            }
+            return db.confirm_revocation(peer, &expected);
         }
         for e in &wake.events {
             let a = expected

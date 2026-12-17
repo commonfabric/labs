@@ -223,10 +223,19 @@ fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
                 .map(Reply::RoleLease)
         }
         Request::Control(Control::RuleWake(wake)) => dir.accept_wake(peer, wake).ok(),
+        Request::Control(Control::RuleEndAck(w)) => {
+            dir.catalog
+                .confirm_revocation(peer.remote().digest(), &w)
+                .ok()?;
+            Some(Reply::Ack)
+        }
         Request::Control(Control::RuleWatch(w)) => {
             // Only an existing source-side registration can authorize a
             // renewal. The peer cannot select a new stream or rewind it.
             let remote = peer.remote().digest();
+            if dir.catalog.pending_revocation(remote, &w).ok()? {
+                return Some(Reply::RuleWake(w.revocation()));
+            }
             dir.catalog.registered_watch(remote, &w).ok()??;
             let mut turn = local_turn(dir, w.source_space, None)?;
             turn.slot.wake(dir, w.source_space).ok()?;
@@ -550,6 +559,65 @@ impl<'a> Source<'a> {
             .1
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_rule_consumer_receives_pending_revocation_on_reconnect() -> HostResult<()> {
+    use crate::{directory::Directory, peers::watch::RuleWatch};
+    let root = tempfile::tempdir()?;
+    let client = tempfile::tempdir()?;
+    let keys = SigningKey::from_seed(&[1; 32]);
+    let remote = SigningKey::from_seed(&[2; 32]);
+    let server = keys.did().clone();
+    let peer = remote.did().digest();
+    let watch = RuleWatch {
+        source_space: [3; 32],
+        consumer: [4; 32],
+        watch: [5; 32],
+        source_gen: 0,
+        acked_by_gen: [(0, Default::default())].into(),
+        latest_state: false,
+    };
+    let consumer = Directory::open(client.path(), Default::default())?;
+    consumer
+        .dependency_catalog()
+        .save_watch(server.digest(), &watch)?;
+    {
+        let source = Directory::open(root.path(), Default::default())?;
+        source
+            .dependency_catalog()
+            .register_consumer(peer, &watch)?;
+        let store = commonfabric_core_store::binding::Store::open_in_memory()?;
+        assert!(source.shared.rule_wake(peer, &watch, &store)?.revoked);
+    }
+    let config = serde_json::json!({"peers": [{
+        "listen":"127.0.0.1:0", "server":remote.did().as_str(), "secret":"ab".repeat(32)
+    }]});
+    std::fs::write(root.path().join("follow.json"), config.to_string())?;
+    let directory = Directory::open(root.path(), Default::default())?;
+    let shared = &directory.shared;
+    shared.following.start(shared, Arc::new(keys))?;
+    let address = shared.following.runtime().config.peers[0].listen.unwrap();
+    let (link, _calls) = Peer::open(
+        TcpStream::connect(address)?,
+        Arc::new(remote),
+        server.clone(),
+        &[0xab; 32],
+        TIMEOUT,
+    )
+    .unwrap();
+    assert!(shared.catalog.pending_revocation(peer, &watch)?);
+    consumer.bind_remote_rule(&link, watch.clone(), |_, _| panic!("revoked rule fired"))?;
+    assert!(
+        consumer
+            .dependency_catalog()
+            .watches(server.digest())?
+            .is_empty()
+    );
+    assert!(!shared.catalog.pending_revocation(peer, &watch)?);
+    assert!(link.rule_watch(&watch).is_err());
+    directory.shutdown().await;
+    Ok(())
 }
 
 #[tokio::test]

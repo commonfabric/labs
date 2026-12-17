@@ -6,7 +6,7 @@ use crate::directory::{Directory, catalog::Catalog, create::Shared};
 use std::sync::{Arc, Mutex};
 
 trait Bound: Send {
-    fn refresh(&mut self) -> HostResult<()>;
+    fn refresh(&mut self, live: Option<(SpaceId, &mut binding::Store)>) -> HostResult<()>;
     fn start(&mut self) -> HostResult<Pending>;
 }
 
@@ -16,14 +16,16 @@ struct Projection<E> {
 }
 
 impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
-    fn refresh(&mut self) -> HostResult<()> {
+    fn refresh(&mut self, live: Option<(SpaceId, &mut binding::Store)>) -> HostResult<()> {
         let mut state = self.state.lock().unwrap();
         let (cold, engine) = &mut *state;
-        cold.run(
+        cold.execute(
             &self.nodes,
             Demand::Sustained,
             crate::lifecycle::now(),
             engine,
+            None,
+            live,
         )?;
         Ok(())
     }
@@ -46,6 +48,7 @@ impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
                         crate::lifecycle::now(),
                         engine,
                         Some(&turns),
+                        None,
                     );
                     let _ = turns.results.send(work.map(Some));
                 }
@@ -162,7 +165,7 @@ impl Shared {
                     continue;
                 };
                 if visited {
-                    ordered.push(hub.clone());
+                    ordered.push((space, hub.clone()));
                     done.insert(space);
                 } else {
                     pending.push((space, depth, true));
@@ -170,13 +173,35 @@ impl Shared {
                 }
             }
         }
-        for hub in ordered {
+        for (space, hub) in ordered {
+            // The caller owns the leaf turn. Reserve each ancestor before
+            // deciding which writer owns its projection.
+            let mut ancestor = (space != id)
+                .then(|| self.available(space).ok_or("Projection writer busy"))
+                .transpose()?;
             let mut hub = hub.lock().unwrap();
             // Dropping the permit interrupts a paused worker. The state
             // mutex serializes the foreground read behind any in-flight unit.
             hub.pending = None;
             hub.metrics.wakes += 1;
-            hub.bound.refresh()?;
+            if let Some(turn) = ancestor.as_mut().filter(|turn| turn.slot.live.is_some()) {
+                turn.slot.update(|mut live| {
+                    let mut store = live.core.into_store()?;
+                    hub.bound.refresh(Some((space, &mut store)))?;
+                    live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
+                        store,
+                        self.policy.sender_role,
+                    )?;
+                    self.policy.configure(&mut live.core);
+                    live.application.clear_page();
+                    live.with_space_engine(|engine| {
+                        engine.open_directory(live.core.store(), space)
+                    })?;
+                    Ok(live)
+                })?;
+            } else {
+                hub.bound.refresh(None)?;
+            }
         }
         Ok(())
     }

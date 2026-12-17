@@ -12,10 +12,7 @@ use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::watermarks::Occurrence;
 
 type Commit = dyn Fn(&[Occurrence], &FactoredLabel) -> HostResult<()> + Send + Sync;
-struct Consumer {
-    drain: Mutex<()>,
-    commit: Box<Commit>,
-}
+type Consumer = Mutex<Option<Box<Commit>>>;
 
 type Stream = (SpaceId, SpaceId, SpaceId, SpaceId);
 
@@ -214,26 +211,50 @@ impl Directory {
         commit: impl Fn(&[Occurrence], &FactoredLabel) -> HostResult<()> + Send + Sync + 'static,
     ) -> HostResult<()> {
         let remote = peer.remote().digest();
-        let key = (remote, watch.source_space, watch.consumer, watch.watch);
-        self.shared.catalog.save_watch(remote, &watch)?;
-        self.shared.federation.consumers.lock().unwrap().insert(
-            key,
-            Arc::new(Consumer {
-                drain: Mutex::new(()),
-                commit: Box::new(commit),
-            }),
-        );
+        self.shared
+            .bind_consumer(remote, &watch, Box::new(commit))?;
         let wake = peer
             .rule_watch(&watch)
             .map_err(|_| "Rule watch renewal refused")?;
+        if !watch.same_watch(&wake.cursor) {
+            return Err("Mismatched rule wake".into());
+        }
+        let revoked = wake.revoked;
         self.shared.accept_wake(peer, wake)?;
+        if revoked {
+            peer.confirm_revocation(&watch)?;
+        }
         Ok(())
     }
 }
 
 impl Shared {
+    fn bind_consumer(
+        &self,
+        remote: SpaceId,
+        watch: &RuleWatch,
+        commit: Box<Commit>,
+    ) -> HostResult<()> {
+        let key = (remote, watch.source_space, watch.consumer, watch.watch);
+        let consumer = self
+            .federation
+            .consumers
+            .lock()
+            .unwrap()
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut current = consumer.lock().unwrap();
+        self.catalog.save_watch(remote, watch)?;
+        *current = Some(commit);
+        Ok(())
+    }
+
     pub(super) fn accept_wake(&self, peer: &Peer, wake: RuleWake) -> HostResult<Reply> {
-        let remote = peer.remote().digest();
+        self.drain_watch(peer.remote().digest(), wake)
+    }
+
+    fn drain_watch(&self, remote: SpaceId, wake: RuleWake) -> HostResult<Reply> {
         let key = (
             remote,
             wake.cursor.source_space,
@@ -250,7 +271,8 @@ impl Shared {
             .ok_or("Unbound rule")?;
         // Concurrent renewals and pushes must drain from the last durable
         // cursor, including a cancellation made by the preceding wake.
-        let _guard = commit.drain.lock().unwrap();
+        let mut binding = commit.lock().unwrap();
+        let callback = binding.as_ref().ok_or("Unbound rule")?;
         let mut registration = self
             .catalog
             .watches(remote)?
@@ -259,9 +281,10 @@ impl Shared {
             .ok_or("Unknown remote rule")?;
         let revoked = wake.revoked;
         let ack = registration.drain(&self.catalog, remote, wake, |events, label| {
-            (commit.commit)(events, label)
+            callback(events, label)
         })?;
         if revoked {
+            *binding = None;
             self.federation.consumers.lock().unwrap().remove(&key);
         }
         Ok(Reply::RuleAck(ack))
@@ -292,13 +315,8 @@ impl Shared {
         if let Some(wake) = wake {
             return wake;
         }
-        self.catalog.cancel_watch(remote, watch, true)?;
-        Ok(RuleWake {
-            cursor: watch.clone(),
-            events: vec![],
-            through: Default::default(),
-            revoked: true,
-        })
+        self.catalog.defer_revocation(remote, watch)?;
+        Ok(watch.revocation())
     }
 
     pub(super) fn track_watch(&self, source: SpaceId, peer: &Peer) {
@@ -342,13 +360,11 @@ impl Shared {
                         .and_then(WeakPeer::upgrade);
                     // The receiver can wait for another space to commit.
                     drop(turn);
-                    if let Some(peer) = peer {
-                        if wake.revoked {
-                            peer.rule_wake(&wake)
-                                .map_err(|_| "Cannot notify revoked consumer")?;
-                        } else if host.catalog.registered_watch(remote, &watch)?.is_some() {
-                            peer.push_watch(&host.catalog, &wake)?;
-                        }
+                    if let Some(peer) = peer
+                        && (wake.revoked
+                            || host.catalog.registered_watch(remote, &watch)?.is_some())
+                    {
+                        peer.push_watch(&host.catalog, &wake)?;
                     }
                     Ok(())
                 })
@@ -396,5 +412,63 @@ async fn revocation_cancels_a_registered_rule_even_on_a_quiet_cut() -> HostResul
     assert!(host.catalog.acknowledge_watch(remote, &watch).is_err());
     store.set_member(reader, Some(Role::Reader))?;
     assert!(host.rule_wake(remote, &watch, &store).is_err());
+    Ok(())
+}
+
+#[test]
+fn rebind_and_cancel_cannot_restore_an_in_flight_drain() -> HostResult<()> {
+    use commonfabric_core_kernel::Label;
+    use commonfabric_core_store::{two_commit::encode_label, watermarks::RetryKey};
+    let root = tempfile::tempdir()?;
+    let dir = Directory::open(root.path(), Default::default())?;
+    let host = &dir.shared;
+    let peer = [1; 32];
+    let watch = RuleWatch {
+        source_space: [2; 32],
+        consumer: [3; 32],
+        watch: [4; 32],
+        source_gen: 0,
+        acked_by_gen: [(0, Default::default())].into(),
+        latest_state: false,
+    };
+    let wake = RuleWake {
+        cursor: watch.clone(),
+        revoked: false,
+        events: vec![Occurrence {
+            key: RetryKey {
+                source_space: watch.source_space,
+                origin_gen: 0,
+                source_pos: 1,
+                ordinal: 0,
+            },
+            batch: 1,
+            before_label: None,
+            after_label: Some(encode_label(&FactoredLabel::try_from(Label::default())?)?),
+        }],
+        through: [(0, 1)].into(),
+    };
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let gate = barrier.clone();
+    host.bind_consumer(
+        peer,
+        &watch,
+        Box::new(move |_, _| {
+            gate.wait();
+            gate.wait();
+            Ok(())
+        }),
+    )?;
+    std::thread::scope(|scope| -> HostResult<()> {
+        let drain = scope.spawn(|| host.drain_watch(peer, wake));
+        barrier.wait();
+        let rebind = scope
+            .spawn(|| host.bind_consumer(peer, &watch, Box::new(|_, _| panic!("stale firing"))));
+        host.catalog.cancel_watch(peer, &watch, false)?;
+        barrier.wait();
+        assert!(drain.join().unwrap().is_err());
+        assert!(rebind.join().unwrap().is_err());
+        Ok(())
+    })?;
+    assert!(host.catalog.watches(peer)?.is_empty());
     Ok(())
 }

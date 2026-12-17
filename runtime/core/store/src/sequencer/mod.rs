@@ -508,7 +508,8 @@ impl<'a> Sequencer<'a> {
 
     /// Replays a retained batch into a destination at the preceding state.
     /// The caller supplies the destination schema for the batch. The handler
-    /// reruns accepted events with the persisted executable and evidence.
+    /// reruns accepted pattern events with the persisted executable and evidence.
+    /// Space verbs restore the changes recorded by their settlement.
     /// The destination retains each executable used by replay.
     /// Recorded refusals and plane changes are authoritative, and consumed
     /// claims are retained in the log without another application.
@@ -537,6 +538,7 @@ impl<'a> Sequencer<'a> {
         options.coarse_time_ms = record.header.coarse_time_ms;
         options.remote_basis.clone_from(&record.remote_basis);
         options.check = None;
+        let space = crate::space::replay::load(source, &record)?;
         let mut plans = BTreeMap::new();
         let mut signer_keys = BTreeMap::new();
         for event in &record.events {
@@ -549,21 +551,45 @@ impl<'a> Sequencer<'a> {
                 }
             }
             if event.outcome.applied()
+                && space.is_none()
                 && let Entry::Vacant(entry) = plans.entry(event.plan_hash)
             {
                 entry.insert(ReplayPlan::load(source.db(), &event.plan_hash)?);
             }
         }
         let mut logged_events = record.events.iter();
+        let mut events: Vec<_> = record.events.iter().map(QueuedEvent::from_logged).collect();
+        let mut recorded = None;
+        let mut settlement = None;
+        if let Some(replay) = space {
+            events[0].retry_key = Some(replay.key);
+            recorded = Some(replay.overlay);
+            settlement = Some(replay.settle);
+            if replay.provenance.is_some() {
+                crate::space::attach_provenance(&mut options, events[0].ingress, replay.provenance);
+            }
+            options.derive = None;
+        }
         self.submit_batch(
             Submission {
-                events: record.events.iter().map(QueuedEvent::from_logged).collect(),
+                events,
                 signer_keys,
             },
             &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
                 let logged = logged_events
                     .next()
                     .expect("one log entry per replay event");
+                if let Some(mut overlay) = recorded.take() {
+                    for op in &record.plane_records {
+                        if let PlaneRecord::Text { record } = op {
+                            overlay.text.push(
+                                rmp_serde::from_slice(record)
+                                    .map_err(|_| Error::Format("Invalid space text operation"))?,
+                            );
+                        }
+                    }
+                    return Ok(overlay);
+                }
                 if !logged.outcome.applied() {
                     return Ok(EventOverlay::new(logged.outcome.clone()));
                 }
@@ -577,7 +603,7 @@ impl<'a> Sequencer<'a> {
             options,
             BatchMode::Replay(&record, &plans),
             None,
-            None,
+            settlement,
         )
     }
 
@@ -689,9 +715,24 @@ impl<'a> Sequencer<'a> {
                 }
             }
             prepared.plane_records = plane;
+            if settlement.is_some() {
+                prepared.space_record = prepared.plane_records.pop();
+            }
         }
         if settlement.is_some() && prepared.events[0].0.outcome.applied() {
             prepared.positions.space_position = next_version(&self.state.durable, 0)? as u64;
+        }
+        if let BatchMode::Replay(record, _) = mode
+            && settlement.is_some()
+        {
+            let mut positions = prepared.positions.partition_positions.clone();
+            positions.insert(0, prepared.positions.space_position);
+            if record.header.space_position != prepared.positions.space_position
+                || record.header.partition_positions != positions
+                || record.header.generation != prepared.positions.generation
+            {
+                return Err(Error::Format("Invalid replay space positions"));
+            }
         }
         let has_plane = options.write_plane.is_some();
         loop {
@@ -988,11 +1029,9 @@ impl<'a> Sequencer<'a> {
                 if overlay
                     .plane_records
                     .iter()
-                    .any(|op| matches!(op, PlaneRecord::Text { .. }))
+                    .any(|op| matches!(op, PlaneRecord::Text { .. } | PlaneRecord::Space { .. }))
                 {
-                    return Err(Error::Format(
-                        "Text operations require an admitted row write",
-                    ));
+                    return Err(Error::Format("Reserved plane record in event overlay"));
                 }
                 for mut op in overlay.text {
                     op.attribute(event.principal);

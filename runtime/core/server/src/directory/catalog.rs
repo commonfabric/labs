@@ -567,15 +567,34 @@ impl Catalog {
         Ok(self.db().query_row("SELECT count(DISTINCT consumer) FROM dep_edges WHERE source_space=? AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)",[source],|r|r.get(0))?)
     }
 
+    pub(super) fn triggers_rule(&self, source: SpaceId, consumer: SpaceId) -> HostResult<bool> {
+        Ok(self
+            .db()
+            .prepare_cached(
+                "SELECT 1 FROM dep_edges WHERE source_space=? AND consumer=? AND kind=1",
+            )?
+            .exists(params![source, consumer])?)
+    }
+
     pub fn parked_wakes(&self, source: SpaceId) -> HostResult<Vec<SpaceId>> {
+        self.rule_wakes(source, false)
+    }
+
+    // A space can remain open between waves without a subscriber. Include
+    // those rule targets in delivery, but exclude them from parked counts.
+    pub(super) fn rule_wakes(
+        &self,
+        source: SpaceId,
+        include_open: bool,
+    ) -> HostResult<Vec<SpaceId>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
             "SELECT DISTINCT consumer FROM dep_edges INDEXED BY parked_rules
           WHERE source_space=? AND (kind=1 OR rule_backed=1)
-          AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer) ORDER BY consumer",
+          AND (? OR rule_backed=1 OR NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)) ORDER BY consumer",
         )?;
         Ok(stmt
-            .query_map([source], |r| r.get(0))?
+            .query_map(params![source, include_open], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
     }
 
@@ -601,6 +620,12 @@ impl Catalog {
     ) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        // A canceled consumer (-1) and a pending source revocation (2)
+        // reserve the stream identity even across a directory restart.
+        if tx.prepare("SELECT 1 FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?")?
+            .exists(params![peer, w.source_space, w.consumer, w.watch, if upstream {2} else {-1}])? {
+            return Err("RuleWatch canceled".into());
+        }
         let prior = tx
             .query_row(
                 "SELECT registration FROM rule_watches
@@ -669,10 +694,41 @@ impl Catalog {
     pub fn cancel_watch(&self, peer: SpaceId, w: &RuleWatch, upstream: bool) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
-            params![peer,w.source_space,w.consumer,w.watch,upstream])?;
+        if upstream {
+            tx.execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
+                params![peer,w.source_space,w.consumer,w.watch])?;
+        } else {
+            tx.execute("UPDATE rule_watches SET upstream=-1 WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=0",
+                params![peer,w.source_space,w.consumer,w.watch])?;
+        }
         mark_backed(&tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn defer_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("UPDATE rule_watches SET upstream=2 WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
+            params![peer,w.source_space,w.consumer,w.watch])?;
+        mark_backed(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<bool> {
+        let bytes: Option<Vec<u8>> = self.db().query_row(
+            "SELECT registration FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=2",
+            params![peer,w.source_space,w.consumer,w.watch], |r|r.get(0)).optional()?;
+        Ok(bytes
+            .map(|b| rmp_serde::from_slice::<RuleWatch>(&b))
+            .transpose()?
+            .is_some_and(|prior| prior.same_watch(w)))
+    }
+
+    pub(crate) fn confirm_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
+        self.db().execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=2",
+            params![peer,w.source_space,w.consumer,w.watch])?;
         Ok(())
     }
 

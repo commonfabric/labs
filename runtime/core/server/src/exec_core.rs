@@ -2735,7 +2735,7 @@ impl ExecSpaceCore {
         &self,
         session: SessionId,
         at: &crate::directory::files::Location,
-    ) -> Option<(SubscribeMessage, commonfabric_core_store::schema::BlobRef)> {
+    ) -> Option<crate::directory::files::Delivery> {
         let peer = self.bindings.peers.get(&session)?;
         peer.demand.iter().find_map(|(&sub, demand)| {
             let s = &demand.subscription;
@@ -2749,8 +2749,14 @@ impl ExecSpaceCore {
                 s.view,
                 false,
             )?;
-            Some((
-                SubscribeMessage {
+            Some(crate::directory::files::Delivery {
+                hash: s.plan,
+                controls: demand
+                    .controls
+                    .iter()
+                    .map(|(k, (_, v))| (k.clone(), v.clone()))
+                    .collect(),
+                request: SubscribeMessage {
                     sub_id: sub,
                     request_id: demand.request_id,
                     space: s.space.clone(),
@@ -2769,8 +2775,8 @@ impl ExecSpaceCore {
                     positions: None,
                     include_changes: false,
                 },
-                file.clone(),
-            ))
+                file: file.clone(),
+            })
         })
     }
 

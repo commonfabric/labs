@@ -52,6 +52,7 @@ pub(super) use read::Read;
 pub(crate) use read::delivered_file;
 pub(super) use read::{Fanout, Released};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+pub(crate) use ui::Controls;
 
 /// Occurrence flags are scoped to a single authenticated connection.
 pub(super) type SessionColumns = BTreeMap<
