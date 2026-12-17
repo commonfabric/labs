@@ -1353,6 +1353,7 @@ impl BrowserBindings {
                 verified: &verified,
                 demand: &mut demand,
             }),
+            None,
         )?;
         query.root = image.sequenced();
         let (projected, applied) = match prepared {

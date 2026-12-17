@@ -949,7 +949,7 @@ impl Client {
                 branch: entry.branch,
                 client_event_id: entry.client_event_id.to_vec(),
                 created_at_ms: entry.timestamp,
-                event_seq: self.request_id()?.into(),
+                event_seq: request_id.into(),
                 action: Action::Save(Save {
                     bundle: bare[50..mode].to_vec(),
                     compile_options,

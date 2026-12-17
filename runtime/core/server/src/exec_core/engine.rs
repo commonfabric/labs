@@ -650,7 +650,7 @@ impl ExecSpaceCore {
         plan: &ExecutablePlan,
         relation: RelationId,
         at: &image::Positions,
-    ) -> HostResult<image::Root> {
+    ) -> HostResult<(image::Root, commonfabric_core_store::binding::Work)> {
         // Administrative commits and source replacement have no row report.
         // Never serve a projection from a different cut than its dictionary.
         if self
@@ -664,8 +664,9 @@ impl ExecSpaceCore {
             self.open_directory(store, self.bindings.roots.space)?;
         }
         let image = self.image.as_mut().ok_or("Missing directory image")?;
+        let mut work = commonfabric_core_store::binding::Work::default();
         if image.sequenced().relation(key(plan, relation)).is_none() {
-            world::promote(
+            work = world::promote_counted(
                 &self.bindings.publication.dependencies,
                 image,
                 store,
@@ -674,7 +675,7 @@ impl ExecSpaceCore {
             )?;
             self.bindings.publish(image.sequenced());
         }
-        Ok(image.sequenced().clone())
+        Ok((image.sequenced().clone(), work))
     }
 
     /// Recovers the net keys from batches committed outside the row queue.

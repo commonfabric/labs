@@ -2392,36 +2392,49 @@ fn rows_read(s: &Server, kind: &str, step: impl FnOnce()) -> u64 {
 
 #[test]
 fn a_request_reads_only_the_relations_it_names() {
-    let s = Server::counting_loads();
+    let mut s = Server::counting_loads();
     let space = s.ok(&["create"])["address"].as_str().unwrap().to_owned();
     fs::write(s.dir.path().join("main.tsx"), APART).unwrap();
     let saved = s.ok(&["save", &space, "main.tsx", "--first"]);
     let lineage = saved["lineage"].as_str().unwrap();
-    let app = s.ok(&["instantiate", &space, lineage])["instance"]
+    let mut app = s.ok(&["instantiate", &space, lineage])["instance"]
         .as_str()
         .unwrap()
         .to_owned();
-    let read = |name: &str| scalar(&s.ok(&["read", &format!("{app}/{name}")])).clone();
-    let rename = |note: &str| {
-        let reply = call(&s, &format!("{app}/rename"), json!({"0": note}));
+    let read = |s: &Server, app: &str, name: &str| {
+        scalar(&s.ok(&["read", &format!("{app}/{name}")])).clone()
+    };
+    let rename = |s: &Server, app: &str, note: &str| {
+        let reply = call(s, &format!("{app}/rename"), json!({"0": note}));
         assert_eq!(reply["status"], "committed", "{reply}");
     };
     // The first write of the scalar creates its row, which every later
     // request reads.
-    rename("before");
+    rename(&s, &app, "before");
     let mut measured = vec![];
     for size in [500, 3_000] {
-        while (read("count").as_f64().unwrap() as usize) < size {
+        while (read(&s, &app, "count").as_f64().unwrap() as usize) < size {
             let reply = call(&s, &format!("{app}/fill"), titles(500, 8));
             assert_eq!(reply["status"], "committed", "{reply}");
         }
+        // Restart so the in-memory engine starts cold and the first read of
+        // `count` must load `items` from SQLite while scalar reads/events do not.
+        let old_origin = s.origin.clone();
+        s._process.0.kill().unwrap();
+        s._process.0.wait().unwrap();
+        let dir = s.dir;
+        s = Server::try_launch_with(dir, 9, "in-process", Some(false)).unwrap();
+        app = app.replace(
+            &old_origin.replace("ws://", "cf://"),
+            &s.origin.replace("ws://", "cf://"),
+        );
         let note = format!("at {size}");
-        let event = rows_read(&s, "event", || rename(&note));
+        let event = rows_read(&s, "event", || rename(&s, &app, &note));
         let mut value = Value::Null;
-        let scalar = rows_read(&s, "subscribe", || value = read("note"));
+        let scalar = rows_read(&s, "subscribe", || value = read(&s, &app, "note"));
         assert_eq!(value, json!(note));
         let mut count = Value::Null;
-        let collection = rows_read(&s, "subscribe", || count = read("count"));
+        let collection = rows_read(&s, "subscribe", || count = read(&s, &app, "count"));
         assert_eq!(count.as_f64().unwrap() as usize, size);
         measured.push((scalar, event, collection));
     }
@@ -2433,7 +2446,7 @@ fn a_request_reads_only_the_relations_it_names() {
         (large.0, large.1),
         "rows read for (the scalar's read, the scalar's event) at 500 and at 3,000 rows"
     );
-    // The counter does see the collection: a read that names it loads it.
+    // The counter does see the collection: a cold read that names it loads it.
     assert!(large.2 >= small.2 + 2_500, "{small:?} {large:?}");
 }
 

@@ -379,7 +379,7 @@ fn capture_changes(
     for change in authority.iter().filter(|r| r.position > prior) {
         log.execute(
             "INSERT INTO history VALUES(?,?)",
-            params![change.position, rmp_serde::to_vec(change)?],
+            params![change.position, rmp_serde::to_vec_named(change)?],
         )?;
     }
     for (table, column) in STATEMENTS {
@@ -437,7 +437,7 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     for record in &state.authority {
         if !log.query_row(
             "SELECT EXISTS(SELECT 1 FROM history WHERE position=? AND record=?)",
-            params![record.position, rmp_serde::to_vec(record)?],
+            params![record.position, rmp_serde::to_vec_named(record)?],
             |r| r.get::<_, bool>(0),
         )? {
             return Ok(false);
@@ -457,10 +457,10 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
             "SELECT EXISTS(SELECT 1 FROM dispatch
                 WHERE id=? AND attempt=? AND terminal=? AND record=?)",
             params![
-                rmp_serde::to_vec(&attempt.reservation.idempotency_key)?,
+                rmp_serde::to_vec_named(&attempt.reservation.idempotency_key)?,
                 attempt.number,
                 attempt.egress.is_some(),
-                rmp_serde::to_vec(attempt)?
+                rmp_serde::to_vec_named(attempt)?
             ],
             |row| row.get::<_, bool>(0),
         )? {
@@ -684,14 +684,23 @@ fn capture_attempt(path: &Path, attempt: &Attempt, origins: &[Origin]) -> HostRe
     tx.execute(
         "INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?)",
         params![
-            rmp_serde::to_vec(&id)?,
+            rmp_serde::to_vec_named(&id)?,
             attempt.number,
             attempt.egress.is_some(),
-            rmp_serde::to_vec(attempt)?
+            rmp_serde::to_vec_named(attempt)?
         ],
     )?;
     tx.commit()?;
     Ok(())
+}
+
+pub(super) fn public_key(root: &Path, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
+    let path = super::layout::locate(&root.join("restore"), id)?.with_extension("pub");
+    Ok(if path.try_exists()? {
+        Some(fs::read(path)?)
+    } else {
+        None
+    })
 }
 
 /// A restored effect can predate every retained batch in the backup.
@@ -848,12 +857,7 @@ impl super::Directory {
     }
 
     pub(crate) fn public_key(&self, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
-        let path = self.key_path(id)?;
-        Ok(if path.try_exists()? {
-            Some(fs::read(path)?)
-        } else {
-            None
-        })
+        public_key(&self.shared.root, id)
     }
 
     /// A refused predecessor also satisfies CLIENT-116 ordering. The query
@@ -1051,17 +1055,17 @@ impl super::Directory {
             for record in &state.authority {
                 log.execute(
                     "INSERT OR IGNORE INTO history VALUES(?,?)",
-                    params![record.position, rmp_serde::to_vec(record)?],
+                    params![record.position, rmp_serde::to_vec_named(record)?],
                 )?;
             }
             for a in &state.attempts {
                 log.execute(
                     "INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?)",
                     params![
-                        rmp_serde::to_vec(&a.reservation.idempotency_key)?,
+                        rmp_serde::to_vec_named(&a.reservation.idempotency_key)?,
                         a.number,
                         a.egress.is_some(),
-                        rmp_serde::to_vec(a)?
+                        rmp_serde::to_vec_named(a)?
                     ],
                 )?;
             }

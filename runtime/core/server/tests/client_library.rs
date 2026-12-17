@@ -476,9 +476,11 @@ async fn create_and_save_retries_reserve_ids_on_each_reopened_session() {
 
     let server = Server::start(dir.path(), Some(addr), 99).await;
     install(&mut client, &base, None, SOURCE).await;
+    // D52 CALL-10 checks outcome (1) before reissuing the signed save (2),
+    // then resolve (3) and describe (4).
     assert_eq!(
         client.describe_labeled(&instance).await.unwrap().request_id,
-        3
+        4
     );
     server.stop().await;
 }

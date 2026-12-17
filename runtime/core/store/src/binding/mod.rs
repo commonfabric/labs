@@ -1181,6 +1181,11 @@ impl Store {
         self.db.take_work()
     }
 
+    /// Attributes work from an auxiliary read connection to this store.
+    pub fn add_work(&self, work: Work) {
+        self.db.add_work(work);
+    }
+
     /// Returns observed work from the dedicated checkpoint connection and resets its counters.
     pub fn take_checkpoint_work(&self) -> Result<Work> {
         self.checkpointer
@@ -1774,6 +1779,11 @@ impl Reader {
     pub fn take_work(&self) -> Work {
         self.db.take_work()
     }
+
+    /// Attributes work from an auxiliary read connection to this reader.
+    pub fn add_work(&self, work: Work) {
+        self.db.add_work(work);
+    }
 }
 
 /// The catalog and rows visible inside one read transaction.
@@ -1785,6 +1795,11 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    /// Attributes work from an auxiliary read connection to this snapshot's reader.
+    pub fn add_work(&self, work: Work) {
+        self.db.add_work(work);
+    }
+
     /// Resolves the caller's personal and public grants at this snapshot's
     /// position, including the stable identity of a continuous grant.
     pub fn me(&self, actor: crate::events::PrincipalId) -> Result<Option<crate::members::Me>> {

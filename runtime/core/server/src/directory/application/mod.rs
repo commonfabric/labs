@@ -576,13 +576,14 @@ impl Execution<'_> {
                     .map(Into::into)
                     .collect());
             };
-            let root = live
+            let (root, work) = live
                 .with_space_engine(|engine| {
                     engine.directory_root(live.core.store(), plan, key.relation, &head)
                 })
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
                 })?;
+            snapshot.add_work(work);
             let source =
                 root.relation(key)
                     .ok_or(commonfabric_core_store::binding::Error::Format(

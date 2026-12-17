@@ -201,6 +201,10 @@ impl Database {
         self.work.take()
     }
 
+    pub(super) fn add_work(&self, other: Work) {
+        self.update(|work| *work += other);
+    }
+
     pub(super) fn record_wal_validation(&self, bytes: u64) {
         self.update(|work| {
             work.bytes_read += bytes;

@@ -52,7 +52,27 @@ pub(super) fn promote(
     plan: &ExecutablePlan,
     relations: BTreeSet<RelationId>,
 ) -> HostResult<()> {
-    promote_with(dependencies, image, store, plan, relations, None).map(|_| ())
+    promote_with(dependencies, image, store, plan, relations, None, None).map(|_| ())
+}
+
+pub(super) fn promote_counted(
+    dependencies: &engine::Dependencies,
+    image: &mut MemoryImage,
+    store: &Store,
+    plan: &ExecutablePlan,
+    relations: BTreeSet<RelationId>,
+) -> HostResult<binding::Work> {
+    let mut work = binding::Work::default();
+    promote_with(
+        dependencies,
+        image,
+        store,
+        plan,
+        relations,
+        None,
+        Some(&mut work),
+    )?;
+    Ok(work)
 }
 
 pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>);
@@ -71,6 +91,7 @@ pub(super) fn promote_with(
     plan: &ExecutablePlan,
     mut relations: BTreeSet<RelationId>,
     hydration: Option<Hydration<'_, '_>>,
+    mut record: Option<&mut binding::Work>,
 ) -> HostResult<Option<Output>> {
     demand::include_targets(plan, &mut relations);
     relations.retain(|&r| image.sequenced().relation(key(plan, r)).is_none());
@@ -120,6 +141,7 @@ pub(super) fn promote_with(
                         relation,
                         loaded,
                         refs.into_inner().expect("load handles"),
+                        reader.take_work(),
                     ))
                 })?);
             }
@@ -135,7 +157,12 @@ pub(super) fn promote_with(
         })?;
         // Only publish the projection after ordered installation validates
         // every reader against the sequenced position.
-        for (key, relation, refs) in loaded {
+        for (key, relation, refs, work) in loaded {
+            if let Some(target) = record.as_deref_mut() {
+                *target += work;
+            } else {
+                store.add_work(work);
+            }
             image.install_loaded_relation(relation, &[])?;
             let mut handles = dependencies.lock().expect("handle table");
             for (id, targets) in refs {

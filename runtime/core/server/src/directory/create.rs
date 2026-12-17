@@ -815,7 +815,11 @@ impl Directory {
                 retry_after_ms: 1000,
             });
         };
-        self.shared.create(actor, g, turn)
+        let result = self.shared.create(actor, g, turn)?;
+        if matches!(result, CreateResult::Created { .. }) {
+            self.remember_genesis(g)?;
+        }
+        Ok(result)
     }
 }
 
@@ -1351,8 +1355,12 @@ impl Shared {
         let view = crate::http::root_view(&installed.plan)
             .or_else(|| installed.plan.interface.outputs.keys().next().copied())?;
         peer.ids.lock().unwrap().sent(turn.id, *root.id.as_bytes());
-        Some(serde_json::json!({"spaceId":hex(&turn.id),"instances":[{
+        let mut body = serde_json::json!({"spaceId":hex(&turn.id),"instances":[{
             "instanceId":hex(root.id.as_bytes()),"planHash":hex(&installed.hash.0),"rootViewId":view.0
-        }]}))
+        }]});
+        if let Ok(Some(key)) = super::restore::public_key(&self.root, turn.id) {
+            body["spaceKey"] = serde_json::Value::String(hex(&key));
+        }
+        Some(body)
     }
 }
