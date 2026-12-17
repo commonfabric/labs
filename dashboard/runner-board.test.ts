@@ -1170,12 +1170,30 @@ describe("runner-board", () => {
 
       it("lets a job running on a machine it cannot name stand for one of the other VMs, one not shown running a job first", () => {
         const unnamed = running(9, "", { runner: null, labels: ["self-hosted", "cf-build", "linux-autoscale"] });
-        expect(occupants([unnamed], { otherVms: [first, "d"] })).toEqual([9, "unknown d", null, null, null, null]);
-
         const memory = newSteadiness();
         occupants([on(5, first)], { otherVms: [first, "d"] }, memory);
         expect(occupants([unnamed], { otherVms: [first, "d"] }, memory))
           .toEqual([`finishing ${first}`, 9, null, null, null, null]);
+      });
+
+      it("forgets that a VM ran a job once the controller no longer names it, so a VM of the same name made later is unknown", () => {
+        const memory = newSteadiness();
+        occupants([on(5, first)], { otherVms: [first] }, memory);
+        occupants([], { at: 2, otherVms: [] }, memory);
+
+        expect(occupants([], { at: 3, otherVms: [first] }, memory))
+          .toEqual([`unknown ${first}`, null, null, null, null, null]);
+      });
+
+      it("remembers no more VMs that ran jobs, while the board is shown without the controller's report, than keep places", () => {
+        const memory = newSteadiness();
+        occupants([], { otherVms: [] }, memory);
+        for (let k = 0; k < 20; k++) {
+          occupants([running(k, `vm-${k}`, { labels: ["self-hosted", "cf-build", "linux-autoscale"] })], undefined, memory);
+          occupants([], undefined, memory);
+        }
+
+        expect(memory.ran.size).toBeLessThanOrEqual(memory.places.size);
       });
 
       it("keeps a VM finishing while the board is shown without the controller's report", () => {

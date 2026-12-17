@@ -1010,8 +1010,9 @@ neither idle nor booting that runs no job the page knows of still counts against
 the fleet's ceiling, and its place is not free, until a later pass deletes it,
 which frees the place for another VM. Such a VM is finishing if the page showed
 it running a job: its job has ended, and the controller has yet to delete it.
-The page remembers that while the controller names the VM, and while it shows
-the box without a report. Otherwise the VM is unknown: the page does not know
+The page remembers that while the controller names the VM as neither idle nor
+booting, and, while it shows the box without a report, while the VM keeps its
+place. Otherwise the VM is unknown: the page does not know
 what it is doing, as for a VM whose job the page has not yet heard of, or one
 whose job ended before the page opened. A job running on a machine the page
 cannot name runs on one of these VMs, unknown ones first, and stands for it: the

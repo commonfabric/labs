@@ -293,9 +293,10 @@ export interface Steadiness {
   passes: Map<string, number>;
   counts: Map<string, number>;
   /**
-   * The machines shown running a job, by the key of their box and their name,
-   * while their controller names them among its other VMs, or the board shows
-   * no report of it.
+   * The machines shown running a job, by the key of their box and their name:
+   * those running one now, and those that ran one while their controller
+   * names them among its other VMs or, for a box shown with a report and now
+   * without one, while they keep their places.
    */
   ran: Set<string>;
 }
@@ -949,13 +950,13 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       for (const name of box.idle) add(name, null, "runner");
       for (const name of box.booting) add(name, null, "vm");
       // What the board saw run a job is kept while the controller names the
-      // machine among its other VMs, or while a box that was shown with a
-      // report is shown without one.
-      const others = pool.fleet !== null ? pool.fleet.otherVms ?? [] : memory.passes.has(boxKey) ? null : [];
+      // machine among its other VMs, or, while a box that was shown with a
+      // report is shown without one, while the machine keeps its place.
+      const others = new Set(pool.fleet?.otherVms ?? []);
+      const reported = pool.fleet !== null || !memory.passes.has(boxKey);
       for (const key of memory.ran) {
-        if (key.startsWith(`${boxKey}\n`) && (others === null || others.includes(key.slice(boxKey.length + 1)))) {
-          ran.add(key);
-        }
+        if (!key.startsWith(`${boxKey}\n`)) continue;
+        if (reported ? others.has(key.slice(boxKey.length + 1)) : memory.places.has(key)) ran.add(key);
       }
       for (const job of box.jobs) if (job.runner !== null) ran.add(`${boxKey}\n${job.runner}`);
       // Each job running on a machine the board cannot name runs on one of
