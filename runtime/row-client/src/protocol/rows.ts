@@ -108,7 +108,7 @@ export function projectionEdits(bytes: Bytes, delta: boolean) {
   };
   const windows = r.list(() => {
     const view = r.u32();
-    const slot = r.u32();
+    const template = r.u32();
     const edits = r.list((): ProjectionEdit => {
       const tag = r.u8();
       if (tag === 3) return { kind: "existence", label: label() };
@@ -131,7 +131,7 @@ export function projectionEdits(bytes: Bytes, delta: boolean) {
       });
       return { kind: "update", id, support, ...existence, fields };
     });
-    return { view, slot, edits };
+    return { view, template, edits };
   });
   if (delta) {
     // A window change appends the optional row cursor and requested count.
@@ -154,7 +154,7 @@ function readEdits(
 ): RowEdit[] {
   if (delta && !bytes.length) return [];
   const windows = projectionEdits(bytes, delta);
-  if (windows.length !== 1 || windows[0].slot !== 0) {
+  if (windows.length !== 1 || windows[0].template !== 0) {
     throw new TypeError("Expected a single row projection");
   }
   const declarations = new Map(fields.map((f) => [f.id, f]));
