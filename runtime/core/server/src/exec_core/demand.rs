@@ -24,7 +24,6 @@ pub(super) struct Demand {
     pub links: links::LinkWindow,
     pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
     pub wishes: BTreeSet<InputId>,
-    pub predicted: BTreeSet<(RelationId, [u8; 32])>,
     pub targets_read: BTreeSet<Target>,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
@@ -247,7 +246,6 @@ impl Demand {
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
             wishes,
-            predicted: Default::default(),
             children: children_plans,
             applied: BTreeMap::new(),
             member_interfaces,
@@ -357,94 +355,6 @@ pub(crate) fn include_type_targets(
 }
 
 impl Demand {
-    /// Direct scan windows preserve storage identities. Pin only those
-    /// rows, then pass them through the ordinary recipient clearance check.
-    /// A projection that withheld a field must not leak it via prediction.
-    pub(super) fn prediction(
-        &self,
-        store: &Store,
-        root: &image::Root,
-        plan: &ExecutablePlan,
-        principal: PrincipalId,
-        projected: &views::Image,
-    ) -> HostResult<Vec<ConfirmedRow>> {
-        let mut rows = Vec::new();
-        let mut seen = BTreeSet::new();
-        store.read(|snapshot| {
-            for (&(view, _), output) in projected {
-                let Some(def) = plan.views.get(&view) else {
-                    continue;
-                };
-                let query = &plan.queries[&def.query];
-                let [scan, rest @ ..] = query.nodes.as_slice() else {
-                    continue;
-                };
-                let Operator::Scan { relation } = scan.operator else {
-                    continue;
-                };
-                if self.relations.contains(&relation)
-                    || self.targets.contains(&relation)
-                    || !plan.templates.values().any(|t| t.view == view)
-                    || !rest
-                        .iter()
-                        .all(|n| matches!(n.operator, Operator::Window { .. }))
-                    || (rest.is_empty() && self.subscription.window.count.is_none())
-                    || plan.relations[&relation].row_type != def.row_type
-                {
-                    continue;
-                }
-                let k = key(plan, relation);
-                for shown in &output.rows {
-                    let id = *shown.id.as_bytes();
-                    if !seen.insert((relation, id)) {
-                        continue;
-                    }
-                    let current = match root.relation(k) {
-                        Some(source) => {
-                            source.slot(&id).and_then(|slot| source.unindexed_row(slot))
-                        }
-                        None => snapshot.get(k, &id)?.map(image::Row::from),
-                    };
-                    let Some(row) = current else { continue };
-                    if !visible(plan, relation, &row, principal)
-                        || row.labels.declared != 0
-                        || row.labels.integrity != 0
-                        || row.labels.link != 0
-                        || !row.reference_labels.is_empty()
-                    {
-                        continue;
-                    }
-                    let released = row.fields.iter().all(|(field, value)| {
-                        let delivered = shown.fields.get(field).and_then(|f| f.value.as_ref());
-                        if delivered == Some(value) {
-                            return true;
-                        }
-                        // Link release replaces an admitted destination with an
-                        // opaque address. A refusal always has an empty payload.
-                        matches!(delivered, Some(Stored::Opaque(bytes)) if !bytes.is_empty())
-                            && plan
-                                .templates
-                                .values()
-                                .filter(|t| t.view == view)
-                                .flat_map(|t| t.holes.values())
-                                .any(|h| {
-                                    h.field.0 == *field
-                                        && matches!(
-                                            h.sink,
-                                            SinkClass::InsideLink | SinkClass::OutsideLink
-                                        )
-                                })
-                    });
-                    if released {
-                        rows.push(confirmed_row(relation, row));
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        Ok(rows)
-    }
-
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
     pub fn support(

@@ -228,7 +228,7 @@ async fn clients(server: &Server, count: usize) -> Vec<Socket> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park() {
     use std::io::Write;
-    const WORKERS: usize = 8;
+    let workers = commonfabric_core_server::launch::directory_workers().unwrap();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().join("spaces");
     fast_parking(&root);
@@ -249,7 +249,7 @@ async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park(
             ));
             (target, history(s, target, 4).await, receipt(s, &m).await, m)
         }))
-        .buffered(WORKERS)
+        .buffered(workers)
         .collect()
         .await;
     let targets: Vec<_> = snapshots.iter().map(|s| s.0).collect();
@@ -261,8 +261,8 @@ async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park(
     // Hold the first eight wakes inside restore reconciliation. Each FIFO writer
     // opens only after the corresponding store has reached recovery.
     let mut sockets = clients(&server, 100).await;
-    let (send, mut opened) = tokio::sync::mpsc::channel(WORKERS);
-    for (&target, s) in targets.iter().zip(&mut sockets).take(WORKERS) {
+    let (send, mut opened) = tokio::sync::mpsc::channel(workers);
+    for (&target, s) in targets.iter().zip(&mut sockets).take(workers) {
         let cursor = sharded_path(&root.join("restore"), target.0);
         let bytes = fs::read(&cursor).unwrap();
         fs::remove_file(&cursor).unwrap();
@@ -292,13 +292,13 @@ async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park(
     {
         gates.push(gate);
     }
-    assert_eq!(gates.len(), WORKERS);
-    for (&target, s) in targets.iter().zip(&mut sockets).skip(WORKERS) {
+    assert_eq!(gates.len(), workers);
+    for (&target, s) in targets.iter().zip(&mut sockets).skip(workers) {
         s.send(Message::Binary(subscription(target.0, target.1, 4).into()))
             .await
             .unwrap();
     }
-    assert_eq!(handles(&root).0, WORKERS);
+    assert_eq!(handles(&root).0, workers);
     for (mut pipe, bytes) in gates {
         pipe.write_all(&bytes).unwrap();
     }
@@ -327,7 +327,7 @@ async fn a_hundred_concurrent_wakes_restore_every_history_and_receipt_then_park(
     assert_eq!(idle, (0, 0));
     println!(
         "{}",
-        json!({"wakes":100,"concurrent_recoveries":WORKERS,"active_stores_fds":active,"parked_stores_fds":idle})
+        json!({"wakes":100,"concurrent_recoveries":workers,"active_stores_fds":active,"parked_stores_fds":idle})
     );
     server.stop().await;
 }

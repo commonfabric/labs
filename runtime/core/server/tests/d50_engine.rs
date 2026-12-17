@@ -337,7 +337,14 @@ fn t_view_28_row_turn_advances_all_active_windows_without_reset() -> HostResult<
         let ViewReply::Delivery(first) = core.subscribe(read, *actor, request)? else {
             panic!("subscription refused")
         };
-        assert_eq!(u32::from_le_bytes(first.rows[..4].try_into()?), 50);
+        let changes = commonfabric_core_abi::decode_projection(&first.rows, false)
+            .ok_or("Invalid projection")?;
+        let placed = changes
+            .values()
+            .flatten()
+            .filter(|e| matches!(e, commonfabric_core_exec::client::views::Edit::Place { .. }))
+            .count();
+        assert_eq!(placed, 50);
     }
     let reader = core.head_reader();
     let old = reader.load().unwrap();
@@ -2053,7 +2060,14 @@ fn space_reader_browser_applies_first_window_and_resume_frames() -> HostResult<(
     else {
         panic!("reader refused")
     };
-    assert_eq!(u32::from_le_bytes(first.rows[..4].try_into()?), 1);
+    let changes =
+        commonfabric_core_abi::decode_projection(&first.rows, false).ok_or("Invalid projection")?;
+    let placed = changes
+        .values()
+        .flatten()
+        .filter(|e| matches!(e, commonfabric_core_exec::client::views::Edit::Place { .. }))
+        .count();
+    assert_eq!(placed, 1);
     assert!(first.changes.is_some());
     let mut browser = commonfabric_core_abi::Core::default();
     let positions = first.positions;

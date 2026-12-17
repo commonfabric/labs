@@ -1366,12 +1366,6 @@ impl BrowserBindings {
         }
         self.bind_slots(&mut policy, &demand, &applied)?;
         let support = demand.support(image.sequenced(), plan, actor.principal, &rows)?;
-        let predicted =
-            demand.prediction(store, image.sequenced(), plan, actor.principal, &projected)?;
-        demand
-            .predicted
-            .extend(predicted.iter().map(|r| (r.relation, r.row.id)));
-        rows.extend(predicted);
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         self.roots
@@ -1519,7 +1513,6 @@ impl BrowserBindings {
             let mut classes = BTreeMap::new();
             let mut new_children = BTreeSet::new();
             let mut applied_updates = Vec::new();
-            let mut prediction_updates = Vec::new();
 
             let mut reader = None;
             let mut frame = client::Frame {
@@ -1640,30 +1633,6 @@ impl BrowserBindings {
                         }
                         result => result?,
                     };
-                    let predicted = demand.prediction(
-                        seq.store(),
-                        root,
-                        plan,
-                        peer.actor.principal,
-                        &current,
-                    )?;
-                    let next = predicted
-                        .iter()
-                        .map(|r| (r.relation, r.row.id))
-                        .collect::<BTreeSet<_>>();
-                    for &(relation, id) in demand.predicted.difference(&next) {
-                        edits.push(client::RowEdit::Remove { relation, id });
-                    }
-                    for row in predicted {
-                        if peer
-                            .recipient
-                            .confirmed(sub, &row.row.id)
-                            .is_none_or(|old| old.row != row.row)
-                        {
-                            edits.push(client::RowEdit::Put(Box::new(row)));
-                        }
-                    }
-                    prediction_updates.push((sub, next));
                     let previous = demand.applied.values().copied().collect::<BTreeSet<_>>();
                     new_children.extend(
                         applied
@@ -1799,9 +1768,6 @@ impl BrowserBindings {
                 demand.role_revision = self.publication.role_revision;
             }
             peer.presence_dirty |= presence_dirty;
-            for (sub, next) in prediction_updates {
-                peer.demand.get_mut(&sub).expect("active demand").predicted = next;
-            }
             for (sub, applied) in applied_updates {
                 peer.demand.get_mut(&sub).expect("active demand").applied = applied;
             }
