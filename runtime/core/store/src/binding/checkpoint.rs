@@ -124,6 +124,10 @@ impl Checkpointer {
         self.reset("PRAGMA wal_checkpoint(TRUNCATE)")
     }
 
+    pub(super) fn backfill(&self) -> Result<()> {
+        self.reset("PRAGMA wal_checkpoint(PASSIVE)")
+    }
+
     pub(super) fn restart(&self) -> Result<()> {
         self.reset("PRAGMA wal_checkpoint(RESTART)")
     }

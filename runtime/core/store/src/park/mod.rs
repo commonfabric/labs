@@ -169,7 +169,7 @@ impl<'journal> SpaceLifecycle<'journal> {
 
     /// Opens a read lease with an independent connection and page cache per
     /// request, under the same lock and restore checks as a writer.
-    /// The first mutable lease restarts the WAL and claims the writer epoch.
+    /// The first mutable lease backfills the WAL and claims the writer epoch.
     pub fn open_for_read(
         &mut self,
         journal_bound: IngressId,
@@ -258,7 +258,7 @@ enum Lease {
 fn start_writer(store: &mut Store, limits: BatchLimits) -> binding::Result<SequencerState> {
     #[cfg(all(test, unix))]
     fault::wake("sequencer")?;
-    store.restart_wal_for_wake()?;
+    store.backfill_wal_for_wake()?;
     SequencerState::open(store, limits)
 }
 
@@ -508,6 +508,32 @@ mod tests {
             .read(|snapshot| crate::log::meta(snapshot.db(), "writer_epoch"))
             .unwrap()
             .0
+    }
+
+    #[test]
+    fn managed_writers_append_while_a_parked_reader_pins_the_previous_epoch() {
+        for promote in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("pinned");
+            let mut life = SpaceLifecycle::new(ParkedSpace::new(&path));
+            let before = epoch(life.open_writer(0, |_| Ok(())).unwrap());
+            let pinned = binding::ParkedRead::open(&path).unwrap();
+            drop(life);
+
+            let mut life = SpaceLifecycle::new(ParkedSpace::new(&path));
+            if promote {
+                assert_eq!(epoch(life.open_for_read(0, |_| Ok(())).unwrap()), before);
+            }
+            let writer = life.open_writer(0, |_| Ok(())).unwrap();
+            assert_eq!(epoch(writer), before + 1);
+            assert_eq!(
+                crate::log::meta(pinned.snapshot().db(), "writer_epoch").unwrap(),
+                before
+            );
+            drop(pinned);
+            life.park(&ParkSchedule::default(), |_| Ok(())).unwrap();
+            assert!(life.is_parked());
+        }
     }
 
     #[test]

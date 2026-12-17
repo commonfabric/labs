@@ -88,7 +88,7 @@ pub struct PathUpdate {
 
 #[derive(Default)]
 pub struct Paths {
-    active: BTreeSet<Vec<Key>>,
+    active: BTreeMap<Vec<Key>, usize>,
 }
 
 impl Paths {
@@ -99,23 +99,30 @@ impl Paths {
         t: &Topology,
     ) -> Result<(), UnavailableReason> {
         t.check(&path, target)?;
-        self.active.insert(path);
+        *self.active.entry(path).or_default() += 1;
         Ok(())
     }
 
     pub(super) fn check(&self, target: Key, t: &Topology) -> Result<(), UnavailableReason> {
         t.check(&[], target)?;
         self.active
-            .iter()
+            .keys()
             .try_for_each(|path| t.check(path, target))
     }
 
     pub(super) fn contains(&self, path: &[Key]) -> bool {
-        self.active.contains(path)
+        self.active.contains_key(path)
     }
 
     pub fn release(&mut self, path: &[Key]) -> bool {
-        self.active.remove(path)
+        let Some(count) = self.active.get_mut(path) else {
+            return false;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.active.remove(path);
+        }
+        true
     }
 
     /// Forward every active spine even when a retarget preserves the depth.
@@ -126,7 +133,7 @@ impl Paths {
         t: &Topology,
     ) -> Result<Vec<Vec<Key>>, UnavailableReason> {
         self.active
-            .iter()
+            .keys()
             .map(|path| {
                 let mut next = path.clone();
                 next.push(local);
@@ -141,7 +148,7 @@ impl Paths {
 pub struct Coalescer {
     mirrors: BTreeMap<Key, Topology>,
     targets: BTreeMap<(Key, u64), (u64, u64)>,
-    pending: bool,
+    unstamped: bool,
 }
 
 impl Coalescer {
@@ -154,32 +161,75 @@ impl Coalescer {
 
     pub fn arrive(&mut self, id: Key, t: Topology, stamp: Option<Origin>, arrival_ms: u64) {
         self.install(id, t);
-        self.pending = true;
         if let Some(o) = stamp {
             let (pos, _) = self
                 .targets
                 .entry((o.space, o.generation))
                 .or_insert((o.position, arrival_ms.saturating_add(WINDOW_MS)));
             *pos = (*pos).max(o.position);
+        } else {
+            self.unstamped = true;
         }
     }
 
-    /// A frame includes every pending input, so each lagging sibling
-    /// gets its own origin's full arrival window.
-    pub fn tick(&mut self, now_ms: u64) -> bool {
-        if !self.pending
-            || self.mirrors.values().any(|t| {
-                t.upstream_origins.iter().any(|o| {
-                    self.targets
-                        .get(&(o.space, o.generation))
-                        .is_some_and(|&(p, end)| now_ms < end && p > o.position)
-                })
-            })
-        {
-            return false;
+    /// Report the stamps eligible on this frame. Other origins keep their
+    /// original deadlines even when a sibling advances on this tick.
+    pub fn release_ready(&mut self, now_ms: u64, mut release: impl FnMut(Origin)) -> bool {
+        let mut ready = std::mem::take(&mut self.unstamped);
+        let mut waiting = BTreeSet::new();
+        for origin in self.mirrors.values().flat_map(|t| &t.upstream_origins) {
+            let key = (origin.space, origin.generation);
+            if self
+                .targets
+                .get(&key)
+                .is_some_and(|&(pos, end)| now_ms < end && origin.position < pos)
+            {
+                waiting.insert(key);
+            }
         }
-        self.targets.clear();
-        self.pending = false;
-        true
+        self.targets
+            .retain(|&(space, generation), &mut (position, _)| {
+                if waiting.contains(&(space, generation)) {
+                    return true;
+                }
+                release(Origin {
+                    space,
+                    generation,
+                    position,
+                });
+                ready = true;
+                false
+            });
+        ready
+    }
+
+    pub fn tick(&mut self, now_ms: u64) -> bool {
+        self.release_ready(now_ms, |_| {})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shared_spine_survives_until_both_consumers_release_it() {
+        let mut paths = Paths::default();
+        let path = vec![[1; 32]];
+        let target = [2; 32];
+        let mut t = Topology::root(Origin {
+            space: target,
+            generation: 0,
+            position: 1,
+        });
+        for _ in 0..2 {
+            paths.attach(path.clone(), target, &t).unwrap();
+        }
+        t.upstream_origins[0].space = path[0];
+        assert!(paths.release(&path));
+        assert_eq!(paths.check(target, &t), Err(UnavailableReason::Error));
+        assert!(paths.release(&path));
+        assert!(paths.check(target, &t).is_ok());
+        assert!(!paths.release(&path));
     }
 }

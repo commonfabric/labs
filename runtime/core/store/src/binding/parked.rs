@@ -54,6 +54,15 @@ impl ParkedRead {
         self.db.take_work()
     }
 
+    /// Identify the file and the last writer that claimed it. A maintenance
+    /// commit advances the epoch even when the sequencer positions stay put.
+    pub fn writer_version(&self) -> Result<([u8; 32], u64)> {
+        Ok((
+            self.db.identity()?.instance_id,
+            crate::log::meta(&self.db, "writer_epoch")?,
+        ))
+    }
+
     /// Recheck identity and positions under the exclusive lock before claiming
     /// the epoch. A concurrent change forces a retry.
     fn upgrade(self) -> Result<Store> {

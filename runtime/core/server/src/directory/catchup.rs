@@ -279,6 +279,8 @@ pub trait ColdEngine {
     ) -> HostResult<()> {
         Err("Missing durable skip audit handler".into())
     }
+    /// Apply the supplied rows idempotently. Background refreshes arrive
+    /// one input at a time, with full and reset flags on the first page.
     fn persist(
         &self,
         consumer: SpaceId,
@@ -328,22 +330,28 @@ type CatchupWork = BTreeMap<SpaceId, Work>;
 /// can finish outside the scheduling turn, but cannot start another unit.
 pub struct CatchupStep<'scope> {
     _worker: thread::ScopedJoinHandle<'scope, ()>,
-    permit: mpsc::Sender<()>,
+    permit: mpsc::Sender<Instant>,
     result: mpsc::Receiver<HostResult<Option<CatchupWork>>>,
     running: bool,
 }
 
 impl CatchupStep<'_> {
+    /// A timeout can leave one unit in flight until the next resume.
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
     pub fn resume(
         &mut self,
         deadline: Instant,
         idle: impl Fn() -> bool,
     ) -> HostResult<Option<CatchupWork>> {
+        let deadline = deadline.min(Instant::now() + IDLE_BUDGET);
         if !idle() || Instant::now() >= deadline {
             return Ok(None);
         }
         if !self.running {
-            self.permit.send(())?;
+            self.permit.send(deadline)?;
             self.running = true;
         }
         match self
@@ -361,14 +369,23 @@ impl CatchupStep<'_> {
 }
 
 struct Turns {
-    permits: mpsc::Receiver<()>,
+    permits: mpsc::Receiver<Instant>,
     results: mpsc::Sender<HostResult<Option<CatchupWork>>>,
+}
+
+impl Turns {
+    fn wait(&self) -> HostResult<()> {
+        while self.permits.recv()? <= Instant::now() {
+            self.results.send(Ok(None))?;
+        }
+        Ok(())
+    }
 }
 
 fn checkpoint(turns: Option<&Turns>) -> HostResult<()> {
     if let Some(t) = turns {
         t.results.send(Ok(None))?;
-        t.permits.recv()?;
+        t.wait()?;
     }
     Ok(())
 }
@@ -411,7 +428,7 @@ impl ColdCatchup {
         let (results, result) = mpsc::channel();
         let turns = Turns { permits, results };
         let worker = thread::Builder::new().spawn_scoped(scope, move || {
-            if turns.permits.recv().is_ok() {
+            if turns.wait().is_ok() {
                 let work = self.execute(nodes, Demand::Sustained, now, engine, Some(&turns));
                 let _ = turns.results.send(work.map(Some));
             }
@@ -463,7 +480,8 @@ impl ColdCatchup {
         };
         let mut transient = BTreeMap::new();
         let mut work = BTreeMap::new();
-        for node in nodes {
+        let mut pending = nodes.iter().peekable();
+        while let Some(&node) = pending.peek() {
             let mut updates = vec![];
             let start = Instant::now();
             for input in &node.inputs {
@@ -527,6 +545,7 @@ impl ColdCatchup {
                 updates.push(update);
             }
             if updates.is_empty() {
+                pending.next();
                 continue;
             }
             checkpoint(turns)?;
@@ -540,32 +559,34 @@ impl ColdCatchup {
                 Demand::Sustained => {
                     checkpoint(turns)?;
                     let read = reads.remove(&node.id).unwrap();
-                    let mut total = read.take_work();
-                    let writes = read.catch_up(|writer| {
-                        engine.persist(node.id, writer, &updates)?;
-                        writer.trim_export_changes()?;
-                        for u in &updates {
-                            writer.absorb(u.input.1, &u.watermark)?;
+                    let total = work.entry(node.id).or_default();
+                    if let Some(turns) = turns {
+                        let (next, complete) =
+                            persist_background(node, engine, read, updates, outputs, turns, total)?;
+                        reads.insert(node.id, next);
+                        if !complete {
+                            // A live turn changed the hub. Reevaluate from its
+                            // current watermark before writing another page.
+                            continue;
                         }
-                        for (&key, delta) in &outputs {
-                            let ids: Vec<_> = delta
-                                .rows
-                                .iter()
-                                .map(|(&id, row)| (id, row.is_some()))
-                                .collect();
-                            writer.advance_derived_export(
-                                key,
-                                (!delta.full).then_some(ids.as_slice()),
-                            )?;
-                        }
-                        Ok(())
-                    })?;
-                    total += writes;
-                    work.insert(node.id, total);
-                    checkpoint(turns)?;
-                    reads.insert(node.id, ParkedRead::open(&node.path)?);
+                    } else {
+                        *total += read.take_work();
+                        *total += read.catch_up(|writer| {
+                            engine.persist(node.id, writer, &updates)?;
+                            writer.trim_export_changes()?;
+                            for u in &updates {
+                                writer.absorb(u.input.1, &u.watermark)?;
+                            }
+                            for (&key, delta) in &outputs {
+                                publish(writer, key, delta)?;
+                            }
+                            Ok(())
+                        })?;
+                        reads.insert(node.id, ParkedRead::open(&node.path)?);
+                    }
                 }
             }
+            pending.next();
             for (export, m) in &mut self.metrics {
                 if export.0 == node.id && m.hot + m.parked > 1 {
                     m.hub_time += start.elapsed();
@@ -589,6 +610,109 @@ impl ColdCatchup {
             }
         }
         Ok(work)
+    }
+}
+
+fn publish(
+    writer: &Writer<'_>,
+    key: ExportKey,
+    delta: &TransientExportDelta,
+) -> binding::Result<()> {
+    let changes = (!delta.full).then(|| {
+        delta
+            .rows
+            .iter()
+            .map(|(&id, row)| (id, row.is_some()))
+            .collect::<Vec<_>>()
+    });
+    writer.advance_derived_export(key, changes.as_deref())?;
+    Ok(())
+}
+
+/// Each permit covers one bounded transaction. Until every row is durable,
+/// the old watermarks keep interrupted work eligible for replay.
+fn persist_background(
+    node: &Node,
+    engine: &impl ColdEngine,
+    read: ParkedRead,
+    mut updates: Vec<Refresh>,
+    mut outputs: BTreeMap<ExportKey, TransientExportDelta>,
+    turns: &Turns,
+    total: &mut Work,
+) -> HostResult<(ParkedRead, bool)> {
+    let head = read.head().clone();
+    let (file, mut epoch) = read.writer_version()?;
+    *total += read.take_work();
+    drop(read);
+    let mut input = 0;
+    let mut absorbed = 0;
+    loop {
+        let page = updates.get_mut(input).map(|update| {
+            let part = Refresh {
+                input: update.input,
+                invalidation: update.invalidation,
+                watermark: update.watermark.clone(),
+                rows: std::iter::from_fn(|| update.rows.pop_first())
+                    .take(CHUNK)
+                    .collect(),
+            };
+            if update.rows.is_empty() {
+                input += 1;
+            } else {
+                update.invalidation.full = false;
+                update.invalidation.reset_labels = false;
+            }
+            part
+        });
+
+        // Publish one export per transaction after all interface rows are
+        // durable. The last page can also cover a bounded set of watermarks.
+        let export = if input == updates.len() {
+            outputs.pop_first()
+        } else {
+            None
+        };
+        let end = if input == updates.len() && outputs.is_empty() {
+            (absorbed + CHUNK).min(updates.len())
+        } else {
+            absorbed
+        };
+        let done = end == updates.len();
+        // Reopen only after the permit so a paused worker holds neither
+        // the hub writer nor a WAL read mark across a live turn.
+        checkpoint(Some(turns))?;
+        let read = ParkedRead::open(&node.path)?;
+        if read.head() != &head || read.writer_version()? != (file, epoch) {
+            return Ok((read, false));
+        }
+        *total += read.take_work();
+        *total += read.catch_up(|writer| {
+            if let Some(part) = &page {
+                engine.persist(node.id, writer, std::slice::from_ref(part))?;
+            }
+            if let Some((key, delta)) = &export {
+                if delta.full || delta.rows.len() > CHUNK {
+                    // A missing revision forces a full downstream refresh
+                    // without serializing a large change list under the lock.
+                    writer.advance_export(*key)?;
+                } else {
+                    publish(writer, *key, delta)?;
+                }
+            }
+            for u in &updates[absorbed..end] {
+                writer.absorb(u.input.1, &u.watermark)?;
+            }
+            if done {
+                writer.trim_export_changes()?;
+            }
+            Ok(())
+        })?;
+        absorbed = end;
+        epoch += 1;
+        if done {
+            checkpoint(Some(turns))?;
+            return Ok((ParkedRead::open(&node.path)?, true));
+        }
     }
 }
 

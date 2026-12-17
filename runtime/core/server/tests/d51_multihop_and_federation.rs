@@ -375,6 +375,7 @@ struct Engine {
     refreshed: Vec<(SpaceId, Invalidation, usize)>,
     resets: Vec<SpaceId>,
     values: Rows,
+    persisted: Cell<Vec<usize>>,
 }
 
 impl ColdEngine for Engine {
@@ -433,6 +434,9 @@ impl ColdEngine for Engine {
     }
 
     fn persist(&self, _: SpaceId, w: &Writer<'_>, inputs: &[Refresh]) -> binding::Result<()> {
+        let mut sizes = self.persisted.take();
+        sizes.push(inputs.iter().map(|i| i.rows.len()).sum());
+        self.persisted.set(sizes);
         for (id, r) in &inputs[0].rows {
             if let Some(row) = r {
                 w.upsert(REL, row)?;
@@ -854,14 +858,112 @@ fn advances_while_a_hub_is_paused_schedule_one_fresh_snapshot() {
         sweep.advanced(B, &mut metrics, 2);
     }
     let mut runs = 0;
+    for _ in 0..2 {
+        idle.set(true);
+        sweep
+            .turn(
+                || idle.get(),
+                |hub, _| {
+                    assert_eq!(hub, B);
+                    idle.set(false);
+                    runs += 1;
+                    Ok(true)
+                },
+            )
+            .unwrap();
+    }
     sweep
-        .turn(
-            || true,
-            |_, _| {
-                runs += 1;
-                Ok(true)
-            },
-        )
+        .turn(|| true, |_, _| panic!("duplicate rerun"))
         .unwrap();
     assert_eq!(runs, 2);
+}
+
+#[test]
+fn live_writer_commits_between_background_pages_before_the_watermark_advances() {
+    let root = tempfile::tempdir().unwrap();
+    let mut nodes = vec![];
+    for space in [C, B] {
+        let path = root.path().join(space[0].to_string());
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan()).unwrap();
+        let mut inputs = vec![];
+        if space == C {
+            store
+                .write(|w| {
+                    for n in 0..35 {
+                        w.upsert(REL, &row(n, 123))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        } else {
+            inputs.push(Input {
+                source: (C, KEY),
+                bucket_ms: None,
+                ranges: vec![BoundRange {
+                    relation: REL,
+                    index: INDEX,
+                    visibility: 0,
+                    prefix: vec![],
+                    lower: vec![],
+                    upper: vec![],
+                }],
+            });
+        }
+        store.park().unwrap();
+        nodes.push(Node {
+            id: space,
+            path,
+            inputs,
+        });
+    }
+
+    let mut engine = Engine::default();
+    let mut cold = ColdCatchup::default();
+    let path = &nodes[1].path;
+    std::thread::scope(|scope| {
+        let mut job = cold.background(scope, &nodes, 100, &mut engine).unwrap();
+        let mut wrote = false;
+        while job
+            .resume(std::time::Instant::now() + IDLE_BUDGET, || true)
+            .unwrap()
+            .is_none()
+        {
+            if job.running() || wrote {
+                continue;
+            }
+            let hub = ParkedRead::open(path).unwrap();
+            if hub.snapshot().get(REL, &id(0)).unwrap().is_none() {
+                continue;
+            }
+            assert!(hub.snapshot().get(REL, &id(16)).unwrap().is_none());
+            assert!(hub.snapshot().watermark(C, KEY).unwrap().is_none());
+            drop(hub);
+            let store = Store::open(path).unwrap();
+            let mut live = Space::open(B, store, 0, |_| Ok(())).unwrap();
+            let event = admitted(&mut live, 1);
+            live.submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                    edit.upserts.push((REL, row(99, 456)));
+                    Ok(edit)
+                },
+                BatchOptions {
+                    coarse_time_ms: 100,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            live.park().unwrap();
+            wrote = true;
+        }
+        assert!(wrote);
+    });
+    assert_eq!(engine.refreshed.len(), 2);
+    assert_eq!(engine.persisted.into_inner(), [16, 16, 16, 3]);
+    let hub = ParkedRead::open(path).unwrap();
+    assert!(hub.snapshot().watermark(C, KEY).unwrap().is_some());
+    assert!(hub.snapshot().get(REL, &id(34)).unwrap().is_some());
+    assert!(hub.snapshot().get(REL, &id(99)).unwrap().is_some());
 }

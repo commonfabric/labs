@@ -121,6 +121,40 @@ fn receive(rx: &Receiver<Incoming>, mirror: &mut RemoteMirror, frames: &mut Coal
     assert_eq!(mirror.projection().retained_rows(), 1);
 }
 
+fn subscription(
+    p: &Peer,
+    q: &Query,
+    n: u8,
+    labels: &Arc<FactoredLabel>,
+) -> commonfabric_core_exec::remote::Outcome<(Lease, RemoteStageResponse)> {
+    let projection = commonfabric_core_ir::bundle::content_hash(&q.request().encode()?);
+    let lease = Lease {
+        id: [n; 32],
+        source_space: [n; 32],
+        generation: 0,
+        grantee: p.remote().digest(),
+        resource: [8; 32],
+        grant: [7; 32],
+        projection,
+        ceiling: labels.clone(),
+        issued_at_ms: 1,
+        expires_at_ms: 400,
+        skew_allowance_ms: 1,
+        position: 0,
+    };
+    let image = RemoteStageResponse {
+        source_space: [n; 32],
+        resource: lease.resource,
+        projection,
+        viewer_clearance: lease.grant,
+        rows: vec![],
+        labels: labels.clone(),
+        source_position: 0,
+        generation: 0,
+    };
+    Ok((lease, image))
+}
+
 fn branch(n: u8, peer: Peer, rx: Receiver<Incoming>) {
     let mut upstream = None;
     let mut terms = None;
@@ -143,31 +177,7 @@ fn branch(n: u8, peer: Peer, rx: Receiver<Incoming>) {
                 t = Topology::combine(std::slice::from_ref(m.topology())).unwrap();
                 upstream = Some((source, incoming, m));
             }
-            let projection = commonfabric_core_ir::bundle::content_hash(&q.request().encode()?);
-            let lease = Lease {
-                id: [n; 32],
-                source_space: [n; 32],
-                generation: 0,
-                grantee: p.remote().digest(),
-                resource: [8; 32],
-                grant: [7; 32],
-                projection,
-                ceiling: labels.clone(),
-                issued_at_ms: 1,
-                expires_at_ms: 400,
-                skew_allowance_ms: 1,
-                position: 0,
-            };
-            let image = RemoteStageResponse {
-                source_space: [n; 32],
-                resource: lease.resource,
-                projection,
-                viewer_clearance: lease.grant,
-                rows: vec![],
-                labels: labels.clone(),
-                source_position: 0,
-                generation: 0,
-            };
+            let (lease, image) = subscription(p, &q, n, &labels)?;
             terms = Some(lease.clone());
             Ok(Reply::Chained(lease, image, t.clone()))
         })
@@ -504,6 +514,20 @@ fn role_source(peer: Peer, rx: Receiver<Incoming>, listener: &TcpListener) {
             Ok(Reply::RuleWake(response))
         })
         .unwrap();
+    rx.recv_timeout(TIMEOUT)
+        .unwrap()
+        .handle(|p, r| {
+            let Request::Control(Control::RuleWatch(w)) = r else {
+                panic!()
+            };
+            assert_eq!(w.acked_by_gen[&0].last, Some((101, 1)));
+            db.register_consumer(p.remote().digest(), &w).unwrap();
+            Ok(Reply::RuleWake(
+                w.reconcile(&ParkedRead::open(&path).unwrap().snapshot(), 101, 101, 101)
+                    .unwrap(),
+            ))
+        })
+        .unwrap();
 }
 
 #[test]
@@ -722,9 +746,12 @@ fn unrelated_origin_does_not_shorten_diamond_hold() {
     f.arrive([7; 32], Topology::root(other), Some(other), 0);
     f.install([3; 32], topology(0));
     f.arrive([2; 32], topology(1), Some(origin(1)), 15);
-    assert!(!f.tick(16));
+    let mut delivered = vec![];
+    assert!(f.release_ready(16, |o| delivered.push(o)));
+    assert_eq!(delivered, [other]);
     f.arrive([3; 32], topology(1), Some(origin(1)), 20);
-    assert!(f.tick(32));
+    assert!(f.release_ready(32, |o| delivered.push(o)));
+    assert_eq!(delivered, [other, origin(1)]);
 }
 
 #[test]
@@ -740,4 +767,226 @@ fn stale_renewal_cannot_rewind_source_ack() {
     db.register_consumer(A, &advanced).unwrap();
     assert!(db.register_consumer(A, &watch()).is_err());
     assert_eq!(db.source_watches(C).unwrap(), [(A, advanced)]);
+}
+
+#[test]
+fn staggered_diamonds_release_on_independent_frame_ticks() {
+    let mut f = Coalescer::default();
+    let other = Origin {
+        space: [7; 32],
+        ..origin(1)
+    };
+    f.install([2; 32], topology(0));
+    f.install(
+        [3; 32],
+        Topology::root(Origin {
+            position: 0,
+            ..other
+        }),
+    );
+    f.arrive(C, topology(1), Some(origin(1)), 1);
+    assert!(!f.tick(16));
+    f.arrive(other.space, Topology::root(other), Some(other), 17);
+    let mut delivered = vec![];
+    assert!(f.release_ready(32, |o| delivered.push(o)));
+    assert_eq!(delivered, [origin(1)]);
+    assert!(f.release_ready(48, |o| delivered.push(o)));
+    assert_eq!(delivered, [origin(1), other]);
+    assert!(!f.tick(64));
+}
+
+#[test]
+fn interrupted_drain_resumes_after_trimming_only_the_completed_batch() {
+    let root = tempfile::tempdir().unwrap();
+    let db = Catalog::open(root.path(), false).unwrap();
+    let mut source = Store::open_in_memory().unwrap();
+    source
+        .write(|tx| {
+            tx.retain_occurrence(WATCH, &occurrence(0, 1, 0))?;
+            tx.retain_occurrence(WATCH, &occurrence(0, 2, 0))?;
+            tx.retain_occurrence(WATCH, &occurrence(0, 2, 1))
+        })
+        .unwrap();
+    for ordinal in [0, 1] {
+        let mut w = watch();
+        w.consumer = [ordinal as u8; 32];
+        let wake = source
+            .read(|s| Ok(w.reconcile(s, 2, 2, 0).unwrap()))
+            .unwrap();
+        assert!(
+            w.drain(&db, C, wake, |events, _| {
+                if events[0] == occurrence(0, 2, ordinal) {
+                    return Err("interrupted".into());
+                }
+                Ok(())
+            })
+            .is_err()
+        );
+        let saved = db
+            .watches(C)
+            .unwrap()
+            .into_iter()
+            .find(|x| x.consumer == w.consumer)
+            .unwrap();
+        assert_eq!(saved.acked_by_gen[&0].verified_through_batch, 1);
+        let retry = source
+            .read(|s| Ok(saved.reconcile(s, 2, 2, 2).unwrap()))
+            .unwrap();
+        assert_eq!(
+            retry.events,
+            (ordinal..=1)
+                .map(|o| occurrence(0, 2, o))
+                .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn signed_repair_installs_topology_and_rejects_cycles_and_excess_depth_on_attached_spines() {
+    for cycle in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let source = std::thread::spawn(move || {
+            let (peer, rx) = session(listener.accept().unwrap().0, 2, 4);
+            let labels = Arc::new(FactoredLabel::try_from(Label::default()).unwrap());
+            let mut terms = None;
+            rx.recv_timeout(TIMEOUT)
+                .unwrap()
+                .handle(|p, r| {
+                    let Request::Subscribe(q) = r else { panic!() };
+                    let (lease, image) = subscription(p, &q, 2, &labels)?;
+                    terms = Some(lease.clone());
+                    Ok(Reply::Chained(lease, image, topology(0)))
+                })
+                .unwrap();
+            let mut lease = terms.unwrap();
+            for position in [2, 4] {
+                lease.position = position;
+                peer.heartbeat_chained(&lease, &topology(position))
+                    .unwrap()
+                    .acknowledged()
+                    .unwrap();
+                rx.recv_timeout(TIMEOUT)
+                    .unwrap()
+                    .handle(|_, r| {
+                        let Request::Repair(gap) = r else { panic!() };
+                        let mut t = topology(position);
+                        t.max_upstream_hops = 1;
+                        if position == 4 {
+                            if cycle {
+                                t.upstream_origins[0].space = [8; 32];
+                            } else {
+                                t.max_upstream_hops = 15;
+                            }
+                        }
+                        Ok(Reply::ChainedRepair(
+                            Delta {
+                                lease: lease.clone(),
+                                from: gap.after.mirror_position,
+                                labels: labels.clone(),
+                                edits: vec![],
+                            },
+                            t,
+                        ))
+                    })
+                    .unwrap();
+                if position == 2 {
+                    rx.recv_timeout(TIMEOUT)
+                        .unwrap()
+                        .handle(|_, r| {
+                            assert!(matches!(r, Request::Control(Control::PathUpdate(_))));
+                            Ok(Reply::Topology(topology(2)))
+                        })
+                        .unwrap();
+                }
+            }
+        });
+        let (peer, rx) = session(socket, 4, 2);
+        let mut mirror = subscribe(&peer, [2; 32], vec![A]);
+        for position in [2, 4] {
+            rx.recv_timeout(TIMEOUT)
+                .unwrap()
+                .handle(|p, r| {
+                    let Request::Notice(notice) = r else { panic!() };
+                    assert_eq!(
+                        mirror.apply(p, notice, 10),
+                        Err(PeerError::Unavailable(
+                            commonfabric_core_exec::remote::Missing::Gap
+                        ))
+                    );
+                    Ok(Reply::Ack)
+                })
+                .unwrap();
+            let gap = mirror.projection().repair_request().unwrap();
+            let repair = peer.repair(&gap).unwrap();
+            if position == 2 {
+                mirror.apply_repair(repair, 10).unwrap();
+                assert_eq!(mirror.topology().max_upstream_hops, 1);
+                assert_eq!(mirror.topology().upstream_origins, [origin(2)]);
+                mirror.attach_path(&peer, vec![A, [8; 32]]).unwrap();
+            } else {
+                assert_eq!(
+                    mirror.apply_repair(repair, 10),
+                    Err(PeerError::TopologyError)
+                );
+                assert!(mirror.projection().repair_request().is_none());
+            }
+        }
+        source.join().unwrap();
+    }
+}
+
+#[test]
+fn restored_source_accepts_the_consumers_longer_ancestor_cursor() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let source = std::thread::spawn(move || {
+        let (peer, _rx) = session(listener.accept().unwrap().0, 2, 4);
+        let root = tempfile::tempdir().unwrap();
+        let db = Catalog::open(root.path(), false).unwrap();
+        db.register_consumer(peer.remote().digest(), &watch())
+            .unwrap();
+        let mut backup = Store::open_in_memory().unwrap();
+        backup
+            .write(|w| {
+                w.fork_generation(1)?;
+                w.retain_occurrence(WATCH, &occurrence(1, 1, 0))
+            })
+            .unwrap();
+        let wake = backup
+            .read(|s| Ok(watch().reconcile(s, 1, 1, 0).unwrap()))
+            .unwrap();
+        peer.push_watch(&db, &wake).unwrap();
+        db.source_watches(C).unwrap().pop().unwrap().1
+    });
+    let (peer, rx) = session(socket, 4, 2);
+    let root = tempfile::tempdir().unwrap();
+    let db = Catalog::open(root.path(), false).unwrap();
+    let mut consumer = watch();
+    consumer.acked_by_gen.insert(
+        0,
+        Ack {
+            verified_through_batch: 9,
+            last: Some((7, 1)),
+        },
+    );
+    db.save_watch(peer.remote().digest(), &consumer).unwrap();
+    rx.recv_timeout(TIMEOUT)
+        .unwrap()
+        .handle(|p, r| {
+            let Request::Control(Control::RuleWake(wake)) = r else {
+                panic!()
+            };
+            let ack = consumer
+                .drain(&db, p.remote().digest(), wake, |events, _| {
+                    assert_eq!(events, [occurrence(1, 1, 0)]);
+                    Ok(())
+                })
+                .unwrap();
+            Ok(Reply::RuleAck(ack))
+        })
+        .unwrap();
+    assert_eq!(source.join().unwrap(), consumer);
+    assert_eq!(consumer.acked_by_gen[&0].verified_through_batch, 9);
+    assert_eq!(consumer.acked_by_gen[&1].last, Some((1, 0)));
 }

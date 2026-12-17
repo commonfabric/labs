@@ -104,17 +104,7 @@ impl RuleWatch {
             &commonfabric_core_kernel::FactoredLabel,
         ) -> HostResult<()>,
     ) -> HostResult<Self> {
-        if (
-            self.source_space,
-            self.consumer,
-            self.watch,
-            self.latest_state,
-        ) != (
-            wake.cursor.source_space,
-            wake.cursor.consumer,
-            wake.cursor.watch,
-            wake.cursor.latest_state,
-        ) {
+        if !self.same_watch(&wake.cursor) {
             return Err("Mismatched rule wake".into());
         }
         if wake.revoked {
@@ -148,22 +138,51 @@ impl RuleWatch {
             return Err("Invalid rule occurrence order".into());
         }
         db.save_watch(peer, self)?;
-        for group in pending.chunks(if self.latest_state {
-            pending.len().max(1)
-        } else {
-            1
-        }) {
+        let mut remaining = pending.as_slice();
+        while !remaining.is_empty() {
+            let size = if self.latest_state {
+                remaining.len()
+            } else {
+                1
+            };
+            let (group, rest) = remaining.split_at(size);
             let label = commonfabric_core_store::watermarks::trigger_label(group)?;
             commit(group, &label)?;
             for e in group {
-                self.acked_by_gen.get_mut(&e.key.origin_gen).unwrap().last =
-                    Some((e.key.source_pos, e.key.ordinal));
+                let generation = e.key.origin_gen;
+                let ack = self.acked_by_gen.get_mut(&generation).unwrap();
+                ack.last = Some((e.key.source_pos, e.key.ordinal));
+                // Another ordinal can still be outstanding in this batch.
+                let through = match rest.first() {
+                    Some(next) if next.key.origin_gen == generation => next.batch.saturating_sub(1),
+                    _ => wake.through.get(&generation).copied().unwrap_or(e.batch),
+                };
+                ack.verified_through_batch = ack.verified_through_batch.max(through);
             }
+            remaining = rest;
             db.save_watch(peer, self)?;
         }
         self.verify_through(&wake.through)?;
         db.save_watch(peer, self)?;
         Ok(self.clone())
+    }
+
+    fn same_watch(&self, other: &Self) -> bool {
+        self.source_space == other.source_space
+            && self.consumer == other.consumer
+            && self.watch == other.watch
+            && self.latest_state == other.latest_state
+    }
+
+    fn covers(&self, expected: &Self) -> bool {
+        self.same_watch(expected)
+            && self.source_gen == expected.source_gen
+            && self.acked_by_gen.keys().all(|&g| g <= self.source_gen)
+            && expected.acked_by_gen.iter().all(|(g, a)| {
+                self.acked_by_gen.get(g).is_some_and(|b| {
+                    b.last >= a.last && b.verified_through_batch >= a.verified_through_batch
+                })
+            })
     }
 
     fn verify_through(&mut self, limits: &BTreeMap<u64, u64>) -> HostResult<()> {
@@ -197,9 +216,21 @@ impl Peer {
         for mut w in db.watches(peer)? {
             let wake = self.rule_watch(&w).map_err(watch_error)?;
             let registered = w.clone();
-            w.drain(db, peer, wake, |events, label| {
+            let revoked = wake.revoked;
+            let completed = w.drain(db, peer, wake, |events, label| {
                 commit(&registered, events, label)
             })?;
+            if !revoked && completed != registered {
+                // Register the durable cursor before the source trims. Any
+                // concurrent arrivals remain pending until their own drain.
+                let next = self.rule_watch(&completed).map_err(watch_error)?;
+                if !completed.same_watch(&next.cursor) {
+                    return Err("Mismatched rule wake".into());
+                }
+                if next.revoked {
+                    db.cancel_watch(peer, &completed, false)?;
+                }
+            }
         }
         Ok(())
     }
@@ -236,10 +267,11 @@ impl Peer {
     }
 
     /// Only a durable receiver cursor authorizes advancing the source.
-    /// Bound the acknowledged positions to the exact wake sent on this call.
+    /// A restored source can have a shorter ancestor segment than the
+    /// consumer has already drained.
     pub fn push_watch(&self, db: &Catalog, wake: &RuleWake) -> HostResult<()> {
         let peer = self.remote().digest();
-        let ack = self.rule_wake(wake).map_err(watch_error)?;
+        let mut ack = self.rule_wake(wake).map_err(watch_error)?;
         let mut expected = wake.cursor.clone();
         if wake.revoked {
             return db.cancel_watch(peer, &expected, true);
@@ -252,8 +284,13 @@ impl Peer {
             a.last = Some((e.key.source_pos, e.key.ordinal));
         }
         expected.verify_through(&wake.through)?;
-        if ack != expected {
+        if !ack.covers(&expected) {
             return Err("Mismatched RuleWatch acknowledgment".into());
+        }
+        // Preserve longer ancestor and sibling histories. This wake can
+        // authorize trimming the active generation only through its own cut.
+        if let Some(active) = expected.acked_by_gen.remove(&expected.source_gen) {
+            ack.acked_by_gen.insert(expected.source_gen, active);
         }
         db.acknowledge_watch(peer, &ack)
     }

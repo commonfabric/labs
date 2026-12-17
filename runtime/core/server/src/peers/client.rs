@@ -442,17 +442,22 @@ impl Peer {
         )
     }
 
-    pub fn repair(&self, gap: &RepairRequest) -> Outcome<Delta> {
-        Ok(self.repair_chained(gap)?.0)
-    }
-
-    pub fn repair_chained(&self, gap: &RepairRequest) -> PeerResult<(Delta, Topology)> {
+    /// Fetch outside the mirror lock. Applying the signed repair checks the
+    /// paths attached when the reply arrives, including any new consumers.
+    pub fn repair(&self, gap: &RepairRequest) -> PeerResult<Repair> {
         let data = self
             .send(Kind::Repair, pack(&[&gap.encode()?])?)?
             .wait_peer()?;
-        let (_, delta, t, _) = verify_delta(self.remote(), &data)?;
-        t.check(&[], [0; 32])?;
-        Ok((delta, t))
+        let (id, delta, topology, _) = verify_delta(self.remote(), &data)?;
+        if id != gap.lease {
+            return Err(PeerError::Refusal);
+        }
+        Ok(Repair {
+            source: self.remote().digest(),
+            id,
+            delta,
+            topology,
+        })
     }
 
     pub fn release(&self, space: Key, generation: u64, lease: Key) -> Outcome<()> {
@@ -521,6 +526,14 @@ impl Peer {
     }
 }
 
+/// A verified repair keeps the signed topology paired with its delta.
+pub struct Repair {
+    source: Key,
+    id: Key,
+    delta: Delta,
+    topology: Topology,
+}
+
 /// Delivery state for one authenticated viewer and source generation.
 /// Apply notices under the same lock as reads, before acknowledging them.
 pub struct RemoteMirror {
@@ -576,6 +589,16 @@ impl RemoteMirror {
         };
         peer.path_release(&path)?.acknowledged()?;
         self.paths.release(&path.visited_path);
+        Ok(())
+    }
+
+    pub fn apply_repair(&mut self, repair: Repair, now: u64) -> PeerResult<()> {
+        if repair.source != self.source || repair.id != self.id {
+            return Err(PeerError::Refusal);
+        }
+        self.validate_topology(&repair.topology)?;
+        self.mirror.repair(repair.delta, now)?;
+        self.topology = repair.topology;
         Ok(())
     }
 
