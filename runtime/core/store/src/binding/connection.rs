@@ -121,7 +121,7 @@ impl Database {
         // A bulk transition alternates row, history, blob and FTS statements.
         // Keep their prepared forms together for the next row.
         db.set_prepared_statement_cache_capacity(64);
-        db.busy_timeout(Duration::from_secs(2))?;
+        db.busy_timeout(Duration::from_secs(30))?;
         let pages_read = probe::take_page_reads(&db)?;
         let bytes_read = probe::io_counts()[0].wrapping_sub(before);
         let authorizing_read = Arc::new(AtomicBool::new(false));

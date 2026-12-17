@@ -1,7 +1,7 @@
 //! A length-prefixed frame contains a version, operation, direction,
 //! correlation number and ordered length-delimited fields. Both principals
-//! sign the handshake. Each direction authenticates the exact frame bytes
-//! and the implicit sequence number of the next frame on the TCP stream.
+//! sign the handshake. Each direction encrypts the body, authenticates the
+//! length and header, and uses its own implicit sequence number as the nonce.
 
 use std::{
     io::{Read, Write},
@@ -9,6 +9,7 @@ use std::{
     time::Duration,
 };
 
+use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 
 use super::{disconnected, invalid};
@@ -29,7 +30,7 @@ use commonfabric_core_store::{
 };
 
 pub const MAX: usize = 2 * commonfabric_core_abi::MAX_FRAME_BYTES;
-const MAGIC: &[u8; 5] = b"CRPW\x02";
+const MAGIC: &[u8; 5] = b"CRPW\x03";
 const HEADER: usize = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,7 +111,7 @@ pub struct Frame {
     pub body: Vec<u8>,
 }
 
-const TAG: usize = 32;
+const TAG: usize = 16;
 
 // RFC 2104 with fixed 32-byte keys and SHA-256's 64-byte block.
 fn hmac(key: &Key, parts: &[&[u8]]) -> Key {
@@ -142,14 +143,18 @@ fn check_tag(expected: &Key, supplied: &[u8]) -> Outcome<()> {
 
 /// One half of a connection. Only the socket writer or reader owns its counter.
 pub struct Traffic {
-    key: Key,
+    key: LessSafeKey,
     sequence: u64,
 }
 
 impl Traffic {
     fn new(secret: &Key, sender: &Key) -> Self {
+        let key = hmac(secret, &[b"cf-row-peer/traffic/v3\0", sender, &[1]]);
         Self {
-            key: hmac(secret, &[b"cf-row-peer/traffic/v2\0", sender, &[1]]),
+            key: LessSafeKey::new(
+                UnboundKey::new(&CHACHA20_POLY1305, &key)
+                    .expect("SHA-256 produces a 32-byte ChaCha20 key"),
+            ),
             sequence: 0,
         }
     }
@@ -169,15 +174,26 @@ impl Traffic {
         self.sequence.checked_add(1).ok_or(Refusal)
     }
 
-    fn tag(&mut self, bytes: &[u8]) -> Outcome<Key> {
+    fn nonce(&mut self) -> Outcome<Nonce> {
         self.sequence = self.next()?;
-        Ok(hmac(&self.key, &[&self.sequence.to_le_bytes(), bytes]))
+        let mut bytes = [0; 12];
+        bytes[4..].copy_from_slice(&self.sequence.to_be_bytes());
+        Ok(Nonce::assume_unique_for_key(bytes))
     }
 
     pub fn seal(&mut self, frame: &Frame, output: &mut Vec<u8>) -> Outcome<()> {
+        if frame.body.len() > MAX - HEADER - TAG {
+            return Err(Refusal);
+        }
+        let nonce = self.nonce()?;
         let start = output.len();
         frame.encode(output, TAG)?;
-        output.extend(self.tag(&output[start..])?);
+        let (header, body) = output[start..].split_at_mut(4 + HEADER);
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, Aad::from(header), body)
+            .map_err(invalid)?;
+        output.extend_from_slice(tag.as_ref());
         Ok(())
     }
 
@@ -192,13 +208,16 @@ impl Traffic {
         stream.read_exact(&mut prefix[1..]).map_err(disconnected)?;
         let data = read(stream, prefix, TAG, MAX)?;
         stream.set_read_timeout(None).map_err(disconnected)?;
-        self.verify(&data)
+        self.verify(data)
     }
 
-    fn verify(&mut self, data: &[u8]) -> Outcome<Frame> {
-        let (bytes, proof) = data.split_at(data.len() - TAG);
-        check_tag(&self.tag(bytes)?, proof)?;
-        let frame = Frame::decode(bytes)?;
+    fn verify(&mut self, mut data: Vec<u8>) -> Outcome<Frame> {
+        let nonce = self.nonce()?;
+        let (header, body) = data.split_at_mut_checked(4 + HEADER).ok_or(Refusal)?;
+        self.key
+            .open_in_place(nonce, Aad::from(header), body)
+            .map_err(invalid)?;
+        let frame = Frame::decode(&data[..data.len() - TAG])?;
         if matches!(frame.kind, Kind::Hello | Kind::Proof)
             || frame.id == 0
             || (!frame.reply && frame.id != self.sequence)
@@ -252,7 +271,7 @@ impl Frame {
 }
 
 fn statement(session: &Key, bytes: &[u8]) -> Vec<u8> {
-    [b"cf-row-peer/handshake/v2\0".as_slice(), session, bytes].concat()
+    [b"cf-row-peer/handshake/v3\0".as_slice(), session, bytes].concat()
 }
 
 /// Both ends prove possession over the same transcript in canonical DID order.
@@ -306,7 +325,7 @@ pub fn authenticate(
     // HKDF extract with the public transcript as salt. Bind key confirmation
     // to the sender and keep it separate from both traffic keys.
     let secret = hmac(&session, &[shared_secret]);
-    let confirm = |sender: &Key| hmac(&secret, &[b"cf-row-peer/confirm/v2\0", sender, &[1]]);
+    let confirm = |sender: &Key| hmac(&secret, &[b"cf-row-peer/confirm/v3\0", sender, &[1]]);
     let proof = exchange(Kind::Proof, pack(&[&remote, &confirm(&local)])?, &session)?;
     let [target, tag] = fields(&proof)?;
     if target != local {
@@ -512,24 +531,42 @@ mod tests {
             kind: Kind::Stage,
             reply: true,
             id: 42,
-            body: vec![10],
+            body: b"private replication payload".to_vec(),
         };
         let mut first = vec![];
         let mut second = vec![];
         tx.seal(&reply, &mut first).unwrap();
         tx.seal(&reply, &mut second).unwrap();
+        assert!(!first.windows(reply.body.len()).any(|w| w == reply.body));
+        assert_ne!(
+            first[4 + HEADER..first.len() - TAG],
+            second[4 + HEADER..second.len() - TAG]
+        );
         for i in 0..first.len() {
             let mut changed = first.clone();
             changed[i] ^= 1;
-            assert!(traffic().verify(&changed).is_err());
+            assert!(traffic().verify(changed).is_err());
         }
-        assert!(Traffic::new(&[1; 32], &[3; 32]).verify(&first).is_err());
-        assert!(Traffic::new(&[3; 32], &[2; 32]).verify(&first).is_err());
-        assert!(traffic().verify(&second).is_err());
+        assert!(
+            Traffic::new(&[1; 32], &[3; 32])
+                .verify(first.clone())
+                .is_err()
+        );
+        assert!(
+            Traffic::new(&[3; 32], &[2; 32])
+                .verify(first.clone())
+                .is_err()
+        );
+        assert!(traffic().verify(second.clone()).is_err());
         let mut rx = traffic();
-        assert_eq!(rx.verify(&first).unwrap().id, 42);
-        assert_eq!(rx.verify(&second).unwrap().id, 42);
-        assert!(rx.verify(&first).is_err());
+        assert_eq!(rx.verify(first.clone()).unwrap().id, 42);
+        assert_eq!(rx.verify(second).unwrap().body, reply.body);
+        assert!(rx.verify(first).is_err());
+        let oversized = vec![0; MAX - HEADER - TAG + 1];
+        assert!(tx.check_batch(&[oversized]).is_err());
+        tx.sequence = u64::MAX - 1;
+        assert!(tx.check_batch(&[vec![], vec![]]).is_err());
+        assert!(tx.check_batch(&[vec![]]).is_ok());
         tx.sequence = u64::MAX;
         assert!(tx.seal(&reply, &mut vec![]).is_err());
     }

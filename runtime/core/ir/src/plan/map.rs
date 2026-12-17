@@ -120,23 +120,23 @@ impl<K, V> PlanMap<K, V> {
 pub struct PlanEntry<'a, K, V>(&'a mut PlanMap<K, V>, K);
 
 impl<'a, K: Ord, V> PlanEntry<'a, K, V> {
-    /// Returns the value, inserting `value` on the first lookup.
-    pub fn or_insert(self, value: V) -> &'a mut V {
-        let Self(map, key) = self;
-        let index = map.position(&key).unwrap_or_else(|index| {
-            map.0.insert(index, (key, value));
-            index
-        });
-        &mut map.0[index].1
-    }
-}
-
-impl<'a, K: Ord, V: Default> PlanEntry<'a, K, V> {
     /// Returns the value, creating a default on the first lookup.
-    pub fn or_default(self) -> &'a mut V {
+    pub fn or_default(self) -> &'a mut V
+    where
+        V: Default,
+    {
+        self.or_insert_with(V::default)
+    }
+
+    /// Keeps the first value recorded for the key.
+    pub fn or_insert(self, value: V) -> &'a mut V {
+        self.or_insert_with(|| value)
+    }
+
+    fn or_insert_with(self, create: impl FnOnce() -> V) -> &'a mut V {
         let Self(map, key) = self;
         let index = map.position(&key).unwrap_or_else(|index| {
-            map.0.insert(index, (key, V::default()));
+            map.0.insert(index, (key, create()));
             index
         });
         &mut map.0[index].1
@@ -498,6 +498,8 @@ fn flat_tables_match_ordered_collections_for_repeated_and_sparse_keys() {
     assert_eq!(table.remove(&1), Some(7));
     assert_eq!(table.get(&1), None);
     assert_eq!(table.get(&257), None);
+    assert_eq!(*table.entry(257).or_insert(8), 8);
+    assert_eq!(*table.entry(257).or_insert(9), 8);
     assert_eq!(table.insert(u32::MAX, 3), None);
     assert_eq!(table[&u32::MAX], 3);
     let mut keys = PlanSet::from([u32::MAX, 1, 128, 1]);

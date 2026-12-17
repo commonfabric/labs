@@ -1706,7 +1706,7 @@ fn pinned_peers_reject_mismatched_secrets_before_dispatch() {
 }
 
 #[test]
-fn tampering_and_replaying_signed_frames_close_the_connection() {
+fn tampering_and_replaying_encrypted_frames_close_the_connection() {
     for (action, dispatched) in [
         (Action::Tamper, "1"),
         (Action::Truncate, "1"),

@@ -12,7 +12,7 @@ use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signa
 use serde::Deserialize;
 use std::net::{SocketAddr, TcpStream};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]

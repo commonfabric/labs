@@ -212,8 +212,13 @@ temporary directory. Production admission always uses the workspace verifier.
 renderer. The TypeScript CRAB v1 envelope in
 [`src/protocol/codec.ts`](src/protocol/codec.ts) defines the browser-host wire
 contract. The [browser adapter](../core/abi/browser-codec.ts) translates between
-the host and the four Wasm exports. The host integration test builds release
+the host and the four session exports. The host integration test builds release
 Wasm and replays messages from the Rust server encoder.
+
+The trusted iframe host takes a local core from `bindWasmCore` at mount time.
+Load the Wasm module before mounting. A message handler checks the guest's
+accumulated label synchronously through `guest_can_write` before forwarding an
+event. The worker bridge is asynchronous and cannot supply that check.
 
 The worker bridge offers `deliverAndTick` for an isolated live frame. When the
 host is idle, it gives queued messages one event loop turn to join the batch. If
@@ -245,7 +250,7 @@ default byte budget of two maximum-size CRAB frames. Set
 and reports the error through `onError`. When using `openWorkerCore()`, pass its
 `close` callback as `releaseCore`. The host terminates an owned worker
 immediately if a core call is outstanding. When the core is idle, it gives the
-session unsubscribe up to `shutdownTimeoutMs` (100 ms by default) before
+session unsubscribe up to `shutdownTimeoutMs` (5 seconds by default) before
 terminating the worker. For a caller-owned core with a call still running, the
 host closes the transport and disposes the renderer immediately, then calls
 session unsubscribe when that call settles.

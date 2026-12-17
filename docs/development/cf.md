@@ -472,7 +472,9 @@ the profile. Verify that the person can open the profile, then discard
 the profile key. The command does not delete your key file.
 
 Use `--expires` for devices and agents. The server checks its lifetime
-limits on each finite link. `--no-expiry` excludes `--expires`, `--acts-for`
+limits on each finite link. To accommodate clock skew, the command sets
+`notBefore` one minute before issuance, rounded down to a whole second.
+This margin counts toward the lifetime limit. Expiry must follow issuance. `--no-expiry` excludes `--expires`, `--acts-for`
 and `--grant-scope`.
 
 `delegation list HOME` reads recorded links. `delegation revoke HOME ID_OR_DID`

@@ -104,8 +104,10 @@ export interface RowClientHostOptions {
   readonly onError?: (error: unknown) => void;
   /** Maximum bytes retained by queued deliveries. Defaults to two full frames. */
   readonly maxQueuedDeliveryBytes?: number;
-  /** Milliseconds to wait for an idle core's session unsubscribe. Defaults to 100. */
+
+  /** Idle core unsubscribe timeout in milliseconds. Defaults to 5,000. */
   readonly shutdownTimeoutMs?: number;
+
   /** Terminates an owned worker and aborts any outstanding worker calls. */
   readonly releaseCore?: () => void;
 }
@@ -243,7 +245,7 @@ export class RowClientHost {
     this.#options = options;
     this.#maxQueuedDeliveryBytes = options.maxQueuedDeliveryBytes ??
       MAX_FRAME_BYTES * 2;
-    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 100;
+    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5000;
     if (
       !Number.isSafeInteger(this.#maxQueuedDeliveryBytes) ||
       this.#maxQueuedDeliveryBytes <= 0 ||

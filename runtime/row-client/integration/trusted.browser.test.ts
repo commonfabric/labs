@@ -6,16 +6,28 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { SigningKey } from "../src/identity/mod.ts";
 import {
+  type GuestEvent,
   type Review,
   ReviewBook,
   type SignedGesture,
 } from "../src/trusted/mod.ts";
 import { fromFileUrl, join } from "@std/path";
 import { buildFixture } from "../scripts/native-fixture.ts";
-import { chrome, root, run, serve, unitOnly, withServer } from "./browser.ts";
+import {
+  browserWasm,
+  chrome,
+  root,
+  run,
+  serve,
+  unitOnly,
+  withServer,
+} from "./browser.ts";
 
 /** Loads a shell on loopback and records any guest network request. */
-async function open(runPage: (page: Page, origin: string) => Promise<void>) {
+async function open(
+  runPage: (page: Page, origin: string) => Promise<void>,
+  wasm?: Uint8Array<ArrayBuffer>,
+) {
   const bundle = await run(Deno.execPath(), [
     "bundle",
     "--platform",
@@ -26,6 +38,11 @@ async function open(runPage: (page: Page, origin: string) => Promise<void>) {
   await serve((request) => {
     const path = new URL(request.url).pathname;
     requests.push(path);
+    if (path === "/guest.wasm" && wasm) {
+      return new Response(wasm, {
+        headers: { "content-type": "application/wasm" },
+      });
+    }
     if (path === "/review.js") {
       return new Response(bundle, {
         headers: { "content-type": "text/javascript" },
@@ -41,7 +58,9 @@ async function open(runPage: (page: Page, origin: string) => Promise<void>) {
       await page.locator("body[data-ready]").waitFor({ state: "attached" });
       await runPage(page, origin);
     }));
-  expect(requests).toEqual(["/", "/review.js"]);
+  expect(requests).toEqual(
+    wasm ? ["/", "/review.js", "/guest.wasm"] : ["/", "/review.js"],
+  );
 }
 
 describe("shell boundaries", { ignore: unitOnly }, () => {
@@ -216,7 +235,60 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
       await page.locator('cf-drop-zone[data-dropped="item-7"]').waitFor();
     }));
 
-  it("T-CLIENT-16 blocks guest fetch, preserves taint and caps the whole frame", () =>
+  it("refuses invalid guest labels without changing the next event", async () =>
+    open(async (page) => {
+      const result = await page.evaluate(async () => {
+        const received: GuestEvent[] = [];
+        const refusals: string[] = [];
+        const done = Promise.withResolvers<void>();
+        const event = {
+          send(event: GuestEvent) {
+            received.push(event);
+          },
+        };
+        const first = "a".repeat(20_000);
+        const second = "b".repeat(13_000);
+        const guest = await document.reviewApi.openGuest(
+          `<script>
+            const values = [];
+            onmessage = ({data}) => {
+              values.push(data);
+              if (data !== "go") return;
+              for (const verb of ["oversized", "malformed", "valid", "done"]) {
+                parent.postMessage({verb, value: values}, "*");
+              }
+            };
+          </script>`,
+          new Map([
+            ["oversized", { requires: [first, second], event }],
+            ["malformed", { requires: ["\uD800"], event }],
+            ["valid", { requires: [first], event }],
+          ]),
+          (reason) => {
+            if (reason === "channel") done.resolve();
+            else refusals.push(reason);
+          },
+        );
+        try {
+          guest.deliver("first", [first]);
+          guest.deliver("overflow", ["team", second]);
+          guest.deliver("malformed", [["alice", "\uDC00"]]);
+          guest.deliver("go", [first]);
+          await done.promise;
+          return { received, refusals };
+        } finally {
+          guest.dispose();
+        }
+      });
+      expect(result.refusals).toEqual(["label", "label", "label", "label"]);
+      expect(result.received).toEqual([{
+        integrity: "guest",
+        value: ["first", "go"],
+        label: ["a".repeat(20_000)],
+      }]);
+    }, await browserWasm()));
+
+  it("T-CLIENT-16 blocks guest fetch, preserves taint and caps the whole frame", async () =>
     open(async (page, origin) => {
       const source = `<script>
       onmessage = async e => {
@@ -239,7 +311,7 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
         ),
       ).toBe(true);
       expect(refusals).toEqual(["label", ...Array(8).fill("rate")]);
-    }));
+    }, await browserWasm()));
 
   it("T-CLIENT-12 checks real shell signatures and commits the nonce with the handler", async () => {
     const cwd = new URL("runtime/core/", root);

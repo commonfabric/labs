@@ -476,6 +476,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "percent-encoding",
+ "ring",
  "rmp-serde",
  "rusqlite",
  "serde",
@@ -483,9 +484,11 @@ dependencies = [
  "sha2",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tokio-util",
  "tower-http",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

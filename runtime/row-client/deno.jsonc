@@ -14,7 +14,8 @@
   },
   "tasks": {
     "test": "deno run --config=../../deno.jsonc --allow-read --allow-run=\"$(deno eval \"console.log(Deno.execPath())\")\" ../../tasks/run-member-tests.ts deno-test",
-    "deno-test": "deno test --config=../../deno.jsonc --shuffle=$(deno task -q test-seed) --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST --allow-read --allow-run=cargo --no-check",
+    "deno-test": "deno test --config=../../deno.jsonc --shuffle=$(deno task -q test-seed) --allow-env=CF_TEST_RECORDS_DIR,CF_TEST_ROOT,CF_TEST_SKIP_LIST --allow-read --no-check",
+    "protocol-parity": "deno test --no-check -A --frozen test/protocol.test.ts test/host.test.ts src/trusted/guest.test.ts --shuffle=$(deno task -q test-seed)",
     "test-seed": "deno task --config=../../deno.jsonc -q test-seed"
   }
 }

@@ -663,7 +663,9 @@ async fn model_rejects_invalid_json_malformed_events_and_reflected_tokens_withou
 #[test]
 fn invalid_bindings_fail_before_connecting() {
     for url in [
-        "https://example.org/",
+        "ftp://example.org/",
+        "https://user@example.org/",
+        "https://example.org/?key=private",
         "http://user@example.org/",
         "http://example.org/?key=private",
     ] {

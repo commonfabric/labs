@@ -97,6 +97,13 @@ mod browser {
         })
     }
 
+    /// Checks an opaque guest's output against its destination.
+    #[allow(unsafe_code)]
+    #[unsafe(no_mangle)]
+    pub extern "C" fn guest_can_write(address: u32, len: u32) -> u64 {
+        exchange(address, len, Core::guest_can_write)
+    }
+
     /// Stages an authoritative browser delivery.
     #[allow(unsafe_code)]
     #[unsafe(no_mangle)]

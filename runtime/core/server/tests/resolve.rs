@@ -969,13 +969,10 @@ fn direct_describe_and_resolve_check_every_row_and_field_component() {
     }
 }
 
-#[test]
-fn direct_reads_apply_the_verified_read_ceiling_even_to_an_owner() {
+fn bounded_owner() -> commonfabric_core_server::lifecycle::chain::Verified {
     use commonfabric_core_identity::{Delegation, Kind as DelegationKind, Scope as SessionScope};
     use commonfabric_core_server::lifecycle::SessionConfig;
-    use commonfabric_core_server::{lifecycle::chain::verify_open, resolve::SessionIds};
-    let dir = tempfile::tempdir().unwrap();
-    let (mut store, _) = setup(&dir.path().join("scope"));
+    use commonfabric_core_server::lifecycle::chain::verify_open;
     let signer = key(2);
     let link = Delegation::issue(
         &key(1),
@@ -1001,7 +998,48 @@ fn direct_reads_apply_the_verified_read_ceiling_even_to_an_owner() {
         client: None,
     };
     let config = SessionConfig::default();
-    let verified = verify_open(&key(99), &open, b"scope", config.delegations.as_ref(), 1).unwrap();
+    verify_open(&key(99), &open, b"scope", config.delegations.as_ref(), 1).unwrap()
+}
+
+#[test]
+fn instance_read_ceiling_applies_to_the_instance_and_its_public_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, root) = setup(&dir.path().join("scope"));
+    let verified = bounded_owner();
+    let actor = verified.access_principal();
+    store
+        .set_member(Subject::Principal(actor), Some(Role::Owner))
+        .unwrap();
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(did(&actor.0))]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    store.write(|w| w.label_instance(root.id, class)).unwrap();
+    let authority = Authority::new("host", None).unwrap();
+    let roles = SpaceRoles::default();
+    let admitted = resolver(&authority, &roles, actor);
+    let bounded = Resolver {
+        verified: Some(&verified),
+        ..admitted
+    };
+    for id in [*root.id.as_bytes(), ROW] {
+        let text = address(Some(Entity::Row(id)), &[]);
+        found(admitted.resolve(&store, &text));
+        assert_eq!(bounded.resolve(&store, &text), Resolved::NotFound);
+    }
+}
+
+#[test]
+fn direct_reads_apply_the_verified_read_ceiling_even_to_an_owner() {
+    use commonfabric_core_server::resolve::SessionIds;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, _) = setup(&dir.path().join("scope"));
+    let verified = bounded_owner();
     let actor = verified.access_principal();
     store
         .set_member(Subject::Principal(actor), Some(Role::Owner))

@@ -15,8 +15,9 @@ use commonfabric_core_ir::{
     identity::{Cause, Id, Partition, SpaceIdentity, mint},
     plan::*,
 };
-use commonfabric_core_kernel::{Atom, Clearance, make_principal};
+use commonfabric_core_kernel::{Atom, Clearance, Label, make_principal};
 use commonfabric_core_store::{
+    LabelClassId,
     binding::{Row, Store},
     events::PrincipalId,
     instances::{Instance, mint_instance},
@@ -230,18 +231,29 @@ impl Resolver<'_> {
         })?)
     }
 
+    fn admits_instance(&self, store: &Store, class: LabelClassId) -> HostResult<bool> {
+        let labels = LabelStore::open(store)?;
+        let Some(label) = labels.label(class) else {
+            return Ok(false);
+        };
+        let shape = labels.dictionary().resolve(label)?;
+        Ok(shape.exchange_units().is_empty()
+            && self.clearance(&labels).allows(shape)
+            && self.verified.is_none_or(|authority| {
+                authority.admits_label(&Label {
+                    confidentiality: shape.confidentiality().to_vec(),
+                    integrity: shape.integrity().to_vec(),
+                })
+            }))
+    }
+
     pub(crate) fn active_owner(&self, store: &Store, owner: Identifier) -> HostResult<bool> {
         // RULING-PENDING(IDENT-26) Direct row addresses inherit the
         // containing instance's existence check.
-        if let Some(class) = store.read(|s| s.instance_label(Id::from_bytes(owner)))? {
-            let labels = LabelStore::open(store)?;
-            let Some(label) = labels.label(class) else {
-                return Ok(false);
-            };
-            let shape = labels.dictionary().resolve(label)?;
-            if !shape.exchange_units().is_empty() || !self.clearance(&labels).allows(shape) {
-                return Ok(false);
-            }
+        if let Some(class) = store.read(|s| s.instance_label(Id::from_bytes(owner)))?
+            && !self.admits_instance(store, class)?
+        {
+            return Ok(false);
         }
         Ok(!store.admin_changes(0)?.iter().any(|(_,_,c)|matches!(c,commonfabric_core_store::space::AdminChange::Remove(id) if *id==owner)))
     }
@@ -286,17 +298,10 @@ impl Resolver<'_> {
         }
         let mut reader = store.reader()?;
         if let Some(instance) = reader.read(|s| s.instance(id))? {
-            if let Some(class) = reader.read(|s| s.instance_label(id))? {
-                let labels = LabelStore::open(store)?;
-                let Some(label) = labels.label(class) else {
-                    return Ok(None);
-                };
-                if !self
-                    .clearance(&labels)
-                    .allows(labels.dictionary().resolve(label)?)
-                {
-                    return Ok(None);
-                }
+            if let Some(class) = reader.read(|s| s.instance_label(id))?
+                && !self.admits_instance(store, class)?
+            {
+                return Ok(None);
             }
             return Ok(Some(Target::Instance(instance)));
         }

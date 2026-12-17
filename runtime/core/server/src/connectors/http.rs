@@ -1,5 +1,5 @@
 //! One HTTP/1.1 exchange per reservation. The host fixes the origin and
-//! supplies credentials. Use a trusted network or a local TLS terminator.
+//! supplies credentials. HTTPS verifies the configured host against WebPKI roots.
 //! Fetch payloads are compact JSON metadata, LF, then the raw body bytes.
 
 use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
@@ -12,10 +12,15 @@ use axum::http::{
 use commonfabric_core_exec::outbox::{Failure, SinkId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::TcpStream,
     sync::mpsc::{self, Sender},
     time::{Instant, sleep_until},
+};
+
+use tokio_rustls::{
+    TlsConnector,
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
 };
 
 use super::{Connector, Delivery, Frame, Reply};
@@ -237,6 +242,7 @@ pub(super) struct Endpoint {
     pub config: HttpConfig,
     host: String,
     port: u16,
+    tls: Option<(ServerName<'static>, TlsConnector)>,
     secrets: Vec<Vec<u8>>,
 }
 
@@ -260,8 +266,12 @@ impl Endpoint {
         let uri = &config.url;
         let authority = uri.authority().ok_or(Failure::Destination)?;
         let key = &config.idempotency_header;
-        if uri.scheme_str() != Some("http")
-            || uri.query().is_some()
+        let default_port = match uri.scheme_str() {
+            Some("http") => 80,
+            Some("https") => 443,
+            _ => return Err(Failure::Destination),
+        };
+        if uri.query().is_some()
             || authority.as_str().contains('@')
             || !safe_target(uri.path())
             || config.timeout.is_zero()
@@ -278,12 +288,19 @@ impl Endpoint {
         }
         let host = authority.host().trim_matches(['[', ']']).to_owned();
         let port = match authority.as_str().strip_prefix(authority.host()) {
-            Some("") => 80,
+            Some("") => default_port,
             _ => authority.port_u16().ok_or(Failure::Destination)?,
         };
         if host.is_empty() || port == 0 {
             return Err(Failure::Destination);
         }
+        let tls = if uri.scheme_str() == Some("https") {
+            let name = ServerName::try_from(host.clone()).map_err(|_| Failure::Destination)?;
+            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Some((name, connector(roots)))
+        } else {
+            None
+        };
         let mut secrets = Vec::new();
         for (name, value) in &config.headers {
             let raw = value.to_str().map_err(|_| Failure::Destination)?.trim();
@@ -302,6 +319,7 @@ impl Endpoint {
             config,
             host,
             port,
+            tls,
             secrets,
         }))
     }
@@ -366,7 +384,12 @@ impl Endpoint {
         key: String,
         tx: Sender<Frame>,
     ) -> Result<Response, ExchangeFailure> {
-        let mut socket = BufReader::new(TcpStream::connect((self.host.as_str(), self.port)).await?);
+        let tcp = TcpStream::connect((self.host.as_str(), self.port)).await?;
+        let stream: Box<dyn Io> = match &self.tls {
+            Some((name, tls)) => Box::new(tls.connect(name.clone(), tcp).await?),
+            None => Box::new(tcp),
+        };
+        let mut socket = BufReader::new(stream);
         let config = &self.config;
         let mut head = format!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nContent-Length: {}\r\n{}: {}\r\n",
@@ -387,6 +410,7 @@ impl Endpoint {
         head.extend_from_slice(b"\r\n");
         socket.write_all(&head).await?;
         socket.write_all(request.body()).await?;
+        socket.flush().await?;
         let mut budget = 64 * 1024;
         let (status, headers) = loop {
             let line = line(&mut socket, &mut budget).await?;
@@ -442,7 +466,26 @@ impl Endpoint {
     }
 }
 
-type Socket = BufReader<TcpStream>;
+#[expect(
+    deprecated,
+    reason = "the workspace uses ring for TLS, without post-quantum key exchange"
+)]
+fn provider() -> Arc<tokio_rustls::rustls::crypto::CryptoProvider> {
+    Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())
+}
+
+fn connector(roots: RootCertStore) -> TlsConnector {
+    let config = ClientConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("ring supports the default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    TlsConnector::from(Arc::new(config))
+}
+
+trait Io: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> Io for T {}
+type Socket = BufReader<Box<dyn Io>>;
 
 /// Metadata has its own bound even when the body is empty.
 async fn line(socket: &mut Socket, budget: &mut usize) -> Result<String, ExchangeFailure> {
@@ -606,5 +649,101 @@ impl Response {
                 .map_err(|_| ExchangeFailure::Transport)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_rustls::{
+        TlsAcceptor,
+        rustls::{
+            ServerConfig,
+            pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+        },
+    };
+
+    fn endpoint(url: &str) -> Arc<Endpoint> {
+        Endpoint::new(HttpConfig {
+            sink_id: [0; 32],
+            url: url.parse().unwrap(),
+            headers: HeaderMap::new(),
+            idempotency_header: HeaderName::from_static("x-request-key"),
+            timeout: Duration::from_secs(30),
+            max_response_bytes: 4096,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn https_selects_tls_even_on_an_explicit_http_port() {
+        assert_eq!(endpoint("https://example.org/").port, 443);
+        let explicit = endpoint("https://example.org:80/");
+        assert_eq!(explicit.port, 80);
+        assert!(explicit.tls.is_some());
+        let plain = endpoint("http://example.org/");
+        assert_eq!(plain.port, 80);
+        assert!(plain.tls.is_none());
+    }
+
+    #[tokio::test]
+    async fn https_requires_a_trusted_server_before_sending_the_request() {
+        let cert = CertificateDer::from_pem_slice(include_bytes!(
+            "../../../../memory/test/fixtures/routed-tls/localhost.crt"
+        ))
+        .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(include_bytes!(
+            "../../../../memory/test/fixtures/routed-tls/localhost.key"
+        ))
+        .unwrap();
+        let server = ServerConfig::builder_with_provider(provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = endpoint(&format!("https://{}/", listener.local_addr().unwrap()));
+        let peer = tokio::spawn(async move {
+            assert!(
+                acceptor
+                    .accept(listener.accept().await.unwrap().0)
+                    .await
+                    .is_err()
+            );
+            let tls = acceptor
+                .accept(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let mut socket = BufReader::new(tls);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line, "GET / HTTP/1.1\r\n");
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await
+                .unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let request = || Request::get("/").body(vec![]).unwrap();
+        let (tx, _rx) = mpsc::channel(1);
+        assert!(matches!(
+            client.exchange(request(), String::new(), tx.clone()).await,
+            Err(ExchangeFailure::Transport)
+        ));
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        Arc::get_mut(&mut client).unwrap().tls.as_mut().unwrap().1 = connector(roots);
+        let Ok(mut response) = client.exchange(request(), String::new(), tx).await else {
+            panic!("trusted TLS exchange failed");
+        };
+        assert_eq!(response.status, StatusCode::OK);
+        assert_eq!(
+            response.read().await.ok().flatten().as_deref(),
+            Some(b"ok".as_slice())
+        );
+        peer.await.unwrap();
     }
 }

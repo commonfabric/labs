@@ -5,7 +5,7 @@ import { localSessions } from "../demo/session.ts";
 
 export type { Page, WebSocketRoute } from "playwright-core";
 
-/** The member's unit-test command grants only Cargo execution. The full
+/** The member's unit tests run without subprocesses. The full
  * integration command uses deno test -A and must have a working browser. */
 export const unitOnly =
   Deno.permissions.querySync({ name: "run", command: "deno" }).state !==
@@ -96,6 +96,21 @@ export async function bindFixture(
       sessionStorage.setItem("row-fixture", value);
     }
   }, { origin: new URL(url).origin, value: credentials });
+}
+
+/** Builds the startup module with the same exports as the browser shell. */
+export async function browserWasm() {
+  const path = await Deno.makeTempFile({ suffix: ".wasm" });
+  try {
+    await run(
+      "bash",
+      ["wasm/build-browser.sh", path],
+      new URL("runtime/core/", root),
+    );
+    return await Deno.readFile(path);
+  } finally {
+    await Deno.remove(path);
+  }
 }
 
 /** Runs one command, forwarding failures to the test. */
