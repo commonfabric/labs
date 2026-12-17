@@ -462,86 +462,70 @@ impl Browser {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn release(
-        &mut self,
+    pub(super) fn compute(
+        &self,
         live: &Live,
         peer: &Peer,
-        demand: &Demand,
-        sub: u32,
-        tables: &mut Dictionaries,
-        recipient: &mut Recipient,
         installed: &InstancePlan,
+        verified: &VerifiedPlan,
+        assets: Option<&crate::http::PlanAssets>,
+        request: &BrowserSubscription,
         mut projection: Projection,
         dependencies: &mut BTreeSet<[u8; 32]>,
+        failure: &mut Option<(ReadFailure, bool)>,
         delta: bool,
-    ) -> Option<Vec<u8>> {
+    ) -> Option<read::Rendered> {
         let plan = installed.plan.as_ref();
         let mut windows = windows::Windows::default();
-        let assets = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
-            Some(
-                live.application
-                    .assets(live.core.store(), installed.hash)
-                    .ok()?,
-            )
-        } else {
-            None
-        };
-        let verified = if let Some(assets) = &assets {
-            assets.root(installed.hash)?.installed.verified()
-        } else {
-            commonfabric_core_verify::verify_plan(plan).ok()?
-        };
+        let saved = apply_controls(
+            &self.controls,
+            plan,
+            &projection.policy,
+            &mut projection.world,
+            &mut projection.labels,
+        )?;
+        let mut request = request.clone();
+        let prepared = projection.prepare_search(
+            live,
+            peer,
+            &mut request,
+            installed,
+            verified,
+            false,
+            failure,
+        )?;
+        let request = &request;
         let policy = &projection.policy;
         let session = &projection.session;
         let positions = projection.positions;
-        let window = commonfabric_core_exec::subs::ViewWindow {
-            after: if demand.window.cursor.is_empty() {
-                None
-            } else {
-                Some(Id::from_bytes(
-                    demand.window.cursor.as_slice().try_into().ok()?,
-                ))
-            },
-            count: Some(demand.window.count),
-        };
-        if demand.window.count > 65536 {
-            return None;
-        }
-        let request = BrowserSubscription {
-            id: sub,
-            space: live.core.space_id().to_vec(),
-            instance: policy.instance.to_vec(),
-            plan: installed.hash,
-            view: ViewId(demand.view),
-            params: commonfabric_core_abi::view_parameters(&demand.parameters)?,
-            window: window.clone(),
-        };
         let labels = &mut projection.labels;
         let world = &mut projection.world;
-        let saved = apply_controls(&self.controls, plan, policy, world, labels)?;
         let (caller, display) = policy.session(session, 0, labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let mut eval = Evaluator::new(
-            &verified,
+            verified,
             world,
             &caller,
             &live.application.identity,
             &bindings,
             &authority,
         );
-        let project = project_windows(installed, assets.as_deref())?;
+        eval.prepared_search = prepared.as_ref();
+        let project = project_windows(installed, assets)?;
         let members = collection(live, installed, labels)?;
         if let Some(members) = &members {
             eval.query_bindings = Some(members);
         }
         let mut image = projection
             .mounted
-            .image(live, &request, &eval, &display, labels, project)?;
+            .image(live, request, &eval, &display, labels, project)?
+            .inspect_err(|error| *failure = Some((*error, false)))
+            .ok()?;
         windows.origins = projection.origins;
         if project {
             let collected =
-                windows.collect(live, peer, &eval, &request, &display, &image, labels, 0, 0);
+                windows.collect(live, peer, &eval, request, &display, &image, labels, 0, 0);
             dependencies.append(&mut windows.dependencies);
             if delta && !dependencies.is_disjoint(&live.application.busy_sources.borrow()) {
                 return None;
@@ -553,7 +537,9 @@ impl Browser {
         } else {
             views::check
         };
-        check(eval, &request, display, &image, labels).ok()?;
+        check(eval, request, display, &image, labels)
+            .inspect_err(|&cause| *failure = Some((ReadFailure { cause, bound: None }, false)))
+            .ok()?;
         live.release_links(peer, plan, &mut image, dependencies);
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
@@ -599,7 +585,7 @@ impl Browser {
                 .retain(|_, field| plan.relations[&field.relation].scope == Scope::PerSession);
             vec![]
         };
-        let policy = &policy;
+
         let mut used = policy.bindings.values().copied().collect::<BTreeSet<_>>();
         for r in &rows {
             used.insert(r.row.labels.existence);
@@ -613,19 +599,52 @@ impl Browser {
             .into_iter()
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
-        let release = Release {
-            plan: &verified,
-            session,
+        Some(read::Rendered {
             policy,
-        };
+            classes,
+            positions,
+            image,
+            rows,
+            plans: windows.plans,
+            providers: windows.providers,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn release(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        tables: &mut Dictionaries,
+        recipient: &mut Recipient,
+        installed: &InstancePlan,
+        assets: Option<&crate::http::PlanAssets>,
+        release: Release<'_>,
+        request: BrowserSubscription,
+        rendered: &read::Rendered,
+        delta: bool,
+    ) -> Option<Vec<u8>> {
+        let plan = installed.plan.as_ref();
+        let session = release.session;
+        let policy = &rendered.policy;
+        let positions = rendered.positions;
+        let window = request.window.clone();
+        let sub = request.id;
+        let rows = rendered.rows.clone();
+        let classes = &rendered.classes;
+        let image = &rendered.image;
         let current = rows
             .iter()
             .map(|r| (r.row.id, r.relation))
             .collect::<BTreeMap<_, _>>();
         let mut extra = vec![];
-        for (hash, bytes) in windows.plans {
+        for (hash, bytes) in &rendered.plans {
             if !self.held.contains(&hash.0) {
-                extra.push(client::PlanBytes { hash, bytes });
+                extra.push(client::PlanBytes {
+                    hash: *hash,
+                    bytes: bytes.clone(),
+                });
             }
         }
         let delivered = extra.iter().map(|e| e.hash.0).collect::<Vec<_>>();
@@ -659,10 +678,10 @@ impl Browser {
                     edits,
                 }],
             };
-            let changes = views::diff(recipient.views(sub)?, &image);
+            let changes = views::diff(recipient.views(sub)?, image);
             let checked = CheckedFrame::check_views(
                 &frame,
-                &classes,
+                classes,
                 recipient,
                 &[(sub, release)].into(),
                 [(sub, changes)].into(),
@@ -699,8 +718,7 @@ impl Browser {
                         if let SubPlanTarget::Plan { hash } = link.target {
                             pending.push((
                                 hash,
-                                assets
-                                    .as_ref()?
+                                assets?
                                     .entries
                                     .get(&hash)?
                                     .installed
@@ -730,15 +748,17 @@ impl Browser {
             // First paint is an optional cache of the client's render. The
             // checked baseline is still required if composition needs a mount
             // that has not yet been delivered on this connection.
-            let checked =
-                if self.include_changes && installed.branch.is_none() && self.held.is_empty() {
-                    release
-                        .first_views(&first, &[], &classes, true, image.clone())
-                        .or_else(|_| release.first_views(&first, &[], &classes, false, image))
-                } else {
-                    release.first_views(&first, &[], &classes, false, image)
-                }
-                .ok()?;
+            let checked = if self.include_changes
+                && installed.branch.is_none()
+                && self.held.is_empty()
+            {
+                release
+                    .first_views(&first, &[], classes, true, image.clone())
+                    .or_else(|_| release.first_views(&first, &[], classes, false, image.clone()))
+            } else {
+                release.first_views(&first, &[], classes, false, image.clone())
+            }
+            .ok()?;
             let ServerMessage::First(first) = ServerMessage::decode(
                 &commonfabric_core_abi::encode_first_for(&checked, &|label| {
                     peer.verified.redact(label.clone())
@@ -767,8 +787,8 @@ impl Browser {
         }
         self.held.extend(delivered);
         self.providers
-            .retain(|key, _| windows.providers.contains_key(key));
-        for (key, hash) in windows.providers {
+            .retain(|key, _| rendered.providers.contains_key(key));
+        for (&key, &hash) in &rendered.providers {
             let mut mounts = live.application.mounts.borrow_mut();
             let state = mounts.get(peer, 0, key, hash).unwrap_or_default();
             mounts
@@ -797,12 +817,12 @@ impl MountedSearch {
         display: &commonfabric_core_kernel::Clearance,
         labels: &mut LabelDictionary,
         directory: bool,
-    ) -> Option<views::Image> {
+    ) -> Option<Result<views::Image, ReadFailure>> {
         let mut render = |evaluator: &Evaluator| {
-            view_image(eval.plan(), request, evaluator, display, labels, directory).ok()
+            view_image(eval.plan(), request, evaluator, display, labels, directory)
         };
         if self.sites.is_empty() {
-            return render(eval);
+            return Some(render(eval));
         }
         live.reader
             .borrow_mut()
@@ -815,7 +835,7 @@ impl MountedSearch {
                 };
                 Ok(render(&eval.with_postings(&postings)))
             })
-            .ok()?
+            .ok()
     }
 }
 

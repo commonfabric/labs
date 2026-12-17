@@ -1720,9 +1720,20 @@ impl Live {
         branch: Option<u64>,
         publication: Publication,
     ) -> HostResult<()> {
+        // Keep the author's outcome atomic with its own deltas. A writer
+        // without subscriptions can receive the receipt immediately.
+        if let Some((caller, _)) = &reply
+            && (!changed || !self.subscribers.contains_key(&caller.id))
+        {
+            let (caller, event) = reply.take().unwrap();
+            let mut batch = frame();
+            batch.outcomes.push(event);
+            self.send_batch(caller, batch, &[])?;
+        }
         if changed {
             let mut subscribers = std::mem::take(&mut self.subscribers);
-            subscribers.retain(|&id, subscriber| {
+            let mut fanout = super::application::Fanout::default();
+            let mut publish = |subscriber: &mut Subscriber, outcome: Option<EventOutcome>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
                 };
@@ -1787,7 +1798,14 @@ impl Live {
                         if demand.application.as_ref().is_some_and(|r|r.dependencies.contains(&source)));
                     let tables = &mut batch.dictionaries;
                     let before = (tables.plans.len(),tables.identifiers.len(),tables.labels.len());
-                    if let Some(delta) = demand.release(self, &peer, sub, tables, true) {
+                    let released = if let Some(mut read) = demand.application.take() {
+                        let result = read.release_with(self,&peer,demand,sub,tables,true,Some(&mut fanout));
+                        demand.application = Some(read);
+                        result
+                    } else {
+                        demand.release(self,&peer,sub,tables,true)
+                    };
+                    if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
                         if source_update && demand.application.as_ref().is_some_and(|r|r.unchanged) {
                             tables.plans.truncate(before.0);
@@ -1809,47 +1827,48 @@ impl Live {
                         false
                     }
                 });
-                if reply.as_ref().is_some_and(|(caller, _)| id == caller.id) {
-                    batch.outcomes.extend(reply.take().map(|(_, event)| event));
-                }
+                batch.outcomes.extend(outcome);
                 if batch.outcomes.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
                     return !subscriber.demands.is_empty();
                 }
-                let reply = batch.encode_batch(self.generation, &ended);
                 // Queue the end before another space can reuse the same ID.
                 let mut subs = peer.subs.lock().expect("session subscriptions");
-                for (sub, _) in ended {
-                    subs.remove(&sub);
+                for (sub, _) in &ended {
+                    subs.remove(sub);
                 }
-                match reply {
-                    Ok(bytes) => {
-                        if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
-                            peer.ids
-                                .lock()
-                                .unwrap()
-                                .delivery(self.core.space_id(), &ServerMessage::Frame(frame));
-                        }
-                        peer.send(bytes)
-                    }
-                    Err(_) => peer.closed.cancel(),
+                if self.send_batch(&peer, batch, &ended).is_err() {
+                    peer.closed.cancel();
                 }
                 !subscriber.demands.is_empty()
+            };
+            let author = reply.and_then(|(peer, event)| {
+                let mut subscriber = subscribers.remove(&peer.id)?;
+                publish(&mut subscriber, Some(event)).then_some((peer.id, subscriber))
             });
+            subscribers.retain(|_, subscriber| publish(subscriber, None));
+            subscribers.extend(author);
             self.subscribers = subscribers;
         }
-        if let Some((caller, event)) = reply {
-            let mut batch = frame();
-            batch.outcomes.push(event);
-            let bytes = batch.encode_batch(self.generation, &[])?;
-            if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
-                caller
-                    .ids
-                    .lock()
-                    .unwrap()
-                    .delivery(self.core.space_id(), &ServerMessage::Frame(frame));
-            }
-            caller.send(bytes);
-        }
+        Ok(())
+    }
+
+    /// Registers exactly the frame being queued. Only a subscription end
+    /// needs the consuming batch encoder for its additional extension.
+    fn send_batch(&self, peer: &Peer, batch: FrameMessage, ended: &[(u32, u32)]) -> HostResult<()> {
+        let message = ServerMessage::Frame(batch);
+        let bytes = if ended.is_empty() {
+            with_generation(message.encode()?, self.generation)?
+        } else {
+            let ServerMessage::Frame(batch) = &message else {
+                unreachable!()
+            };
+            batch.clone().encode_batch(self.generation, ended)?
+        };
+        peer.ids
+            .lock()
+            .unwrap()
+            .delivery(self.core.space_id(), &message);
+        peer.send(bytes);
         Ok(())
     }
 }

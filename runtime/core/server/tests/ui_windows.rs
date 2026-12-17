@@ -1,0 +1,250 @@
+//! Browser subscriptions and writer fan-out over a sorted template list.
+
+#![cfg(not(target_arch = "wasm32"))]
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/installed.rs"]
+mod installed;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
+use commonfabric_core_ir::plan::*;
+use commonfabric_core_kernel::{Atom, Label};
+use commonfabric_core_server::{auth::hex, http::PlanAssets};
+use commonfabric_core_store::labels::LabelStore;
+use commonfabric_core_store::{
+    binding::{Row, Store},
+    schema::{RelationKey, Value},
+};
+use std::{fs, process::Command};
+
+const SOURCE: &str = r#"
+import {handler, pattern, UI, type Default, type PatternState, type PerSpace} from "@commonfabric/pattern-language";
+interface Item { rank:number; score:number }
+interface State { items:PerSpace<Default<Item[], []>> }
+const add=handler<void,State>((_,s)=>{s.items.push({rank:20000,score:1});});
+export const Inbox=pattern((s:PatternState<State>)=>({
+  page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,20),
+  [UI]:<div><a href="https://example.com">Inbox</a><button onClick={add(s)}>Add</button>
+    {s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,20).map(item=><span>{item.rank} {item.score}</span>)}
+  </div>
+}));
+"#;
+
+#[test]
+fn a_browser_decodes_only_the_sorted_window() {
+    let data = tempfile::tempdir().unwrap();
+    let log = data.path().join("work.jsonl");
+    if std::env::var_os("CF_WINDOW_CHILD").is_some() {
+        run();
+        return;
+    }
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .env("CF_WINDOW_CHILD", "1")
+            .env("CF_WORK_LOG", &log)
+            .args([
+                "--exact",
+                "a_browser_decodes_only_the_sorted_window",
+                "--nocapture"
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let work = fs::read_to_string(log).unwrap();
+    eprintln!("{work}");
+    let records: Vec<serde_json::Value> = work
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let checked = std::env::var_os("CF_CHECK_LOADS").is_some();
+    assert_eq!(records.len(), 10);
+    for (size, requests) in [1_000, 10_000].into_iter().zip(records.chunks_exact(5)) {
+        for request in &requests[..4] {
+            assert_eq!(request["request"], "subscribe");
+            assert_eq!(request["rows_decoded"], 20 + if checked { size } else { 0 });
+        }
+        // A configured append needs the global occurrence order across
+        // authors. Fan-out adds one window for each of the two principals.
+        assert_eq!(requests[4]["request"], "event");
+        assert_eq!(
+            requests[4]["rows_decoded"],
+            size + 40 + if checked { size + 2 * (size + 1) } else { 0 }
+        );
+    }
+}
+
+#[tokio::main]
+async fn run() {
+    let response = compile_in_process(&CompileRequest {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), SOURCE.into())].into(),
+        lock: None,
+        edits: Default::default(),
+        lock_mode: LockMode::Init,
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{response:?}")
+    };
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let view = plan
+        .views
+        .iter()
+        .find(|(_, v)| v.template.is_some())
+        .unwrap()
+        .0
+        .0;
+    let (&relation, _) = plan
+        .relations
+        .iter()
+        .find(|(_, r)| !r.indexes.is_empty())
+        .unwrap();
+    let fields = &compiled.updated_lock.fields[&relation.0].active;
+    let rank = fields["rank"];
+    let score = fields["score"];
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    for size in [1000u64, 10000] {
+        let data = tempfile::tempdir().unwrap();
+        let dir = data.path();
+        let path = dir.join(format!("{}.plan", hex(&hash.0)));
+        fs::write(&path, &compiled.plan_bytes).unwrap();
+        let assets = PlanAssets::with_libraries(&[path], &[]).unwrap();
+        installed::seed(dir, 7, &plan, assets, &[1, 2], Default::default());
+        {
+            let mut store = Store::open(installed::path(dir, 7)).unwrap();
+            let indexes = store.indexes(key).unwrap();
+            let owners = [installed::id(1), installed::id(2)];
+            let class = LabelStore::open(&store)
+                .unwrap()
+                .write(&mut store, |tx| {
+                    tx.intern_class(Label {
+                        confidentiality: vec![
+                            (1..=3)
+                                .map(|n| {
+                                    Atom::User(commonfabric_core_server::auth::did(&installed::id(
+                                        n,
+                                    )))
+                                })
+                                .collect(),
+                        ],
+                        ..Default::default()
+                    })
+                })
+                .unwrap();
+            for start in (1..=size).step_by(256) {
+                store
+                    .write(|w| {
+                        for n in start..=size.min(start + 255) {
+                            let mut id = [0; 32];
+                            id[..8].copy_from_slice(&n.to_be_bytes());
+                            w.upsert(
+                                key,
+                                &Row {
+                                    id,
+                                    partition: 0,
+                                    owner: owners[(n % 2) as usize],
+                                    issuer: None,
+                                    labels: Default::default(),
+                                    expiry: None,
+                                    version: 0,
+                                    occurrence: Some(n.to_be_bytes().to_vec()),
+                                    fields: [
+                                        (rank, Value::number(n as f64)),
+                                        (score, Value::number(1.)),
+                                    ]
+                                    .into(),
+                                    field_labels: [(score, class)].into(),
+                                    reference_labels: Default::default(),
+                                    visibility: indexes.iter().map(|&i| (i, 0)).collect(),
+                                },
+                            )?;
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            store.park().unwrap();
+        }
+        let (addr, stop, task) = installed::serve(dir).await;
+        use commonfabric_core_server::protocol::{Outcome, ServerMessage};
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        let mut tabs = vec![];
+        let mut commitments = vec![];
+        for viewer in [1, 1, 1, 2] {
+            let (socket, first) = socket::connect_view(addr, 7, hash, viewer, false, view).await;
+            let edits = commonfabric_core_abi::decode_projection(&first.rows, false).unwrap();
+            let mut hidden = std::collections::BTreeSet::new();
+            let mut ranks = vec![];
+            for edit in edits.values().flatten() {
+                if let commonfabric_core_exec::client::views::Edit::Update { fields, .. } = edit {
+                    for field in fields.values().flatten() {
+                        if let Some(Value::Number(bits)) = field.value
+                            && f64::from_bits(bits) > 1.
+                        {
+                            ranks.push(f64::from_bits(bits) as u64);
+                        }
+                        for atom in field
+                            .labels
+                            .iter()
+                            .flat_map(|l| l.confidentiality.iter().flatten())
+                        {
+                            if let Atom::Redacted { digest } = atom {
+                                hidden.insert(*digest);
+                            }
+                        }
+                    }
+                }
+            }
+            assert_eq!(ranks, (size - 19..=size).rev().collect::<Vec<_>>());
+            assert_eq!(hidden.len(), 2);
+            commitments.push(hidden);
+            tabs.push(socket);
+        }
+        assert_eq!(commitments[0], commitments[1]);
+        assert_eq!(commitments[0], commitments[2]);
+        assert!(commitments[0].is_disjoint(&commitments[3]));
+        let mut event = socket::browser_event(&tabs[0], 7, hash, &[9; 32]);
+        event.handler = *plan.handlers.keys().next().unwrap();
+        event.arguments.clear();
+        tabs[0]
+            .send(Message::Binary(
+                commonfabric_core_abi::Core::encode_event(&event)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        for (i, tab) in tabs.iter_mut().enumerate() {
+            let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+                panic!("missing frame")
+            };
+            if i == 0 {
+                assert!(
+                    matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                    "{:?}",
+                    frame.outcomes
+                );
+            }
+            assert_eq!(frame.deltas.len(), 1);
+        }
+        drop(tabs);
+        stop.send(()).unwrap();
+        task.await.unwrap().unwrap();
+    }
+}
