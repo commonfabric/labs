@@ -50,6 +50,7 @@ const box = (fields: Partial<Box> & { id: string }): Box => ({
   jobs: [],
   idle: [],
   booting: [],
+  finishing: [],
   requested: 0,
   ...fields,
 });
@@ -138,20 +139,30 @@ describe("runner-layout", () => {
   });
 
   describe("fleetSummary()", () => {
-    const summary = (fields: Parameters<typeof controllerReport>[0] | null, idle = ["a", "b"], booting = ["c"], requested = 4) =>
+    const summary = (
+      fields: Parameters<typeof controllerReport>[0] | null,
+      idle = ["a", "b"],
+      booting = ["c"],
+      requested = 4,
+      finishing = ["d", "e", "f"],
+    ) =>
       fleetSummary(pool({
         id: "cf-spot",
-        fleet: fields === null ? null : controllerReport({ idleVms: [], bootingVms: [], requested: 0, ...fields }),
-        boxes: [box({ id: "cf-spot", idle, booting, requested })],
+        fleet: fields === null ? null : controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 0, ...fields }),
+        boxes: [box({ id: "cf-spot", idle, booting, finishing, requested })],
       }));
 
-    it("returns how many runners are idle, how many VMs are booting, and how many are requested but not yet made", () => {
-      expect(summary({})).toBe(" · 2 idle · 1 booting · 4 requested");
-      expect(summary({}, [], [], 0)).toBe(" · 0 idle · 0 booting · 0 requested");
+    it("returns how many runners are idle, and how many VMs are booting, finishing, and requested but not yet made", () => {
+      expect(summary({})).toBe(" · 2 idle · 1 booting · 3 finishing · 4 requested");
+      expect(summary({}, [], [], 0, [])).toBe(" · 0 idle · 0 booting · 0 finishing · 0 requested");
     });
 
     it("leaves out the VMs requested when the controller does not say how many", () => {
-      expect(summary({ requested: null }, ["a"], [], 0)).toBe(" · 1 idle · 0 booting");
+      expect(summary({ requested: null }, ["a"], [], 0, [])).toBe(" · 1 idle · 0 booting · 0 finishing");
+    });
+
+    it("leaves out the VMs finishing when the controller does not name its other VMs", () => {
+      expect(summary({ otherVms: null }, ["a"], [], 0, [])).toBe(" · 1 idle · 0 booting · 0 requested");
     });
 
     it("returns nothing for a pool with no controller connected, or whose controller names no VMs", () => {
@@ -439,12 +450,12 @@ describe("runner-layout", () => {
         const fleet = pool({
           id: "cf-spot",
           capacity: 300,
-          fleet: controllerReport({ idleVms: [], bootingVms: [], requested: 4 }),
-          boxes: [box({ id: "cf-spot", idle: ["a", "b"], booting: ["c"], requested: 4 })],
+          fleet: controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 4 }),
+          boxes: [box({ id: "cf-spot", idle: ["a", "b"], booting: ["c"], finishing: ["d"], requested: 4 })],
         });
 
         expect(textsOf(layoutBoard(board([fleet]), 800, 600, 16, measure))).toContain(
-          "0 queued · 0 of 300 running · 2 idle · 1 booting · 4 requested",
+          "0 queued · 0 of 300 running · 2 idle · 1 booting · 1 finishing · 4 requested",
         );
       });
 

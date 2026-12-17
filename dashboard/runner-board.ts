@@ -56,9 +56,18 @@ export interface ControllerReport {
   /** The VMs with no runner online yet once the pass was done, by name, or `null` when it does not say. */
   readonly bootingVms: readonly string[] | null;
   /**
+   * The rest of the fleet's VMs once the pass was done, by name, or `null`
+   * when it does not say: those whose runners run a job, and those done with
+   * one, stopped, or in a state the controller does not know. Each counts
+   * against the fleet's ceiling until a later pass deletes it.
+   */
+  readonly otherVms: readonly string[] | null;
+  /**
    * How many VMs the controller has asked for that the cloud provider had not
    * yet made once the pass was done: those its instance group did not list as
-   * the pass began, and those the pass added.
+   * the pass began, and those the pass added. For a controller that does not
+   * say how many its group did not list, this also counts VMs in a state the
+   * controller does not know.
    */
   readonly requested: number | null;
   /** How many runners take the fleet's jobs that the controller did not register. */
@@ -170,10 +179,11 @@ export interface Slot {
   readonly place: boolean;
   /**
    * For a place no job holds, what is there: an idle runner, a VM that has
-   * no runner online yet, or a VM requested that the cloud provider has yet
+   * no runner online yet, a VM the controller counts as neither, which is
+   * mostly one finishing, or a VM requested that the cloud provider has yet
    * to make; `null` for nothing, and for any other slot.
    */
-  readonly occupant: "runner" | "vm" | "requested" | null;
+  readonly occupant: "runner" | "vm" | "finishing" | "requested" | null;
 }
 
 /** A machine's runners, or the runners of one kind that come and go. */
@@ -193,6 +203,14 @@ export interface Box {
   idle: readonly string[];
   /** The VMs for runners that come and go that have no runner online yet, by name, as their controller says. */
   booting: readonly string[];
+  /**
+   * The VMs for runners that come and go that run no job the board shows and
+   * are neither idle nor booting, by name, as their controller says, less one
+   * for each job running on a machine the board cannot name: mostly those
+   * whose jobs have ended, which hold their places until the controller
+   * deletes them.
+   */
+  finishing: readonly string[];
   /**
    * How many VMs for runners that come and go the cloud provider has yet to
    * make, as their controller says, or `null` when nothing says.
@@ -506,7 +524,7 @@ export function buildBoard(
         capacity: runner.maximum ?? maximumOf(runner.name),
         shared: [],
         fleet: null,
-        boxes: [{ id: lower(runner.name), title: "", slots: null, jobs: [], idle: [], booting: [], requested: 0 }],
+        boxes: [{ id: lower(runner.name), title: "", slots: null, jobs: [], idle: [], booting: [], finishing: [], requested: 0 }],
         queue: [],
       });
     }
@@ -605,7 +623,7 @@ export function buildBoard(
           return [number, slot.label, slot.id];
         };
         slots.sort((a, b) => compareTuples(order(a), order(b)));
-        return { id: machine, title: machine, slots, jobs: [], idle: [], booting: [], requested: 0 };
+        return { id: machine, title: machine, slots, jobs: [], idle: [], booting: [], finishing: [], requested: 0 };
       }),
       queue: [],
     });
@@ -624,7 +642,7 @@ export function buildBoard(
         capacity: maximumOf(title),
         shared: [],
         fleet: named(fleets, title),
-        boxes: [{ id: k, title: "", slots: null, jobs: [], idle: [], booting: [], requested: 0 }],
+        boxes: [{ id: k, title: "", slots: null, jobs: [], idle: [], booting: [], finishing: [], requested: 0 }],
         queue: [],
       });
     }
@@ -675,7 +693,7 @@ export function buildBoard(
     }
     const pool = pools.get(HOSTED)!;
     if (!pool.boxes.some((box) => box.id === lower(title))) {
-      pool.boxes.push({ id: lower(title), title, slots: null, jobs: [], idle: [], booting: [], requested: 0 });
+      pool.boxes.push({ id: lower(title), title, slots: null, jobs: [], idle: [], booting: [], finishing: [], requested: 0 });
     }
     return lower(title);
   };
@@ -715,13 +733,19 @@ export function buildBoard(
     // A machine running a job is busy, whatever a report or list of the
     // machines read earlier says of it.
     const busy = new Set(box.jobs.map((job) => job.runner));
-    const { idleVms = null, bootingVms = null, requested = null } = pool.fleet ?? {};
+    const { idleVms = null, bootingVms = null, otherVms = null, requested = null } = pool.fleet ?? {};
     box.idle = idleVms === null
       ? (comeAndGo.get(box.id) ?? []).filter((runner) => runner.online && !runner.outOfService)
         .map((runner) => runner.name)
       : idleVms;
     box.idle = box.idle.filter((name) => !busy.has(name));
     box.booting = (bootingVms ?? []).filter((name) => !busy.has(name) && !box.idle.includes(name));
+    // Each job running on a machine the page cannot name has a place of its
+    // own, so it stands for one of the other VMs, whichever it runs on, and
+    // keeps the number of places right.
+    const unnamed = box.jobs.filter((job) => job.runner === null).length;
+    box.finishing = (otherVms ?? []).filter((name) => !busy.has(name) && !box.idle.includes(name) && !box.booting.includes(name))
+      .slice(unnamed);
     box.requested = idleVms === null ? null : requested;
   }
 
@@ -832,21 +856,23 @@ export function copySteadiness(memory: Steadiness): Steadiness {
  * Returns `board` as it was last shown, as far as it can be: its pools and
  * boxes in the order they were first shown, those that are new after them; and
  * each box that is not a machine's given numbered places, a place for each
- * machine it shows: one running a job, an idle runner, or a VM booting. A
- * machine keeps the place it had, and one missing from `board` keeps its place
- * while the place stays empty, for `MISSING_PLACE_MS` of the controller's
- * passes, which do not come while the dashboard is not connected to it. A
- * machine new to the box takes the first place that a VM requested but not yet
- * made held, if the controller names it as idle or booting, or else the first
- * empty place no missing machine keeps, or else the first empty place, or else
- * a new one at the end. The places of VMs requested never move: there are more
- * of them only in empty places, and otherwise fewer only by the last of them
- * emptying; while nothing says how many there are, they are kept, empty. A box
- * has as many places as it has needed. The only box of a larger runner's pool,
- * or of a pool of runners that come and go, has at least as many as its pool's
- * capacity, if so many are left of `MOST_PLACES` by the pools before it. A
- * machine that goes leaves its place empty. Updates `memory`, forgetting the
- * pools and boxes that `board` lacks, and their places.
+ * machine it shows: one running a job, an idle runner, a VM booting, or a VM
+ * finishing. A machine keeps the place it had. One missing from `board` keeps
+ * its place while the place stays empty, for `MISSING_PLACE_MS` of the
+ * controller's passes, which do not come while the dashboard is not connected
+ * to it. When the controller names its other VMs, a machine missing is gone,
+ * and keeps no place. A machine new to the box takes the first place that a VM
+ * requested but not yet made held, if the controller names it as idle or
+ * booting, or else the first empty place no missing machine keeps, or else the
+ * first empty place, or else a new one at the end. The places of VMs requested
+ * never move: there are more of them only in empty places, and otherwise fewer
+ * only by the last of them emptying; while nothing says how many there are,
+ * they are kept, empty. A box has as many places as it has needed. The only box
+ * of a larger runner's pool, or of a pool of runners that come and go, has at
+ * least as many as its pool's capacity, if so many are left of `MOST_PLACES` by
+ * the pools before it. A machine that goes leaves its place empty. Updates
+ * `memory`, forgetting the pools and boxes that `board` lacks, and their
+ * places.
  */
 export function steadyBoard(board: Board, memory: Steadiness): Board {
   const emptyBox = (box: Box): Box => ({
@@ -895,8 +921,8 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       const needed = memory.counts.get(boxKey) ?? 0;
       const count = Math.max(reserved, needed);
       // The machines the box shows: each running job's, then the idle
-      // runners, then the VMs booting, each by name, or, for a job running on
-      // a machine not known, by the job's ID.
+      // runners, then the VMs booting, then those finishing, each by name,
+      // or, for a job running on a machine not known, by the job's ID.
       const machines: { key: string; job: Token | null; occupant: Slot["occupant"] }[] = [];
       const keys = new Set<string>();
       const add = (key: string, job: Token | null, occupant: Slot["occupant"]) => {
@@ -910,30 +936,34 @@ export function steadyBoard(board: Board, memory: Steadiness): Board {
       }
       for (const name of box.idle) add(name, null, "runner");
       for (const name of box.booting) add(name, null, "vm");
+      for (const name of box.finishing) add(name, null, "finishing");
       if (count === 0 && machines.length === 0 && !box.requested) return box;
       // What each place holds: a machine, a VM requested, or nothing. A machine
-      // keeps the place it had, and one missing from this board, as one the
-      // controller counts busy before the board has its job is, keeps its place
+      // keeps the place it had. One missing from this board keeps its place
       // while the place stays empty, for `MISSING_PLACE_MS` of the controller's
       // passes; while the dashboard is not connected to the controller, the box
-      // is still in its last pass. A machine new to the box that the controller
-      // names takes the first place a VM requested held; any machine new to the
-      // box otherwise takes the first empty place no missing machine keeps, or
-      // else the first empty place. The places of VMs requested never move:
-      // there are more of them only in empty places, and otherwise fewer only
-      // by the last of them emptying. While nothing says how many there are,
-      // they are kept, empty.
+      // is still in its last pass. A controller that does not name its other
+      // VMs can count a machine busy before the board has its job, and leave it
+      // out of its report. A machine missing from this board while its
+      // controller names its other VMs is gone, and keeps no place. A machine
+      // new to the box that the controller names takes the first place a VM
+      // requested held; any machine new to the box otherwise takes the first
+      // empty place no missing machine keeps, or else the first empty place.
+      // The places of VMs requested never move: there are more of them only in
+      // empty places, and otherwise fewer only by the last of them emptying.
+      // While nothing says how many there are, they are kept, empty.
       const taken: ((typeof machines)[number] | "requested" | null)[] = new Array(count).fill(null);
       for (const place of memory.requested.get(boxKey) ?? []) if (place < count) taken[place] = "requested";
       const pass = pool.fleet?.at ?? memory.passes.get(boxKey) ?? null;
 
       if (pass !== null) passes.set(boxKey, pass);
+      const keepsMissing = pass !== null && (pool.fleet?.otherVms ?? null) === null;
       // The empty places kept for missing machines, each with the machine's
       // key and the pass in which it went missing.
       const kept = new Map<number, { key: string; pass: number }>();
       for (const [key, place] of memory.places) {
         const machine = key.startsWith(`${boxKey}\n`) ? key.slice(boxKey.length + 1) : null;
-        if (machine === null || keys.has(machine) || place >= count || pass === null) continue;
+        if (machine === null || keys.has(machine) || place >= count || !keepsMissing) continue;
         const since = memory.missing.get(key) ?? pass;
         if (pass - since < MISSING_PLACE_MS) kept.set(place, { key, pass: since });
       }

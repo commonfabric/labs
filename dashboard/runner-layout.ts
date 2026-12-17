@@ -97,16 +97,18 @@ export function boxCount(box: Box): string {
 /**
  * Returns what the controller that sizes `pool`'s runners reported, as the
  * end of the pool's heading: how many of the pool's runners are idle, how
- * many of its VMs are booting, with no runner online yet, and how many VMs
- * the controller has asked for that the cloud provider has not yet made, as
- * `· 2 idle · 6 booting · 4 requested`, the last left out when the
- * controller does not say. Returns nothing for a pool with no controller the
- * dashboard is connected to, or whose controller does not name its VMs.
+ * many of its VMs are booting, with no runner online yet, how many are
+ * finishing, and how many VMs the controller has asked for that the cloud
+ * provider has not yet made, as `· 2 idle · 6 booting · 3 finishing · 4
+ * requested`, the last two each left out when the controller does not say.
+ * Returns nothing for a pool with no controller the dashboard is connected
+ * to, or whose controller does not name its VMs.
  */
 export function fleetSummary({ fleet, boxes }: Pool): string {
   if (fleet === null || fleet.idleVms === null) return "";
   const sum = (count: (box: Box) => number) => boxes.reduce((total, box) => total + count(box), 0);
   return ` · ${sum((box) => box.idle.length)} idle · ${sum((box) => box.booting.length)} booting` +
+    (fleet.otherVms === null ? "" : ` · ${sum((box) => box.finishing.length)} finishing`) +
     (fleet.requested === null ? "" : ` · ${sum((box) => box.requested ?? 0)} requested`);
 }
 

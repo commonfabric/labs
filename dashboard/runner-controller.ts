@@ -100,12 +100,18 @@ export async function readReport(
   };
   const time = length >= 8 ? fixed.getBigUint64(0) : 0xffffffffffffffffn;
   const at = time === 0xffffffffffffffffn ? null : Number(time);
-  const [, , , errors = [], idleVms = null, bootingVms = null] = lists;
-  // The VMs the controller counts against what the jobs need are those busy,
-  // idle or starting, those in a state it does not know, and those its
-  // instance group has yet to make; the pass then adds more.
-  const [busy, idle, booting, have, grown] = [number(0), number(1), number(2), number(14), number(8)];
-  const requested = busy === null || idle === null || booting === null || have === null || grown === null
+  const [, , , errors = [], idleVms = null, bootingVms = null, otherVms = null] = lists;
+  // The VMs requested are those the instance group had yet to make as the
+  // pass began, and those the pass added. A controller that does not say how
+  // many the group had yet to make counts them among the VMs it counts
+  // against what the jobs need, with those busy, idle or starting, and those
+  // in a state it does not know.
+  const [busy, idle, booting, have, grown, pending] = [number(0), number(1), number(2), number(14), number(8), number(16)];
+  const requested = grown === null
+    ? null
+    : pending !== null
+    ? pending + grown
+    : busy === null || idle === null || booting === null || have === null
     ? null
     : Math.max(0, have - busy - idle - booting + grown);
   return {
@@ -115,6 +121,7 @@ export async function readReport(
     relay: relay === 2 ? true : relay === 1 ? false : null,
     idleVms,
     bootingVms,
+    otherVms,
     requested,
     rogue: number(15),
     requestsLeft: number(10),

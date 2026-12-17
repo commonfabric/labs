@@ -711,14 +711,14 @@ export class RunnersView {
       // A runner out of service is dashed, and an offline one in service red
       // and crossed out. A place holding an idle runner is outlined most
       // strongly, one holding a VM with no runner online yet less so, in
-      // dashes around a dot, and one held for a VM requested least, in
-      // dashes.
+      // dashes around a dot, one holding a VM finishing as strongly, around
+      // a cross, and one held for a VM requested least, in dashes.
       const offline = !slot.online && !slot.outOfService;
       context.strokeStyle = offline
         ? OUTCOME_COLORS.failed
         : slot.occupant === "runner"
         ? text
-        : slot.occupant === "vm"
+        : slot.occupant === "vm" || slot.occupant === "finishing"
         ? color("text-muted")
         : color("text-faint");
       context.setLineDash(slot.outOfService || slot.occupant === "vm" || slot.occupant === "requested" ? [2, 2] : []);
@@ -728,6 +728,14 @@ export class RunnersView {
         context.beginPath();
         context.moveTo(rect.x + 4, rect.y + 4);
         context.lineTo(rect.x + rect.width - 4, rect.y + rect.height - 4);
+        context.stroke();
+      } else if (slot.occupant === "finishing") {
+        const inset = rect.width / 3;
+        context.beginPath();
+        context.moveTo(rect.x + inset, rect.y + inset);
+        context.lineTo(rect.x + rect.width - inset, rect.y + rect.height - inset);
+        context.moveTo(rect.x + rect.width - inset, rect.y + inset);
+        context.lineTo(rect.x + inset, rect.y + rect.height - inset);
         context.stroke();
       } else if (slot.occupant === "vm") {
         context.beginPath();
@@ -945,6 +953,7 @@ export class RunnersView {
     if (!slot.online) return "offline";
     if (slot.job !== null) return "running a job";
     if (slot.occupant === "vm") return "VM starting up";
+    if (slot.occupant === "finishing") return "VM finishing";
     if (slot.occupant === "requested") return "VM requested";
     return slot.place && slot.occupant === null ? "free" : "idle";
   }
