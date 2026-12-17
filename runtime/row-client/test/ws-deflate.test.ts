@@ -9,8 +9,14 @@ import { expect } from "@std/expect";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { relay } from "../demo/serve.ts";
 import { binarySocket, handshake } from "../demo/ws-deflate.ts";
-import { MAX_FRAME_BYTES } from "../src/protocol/binary.ts";
+import {
+  type Bytes,
+  encodeMessage,
+  encodePresence,
+  MAX_FRAME_BYTES,
+} from "../src/protocol/mod.ts";
 
 /** Uses the example nonce from RFC 6455 section 1.3. */
 function offer(extension?: string) {
@@ -112,6 +118,72 @@ describe("ws-deflate", () => {
         expect(handshake(headers)).toBeUndefined();
       }
     });
+  });
+
+  it("holds browser traffic until the replacement engine can receive it in order", async () => {
+    const sent: Bytes[] = [];
+    const flushed = Promise.withResolvers<void>();
+    const replacement = Promise.withResolvers<WebSocket>();
+    function engine() {
+      const socket = Object.assign(new EventTarget(), {
+        readyState: WebSocket.OPEN,
+        bufferedAmount: 0,
+        close() {},
+        send(bytes: Bytes) {
+          socket.bufferedAmount += bytes.length;
+          sent.push(bytes);
+          if (sent.length === 2) flushed.resolve();
+        },
+      });
+      return socket as WebSocket;
+    }
+    const original = engine();
+    const session = relay(original, () => {}, () => replacement.promise);
+    const replies: Buffer[] = [];
+    const browser = new Duplex({
+      read() {},
+      write(packet, _, done) {
+        replies.push(packet);
+        done();
+      },
+    });
+    try {
+      const headers = offer();
+      headers.set("cookie", session.cookie);
+      session.connect(new Request("http://localhost", { headers }), browser);
+      Object.assign(original, { readyState: WebSocket.CLOSED });
+      original.onclose!(new CloseEvent("close"));
+      const requests = [1, 2].map((subId) =>
+        encodeMessage({ kind: "unsubscribe", subId })
+      );
+      const readable = Promise.withResolvers<void>();
+      browser.once("readable", readable.resolve);
+      const presence = encodePresence({
+        kind: "present",
+        subId: 3,
+        label: new Uint8Array(),
+        room: {
+          space: "01".repeat(32),
+          ownerKind: "instance",
+          owner: "02".repeat(32),
+          field: 1,
+          channel: "caret",
+        },
+      });
+      browser.push(Buffer.concat(
+        [...requests, presence].map((b) => masked(0x82, Buffer.from(b))),
+      ));
+      await readable.promise;
+      expect(browser.writableEnded).toBe(false);
+      expect(sent).toEqual([]);
+      replacement.resolve(engine());
+      await flushed.promise;
+      expect(replies[1].subarray(2).toString()).toBe('{"reset":true}');
+      expect(sent).toEqual(requests);
+      expect(browser.writableEnded).toBe(false);
+    } finally {
+      browser.destroy();
+    }
   });
 
   describe("binarySocket()", () => {

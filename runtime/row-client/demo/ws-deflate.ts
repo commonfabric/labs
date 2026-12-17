@@ -181,6 +181,7 @@ export function binarySocket(
   compress: boolean,
   receive: (bytes: Uint8Array) => boolean,
   controlMessage?: (message: string) => boolean,
+  canRead: () => boolean = () => true,
 ) {
   const output = writer(socket);
   const { write, close } = output;
@@ -194,8 +195,8 @@ export function binarySocket(
 
   // read(n) retains partial headers and payloads across TCP reads. The mask
   // belongs to each frame, while RSV1 belongs to the whole data message.
-  socket.on("readable", () => {
-    while (!output.closed) {
+  function read() {
+    while (!output.closed && canRead()) {
       prefix ??= socket.read(2);
       if (!prefix || prefix.length !== 2) return;
       const flags = prefix[0];
@@ -279,8 +280,11 @@ export function binarySocket(
         if (!controlMessage?.(body.toString())) return close(status(1008));
       } else if (!receive(body)) return close(status(1013));
     }
-  });
+  }
+  socket.on("readable", read);
   return {
+    // Leaving bytes in the stream applies TCP backpressure at its high water mark.
+    resume: read,
     control(message: object) {
       const bytes = Buffer.from(
         JSON.stringify(

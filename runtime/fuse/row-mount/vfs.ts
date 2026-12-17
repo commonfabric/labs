@@ -335,6 +335,7 @@ export class RowMountVfs {
         kind: "save",
         requestId: 1,
         clientEventId: this.#id(),
+        createdAtMs: BigInt(Date.now()),
         space: node.space,
         bundle: {
           entry: node.bundle.entry,

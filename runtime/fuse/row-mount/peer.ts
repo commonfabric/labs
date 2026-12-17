@@ -65,7 +65,10 @@ export interface RowPeer {
     root: { instanceId: string; rootViewId: number };
   };
   /** Signs logical writes at the authenticated socket boundary. */
-  sign?(request: EventMessage | SavePattern): Promise<Bytes>;
+  sign?(
+    request: EventMessage | SavePattern,
+    signal: AbortSignal,
+  ): Promise<Bytes>;
 
   send(bytes: Bytes): void;
   listen(
@@ -215,8 +218,7 @@ export class MountSession {
   async save(input: SavePattern) {
     const requestId = ++this.#id;
     const request = { ...input, requestId };
-    const bytes = await this.#encode(request);
-    const result = await this.#request(requestId, bytes);
+    const result = await this.#exchange(this.#requests, requestId, request);
     if (
       result.kind !== "saved" ||
       result.clientEventId !== undefined &&
@@ -242,23 +244,7 @@ export class MountSession {
 
   /** Waits for the matching outcome even when unrelated frames arrive. */
   async invoke(event: EventMessage) {
-    const bytes = await this.#encode(event);
-    this.check();
-    const id = event.clientEventId;
-    if (this.#events.has(id)) throw new MountError("EAGAIN");
-    const pending = Promise.withResolvers<EventOutcome>();
-    this.#events.set(id, pending);
-    const timeout = setTimeout(
-      () => pending.reject(new MountError("EAGAIN")),
-      30000,
-    );
-    try {
-      this.#send(bytes);
-      return await pending.promise;
-    } finally {
-      clearTimeout(timeout);
-      this.#events.delete(id);
-    }
+    return await this.#exchange(this.#events, event.clientEventId, event);
   }
 
   /** Releases the connection and every pending wait. */
@@ -272,33 +258,49 @@ export class MountSession {
     this.#peer.close();
   }
 
-  async #request(id: number, bytes: Bytes) {
+  #request(id: number, bytes: Bytes) {
+    return this.#exchange(this.#requests, id, bytes);
+  }
+
+  /** One deadline covers signing, transmission and the correlated reply. */
+  async #exchange<K, T>(
+    waits: Map<K, Awaiting<T>>,
+    id: K,
+    request: Bytes | EventMessage | SavePattern,
+  ) {
     this.check();
-    const pending = Promise.withResolvers<Reply>();
-    this.#requests.set(id, pending);
-    const timeout = setTimeout(
-      () => pending.reject(new MountError("EAGAIN")),
-      30000,
-    );
+    if (waits.has(id)) throw new MountError("EAGAIN");
+    const pending = Promise.withResolvers<T>();
+    waits.set(id, pending);
+    const signing = new AbortController();
+    const timeout = setTimeout(() => {
+      const error = new MountError("EAGAIN");
+      pending.reject(error);
+      signing.abort(error);
+    }, 30000);
     try {
-      this.#send(bytes);
+      if (request instanceof Uint8Array) {
+        this.#send(request);
+      } else if (
+        !this.#peer.sign || (request.kind === "save" && request.check)
+      ) {
+        this.#send(encodeMessage(request));
+      } else {
+        this.#peer.sign(request, signing.signal).then(
+          (bytes) => {
+            if (!signing.signal.aborted && !this.#error) this.#send(bytes);
+          },
+          (error) =>
+            pending.reject(
+              error instanceof MountError ? error : new MountError("EIO"),
+            ),
+        );
+      }
       return await pending.promise;
     } finally {
       clearTimeout(timeout);
-      this.#requests.delete(id);
-    }
-  }
-
-  async #encode(request: EventMessage | SavePattern) {
-    this.check();
-    if (!this.#peer.sign || (request.kind === "save" && request.check)) {
-      return encodeMessage(request);
-    }
-    try {
-      return await this.#peer.sign(request);
-    } catch {
-      this.check();
-      throw new MountError("EIO");
+      signing.abort(this.#error);
+      waits.delete(id);
     }
   }
 

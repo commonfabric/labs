@@ -131,7 +131,8 @@ export async function openRowPeer(
         chain.map((link) => link.toHex()),
       ]),
       bootstrap,
-      sign: (request) => signSocketInvocation(socket, request),
+      sign: (request, signal) =>
+        signSocketInvocation(socket, request, false, signal),
       listen(deliver, lost, consumed) {
         if (consumed) onSigningLookup(socket, consumed);
         socket.onmessage = ({ data }) => deliver(new Uint8Array(data));

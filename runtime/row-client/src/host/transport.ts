@@ -291,8 +291,19 @@ class SocketSigner {
         this.binding,
         this.key,
         ++this.#seq,
-        createdAtMs,
+        request.createdAtMs ?? createdAtMs,
       );
+  }
+
+  /** Releases every write sharing the expired lookup. A late resolution
+   * still advances the direct consumer's sequence as an unmatched reply. */
+  cancelLookup(pending: Promise<void>, reason: Error) {
+    for (const [id, lookup] of this.#pending) {
+      if (lookup.ready.promise !== pending) continue;
+      this.#pending.delete(id);
+      lookup.ready.reject(reason);
+      return;
+    }
   }
 
   end(error: Error) {
@@ -376,11 +387,22 @@ export async function signSocketInvocation(
   socket: WebSocket,
   request: Invocation,
   reviewed: boolean | "terminal" = false,
+  signal?: AbortSignal,
 ) {
+  signal?.throwIfAborted();
   const signer = signers.get(socket);
   if (!signer) throw new Error("Missing signing session");
   const pending = signer.prepare(request);
-  if (pending) await pending;
+  if (pending) {
+    const cancel = () => signer.cancelLookup(pending, signal!.reason);
+    signal?.addEventListener("abort", cancel);
+    try {
+      await pending;
+    } finally {
+      signal?.removeEventListener("abort", cancel);
+    }
+    signal?.throwIfAborted();
+  }
   return signer.sign(request, reviewed);
 }
 

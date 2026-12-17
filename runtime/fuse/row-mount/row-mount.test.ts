@@ -1,4 +1,5 @@
 import { expect } from "@std/expect";
+import { FakeTime } from "@std/testing/time";
 
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
@@ -471,6 +472,70 @@ describe("RowMountVfs", () => {
       second,
     ]);
     args.end();
+  });
+
+  it("times out concurrent saves and events stalled on one signing lookup", async () => {
+    using time = new FakeTime();
+    const { mount, peer, saves } = setup("owner", undefined, { source: true });
+    const lookup = Promise.withResolvers<void>();
+    const waiting = Promise.withResolvers<void>();
+    const signals: AbortSignal[] = [];
+    peer.sign = async (request, signal) => {
+      signals.push(signal);
+      if (signals.length === 2) waiting.resolve();
+      await lookup.promise;
+      return encodeMessage(request);
+    };
+    const path = base + "/~source/src/a.ts";
+    const save = mount.write(path, "export default 2;");
+    const event = mount.write(verb, '{"title":"pending"}');
+    await waiting.promise;
+    time.tick(29_999);
+    expect(signals.every((signal) => !signal.aborted)).toBe(true);
+    time.tick(1);
+    await Promise.all(
+      [save, event].map((write) => expect(write).rejects.toThrow("EAGAIN")),
+    );
+    expect(signals.every((signal) => signal.aborted)).toBe(true);
+    expect(mount.unsettled).toHaveLength(2);
+    lookup.resolve();
+    // A fresh save completes behind the late signatures.
+    peer.sign = undefined;
+    await mount.write(path, "export default 3;");
+    expect(saves).toHaveLength(1);
+    expect(new TextDecoder().decode(saves[0].bundle.modules.get("src/a.ts")))
+      .toBe("export default 3;");
+    mount.close();
+  });
+
+  it("keeps the original save time when another session recovers the journal", async () => {
+    using time = new FakeTime(1234);
+    const journalDirectory = await Deno.makeTempDir();
+    try {
+      const options = { source: true, journalDirectory };
+      const original = setup("owner", undefined, options);
+      const signed = Promise.withResolvers<SavePattern>();
+      original.peer.sign = (request) => {
+        if (request.kind !== "save") throw new Error("Expected a save");
+        signed.resolve(request);
+        original.peer.close();
+        return Promise.resolve(encodeMessage(request));
+      };
+      const write = original.mount.write(base + "/~source/src/a.ts", "edit");
+      await expect(write).rejects.toThrow("EAGAIN");
+      const first = await signed.promise;
+      expect(first.createdAtMs).toBe(1234n);
+      time.tick(10_000);
+      const restored = setup("owner", undefined, options);
+      await restored.mount.recover();
+      expect(restored.saves).toHaveLength(1);
+      expect(restored.saves[0].clientEventId).toBe(first.clientEventId);
+      expect(restored.saves[0].createdAtMs).toBe(first.createdAtMs);
+      expect(restored.mount.unsettled).toEqual([]);
+      restored.mount.close();
+    } finally {
+      await Deno.remove(journalDirectory, { recursive: true });
+    }
   });
 
   it("saves the full source at the revision read and reports stale and refused writes", async () => {

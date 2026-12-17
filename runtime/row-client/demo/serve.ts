@@ -35,7 +35,7 @@ import { spaceIndex, spaceRoutes } from "./space.ts";
 import { binarySocket, handshake } from "./ws-deflate.ts";
 
 /** Keeps each upstream in sequence until its one-use browser socket opens. */
-function relay(
+export function relay(
   upstream: WebSocket,
   remove: () => void,
   reopen: () => Promise<WebSocket>,
@@ -60,6 +60,10 @@ function relay(
       next.close();
       return;
     }
+    if (next.readyState !== WebSocket.OPEN) {
+      next.close();
+      throw new Error("Replacement engine disconnected");
+    }
     upstream = next;
     attach();
   }
@@ -82,7 +86,10 @@ function relay(
       remove();
       if (!peer || closed) return peer?.close();
       reconnect().then(
-        () => peer?.control({ reset: true }),
+        () => {
+          peer?.control({ reset: true });
+          peer?.resume();
+        },
         () => peer?.close(),
       );
     };
@@ -120,6 +127,7 @@ function relay(
     if (running) return false;
     running = command(message).catch(() => peer?.close()).finally(() => {
       running = undefined;
+      peer?.resume();
     });
     return true;
   }
@@ -144,25 +152,31 @@ function relay(
         );
       });
       socket.write(upgrade.response);
-      peer = binarySocket(socket, upgrade.compress, (bytes) => {
-        if (
-          upstream.readyState !== WebSocket.OPEN ||
-          upstream.bufferedAmount + bytes.length > MAX_FRAME_BYTES * 2
-        ) return false;
-        if (!(bytes.buffer instanceof ArrayBuffer)) return false;
-        const payload = new Uint8Array(
-          bytes.buffer,
-          bytes.byteOffset,
-          bytes.length,
-        );
-        try {
-          const routed = history ? history.route(payload) : payload;
-          if (routed) return transport.send(routed);
-          return true;
-        } catch {
-          return false;
-        }
-      }, history ? control : undefined);
+      peer = binarySocket(
+        socket,
+        upgrade.compress,
+        (bytes) => {
+          if (
+            upstream.readyState !== WebSocket.OPEN ||
+            upstream.bufferedAmount + bytes.length > MAX_FRAME_BYTES * 2
+          ) return false;
+          if (!(bytes.buffer instanceof ArrayBuffer)) return false;
+          const payload = new Uint8Array(
+            bytes.buffer,
+            bytes.byteOffset,
+            bytes.length,
+          );
+          try {
+            const routed = history ? history.route(payload) : payload;
+            // Presence publications are disposable under backpressure.
+            return !routed || transport.send(routed) || routed[5] === 37;
+          } catch {
+            return false;
+          }
+        },
+        history ? control : undefined,
+        () => upstream.readyState === WebSocket.OPEN || !!history?.reviewing,
+      );
       for (const bytes of queued.splice(0)) peer.send(bytes);
     },
   };

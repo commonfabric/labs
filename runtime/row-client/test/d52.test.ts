@@ -14,6 +14,7 @@ import {
   bindSigningSocket,
   deviceInvitation,
   type RowTransportListener,
+  signSocketInvocation,
   WebSocketRowTransport,
 } from "../src/host/transport.ts";
 import {
@@ -575,6 +576,16 @@ describe("D52 session-bound interactions", () => {
       }));
       expect(sent[2]).toEqual(sent[0]);
       expect(times[2]).toBe(times[0]);
+      // The relay receives only the frame on each replacement socket.
+      for (const frame of [sent[0], sent[2]]) {
+        const peer = sharedSocket();
+        expect(peer.transport.send(frame)).toBe(true);
+        expect(decodeSigned(peer.sent[0])).toMatchObject({
+          kind: "save",
+          createdAtMs: 123n,
+        });
+        peer.transport.close();
+      }
       listener.connected(false);
       listener.connected(true);
       const second = decodeOutcomeQuery(sent[3]);
@@ -720,6 +731,31 @@ describe("D52 session-bound interactions", () => {
       closed: () => closed,
     };
   }
+
+  it("releases a shared signing lookup on cancellation and starts a fresh one", async () => {
+    const peer = sharedSocket();
+    const event = decodeClientMessage(peer.event);
+    if (event.kind !== "event") throw new Error("Expected event");
+    const cancel = new AbortController();
+    const first = signSocketInvocation(
+      peer.socket,
+      event,
+      false,
+      cancel.signal,
+    );
+    const second = signSocketInvocation(peer.socket, event);
+    expect(peer.sent).toHaveLength(1);
+    cancel.abort(new Error("Expired"));
+    await expect(first).rejects.toThrow("Expired");
+    await expect(second).rejects.toThrow("Expired");
+    const retry = signSocketInvocation(peer.socket, event);
+    expect(peer.sent).toHaveLength(2);
+    const request = decodeResolution(peer.sent[1]);
+    if (request.kind !== "resolve") throw new Error("Expected lookup");
+    resolved(peer, request.requestId);
+    expect(decodeSigned(await retry).kind).toBe("event");
+    peer.transport.close();
+  });
 
   function described(peer: ReturnType<typeof sharedSocket>, requestId: number) {
     peer.deliver(encodeDescription({

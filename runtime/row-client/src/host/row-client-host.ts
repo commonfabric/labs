@@ -439,6 +439,7 @@ export class RowClientHost {
     const bytes = encodeMessage({
       kind: "save",
       clientEventId: install?.clientEventId,
+      createdAtMs: install?.created,
       requestId,
       space,
       bundle,
