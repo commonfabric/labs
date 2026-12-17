@@ -727,12 +727,14 @@ The current package provides:
   Bounded Codex calls check final request bytes, send the output ceiling
   including reasoning, and make one provider attempt by default. A refused
   access token (HTTP 401) permits one reissue with a refreshed token outside the
-  transport budget. With both ceilings set, Bar preparation profiles may enable
-  `barStreamRetry: true`. If an HTTP 200 body read fails before a terminal
-  event, a call without provider-native tools can retry once after one second.
-  The run report marks the lost attempt with `usageUnknown: true` because it may
-  still incur charges. Unsupported gateway limits fail before dispatch. Native
-  search context and image token expansion need separate accounting. See
+  transport budget. Bar preparation profiles can opt in to one transport retry
+  with `barStreamRetry: true`. The client rejects this option before dispatch if
+  either ceiling is missing. Only a failed HTTP 200 body read before the
+  terminal event qualifies. The client waits one second and repeats the request
+  once, provided the call has no provider-native tools. The run report marks the
+  lost attempt with `usageUnknown: true` because it may still incur charges.
+  Unsupported gateway limits fail before dispatch. Native search context and
+  image token expansion need separate accounting. See
   [Local jobs](../../cli/README.md#local-jobs);
 - batch CLI execution with bounded model turns and optional streamed events;
 - machine-readable capability discovery with `--describe-capabilities`;

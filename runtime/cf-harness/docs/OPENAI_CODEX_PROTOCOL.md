@@ -92,14 +92,19 @@ expose token material, account identifiers, expiry, or raw responses.
   id, so the corresponding `function_call_output` remains paired after resume.
 - The first transport is SSE. WebSockets, endpoint probing, and client-id
   fallback are not implemented.
-- A transient failure — a transport error, a `429` or `5xx` status, an in-stream
-  `error` event or `response.failed` terminal whose type or code names overload,
-  rate limiting, or a server fault — is issued again under the bounded backoff
-  described in the package README under "Model attempts and transport retry".
-  The provider's stated `type`, `code`, and `message` are recorded on the
-  attempt and carried in the failure the turn ends with. Whatever a failed
-  attempt streamed is discarded with it; nothing reaches the harness until an
-  attempt completes.
+- A bounded call gets one attempt by default. A 401 permits a separate reissue
+  after a credential refresh. The Bar opt-in `barStreamRetry: true` requires
+  both model ceilings. It permits one retry after one second only on a failed
+  HTTP 200 body read before a terminal event, with no provider-native tools. The
+  interrupted attempt carries `usageUnknown: true`.
+- For calls without ceilings, a transient failure — a transport error, a `429`
+  or `5xx` status, an in-stream `error` event or `response.failed` terminal
+  whose type or code names overload, rate limiting, or a server fault — is
+  issued again under the bounded backoff described in the package README under
+  "Model attempts and transport retry". The provider's stated `type`, `code`,
+  and `message` are recorded on the attempt and carried in the failure the turn
+  ends with. Whatever a failed attempt streamed is discarded with it; nothing
+  reaches the harness until an attempt completes.
 
 Provider-scoped model discovery uses only
 `https://chatgpt.com/backend-api/codex/models?client_version=0.0.0`. It sends
