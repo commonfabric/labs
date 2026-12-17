@@ -42,6 +42,8 @@ export type Open = Session & {
 /** The authenticated session and its out-of-band request credential. */
 export interface Welcome extends Session {
   kind: "welcome";
+  /** Raw CONN-26 extension for transcript verification. */
+  interaction?: Bytes;
   /** Features available when this session opened. */
   offers?: readonly string[];
   principal: string;
@@ -189,6 +191,7 @@ export function encodeControl(m: Control): Bytes {
       );
       put(6, m.token);
       put(7, m.serverSignature);
+      if (m.interaction) put(14, m.interaction);
       if (m.offers?.length) put(9, names(m.offers));
       optionalU32(10, m.limits.maxEventBytes);
       optionalU32(11, m.limits.maxValueBytes);
@@ -331,6 +334,7 @@ export function decodeControl(bytes: Bytes): Control {
       return {
         ...route,
         kind: "welcome",
+        ...(fields.has(14) && { interaction: field(14) }),
         ...(fields.has(9) && { offers: list(9) }),
         ...(maxSessions && { maxSessions }),
         principal: did(1),

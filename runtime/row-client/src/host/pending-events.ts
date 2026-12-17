@@ -66,8 +66,13 @@ export class PendingEvents {
   }
 
   /** Retains the canonical copy of an event the core has produced. */
-  add(subId: number, event: EventMessage, label?: string): void {
-    this.#add(subId, event, encodeMessage(event), label);
+  add(
+    subId: number,
+    event: EventMessage,
+    label?: string,
+    generation?: bigint,
+  ): void {
+    this.#add(subId, event, encodeMessage(event), label, generation);
   }
 
   /** Imports an exact wire image, including fields unknown to this build. */
@@ -81,7 +86,11 @@ export class PendingEvents {
     ) {
       throw new TypeError("Invalid stored event");
     }
-    this.#add(0, event, bytes, action.label);
+    if (
+      action.sentGeneration !== undefined &&
+      (typeof action.sentGeneration !== "bigint" || action.sentGeneration < 0n)
+    ) throw new TypeError("Invalid sent generation");
+    this.#add(0, event, bytes, action.label, action.sentGeneration);
     if (action.held) this.hold(action.clientEventId, true);
   }
 
@@ -268,7 +277,13 @@ export class PendingEvents {
     this.#events.clear();
   }
 
-  #add(subId: number, event: EventMessage, bytes: Bytes, label?: string): void {
+  #add(
+    subId: number,
+    event: EventMessage,
+    bytes: Bytes,
+    label?: string,
+    generation?: bigint,
+  ): void {
     const id = event.clientEventId;
     if (this.#events.has(id) || event.dependencies.includes(id)) {
       throw new TypeError("Invalid pending event identity");
@@ -282,6 +297,7 @@ export class PendingEvents {
         clientEventId: id,
         space: event.space,
         instance: event.instance,
+        ...(generation === undefined ? {} : { sentGeneration: generation }),
         label,
       },
       outstandingSends: 0,
@@ -311,6 +327,8 @@ export class PendingEvents {
 
 /** A user-visible action still awaiting its final outcome. */
 export interface UnconfirmedAction {
+  /** Last confirmed generation when the invocation was sent. */
+  readonly sentGeneration?: bigint;
   /** Original retry identifier. */
   readonly clientEventId: string;
   /** Destination of the event. */
@@ -363,14 +381,14 @@ export class PendingEventsStore {
   }
 
   /** Records a gesture before transport, including events paused for a plan. */
-  track(event: EventMessage, label: string): void {
+  track(event: EventMessage, label: string, generation?: bigint): void {
     if (
       !label.trim() ||
       this.#restored.spaceFor(event.clientEventId) !== undefined
     ) {
       throw new TypeError("Invalid pending action");
     }
-    this.#live.add(0, event, label);
+    this.#live.add(0, event, label, generation);
   }
 
   /** Validates the entire saved queue before making any event replayable. */
@@ -466,6 +484,25 @@ export class PendingEventsStore {
         await this.settle(state.outcome);
         return state.outcome;
       case "not-recorded":
+        if (state.generation !== undefined) {
+          const sent = queue.actions.find((action) =>
+            action.clientEventId === id
+          )?.sentGeneration;
+          if (
+            BigInt(event.createdAtMs) < state.trimmedBeforeMs ||
+            (state.journalGapGen !== undefined &&
+              (sent === undefined || sent < state.journalGapGen))
+          ) {
+            await hold(true);
+            return { kind: "unknowable" } as const;
+          }
+          if (event.evidence !== undefined) {
+            await hold(true);
+            return { kind: "fresh-gesture-required" } as const;
+          }
+          await hold(false);
+          return { kind: "not-applied" } as const;
+        }
         if (event.createdAtMs > state.trimmedBeforeMs) {
           await hold(false);
           return { kind: "not-applied" } as const;

@@ -407,6 +407,14 @@ impl Client {
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((inbox, first))
         })
         .await??;
+        if let (ServerMessage::First(_), Some(generation)) =
+            ServerMessage::decode_positioned(&first)?
+        {
+            self.generations
+                .lock()
+                .unwrap()
+                .insert(space(address)?, generation);
+        }
         Ok(FollowHandle {
             address: address.clone(),
             id,

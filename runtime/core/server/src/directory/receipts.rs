@@ -85,9 +85,58 @@ impl Live {
                 return Ok(SettledState::Found(receipt));
             }
         }
-        self.application
+        let state = self
+            .application
             .receipts
-            .query_in(self.core.store(), key, &peer.verified)
+            .query_in(self.core.store(), key, &peer.verified)?;
+        if let SettledState::NotRecorded { trimmed_before_ms } = state
+            && let Some(path) = super::restore::location(self.core.store().path())?
+        {
+            if self.generation > 0
+                && let Some((target, mut receipt)) = super::restore::restored_receipt(&path, key)?
+            {
+                let instance = *target.first_chunk::<32>().ok_or("Invalid journal target")?;
+                receipt.generation = self.generation;
+                receipt.event = Some(key.event.to_vec());
+                if instance == self.instance {
+                    let handler = u32::from_le_bytes(target[32..].try_into()?);
+                    if !peer.verified.owner_metadata() {
+                        receipt.disposition = call::Disposition::Undisclosed;
+                    }
+                    self.space_observation(peer, handler, &mut receipt)?;
+                } else {
+                    if target
+                        == (EventTarget {
+                            instance,
+                            handler: commonfabric_core_abi::collaborative::EDIT,
+                            owning_row: None,
+                        })
+                        .encode()
+                    {
+                        crate::exec_core::hide_version(&mut receipt);
+                    }
+                    self.application.receipts.deliver_in(
+                        self.core.store(),
+                        &peer.verified,
+                        instance,
+                        content_hash(&target),
+                        &mut receipt,
+                    )?;
+                }
+                return Ok(SettledState::Found(receipt));
+            }
+            let gap = super::restore::checkpoint_state(&path)?.journal_gap_gen;
+            if gap != 0 || self.generation > 0 {
+                return Ok(SettledState::NotRecordedWithRestore {
+                    trimmed_before_ms,
+                    restore: commonfabric_core_protocol::outcome_query::RestoreGeneration {
+                        generation: self.generation,
+                        journal_gap_gen: (gap != 0).then_some(gap),
+                    },
+                });
+            }
+        }
+        Ok(state)
     }
 
     fn branch_receipt(
@@ -185,6 +234,12 @@ impl Live {
                 refusal?
             }
         };
+        if branch.is_none()
+            && matches!(m.handler, 1..=5 | 7 | 8 | 19 | 20)
+            && matches!(receipt.disposition, call::Disposition::Committed { .. })
+        {
+            super::restore::capture(self.core.store(), self.instance)?;
+        }
         self.position = self
             .core
             .store()
@@ -221,6 +276,21 @@ impl Live {
             1..=5 | 7 => {
                 let evidence = m.evidence.as_deref().and_then(decode_evidence);
                 let verb = space_verb(m.handler, &m.arguments).ok_or(invalid)?;
+                if evidence.is_none()
+                    && m.evidence.as_deref().is_some_and(|b| {
+                        commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()
+                    })
+                {
+                    let proof = self.signed_space(peer, m, verb, time)?;
+                    return Ok(self.core.invoke(
+                        &proof,
+                        session,
+                        key,
+                        verb,
+                        Some(&proof.evidence()),
+                        time,
+                    )?);
+                }
                 Ok(self
                     .core
                     .invoke(&ReviewCrypto, session, key, verb, evidence.as_ref(), time)?)

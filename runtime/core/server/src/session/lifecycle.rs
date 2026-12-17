@@ -1,7 +1,13 @@
 //! Deployment-wide negotiation and mutually authenticated connection leases.
 
+#[path = "burst.rs"]
+pub mod burst;
 #[path = "chain.rs"]
 pub mod chain;
+#[path = "interaction.rs"]
+pub(crate) mod interaction;
+#[path = "../exec_core/live_root.rs"]
+pub mod live_root;
 
 use std::{
     collections::BTreeMap,
@@ -323,6 +329,23 @@ impl Deployment {
             *self.key.redaction_key(),
         )
         .map_err(|_| invalid())?;
+        let interaction = commonfabric_core_protocol::interaction::Session {
+            session_slot: 0,
+            session_anchor: commonfabric_core_identity::session_anchor(
+                self.key.did().as_str(),
+                nonce,
+                &m.client_nonce,
+                &verified.public_key,
+            ),
+            welcome: Some(commonfabric_core_protocol::interaction::Limits {
+                micro_mac_key: random()?,
+                seal_age_ms: 500,
+                max_unsealed_frames: 32,
+                max_unsealed_bytes: 65536,
+                seal_deadline_ms: 1000,
+                render_validity_ms: 60_000,
+            }),
+        };
         let principal = verified.principal().digest();
         let acting = verified.principal().to_string();
 
@@ -418,6 +441,7 @@ impl Deployment {
         }
         Ok((
             Lease {
+                interaction,
                 presence,
                 authority: authority.to_owned(),
                 sessions: self.sessions.clone(),
@@ -436,6 +460,7 @@ impl Deployment {
 }
 
 pub(crate) struct Lease {
+    pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,
     sessions: Sessions,

@@ -71,6 +71,7 @@ const MAX_INSTANCES: usize = 1024;
 
 #[derive(Debug, PartialEq)]
 struct Entry {
+    sent_generation: Option<u64>,
     client_event_id: Id,
     deployment: String,
     principal: String,
@@ -119,7 +120,11 @@ impl Entry {
         for instance in &self.instances {
             field(file, instance.as_bytes())?;
         }
-        field(file, &serde_json::to_vec(&self.args)?)
+        field(file, &serde_json::to_vec(&self.args)?)?;
+        if let Some(generation) = self.sent_generation {
+            file.write_all(&generation.to_le_bytes())?;
+        }
+        Ok(())
     }
 
     fn decode(bytes: &[u8]) -> commonfabric_core_protocol::Result<Self> {
@@ -146,8 +151,14 @@ impl Entry {
             instances.push(text(&mut read)?);
         }
         let args = serde_json::from_slice(blob(&mut read)?).map_err(|_| Error::Encoding)?;
+        let sent_generation = if read.remaining().is_empty() {
+            None
+        } else {
+            Some(read.u64()?)
+        };
         read.finish()?;
         Ok(Self {
+            sent_generation,
             client_event_id,
             deployment,
             principal,
@@ -431,6 +442,12 @@ impl Client {
         reserved: bool,
     ) -> Result<LabeledOutcome> {
         let entry = Entry {
+            sent_generation: self
+                .generations
+                .lock()
+                .unwrap()
+                .get(&space(address)?)
+                .copied(),
             client_event_id: id,
             deployment: self.deployment.to_string(),
             principal: self.principal.to_string(),
@@ -515,7 +532,7 @@ impl Client {
         Ok(Some(receipt))
     }
 
-    /// Resends the original request, including its timestamp, branch and evidence.
+    /// Checks for settlement before resending an uncertain invocation.
     pub async fn replay(&mut self, id: Id) -> Result<Json> {
         Ok(self.replay_labeled(id).await?.json)
     }
@@ -526,8 +543,36 @@ impl Client {
         if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
             return Err(usage("Retry window elapsed").into());
         }
+        if let Some(result) = self.recover_call(&entry).await? {
+            return self.record(entry, result).await;
+        }
         self.resolve_instances(&entry).await?;
         self.transmit(entry, true).await
+    }
+
+    // CALL-10. A missing receipt only licenses replay within retained history.
+    async fn recover_call(&mut self, entry: &Entry) -> Result<Option<LabeledOutcome>> {
+        let Ok((ClientMessage::Event(event), _, _)) = ClientMessage::decode_scoped(&entry.request)
+        else {
+            return Ok(None);
+        };
+        let mut result = self.query_entry(entry, entry.client_event_id).await?;
+        if result.json["status"] == "not-recorded" {
+            let trimmed = result.json["trimmed_before_ms"]
+                .as_i64()
+                .ok_or("Missing retry floor")?;
+            let gap = result.json["journal_gap_gen"].as_u64();
+            let uncertain = gap.is_some_and(|g| entry.sent_generation.is_none_or(|sent| sent < g))
+                || event.created_at_ms < trimmed as f64;
+            if uncertain {
+                result.json["status"] = json!("unknowable");
+            } else if event.evidence.is_some() {
+                result.json["status"] = json!("fresh-gesture-required");
+            } else {
+                return Ok(None);
+            }
+        }
+        Ok(Some(result))
     }
 
     // Session naming rights expire on disconnect. Resolve the exact IDs from
@@ -665,6 +710,12 @@ impl Client {
                 }
             }
         };
+        if let Some(generation) = reply.json["generation"].as_u64() {
+            self.generations
+                .lock()
+                .unwrap()
+                .insert(request.space_id, generation);
+        }
         reply.json["client_event_id"] = json!(hex::encode(id));
         reply.json["outcome_target"] = json!(hex::encode(target));
         reply.json["address"] = json!(address.to_string());
@@ -755,6 +806,102 @@ impl Client {
         Ok((Key::Request(id), bytes))
     }
 
+    /// Remembers the public space key for CLIENT-112 on digest-addressed routes.
+    pub fn remember_space_key(&self, key: &commonfabric_core_identity::PublicKey) -> Result<()> {
+        let id = commonfabric_core_identity::did_from_public_key(key).digest();
+        self.journal
+            .publish(&format!("{}.space", hex::encode(id)), true, |w| {
+                Ok(w.write_all(key)?)
+            })
+    }
+
+    pub(crate) fn space_key(&self, id: &[u8]) -> Result<Option<Vec<u8>>> {
+        use commonfabric_core_identity::did_from_public_key;
+        let signer = &self.credentials.signer;
+        if id == signer.did().digest() {
+            return Ok(Some(signer.public_key().to_vec()));
+        }
+        let file = self.journal.0.join(format!("{}.space", hex::encode(id)));
+        if !file.try_exists()? {
+            return Ok(None);
+        }
+        let key = std::fs::read(file)?;
+        if id != did_from_public_key(key.as_slice().try_into()?).digest() {
+            return Err("Invalid space key".into());
+        }
+        Ok(Some(key))
+    }
+
+    fn sign_event(
+        &self,
+        event: Option<&EventMessage>,
+        branch: Option<u64>,
+        original: Vec<u8>,
+    ) -> Result<Vec<u8>> {
+        use commonfabric_core_identity::sha256;
+        use commonfabric_core_protocol::interaction::{
+            Action, Authority, Body, Event, Invocation, Signed, Target,
+        };
+        let (Some(session), Some(m)) = (&self.interaction, event) else {
+            return Ok(original);
+        };
+        let Some(plan_hash) = m.plan else {
+            return Ok(original);
+        };
+        if let Some(proof) = &m.evidence {
+            if Signed::decode(proof).is_ok() {
+                return Ok(proof.clone());
+            }
+            return Ok(original);
+        }
+        let mut dependencies = Vec::new();
+        if !m.dependencies.is_empty() {
+            dependencies.extend(u32::try_from(m.dependencies.len())?.to_le_bytes());
+            for id in &m.dependencies {
+                dependencies.extend(u32::try_from(id.len())?.to_le_bytes());
+                dependencies.extend(id);
+            }
+        }
+        let signer = &self.credentials.signer;
+        let Some(space) = self.space_key(&m.space)? else {
+            return Ok(original);
+        };
+        let request_id = self.request_id()?;
+        let mut signed = Signed {
+            request_id,
+            session_slot: session.session_slot,
+            space,
+            body: Body::Invoke(Invocation {
+                branch,
+                client_event_id: m.client_event_id.clone(),
+                event_seq: request_id.into(),
+                created_at_ms: m.created_at_ms as u64,
+                action: Action::Event(Box::new(Event {
+                    target: Target {
+                        instance: m.instance.as_slice().try_into()?,
+                        handler: m.handler,
+                        owning_row: m.owning_row.as_deref().map(TryInto::try_into).transpose()?,
+                    },
+                    plan_hash,
+                    after_burst_id: None,
+                    sealed_burst: None,
+                    arguments: m.arguments.clone(),
+                    dependencies,
+                    session_scope_values: m.session_values.clone(),
+                    authority: Authority::Ordinary,
+                })),
+            }),
+            signature: vec![],
+        };
+        signed.signature = signer.try_sign(
+            &signed
+                .payload(session.session_anchor, None, sha256)
+                .map_err(|_| "Invalid event payload")?,
+        )?[1952..]
+            .to_vec();
+        signed.encode().map_err(|_| "Invalid signed event".into())
+    }
+
     async fn transmit(&mut self, entry: Entry, replay: bool) -> Result<LabeledOutcome> {
         let address = parse_lenient(&entry.target, None)?;
         let id = entry.client_event_id;
@@ -827,6 +974,7 @@ impl Client {
         } else {
             (key, bytes)
         };
+        let bytes = self.sign_event(event.as_ref(), entry.branch, bytes)?;
         let reply = match self.exchange(key, bytes).await {
             Ok(reply) => reply,
             Err(e)
@@ -846,8 +994,13 @@ impl Client {
                 {
                     return Err(e);
                 }
+                if let Some(result) = next.recover_call(&entry).await? {
+                    *self = next;
+                    return self.record(entry, result).await;
+                }
                 next.resolve_instances(&entry).await?;
                 let (key, bytes) = next.reissue(key, entry.request.clone())?;
+                let bytes = next.sign_event(event.as_ref(), entry.branch, bytes)?;
                 let reply = next.exchange(key, bytes).await?;
                 *self = next;
                 reply
@@ -856,6 +1009,14 @@ impl Client {
         };
         let result = if event.is_some() || designation {
             let (frame, _) = FrameMessage::decode_batch(&reply)?;
+            if let Ok((_, Some(generation))) =
+                commonfabric_core_protocol::protocol::ServerMessage::decode_positioned(&reply)
+            {
+                self.generations
+                    .lock()
+                    .unwrap()
+                    .insert(space_id, generation);
+            }
 
             let item = frame
                 .replies
@@ -905,6 +1066,7 @@ mod tests {
 
     fn pending(id: Id) -> Entry {
         Entry {
+            sent_generation: None,
             client_event_id: id,
             deployment: String::new(),
             principal: String::new(),
@@ -989,6 +1151,7 @@ mod tests {
         let journal = Journal(dir.path().to_owned());
         let id = [7; 32];
         let entry = Entry {
+            sent_generation: None,
             client_event_id: id,
             deployment: "deployment".into(),
             principal: "principal".into(),

@@ -858,6 +858,14 @@ export class RowClientHost {
     }
     if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
     if (message.kind === "frame") {
+      for (const end of message.refusals ?? []) {
+        const sub = this.#subscriptions.get(end.subId);
+        if (!sub || sub.request && sub.request.requestId !== end.requestId) {
+          continue;
+        }
+        this.unmount(end.subId);
+        this.#options.onSubscriptionRefused?.(end.subId);
+      }
       for (const delta of message.deltas) {
         if (this.#catchUp(delta) && this.#recoveringSubs.has(delta.subId)) {
           this.#recoveryReplies.add(delta.subId);

@@ -4,6 +4,7 @@ import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
+  didFromDigest,
   didFromPublicKey,
   type SigningKey,
   verifyPrincipalSignature,
@@ -14,6 +15,7 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import type { EventMessage } from "../protocol/messages.ts";
 import { decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
@@ -41,6 +43,13 @@ function payload(write: (w: FrameWriter) => void) {
   write(w);
   return w.finish();
 }
+/** Encodes the same ordered identifier list used by an event. */
+function dependencyBytes(ids: readonly string[]) {
+  if (!ids.length) return new Uint8Array();
+  check(new Set(ids).size === ids.length);
+  return payload((w) => w.list([...ids], (id) => w.identifier(id)));
+}
+
 function short(w: FrameWriter, n: number) {
   check(Number.isInteger(n) && n >= 0 && n <= 65535);
   w.u8(n & 255);
@@ -833,4 +842,57 @@ export function checkDelivery(
       same(disclosesDigest(current), evidence.disclosesDigest)
     ? "valid"
     : "invalid";
+}
+
+/** Verifies the assigned slot and both nonces before installing transport keys. */
+export function checkedWelcome(bytes: Bytes, slot: number, anchor: Bytes) {
+  const binding = decodeSession(bytes);
+  check(
+    binding.welcome !== undefined && binding.sessionSlot === slot &&
+      same(anchor, binding.sessionAnchor),
+  );
+  return binding;
+}
+
+/** Signs the logical invocation at send time, including after session replacement. */
+export function signInvocation(
+  request: EventMessage,
+  spaceId: Bytes,
+  binding: Session,
+  key: SigningKey,
+  eventSeq: bigint,
+  requestId: number,
+  reviewedSpace = false,
+) {
+  if (
+    !request.planHash || request.evidence ||
+    didFromPublicKey(spaceId) !==
+      didFromDigest(Uint8Array.fromHex(request.space))
+  ) throw new Error("Invalid signed event target");
+  return encodeSigned(sign(
+    {
+      kind: "event",
+      spaceId,
+      sessionSlot: binding.sessionSlot,
+      requestId,
+      eventSeq,
+      createdAtMs: BigInt(request.createdAtMs),
+      clientEventId: Uint8Array.fromHex(request.clientEventId),
+      branch: request.branch,
+      planHash: Uint8Array.fromHex(request.planHash),
+      target: {
+        instance: Uint8Array.fromHex(request.instance),
+        handler: request.handler,
+        owningRow: request.owningRow,
+      },
+      arguments: request.arguments,
+      sessionScopeValues: request.sessionValues,
+      dependencies: dependencyBytes(request.dependencies),
+      authority: reviewedSpace
+        ? { kind: "space", surface: 1 }
+        : { kind: "ordinary" },
+    },
+    binding.sessionAnchor,
+    key,
+  ));
 }

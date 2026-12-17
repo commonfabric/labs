@@ -115,6 +115,8 @@ pub struct Event<'a> {
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
+    pub(crate) interaction: Option<(u16, [u8; 32])>,
+    pub(crate) public_key: Arc<commonfabric_core_identity::PublicKey>,
     redaction: [u8; 32],
     stated_reads: bool,
     entries: Arc<std::sync::Mutex<std::collections::BTreeMap<Label, u32>>>,
@@ -147,7 +149,7 @@ pub(super) fn verify_session(
 ) -> Result<Verified, Refused> {
     let invalid = Refused::Authentication;
     let signer = open.signing_key.parse().map_err(|_| invalid)?;
-    verify_principal_signature(&open.signing_key, challenge, &open.signature)
+    let public_key = verify_principal_signature(&open.signing_key, challenge, &open.signature)
         .map_err(|_| invalid)?;
     let stated = open
         .scope
@@ -196,6 +198,8 @@ pub(super) fn verify_session(
         })
         .transpose()?;
     Ok(Verified {
+        interaction: None,
+        public_key: Arc::new(public_key),
         redaction,
         stated_reads: stated.is_some_and(|s| s.reads.is_some()),
         entries: Default::default(),

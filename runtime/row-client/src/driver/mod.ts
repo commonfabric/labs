@@ -6,7 +6,12 @@ import {
   type PresentMessage,
 } from "../protocol/presence.ts";
 import { discontinuity, sessionSocket } from "../host/transport.ts";
-import { didFromDigest, type SigningKey } from "../identity/mod.ts";
+import { signInvocation } from "../trusted/interaction.ts";
+import {
+  didFromDigest,
+  didFromPublicKey,
+  type SigningKey,
+} from "../identity/mod.ts";
 import {
   type Bytes,
   type Column,
@@ -158,6 +163,8 @@ export class RowDriver {
   readonly #root?: Root;
   readonly #key: SigningKey;
   #reserved?: string;
+  #spaceKey?: Bytes;
+  #sequence = 0n;
   readonly #messages: Delivery[] = [];
   readonly #rooms = new Set<(message: PresenceMessage) => void>();
   readonly #listeners = new Set<(frame: FrameMessage) => void>();
@@ -176,6 +183,11 @@ export class RowDriver {
     this.#connection = connection;
     this.#welcome = welcome;
     this.#space = space;
+    if (
+      digest.test(space) && key.did === didFromDigest(Uint8Array.fromHex(space))
+    ) {
+      this.#spaceKey = key.publicKey;
+    }
     this.#root = root;
     connection.bind(this.session, (message) => {
       if (message.seq !== BigInt(this.#messages.length + 1)) {
@@ -553,6 +565,34 @@ export class RowDriver {
     );
   }
 
+  /** SPACE-25. The trusted shell confirms the exact terms before signing. */
+  async reviewSpace(
+    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 },
+    args: Bytes,
+    confirm: (space: string, handler: number, terms: Bytes) => Promise<boolean>,
+  ) {
+    const { instance, planHash, handler } = target;
+    const terms = args.slice();
+    if (
+      !this.#spaceKey || !this.#connection.interaction(this.session) ||
+      this.#key.did !== this.principal
+    ) {
+      throw new Error("Missing signed space session");
+    }
+    if (!await confirm(this.#space, handler, terms.slice())) return;
+    const event = this.event(handler, terms, undefined, { instance, planHash });
+    return this.#exchange(
+      event,
+      (message) =>
+        message.kind === "frame"
+          ? message.outcomes.find((item) =>
+            item.clientEventId === event.clientEventId
+          )
+          : undefined,
+      true,
+    );
+  }
+
   /** Looks up a main invocation on any session of its principal. */
   async queryOutcome(event: EventMessage) {
     // The lookup envelope has no branch scope. The same ID can exist on main.
@@ -709,8 +749,35 @@ export class RowDriver {
     return outcome.result.value;
   }
 
-  #send(request: Request) {
+  /** Installs the full SPACE-1 key after checking the directory address. */
+  bindSpaceKey(key: Bytes) {
+    if (
+      didFromPublicKey(key) !== didFromDigest(Uint8Array.fromHex(this.#space))
+    ) throw new Error("Wrong space key");
+    this.#spaceKey = key.slice();
+  }
+
+  #send(request: Request, reviewedSpace = false) {
     if (this.#failure) throw this.#failure;
+    const binding = this.#connection.interaction(this.session);
+    if (
+      binding && this.#spaceKey && request.kind === "event" &&
+      request.space === this.#space && request.planHash &&
+      !request.evidence
+    ) {
+      const bytes = signInvocation(
+        request,
+        this.#spaceKey,
+        binding,
+        this.#key,
+        ++this.#sequence,
+        ++this.#request,
+        reviewedSpace,
+      );
+      this.#connection.send(bytes, this.#welcome);
+      return;
+    }
+    if (reviewedSpace) throw new Error("Missing signed space session");
     this.#connection.send(
       encodeRequest({ ...request, session: this.session }),
       this.#welcome,
@@ -724,6 +791,15 @@ export class RowDriver {
     const matches = (item: { subId: number; requestId?: number }) =>
       item.subId === request.subId && item.requestId === request.requestId;
     return this.#exchange(request, (message) => {
+      const end = message.kind === "frame" && message.refusals?.find(matches);
+      if (end) {
+        return {
+          kind: "refusal" as const,
+          reason: "refused" as const,
+          seq: message.seq,
+          ...end,
+        };
+      }
       if (message.kind === "frame" && message.deltas.some(matches)) {
         return message;
       }
@@ -738,9 +814,10 @@ export class RowDriver {
   async #exchange<T>(
     request: Request,
     select: (message: Delivery) => T | undefined,
+    reviewedSpace = false,
   ): Promise<T> {
     let index = this.#messages.length;
-    this.#send(request);
+    this.#send(request, reviewedSpace);
     while (true) {
       const message = await this.receive(index++);
       if (

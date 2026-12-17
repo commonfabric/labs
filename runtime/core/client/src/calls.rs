@@ -17,7 +17,7 @@ use crate::{
     read::Target, space, usage, values,
 };
 
-/// Called with all reviewed arguments after the server issues a nonce.
+/// Called with the exact terms the person is asked to authorize.
 pub type Confirmation<'a> = &'a mut dyn FnMut(&Json) -> Result<bool>;
 
 impl Client {
@@ -48,6 +48,7 @@ impl Client {
             signature: vec![],
         };
         genesis.signature = signer.try_sign(&genesis.signing_bytes())?.to_vec();
+        self.remember_space_key(signer.public_key())?;
         let request = Create {
             request_id: self.request_id()?,
             genesis,
@@ -219,10 +220,25 @@ impl Client {
             let arguments = values::reserved(&t.export, &args)?;
             let evidence = if let Some(verb) = reviewed {
                 let surface = required_surface.unwrap_or(Surface::Terminal);
-                Some(self.review(&t, verb, &arguments, surface, confirm).await?)
+                Some(
+                    self.review(&t, verb, &arguments, surface, id, confirm)
+                        .await?,
+                )
             } else {
                 None
             };
+            let created_at_ms = evidence
+                .as_deref()
+                .and_then(|bytes| {
+                    commonfabric_core_protocol::interaction::Signed::decode(bytes).ok()
+                })
+                .and_then(|s| match s.body {
+                    commonfabric_core_protocol::interaction::Body::Invoke(i) => {
+                        Some(i.created_at_ms)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(now);
             (
                 EventMessage {
                     space: space(address)?.to_vec(),
@@ -230,7 +246,7 @@ impl Client {
                     handler: t.export.id,
                     client_event_id: id.to_vec(),
                     plan: Some(t.description.plan_hash.0),
-                    created_at_ms: now() as f64,
+                    created_at_ms: created_at_ms as f64,
                     arguments,
                     evidence,
                     session_values: vec![],
@@ -324,6 +340,7 @@ impl Client {
         verb: SpaceVerbId,
         arguments: &[u8],
         surface: Surface,
+        id: Id,
         confirm: &mut (impl FnMut(&Json) -> Result<bool> + ?Sized),
     ) -> Result<Vec<u8>> {
         let space_id = space(&t.address)?;
@@ -331,6 +348,55 @@ impl Client {
             return Err("Inconsistent reviewed verb".into());
         }
         let (digest, terms) = review_terms(verb, arguments)?;
+        if verb != SpaceVerbId::Recover
+            && self.branch.is_none()
+            && let Some(binding) = &self.interaction
+            && let Some(space) = self.space_key(&space_id)?
+        {
+            use commonfabric_core_protocol::interaction::{
+                Action, Authority, Body, Event, Invocation, Signed, Target,
+            };
+            let terms = json!({"principal":self.principal.as_str(),"target":t.address.to_string(),"verb":t.export.name,"requirements":t.export.requirements,"arguments":terms});
+            if !confirm(&terms)? {
+                return Err(Failure(json!({"status":"refused","class":"evidence"})).into());
+            }
+            let request_id = self.request_id()?;
+            let mut signed = Signed {
+                request_id,
+                session_slot: binding.session_slot,
+                space,
+                body: Body::Invoke(Invocation {
+                    branch: None,
+                    client_event_id: id.to_vec(),
+                    created_at_ms: now(),
+                    event_seq: request_id.into(),
+                    action: Action::Event(Box::new(Event {
+                        target: Target {
+                            instance: t.instance,
+                            handler: verb as u32,
+                            owning_row: None,
+                        },
+                        plan_hash: t.description.plan_hash.0,
+                        arguments: arguments.to_vec(),
+                        authority: Authority::Space(surface as u8),
+                        session_scope_values: vec![],
+                        dependencies: vec![],
+                        after_burst_id: None,
+                        sealed_burst: None,
+                    })),
+                }),
+                signature: vec![],
+            };
+            let payload = signed
+                .payload(
+                    binding.session_anchor,
+                    None,
+                    commonfabric_core_identity::sha256,
+                )
+                .map_err(|_| "Invalid reviewed action")?;
+            signed.signature = self.credentials.signer.try_sign(&payload)?[1952..].to_vec();
+            return signed.encode().map_err(|_| "Invalid review proof".into());
+        }
         let request = Review {
             request_id: self.request_id()?,
             space_id,

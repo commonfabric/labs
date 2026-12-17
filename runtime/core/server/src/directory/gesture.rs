@@ -431,3 +431,150 @@ impl Transaction for Approval<'_> {
         Ok(())
     }
 }
+
+/// A SPACE-25 proof bound to one writer transaction. The nonce used by the
+/// store for atomic claim consumption stays entirely inside the writer.
+pub(super) struct SpaceProof<'a> {
+    envelope: commonfabric_core_protocol::interaction::Signed,
+    verifier: commonfabric_core_kernel::trusted::interaction::Verifier,
+    peer: &'a Peer,
+    instance: [u8; 32],
+    review: commonfabric_core_exec::space_instance::Review,
+}
+
+impl trusted::SessionCrypto for SpaceProof<'_> {
+    fn verify_principal(&self, key: &[u8; 32], payload: &[u8], signature: &[u8]) -> bool {
+        *key == self.peer.session.session_signing_key
+            && payload
+                == commonfabric_core_exec::space_instance::space_review_signing_bytes(&self.review)
+            && signature == self.envelope.signature
+            && self
+                .envelope
+                .verify(
+                    &self.verifier,
+                    &self.peer.verified.public_key,
+                    self.instance,
+                    super::views::plan().0,
+                    None,
+                )
+                .is_ok()
+    }
+    fn decode(&self, _: &str) -> Option<trusted::Evidence> {
+        None
+    }
+    fn disclosure_digest(&self, values: &Values) -> String {
+        ReviewCrypto.disclosure_digest(values)
+    }
+}
+
+impl Live {
+    pub(super) fn signed_space<'a>(
+        &mut self,
+        peer: &'a Peer,
+        message: &EventMessage,
+        verb: commonfabric_core_exec::space_instance::SpaceVerb<'_>,
+        time: i64,
+    ) -> Result<SpaceProof<'a>, commonfabric_core_exec::space_instance::AdminError> {
+        use crate::protocol::ReasonClass;
+        use commonfabric_core_exec::space_instance::{Review, ReviewError, ReviewSurface};
+        use commonfabric_core_identity::{did_from_public_key, space_digest};
+        use commonfabric_core_protocol::interaction::{Action, Authority, Body, Signed};
+        let invalid = ReasonClass::Evidence;
+        let envelope =
+            Signed::decode(message.evidence.as_deref().ok_or(invalid)?).map_err(|_| invalid)?;
+        let Body::Invoke(i) = &envelope.body else {
+            return Err(invalid.into());
+        };
+        let Action::Event(e) = &i.action else {
+            return Err(invalid.into());
+        };
+        let surface = match e.authority {
+            Authority::Space(1) => ReviewSurface::Shell,
+            Authority::Space(2) => ReviewSurface::Terminal,
+            Authority::Space(3) => ReviewSurface::Native,
+            _ => return Err(invalid.into()),
+        };
+        let space_id = self.core.space_id();
+        if peer.session.acts_for
+            || i.client_event_id != message.client_event_id
+            || i.created_at_ms as f64 != message.created_at_ms
+            || e.target.handler != verb.id() as u32
+            || e.target.instance != self.instance
+            || e.arguments != message.arguments
+            || verb.arguments() != message.arguments
+            || did_from_public_key(envelope.space.as_slice().try_into().map_err(|_| invalid)?)
+                .digest()
+                != space_id
+        {
+            return Err(invalid.into());
+        }
+        let (slot, anchor) = peer.verified.interaction.ok_or(invalid)?;
+        let verifier = trusted::interaction::Verifier {
+            slot,
+            anchor,
+            space_digest: space_digest(&envelope.space),
+        };
+        envelope
+            .verify(
+                &verifier,
+                &peer.verified.public_key,
+                self.instance,
+                super::views::plan().0,
+                None,
+            )
+            .map_err(|_| invalid)?;
+        let nonce = self
+            .core
+            .reviews()
+            .issue_nonce(
+                space_id,
+                verb.id(),
+                peer.session.principal,
+                false,
+                time,
+                60_000,
+            )
+            .map_err(|err| match err {
+                ReviewError::Store(e) => {
+                    commonfabric_core_exec::space_instance::AdminError::Store(e)
+                }
+                ReviewError::Refused(r) => {
+                    commonfabric_core_exec::space_instance::AdminError::Refused(r.class())
+                }
+            })?
+            .nonce;
+        Ok(SpaceProof {
+            envelope,
+            peer,
+            verifier,
+            instance: self.instance,
+            review: Review {
+                space_id,
+                verb_id: verb.id(),
+                args_digest: verb.args_digest(),
+                nonce,
+                gesture_time_ms: time,
+                surface,
+            },
+        })
+    }
+}
+
+impl SpaceProof<'_> {
+    pub(super) fn evidence(&self) -> commonfabric_core_exec::space_instance::ReviewEvidence {
+        commonfabric_core_exec::space_instance::ReviewEvidence {
+            review: self.review,
+            signature: self.envelope.signature.clone(),
+        }
+    }
+}
+
+impl super::Directory {
+    // SPACE-25 signs the verb and space. The omitted plan and instance must
+    // be the reserved pair before routing can select an application writer.
+    pub(crate) fn reserved_target(&self, id: [u8; 32], instance: [u8; 32], plan: [u8; 32]) -> bool {
+        plan == super::views::plan().0
+            && matches!(super::create::read_registration(&self.shared.root,id),
+            Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance)
+    }
+}

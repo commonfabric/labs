@@ -84,6 +84,17 @@ impl Routes {
         }
         *sequence = seq;
         let request = match kind {
+            43 => {
+                let failure = commonfabric_core_protocol::interaction::Failure::decode(&bytes)
+                    .map_err(|_| "Invalid interaction failure")?;
+                if let Ok(id) = failure.client_event_id.try_into() {
+                    self.deliver(
+                        Key::Event(id),
+                        Err(crate::ClientError::Protocol(format!("{:?}", failure.reason)).into()),
+                    );
+                }
+                return Ok(());
+            }
             5 => {
                 let (frame, ended) = FrameMessage::decode_batch(&bytes)?;
                 for item in frame.replies {
@@ -189,12 +200,16 @@ impl Client {
     }
 
     fn command(&self, bytes: Vec<u8>) -> Result<Command> {
-        let bytes = Routing {
-            session: self.session,
-            ..Default::default()
-        }
-        .attach(bytes)
-        .ok_or("Invalid request route")?;
+        let bytes = if matches!(bytes.get(5), Some(39..=42)) {
+            bytes
+        } else {
+            Routing {
+                session: self.session,
+                ..Default::default()
+            }
+            .attach(bytes)
+            .ok_or("Invalid request route")?
+        };
         if bytes.len() > self.limits.message as usize {
             return Err(usage("Request exceeds deployment limit").into());
         }

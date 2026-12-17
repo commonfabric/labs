@@ -1,6 +1,17 @@
 /** The byte transport for an authenticated compiled-row session. */
 
-import { type SigningKey, verifyPrincipalSignature } from "../identity/mod.ts";
+import {
+  didFromDigest,
+  didFromPublicKey,
+  type SigningKey,
+  verifyPrincipalSignature,
+} from "../identity/mod.ts";
+import {
+  checkedWelcome,
+  type Session,
+  sessionAnchor,
+  signInvocation,
+} from "../trusted/interaction.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import {
   type Bytes,
@@ -29,6 +40,8 @@ export function decodeRowDelivery(bytes: Bytes) {
 /** Credentials and capabilities fixed for the lifetime of a socket. */
 export interface SessionOptions {
   key: SigningKey;
+  /** SPACE-1 public keys retained by the trusted host for shared spaces. */
+  spaceKeys?: readonly Bytes[];
   identity: string;
   /** Requested authority and signed links in issuer order. */
   scope?: Bytes;
@@ -38,6 +51,14 @@ export interface SessionOptions {
   requires?: readonly string[];
   client?: { name: string; build: string };
   onEnd?: (message: EndSession) => void;
+}
+
+const signers = new WeakMap<WebSocket, (bytes: Bytes) => Bytes>();
+const bindings = new WeakMap<WebSocket, Session>();
+
+/** Returns the signing context for this socket until the lease ends. */
+export function interactionSession(socket: WebSocket) {
+  return bindings.get(socket);
 }
 
 const welcomes = new WeakMap<WebSocket, Welcome>();
@@ -92,6 +113,7 @@ export function authenticateSocket(
   const authority = new URL(socket.url).host;
   const ready = Promise.withResolvers<Welcome>();
   let nonce: Bytes | undefined;
+  let anchor: Bytes | undefined;
   let serverTime = 0n;
   let started = 0;
   let active = false;
@@ -143,13 +165,20 @@ export function authenticateSocket(
         started = performance.now();
         serverTime = message.time;
         nonce = crypto.getRandomValues(new Uint8Array(16));
+        const signature = key.sign(
+          signed("open", message.nonce, identity + authority),
+        );
+        anchor = sessionAnchor(
+          identity,
+          message.nonce,
+          nonce,
+          signature.subarray(0, 1952),
+        );
         socket.send(encodeControl({
           kind: "open",
           clientNonce: nonce,
           signingKey: key.did,
-          signature: key.sign(
-            signed("open", message.nonce, identity + authority),
-          ),
+          signature,
           understands: options.understands ?? ["base", "presence"],
           requires: options.requires ?? ["base"],
           scope: options.scope,
@@ -173,6 +202,28 @@ export function authenticateSocket(
           throw new Error("Invalid deployment signature");
         }
         schedule(message.expires, message.renewalNonce);
+        if (message.interaction && anchor) {
+          const binding = checkedWelcome(bytes, 0, anchor);
+          bindings.set(socket, binding);
+          const spaces = new Map([[key.did, key.publicKey]]);
+          for (const publicKey of options.spaceKeys ?? []) {
+            spaces.set(didFromPublicKey(publicKey), publicKey.slice());
+          }
+          let seq = 0n;
+          signers.set(socket, (bytes) => {
+            const event = decodeClientMessage(bytes);
+            if (
+              event.kind !== "event" || event.evidence || !event.planHash ||
+              event.space.length !== 64
+            ) return bytes;
+            const space = spaces.get(
+              didFromDigest(Uint8Array.fromHex(event.space)),
+            );
+            return space
+              ? signInvocation(event, space, binding, key, ++seq, 0)
+              : bytes;
+          });
+        }
         active = true;
         welcomes.set(socket, message);
         ready.resolve(message);
@@ -195,6 +246,8 @@ export function authenticateSocket(
   socket.addEventListener("message", receive);
   socket.addEventListener("close", () => {
     clearTimeout(timer);
+    bindings.delete(socket);
+    signers.delete(socket);
     socket.removeEventListener("message", receive);
     ready.reject(new Error("Session closed before welcome"));
   }, { once: true });
@@ -382,6 +435,8 @@ export class WebSocketRowTransport implements RowTransport {
     this.#removeSocketListeners = () => {
       socket.removeEventListener("open", open);
       socket.removeEventListener("close", close);
+      bindings.delete(socket);
+      signers.delete(socket);
       socket.removeEventListener("message", receive);
     };
     this.#setConnected(socket.readyState === WebSocket.OPEN);
@@ -435,6 +490,7 @@ export class WebSocketRowTransport implements RowTransport {
         this.#reset.delete(request.subId);
       }
     }
+    if (bytes[5] === 3) bytes = signers.get(socket)?.(bytes) ?? bytes;
     socket.send(bytes);
     return true;
   }

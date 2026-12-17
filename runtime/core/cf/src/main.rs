@@ -86,6 +86,8 @@ fn code(reply: &Value) -> u8 {
         Some("plan-changed") => 10,
         Some("not-found") => 11,
         Some("no-source") => 12,
+        Some("unknowable") => 13,
+        Some("fresh-gesture-required") => 14,
         _ => 1,
     }
 }
@@ -382,6 +384,8 @@ mod tests {
     fn exit_codes_distinguish_outcomes_and_all_refusal_classes() {
         let mut codes = std::collections::BTreeSet::new();
         for status in [
+            "unknowable",
+            "fresh-gesture-required",
             "committed",
             "error",
             "usage",
