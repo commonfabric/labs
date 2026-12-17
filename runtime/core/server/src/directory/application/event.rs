@@ -1909,9 +1909,25 @@ impl Execution<'_> {
                     template
                         .as_ref()
                         .map(|(_, t)| (t, installed.hash, handler, event.ingress)),
-                )
-                .map_err(|_| review_failure(peer, message))?
-                .ok_or_else(|| review_failure(peer, message))?;
+                );
+                // A paired setter is already visible to authorization. Audit
+                // the signed delivery before that prefix and any later commits.
+                if matches!(
+                    approval,
+                    Err(commonfabric_core_kernel::trusted::Refusal::Digest)
+                ) && let Some((action, _)) = &template
+                    && let Some(live) = self.live
+                {
+                    self.render_slice.set(
+                        live.original_action(peer, instance, handler, action, installed)
+                            .and_then(|original| {
+                                crate::directory::gesture::original_slice(peer, message, &original)
+                            }),
+                    );
+                }
+                let approval = approval
+                    .map_err(|_| review_failure(peer, message))?
+                    .ok_or_else(|| review_failure(peer, message))?;
                 let id = approval.id;
                 self.render_slice.set(approval.slice);
                 let consumed = ConsumedClaim {
@@ -4045,6 +4061,8 @@ impl super::Worker {
         );
         let execution = Execution {
             render_slice: Default::default(),
+            render_positions: None,
+            member_asset: None,
             windows: None,
             capture_provider: false,
             request: None,

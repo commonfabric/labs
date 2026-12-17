@@ -439,11 +439,13 @@ pub(super) fn collection<'a>(
                         |view, columns, row| {
                             use commonfabric_core_store::binding::Error;
                             let unavailable = || Error::Format("Unavailable member export");
+                            let asset = assets.installed_plan(PlanHash(row.plan));
                             let mut child = live
-                                .instance_plan(
+                                .instance_with_asset(
                                     peer,
                                     row.instance,
                                     installed.branch.as_ref().map(|(v, _)| v.branch_id),
+                                    asset,
                                 )
                                 .ok_or_else(unavailable)?;
                             if child.hash.0 != row.plan || child.branch.is_none() {
@@ -453,12 +455,16 @@ pub(super) fn collection<'a>(
                                 Ui::load(store, &child.plan, row.instance)
                                     .ok_or_else(unavailable)?,
                             );
-                            let mut data = live
-                                .execution()
+                            let mut execution = live.execution();
+                            execution.member_asset = asset;
+                            let mut data = execution
                                 .project_for(principal, Some(peer), row.instance, &child, false)
                                 .ok_or_else(unavailable)?;
-                            let verified = commonfabric_core_verify::verify_plan(&child.plan)
-                                .map_err(|_| unavailable())?;
+                            let verified = match asset {
+                                Some(asset) => asset.installed.verified(),
+                                None => commonfabric_core_verify::verify_plan(&child.plan)
+                                    .map_err(|_| unavailable())?,
+                            };
                             let (session, _) = data
                                 .policy
                                 .session(&data.session, 0, &data.labels)
@@ -503,19 +509,18 @@ pub(super) fn collection<'a>(
             },
             &mut |member, interface, field, labels| {
                 let id = *member.instance.as_bytes();
-                let mut child = live.instance_plan(
+                let asset = assets.installed_plan(member.plan)?;
+                let mut child = live.instance_with_asset(
                     peer,
                     id,
                     installed.branch.as_ref().map(|(v, _)| v.branch_id),
+                    Some(asset),
                 )?;
-                if child.hash != member.plan {
-                    return None;
-                }
                 child.ui = Some(Ui::load(store, &child.plan, id)?);
-                let mut data =
-                    live.execution()
-                        .project_for(principal, Some(peer), id, &child, true)?;
-                let provider = assets.installed_plan(member.plan)?.installed.verified();
+                let mut execution = live.execution();
+                execution.member_asset = Some(asset);
+                let mut data = execution.project_for(principal, Some(peer), id, &child, true)?;
+                let provider = asset.installed.verified();
                 let address = member
                     .resolve_text(eval.plan(), &provider, &data.world, interface, field, false)
                     .ok()?;

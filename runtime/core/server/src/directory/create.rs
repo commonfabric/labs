@@ -2,7 +2,7 @@
 //! space owns one database. Only the directory retains restore authority.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::Write,
     path::{Path, PathBuf},
@@ -307,9 +307,33 @@ impl SpaceSlot {
 
 type Slot = Arc<SpaceMutex<SpaceSlot>>;
 
+/// A space has at most one pending turn. More work after dequeue goes
+/// behind all spaces that were waiting when that turn started.
+#[derive(Default)]
+struct Maintenance {
+    queue: VecDeque<SpaceId>,
+    pending: BTreeSet<SpaceId>,
+}
+
+impl Maintenance {
+    fn insert(&mut self, id: SpaceId) -> bool {
+        if !self.pending.insert(id) {
+            return false;
+        }
+        self.queue.push_back(id);
+        true
+    }
+
+    fn pop_first(&mut self) -> Option<SpaceId> {
+        let id = self.queue.pop_front()?;
+        self.pending.remove(&id);
+        Some(id)
+    }
+}
+
 #[derive(Default)]
 struct Registry {
-    maintenance: BTreeSet<SpaceId>,
+    maintenance: Maintenance,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
 }
@@ -457,11 +481,9 @@ impl Sweeper {
                     let next = shared.registry.lock().unwrap().maintenance.pop_first();
                     if let Some(id) = next
                         && let Some(mut turn) = runtime.block_on(shared.maintenance_turn(id))
+                        && let Some(live) = turn.slot.live.as_mut()
                     {
                         turn.sweeping = true;
-                        let Some(live) = turn.slot.live.as_mut() else {
-                            continue;
-                        };
                         #[cfg(feature = "measure")]
                         super::measurement::record(
                             super::measurement::Observation::JournalMaintenance(true),
@@ -491,12 +513,12 @@ impl Sweeper {
                         );
                     }
                     if swept.elapsed() >= interval {
-                        shared
-                            .registry
-                            .lock()
-                            .unwrap()
-                            .maintenance
-                            .append(&mut deferred);
+                        {
+                            let mut registry = shared.registry.lock().unwrap();
+                            for id in std::mem::take(&mut deferred) {
+                                registry.maintenance.insert(id);
+                            }
+                        }
                         if let Err(error) = shared.collect_files() {
                             eprintln!("File collection failed: {error}");
                         }
@@ -512,33 +534,12 @@ impl Sweeper {
                         }
                         swept = Instant::now();
                     }
-                    if next.is_some() || !shared.registry.lock().unwrap().maintenance.is_empty() {
-                        continue;
-                    }
-                    // A socket's last strong reference wakes the sweeper.
-                    // Until then a subscribed space cannot become idle.
                     let retry = interval.saturating_sub(swept.elapsed());
-                    let mut delay = shared
-                        .registry
-                        .lock()
-                        .unwrap()
-                        .slots
-                        .values()
-                        .filter(|s| s.open && (signaled || !s.subscribed))
-                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
-                        .min();
-                    if !deferred.is_empty() {
-                        delay = Some(delay.map_or(retry, |d| d.min(retry)));
-                    }
-                    if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
-                        let files =
-                            Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
-                                .max(retry);
-                        delay = Some(delay.map_or(files, |d| d.min(files)));
-                    }
+                    // Check timers between turns even when writes keep the queue full.
+                    let mut delay = None;
                     match shared.catalog.earliest() {
                         Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
-                            Ok(wait) => delay = Some(delay.map_or(wait, |d| d.min(wait))),
+                            Ok(wait) => delay = Some(wait),
                             Err(_) => match shared.wake_due(SystemTime::now()) {
                                 Ok(n) if n > 0 => continue,
                                 result => {
@@ -554,6 +555,32 @@ impl Sweeper {
                             eprintln!("Directory schedule failed: {error}");
                             delay = Some(retry);
                         }
+                    }
+                    if !shared.registry.lock().unwrap().maintenance.queue.is_empty() {
+                        continue;
+                    }
+                    // A socket's last strong reference wakes the sweeper.
+                    // Until then a subscribed space cannot become idle.
+                    let parking = shared
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .slots
+                        .values()
+                        .filter(|s| s.open && (signaled || !s.subscribed))
+                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
+                        .min();
+                    if let Some(wait) = parking {
+                        delay = Some(delay.map_or(wait, |d| d.min(wait)));
+                    }
+                    if !deferred.is_empty() {
+                        delay = Some(delay.map_or(retry, |d| d.min(retry)));
+                    }
+                    if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
+                        let files =
+                            Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
+                                .max(retry);
+                        delay = Some(delay.map_or(files, |d| d.min(files)));
                     }
                     signaled = if let Some(delay) = delay {
                         receiver.recv_timeout(delay).is_ok()
@@ -1554,5 +1581,18 @@ impl Shared {
             body["spaceKey"] = serde_json::Value::String(hex(&key));
         }
         Some(body)
+    }
+}
+
+#[test]
+fn requeued_maintenance_waits_for_every_other_pending_space() {
+    let mut pending = Registry::default().maintenance;
+    for id in [1, 2, 3] {
+        assert!(pending.insert([id; 32]));
+    }
+    for expected in [1, 2, 3, 1] {
+        assert_eq!(pending.pop_first(), Some([expected; 32]));
+        assert!(pending.insert([expected; 32]));
+        assert!(!pending.insert([expected; 32]));
     }
 }

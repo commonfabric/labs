@@ -616,26 +616,53 @@ pub(super) struct Journal {
     incomplete: bool,
     frame_bytes: u64,
     pub(super) pending: bool,
-    backfilled: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    checkpoint: CheckpointResult,
 }
 
-/// One nonblocking checkpoint attempt on a separate connection. SQLite can
-/// backfill the entire log in one call, so run it outside the space turn.
+type CheckpointResult = std::sync::Arc<std::sync::Mutex<Option<Checkpoint>>>;
+
+/// A passive result belongs to this connection's data version. A commit
+/// can restart the WAL at frame one without shrinking the file.
+struct Checkpoint {
+    db: Connection,
+    version: i64,
+    log: u64,
+    remaining: u64,
+}
+
+fn data_version(db: &Connection) -> rusqlite::Result<i64> {
+    db.pragma_query_value(None, "data_version", |row| row.get(0))
+}
+
+/// Returns the logical frame counts only when SQLite acquired the checkpoint lock.
+fn passive(db: &Connection) -> HostResult<Option<(u64, u64)>> {
+    let (busy, log, done): (i32, i64, i64) =
+        db.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 || done < 0 || done > log {
+        return Ok(None);
+    }
+    Ok(Some((log as u64, (log - done) as u64)))
+}
+
+/// SQLite can backfill the entire log in one call. Run oversized attempts
+/// outside the writer turn and invalidate the result on any intervening write.
 pub(super) struct Passive {
     db: Connection,
-    backfilled: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    checkpoint: CheckpointResult,
 }
 
 impl Passive {
     pub(super) fn run(self) -> HostResult<()> {
-        let (busy, frames, done): (i32, i64, i64) =
-            self.db
-                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?;
-        if busy == 0 && frames >= 0 && done == frames {
-            self.backfilled
-                .store(done as u64, std::sync::atomic::Ordering::Release);
+        let version = data_version(&self.db)?;
+        if let Some((log, remaining)) = passive(&self.db)? {
+            *self.checkpoint.lock().unwrap() = Some(Checkpoint {
+                db: self.db,
+                version,
+                log,
+                remaining,
+            });
         }
         Ok(())
     }
@@ -665,7 +692,7 @@ impl Journal {
                         .pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?
                         + 24,
                     pending: false,
-                    backfilled: Default::default(),
+                    checkpoint: Default::default(),
                     log,
                     source: reader(store.path())?,
                     incomplete,
@@ -735,15 +762,31 @@ impl Journal {
     /// Bounds the remaining checkpoint work under the space turn. A pinned
     /// reader leaves maintenance pending for the next sweep.
     pub(super) fn maintain(&mut self, budget: u64) -> HostResult<Option<Passive>> {
-        let frames = self.frames()?;
-        self.pending = frames != 0;
+        // The allocation only bounds the cost of a fresh PASSIVE. It can
+        // cover several generations and says nothing about backfill progress.
+        let allocation = self.frames()?;
+        self.pending = allocation != 0;
+        let prior = self.checkpoint.lock().unwrap().take();
         if !self.pending {
             return Ok(None);
         }
-        let done = self
-            .backfilled
-            .swap(0, std::sync::atomic::Ordering::Acquire);
-        if frames.saturating_sub(done) > budget {
+        let _frames = if allocation <= budget {
+            self.log.busy_timeout(std::time::Duration::ZERO)?;
+            let result = passive(&self.log);
+            self.log.busy_timeout(std::time::Duration::from_secs(5))?;
+            let Some((log, remaining)) = result? else {
+                return Ok(None);
+            };
+            if remaining > budget {
+                return Ok(None);
+            }
+            log
+        } else if let Some(prior) = prior
+            && prior.remaining <= budget
+            && data_version(&prior.db)? == prior.version
+        {
+            prior.log
+        } else {
             let db = Connection::open_with_flags(
                 self.path.with_extension("entries"),
                 rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
@@ -752,9 +795,9 @@ impl Journal {
             db.execute_batch("PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;")?;
             return Ok(Some(Passive {
                 db,
-                backfilled: self.backfilled.clone(),
+                checkpoint: self.checkpoint.clone(),
             }));
-        }
+        };
         self.log.busy_timeout(std::time::Duration::ZERO)?;
         let result = self
             .log
@@ -768,7 +811,7 @@ impl Journal {
             self.log
                 .execute("INSERT OR REPLACE INTO origin SELECT * FROM origin", [])?;
             #[cfg(feature = "measure")]
-            super::measurement::record(super::measurement::Observation::JournalFrames(frames));
+            super::measurement::record(super::measurement::Observation::JournalFrames(_frames));
         }
         Ok(None)
     }
@@ -1678,7 +1721,7 @@ fn restore_checkpoint_respects_the_frame_budget() -> HostResult<()> {
         source: Connection::open_in_memory()?,
         incomplete: true,
         pending: true,
-        backfilled: Default::default(),
+        checkpoint: Default::default(),
     };
     let frames = journal.frames()?;
     assert!(frames > 1);
@@ -1713,7 +1756,7 @@ fn oversized_journal_recovers_after_a_pinned_reader() -> HostResult<()> {
         incomplete: true,
         frame_bytes: page + 24,
         pending: true,
-        backfilled: Default::default(),
+        checkpoint: Default::default(),
     };
     assert!(journal.frames()? > 4096);
     journal.maintain(4096)?.unwrap().run()?;
@@ -1749,5 +1792,54 @@ fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
         params![record.position, rmp_serde::to_vec(&record)?],
     )?;
     assert!(covers(&log, &state)?);
+    Ok(())
+}
+
+#[test]
+fn reused_wal_recovers_after_reader_release_and_bounds_the_next_large_write() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("restore");
+    let log = entries(&path)?;
+    log.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO origin VALUES(1,zeroblob(32));")?;
+    let reader = entries(&path)?;
+    let page = log.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?;
+    let mut journal = Journal {
+        path,
+        log,
+        source: Connection::open_in_memory()?,
+        incomplete: true,
+        frame_bytes: page + 24,
+        pending: true,
+        checkpoint: Default::default(),
+    };
+    let large = "INSERT INTO history VALUES(?,zeroblob(?))";
+    journal.log.execute(large, [1, page * 4200])?;
+    journal.maintain(4096)?.unwrap().run()?;
+    // SQLite restarts at frame one while keeping the allocation on disk.
+    journal.log.execute("INSERT INTO bounds VALUES(42)", [])?;
+    reader.execute_batch("BEGIN; SELECT * FROM bounds;")?;
+    journal.log.execute("INSERT INTO bounds VALUES(43)", [])?;
+    if let Some(job) = journal.maintain(4096)? {
+        job.run()?;
+    }
+    assert!(journal.pending);
+    reader.execute_batch("COMMIT")?;
+    for _ in 0..3 {
+        if let Some(job) = journal.maintain(4096)? {
+            job.run()?;
+        } else if !journal.pending {
+            break;
+        }
+    }
+    assert!(!journal.pending, "released reader still blocks truncation");
+    journal.log.execute(large, [2, page * 4200])?;
+    journal.maintain(4096)?.unwrap().run()?;
+    journal.log.execute(large, [3, page * 4100])?;
+    journal
+        .maintain(4096)?
+        .expect("reused pages need passive backfill outside the turn")
+        .run()?;
+    assert!(journal.maintain(4096)?.is_none());
+    assert!(!journal.pending);
     Ok(())
 }

@@ -93,6 +93,18 @@ pub fn seed_members(
             .map(|link| decode_executable(&link.plan_bytes).unwrap())
             .find(|p| p.interface.provides.contains_key(&interface))
             .unwrap();
+        for sub in provider.sub_plans.values() {
+            if let SubPlanTarget::Plan { hash } = sub.target {
+                let link = compiled
+                    .links
+                    .iter()
+                    .find(|l| l.plan_hash == hash.0)
+                    .unwrap();
+                let path = dir.join(format!("{}.plan", hex(&hash.0)));
+                fs::write(&path, &link.plan_bytes).unwrap();
+                paths.push(path);
+            }
+        }
         for i in 0..count {
             provider.header.lineage = LineageId([10 + i; 32]);
             // Give the live text ordering fixture two different defaults.

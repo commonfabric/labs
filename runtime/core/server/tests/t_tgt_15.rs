@@ -618,6 +618,7 @@ async fn t_tgt_15_ordinary_and_reviewed_pairs() {
     }
     let tmp = tempfile::tempdir().unwrap();
     burst(tmp.path(), true).await;
+    assert_original_disclosure(tmp.path(), 10, 78, 1).unwrap();
 }
 
 #[tokio::test]
@@ -2071,7 +2072,6 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
 
 #[tokio::test]
 async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -> HostResult<()> {
-    use commonfabric_core_store::log::{read_batch, trim_batch_log};
     let tmp = tempfile::tempdir()?;
     let dir = tmp.path();
     let source = BOARD.replace(
@@ -2096,12 +2096,51 @@ async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -
         matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
         "{frame:?}"
     );
+    // Commit a separate edit before submitting another review of the original delivery.
+    let mut setter = Setter::new(
+        session.clone(),
+        key(7).public_key(),
+        wire::Target {
+            instance,
+            handler: lock.exports.active["verb:entry#default.edit"],
+            owning_row: None,
+        },
+        hash.0,
+    )
+    .unwrap();
+    let edit = setter
+        .edit(
+            &key(1),
+            now(),
+            [6; 16],
+            2,
+            78,
+            arguments(&[(0, call::Value::text(&"Changed".into()))].into()).unwrap(),
+        )
+        .unwrap();
+    let frame = FrameMessage::decode_batch(&exchange(&mut browser, edit[0].clone()).await)?.0;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    let stale = reviewed(&first, &session, instance, &plan, hash.0, 79, None);
+    let frame = FrameMessage::decode_batch(&exchange(&mut browser, stale).await)?.0;
+    assert!(
+        matches!(&frame.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
+        "{frame:?}"
+    );
     drop(browser);
     server.stop().await;
-    let file = installed::path(dir, 7);
+    assert_original_disclosure(dir, 7, 77, 0)?;
+    assert_original_disclosure(dir, 7, 79, 0)
+}
+
+fn assert_original_disclosure(dir: &Path, space: u8, nonce: u8, index: usize) -> HostResult<()> {
+    use commonfabric_core_store::log::{read_batch, trim_batch_log};
+    let file = installed::path(dir, space);
     let batch: u64 = rusqlite::Connection::open(&file)?.query_row(
         "SELECT batch FROM events WHERE retry_key=?",
-        [[77u8; 32]],
+        [[nonce; 32]],
         |r| r.get(0),
     )?;
     let mut store = Store::open(&file)?;
@@ -2109,7 +2148,7 @@ async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -
     let record = store
         .read(|s| read_batch(s, s.image_positions()?.generation, batch))?
         .unwrap();
-    let evidence = record.events[0]
+    let evidence = record.events[index]
         .evidence
         .as_ref()
         .unwrap()
@@ -2122,7 +2161,7 @@ async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -
         payload[payload.len() - 96..payload.len() - 64]
     );
     assert!(slice.windows(4).any(|w| w == b"Room"));
-    assert!(slice.ends_with(&hash.0));
+    assert!(slice.ends_with(&record.events[index].plan_hash));
     store.park()?;
     Ok(())
 }
@@ -2442,8 +2481,10 @@ async fn live_text_order_requires_access_on_main_and_branch() -> HostResult<()> 
             .replace("type BlobRef", "type BlobRef,type Text")
             .replace(
                 "interface Pin {",
-                r#"interface Pin { body:Default<Text,"Zulu">;"#,
+                r#"const Badge = pattern((s: PatternState<{}>) => ({[UI]:<span>Badge</span>}));
+            interface Pin { body:Default<Text,"Zulu">;"#,
             )
+            .replace("<strong>", "<strong><Badge/>")
             .replace(r#"title: "Note","#, r#"title:s.body,name:"note","#)
             .replace(r#"title: "Poll","#, r#"title:s.body,name:"poll","#)
             .replace(
@@ -2549,7 +2590,11 @@ async fn live_text_order_requires_access_on_main_and_branch() -> HostResult<()> 
             let reply = exchange(&mut tab, request.encode_scoped(scope)?).await;
             let work = measure::take();
             if index == 1 && !hidden {
-                assert_eq!(work.plan_scans, 0, "{work:?}");
+                assert_eq!(
+                    (work.plan_scans, work.plan_verifications),
+                    (0, 0),
+                    "{work:?}"
+                );
                 assert!(
                     work.interface_steps > 0 && work.interface_steps < 1000,
                     "{work:?}"

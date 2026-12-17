@@ -38,6 +38,7 @@ pub struct Work {
     pub all_space_rows: usize,
     pub interface_steps: usize,
     pub plan_scans: usize,
+    pub plan_verifications: usize,
     pub directory_bytes: usize,
     pub other_syncs: usize,
     pub wakes: Vec<[u8; 32]>,
@@ -223,6 +224,7 @@ pub fn child() -> bool {
                         Observation::JournalAppend(active) => APPENDING.set(active),
                         Observation::Message(kind) => w.messages.push(kind),
                         Observation::DisclosureChanged => w.changed += 1,
+                        Observation::PlanVerification => w.plan_verifications += 1,
                         Observation::Rows(n) => w.materialized += n,
                         Observation::Arena(..)
                         | Observation::JournalMaintenance(_)

@@ -413,6 +413,8 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 struct Execution<'a> {
     // Gesture evidence belongs to the admission even when the handler refuses.
     render_slice: std::cell::Cell<Option<Vec<u8>>>,
+    render_positions: Option<Positions>,
+    member_asset: Option<&'a crate::http::PlanAsset>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture_provider: bool,
     request: Option<crate::connectors::RequestWrite>,
@@ -527,6 +529,8 @@ impl Live {
     fn execution(&self) -> Execution<'_> {
         Execution {
             render_slice: Default::default(),
+            render_positions: None,
+            member_asset: None,
             windows: None,
             capture_provider: false,
             request: None,
@@ -648,6 +652,39 @@ impl Execution<'_> {
                 scope != Scope::PerSession && id == owner(instance, principal, scope)
             }
         };
+        let stored_relations = |s: &commonfabric_core_store::binding::Snapshot<'_>| {
+            s.relations()
+                .into_iter()
+                .filter(|key| {
+                    key.lineage == plan.header.lineage
+                        && plan
+                            .relations
+                            .get(&key.relation)
+                            .is_some_and(|d| d.scope != Scope::PerSession)
+                })
+                .collect::<Vec<_>>()
+        };
+        let historical = self
+            .render_positions
+            .filter(|p| {
+                p.space != head.space_position
+                    || p.user
+                        .is_some_and(|u| u != *head.partitions.get(&partition).unwrap_or(&0))
+            })
+            .map(|positions| {
+                reader.read(|s| {
+                    let relations = stored_relations(s);
+                    commonfabric_core_store::log::rebuild_at_positions(
+                        s,
+                        head.generation,
+                        positions.space,
+                        positions.user.map(|u| (partition, u)),
+                        &relations,
+                    )
+                })
+            })
+            .transpose()
+            .ok()?;
         // Only the independent load oracle and historical replay read a full
         // relation from the snapshot. Live reads share the sequenced root.
         let relation_rows = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
@@ -655,6 +692,14 @@ impl Execution<'_> {
          -> commonfabric_core_store::binding::Result<
             Vec<commonfabric_core_store::image::Row>,
         > {
+            if let Some(rows) = &historical {
+                return Ok(rows
+                    .get(&key)
+                    .into_iter()
+                    .flat_map(|r| r.values().cloned())
+                    .map(Into::into)
+                    .collect());
+            }
             let Some(live) = self.live.filter(|_| !read::check_loads()) else {
                 return Ok(snapshot
                     .scan_relation(key)?
@@ -729,17 +774,7 @@ impl Execution<'_> {
             // candidates from the retained base and the staged overlay keys.
             let mut base = reader
                 .read(|s| {
-                    let relations = s
-                        .relations()
-                        .into_iter()
-                        .filter(|key| {
-                            key.lineage == plan.header.lineage
-                                && plan
-                                    .relations
-                                    .get(&key.relation)
-                                    .is_some_and(|d| d.scope != Scope::PerSession)
-                        })
-                        .collect::<Vec<_>>();
+                    let relations = stored_relations(s);
                     commonfabric_core_store::log::rebuild_at_batch(
                         s,
                         head.generation,
@@ -1622,8 +1657,9 @@ impl Execution<'_> {
             // Home parameters as it does for the view itself.
             let assets;
             let checked;
-            let verified: VerifiedPlan = if installed.branch.is_none() && !plan.sub_plans.is_empty()
-            {
+            let verified: VerifiedPlan = if let Some(asset) = self.member_asset {
+                asset.installed.verified()
+            } else if installed.branch.is_none() && !plan.sub_plans.is_empty() {
                 assets = self
                     .application
                     .assets(self.core?.store(), installed.hash)

@@ -569,6 +569,34 @@ impl Live {
         self.review_action(peer, instance, handler, action, Review::Fresh(dictionary))
     }
 
+    /// Reconstructs a refused disclosure for audit only. It cannot authorize an event.
+    pub(super) fn original_action(
+        &self,
+        peer: &Peer,
+        instance: [u8; 32],
+        handler: HandlerId,
+        action: &commonfabric_core_abi::space::TemplateReview,
+        installed: &InstancePlan,
+    ) -> Option<Action> {
+        let mut execution = self.execution();
+        execution.render_positions = Some(action.positions);
+        let data = execution.project_for(
+            peer.session.principal,
+            Some(peer),
+            instance,
+            installed,
+            true,
+        )?;
+        let mut original = self.compose_projection(peer, installed, true, data, 0)?;
+        self.review_action(
+            peer,
+            instance,
+            handler,
+            action,
+            Review::Shared(installed.hash, &mut original),
+        )
+    }
+
     pub(super) fn review_action(
         &self,
         peer: &Peer,

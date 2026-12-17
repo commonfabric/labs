@@ -244,6 +244,32 @@ pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
     Ok(header)
 }
 
+/// Reconstructs the latest retained batch within both clocks of a delivered
+/// render. A batch that only touched other users can share these positions.
+pub fn rebuild_at_positions(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    space: u64,
+    user: Option<(u32, u64)>,
+    relations: &[RelationKey],
+) -> Result<RebuiltState> {
+    let db = snapshot.db();
+    let mut batch = head_batch(db)?;
+    let floor = history_floor(snapshot)?;
+    while batch > floor {
+        let header = read_batch_header(db, batch)?;
+        if header.space_position <= space
+            && user.is_none_or(|(part, position)| {
+                header.partition_positions.get(&part).copied().unwrap_or(0) <= position
+            })
+        {
+            break;
+        }
+        batch -= 1;
+    }
+    rebuild_at_batch(snapshot, generation, batch, relations)
+}
+
 /// Rewinds the named relations from the snapshot's head to a retained batch.
 pub fn rebuild_at_batch(
     snapshot: &Snapshot<'_>,

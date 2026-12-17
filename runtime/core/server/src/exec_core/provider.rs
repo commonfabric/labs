@@ -203,33 +203,14 @@ impl<'a> Provider<'a> {
                     if let Some(binding) = seed.members.get(&input.0)
                         && !provider.inputs.contains_key(&input)
                     {
-                        let TypeDef::Reference {
-                            kind: RefKind::Members { interface },
-                        } = plan.types[plan.inputs[&input].ty.0 as usize]
-                        else {
-                            return Err("Expected member input".into());
-                        };
-                        let live_order =
-                            plan.interface
-                                .text_contracts
-                                .get(&interface)
-                                .is_some_and(|fields| {
-                                    fields.contains_key(&ExportFieldId(binding.order))
-                                });
-                        let rows = project(
-                            Id::from_bytes(binding.collection),
-                            (!live_order).then_some(FieldId(binding.order)),
-                            labels,
-                        )?;
                         provider.load_members(
                             evaluator,
-                            None,
                             labels,
                             input,
                             binding,
                             classes,
                             &|id| check(classes, id),
-                            Some(rows),
+                            &mut project,
                             text,
                             None,
                         )?;
@@ -245,13 +226,16 @@ impl<'a> Provider<'a> {
     fn load_members(
         &mut self,
         evaluator: &Evaluator,
-        snapshot: Option<&binding::Snapshot>,
         labels: &mut LabelDictionary,
         input: InputId,
         binding: &MemberInput,
         classes: &LabelStore,
         check: &dyn Fn(u32) -> HostResult<()>,
-        projected: Option<Vec<(Id, InterfaceRow)>>,
+        project: impl FnOnce(
+            Id,
+            Option<FieldId>,
+            &mut LabelDictionary,
+        ) -> binding::Result<Vec<(Id, InterfaceRow)>>,
         text: &mut MemberText<'_>,
         mounted: Option<&BTreeSet<InterfaceId>>,
     ) -> HostResult<()> {
@@ -272,25 +256,18 @@ impl<'a> Provider<'a> {
         let mut rows = Vec::new();
         let collection = Id::from_bytes(binding.collection);
         let order = FieldId(binding.order);
-        let mut entries = Vec::new();
-        let classes_in_order = if let Some(projected) = projected {
-            entries = projected;
-            entries
-                .iter()
-                .map(|(_, row)| {
-                    let Some(field @ InterfaceCell::Value(_)) = row.fields.get(&order.0) else {
-                        return Err("Missing member order".into());
-                    };
-                    Ok((row.existence, field.label(), row.allow_skip))
-                })
-                .collect::<HostResult<Vec<_>>>()?
-        } else {
-            snapshot
-                .ok_or("Missing member snapshot")?
-                .interface_classes(collection, order)?
-        };
-        for (row, field, _) in classes_in_order {
-            for class in [row, field] {
+        let order_field = ExportFieldId(order.0);
+        let live_order = plan
+            .interface
+            .text_contracts
+            .get(&interface)
+            .is_some_and(|fields| fields.contains_key(&order_field));
+        let mut entries = project(collection, (!live_order).then_some(order), labels)?;
+        for (_, row) in &entries {
+            let Some(InterfaceCell::Value(field)) = row.fields.get(&order.0) else {
+                return Err("Missing member order".into());
+            };
+            for class in [row.existence, field.label] {
                 check(class)?;
                 let mark = labels.intern(portable_class(classes, class)?)?;
                 existence = labels.join_ids(&existence, &mark)?;
@@ -299,25 +276,10 @@ impl<'a> Provider<'a> {
         if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
             return Err("Member order unavailable".into());
         }
-        if let Some(snapshot) = snapshot {
-            snapshot.scan_interface(collection, order, false, |id, row| {
-                if entries.len() >= 65_536 {
-                    return Err(binding::Error::Format("Member input limit exceeded"));
-                }
-                entries.push((id, row));
-                Ok(true)
-            })?;
-        }
         // A live text contract replaces the packed key. Authorize the
         // complete order before constructing any observable ordinal.
-        let order_field = ExportFieldId(order.0);
-        let mut live_order = BTreeMap::new();
-        if plan
-            .interface
-            .text_contracts
-            .get(&interface)
-            .is_some_and(|fields| fields.contains_key(&order_field))
-        {
+        let mut live_keys = BTreeMap::new();
+        if live_order {
             for (id, row) in &entries {
                 let Some(InterfaceCell::Value(cell)) = row.fields.get(&order.0) else {
                     return Err("Missing member order".into());
@@ -342,10 +304,10 @@ impl<'a> Provider<'a> {
                 let Value::Text(key) = &*value.value else {
                     return Err("Invalid text order".into());
                 };
-                live_order.insert(*id, (key.index_key().to_vec(), value));
+                live_keys.insert(*id, (key.index_key().to_vec(), value));
             }
             entries.sort_unstable_by(|(a, _), (b, _)| {
-                live_order[a].0.cmp(&live_order[b].0).then(a.cmp(b))
+                live_keys[a].0.cmp(&live_keys[b].0).then(a.cmp(b))
             });
         }
         for (id, row) in entries {
@@ -380,7 +342,7 @@ impl<'a> Provider<'a> {
             let mut fields = BTreeMap::new();
             for (field, column) in &contract.outputs {
                 if *field == order_field
-                    && let Some((_, value)) = live_order.remove(&id)
+                    && let Some((_, value)) = live_keys.remove(&id)
                 {
                     fields.insert(field.0, value);
                     continue;
@@ -493,7 +455,6 @@ impl<'a> Provider<'a> {
             if let Some(binding) = read.host.seed.members.get(&input.0) {
                 provider.load_members(
                     evaluator,
-                    Some(snapshot),
                     labels,
                     input,
                     binding,
@@ -502,7 +463,25 @@ impl<'a> Provider<'a> {
                         read.roots
                             .check_local(read.actor, read.labels, std::iter::once(id))
                     },
-                    None,
+                    |collection, order, dictionary| {
+                        snapshot.projected_interfaces(
+                            collection,
+                            order,
+                            None,
+                            &[],
+                            |source, row| {
+                                commonfabric_core_exec::members::Projection::stored(
+                                    evaluator,
+                                    dictionary,
+                                    read.labels,
+                                    source,
+                                    snapshot.get(source.key(), &source.row)?.as_ref(),
+                                    row,
+                                )
+                            },
+                            |_, _, _| Err(binding::Error::Format("Unexpected branch projection")),
+                        )
+                    },
                     &mut |member, interface, field, labels| {
                         read.member_text(
                             evaluator.plan(),

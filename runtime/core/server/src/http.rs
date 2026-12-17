@@ -89,6 +89,18 @@ impl RetainedPlans {
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: InstalledPlan,
+    executable: std::sync::OnceLock<Arc<ExecutablePlan>>,
+}
+
+impl PlanAsset {
+    /// Keeps the directory's shared executable alive for the lifetime of its verification.
+    pub(crate) fn executable(&self, bytes: &[u8]) -> Option<Arc<ExecutablePlan>> {
+        (self.bytes.as_ref() == bytes).then(|| {
+            self.executable
+                .get_or_init(|| Arc::new(self.installed.verified().executable().clone()))
+                .clone()
+        })
+    }
 }
 
 /// The native compiler writes named files alongside the executable hashes.
@@ -248,6 +260,10 @@ impl PlanAssets {
                 .iter()
                 .map(|hash| &assets.entries[hash].installed)
                 .collect();
+            #[cfg(feature = "measure")]
+            crate::directory::measurement::record(
+                crate::directory::measurement::Observation::PlanVerification,
+            );
             let installed = InstalledPlan::install_with_imports(
                 &encode_executable(&executable)?,
                 ready,
@@ -258,6 +274,7 @@ impl PlanAssets {
                 ready,
                 PlanAsset {
                     bytes: Bytes::from(bytes),
+                    executable: Default::default(),
                     installed,
                 },
             );

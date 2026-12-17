@@ -351,6 +351,7 @@ pub mod measurement {
     pub enum Observation {
         Rows(usize),
         DisclosureChanged,
+        PlanVerification,
         Message(u8),
         Arena(
             super::SpaceId,

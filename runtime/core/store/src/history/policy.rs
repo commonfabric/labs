@@ -346,7 +346,9 @@ impl Policy {
                     return Err(Error::WriteDenied(location));
                 }
             }
-            if [p.declared_floor, p.existence, floor].contains(&Some(id)) {
+            if [p.declared_floor, p.existence, floor].contains(&Some(id))
+                || (location.field.is_none() && p.write_ceiling == Some(id))
+            {
                 declared.confidentiality =
                     join_confidentiality(&declared.confidentiality, &rule.label.confidentiality);
             }
