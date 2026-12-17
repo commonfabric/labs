@@ -290,14 +290,24 @@ impl<'a> Lower<'a, '_> {
             _ => ty,
         };
         let source = match self.plan.types[v.ty.0 as usize] {
-            TypeDef::Optional { value } if payload != ty => value,
+            TypeDef::Optional { value } => value,
             _ => v.ty,
         };
-        if self.plan.types[payload.0 as usize] == TypeDef::String
+        if source != payload
             && matches!(self.plan.types[source.0 as usize], TypeDef::Enum { .. })
+            && matches!(
+                self.plan.types[payload.0 as usize],
+                TypeDef::String | TypeDef::Enum { .. }
+            )
         {
-            let string = self.map_optional(f, v, Self::stringify)?;
-            return self.convert_value(f, string, ty);
+            if payload == ty {
+                let present = self.present(f, v)?;
+                return self.convert_scalar_cases(f, present, ty);
+            }
+            let converted = self.map_optional(f, v, |this, arm, value| {
+                this.convert_scalar_cases(arm, value, payload)
+            })?;
+            return self.convert_value(f, converted, ty);
         }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
@@ -830,7 +840,7 @@ impl<'a> Lower<'a, '_> {
         self.cast_value(f, v, ty, e.span())
     }
 
-    fn enum_tag(&self, f: &Frame, ty: TypeId, name: &Text) -> Result<u32> {
+    pub(super) fn enum_tag(&self, f: &Frame, ty: TypeId, name: &Text) -> Result<u32> {
         let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] else {
             return Err(f.fail("expected an enum"));
         };
@@ -929,6 +939,7 @@ impl<'a> Lower<'a, '_> {
     /// Tests a value without replacing the operand returned by short circuiting.
     pub(super) fn truthy(&mut self, f: &mut Frame, v: Value) -> Result<Value> {
         use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+        let v = self.widen_enum(f, v)?;
         let boolean = self.ty(TypeDef::Bool);
         match self.plan.types[v.ty.0 as usize] {
             TypeDef::Optional { value } => {

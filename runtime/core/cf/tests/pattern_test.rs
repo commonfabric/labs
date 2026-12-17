@@ -2326,3 +2326,134 @@ export const access = test("copied row access", t => {
         "ben.sees(app.copies, [{ note: undefined }])"
     );
 }
+
+#[test]
+fn record_push_matches_enum_cases_by_text_and_defaults_only_absent_values() {
+    let dir = scenario(
+        r#"import { Default, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type Mode = "archived" | "closed" | "open";
+type State = { items: { mode: Mode }[]; optional: { mode?: Mode }[]; saved: { mode: Default<Mode, "archived"> }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { mode: "closed" | "open" } = { mode: "open" };
+  s.items.push(draft);
+});
+const save = handler<{ mode?: "closed" | "open" }, State>((event, s) => {
+  const draft: { mode?: "closed" | "open" } = { mode: event.mode };
+  s.optional.push(draft);
+  s.saved.push(draft);
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), save: save(s), items: s.items, optional: s.optional, saved: s.saved,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("enum columns", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [], optional: [], saved: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sends(app.save, { mode: "closed" }),
+    ada.sends(app.save, {}),
+    ada.sees(app.items, [{ mode: "open" }]),
+    ada.sees(app.optional, [{ mode: "closed" }, { mode: undefined }]),
+    ada.sees(app.saved, [{ mode: "closed" }, { mode: "archived" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn draft_enum_truthiness_uses_the_case_text() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { active: boolean }[]; titles: { title: string }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { mode: "" | "open" } = { mode: "" };
+  s.items.push({ active: !draft.mode });
+  s.titles.push({ title: draft.mode ? "yes" : "no" });
+});
+const open = handler<{}, State>((_, s) => {
+  const draft: { mode: "" | "open" } = { mode: "open" };
+  s.items.push({ active: !draft.mode });
+  s.titles.push({ title: draft.mode ? "yes" : "no" });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), open: open(s), items: s.items, titles: s.titles,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("enum truthiness", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [], titles: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sends(app.open, {}),
+    ada.sees(app.items, [{ active: true }, { active: false }]),
+    ada.sees(app.titles, [{ title: "no" }, { title: "yes" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn interpolates_narrowed_optional_strings_and_enums() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { note?: string } = { note: "A" };
+  s.items.push({ title: draft.note ? `${draft.note}` : "fallback" });
+});
+const save = handler<{ mode?: "" | "open" }, State>(({ mode }, s) => {
+  const draft: { mode?: "" | "open" } = { mode };
+  s.items.push({ title: draft.mode ? `[${draft.mode}]` : "fallback" });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), save: save(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("narrowed templates", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sends(app.save, { mode: "open" }),
+    ada.sends(app.save, { mode: "" }),
+    ada.sends(app.save, {}),
+    ada.sees(app.items, [{ title: "A" }, { title: "[open]" }, { title: "fallback" }, { title: "fallback" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn local_collections_store_enum_values_as_strings() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string; found: boolean; list: string }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { mode: "open" | "closed" } = { mode: "open" };
+  const m = new Map<string, string>();
+  m.set("mode", draft.mode);
+  const modes = new Set<string>();
+  modes.add(draft.mode);
+  const titles: string[] = [];
+  titles.push(draft.mode);
+  s.items.push({ title: m.get("mode") ?? "missing", found: modes.has("open"), list: titles.join(",") });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("string collections", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{ title: "open", found: true, list: "open" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}

@@ -1035,7 +1035,9 @@ impl<'a> Lower<'a, '_> {
                         .ok_or_else(|| f.fail("invalid template escape"))?;
                     parts.push(self.literal(f, TypeDef::String, Literal::String { value: text }));
                     if let Some(e) = template.expressions.get(i) {
+                        // The checker requires a printable scalar at each interpolation.
                         let v = self.expr(f, e)?;
+                        let v = self.present(f, v)?;
                         parts.push(self.stringify(f, v)?);
                     }
                 }
@@ -1592,8 +1594,15 @@ impl<'a> Lower<'a, '_> {
         match &self.plan.types[value.ty.0 as usize] {
             TypeDef::Enum { cases: names } => {
                 for (tag, name) in names.clone() {
-                    let ty = self.ty(TypeDef::String);
-                    let constant = self.constant(ty, Literal::String { value: name });
+                    // Tags are local to each enum. Match the source text in the target.
+                    let (ty, literal) =
+                        if matches!(self.plan.types[target.0 as usize], TypeDef::Enum { .. }) {
+                            let tag = self.enum_tag(f, target, &name)?;
+                            (target, Literal::Enum { tag })
+                        } else {
+                            (self.ty(TypeDef::String), Literal::String { value: name })
+                        };
+                    let constant = self.constant(ty, literal);
                     cases.push((tag, ty, Operation::Constant { constant }));
                 }
             }
@@ -2562,6 +2571,15 @@ impl<'a> Lower<'a, '_> {
             Expression::CallExpression(c) if matches!(self.graph.operation(&f.file,c)?,Ty::Author(n) if n=="fetch") => {
                 self.enqueue_fetch(f, c)
             }
+            Expression::CallExpression(c)
+                if matches!(self.graph.operation(&f.file, c)?, Ty::Method(t, n)
+                    if matches!((t.as_ref(), n.as_str()),
+                        (Ty::Map(..), "set") | (Ty::Set(_), "add") | (Ty::Array(..), "forEach")
+                        | (Ty::Array(_, crate::types::Mode::Mutable), "push"))) =>
+            {
+                self.intrinsic(f, c)?;
+                Ok(())
+            }
             Expression::CallExpression(c) if self.graph.writes(&f.file, c) => {
                 let Some(m) = c.callee.as_member_expression() else {
                     return Err(f.fail("use a bound write operation"));
@@ -2706,12 +2724,7 @@ impl<'a> Lower<'a, '_> {
                 }
             }
             Expression::CallExpression(c) => {
-                if matches!(self.graph.operation(&f.file,c)?,Ty::Method(t,n) if (n=="set" && matches!(t.as_ref(),Ty::Map(..))) || (n=="forEach" && matches!(t.as_ref(),Ty::Array(..))))
-                {
-                    self.intrinsic(f, c)?;
-                } else {
-                    self.call(f, c)?;
-                }
+                self.call(f, c)?;
                 Ok(())
             }
             _ => Err(f.fail("use a handler call or state assignment")),

@@ -3,6 +3,24 @@
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
 
+impl Frame {
+    fn collection_write(&mut self, collection: &mut Value) {
+        collection.trace.extend(self.branch.iter().cloned());
+        let local = match self.definition(collection.id) {
+            Some(Operation::LocalGet { local }) => Some(*local),
+            _ => None,
+        };
+        for binding in self.env.values_mut() {
+            let value = match binding {
+                Binding::Local(value) if value.id == collection.id => value,
+                Binding::Mutable(id, value) if Some(*id) == local => value,
+                _ => continue,
+            };
+            value.trace.extend(collection.trace.iter().cloned());
+        }
+    }
+}
+
 impl<'a> Lower<'a, '_> {
     pub(super) fn iterate(
         &mut self,
@@ -1019,13 +1037,27 @@ impl<'a> Lower<'a, '_> {
             }
             name = if args.is_empty() { "values" } else { "map" };
         }
-        if name == "has" || name == "get" || name == "set" {
-            let key = self.expr(f, args[0])?;
+        if name == "push"
+            && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Mutable))
+            && let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize]
+        {
+            let values = args
+                .iter()
+                .map(|arg| self.expected(f, arg, element))
+                .collect::<Result<Vec<_>>>()?;
+            for value in values {
+                let trace = self.append(f, &array, value);
+                array.trace.extend(trace);
+            }
+            f.collection_write(&mut array);
+            return Ok(self.array_length(f, array));
+        }
+        if matches!(name, "has" | "get" | "set" | "add") {
             let key = match self.plan.types[array.ty.0 as usize] {
                 TypeDef::Map { key: ty, .. } | TypeDef::Set { element: ty } => {
-                    self.cast_value(f, key, ty, args[0].span())?
+                    self.expected(f, args[0], ty)?
                 }
-                _ => key,
+                _ => return Err(f.fail("unsupported collection operation")),
             };
             array.trace.extend(key.trace);
             let map = array.id;
@@ -1040,17 +1072,20 @@ impl<'a> Lower<'a, '_> {
                 TypeDef::Map { value, .. } if name == "get" => {
                     (self.optional(value), Operation::MapGet { map, key: key.id })
                 }
-                TypeDef::Map { .. } if name == "set" => {
-                    let v = self.expr(f, args[1])?;
+                TypeDef::Set { .. } if name == "add" => {
+                    f.collection_write(&mut array);
+                    (
+                        array.ty,
+                        Operation::SetAdd {
+                            set: map,
+                            value: key.id,
+                        },
+                    )
+                }
+                TypeDef::Map { value, .. } if name == "set" => {
+                    let v = self.expected(f, args[1], value)?;
                     array.trace.extend(v.trace);
-                    array.trace.extend(f.branch.iter().cloned());
-                    for binding in f.env.values_mut() {
-                        if let Binding::Local(value) = binding
-                            && value.id == map
-                        {
-                            value.trace.extend(array.trace.iter().cloned());
-                        }
-                    }
+                    f.collection_write(&mut array);
                     (
                         array.ty,
                         Operation::MapSet {

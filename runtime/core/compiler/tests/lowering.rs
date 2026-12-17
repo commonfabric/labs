@@ -6177,3 +6177,59 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         );
     }
 }
+
+#[test]
+fn enum_conversions_keep_event_inputs_in_each_write() {
+    let source = r#"import {Default, handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type Mode = "archived" | "closed" | "open";
+type State = {
+  items: { mode: Mode }[];
+  optional: { mode?: Mode }[];
+  saved: { mode: Default<Mode, "archived"> }[];
+  flags: { active: boolean }[];
+  titles: { title: string }[];
+  mapped: { title: string }[];
+  listed: { title: string }[];
+  found: { active: boolean }[];
+};
+type Event = { mode: "closed" | "open"; note?: string };
+const add = handler<Event, State>(({ mode, note }, s) => {
+  const draft: { mode: "closed" | "open" } = { mode };
+  const next: { mode?: "closed" | "open" } = { mode };
+  const text: { note?: string } = { note };
+  s.items.push(draft);
+  s.optional.push(next);
+  s.saved.push(next);
+  s.flags.push({ active: !draft.mode });
+  s.titles.push({ title: text.note ? `${text.note}` : "fallback" });
+  const m = new Map<string, string>();
+  m.set("mode", draft.mode);
+  s.mapped.push({ title: m.get("mode") ?? "missing" });
+  let titles: string[] = [];
+  titles.push(draft.mode);
+  s.listed.push({ title: titles.join(",") });
+  const modes = new Set<string>();
+  modes.add(draft.mode);
+  s.found.push({ active: modes.has("open") });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    for (sink, read) in [
+        ("items", "mode"),
+        ("optional", "mode"),
+        ("saved", "mode"),
+        ("flags", "mode"),
+        ("titles", "note"),
+        ("mapped", "mode"),
+        ("listed", "mode"),
+        ("found", "mode"),
+    ] {
+        assert!(
+            compiled.flows.iter().any(|flow| {
+                flow.sink == format!("write to {sink}")
+                    && flow.value.iter().any(|input| input.read == read)
+            }),
+            "{sink} should depend on {read}"
+        );
+    }
+}
