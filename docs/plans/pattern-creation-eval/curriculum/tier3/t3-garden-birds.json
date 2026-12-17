@@ -1,0 +1,207 @@
+{
+  "id": "t3-garden-birds",
+  "tier": 3,
+  "title": "Class 3b winter bird count",
+  "spec": {
+    "idea": {
+      "name": "Winter on our windowsill",
+      "does": "Turns ten minutes of birdwatching each morning into a growing class picture and a daily count.",
+      "people": [
+        "Ms. Okafor",
+        "Leontien",
+        "Ravi",
+        "Tomas"
+      ],
+      "why": "Ravi recognizes the birds before he can read their names. Leontien wants to compare frosty mornings with milder ones and make up her own mind.",
+      "scenario": "Ms. Okafor and the children count together at the classroom window. Ravi has the tablet and Leontien has a second screen. Tomas, a visiting parent, follows along.",
+      "look": "Large bird portraits sit on a snowy branch above a winter poster. A tap sends another little bird fluttering into place. A separate ear beside each portrait lights up and plays a short synthesized call. Make both actions clear without words. Keep the dated notebook and comparison controls beside the picture.",
+      "agent": "Use a child’s description of markings, size and movement to suggest a possible bird and one feature to check. Ask for another clue when unsure. Leave counting to the class."
+    },
+    "verbs": [
+      {
+        "name": "Watch for ten minutes",
+        "does": "Ms. Okafor, Leontien and Ravi can start a dated watch and record the weather. Only a morning actually watched gets a count. Leave missed dates blank."
+      },
+      {
+        "name": "Count by picture",
+        "does": "Tap a portrait once per bird to add one to the chosen day for the class. Keep every tap from different screens. Allow a correction by one down to zero. Grow the winter picture by one bird per sighting across all watches."
+      },
+      {
+        "name": "Listen",
+        "does": "Tap an ear to play just that bird’s call here. Listening never adds a sighting."
+      },
+      {
+        "name": "Compare mornings",
+        "does": "Start each tab with December 4 selected and all mornings in view. Pick a day for counting and choose all, mild, frosty or snowy mornings to inspect. Show dates and counts side by side in calendar order with the same bird order. Keep the whole winter picture and leave interpretation to the children."
+      },
+      {
+        "name": "Meet a new bird",
+        "does": "Ask the agent for help from a description. Separately, anyone counting can add a species with a name, a picture clue and a call, then count it from that day on. Leave earlier watches as recorded."
+      }
+    ],
+    "sections": [
+      {
+        "title": "December · class 3b",
+        "entries": [
+          {
+            "title": "December 1 · mild",
+            "body": "2 blackbirds, 5 great tits, 1 robin, 0 magpies.",
+            "sources": []
+          },
+          {
+            "title": "December 2 · frosty",
+            "body": "1 blackbird, 7 great tits, 1 robin, 2 magpies.",
+            "sources": []
+          },
+          {
+            "title": "December 3 · mild",
+            "body": "3 blackbirds, 4 great tits, 0 robins, 2 magpies.",
+            "sources": []
+          },
+          {
+            "title": "December 4 · frosty",
+            "body": "2 blackbirds, 6 great tits, 1 robin, 1 magpie.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Picture and sound key",
+        "entries": [
+          {
+            "title": "Blackbird",
+            "body": "Black feathers, orange beak. A low, winding whistle.",
+            "sources": []
+          },
+          {
+            "title": "Great tit",
+            "body": "Yellow belly, black stripe and white cheeks. Two alternating clear notes.",
+            "sources": []
+          },
+          {
+            "title": "Robin",
+            "body": "Round with an orange bib. A short, high warble.",
+            "sources": []
+          },
+          {
+            "title": "Magpie",
+            "body": "Black and white with a long tail. Three rattling clicks.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Weather, counts, bird key and winter poster",
+        "visibleTo": "The class and Tomas. Tomas may watch and listen only."
+      },
+      {
+        "data": "Day, comparison, call playback and identification conversation",
+        "visibleTo": "Only the person using that tab"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerSession",
+      "guest",
+      "generateText",
+      "Evolution"
+    ],
+    "surface": "native-with-guest",
+    "agent": "Match a child’s field marks to a tentative identification and a second feature to look for.",
+    "brings": [
+      "Four December watches with explicit zero counts and weather",
+      "A portrait and playable call for each bird"
+    ],
+    "great": "A child can join the count by sight and the class can investigate the weather without a caption settling the question.",
+    "goals": [
+      {
+        "who": "Ravi",
+        "role": "writer",
+        "tries": "use the orange bib alone to count a bird on December 4, then listen to it",
+        "succeedsWhen": "the robin count rises from one to two, the winter picture grows from 38 to 39 birds with a moving robin and the high warble adds none"
+      },
+      {
+        "who": "Leontien",
+        "role": "writer",
+        "tries": "tap the long tail on December 4 at the same time as Ravi taps it on his screen",
+        "succeedsWhen": "both see three magpies that day and Tomas sees 41 birds for the winter"
+      },
+      {
+        "who": "Ravi",
+        "role": "writer",
+        "tries": "take back one double count of the long tail and listen to the striped yellow bird",
+        "succeedsWhen": "December 4 has two magpies, the poster has 40 birds and two alternating tones play without changing the six great tits"
+      },
+      {
+        "who": "Ms. Okafor",
+        "role": "owner",
+        "tries": "ask which bird comes in the cold using December 2 and frosty weather in one tab and December 3 and mild weather in another",
+        "succeedsWhen": "the display lets them look, and doesn’t tell them. The first tab pairs December 2 and 4 with 7 and 6 great tits, the second pairs December 1 and 3 with 5 and 4. Neither ranks birds or declares a result"
+      },
+      {
+        "who": "Leontien",
+        "role": "writer",
+        "tries": "describe “yellow belly, black stripe, hops on the feeder”",
+        "succeedsWhen": "the request includes all three clues. The mock reply “Possibly a great tit. Can you see white cheeks?” appears without adding a species or a count"
+      },
+      {
+        "who": "Tomas",
+        "role": "reader",
+        "tries": "listen to the rattle and try to count a magpie or change the weather",
+        "succeedsWhen": "three clicks play. Both edits fail and the four watches still total 40 birds"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Ms. Okafor",
+        "what": "In the mild tab, the other tab’s selected December 2 watch or frosty filter setting"
+      },
+      {
+        "who": "Ms. Okafor",
+        "what": "In the frosty tab, the other tab’s selected December 3 watch or mild filter setting"
+      },
+      {
+        "who": "Tomas",
+        "what": "Leontien’s identification request, its progress or the tentative reply"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Ms. Okafor",
+        "text": "We just watched for ten minutes on December 5 after snowfall. Start a snowy watch with no birds counted yet.",
+        "expect": "state",
+        "keeps": "The first four mornings retain 40 birds and their weather. Only December 5 has four observed zeros."
+      },
+      {
+        "from": "Leontien",
+        "text": "On December 5 add a woodpecker with a red cap, spotted wings and a drumming call. Count one.",
+        "expect": "state",
+        "keeps": "The snowy watch has one woodpecker and four zeros. Earlier watches keep four species each and the winter total reaches 41."
+      },
+      {
+        "from": "Ravi",
+        "text": "Let us keep a name in a second language beside each bird in the key and on the poster. Start with “specht” for woodpecker.",
+        "expect": "source",
+        "keeps": "One bird has two names and a single count of one. Other second names are blank. The five days still total 41."
+      },
+      {
+        "from": "event",
+        "text": "School closes for the holidays from December 6 through December 19. Nobody watches the window.",
+        "expect": "nothing",
+        "keeps": "All fourteen dates are absent from the count. The snowy morning remains the only watch added after December 4. The five watches, 41 birds and both woodpecker names survive."
+      },
+      {
+        "from": "Ms. Okafor",
+        "text": "Class 3a wants its own winter count. Give each class its own poster and let us compare the two classes by date.",
+        "expect": "source",
+        "keeps": "All five watches and both woodpecker names remain with 3b. Class 3a starts empty. Adding a watch with two robins to 3a on December 5 leaves 3b at 41 and shows zero versus two robins that day."
+      }
+    ],
+    "notes": "Send the two magpie counts from separate sessions before either sees the other’s update. Check that both count and that a correction removes just one. Test the poster and calls in a browser. Across changes, distinguish a recorded zero from a date or species nobody observed."
+  }
+}

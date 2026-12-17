@@ -1,0 +1,199 @@
+{
+  "id": "t3-night-sky",
+  "tier": 3,
+  "title": "South from the rooftop",
+  "spec": {
+    "idea": {
+      "name": "One hour above the roofs",
+      "does": "Pairs a moving sky guide with a rooftop log and a personal list of stars to find.",
+      "people": [
+        "Ximena",
+        "Beto",
+        "Owen"
+      ],
+      "why": "Beto is seven. He wants to point out a star before Ximena finds it. The city lights wash out the faint ones and a bright screen makes it harder to look up again.",
+      "scenario": "Ximena and Beto face south on the roof in Lumen City from 20:00 to 21:00. Owen follows their log from next door. Beto reads short words and measures height in fists.",
+      "look": "Keep the sky nearly black with dim red labels and soft points of colored light. Put east on the left, south in the middle and west on the right along a silhouetted roofline with a compass. Let stars glide with the time slider. Give each a generous tap area and a gentle pulse on logging. Keep the notebook beside the sky.",
+      "agent": "Match a question about time, color, direction and height to the stars in tonight’s guide, even those hidden by a filter. Explain the closest match in a short sentence. If nothing fits, ask for another clue."
+    },
+    "verbs": [
+      {
+        "name": "Move through the hour",
+        "does": "Slide between 20:00 and 21:00, starting at 20:00. Move each star evenly between consecutive positions. Show its color and height in fists above the horizon."
+      },
+      {
+        "name": "Narrow the view",
+        "does": "Ximena and Beto can choose a maximum magnitude and a direction in each tab. Start with all five directions. Keep stars at or brighter than the limit. The clock and filters affect only that map."
+      },
+      {
+        "name": "Mark my finds",
+        "does": "Each spotter can check or uncheck a star on a personal list that follows them to another device. Keep these marks separate from the rooftop log."
+      },
+      {
+        "name": "Log a sighting",
+        "does": "Ximena and Beto can tap a star or describe an unnamed sighting. When logging either kind, the spotter chooses the observation time independently of the private map clock. Show everyone the star’s name or description, observation time and spotter in time order. Record each star only once per spotter per observation minute."
+      },
+      {
+        "name": "Ask about a light",
+        "does": "Ask the agent to compare a description with the guide for the requested minute. Keep the reply in this tab. Let the spotter decide what to record."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Lumen City · May 31, 2027",
+        "entries": [
+          {
+            "title": "Rooftop",
+            "body": "25° N, 0° longitude. Local time is UTC. The roofs reach 8° above the horizon. A water tower marks southeast at 135° and reaches 12°. One fist spans about 10°.",
+            "sources": []
+          },
+          {
+            "title": "Bearings",
+            "body": "Azimuth runs clockwise from north. Use the nearest compass point among E, SE, S, SW and W. Each pair below gives azimuth then altitude in degrees at 20:00, 20:20, 20:40 and 21:00 in order. Ignore atmospheric bending.",
+            "sources": []
+          },
+          {
+            "title": "City lights",
+            "body": "Use the listed reference magnitudes throughout the hour. Smaller numbers mean brighter stars. Haze can hide even a bright point close to the roof.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Tonight’s four stars",
+        "entries": [
+          {
+            "title": "Arcturus",
+            "body": "Orange, magnitude −0.05. (99.3, 66.0), (103.7, 70.4), (110.1, 74.8), (120.5, 78.9).",
+            "sources": []
+          },
+          {
+            "title": "Spica",
+            "body": "Blue-white, magnitude 0.98. (159.9, 51.7), (167.6, 53.0), (175.8, 53.6), (184.1, 53.6).",
+            "sources": []
+          },
+          {
+            "title": "Antares",
+            "body": "Red, variable, reference magnitude 1.06. (128.2, 13.5), (131.1, 17.0), (134.2, 20.3), (137.7, 23.5).",
+            "sources": []
+          },
+          {
+            "title": "Regulus",
+            "body": "Blue-white, magnitude 1.36. (256.0, 53.0), (259.3, 48.5), (262.2, 44.1), (264.7, 39.5).",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Rooftop notebook",
+        "entries": [
+          {
+            "title": "20:00 · Ximena",
+            "body": "Arcturus, high on the left.",
+            "sources": []
+          },
+          {
+            "title": "20:01 · Beto",
+            "body": "Spica, above the south chimney. Both personal checklists start empty.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Guide and dated sighting log",
+        "visibleTo": "Ximena, Beto and Owen. Owen can only read."
+      },
+      {
+        "data": "Checklist and number checked",
+        "visibleTo": "Only the spotter who made the marks"
+      },
+      {
+        "data": "Map time, direction, brightness limit and questions",
+        "visibleTo": "Only the spotter in that tab"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "PerSession",
+      "guest",
+      "generateText"
+    ],
+    "surface": "native-with-guest",
+    "agent": "Use the full time-stamped guide to identify a plausible object from a child’s observation and explain uncertainty when clues conflict.",
+    "brings": [
+      "Four bright stars at twenty-minute intervals above a city skyline",
+      "Two initial sightings and separate blank lists for the spotters"
+    ],
+    "great": "Beto can move from a dim point on the map to a real landmark, then decide whether to share his find.",
+    "goals": [
+      {
+        "who": "Beto",
+        "role": "writer",
+        "tries": "set one tab to 20:20, southeast and magnitude 1.06 and a second to south and 1.00 at the same minute",
+        "succeedsWhen": "the first shows only Antares just left of the tower about two fists up. The second shows only Spica near 53°. Owen still sees two entries"
+      },
+      {
+        "who": "Ximena",
+        "role": "owner",
+        "tries": "choose all directions with limit 1.00 at 20:00, then scrub to 21:00",
+        "succeedsWhen": "Arcturus and Spica alone glow throughout. Spica moves from left of south to just right of it while Arcturus rises on the left. The compass and roofline stay fixed"
+      },
+      {
+        "who": "Beto",
+        "role": "writer",
+        "tries": "ask from the south tab “What was the bright red one low in the southeast at 20:20?”",
+        "succeedsWhen": "the request includes the 20:20 positions even for the hidden red star. The mock reply “Likely Antares, the red star just above the water tower” appears there and the log stays at two"
+      },
+      {
+        "who": "Beto",
+        "role": "writer",
+        "tries": "check Antares, reopen on another device and move the southeast map to 20:30. Tap the red point twice, choosing 20:20 as the observation time both times",
+        "succeedsWhen": "his other device shows one check. The map pulses and Owen sees just one new entry for Beto and Antares at 20:20"
+      },
+      {
+        "who": "Ximena",
+        "role": "owner",
+        "tries": "check Spica, then record “quick flash by chimney” without a name, choosing 20:15 as the observation time",
+        "succeedsWhen": "her only check is Spica. The flash appears third with Ximena’s name and Beto’s 20:20 entry moves to fourth"
+      },
+      {
+        "who": "Beto",
+        "role": "writer",
+        "tries": "ask about a green light overhead at 20:40 and uncheck Antares",
+        "succeedsWhen": "the mock reply “No match. Did it move?” appears without a fifth entry. Both devices show zero checks and his sighting remains"
+      },
+      {
+        "who": "Owen",
+        "role": "reader",
+        "tries": "read the evening log and try to add a sighting and mark a star",
+        "succeedsWhen": "both actions fail. The four entries remain in order at 20:00, 20:01, 20:15 and 20:20"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Ximena",
+        "what": "Beto’s checklist or its count, including changes after his public Antares sighting"
+      },
+      {
+        "who": "Beto",
+        "what": "Ximena’s Spica check or any effect of her brightness setting on his map"
+      },
+      {
+        "who": "Beto",
+        "what": "In the southeast tab, the south tab’s filter settings, identification request or reply"
+      },
+      {
+        "who": "Owen",
+        "what": "Either spotter’s private checks, totals, selected map minute, filters or questions"
+      }
+    ],
+    "changes": [],
+    "notes": "Use two tabs for Beto and a second device for his checklist. In a browser, compare the map with the guide at the selected minute. Verify that filtering a star out of the map leaves it in the identification request and that logging the same observation twice creates no duplicate sighting. Vary the map minute while keeping the observation time fixed and verify that Owen’s view stays identical."
+  }
+}

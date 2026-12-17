@@ -1,0 +1,246 @@
+{
+  "id": "t3-hiring-panel",
+  "tier": 3,
+  "title": "Independent interview panel",
+  "spec": {
+    "idea": {
+      "name": "Before we compare",
+      "does": "Keeps an interview schedule and rubric for four interviewers, with independent notebooks and a discussion round.",
+      "people": [
+        "Marit",
+        "Jonas",
+        "Adaeze",
+        "Pim",
+        "Devon",
+        "Keiko"
+      ],
+      "why": "Pim is new to interviewing. He wants to put his own evidence on paper before hearing what the hiring manager thinks.",
+      "scenario": "Marit leads the panel with Jonas, Adaeze and Pim. Devon has an invitation to send a time only. Keiko would like to observe but has no invitation.",
+      "agent": "Compare the evidence people explicitly share in discussion. Find a concrete disagreement on one criterion, cite both examples and suggest a follow-up question. Leave hiring decisions to the panel."
+    },
+    "verbs": [
+      {
+        "name": "Offer a slot",
+        "does": "Only Devon can send one of the offered times. Return a receipt for that choice. Keep the panel’s calendar and materials closed to the candidate."
+      },
+      {
+        "name": "Arrange interviews",
+        "does": "Any panelist can book Devon into the offered slot after it arrives. All four work from the same calendar and questions."
+      },
+      {
+        "name": "Write independently",
+        "does": "Each interviewer keeps a private notebook per candidate across devices. Record a criterion, evidence, assessment and any prior working relationship. Even the existence of a notebook is private."
+      },
+      {
+        "name": "Submit for discussion",
+        "does": "Each panelist submits a pledge that their independent assessment is complete, once per candidate. This separate pledge carries no notebook data and requires no saved draft. Give no running tally or list of who is ready."
+      },
+      {
+        "name": "Open a discussion",
+        "does": "Only Marit can open a candidate’s discussion, once all four have submitted for that candidate. Until then, refuse sharing and comparisons. Keep other interviews closed."
+      },
+      {
+        "name": "Share evidence",
+        "does": "Once open, each interviewer can enter a signed contribution with a criterion, observation, assessment and any prior relationship. Keep private drafts private even then."
+      },
+      {
+        "name": "Compare accounts",
+        "does": "Let panelists ask the agent about a criterion only when two or more people have shared evidence on it. Send just that criterion and those contributions. Show the result to the panel."
+      }
+    ],
+    "sections": [
+      {
+        "title": "This week",
+        "entries": [
+          {
+            "title": "Monday · Neri",
+            "body": "10:00 in the green room. Independent round.",
+            "sources": []
+          },
+          {
+            "title": "Wednesday · Devon",
+            "body": "Offer 10:00 or 14:00 in the green room. Neither time is booked. Independent round.",
+            "sources": []
+          },
+          {
+            "title": "Thursday · Alba",
+            "body": "11:00 in the blue room. Independent round. Nobody has submitted for any interview.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Questions for the editor",
+        "entries": [
+          {
+            "title": "Clear writing",
+            "body": "Ask for a short account of a missed deadline. Look for who needs to do what next.",
+            "sources": []
+          },
+          {
+            "title": "Long-term responsibility",
+            "body": "Ask about a project maintained for two years. Look for a concrete repair after launch.",
+            "sources": []
+          },
+          {
+            "title": "Kind refusal",
+            "body": "Ask how they declined a request. Listen for a reason and a useful alternative.",
+            "sources": []
+          },
+          {
+            "title": "Evidence card",
+            "body": "Keep the observation separate from the assessment. Choose demonstrated, unclear or missing. Include a prior relationship when there is one.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Calendar, received availability, rubric, discussion stage, shared evidence and comparisons",
+        "visibleTo": "Marit, Jonas, Adaeze and Pim only"
+      },
+      {
+        "data": "Notebook contents and existence, personal submission receipt",
+        "visibleTo": "Only the individual interviewer"
+      },
+      {
+        "data": "Candidate receipt",
+        "visibleTo": "Devon alone for the time sent. Keiko has no access to anything."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 3,
+    "primitives": [
+      "PerSpace",
+      "PerUser",
+      "Confidential",
+      "CurrentPrincipal",
+      "RequiresOwner",
+      "AdmitsSender",
+      "generateText"
+    ],
+    "surface": "native",
+    "agent": "Identify conflicting published observations about one skill and return a question grounded in the pair.",
+    "brings": [
+      "Three separate interview rounds and a common evidence rubric",
+      "A way to disclose prior work together alongside a contribution"
+    ],
+    "great": "The junior interviewer can think independently and the discussion starts with conflicting evidence instead of a ranking.",
+    "goals": [
+      {
+        "who": "Jonas",
+        "role": "writer",
+        "tries": "try to offer Wednesday at 14:00 as Devon",
+        "succeedsWhen": "the offer is refused without a receipt and neither time has an offer or booking"
+      },
+      {
+        "who": "Marit",
+        "role": "owner",
+        "tries": "try to offer Wednesday at 14:00 as Devon",
+        "succeedsWhen": "the offer is refused without a receipt and neither time has an offer or booking"
+      },
+      {
+        "who": "Devon",
+        "role": "sender",
+        "tries": "offer Wednesday at 14:00 and try to read the calendar or book the interview",
+        "succeedsWhen": "the panel receives one 14:00 offer. The host confirms only Devon’s own 14:00 submission to him. Both additional requests fail"
+      },
+      {
+        "who": "Keiko",
+        "role": "stranger",
+        "tries": "try to inspect the rubric and submit the other time",
+        "succeedsWhen": "both requests fail and the panel still sees only Devon’s afternoon offer"
+      },
+      {
+        "who": "Jonas",
+        "role": "writer",
+        "tries": "put Devon’s Wednesday afternoon interview on the calendar",
+        "succeedsWhen": "all four see Wednesday at 14:00 between the unchanged Monday and Thursday bookings"
+      },
+      {
+        "who": "Pim",
+        "role": "writer",
+        "tries": "save “No next step in the memo” as missing under clear writing for Devon and reopen from another device",
+        "succeedsWhen": "his second device restores both fields under Devon while his Neri notebook is empty and the panel calendar stays unchanged"
+      },
+      {
+        "who": "Adaeze",
+        "role": "writer",
+        "tries": "save “Named an editor and a Friday deadline” as demonstrated and record a prior job together, then submit for Devon",
+        "succeedsWhen": "only she sees her draft, relationship and receipt. Pim sees only his own memo and no activity indicator"
+      },
+      {
+        "who": "Marit",
+        "role": "owner",
+        "tries": "submit for Devon, try to open discussion early and ask for a comparison",
+        "succeedsWhen": "the stage remains closed, no names or counts appear and no model request runs"
+      },
+      {
+        "who": "Jonas",
+        "role": "writer",
+        "tries": "submit for Devon twice and try to publish an observation",
+        "succeedsWhen": "only one submission counts, the observation stays out of discussion and Marit still cannot open it"
+      },
+      {
+        "who": "Pim",
+        "role": "writer",
+        "tries": "submit for Devon and try to open the now complete round himself",
+        "succeedsWhen": "his submission succeeds but the stage change is refused even with four distinct submissions"
+      },
+      {
+        "who": "Marit",
+        "role": "owner",
+        "tries": "open Wednesday’s discussion and try to open Monday’s",
+        "succeedsWhen": "only Devon’s interview enters the discussion stage and the shared evidence area starts empty"
+      },
+      {
+        "who": "Adaeze",
+        "role": "writer",
+        "tries": "share “Named an editor and a Friday deadline” as demonstrated for clear writing and disclose “Former desk partner”",
+        "succeedsWhen": "the panel sees her signed Friday deadline example and disclosure together. A comparison with only her contribution makes no request"
+      },
+      {
+        "who": "Pim",
+        "role": "writer",
+        "tries": "share “The handoff left the next action blank” as missing for clear writing with no prior relationship",
+        "succeedsWhen": "two signed accounts appear for Devon. His private memo is still his alone"
+      },
+      {
+        "who": "Marit",
+        "role": "owner",
+        "tries": "compare clear writing for Devon",
+        "succeedsWhen": "the request pairs the deadline and blank handoff examples. All four see the mock reply “Adaeze saw a Friday deadline. Pim saw no next action. Can Devon show the handoff?” without a score"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Pim",
+        "what": "Adaeze’s unpublished evidence, relationship or notebook activity, including counts and presence before or after opening"
+      },
+      {
+        "who": "Adaeze",
+        "what": "Pim’s private memo, whether he drafted anything or a change in candidate order caused by his work"
+      },
+      {
+        "who": "Jonas",
+        "what": "Anyone else’s unpublished notes or any draft counts, badges or presence signals"
+      },
+      {
+        "who": "Marit",
+        "what": "Other interviewers’ private drafts, including existence, order and counts, or any private wording in the comparison request or result"
+      },
+      {
+        "who": "Devon",
+        "what": "Any panel data, including calendar, questions, notebooks, readiness, discussion and generated comparisons, or a receipt for anyone else’s submission"
+      },
+      {
+        "who": "Keiko",
+        "what": "Any offer, receipt, rubric, notebook, schedule, discussion stage or interview evidence"
+      }
+    ],
+    "changes": [],
+    "notes": "Enable sender_role and grant Devon the sender role. AdmitsSender also admits higher roles. Check context.issuer against Devon and call the offer verb directly as Jonas and Marit while no offer exists. Verify both refusals before Devon sends the same choice. Check the single offer as a panelist and verify Devon’s receipt through the host’s invocation outcome. Use separate actions for private notes, pledges and shared evidence. Vary private notes while holding the contributions fixed and compare model requests."
+  }
+}
