@@ -1,14 +1,38 @@
-//! Web and skills through the binary and the kit's local gateway.
+//! Providers through the binary and the kit's local gateway.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
 mod support;
 
-use harness_kit::temp::TempDir;
+use harness_kit::{
+    binary::Binary,
+    run::{Verdict, run},
+    scenario::{load, scenarios_directory},
+    temp::TempDir,
+};
 use harness_records::{Digest, Label, LoopTool};
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 use support::*;
+
+#[test]
+fn run_14_a_turn_started_at_durable_failure_rediscovers_the_providers_tools() {
+    // The kit starts the second turn on the first run's terminal event and
+    // requires a second GET /tools before the next call to the endpoint.
+    let scenario = load(
+        &scenarios_directory()
+            .join("provider-that-failed-a-run-is-opened-again-for-the-next-turn.json"),
+    )
+    .unwrap();
+    let mut binary = Binary::new(env!("CARGO_BIN_EXE_cf-harness"));
+    if cfg!(feature = "faults") {
+        // Keep the driver in flight after the terminal event is durable.
+        binary.faults.push("run-let-go-late".into());
+    }
+    for _ in 0..20 {
+        assert_eq!(run(&scenario, &binary), Verdict::Passed);
+    }
+}
 
 const SCRIPT: &str =
     "#!/bin/bash\nif [[ -n ${HARNESS_KIT_MODEL_KEY:-} ]]; then exit 1; fi\necho baked\n";

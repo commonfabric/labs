@@ -419,8 +419,12 @@ fn t_run_2_a_turn_during_a_run_is_refused_and_a_close_cancels_the_run() {
     let group = serving.child.id();
     let client = &mut serving.client;
     let session = client.open(None).unwrap().session;
-    client.say(&session, "Say hello.").unwrap();
+    let part = json!({ "role": "context", "text": "Say hello." });
+    let first = client
+        .start(&session, part.clone(), Some("turn-1"))
+        .unwrap();
     assert!(world.gateway.wait_for_requests(1, LIMIT));
+    assert_eq!(client.start(&session, part, Some("turn-1")).unwrap(), first);
     let refused = client.say(&session, "Say it twice.").unwrap_err();
     assert_eq!(refused.class.as_str(), "busy");
 
