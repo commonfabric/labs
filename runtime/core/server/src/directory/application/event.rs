@@ -3054,7 +3054,9 @@ impl Live {
                 )?;
                 self.core = SpaceInstance::open(outbox.into_store(), settings.sender_role)?;
                 settings.configure(&mut self.core);
-                if !report.changed.is_empty() {
+                if report.changed.is_empty() {
+                    self.advance_idle_engine(&report)?;
+                } else {
                     self.retire_engine();
                     self.publish_response(reply.target.instance)?;
                     if staged {
@@ -3131,6 +3133,9 @@ impl Live {
             self.application.pending |= !report.outbox.is_empty();
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
+            if report.changed.is_empty() {
+                self.advance_idle_engine(&report)?;
+            }
             if staged {
                 self = self.drain_issues(None, settings)?.0;
             }

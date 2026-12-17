@@ -627,6 +627,25 @@ impl ExecSpaceCore {
                 })
                 .collect::<binding::Result<Vec<_>>>()
         })?;
+        self.publish_effect(&report, changes)?;
+        *resources.worlds = Worlds::default();
+        let events = match call.input {
+            Input::Client(request) => std::slice::from_ref(request),
+            _ => &[][..],
+        };
+        let mut report = report;
+        if events.is_empty() {
+            report.outcomes.clear();
+        }
+        self.bindings.release(resources, events, report)
+    }
+
+    pub(crate) fn publish_effect(
+        &mut self,
+        report: &BatchReport,
+        changes: Vec<image::RowChange>,
+    ) -> HostResult<()> {
+        let image = self.image.as_mut().ok_or("Missing image")?;
         let head = &report.durable;
         image.sequence(image::DeltaBatch {
             positions: image::PositionDelta {
@@ -639,16 +658,7 @@ impl ExecSpaceCore {
         })?;
         image.publish_durable();
         self.bindings.publish(image.sequenced());
-        *resources.worlds = Worlds::default();
-        let events = match call.input {
-            Input::Client(request) => std::slice::from_ref(request),
-            _ => &[][..],
-        };
-        let mut report = report;
-        if events.is_empty() {
-            report.outcomes.clear();
-        }
-        self.bindings.release(resources, events, report)
+        Ok(())
     }
 
     /// Starts one stock queue for browser events, demand and connector replies.
