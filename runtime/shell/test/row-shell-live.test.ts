@@ -27,8 +27,6 @@ import {
   outcomeQuery,
   type ResultValue,
   spaceArguments,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
@@ -45,10 +43,17 @@ import {
   browserSupport,
   type buildManifest,
 } from "../../row-client/src/boot/manifest.ts";
-import { authenticateSocket } from "../../row-client/src/host/transport.ts";
+import {
+  authenticateSocket,
+  bindBootstrapKey,
+  querySocketOutcome,
+  signSocketInvocation,
+  WebSocketRowTransport,
+} from "../../row-client/src/host/transport.ts";
 import {
   decodeDelegation,
   didFromDigest,
+  didFromPublicKey,
   parseDid,
   SigningKey,
 } from "../../row-client/src/identity/mod.ts";
@@ -210,7 +215,9 @@ async function joinPage(
     expect(requests).toEqual([]);
     await button.onclick({ isTrusted: true });
     if (failure) throw failure;
-    expect(requests).toEqual(["fetch", "socket"]);
+    // A linked device resolves the public invitation coordinates on a
+    // direct session. Only the represented session redeems the invitation.
+    expect(requests).toEqual(["fetch", "socket", "socket"]);
   } finally {
     restore();
   }
@@ -273,6 +280,7 @@ async function reload(
     const device = (await DeviceIdentity.restore(disk))!;
     const { socket } = stack.use(await connect(deployment));
     let root: Root;
+    const live = new WebSocketRowTransport();
     const session = new RowSession(
       { identity, base: new URL(url) },
       device.principal,
@@ -286,16 +294,23 @@ async function reload(
         },
         async subscribeFresh() {
           root = await resolveRoot(socket, invitation);
+          live.connect(socket);
           const { first, counts } = await baseline(socket, root, 1);
           expect(counts).toEqual(original ? [] : [[11n, 1n]]);
           expect(await session.receive(space, first)).toBe(true);
           expect(session.baseline(space, 1)).toEqual(first.rows);
         },
+        async queryOutcome(event) {
+          const state = await querySocketOutcome(socket, event);
+          if (state.kind === "found") {
+            receipts.push(committed(event, state.outcome));
+          }
+          return state;
+        },
         send(bytes) {
           if (sent.length >= capacity) return false;
           sent.push(bytes.slice());
-          socket.send(bytes);
-          return true;
+          return live.send(bytes);
         },
         discard() {
           throw new Error("Unexpected discontinuity");
@@ -358,25 +373,26 @@ async function reload(
   expect(sent).toEqual([encodeMessage(events[0])]);
   sent.length = 0;
   await using stack = new AsyncDisposableStack();
+  const receipts: typeof lost[] = [];
   const { socket, session, root } = await boot(stack, false);
-  const receipts = [];
-  for (const [index, event] of events.entries()) {
+  expect(receipts).toEqual([lost]);
+  for (const [index, event] of events.slice(1).entries()) {
     expect(sent[index]).toEqual(encodeMessage(event));
     const frame = await receipt(socket);
     capacity++;
     receipts.push(committed(event, frame.outcomes[0]));
     expect(await session.receive(space, frame)).toBe(true);
     expect(session.pending.map((a) => a.clientEventId)).toEqual(
-      ids.slice(index + 1),
+      ids.slice(index + 2),
     );
   }
   expect(receipts[0]).toEqual(lost);
   expect(disk.data.size).toBe(0);
   const after = await baseline(socket, root, 2);
   expect(new Set(receipts.map((r) => r.minted[0].id)).size).toBe(3);
-  expect(sent).toHaveLength(3);
+  expect(sent).toHaveLength(2);
   expect(after.counts).toEqual([[11n, 1n], [22n, 1n], [33n, 1n]]);
-  socket.send(sent[1]);
+  socket.send(await signSocketInvocation(socket, events[1]));
   expect((await receipt(socket)).outcomes).toEqual([receipts[1]]);
   const again = await baseline(socket, root, 3);
   expect(again.counts).toEqual(after.counts);
@@ -489,14 +505,18 @@ async function createSpace(socket: WebSocket, owner: SigningKey) {
   if (reply.kind !== "created" || reply.result.kind !== "created") {
     throw new Error("Creation failed");
   }
-  return { space, instance: reply.result.spaceInstance };
+  return {
+    space,
+    instance: reply.result.spaceInstance,
+    publicKey: key.publicKey,
+  };
 }
 
 /** Coordinates shared across server restarts. */
 type Instance = Awaited<ReturnType<typeof createSpace>>;
 
 /** A configured pattern instance and the plan admitted at installation. */
-type Installed = Instance & { planHash: string };
+type Installed = Omit<Instance, "publicKey"> & { planHash: string };
 
 /** Waits for durable admission before the next setup operation. */
 async function write(
@@ -504,20 +524,21 @@ async function write(
   target: Instance | Installed,
   handler: number,
   args: Bytes,
-  evidence?: Bytes,
+  reviewed = false,
 ) {
   const clientEventId = crypto.getRandomValues(new Uint8Array(32)).toHex();
-  socket.send(encodeMessage({
-    kind: "event",
-    ...target,
-    handler,
-    clientEventId,
-    arguments: args,
-    evidence,
-    createdAtMs: Date.now(),
-    dependencies: [],
-    sessionValues: new Uint8Array(),
-  }));
+  socket.send(
+    await signSocketInvocation(socket, {
+      kind: "event",
+      ...target,
+      handler,
+      clientEventId,
+      arguments: args,
+      createdAtMs: Date.now(),
+      dependencies: [],
+      sessionValues: new Uint8Array(),
+    }, reviewed),
+  );
   const outcome = (await receipt(socket)).outcomes[0];
   expect(outcome).toMatchObject({ kind: "committed", clientEventId });
   if (outcome.kind !== "committed") throw new Error("Setup failed");
@@ -528,18 +549,11 @@ async function write(
 async function grant(
   socket: WebSocket,
   target: Instance,
-  key: SigningKey,
   member?: string,
   invitationId?: string,
   secret?: Bytes,
 ) {
-  const { space } = target;
   const verbId = invitationId ? spaceVerbs.invite : spaceVerbs.grant;
-  socket.send(
-    encodeSpaceMessage({ kind: "review", space, verbId, requestId: 2 }),
-  );
-  const challenge = decodeSpaceMessage(await receive(socket));
-  if (challenge.kind !== "nonce") throw new Error("Missing grant review");
   const args = invitationId
     ? inviteArguments({
       id: Uint8Array.fromHex(invitationId),
@@ -559,26 +573,13 @@ async function grant(
         [2, { kind: "enum", value: member ? 2 : 1 }],
       ]),
     );
-  const signed = spaceReviewSigningBytes({
-    space,
-    verbId,
-    arguments: args,
-    nonce: challenge.nonce,
-    gestureTimeMs: BigInt(Date.now()),
-    surface: "shell",
-  });
-  await write(
-    socket,
-    target,
-    verbId,
-    args,
-    spaceReviewEvidence(signed, key.sign(signed)),
-  );
+  await write(socket, target, verbId, args, true);
 }
 
 /** Reads the configured installation on the owner's verified session. */
 async function installation(
   d: Deployment,
+  socket: WebSocket,
   token: Bytes,
   space: string,
 ): Promise<Installed> {
@@ -586,6 +587,7 @@ async function installation(
     headers: { Authorization: "Bearer " + token.toHex() },
   });
   const info = await response.json();
+  bindBootstrapKey(socket, info);
   return {
     space: info.spaceId,
     instance: info.instances[0].instanceId,
@@ -609,10 +611,15 @@ async function checkOutsider(
   clientEventId: string,
 ) {
   /** Opens a fresh session so both replies carry the same sequence numbers. */
-  async function probe(space: string) {
+  async function probe(publicKey: Bytes) {
+    const space = parseDid(didFromPublicKey(publicKey))!.toHex();
     await using session = await connect(server);
     const { socket } = session;
-    await authenticateSocket(socket, { key, identity: server.identity });
+    await authenticateSocket(socket, {
+      key,
+      identity: server.identity,
+      spaceKeys: [publicKey],
+    });
     const did = didFromDigest(Uint8Array.fromHex(space));
     socket.send(encodeResolution({
       kind: "resolve",
@@ -629,6 +636,7 @@ async function checkOutsider(
       kind: "event",
       space,
       instance: target.instance,
+      planHash: "00".repeat(32),
       handler: spaceVerbs.leave,
       clientEventId,
       arguments: spaceArguments(new Map()),
@@ -645,7 +653,7 @@ async function checkOutsider(
       reason: "refused",
       code: "not-found",
     });
-    socket.send(encodeMessage(event));
+    socket.send(await signSocketInvocation(socket, event));
     const reply = await receive(socket);
     expect(decodeServerMessage(reply)).toMatchObject({
       kind: "frame",
@@ -657,7 +665,9 @@ async function checkOutsider(
     });
     return [resolution, query, reply];
   }
-  expect(await probe(target.space)).toEqual(await probe("00".repeat(32)));
+  expect(await probe(target.publicKey)).toEqual(
+    await probe(new SigningKey().publicKey),
+  );
 }
 
 /** The single-space engine addresses handlers directly. The directory uses verbs. */
@@ -864,10 +874,11 @@ describe("row-shell-live", () => {
           identity: b.identity,
         });
         target = await createSpace(admin.socket, owner);
-        if (access === "everyone") await grant(admin.socket, target, owner);
-        await grant(admin.socket, target, owner, principal.did);
+        if (access === "everyone") await grant(admin.socket, target);
+        await grant(admin.socket, target, principal.did);
         home = await installation(
           b,
+          user.socket,
           welcome.token,
           parseDid(principal.did)!.toHex(),
         );
@@ -908,14 +919,12 @@ describe("row-shell-live", () => {
         await grant(
           admin.socket,
           target,
-          owner,
           principal.did,
           "56".repeat(16),
         );
         await grant(
           admin.socket,
           target,
-          owner,
           undefined,
           "78".repeat(16),
           token,

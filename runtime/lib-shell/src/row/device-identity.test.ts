@@ -46,7 +46,7 @@ function statement(
 }
 
 describe("DeviceIdentity", () => {
-  it("applies server time to renewal and review deadlines only after welcome verification", async () => {
+  it("applies server time to renewal deadlines only after welcome verification", async () => {
     const root = new SigningKey();
     const server = new SigningKey();
     const start = BigInt(Date.now());
@@ -87,23 +87,9 @@ describe("DeviceIdentity", () => {
     expect(device.needsRenewal).toBe(false);
     handshake.accept(welcome);
     expect(device.needsRenewal).toBe(true);
-    await expect(device.reviewSpace(
-      {
-        space: "12".repeat(32),
-        verbId: 2,
-        arguments: new Uint8Array(),
-        requestId: 1,
-      },
-      () => "Withdraw access",
-      () =>
-        Promise.resolve({
-          kind: "nonce",
-          requestId: 1,
-          seq: 1n,
-          nonce: "ab".repeat(32),
-          expiresAtMs: time,
-        }),
-    )).rejects.toThrow("Invalid review challenge");
+    await expect(device.reviewBatch([], "Review", "")).rejects.toThrow(
+      "Missing review details",
+    );
   });
 
   describe("statements a host signs elsewhere", () => {

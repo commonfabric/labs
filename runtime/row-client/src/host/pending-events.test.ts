@@ -48,7 +48,6 @@ function events(): EventMessage[] {
     arguments: Uint8Array.of(i, 255),
     sessionValues: Uint8Array.of(1, 2),
     dependencies: i === 1 ? ["01"] : [],
-    evidence: Uint8Array.of(7),
   }));
 }
 
@@ -73,8 +72,8 @@ describe("pending-events", () => {
       const open = () => new PendingEventsStore("server", "actor", "tab", disk);
       const original = open();
       const event = reviewed
-        ? events()[0]
-        : { ...events()[0], evidence: undefined };
+        ? { ...events()[0], evidence: Uint8Array.of(7) }
+        : events()[0];
       original.track(event, labels[0]);
       expect((await original.persist()).saved).toBe(true);
       return { open, event, queue: open() };
@@ -118,6 +117,47 @@ describe("pending-events", () => {
       });
     }
 
+    it("recovers branch actions without querying main or blocking later writes", async () => {
+      const disk = storage();
+      const open = () => new PendingEventsStore("server", "actor", "tab", disk);
+      const before = open();
+      const [one, two, three] = events();
+      const branch = { ...one, branch: 2n, evidence: undefined };
+      const later = { ...three, evidence: undefined, space: one.space };
+      before.track(branch, "Branch edit");
+      before.track(
+        { ...two, branch: 2n, evidence: Uint8Array.of(7) },
+        "Reviewed branch action",
+      );
+      before.track(later, "Main edit");
+      expect((await before.persist()).saved).toBe(true);
+      const after = open();
+      await after.load();
+      const problems: string[] = [];
+      const queries: string[] = [];
+      const writes: Bytes[] = [];
+      await after.resume(
+        (event) => {
+          queries.push(event.clientEventId);
+          return Promise.resolve({ kind: "not-recorded", trimmedBeforeMs: 0n });
+        },
+        (_, problem) => {
+          if (problem) problems.push(problem);
+        },
+        () =>
+          after.replay((bytes) => {
+            writes.push(bytes);
+            return true;
+          }),
+        (error) => {
+          throw error;
+        },
+      );
+      expect(queries).toEqual([later.clientEventId]);
+      expect(problems).toEqual(["unknowable"]);
+      expect(writes).toEqual([encodeMessage(branch), encodeMessage(later)]);
+    });
+
     it("holds admitted events on reconnect and resumes the same bytes only after a conclusive miss", async () => {
       const { queue, event, open } = await restart(false);
       const lookup = (state: SettledState) =>
@@ -157,7 +197,7 @@ describe("pending-events", () => {
           outcome: { generation: 1n, clientEventId: "ff", kind: "undisclosed" },
         }))).rejects.toThrow("Mismatched receipt");
       const restored = open();
-      expect(await sent(restored)).toEqual([encodeMessage(event)]);
+      expect(await sent(restored)).toEqual([]);
       expect(restored.actions).toHaveLength(1);
     });
 
@@ -246,6 +286,12 @@ describe("pending-events", () => {
     const open = () => new PendingEventsStore("server", "actor", "tab", disk);
     const before = open();
     track(before);
+    before.track({
+      ...events()[2],
+      clientEventId: "04",
+      space: "cc",
+      evidence: Uint8Array.of(7),
+    }, "Review");
     expect((await before.persist()).saved).toBe(true);
     const after = open();
     await sent(after);

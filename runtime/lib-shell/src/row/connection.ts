@@ -58,7 +58,7 @@ export async function connectDevice(
         return;
       }
       if (message.kind === "welcome" && proof && !active) {
-        proof.accept(message);
+        proof.accept(message, socket);
         active = true;
       } else if (!active || message.kind !== "renewed") {
         throw new Error("Unexpected session message");
@@ -84,9 +84,9 @@ export async function connectDevice(
   });
   await ready.promise;
   const driver = device.driver(socket, did);
-  // Reviews and genesis have their own request IDs on the driver's sequence.
+  // Genesis has its own request IDs on the driver's sequence.
   let requestId = 0xffff_ffff;
-  async function exchange(request: SpaceRequest) {
+  async function exchange(request: Extract<SpaceRequest, { kind: "create" }>) {
     let index = driver.messages.length;
     socket.send(encodeSpaceMessage(request));
     while (true) {
@@ -94,7 +94,7 @@ export async function connectDevice(
       if (!("requestId" in reply) || reply.requestId !== request.requestId) {
         continue;
       }
-      if (reply.kind === "nonce" || reply.kind === "created") return reply;
+      if (reply.kind === "created") return reply;
       if (reply.kind === "refusal") throw new Error("Space operation refused");
     }
   }

@@ -230,6 +230,7 @@ export interface RendererOptions {
   readonly onReview?: (target: {
     planHash: string;
     templateHash: string;
+    list?: { parent: TemplateKey; index: number };
     handler: number;
     node: number;
     owningRow?: string;
@@ -711,6 +712,12 @@ export class Renderer {
         }
         challenge = this.#options.onReview?.({
           ...review,
+          list: owner?.list && owner.owner
+            ? {
+              parent: owner.owner.templateKey,
+              index: owner.owner.lists.indexOf(owner.list),
+            }
+            : undefined,
           planHash: templateKey.planHash,
           owningRow: owner?.item?.key.toString(),
           disclosed,

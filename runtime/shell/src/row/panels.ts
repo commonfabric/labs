@@ -12,7 +12,6 @@ import type { ViewSubscription } from "@commonfabric/row-client";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   type Described,
-  type EventOutcome,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
@@ -351,23 +350,11 @@ export async function displayPanels(
   }
   await projection.show(undefined, async (handler, args, binding) => {
     const event = driver.event(handler, args, undefined, binding);
-    const receipt = Promise.withResolvers<EventOutcome>();
-    const stop = driver.onFrame((frame) => {
-      const outcome = frame.outcomes.find((o) =>
-        o.clientEventId === event.clientEventId
-      );
-      if (outcome && outcome.kind !== "busy") receipt.resolve(outcome);
-    });
-    try {
-      session.submit(
-        event,
-        description.exports.find((e) => e.kind === "verb" && e.id === handler)
-          ?.name ?? "Action",
-      );
-      return await receipt.promise;
-    } finally {
-      stop();
-    }
+    return await session.invoke(
+      event,
+      description.exports.find((e) => e.kind === "verb" && e.id === handler)
+        ?.name ?? "Action",
+    );
   }, () => {});
   globalThis.addEventListener("pagehide", projection.close, { once: true });
 }

@@ -11,21 +11,22 @@ import { provision } from "../demo/serve.ts";
 import type { SessionSigners } from "../demo/session.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
-import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import {
+  authenticateSocket,
+  sessionSocket,
+  signSocketInvocation,
+} from "../src/host/transport.ts";
 import { didFromDigest, parseDid } from "../src/identity/mod.ts";
+import { decodeSigned } from "../src/trusted/interaction.ts";
 import {
   decodeClientMessage,
   decodeResolution,
   decodeServerMessage,
-  decodeSpaceMessage,
   decodeTextEdit,
   type EditorRequest,
   encodeMessage,
   encodeResolution,
-  encodeSpaceMessage,
   spaceArguments,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
   type TextEdit,
   textHandler,
@@ -35,6 +36,12 @@ import { chrome, root, unitOnly, withShell } from "./browser.ts";
 import { receive } from "./directory.ts";
 
 const workspace = fromFileUrl(root);
+const server = () =>
+  join(
+    Deno.env.get("CARGO_TARGET_DIR") ?? join(workspace, "runtime/core/target"),
+    "debug",
+    "commonfabric-row-server",
+  );
 const exact = { exact: true };
 
 /** Tracks each document's connection and all outcomes across navigation. */
@@ -50,6 +57,13 @@ async function open(page: Page, url: string, errors: string[]) {
     socket.on("socketerror", (error) => errors.push(String(error)));
     socket.on("framesent", ({ payload }) => {
       if (typeof payload === "string") return;
+      if (payload[5] === 41) {
+        const event = decodeSigned(new Uint8Array(payload));
+        if (event.kind === "event" && event.target.handler === textHandler) {
+          edits.push(decodeTextEdit(event.arguments));
+        }
+        return;
+      }
       const message = decodeClientMessage(new Uint8Array(payload));
       if (message.kind === "event" && message.handler === textHandler) {
         edits.push(decodeTextEdit(message.arguments));
@@ -154,7 +168,8 @@ function controlWire() {
     override send(data: Parameters<WebSocket["send"]>[0]) {
       // Let session-only selection refreshes through after the edit.
       if (
-        this.#held?.length === 0 && data instanceof Uint8Array && data[5] === 3
+        this.#held?.length === 0 && data instanceof Uint8Array &&
+        (data[5] === 3 || data[5] === 41)
       ) {
         this.#held.push(
           new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice(),
@@ -178,6 +193,7 @@ async function revoke(url: string, space: string, signers: SessionSigners) {
     const did = didFromDigest(Uint8Array.fromHex(space));
     socket.send(encodeResolution({
       kind: "resolve",
+      coordinates: true,
       requestId: 1,
       address: `cf://${new URL(url).host}/${did}/~space`,
     }));
@@ -186,34 +202,22 @@ async function revoke(url: string, space: string, signers: SessionSigners) {
       throw new Error("Cannot resolve space instance");
     }
     const verbId = spaceVerbs.revoke;
-    socket.send(
-      encodeSpaceMessage({ kind: "review", requestId: 2, space, verbId }),
-    );
-    const review = decodeSpaceMessage(await receive(socket));
-    if (review.kind !== "nonce") throw new Error("Missing revoke review");
     const args = spaceArguments(
       new Map([[1, { kind: "bytes", value: parseDid(writer.did)! }]]),
     );
-    const signed = spaceReviewSigningBytes({
-      space,
-      verbId,
-      arguments: args,
-      nonce: review.nonce,
-      gestureTimeMs: BigInt(Date.now()),
-      surface: "terminal",
-    });
-    socket.send(encodeMessage({
-      kind: "event",
-      space,
-      instance: resolved.result.entity,
-      handler: verbId,
-      clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-      createdAtMs: Date.now(),
-      arguments: args,
-      sessionValues: new Uint8Array(),
-      dependencies: [],
-      evidence: spaceReviewEvidence(signed, key.sign(signed)),
-    }));
+    socket.send(
+      await signSocketInvocation(socket, {
+        kind: "event",
+        space,
+        instance: resolved.result.entity,
+        handler: verbId,
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+        createdAtMs: Date.now(),
+        arguments: args,
+        sessionValues: new Uint8Array(),
+        dependencies: [],
+      }, "terminal"),
+    );
     const reply = decodeServerMessage(await receive(socket));
     if (reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed") {
       throw new Error("Writer revocation failed");
@@ -238,7 +242,7 @@ async function direct(
     resources,
     [{ dir }],
     dir,
-    new URL("runtime/core/target/debug/commonfabric-row-server", root),
+    server(),
   );
   await chrome(async (page) => {
     const errors: string[] = [];
@@ -358,10 +362,7 @@ async function exercise(visit: (alice: Viewer, bob: Viewer) => Promise<void>) {
           throw error;
         }
       }, ["--disable-updater-scheduler"]), {
-      ROW_FIXTURE_SERVER: join(
-        workspace,
-        "runtime/core/target/debug/commonfabric-row-server",
-      ),
+      ROW_FIXTURE_SERVER: server(),
     });
   } finally {
     await Deno.remove(dir, { recursive: true });

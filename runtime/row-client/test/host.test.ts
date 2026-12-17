@@ -243,6 +243,7 @@ function fixture(
   options?:
     & Pick<
       RowClientHostOptions,
+      | "hasPendingReplay"
       | "maxQueuedDeliveryBytes"
       | "shutdownTimeoutMs"
       | "releaseCore"
@@ -503,6 +504,25 @@ describe("host", () => {
   });
 
   describe("whenSettled()", () => {
+    it("wakes after journal settlement without another view frame", async () => {
+      let pending = true;
+      const waiting = Promise.withResolvers<() => void>();
+      const f = fixture(undefined, {
+        hasPendingReplay(wake) {
+          waiting.resolve(wake);
+          return pending;
+        },
+      });
+      f.show();
+      const settled = f.host.whenSettled();
+      const wake = await waiting.promise;
+      pending = false;
+      wake();
+      f.scheduler.paint();
+      await settled;
+      await f.host.close();
+    });
+
     it("waits for every baseline, the worker reply and the rendered text", async () => {
       const f = fixture();
       f.open();

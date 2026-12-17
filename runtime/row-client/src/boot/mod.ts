@@ -226,6 +226,7 @@ export function firstTransport(
     get welcome() {
       return live.welcome;
     },
+    deliverySequence: (seq) => live.deliverySequence?.(seq) ?? seq,
     listen(target) {
       listener = target;
       listener.connected(true);

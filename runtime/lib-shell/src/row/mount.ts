@@ -36,6 +36,7 @@ import type {
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { registerComponents } from "../../../row-client/src/boot/components.ts";
 import { guestSession } from "../../../row-client/src/guest/compiled.ts";
+import { querySocketOutcome } from "../../../row-client/src/host/transport.ts";
 import type { UnconfirmedAction } from "../../../row-client/src/host/pending-events.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice } from "./connection.ts";
@@ -113,7 +114,7 @@ async function engine(
         return;
       }
       if (control.kind === "welcome" && proof && !active) {
-        proof.accept(control);
+        proof.accept(control, socket);
         active = true;
       } else if (control.kind !== "renewed" || !active) {
         throw new Error("Unexpected engine control message");
@@ -280,6 +281,7 @@ export async function mountPattern(
       }
     };
     setTheme(callbacks.theme);
+    let recovery: Promise<void> | undefined;
     const host = new RowClientHost({
       document,
       root: provider,
@@ -340,7 +342,11 @@ export async function mountPattern(
           return true;
         },
       },
-      hasPendingReplay: () => session.pending.length > 0,
+      recoverEvents(recovered) {
+        recovery = session.reconnected(recovered);
+        return recovery;
+      },
+      hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onOutcome(outcome) {
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
@@ -388,7 +394,7 @@ export async function mountPattern(
         // The transport closes the previous socket and the host subscribes
         // again from its positions.
         live.connect(next.socket);
-        session.reconnected();
+        await recovery;
         return next.socket;
       },
     };
@@ -521,9 +527,10 @@ export interface Mount {
  * and keeps what it has drawn, focus and text not yet committed included. A
  * lost connection, a session the server did not renew, and a server restart
  * each open the address again on new sessions and draw it again. Either way
- * the journal sends every unconfirmed action again under its identifier. Any
- * other end of a session ends the mount, and `ended` says why, also when the
- * server refused the first session.
+ * the journal checks unconfirmed actions and retries eligible ordinary
+ * writes under their original identifiers. Reviewed actions require a fresh
+ * gesture after a conclusive miss. Any other end of a session ends the
+ * mount, and `ended` says why, also when the server refused the first session.
  *
  * @throws Error when the address is on another deployment, the element is
  * not in a page, the server cannot be reached, or the address resolves to
@@ -719,6 +726,11 @@ export async function mountAddress(
         watch(active, active.socket);
         // A renewal during the handshake left this session on the old chain.
         if (renewal !== renewals) renew(active);
+      },
+      report,
+      queryOutcome(event) {
+        if (!pattern) throw new Error("Missing active pattern");
+        return querySocketOutcome(pattern.socket, event);
       },
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {

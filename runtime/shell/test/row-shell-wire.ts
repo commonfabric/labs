@@ -10,7 +10,6 @@ import {
   decodeServerMessage,
   encodeControl,
   encodeDescription,
-  encodeMessage,
   encodeResolution,
   invitationKey,
   spaceVerbs,
@@ -18,7 +17,10 @@ import {
 
 import { receive } from "../../row-client/conformance/matrix.ts";
 import { browserSupport } from "../../row-client/src/boot/manifest.ts";
-import { sessionSocket } from "../../row-client/src/host/transport.ts";
+import {
+  sessionSocket,
+  signSocketInvocation,
+} from "../../row-client/src/host/transport.ts";
 import { parseDid } from "../../row-client/src/identity/mod.ts";
 import type { InvitationClient } from "../src/row/mod.ts";
 
@@ -69,7 +71,7 @@ export async function open(
   assert(proof.message.chain.length === 1);
   socket.send(encodeControl(proof.message));
   const reply = decodeControl(await receive(socket));
-  if (reply.kind === "welcome") proof.accept(reply);
+  if (reply.kind === "welcome") proof.accept(reply, socket);
   return reply;
 }
 
@@ -128,7 +130,7 @@ export async function redeem(
     address: request.address,
   };
   socket.send(
-    encodeMessage({
+    await signSocketInvocation(socket, {
       kind: "event",
       space: target.space,
       instance: target.instance,

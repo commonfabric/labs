@@ -10,8 +10,6 @@ import {
   decodeServerMessage,
 } from "@commonfabric/row-client";
 import {
-  decodeClientMessage,
-  decodeSpaceMessage,
   readSpaceArguments,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
@@ -28,7 +26,11 @@ import {
 import { buildFixture } from "../../row-client/scripts/native-fixture.ts";
 import { compileRust } from "../../row-client/scripts/rust-compiler.ts";
 import { spaceDatabase } from "../../row-client/scripts/space-path.ts";
-import { SigningKey } from "../../row-client/src/identity/mod.ts";
+import { decodeSigned } from "../../row-client/src/trusted/interaction.ts";
+import {
+  didFromPublicKey,
+  SigningKey,
+} from "../../row-client/src/identity/mod.ts";
 import { rowLocation } from "../src/row/location.ts";
 import { publishFiles } from "./row-shell-directory.ts";
 
@@ -164,9 +166,12 @@ async function build(dir: string) {
     "commonfabric-compiler",
   ], core);
   const binary = (name: string) =>
-    name === "cf" && release
-      ? release
-      : fromFileUrl(new URL("target/debug/" + name, core));
+    name === "cf" && release ? release : join(
+      Deno.env.get("CARGO_TARGET_DIR") ??
+        fromFileUrl(new URL("target/", core)),
+      "debug",
+      name,
+    );
   return { assets, binary, release };
 }
 
@@ -628,16 +633,17 @@ it("T-CLIENT-27 discloses and changes access for everyone in Chrome", () =>
       const signed = new Map<string, ReturnType<typeof readSpaceArguments>>();
       page.on("websocket", (socket) => {
         socket.on("framesent", ({ payload }) => {
-          if (typeof payload !== "string" && [3, 26, 28].includes(payload[5])) {
+          if (
+            typeof payload !== "string" && [3, 26, 28, 41].includes(payload[5])
+          ) {
             writes.push(payload[5]);
-            if (payload[5] !== 3) return;
-            const event = decodeClientMessage(new Uint8Array(payload));
+            if (payload[5] !== 41) return;
+            const event = decodeSigned(new Uint8Array(payload));
             if (
-              event.kind === "event" && !event.planHash &&
-              event.evidence?.length
+              event.kind === "event" && event.authority.kind === "space"
             ) {
               signed.set(
-                event.clientEventId,
+                event.clientEventId.toHex(),
                 readSpaceArguments(event.arguments),
               );
             }
@@ -815,15 +821,12 @@ for (const restart of [false, true]) {
               JSON.stringify({ a, b, c }),
             );
             const created = Promise.withResolvers<void>();
-            const nonces = new Set<string>();
+            let preflights = 0;
             await page.routeWebSocket("**/*", (socket) => {
               const server = socket.connectToServer();
               server.onMessage((bytes) => {
                 if (typeof bytes !== "string") {
-                  if (bytes[5] === 29) {
-                    const message = decodeSpaceMessage(new Uint8Array(bytes));
-                    if (message.kind === "nonce") nonces.add(message.nonce);
-                  }
+                  if (bytes[5] === 29) preflights++;
                   if (restart && bytes[5] === 27) {
                     created.resolve();
                     return;
@@ -845,7 +848,7 @@ for (const restart of [false, true]) {
             }
             await dialog.getByRole("button", { name: "Confirm", exact: true })
               .click();
-            expect(nonces.size).toBe(3);
+            expect(preflights).toBe(0);
             if (restart) {
               await withStuckNet(
                 created.promise,
@@ -874,6 +877,7 @@ for (const restart of [false, true]) {
             const result = page.locator("strong").filter({ hasText: "cf://" });
             await result.waitFor({ timeout: 10000 });
             const room = await result.innerText();
+            expect(preflights).toBe(0);
             expect(room).not.toBe(source);
             if (restart) {
               await page.goto(
@@ -975,7 +979,7 @@ it("T-SHARE-14 starts no run without a release or readable source", () =>
       const writes: number[] = [];
       page.on("websocket", (socket) => {
         socket.on("framesent", ({ payload }) => {
-          if (typeof payload !== "string" && [3, 26].includes(payload[5])) {
+          if (typeof payload !== "string" && [3, 26, 41].includes(payload[5])) {
             writes.push(payload[5]);
           }
         });
@@ -1022,11 +1026,15 @@ it("T-CLIENT-27 sends the record event before leaving the pattern's own space", 
       await page.routeWebSocket("**/*", (socket) => {
         const server = socket.connectToServer();
         socket.onMessage((bytes) => {
-          if (typeof bytes !== "string" && bytes[5] === 3) {
-            const event = decodeClientMessage(new Uint8Array(bytes));
-            if (event.kind === "event" && event.space === digest) {
-              if (event.planHash) events.push("callback");
-              else if (event.handler === spaceVerbs.leave) {
+          if (typeof bytes !== "string" && bytes[5] === 41) {
+            const event = decodeSigned(new Uint8Array(bytes));
+            if (
+              event.kind === "event" &&
+              spaceDigest(didFromPublicKey(event.spaceId)) === digest
+            ) {
+              if (event.target.handler !== spaceVerbs.leave) {
+                events.push("callback");
+              } else {
                 events.push("leave");
                 leaving.resolve();
               }
@@ -1078,13 +1086,16 @@ function spaceReceipt(page: Page, verb: number) {
   page.on("websocket", (socket) => {
     let target: { id: string; space: string } | undefined;
     socket.on("framesent", ({ payload }) => {
-      if (typeof payload === "string" || payload[5] !== 3) return;
-      const event = decodeClientMessage(new Uint8Array(payload));
+      if (typeof payload === "string" || payload[5] !== 41) return;
+      const event = decodeSigned(new Uint8Array(payload));
       if (
-        event.kind === "event" && !event.planHash && event.handler === verb &&
-        event.evidence?.length
+        event.kind === "event" && event.target.handler === verb &&
+        event.authority.kind === "space"
       ) {
-        target = { id: event.clientEventId, space: event.space };
+        target = {
+          id: event.clientEventId.toHex(),
+          space: spaceDigest(didFromPublicKey(event.spaceId)),
+        };
       }
     });
     socket.on("framereceived", ({ payload }) => {
@@ -1269,9 +1280,11 @@ describe("row-assets", () => {
       const events: string[] = [];
       page.on("websocket", (socket) => {
         socket.on("framesent", ({ payload }) => {
-          if (typeof payload !== "string" && payload[5] === 3) {
-            const event = decodeClientMessage(new Uint8Array(payload));
-            if (event.kind === "event") events.push(event.space);
+          if (typeof payload !== "string" && payload[5] === 41) {
+            const event = decodeSigned(new Uint8Array(payload));
+            if (event.kind === "event") {
+              events.push(spaceDigest(didFromPublicKey(event.spaceId)));
+            }
           }
         });
       });

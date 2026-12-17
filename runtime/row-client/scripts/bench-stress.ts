@@ -3,7 +3,11 @@
 import { receive } from "../integration/directory.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 import { RowDriver } from "../src/driver/mod.ts";
-import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import {
+  authenticateSocket,
+  sessionSocket,
+  signSocketInvocation,
+} from "../src/host/transport.ts";
 import {
   type Bytes,
   decodeServerMessage,
@@ -94,7 +98,7 @@ async function writer(
     if (first.kind !== "first") throw new Error("Expected room subscription");
     for (let i = 0; i < sends; i++) {
       actions.push(
-        await reviewSend(demo, socket, user, first.positions, 2 + i),
+        reviewSend(demo, user, first),
       );
     }
   }
@@ -148,7 +152,7 @@ async function writer(
       fail(error instanceof Error ? error : new Error(String(error)));
     }
   };
-  return (handler: string, values?: Bytes) => {
+  return async (handler: string, values?: Bytes) => {
     let event: EventMessage;
     if (values === undefined) {
       const send = actions.shift();
@@ -171,7 +175,7 @@ async function writer(
     if (!Number.isInteger(event.handler)) {
       throw new Error("Missing handler " + handler);
     }
-    const bytes = encodeMessage(event);
+    const bytes = await signSocketInvocation(socket, event);
     return new Promise<{ sample: Sample; ids: string[] }>((resolve, reject) => {
       if (failure || socket.readyState !== WebSocket.OPEN) {
         reject(failure ?? new Error("Writer socket closed"));

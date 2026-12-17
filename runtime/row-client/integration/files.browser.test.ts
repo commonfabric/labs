@@ -11,7 +11,8 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { provision } from "../demo/serve.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
-import { decodeClientMessage, FrameReader } from "../src/protocol/mod.ts";
+import { decodeSigned } from "../src/trusted/interaction.ts";
+import { FrameReader } from "../src/protocol/mod.ts";
 import type * as files from "../src/render/files.ts";
 import { chrome, root, run, unitOnly } from "./browser.ts";
 
@@ -141,7 +142,8 @@ describe("T-CLIENT-26", { ignore: unitOnly }, () => {
       const counts: number[] = [];
       socket.on("framesent", ({ payload }) => {
         if (typeof payload === "string") return;
-        const event = decodeClientMessage(new Uint8Array(payload));
+        if (payload[5] !== 41) return;
+        const event = decodeSigned(new Uint8Array(payload));
         if (event.kind !== "event") return;
         const r = new FrameReader(event.arguments, "payload");
         if (r.u32() === 1 && r.u32() === 0 && r.u8() === 8) {

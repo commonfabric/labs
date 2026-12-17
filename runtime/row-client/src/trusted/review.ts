@@ -18,6 +18,7 @@ export interface Review {
   readonly inputs: readonly string[];
   /** Shell-owned decisions show the exact fixed inputs and the selected row. */
   readonly decision?: {
+    readonly title?: string;
     readonly values: Record<string, string>;
     readonly proposal: Record<string, string>;
   };
@@ -89,7 +90,7 @@ export function confirmAction(
   } = structuredClone(review);
   const dialog = document.createElement("dialog");
   const heading = document.createElement("h2");
-  heading.textContent = action_node;
+  heading.textContent = decision?.title ?? action_node;
   const content = document.createElement("pre");
   content.textContent = JSON.stringify(disclosed_bindings, null, 2);
   dialog.append(heading, content);

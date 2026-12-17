@@ -12,8 +12,6 @@ import {
   type ResultValue,
   spaceArguments,
   type SpaceRequest,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 
@@ -50,7 +48,7 @@ export interface Member {
 
 const roles = { READ: 1, WRITE: 2, OWNER: 3 };
 
-/** Opens a dedicated stream for creation and nonce replies. */
+/** Opens a dedicated stream for signed creation replies. */
 export async function directory(session: Session, key: SigningKey) {
   const identity = session.server;
   const socket = await sessionSocket(session.origin, identity);
@@ -65,7 +63,6 @@ export async function directory(session: Session, key: SigningKey) {
   }
   let requestId = 0;
   let sequence = 0n;
-  const nonces = new Set<string>();
 
   async function exchange(message: SpaceRequest) {
     if (socket.readyState !== WebSocket.OPEN) {
@@ -93,9 +90,9 @@ export async function directory(session: Session, key: SigningKey) {
     created: Created,
     handler: number,
     args: Bytes,
-    evidence?: Bytes,
+    reviewId?: string,
   ) {
-    const clientEventId = random();
+    const clientEventId = reviewId ?? random();
     const wire = encodeMessage({
       kind: "event",
       space: created.space,
@@ -106,9 +103,12 @@ export async function directory(session: Session, key: SigningKey) {
       createdAtMs: Date.now(),
       sessionValues: new Uint8Array(),
       dependencies: [],
-      evidence,
     });
-    const result = await session.invoke(wire, clientEventId);
+    const result = await session.invoke(
+      wire,
+      clientEventId,
+      reviewId !== undefined,
+    );
     if (result.kind !== "committed") {
       throw new Error(
         "Reserved verb " + handler + " failed with " + result.kind,
@@ -223,31 +223,9 @@ export async function directory(session: Session, key: SigningKey) {
       }]]);
       if (!revoke) fields.set(2, { kind: "enum", value: roles[member.role] });
       const args = spaceArguments(fields);
-      const reply = await exchange({
-        kind: "review",
-        requestId: ++requestId,
-        space: created.space,
-        verbId,
-      });
-      if (reply.kind !== "nonce" || nonces.has(reply.nonce)) {
-        throw new Error("Missing fresh review nonce");
-      }
-      nonces.add(reply.nonce);
-      const signed = spaceReviewSigningBytes({
-        space: created.space,
-        verbId,
-        arguments: args,
-        nonce: reply.nonce,
-        gestureTimeMs: BigInt(Date.now()),
-        surface: "terminal",
-      });
-      await invoke(
-        created,
-        verbId,
-        args,
-        spaceReviewEvidence(signed, key.sign(signed)),
-      );
-      return { ...member, nonce: reply.nonce, surface: "terminal" as const };
+      const clientEventId = random();
+      await invoke(created, verbId, args, clientEventId);
+      return { ...member, clientEventId, surface: "terminal" as const };
     },
     async leave(created: Created) {
       await invoke(created, spaceVerbs.leave, spaceArguments(new Map()));

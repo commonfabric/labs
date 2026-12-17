@@ -16,6 +16,7 @@ import { dirname, fromFileUrl, join, resolve } from "@std/path";
 import { sha256 } from "@commonfabric/content-hash";
 
 import { createSpace, instantiate } from "../integration/directory.ts";
+import { WebSocketRowTransport } from "../src/host/transport.ts";
 import { SigningKey } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import { buildFixture } from "../scripts/native-fixture.ts";
@@ -40,6 +41,7 @@ function relay(
   history?: HistorySession,
   reopen?: () => Promise<WebSocket>,
 ) {
+  const transport = new WebSocketRowTransport(upstream);
   const queued: Uint8Array[] = [];
   let waiting = 0;
   const cookie = "row=" + crypto.randomUUID();
@@ -64,6 +66,7 @@ function relay(
 
   /** Keeps the browser connection stable across signed engine sessions. */
   function attach() {
+    transport.connect(upstream);
     upstream.onmessage = (event) => {
       const bytes = new Uint8Array(event.data);
       if (peer) peer.send(bytes);
@@ -154,7 +157,7 @@ function relay(
         );
         try {
           const routed = history ? history.route(payload) : payload;
-          if (routed) upstream.send(routed);
+          if (routed) return transport.send(routed);
           return true;
         } catch {
           return false;

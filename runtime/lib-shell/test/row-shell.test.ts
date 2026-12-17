@@ -21,6 +21,7 @@ import {
   browserSupport,
   buildManifest,
 } from "../../row-client/src/boot/manifest.ts";
+import { RowDisconnected } from "../../row-client/src/driver/connection.ts";
 import {
   decodeDelegation,
   decodeRevocation,
@@ -193,6 +194,7 @@ function run(
     events.forEach((event, i) => original.submit(event, "Action " + i));
   return {
     open,
+    peer,
     original,
     submit,
     events,
@@ -223,6 +225,166 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
+  for (const admitted of [false, true]) {
+    it(
+      "settles a live event without resending after " +
+        (admitted ? "admission" : "a found receipt"),
+      async () => {
+        const { original, peer, events, sent } = run(disk());
+        let lookups = 0;
+        peer.queryOutcome = ({ clientEventId }) => {
+          lookups++;
+          return Promise.resolve(
+            admitted && lookups === 1 ? { kind: "admitted" as const } : {
+              kind: "found" as const,
+              outcome: {
+                kind: "undisclosed" as const,
+                generation: 1n,
+                clientEventId,
+              },
+            },
+          );
+        };
+        try {
+          await original.boot();
+          const receipt = original.invoke(events[0], "Add");
+          await original.boot();
+          let woke = false;
+          expect(original.hasPendingReplay(() => woke = true)).toBe(admitted);
+          expect(await receipt).toMatchObject({
+            kind: "undisclosed",
+            clientEventId: "e1",
+          });
+          expect(woke).toBe(admitted);
+          expect(lookups).toBe(admitted ? 2 : 1);
+          expect(original.pending).toEqual([]);
+          expect(sent).toHaveLength(1);
+        } finally {
+          original.close();
+        }
+      },
+    );
+  }
+
+  for (const found of [true, false]) {
+    it(
+      "keeps the projected action caller through disconnect and " +
+        (found ? "receipt lookup" : "replay"),
+      async () => {
+        const { original, peer, events } = run(disk());
+        const event = events[0];
+        const committed = {
+          kind: "committed",
+          clientEventId: event.clientEventId,
+          generation: 1n,
+          positions: { space: 7n },
+          result: { kind: "withheld" },
+          minted: [],
+        } as const;
+        const attempt = Promise.withResolvers<EventOutcome>();
+        const sends: string[] = [];
+        peer.send = (bytes) => {
+          const message = decodeClientMessage(bytes);
+          if (message.kind !== "event") throw new Error("Expected event");
+          sends.push(message.clientEventId);
+          return sends.length === 1
+            ? attempt.promise
+            : Promise.resolve(committed);
+        };
+        peer.queryOutcome = () =>
+          Promise.resolve(
+            found
+              ? { kind: "found", outcome: committed }
+              : { kind: "not-recorded", trimmedBeforeMs: 0n, generation: 1n },
+          );
+        try {
+          await original.boot();
+          const receipt = original.invoke(event, "Edit");
+          attempt.reject(new RowDisconnected("Row session closed"));
+          await attempt.promise.catch(() => {});
+          await original.boot();
+          expect(await receipt).toEqual(committed);
+          expect(sends).toEqual(found ? ["e1"] : ["e1", "e1"]);
+          expect(original.pending).toEqual([]);
+        } finally {
+          original.close();
+        }
+      },
+    );
+  }
+
+  it("retires a projected action on a terminal send failure", async () => {
+    const { original, peer, events } = run(disk());
+    peer.report = () => {};
+    peer.send = () => Promise.reject(new Error("Invalid action"));
+    await original.boot();
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Invalid action",
+    );
+    expect(original.pending).toEqual([]);
+    original.close();
+  });
+
+  it("requires a fresh gesture for a review queued behind a busy write", async () => {
+    const { original, peer, events, sent } = run(disk());
+    const queries: string[] = [];
+    peer.report = () => {};
+    peer.queryOutcome = ({ clientEventId }) => {
+      queries.push(clientEventId);
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      await original.settle({
+        kind: "busy",
+        clientEventId: "e1",
+        retryAfterMs: 60000,
+      });
+      const receipt = original.invoke({
+        ...events[2],
+        evidence: Uint8Array.of(1),
+      }, "Review");
+      expect(sent).toHaveLength(1);
+      await original.reconnected();
+      await expect(receipt).rejects.toThrow("fresh-gesture-required");
+      expect(queries).toEqual(["e1"]);
+      expect(sent).toHaveLength(1);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
+
+  for (const problem of ["fresh-gesture-required", "unknowable"]) {
+    it(
+      "reports " + problem + " without re-signing a reviewed action",
+      async () => {
+        const { original, peer, events, sent } = run(disk());
+        const reported: string[] = [];
+        peer.report = (error) => reported.push(String(error));
+        peer.queryOutcome = () =>
+          Promise.resolve({
+            kind: "not-recorded",
+            generation: 1n,
+            trimmedBeforeMs: problem === "unknowable" ? 101n : 0n,
+          });
+        await original.boot();
+        original.submit({ ...events[0], evidence: Uint8Array.of(1) }, "Review");
+        await original.reconnected();
+        expect(reported).toHaveLength(1);
+        expect(reported[0]).toContain(problem);
+        expect(original.pending).toEqual([]);
+        await original.boot();
+        expect(sent).toHaveLength(1);
+        original.close();
+      },
+    );
+  }
+
   it("flushes new events after a failed connection", async () => {
     const test = run(disk(), false, true);
     try {

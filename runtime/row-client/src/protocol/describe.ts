@@ -82,6 +82,7 @@ export type InterfaceExport =
 /** The interface at a specific executable hash. */
 export interface Described extends Session {
   readonly kind: "described";
+  readonly spaceKey?: Bytes;
   readonly existence?: ObservationLabel;
   readonly seq: bigint;
   readonly requestId: number;
@@ -310,6 +311,7 @@ export function encodeDescription(m: Describe | Described): Bytes {
       });
       fields.push([7, reads.finish()]);
     }
+    if (m.spaceKey) fields.push([16, m.spaceKey]);
   }
   return w.finishMessage(fields, m.session);
 }
@@ -326,7 +328,9 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   let branch: bigint | undefined;
   const route = r.endMessage((tag, b) => {
     if (kind === 22 && tag === 6) branch = readBranch(b, branch);
-    if (tag < 1 || tag > (kind === 23 ? 7 : 3)) return;
+    if (kind === 23 && tag === 16) {
+      if (b.length !== 1952) throw new TypeError("Invalid space key");
+    } else if (tag < 1 || tag > (kind === 23 ? 7 : 3)) return;
     if (fields.has(tag)) throw new TypeError("Duplicate interface field");
     fields.set(tag, b);
   });
@@ -372,6 +376,7 @@ export function decodeDescription(bytes: Bytes): Describe | Described {
   return {
     ...route,
     kind: "described",
+    ...(fields.has(16) && { spaceKey: fields.get(16) }),
     ...(fields.has(5) && { existence: readObservation(fields.get(5)!) }),
     requestId,
     seq,

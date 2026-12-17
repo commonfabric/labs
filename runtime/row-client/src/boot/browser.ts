@@ -2,6 +2,7 @@
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
+import { querySocketOutcome } from "../host/transport.ts";
 import { PendingEventsStore } from "../host/pending-events.ts";
 import { decodeControl } from "../protocol/mod.ts";
 import type { RenderEvent } from "../render/mod.ts";
@@ -45,6 +46,13 @@ let branch: bigint | undefined;
 let baseline: PromiseWithResolvers<void> | undefined;
 let loaded = false;
 let drained: PromiseWithResolvers<void> | undefined;
+
+function checkDrained() {
+  if (drained && !events.actions.length) {
+    drained.resolve();
+    drained = undefined;
+  }
+}
 
 /** Waits for both worker computation and authoritative event receipts. */
 async function settled() {
@@ -128,6 +136,7 @@ const worker = openWorkerCore(
 );
 let listener: RowTransportListener;
 let socket: WebSocket | undefined;
+let ready = false;
 const queue: Uint8Array<ArrayBuffer>[] = [];
 const counts = { deliver: 0, tick: 0, submit: 0, unsubscribe: 0 };
 const mounted = new MutationObserver(() => {
@@ -184,10 +193,7 @@ export const host = new BrowserHost({
       console.error("Cannot update saved actions", error)
     );
     if (outcome.kind === "busy") replay();
-    if (drained && !events.actions.length) {
-      drained.resolve();
-      drained = undefined;
-    }
+    checkDrained();
   },
   renderer: { components: first.components },
   entryCounter: {
@@ -232,17 +238,40 @@ export const host = new BrowserHost({
       "cf-row-v1",
     );
     live.binaryType = "arraybuffer";
-    live.onopen = () => {
+    live.onopen = async () => {
       if (config.history) toolbar = mountHistory(root, live, settled, show);
-      if (readable) replay();
-      else {
+      function warn(error: unknown) {
         const warning = document.createElement("p");
         warning.setAttribute("role", "alert");
-        warning.textContent =
-          "Saved actions could not be checked. Storage is unavailable or damaged.";
+        warning.textContent = String(error);
         root.before(warning);
       }
-      for (const bytes of queue.splice(0)) live.send(bytes);
+      try {
+        if (readable) {
+          await events.resume(
+            (event) => querySocketOutcome(live, event),
+            (outcome, problem) => {
+              if (problem) {
+                warn(problem + " for event " + outcome.clientEventId);
+              }
+              checkDrained();
+            },
+            replay,
+            warn,
+          );
+        } else {
+          warn(
+            "Saved actions could not be checked. Storage is unavailable or damaged.",
+          );
+        }
+      } catch (error) {
+        warn(error);
+      } finally {
+        if (live.readyState === WebSocket.OPEN) {
+          for (const bytes of queue.splice(0)) live.send(bytes);
+          ready = true;
+        }
+      }
     };
     live.onmessage = async (event) => {
       if (typeof event.data === "string") {
@@ -287,12 +316,14 @@ export const host = new BrowserHost({
       });
     };
     live.onclose = () => {
+      events.stopRecovery();
       listener.connected(false);
       drained?.reject(new Error("Session closed"));
       baseline?.reject(new Error("Session closed"));
     };
   },
   releaseCore() {
+    events.stopRecovery();
     clearTimeout(retry);
     mounted.disconnect();
     removeEventListener("pagehide", closeSession);
@@ -307,7 +338,7 @@ export const host = new BrowserHost({
       return () => socket?.close();
     },
     send(bytes) {
-      if (socket?.readyState === WebSocket.OPEN) socket.send(bytes);
+      if (ready && socket?.readyState === WebSocket.OPEN) socket.send(bytes);
       else if (queue.length < 256) queue.push(bytes);
       else return false;
       return true;

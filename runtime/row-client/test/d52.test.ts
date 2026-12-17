@@ -5,18 +5,30 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { PendingEventsStore } from "../src/host/pending-events.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
-import { RowClientHost } from "../src/host/row-client-host.ts";
-import type { RowTransportListener } from "../src/host/transport.ts";
+import {
+  RowClientHost,
+  type RowClientHostOptions,
+} from "../src/host/row-client-host.ts";
+import {
+  bindBootstrapKey,
+  bindSigningSocket,
+  deviceInvitation,
+  type RowTransportListener,
+  WebSocketRowTransport,
+} from "../src/host/transport.ts";
 import {
   type Bytes,
   decodeClientMessage,
   decodeControl,
   decodeOutcomeQuery,
+  decodeResolution,
   decodeServerMessage,
   encodeControl,
+  encodeDescription,
   encodeMessage,
   encodeResolution,
   encodeSettled,
+  type EventOutcome,
   FrameWriter,
 } from "../src/protocol/mod.ts";
 import { testDom } from "./dom.ts";
@@ -37,6 +49,7 @@ import {
   snapshotDigest,
   spaceDigest,
   stepHead,
+  templateEvidence,
   verify,
 } from "../src/trusted/interaction.ts";
 
@@ -66,7 +79,10 @@ function fixture() {
   return { key, publicKey, binding, target, space };
 }
 
-function recoveryHost(throwOnError = false) {
+function recoveryHost(
+  throwOnError = false,
+  options?: Pick<RowClientHostOptions, "recoverEvents" | "onOutcome">,
+) {
   const { document, root } = testDom();
   const sent: Bytes[] = [];
   const errors: unknown[] = [];
@@ -100,6 +116,7 @@ function recoveryHost(throwOnError = false) {
     dependencies: [],
   };
   const host = new RowClientHost({
+    ...options,
     document,
     root,
     onError: (e) => {
@@ -155,7 +172,25 @@ function recoveryHost(throwOnError = false) {
       },
     },
   });
+  const subscribe = () =>
+    host.subscribe({
+      subId: 1,
+      space: event.space,
+      instance: event.instance,
+      view: 1,
+      parameters: bytes(0),
+      window: { cursor: bytes(0), count: 1 },
+      includeChanges: false,
+    });
+  const click = {
+    instance: 1,
+    bindingIndex: 1,
+    eventType: "click",
+    handles: {},
+  };
   return {
+    subscribe,
+    click,
     errors,
     host,
     listener: listener!,
@@ -206,29 +241,267 @@ describe("D52 session-bound interactions", () => {
     });
   });
 
-  for (const reason of ["fresh-gesture-required", "unknowable"]) {
+  const receipt = {
+    kind: "undisclosed",
+    generation: 1n,
+    clientEventId: bytes(32, 4).toHex(),
+  } as const;
+  const missing = { kind: "rejected", reason: { class: "not-found" } } as const;
+  for (
+    const [result, reply, expected] of [
+      ["not-found", missing, missing],
+      ["found", { kind: "found", outcome: receipt }, receipt],
+      [
+        "fresh-gesture-required",
+        { kind: "not-recorded", trimmedBeforeMs: 0n },
+        { kind: "rejected", reason: { class: "evidence" } },
+      ],
+      ["unknowable", { kind: "not-recorded", trimmedBeforeMs: 124n }, {
+        kind: "rejected",
+        reason: { class: "invalid" },
+      }],
+    ] as const
+  ) {
+    it(
+      "releases same-space writes after the journal reports " + result,
+      async () => {
+        const store = new PendingEventsStore("server", "actor", "tab");
+        const queries: string[] = [];
+        const outcomes: EventOutcome[] = [];
+        const recovered = Promise.withResolvers<void>();
+        const { host, listener, event, sent, subscribe, click } = recoveryHost(
+          false,
+          {
+            onOutcome: (outcome) => outcomes.push(outcome),
+            recoverEvents(settle) {
+              return store.resume(
+                ({ clientEventId }) => {
+                  queries.push(clientEventId);
+                  return Promise.resolve(reply);
+                },
+                settle,
+                recovered.resolve,
+                recovered.reject,
+              );
+            },
+          },
+        );
+        try {
+          subscribe();
+          host.submit(click, bytes(16));
+          const submitted = decodeClientMessage(sent[1]);
+          if (submitted.kind !== "event") throw new Error("Expected a write");
+          store.track(submitted, "Review");
+          store.flush(() => true, 123);
+          listener.connected(false);
+          listener.connected(true);
+          await recovered.promise;
+          const { clientEventId } = event;
+          expect(queries).toEqual([clientEventId]);
+          expect(store.actions).toEqual([]);
+          expect(outcomes).toEqual([{ ...expected, clientEventId }]);
+          expect(host.accessForTestingOnly.pendingEventSpace(clientEventId))
+            .toBeUndefined();
+          event.clientEventId = bytes(32, 7).toHex();
+          host.submit(click);
+          expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 3]);
+          expect(decodeClientMessage(sent.at(-1)!)).toMatchObject({
+            clientEventId: event.clientEventId,
+          });
+        } finally {
+          await host.close();
+        }
+      },
+    );
+  }
+
+  it("settles both journal commits across an interrupted drain and sends the next same-space write", async () => {
+    const store = new PendingEventsStore("server", "actor", "tab");
+    const outcomes: EventOutcome[] = [];
+    const recovered = Promise.withResolvers<void>();
+    const commit = (
+      clientEventId: string,
+    ): Extract<EventOutcome, { kind: "committed" }> => ({
+      kind: "committed",
+      clientEventId,
+      generation: 1n,
+      positions: { space: 1n },
+      minted: [],
+      result: { kind: "value", value: { kind: "unit" } },
+    });
+    const { host, listener, event, sent, subscribe, click, errors } =
+      recoveryHost(false, {
+        recoverEvents(settle) {
+          return store.resume(
+            ({ clientEventId }) =>
+              Promise.resolve({
+                kind: "found",
+                outcome: commit(clientEventId),
+              }),
+            settle,
+            recovered.resolve,
+            recovered.reject,
+          );
+        },
+        onOutcome(outcome) {
+          outcomes.push(outcome);
+          if (outcomes.length === 1) listener.connected(false);
+        },
+      });
+    const dictionaries = {
+      plans: bytes(0),
+      identifiers: bytes(0),
+      labels: bytes(0),
+    };
+    const reconnect = () => {
+      listener.connected(true);
+      const request = decodeClientMessage(sent.at(-1)!);
+      if (request.kind !== "subscribe") {
+        throw new Error("Expected a subscription");
+      }
+      listener.receive(encodeMessage({
+        kind: "first",
+        seq: 1n,
+        subId: request.subId,
+        requestId: request.requestId,
+        positions: { space: 1n },
+        rows: bytes(0),
+        supportRows: bytes(0),
+        ...dictionaries,
+      }));
+    };
+    try {
+      subscribe();
+      const first = event.clientEventId;
+      const second = bytes(32, 5).toHex();
+      for (const id of [first, second]) {
+        event.clientEventId = id;
+        host.submit(click);
+        const submitted = decodeClientMessage(sent.at(-1)!);
+        if (submitted.kind !== "event") throw new Error("Expected a write");
+        store.track(submitted, "Write");
+      }
+      store.flush(() => true, 123);
+
+      // A sequence gap holds both receipts behind a replacement baseline.
+      const frame = {
+        kind: "frame",
+        seq: 2n,
+        deltas: [],
+        ...dictionaries,
+      } as const;
+      listener.receive(encodeMessage({ ...frame, outcomes: [] }));
+      await recovered.promise;
+      expect(store.actions).toEqual([]);
+      expect(outcomes).toEqual([]);
+      listener.connected(false);
+      reconnect();
+      expect(outcomes).toEqual([commit(first)]);
+      reconnect();
+      expect(outcomes).toEqual([commit(first), commit(second)]);
+      for (const id of [first, second]) {
+        expect(host.accessForTestingOnly.pendingEventSpace(id)).toBeUndefined();
+      }
+
+      const third = bytes(32, 6).toHex();
+      event.clientEventId = third;
+      host.submit(click);
+      const writes = sent.map((b) => decodeClientMessage(b))
+        .filter((message) => message.kind === "event");
+      expect(writes.map((write) => write.clientEventId)).toEqual([
+        first,
+        second,
+        third,
+      ]);
+      expect(writes[2].space).toBe(event.space);
+      listener.receive(encodeMessage({ ...frame, outcomes: [commit(third)] }));
+      expect(outcomes).toEqual([commit(first), commit(second), commit(third)]);
+      expect(host.accessForTestingOnly.pendingEventSpace(third))
+        .toBeUndefined();
+      expect(errors).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("fences a reviewed gesture queued behind a busy host write", async () => {
+    const {
+      host,
+      listener,
+      event,
+      sent,
+      queried,
+      errors,
+      advance,
+      subscribe,
+      click,
+    } = recoveryHost();
+    try {
+      subscribe();
+      host.submit(click);
+      const first = event.clientEventId;
+      listener.receive(
+        encodeMessage({
+          kind: "frame",
+          seq: 1n,
+          plans: bytes(0),
+          identifiers: bytes(0),
+          labels: bytes(0),
+          deltas: [],
+          outcomes: [{ kind: "busy", clientEventId: first, retryAfterMs: 100 }],
+        }),
+      );
+      event.clientEventId = bytes(32, 7).toHex();
+      host.submit(click, bytes(16));
+      expect(sent.map((b) => b[5])).toEqual([0, 3]);
+      listener.connected(false);
+      listener.connected(true);
+      const query = decodeOutcomeQuery(await queried.promise);
+      expect(query.clientEventId).toBe(first);
+      listener.receive(
+        encodeSettled({
+          kind: "settled",
+          seq: 1n,
+          requestId: query.requestId,
+          state: {
+            kind: "found",
+            outcome: {
+              kind: "undisclosed",
+              clientEventId: first,
+              generation: 1n,
+            },
+          },
+        }),
+      );
+      advance(100);
+      expect(errors.map(String)).toEqual([
+        "Error: fresh-gesture-required for event " + event.clientEventId,
+      ]);
+      expect(host.accessForTestingOnly.pendingEventSpace(event.clientEventId))
+        .toBeUndefined();
+      expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 24]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  for (const reason of ["fresh-gesture-required", "unknowable", "not-found"]) {
     for (const throws of [false, true]) {
       const suffix = throws ? " when onError throws" : "";
       it("releases the space after " + reason + suffix, async () => {
-        const { errors, host, listener, queried, event, sent } = recoveryHost(
-          throws,
-        );
+        const {
+          errors,
+          host,
+          listener,
+          queried,
+          event,
+          sent,
+          subscribe,
+          click,
+        } = recoveryHost(throws);
         try {
-          host.subscribe({
-            subId: 1,
-            space: event.space,
-            instance: event.instance,
-            view: 1,
-            parameters: bytes(0),
-            window: { cursor: bytes(0), count: 1 },
-            includeChanges: false,
-          });
-          host.submit({
-            instance: 1,
-            bindingIndex: 1,
-            eventType: "click",
-            handles: {},
-          }, bytes(16));
+          subscribe();
+          host.submit(click, bytes(16));
           listener!.connected(false);
           listener!.connected(true);
           expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
@@ -236,15 +509,24 @@ describe("D52 session-bound interactions", () => {
           expect(query.clientEventId).toBe(event.clientEventId);
           const receive = () =>
             listener!.receive(
-              encodeSettled({
-                kind: "settled",
-                seq: 1n,
-                requestId: query.requestId,
-                state: {
-                  kind: "not-recorded",
-                  trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
-                },
-              }),
+              reason === "not-found"
+                ? encodeMessage({
+                  kind: "refusal",
+                  seq: 1n,
+                  subId: 0,
+                  requestId: query.requestId,
+                  reason: "refused",
+                  code: "not-found",
+                })
+                : encodeSettled({
+                  kind: "settled",
+                  seq: 1n,
+                  requestId: query.requestId,
+                  state: {
+                    kind: "not-recorded",
+                    trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
+                  },
+                }),
             );
           if (throws) expect(receive).toThrow(reason);
           else receive();
@@ -256,12 +538,7 @@ describe("D52 session-bound interactions", () => {
           expect(errors).toHaveLength(1);
           expect(String(errors[0])).toContain(reason);
           event.clientEventId = bytes(32, 7).toHex();
-          host.submit({
-            instance: 1,
-            bindingIndex: 1,
-            eventType: "click",
-            handles: {},
-          });
+          host.submit(click);
           expect(sent.at(-1)?.[5]).toBe(3);
         } finally {
           await host.close();
@@ -376,6 +653,324 @@ describe("D52 session-bound interactions", () => {
       await host.close();
     }
   });
+
+  function sharedSocket(linked = false) {
+    const { key, binding } = fixture();
+    const sent: Bytes[] = [];
+    const target = new EventTarget();
+    let closed = false;
+    const socket = Object.assign(target, {
+      url: "ws://localhost",
+      readyState: WebSocket.OPEN,
+      send(bytes: Bytes) {
+        sent.push(bytes);
+      },
+      close() {
+        closed = true;
+        target.dispatchEvent(new Event("close"));
+      },
+    }) as WebSocket;
+    const spaceKey = new SigningKey(bytes(32, 10));
+    const space = parseDid(spaceKey.did)!.toHex();
+    bindSigningSocket(
+      socket,
+      {
+        kind: "welcome",
+        principal: key.did,
+        expires: 60000n,
+        renewalNonce: bytes(16),
+        retryWindowMs: 100n,
+        token: bytes(),
+        limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+        serverSignature: bytes(0),
+      },
+      binding,
+      key,
+      [],
+      linked ? key.did : undefined,
+    );
+    const transport = new WebSocketRowTransport(socket);
+    const deliver = (wire: Bytes) =>
+      target.dispatchEvent(
+        new MessageEvent("message", { data: wire.slice().buffer }),
+      );
+    const instance = bytes(32, 1).toHex();
+    const event = encodeMessage({
+      kind: "event",
+      space,
+      instance,
+      planHash: bytes().toHex(),
+      handler: 1,
+      arguments: bytes(0),
+      sessionValues: bytes(0),
+      dependencies: [],
+      createdAtMs: 1,
+      clientEventId: bytes().toHex(),
+    });
+    return {
+      socket,
+      sent,
+      transport,
+      deliver,
+      space,
+      instance,
+      event,
+      publicKey: spaceKey.publicKey,
+      address: "cf://localhost/" + spaceKey.did + "/~space",
+      closed: () => closed,
+    };
+  }
+
+  function described(peer: ReturnType<typeof sharedSocket>, requestId: number) {
+    peer.deliver(encodeDescription({
+      kind: "described",
+      seq: 1n,
+      requestId,
+      lineage: bytes().toHex(),
+      planHash: bytes().toHex(),
+      exports: [],
+      spaceKey: peer.publicKey,
+    }));
+  }
+
+  function resolved(
+    peer: ReturnType<typeof sharedSocket>,
+    requestId: number,
+    space = peer.space,
+  ) {
+    peer.deliver(encodeResolution({
+      kind: "resolved",
+      seq: 2n,
+      requestId,
+      spaceKey: peer.publicKey,
+      result: {
+        kind: "found",
+        space,
+        entity: peer.instance,
+        target: { kind: "space" },
+        canonical: peer.address,
+      },
+    }));
+  }
+
+  it("ignores unsolicited keys even with other directory requests pending", () => {
+    const peer = sharedSocket();
+    const { transport, space, instance, sent, event } = peer;
+    transport.send(
+      encodeDescription({ kind: "describe", requestId: 1, space, instance }),
+    );
+    transport.send(
+      encodeResolution({
+        kind: "resolve",
+        requestId: 2,
+        address: peer.address,
+      }),
+    );
+    described(peer, 2);
+    resolved(peer, 1);
+    transport.send(event);
+    expect(sent.map((b) => b[5])).toEqual([22, 20, 20]);
+    transport.close();
+  });
+
+  for (const mismatch of [false, true]) {
+    it(
+      "checks the requested space before learning public coordinates, mismatch " +
+        mismatch,
+      () => {
+        const peer = sharedSocket();
+        const { transport, sent, event, closed } = peer;
+        const expected = new SigningKey(bytes(32, mismatch ? 11 : 10));
+        transport.send(
+          encodeResolution({
+            kind: "resolve",
+            requestId: 1,
+            address: "cf://localhost/" + expected.did + "/~space",
+          }),
+        );
+        resolved(peer, 1);
+        expect(closed()).toBe(mismatch);
+        expect(transport.send(event)).toBe(!mismatch);
+        if (!mismatch) expect(decodeSigned(sent[1]).kind).toBe("event");
+        transport.close();
+      },
+    );
+  }
+
+  it("sends writes FIFO when a description fills the cache during a private lookup", async () => {
+    const peer = sharedSocket();
+    const { transport, space, instance, sent, event } = peer;
+    const first = decodeClientMessage(event);
+    if (first.kind !== "event") throw new Error("Missing event");
+    const second = { ...first, clientEventId: bytes(32, 2).toHex() };
+    transport.send(
+      encodeDescription({ kind: "describe", requestId: 1, space, instance }),
+    );
+    transport.send(event);
+    const lookup = decodeResolution(sent[1]);
+    if (lookup.kind !== "resolve") throw new Error("Missing lookup");
+    described(peer, 1);
+    transport.send(encodeMessage(second));
+    expect(sent).toHaveLength(2);
+    resolved(peer, lookup.requestId);
+    await Promise.resolve();
+    expect(
+      sent.slice(2).map((wire) => {
+        const signed = decodeSigned(wire);
+        if (signed.kind !== "event") throw new Error("Expected signed event");
+        return signed.clientEventId.toHex();
+      }),
+    ).toEqual([first.clientEventId, second.clientEventId]);
+    transport.close();
+  });
+
+  it("closes the invitation handshake with its represented socket", async () => {
+    const peer = sharedSocket(true);
+    const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+    let closed = false;
+    class Helper extends EventTarget {
+      static readonly OPEN = WebSocket.OPEN;
+      url = peer.socket.url;
+      close() {
+        closed = true;
+      }
+    }
+    try {
+      Object.defineProperty(globalThis, "WebSocket", {
+        configurable: true,
+        value: Helper,
+      });
+      const lookup = deviceInvitation(peer.socket, peer.space, peer.instance);
+      expect(closed).toBe(false);
+      peer.socket.close();
+      await expect(lookup).rejects.toThrow("Session closed");
+      expect(closed).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "WebSocket", original);
+    }
+  });
+
+  it("checks the bootstrap key before signing without a lookup", () => {
+    const { socket, transport, sent, event, space, publicKey } = sharedSocket();
+    expect(() =>
+      bindBootstrapKey(socket, {
+        spaceId: space,
+        spaceKey: bytes(1952).toHex(),
+      })
+    ).toThrow("Wrong space key");
+    bindBootstrapKey(socket, { spaceId: space, spaceKey: publicKey.toHex() });
+    transport.send(event);
+    expect(sent).toHaveLength(1);
+    expect(decodeSigned(sent[0])).toMatchObject({ spaceId: publicKey });
+    transport.close();
+  });
+
+  for (const mismatch of [false, true]) {
+    const result = mismatch
+      ? "rejects a mismatched key"
+      : "learns a shared space key";
+    it(result + " from the requested description", () => {
+      const {
+        sent,
+        transport,
+        deliver,
+        space,
+        instance,
+        event,
+        publicKey,
+        closed,
+      } = sharedSocket();
+      transport.send(
+        encodeDescription({ kind: "describe", requestId: 1, space, instance }),
+      );
+      deliver(
+        encodeDescription({
+          kind: "described",
+          seq: 1n,
+          requestId: 1,
+          lineage: bytes().toHex(),
+          planHash: bytes().toHex(),
+          exports: [],
+          spaceKey: mismatch ? bytes(1952) : publicKey,
+        }),
+      );
+      expect(closed()).toBe(mismatch);
+      if (!mismatch) {
+        expect(transport.deliverySequence(1n)).toBe(2n);
+        transport.send(event);
+        expect(decodeSigned(sent[1])).toMatchObject({ spaceId: publicKey });
+      }
+    });
+    it(result + " from a single lookup for concurrent writes", async () => {
+      const {
+        sent,
+        transport,
+        deliver,
+        space,
+        instance,
+        event,
+        publicKey,
+        closed,
+      } = sharedSocket();
+      transport.listen({
+        connected() {},
+        receive() {
+          throw new Error("Private lookup leaked");
+        },
+        fail(error) {
+          throw error;
+        },
+      });
+      transport.send(event);
+      transport.send(
+        encodeMessage({
+          kind: "save",
+          space,
+          requestId: 2,
+          clientEventId: bytes(32, 2).toHex(),
+          lockMode: "init",
+          bundle: { entry: "app.ts", modules: new Map([["app.ts", bytes(1)]]) },
+        }),
+      );
+      expect(sent).toHaveLength(1);
+      const request = decodeResolution(sent[0]);
+      if (request.kind !== "resolve") throw new Error("Expected lookup");
+      expect(request.coordinates).toBe(true);
+      deliver(encodeResolution({
+        kind: "resolved",
+        seq: 1n,
+        requestId: request.requestId,
+        spaceKey: mismatch ? bytes(1952) : publicKey,
+        result: {
+          kind: "found",
+          space,
+          entity: instance,
+          target: {
+            kind: "instance",
+            plan: bytes().toHex(),
+            lineage: bytes().toHex(),
+          },
+          canonical: request.address,
+        },
+      }));
+      expect(closed()).toBe(mismatch);
+      if (mismatch) {
+        expect(sent).toHaveLength(1);
+        return;
+      }
+      await Promise.resolve();
+      transport.send(event);
+      expect(sent.slice(1).map((b) => decodeSigned(b).kind)).toEqual([
+        "event",
+        "save",
+        "event",
+      ]);
+      for (const wire of sent.slice(1)) {
+        expect(decodeSigned(wire)).toMatchObject({ spaceId: publicKey });
+      }
+      expect(transport.deliverySequence(1n)).toBe(2n);
+    });
+  }
 
   it("keeps the caller's SPACE-25 recovery ID even when the reply is lost", async () => {
     const { key, binding } = fixture();
@@ -628,6 +1223,7 @@ describe("D52 session-bound interactions", () => {
     const row = bytes(32, 6);
     const target = {
       view: 1,
+      template: 0,
       planHash: bytes().toHex(),
       columns: new Map([["0", 2]]),
       disclosed: { "0": "Room" },
@@ -665,6 +1261,70 @@ describe("D52 session-bound interactions", () => {
     const digest = snapshotDigest(pinned);
     return { labels, packet, target, pinned, digest };
   }
+
+  it("signs the labels of the mounted template when two windows share a view", () => {
+    const { labels, packet, target, digest } = confirmedProjection();
+    const second = packet(false, 2, 5);
+    const delta = new FrameWriter("payload");
+    delta.u32(1);
+    delta.u8(3);
+    delta.u32(1);
+    delta.u32(target.view);
+    delta.u32(1);
+    delta.bytes(second.subarray(16));
+    labels.apply(delta.finish(), true);
+    const expected = new ReviewLabels();
+    expected.apply(second, false);
+    const mounted = labels.bindings({ ...target, template: 1 })!;
+    expect(snapshotDigest(mounted)).toEqual(
+      snapshotDigest(expected.bindings(target)!),
+    );
+    expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+    expect(snapshotDigest(mounted)).not.toEqual(digest);
+    expect(labels.bindings({ ...target, template: 2 })).toBeUndefined();
+    const { key, publicKey, binding } = fixture();
+    const instance = bytes(32, 3).toHex();
+    const evidence = templateEvidence(
+      { seq: 2n, bindings: mounted },
+      { subId: 1, view: 1 },
+      { space: 2n },
+      bytes(1),
+      JSON.stringify({
+        template_hash: bytes().toHex(),
+        action_node: "0",
+        instance,
+        owning_row: instance,
+        gesture_time: 10,
+        user_inputs: {},
+      }),
+    );
+    const signed = decodeSigned(signInvocation(
+      {
+        kind: "event",
+        handler: 1,
+        instance,
+        planHash: target.planHash,
+        space: parseDid(key.did)!.toHex(),
+        clientEventId: bytes().toHex(),
+        createdAtMs: 10,
+        arguments: bytes(0),
+        sessionValues: bytes(0),
+        dependencies: [],
+        evidence,
+      },
+      publicKey,
+      binding,
+      key,
+      1n,
+      1,
+    ));
+    expect(signed).toMatchObject({
+      authority: {
+        kind: "review",
+        snapshotDigest: snapshotDigest(expected.bindings(target)!),
+      },
+    });
+  });
 
   it("keeps confirmed review labels on window replies with and without a cursor", () => {
     const { labels, packet, target, digest } = confirmedProjection();

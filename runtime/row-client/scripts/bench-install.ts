@@ -14,17 +14,16 @@ import { createSpace, instantiate, receive } from "../integration/directory.ts";
 import { buildShell } from "../src/boot/assets.ts";
 import { assetPath, buildManifest } from "../src/boot/manifest.ts";
 import { RowDriver } from "../src/driver/mod.ts";
-import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import {
+  authenticateSocket,
+  sessionSocket,
+  signSocketInvocation,
+} from "../src/host/transport.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   decodeServerMessage,
-  decodeSpaceMessage,
-  encodeMessage,
-  encodeSpaceMessage,
   type ResultValue,
   spaceArguments,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
 } from "../src/protocol/mod.ts";
 import {
@@ -253,39 +252,26 @@ async function grant(
     const verbId = spaceVerbs.grant;
     for (const [i, writer] of keys.entries()) {
       if (i < 2) continue;
-      const response = receive(socket);
-      socket.send(
-        encodeSpaceMessage({ kind: "review", requestId: i, space, verbId }),
-      );
-      const review = decodeSpaceMessage(await response);
-      if (review.kind !== "nonce") throw new Error("Writer review failed");
       const args = spaceArguments(
         new Map<number, ResultValue>([[1, {
           kind: "bytes",
           value: parseDid(writer.did)!,
         }], [2, { kind: "enum", value: 2 }]]),
       );
-      const signed = spaceReviewSigningBytes({
-        space,
-        verbId,
-        arguments: args,
-        nonce: review.nonce,
-        gestureTimeMs: BigInt(Date.now()),
-        surface: "terminal",
-      });
       const receipt = receive(socket);
-      socket.send(encodeMessage({
-        kind: "event",
-        space,
-        instance,
-        handler: verbId,
-        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-        createdAtMs: Date.now(),
-        arguments: args,
-        sessionValues: new Uint8Array(),
-        dependencies: [],
-        evidence: spaceReviewEvidence(signed, key.sign(signed)),
-      }));
+      socket.send(
+        await signSocketInvocation(socket, {
+          kind: "event",
+          space,
+          instance,
+          handler: verbId,
+          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+          createdAtMs: Date.now(),
+          arguments: args,
+          sessionValues: new Uint8Array(),
+          dependencies: [],
+        }, "terminal"),
+      );
       const reply = decodeServerMessage(await receipt);
       if (reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed") {
         throw new Error("Grant failed for writer " + i);
@@ -448,20 +434,22 @@ export async function install(
         }, signers);
         try {
           const result = receive(socket);
-          socket.send(encodeMessage({
-            kind: "event",
-            instance: sub.instance!,
-            space: id,
-            planHash: home.hash,
-            handler: home.lock.handlers.active["model.ts#publishChatProfile"],
-            arguments: spaceArguments(
-              new Map([[0, { kind: "text", value: "Member " + (user + 1) }]]),
-            ),
-            clientEventId: random().toHex(),
-            createdAtMs: Date.now(),
-            sessionValues: new Uint8Array(),
-            dependencies: [],
-          }));
+          socket.send(
+            await signSocketInvocation(socket, {
+              kind: "event",
+              instance: sub.instance!,
+              space: id,
+              planHash: home.hash,
+              handler: home.lock.handlers.active["model.ts#publishChatProfile"],
+              arguments: spaceArguments(
+                new Map([[0, { kind: "text", value: "Member " + (user + 1) }]]),
+              ),
+              clientEventId: random().toHex(),
+              createdAtMs: Date.now(),
+              sessionValues: new Uint8Array(),
+              dependencies: [],
+            }),
+          );
           const reply = decodeServerMessage(await result);
           if (
             reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed"
@@ -566,8 +554,17 @@ export async function install(
       throw new Error("Expected the room title disclosure");
     }
     const fields = app.lock.fields[session].active;
+    const plan = decodeExecutablePlan(await Deno.readFile(app.plans[0]));
+    const columns = new Map<number, number>();
+    for (const [view, { template }] of plan.views) {
+      if (template === undefined) continue;
+      const column = plan.templates.get(template)?.holes.get(metadata.holes[0])
+        ?.field;
+      if (column !== undefined) columns.set(view, column);
+    }
     chat = {
       ...metadata,
+      columns,
       session,
       draft: fields.draft,
       editing: fields.editing,

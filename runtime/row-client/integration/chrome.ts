@@ -1,6 +1,7 @@
 /** Runs the row-client browser suite with `deno run -A` from the repository root. */
 
 import { expect } from "@std/expect";
+import { join } from "@std/path";
 import { type Browser, chromium, type Page } from "playwright-core";
 
 import { build } from "../scripts/build-browser.ts";
@@ -56,8 +57,12 @@ async function open(browser: Browser, origin: string, viewer: number) {
   expect(received.map((frame) => decodeServerMessage(frame).kind)).toEqual([
     "first",
   ]);
-  expect(requests.sort()).toEqual([
+  expect(
+    requests.map((path) => path.replace(/^\/assets\/[a-f0-9]{64}\//, "/"))
+      .sort(),
+  ).toEqual([
     "/",
+    "/.well-known/cf-server",
     "/main.js",
     "/commonfabric_core_wasm.wasm",
     "/spaces/" + fixture.space + "/api/bootstrap",
@@ -99,10 +104,10 @@ async function pending(page: Page, refuse: boolean) {
   const events = await page.evaluate(() => document.rowProbe.pending());
   expect(events).toHaveLength(2);
   expect(events[1].dependencies).toEqual([events[0].clientEventId]);
-  for (const evidence of [refuse, false]) {
+  for (const invalid of [refuse, false]) {
     const states = await page.evaluate(
       (flag) => document.rowProbe.release(flag),
-      evidence,
+      invalid,
     );
     expect([...new Set(states)]).toEqual([refuse ? "0" : "2"]);
     expect(await page.locator("strong").textContent()).toBe(refuse ? "0" : "2");
@@ -239,7 +244,8 @@ async function exercise(browser: Browser, origin: string) {
       : [];
   });
   expect(outcomes).toEqual([
-    ...rejected.map((id) => [id, "refused"]),
+    [rejected[0], "rejected"],
+    [rejected[1], "refused"],
     ...accepted.map((id) => [id, "committed"]),
   ]);
   await bob.locator("strong").getByText("2", { exact: true }).waitFor();
@@ -326,22 +332,15 @@ async function run(entry: string, test: typeof exercise, bootstrap?: string) {
       dir,
       "127.0.0.1:0",
       bootstrap,
+      false,
+      undefined,
+      "integration/page.ts",
     );
-    const bundle = await new Deno.Command(Deno.execPath(), {
-      args: [
-        "bundle",
-        "--platform",
-        "browser",
-        "runtime/row-client/integration/page.ts",
-        "-o",
-        dir + "/public/main.js",
-      ],
-    }).spawn().status;
-    if (!bundle.success) throw new Error("Browser bundle failed");
     // This probe holds raw socket events and checks synchronous predictions.
-    const cmd = new URL(
-      "../../core/target/debug/commonfabric-row-server",
-      import.meta.url,
+    const cmd = join(
+      Deno.env.get("CARGO_TARGET_DIR") ?? "runtime/core/target",
+      "debug",
+      "commonfabric-row-server",
     );
     await using resources = new AsyncDisposableStack();
     const { child, ids, signers } = await provision(

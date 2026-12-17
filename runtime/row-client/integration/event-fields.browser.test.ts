@@ -14,7 +14,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { provision } from "../demo/serve.ts";
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import { build } from "../scripts/build-browser.ts";
-import { decodeClientMessage } from "../src/protocol/mod.ts";
+import { decodeSigned } from "../src/trusted/interaction.ts";
 import { chrome, root, unitOnly } from "./browser.ts";
 
 const SAFE_PATTERN = `// @jsxImportSource @commonfabric/pattern-language
@@ -135,7 +135,7 @@ describe("event fields", { ignore: unitOnly }, () => {
       socket.on("framesent", ({ payload }) => {
         if (typeof payload === "string") return;
         const bytes = new Uint8Array(payload);
-        if (decodeClientMessage(bytes).kind === "event") {
+        if (bytes[5] === 41 && decodeSigned(bytes).kind === "event") {
           sent++;
           if (new TextDecoder().decode(bytes).includes(secret)) leaked = true;
         }

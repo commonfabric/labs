@@ -10,7 +10,11 @@ import {
   type SubscribeMessage,
 } from "../src/protocol/mod.ts";
 
-import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import {
+  authenticateSocket,
+  bindBootstrapKey,
+  sessionSocket,
+} from "../src/host/transport.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
 
 /** Private development credentials live in the shell process. */
@@ -54,6 +58,7 @@ export async function connectDirectory(
     });
     if (!response.ok) throw new Error("Root lookup failed " + response.status);
     const metadata = await response.json();
+    bindBootstrapKey(socket, metadata);
     return {
       socket,
       token: welcome.token.toHex(),

@@ -12,10 +12,10 @@ import {
   parsePlanLock,
 } from "@commonfabric/pattern-compiler/plan";
 
+import { signSocketInvocation } from "../src/host/transport.ts";
 import {
   type Bytes,
   decodeServerMessage,
-  encodeMessage,
   FrameReader,
   FrameWriter,
 } from "../src/protocol/mod.ts";
@@ -197,7 +197,7 @@ export async function seed(
         }
         const batch = rows.slice(i, end);
         const clientEventId = crypto.randomUUID().replaceAll("-", "");
-        const message = encodeMessage({
+        const message = await signSocketInvocation(socket, {
           kind: "event",
           clientEventId,
           handler,
