@@ -9,7 +9,7 @@ use commonfabric_core_kernel::{Atom, Clearance, LabelDictionary, MemoPosition, T
 use crate::{
     Datum, InstalledPlan, Refusal, Value, World,
     cfc::Session,
-    eval::{EvalCounters, Evaluator},
+    eval::{EvalCounters, Evaluator, EventOrigin},
     render::{self, Change, InstanceRef, RenderBatch},
     subs::{BrowserMounts, Subscription, ViewWindow},
 };
@@ -1054,9 +1054,10 @@ impl BrowserCore {
             },
         );
 
-        let evaluator = Evaluator::new(
+        let mut evaluator = Evaluator::new(
             &verified, &world, &session, &identity, &bindings, &authority,
         );
+        evaluator.origin = EventOrigin::Session;
         // A deadline may pass between the last paint and this gesture.
         if row.as_ref().is_some_and(|row| {
             self.snapshots[&id]
@@ -1586,6 +1587,7 @@ impl BrowserCore {
             Evaluator::new(&verified, world, &session, &identity, &bindings, &authority);
         evaluator.session_inputs = Some(&event.session_values);
         evaluator.committed_session = true;
+        evaluator.origin = EventOrigin::Session;
         evaluator.run_handler(
             event.handler.ok_or(Refusal::Missing)?,
             event.args.clone(),

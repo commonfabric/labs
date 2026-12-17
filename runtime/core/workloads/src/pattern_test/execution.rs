@@ -5,7 +5,7 @@ use commonfabric_core_exec::{
     Refusal,
     cfc::{Session, resolve_readers},
     client::views,
-    eval::{OutputRow, QueryBindings},
+    eval::{EventOrigin, OutputRow, QueryBindings},
     runtime::{
         Change, Destination, WritePolicy, apply_rows,
         collaborative::{Address, TextWrite, durable},
@@ -1176,7 +1176,7 @@ impl Runner<'_> {
         };
         let bindings = Default::default();
         let authority = Default::default();
-        let eval = Evaluator::new(
+        let mut eval = Evaluator::new(
             &plan,
             &snap.world,
             &snap.session,
@@ -1184,6 +1184,7 @@ impl Runner<'_> {
             &bindings,
             &authority,
         );
+        eval.origin = EventOrigin::Session;
         let mut args = vec![arg];
         for &input in definition.state.values() {
             args.push(eval.input(input, &mut self.labels).map_err(debug)?);

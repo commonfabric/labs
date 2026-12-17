@@ -311,6 +311,18 @@ enum Scenario {
     Private,
     Unbounded,
     PerUser,
+    Fired,
+    PassedOn,
+}
+
+#[tokio::test]
+async fn a_rule_gives_another_persons_text_no_command() {
+    run_stock(Scenario::Fired).await;
+}
+
+#[tokio::test]
+async fn a_rule_passes_on_the_requesters_own_command() {
+    run_stock(Scenario::PassedOn).await;
 }
 
 #[tokio::test]
@@ -494,6 +506,30 @@ export const Work=pattern((s:PatternState<State>)=>{
                 "",
             )
             .replace("run,follow", "run"),
+        // Every reader's own firing copies the message to a task, so the
+        // requester's copy of another person's message is the second one.
+        Scenario::Fired | Scenario::PassedOn => source
+            .replace(
+                "interface State { ",
+                if scenario == Scenario::Fired {
+                    "interface State { messages:Default<{body:string}[],[]>; "
+                } else {
+                    "interface State { messages:Default<{body:AuthoredByCurrentUser<string>}[],[]>; "
+                },
+            )
+            .replace(
+                "const set=handler",
+                "const post=handler<{text:string},State>(({text},s)=>{s.messages.push({body:text});});\nconst set=handler",
+            )
+            .replace(
+                " const task=s.tasks.at(0);",
+                if scenario == Scenario::Fired {
+                    " const addTask=add(s);\n const message=s.messages.at(0);\n const copied=once<PerUser<boolean>>(addTask,message!==undefined?{text:message.body}:undefined);\n const task=s.tasks.at(1);"
+                } else {
+                    " const addTask=add(s);\n const message=s.messages.at(0);\n const copied=once<PerUser<boolean>>(addTask,message!==undefined?{text:message.body}:undefined);\n const task=s.tasks.at(0);"
+                },
+            )
+            .replace("add:add(s)", "add:addTask,post:post(s),copied"),
         _ => source.to_owned(),
     };
     let (plan, lineage) = install_work(dir, &source);
@@ -616,6 +652,14 @@ export const Work=pattern((s:PatternState<State>)=>{
         let added = call(&mut other, view("add"), json!({"text":"first"}), 20).await;
         assert_eq!(added["status"], "committed", "{added}");
     }
+    if matches!(scenario, Scenario::Fired | Scenario::PassedOn) {
+        let author = if scenario == Scenario::Fired { 4 } else { 1 };
+        let mut sender = connect(dir, addr, author, author, &[]).await;
+        let posted = call(&mut sender, view("post"), json!({"text":"first"}), 20).await;
+        assert_eq!(posted["status"], "committed", "{posted}");
+        // The first read is the act that fires the rule for the requester.
+        owner.read(&view("copied"), Read::default()).await.unwrap();
+    }
     let accepted = call(&mut owner, view("set"), json!({"text":"first"}), 30).await;
     assert_eq!(accepted["status"], "committed", "{accepted}");
     let pending = owner.read(&run, Read::default()).await.unwrap();
@@ -655,7 +699,7 @@ export const Work=pattern((s:PatternState<State>)=>{
     assert_eq!(
         parts[1].1.integrity.iter().any(
             |a| matches!(a,IntegrityAtom::AuthoredBy{sender,..} if sender==key(author).did().as_str())
-        ),scenario!=Scenario::Composed,
+        ),!matches!(scenario, Scenario::Composed | Scenario::Fired),
         "{parts:?}"
     );
     assert!(
@@ -736,7 +780,11 @@ export const Work=pattern((s:PatternState<State>)=>{
     }
     let change = matches!(
         scenario,
-        Scenario::Direct | Scenario::OtherAuthor | Scenario::Composed
+        Scenario::Direct
+            | Scenario::OtherAuthor
+            | Scenario::Composed
+            | Scenario::Fired
+            | Scenario::PassedOn
     );
     if change {
         steps.insert(0, calls("send", json!({"text":"acted"})));
@@ -890,7 +938,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 let saved = owner.read(&view("saved"), Read::default()).await.unwrap();
                 assert_eq!(
                     saved.to_string().contains("acted"),
-                    scenario == Scenario::Direct,
+                    matches!(scenario, Scenario::Direct | Scenario::PassedOn),
                     "{saved}"
                 );
             }
@@ -976,7 +1024,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     .map(|p| (e.principal, p.delegate))
             })
             .collect::<Vec<_>>();
-        if scenario == Scenario::Direct {
+        if matches!(scenario, Scenario::Direct | Scenario::PassedOn) {
             assert_eq!(
                 delegated,
                 [(installed::id(1), PrincipalId(installed::id(2)))]

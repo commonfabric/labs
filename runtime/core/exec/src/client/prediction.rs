@@ -1,7 +1,11 @@
 //! Tracks the writes observed by a gesture and resolves mounted references.
 
 use super::*;
-use crate::{Reference, RowKey, eval::OutputRow, runtime::Observations};
+use crate::{
+    Reference, RowKey,
+    eval::{EventOrigin, OutputRow},
+    runtime::Observations,
+};
 use commonfabric_core_ir::identity::Id;
 
 pub use commonfabric_core_store::schema::projection::AllocationCause;
@@ -337,6 +341,7 @@ impl Pending {
             &bindings,
             &authority,
         );
+        evaluator.origin = EventOrigin::Session;
         // Replay the session inputs the server received, even after another edit.
         evaluator.session_inputs = Some(&self.session_values);
         let Ok(mut run) =
