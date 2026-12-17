@@ -924,11 +924,64 @@ fn backpressure_clears_a_refused_wish_and_resyncs_its_sibling() -> HostResult<()
     check_export_refusal(Pressure::AfterRemoval)
 }
 
+#[test]
+fn refusal_clears_both_items_after_overflow_drops_a_removal() -> HostResult<()> {
+    check_export_refusal(Pressure::DroppedRemoval)
+}
+
 enum Pressure {
     None,
+    DroppedRemoval,
     Full,
     AlreadyInvalidated,
     AfterRemoval,
+}
+
+fn wish_list(plan: &mut ExecutablePlan) -> ViewId {
+    let list = ViewId(2);
+    // Keep the exported count scalar while the dependent list has two items.
+    let Operator::Window { mut spec, .. } = plan.queries[&QueryId(1)].nodes[1].operator.clone()
+    else {
+        unreachable!()
+    };
+    spec.count = QueryArgument::Constant { id: ConstantId(0) };
+    plan.views.insert(
+        list,
+        ViewDef {
+            template: Some(TemplateId(2)),
+            ..plan.views[&VIEW].clone()
+        },
+    );
+    plan.templates.insert(
+        TemplateId(2),
+        TemplateDef {
+            view: list,
+            holes: Default::default(),
+            root: TemplateNode::Fragment {
+                children: vec![TemplateNode::List {
+                    view: VIEW,
+                    item: TemplateId(0),
+                    key: plan.queries[&QueryId(1)].identity.clone(),
+                    window: spec.clone(),
+                }],
+            },
+        },
+    );
+    spec.count = QueryArgument::Constant { id: ConstantId(1) };
+    plan.constants.push(Constant::Value {
+        ty: INT,
+        value: Literal::Int { value: 1 },
+    });
+    let query = plan.queries.get_mut(&QueryId(2)).unwrap();
+    query.nodes.push(QueryNode {
+        row_type: ROW,
+        operator: Operator::Window {
+            from: query.output.clone(),
+            spec,
+        },
+    });
+    query.output.node = NodeId(1);
+    list
 }
 
 fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
@@ -944,6 +997,12 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         independent,
         producer_plan().interface.outputs.remove(&VIEW).unwrap(),
     );
+    let dropped = matches!(pressure, Pressure::DroppedRemoval);
+    let resync = matches!(
+        pressure,
+        Pressure::DroppedRemoval | Pressure::AlreadyInvalidated
+    );
+    let view = if dropped { wish_list(&mut plan) } else { VIEW };
     let mut db = Store::open(dir.path().join("space"))?;
     db.set_member(Subject::Principal(principal), Some(Role::Owner))?;
     let seed =
@@ -953,9 +1012,21 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
     engine.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     engine.open(&mut db)?;
     let instance = db.configured_instance(plan.header.lineage)?;
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: REL,
+    };
+    let mut row = db.read(|s| s.scan_relation(key))?.pop().unwrap();
+    let mut removed = row.clone();
+    removed.id = [1; 32];
+    removed.fields.insert(0, Value::Int(41));
+    if dropped {
+        db.write(|writer| writer.upsert(key, &removed))?;
+    }
     let mut labels = LabelStore::open(&db)?;
     assert!(engine.designate(&mut db, &labels, actor, b"root", Some(instance.as_bytes()))?);
     let mut dependent = request(*instance.as_bytes());
+    dependent.view = view.0;
     dependent.request_id = 7;
     let sibling = SubscribeMessage {
         sub_id: 2,
@@ -967,11 +1038,6 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
     for request in &requests {
         engine.prepare_view(&mut db, &labels, actor, request)?;
     }
-    let key = RelationKey {
-        lineage: plan.header.lineage,
-        relation: REL,
-    };
-    let mut row = db.read(|s| s.scan_relation(key))?.pop().unwrap();
     let mut seq = Sequencer::open(&mut db, Default::default())?;
     let mut worlds = Worlds::default();
     use commonfabric_core_server::protocol::{FrameMessage, ServerMessage};
@@ -1017,6 +1083,43 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         )
     };
 
+    let event = |ingress| QueuedEvent {
+        ingress,
+        principal: principal.0,
+        target: row.owner.to_vec(),
+        retry_key: None,
+        plan_hash: executable_hash(&plan).unwrap().0,
+        arguments: vec![],
+        evidence: None,
+        admitted_at_ms: 0,
+        random_seed: [0; 32],
+    };
+    let mut prior = None;
+    if dropped {
+        let (report, batch) = engine.row_batch(
+            SpaceResources {
+                sequencer: &mut seq,
+                labels: &mut labels,
+                worlds: &mut worlds,
+                admission_work: Default::default(),
+            },
+            vec![event(1)],
+            &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                overlay.deletes.push((key, removed.id));
+                Ok(overlay)
+            },
+            Default::default(),
+        )?;
+        assert_eq!(report.changed, [(key, removed.id)]);
+        assert!(
+            batch.frames[&actor.id]
+                .deltas
+                .iter()
+                .any(|d| d.sub_id == 1 && !d.delta.is_empty())
+        );
+        prior = Some(batch);
+    }
     let report = commonfabric_core_store::sequencer::BatchReport {
         durable: seq.durable().clone(),
         ..Default::default()
@@ -1076,6 +1179,7 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
             }
         };
         let queued = match pressure {
+            Pressure::DroppedRemoval => vec![prior.unwrap(), fill(), delivery],
             Pressure::Full => vec![fill(), delivery],
             Pressure::AlreadyInvalidated => vec![fill(), fill(), delivery],
             Pressure::AfterRemoval => vec![delivery, fill(), fill()],
@@ -1103,21 +1207,60 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
                 },
             )?
             .into_iter();
-        for _ in 0..2 {
-            assert!(paint(&mut browser, messages.next().unwrap())?.len() > 14);
+        let initial = paint(&mut browser, messages.next().unwrap())?;
+        assert!(initial.len() > 14);
+        if dropped {
+            // ListInsert on the first root, list zero, for each stored row.
+            for id in [removed.id, row.id] {
+                let insert = [
+                    b"\x04\x00".as_slice(),
+                    &1u32.to_le_bytes(),
+                    &0u32.to_le_bytes(),
+                    &id,
+                ]
+                .concat();
+                assert!(
+                    initial.windows(insert.len()).any(|w| w == insert),
+                    "missing initial item"
+                );
+            }
         }
-        let removal = messages.next().expect("missing terminal removal");
-        assert!(
-            matches!(&removal, ServerMessage::Frame(frame) if frame.deltas.len() == 1 && frame.deltas[0].sub_id == 1)
-        );
+        assert!(paint(&mut browser, messages.next().unwrap())?.len() > 14);
+        let mut removal = messages.next().expect("missing terminal removal");
+        if resync {
+            let ServerMessage::First(first) = &mut removal else {
+                panic!("missing empty replacement");
+            };
+            assert_eq!((first.sub_id, first.request_id), (1, 8));
+            if dropped {
+                // The WebSocket transport correlates a live replacement with
+                // the last request the browser sent.
+                first.request_id = 7;
+            }
+        } else {
+            assert!(
+                matches!(&removal, ServerMessage::Frame(frame) if frame.deltas.len() == 1 && frame.deltas[0].sub_id == 1)
+            );
+        }
         let render = paint(&mut browser, removal)?;
-        let replacement = messages.next().expect("missing sibling resync");
-        assert!(matches!(&replacement, ServerMessage::First(first) if first.sub_id == 2));
+        let mut replacement = messages.next().expect("missing sibling resync");
+        let ServerMessage::First(first) = &mut replacement else {
+            panic!("missing sibling resync");
+        };
+        assert_eq!(first.sub_id, 2);
+        if dropped {
+            // A different view cannot reuse the retired list's request ID.
+            let mut wrong_view = first.clone();
+            wrong_view.sub_id = 1;
+            wrong_view.request_id = 7;
+            let reply = browser.deliver(&ServerMessage::First(wrong_view).encode()?);
+            assert!(reply.starts_with(b"CRAB\x01\x01"));
+            first.request_id = 8;
+        }
         paint(&mut browser, replacement)?;
         assert!(messages.next().is_none());
         (render, 5)
     };
-    // Each view has one scalar hole. Only the first mount loses its value.
     let hole_update = |render: &[u8]| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();
         assert_eq!(read.byte().unwrap(), 0);
@@ -1130,8 +1273,31 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
         (instance, read.scalar().unwrap())
     };
     use commonfabric_core_ir::function::Value as Scalar;
-    let (cleared, value) = hole_update(&render);
-    assert_eq!(value, Scalar::Unit);
+    let cleared = if resync {
+        // The entire original mount disappears. The replacement root has no
+        // list inserts or scalar values.
+        let mut read = commonfabric_core_protocol::wire::Reader::new(&render).unwrap();
+        assert_eq!(read.byte().unwrap(), 0);
+        assert_eq!(read.u32().unwrap(), 0);
+        assert_eq!(read.u32().unwrap(), 2);
+        assert_eq!(read.byte().unwrap(), 1); // Unmount
+        assert_eq!(read.byte().unwrap(), 0);
+        let root = read.u32().unwrap();
+        assert_eq!(root, 1);
+        assert_eq!(read.byte().unwrap(), 0); // Mount
+        assert_ne!(read.u32().unwrap(), root);
+        assert_eq!(
+            read.fixed::<32>().unwrap(),
+            executable_hash(&plan).unwrap().0
+        );
+        assert_eq!(read.u32().unwrap(), if dropped { 2 } else { 0 });
+        assert_eq!(read.byte().unwrap(), 0); // Root
+        root
+    } else {
+        let (cleared, value) = hole_update(&render);
+        assert_eq!(value, Scalar::Unit);
+        cleared
+    };
 
     row.fields.insert(0, Value::Int(43));
     let (_, mut delivery) = engine.row_batch(
@@ -1141,17 +1307,7 @@ fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
             worlds: &mut worlds,
             admission_work: Default::default(),
         },
-        vec![QueuedEvent {
-            ingress: 1,
-            principal: principal.0,
-            target: row.owner.to_vec(),
-            retry_key: None,
-            plan_hash: executable_hash(&plan).unwrap().0,
-            arguments: vec![],
-            evidence: None,
-            admitted_at_ms: 0,
-            random_seed: [0; 32],
-        }],
+        vec![event(2)],
         &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
             let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
             overlay.upserts.push((key, row.clone()));

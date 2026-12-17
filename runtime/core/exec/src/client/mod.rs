@@ -99,7 +99,7 @@ pub fn supplied_label(principal: String) -> commonfabric_core_kernel::Label {
 }
 
 /// The authenticated subscription descriptor and its query inputs.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct BrowserSubscription {
     pub id: u32,
     pub space: Vec<u8>,
@@ -478,10 +478,14 @@ impl BrowserCore {
         )?;
         let id = request.id;
         if first.request_id == 0
-            || self
-                .snapshots
-                .get(&id)
-                .is_some_and(|old| old.request_id >= first.request_id)
+            || self.snapshots.get(&id).is_some_and(|old| {
+                // A live resync keeps the transport's last client request ID.
+                // Only the same subscription on this session may reuse it.
+                old.request_id > first.request_id
+                    || (old.request_id == first.request_id
+                        && (old.request != request
+                            || self.session.as_ref() != Some(&first.session)))
+            })
         {
             return Err(Refusal::InvalidInput);
         }

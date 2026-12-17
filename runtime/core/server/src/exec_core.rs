@@ -57,7 +57,7 @@ use commonfabric_core_exec::{
     cfc::with_release_reader,
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
-        release::{CheckedFrame, Recipient, Release},
+        release::{CheckedFirst, CheckedFrame, Recipient, Release},
     },
     eval::Evaluator,
     roles::{Role, SpaceRoles, role},
@@ -572,6 +572,18 @@ fn take_reader(policy: &mut BrowserPolicy) -> Option<Atom> {
 
 fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<T> {
     result.map_err(|error| Failure::new("execution", error).into())
+}
+
+fn encode_first(
+    first: &CheckedFirst,
+    expose: &dyn Fn(&Label) -> Label,
+) -> HostResult<FirstMessage> {
+    let bytes =
+        commonfabric_core_abi::encode_first_for(first, expose).ok_or("Invalid first encoding")?;
+    let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
+        return Err("Expected first".into());
+    };
+    Ok(reply)
 }
 
 fn visible(plan: &ExecutablePlan, r: RelationId, row: &image::Row, p: PrincipalId) -> bool {
@@ -1411,14 +1423,10 @@ impl BrowserBindings {
             )
         })
         .map_err(|error| Failure::new("first_views", error))?;
-        let bytes = commonfabric_core_abi::encode_first_for(
+        let reply = encode_first(
             &checked_first,
             &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
-        )
-        .ok_or("Invalid first encoding")?;
-        let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
-            return Err("Expected first".into());
-        };
+        )?;
         checked(peer.recipient.admit(&checked_first))?;
         self.publication
             .dependencies
@@ -1490,9 +1498,10 @@ impl BrowserBindings {
         settlements: Vec<client::Settlement>,
         changed: &[commonfabric_core_store::sequencer::RowKey],
         worlds: &mut Worlds,
-        refusals: &mut Vec<(SessionId, u32, u32)>,
+        refusals: &mut Vec<(SessionId, FirstMessage)>,
     ) -> HostResult<FrameDelivery> {
         let mut ended = Vec::new();
+        let mut replacements = Vec::new();
         let mut projections = views::Frames::new();
         let mut presence_dirty = request.is_some();
         let mut peer = self.peers.remove(&id).ok_or("Missing session")?;
@@ -1606,6 +1615,7 @@ impl BrowserBindings {
                     demand.subscription.window = window(&w.window)?;
                     demand.cache.park();
                 }
+                let mut refused = false;
                 if !demand.remote.is_empty() {
                     let projected = projection::Read {
                         roots: &self.roots,
@@ -1624,9 +1634,7 @@ impl BrowserBindings {
                     .project(&verified, demand, worlds);
                     let (current, applied) = match projected {
                         Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
-                            // Clear the rendered projection on the browser's checked
-                            // delta path before retiring this subscription.
-                            ended.push((sub, demand.request_id));
+                            refused = true;
                             edits.clear();
                             (Default::default(), Default::default())
                         }
@@ -1684,6 +1692,7 @@ impl BrowserBindings {
                     role_changed || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
                 if request.is_none()
+                    && !refused
                     && !policy_changed
                     && edits.is_empty()
                     && !projections.contains_key(&sub)
@@ -1705,6 +1714,9 @@ impl BrowserBindings {
                     .check_local(peer.actor, labels, classes.keys().copied())?;
                 let pos = seq.durable();
                 reader = take_reader(&mut policy).or(reader);
+                if refused {
+                    ended.push(frame.deltas.len());
+                }
                 frame.deltas.push(client::ConfirmedDelta {
                     window: request.map(|w| window(&w.window)).transpose()?,
                     subscription: sub,
@@ -1741,11 +1753,42 @@ impl BrowserBindings {
                 CheckedFrame::check_views(&frame, &classes, &peer.recipient, &releases, projections)
             })
             .map_err(|error| Failure::new("check_views", error))?;
-            let bytes = commonfabric_core_abi::encode_frame_for(
-                &delivery,
-                &Self::delivery_labels(&self.roots, &self.assets, &peer, reader)?,
-            )
-            .ok_or("Invalid frame encoding")?;
+            let bytes = {
+                let expose =
+                    Self::delivery_labels(&self.roots, &self.assets, &peer, reader.clone())?;
+                // A slow browser can still hold rows absent from the last checked
+                // image. Prepare its empty windows while the release is available.
+                for index in ended {
+                    let delta = &frame.deltas[index];
+                    let demand = &peer.demand[&delta.subscription];
+                    let release = &releases[&delta.subscription];
+                    let first = client::First {
+                        policy: release.policy.clone(),
+                        session: peer.session.clone(),
+                        subscription: demand.subscription.clone(),
+                        request_id: demand.request_id,
+                        sequence: 1,
+                        space_position: delta.space_position,
+                        user_position: delta.user_position,
+                        rows: vec![],
+                        plans: vec![],
+                    };
+                    let bindings = table(labels, release.policy, &[])?
+                        .into_iter()
+                        .collect::<Vec<_>>();
+                    let empty = demand
+                        .slots
+                        .iter()
+                        .map(|&slot| (slot, views::Output::default()))
+                        .collect();
+                    let checked_first = checked(with_release_reader(reader.clone(), || {
+                        release.first_views(&first, &[], &bindings, false, empty)
+                    }))?;
+                    replacements.push(encode_first(&checked_first, &expose)?);
+                }
+                commonfabric_core_abi::encode_frame_for(&delivery, &expose)
+                    .ok_or("Invalid frame encoding")?
+            };
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
                 return Err("Expected frame".into());
             };
@@ -1802,7 +1845,8 @@ impl BrowserBindings {
         let actor = peer.actor;
         self.peers.insert(id, peer);
         if result.is_ok() {
-            for (sub, request) in ended {
+            for replacement in replacements {
+                let sub = replacement.sub_id;
                 self.unsubscribe(
                     CoreRead {
                         sequencer: seq,
@@ -1812,7 +1856,7 @@ impl BrowserBindings {
                     actor,
                     sub,
                 );
-                refusals.push((id, sub, request));
+                refusals.push((id, replacement));
             }
         }
         result

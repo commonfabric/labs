@@ -84,8 +84,8 @@ pub struct FrameDelivery {
 pub struct BatchDelivery {
     /// Recipients whose next image could not be released safely.
     pub disconnect: Vec<SessionId>,
-    /// Subscriptions ended by a supplier refusal, with the last request ID.
-    pub refusals: Vec<(SessionId, u32, u32)>,
+    /// Checked empty replacements for refused subscriptions, keyed by the last request.
+    pub refusals: Vec<(SessionId, FirstMessage)>,
     pub outcomes: Vec<Outcome>,
     pub frames: BTreeMap<SessionId, FrameDelivery>,
     pub streams: Vec<(SessionId, StreamMessage)>,
@@ -95,8 +95,11 @@ impl BatchDelivery {
     /// Groups active subscription ends into one sequenced frame per session.
     pub fn subscription_ends(&self, generation: u64) -> HostResult<BTreeMap<SessionId, Vec<u8>>> {
         let mut sessions = BTreeMap::<_, Vec<_>>::new();
-        for &(id, sub, request) in &self.refusals {
-            sessions.entry(id).or_default().push((sub, request));
+        for (id, first) in &self.refusals {
+            sessions
+                .entry(*id)
+                .or_default()
+                .push((first.sub_id, first.request_id));
         }
         sessions
             .into_iter()
@@ -1122,8 +1125,8 @@ impl Subscriptions {
             }
         }
         let mut ended = HashMap::<_, Vec<_>>::new();
-        for &(id, sub, _) in &refusals {
-            ended.entry(id).or_default().push(sub);
+        for (id, first) in &refusals {
+            ended.entry(*id).or_default().push(first);
         }
         for (id, frame) in frames {
             if let Some(session) = active.get(&id) {
@@ -1144,7 +1147,8 @@ impl Subscriptions {
                 session.send(ServerMessage::Stream(stream));
             }
         }
-        for (id, sub, _) in refusals {
+        for (id, first) in refusals {
+            let sub = first.sub_id;
             if let Some((_, subscriptions)) = self.sessions.get_mut(&id)
                 && subscriptions.remove(&sub)
             {
@@ -1266,6 +1270,11 @@ impl SpaceConfig {
                 return Err("Writer closed under backpressure".into());
             }
             if !session.begin_resync() {
+                assert_eq!(
+                    session.clearing(),
+                    0,
+                    "drained terminal frames must release their slots"
+                );
                 return Ok(messages);
             }
             let request = session.resync_request().ok_or("Missing replacement")?;
@@ -1333,7 +1342,20 @@ fn supplier_refusal_ends_only_its_subscription_on_the_connection() -> HostResult
         assert!(session.next_write(None).is_none());
         Ok(())
     };
-    send(1, vec![(id, 1, 7)])?;
+    let empty = FirstMessage {
+        seq: 1,
+        sub_id: 1,
+        request_id: 7,
+        positions: crate::protocol::Positions {
+            space: 1,
+            user: None,
+        },
+        dictionaries: Default::default(),
+        rows: vec![],
+        support_rows: vec![],
+        changes: None,
+    };
+    send(1, vec![(id, empty)])?;
     send(2, vec![])?;
     assert!(!subscriptions.is_subscribed(id, 1));
     assert!(subscriptions.is_subscribed(id, 2));

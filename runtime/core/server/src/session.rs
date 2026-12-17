@@ -12,7 +12,8 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
-    FrameMessage, Identifier, Positions, ServerMessage, SubscribeMessage, WindowMessage,
+    FirstMessage, FrameMessage, Identifier, Positions, ServerMessage, SubscribeMessage,
+    WindowMessage,
 };
 
 /// A connection identifier unique within the space worker.
@@ -379,7 +380,7 @@ impl Session {
     }
 
     /// Keeps the checked removals for subscriptions the core has retired.
-    pub fn enqueue(&self, mut message: ServerMessage, ended: &[u32]) {
+    pub fn enqueue(&self, mut message: ServerMessage, replacements: &[&FirstMessage]) {
         let mut output = self.output.lock().expect("session output lock");
         let replies = match &message {
             ServerMessage::Frame(frame) => {
@@ -414,22 +415,27 @@ impl Session {
             && !frame.deltas.is_empty()
             && frame.deltas.iter().all(|delta| delta.request_id.is_none())
         {
-            if !ended.is_empty() && frame.deltas.iter().any(|d| ended.contains(&d.sub_id)) {
-                kind = PacketKind::Terminal;
-            }
-            if !frame.deltas.iter().any(|delta| {
+            let invalidated = frame.deltas.iter().any(|delta| {
                 output
                     .subscriptions
                     .get(&delta.sub_id)
                     .is_some_and(|sub| sub.needs_resync)
-            }) {
+            });
+            if !invalidated {
+                if !replacements.is_empty() {
+                    kind = PacketKind::Terminal;
+                }
                 if let Ok(bytes) = message.encode()
                     && output.fits(bytes.len())
                 {
                     output.push(bytes, kind, positions(&message));
                     return;
                 }
-                output.invalidate(ended);
+                let ended = replacements
+                    .iter()
+                    .map(|first| first.sub_id)
+                    .collect::<Vec<_>>();
+                output.invalidate(&ended);
             }
             // A frame can advance several subscriptions atomically. If one
             // needs a replacement, all of its sibling deltas need one too.
@@ -441,10 +447,27 @@ impl Session {
             let ServerMessage::Frame(mut frame) = message else {
                 unreachable!()
             };
-            // A refused view has no supplier to rebuild it. Keep its checked
-            // removal even when the rest of the frame needs a replacement.
+            // Only a contiguous queue has the history for an incremental
+            // removal. After a gap each retiring slot carries its own reset.
+            if invalidated {
+                for &first in replacements {
+                    let mut first = first.clone();
+                    first.request_id = first.request_id.saturating_add(1);
+                    let message = ServerMessage::First(first);
+                    self.deliver(
+                        &mut output,
+                        message.encode().ok(),
+                        PacketKind::Terminal,
+                        positions(&message),
+                    );
+                }
+            }
             if kind == PacketKind::Terminal {
-                frame.deltas.retain(|delta| ended.contains(&delta.sub_id));
+                frame.deltas.retain(|delta| {
+                    replacements
+                        .iter()
+                        .any(|first| first.sub_id == delta.sub_id)
+                });
                 message = ServerMessage::Frame(frame);
             } else if replies == 0 {
                 return;
