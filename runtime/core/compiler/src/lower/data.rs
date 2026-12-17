@@ -296,7 +296,7 @@ impl<'a> Lower<'a, '_> {
             return self.present(f, v);
         }
         if self.plan.types[ty.0 as usize] == TypeDef::String
-            && self.plan.types[v.ty.0 as usize] == viewer_role_type()
+            && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Enum { .. })
         {
             return self.stringify(f, v);
         }

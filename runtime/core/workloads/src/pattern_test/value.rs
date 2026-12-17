@@ -241,6 +241,9 @@ pub(super) fn project_columns(
     };
     let mut record = serde_json::Map::new();
     for (name, shape) in names {
+        if matches!(shape, Shape::Undefined) {
+            continue;
+        }
         let Some(id) = ids.get(name) else {
             if matches!(shape, Shape::Optional(_)) {
                 continue;

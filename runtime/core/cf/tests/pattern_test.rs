@@ -1721,13 +1721,41 @@ fn mapped_records_keep_fields_after_an_undefined_value() {
 type State = { items: { b: string; c: string }[] };
 export default pattern((s: PatternState<State>) => ({
   records: s.items.map(i => ({ a: undefined, b: i.b, c: i.c })),
+  first: s.items.map(i => ({ a: undefined, b: i.b, c: i.c })).slice(0, 1),
 }));"#,
         r#"import { test } from "@commonfabric/pattern-language/test";
 import List from "./main.tsx";
 export const rows = test("mapped records", t => {
   const ada = t.owner("Ada");
-  const app = List({ items: [{ b: "B", c: "C" }] });
-  return [ada.sees(app.records, [{ a: undefined, b: "B", c: "C" }])];
+  const app = List({ items: [{ b: "B", c: "C" }, { b: "D", c: "E" }] });
+  return [
+    ada.sees(app.records, [{ a: undefined, b: "B", c: "C" }, { a: undefined, b: "D", c: "E" }]),
+    ada.sees(app.first, [{ a: undefined, b: "B", c: "C" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn widens_a_local_record_enum_to_a_string_on_push() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { mode: "open" | "closed" } = { mode: "open" };
+  s.items.push({ title: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("enum title", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{ title: "open" }]),
+  ];
 });"#,
     );
     run(dir.path(), &["main.test.ts"], 0);
