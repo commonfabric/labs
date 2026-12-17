@@ -770,24 +770,32 @@ and summaries pass through the ACP SDK types.
 A start calls `session/new` with the start's directory, or the source's `cwd`,
 and an empty MCP server list, then runs the start's text as the session's first
 prompt. The agent chooses the session ID, so the result names it in
-`affectedSession`, events carry it, and the session's summary carries the ID the
-start named as `startedAs`. `prompt()`, `cancel()`, `readSession()`, and
-`sendInput()` accept either ID. A `mode` is set with `session/set_mode` before
-the first prompt. ACP reports a session's modes only once the session exists, so
-a mode the new session does not offer, or one the agent refuses to set, is found
-after `session/new`: the start is then unsupported or failed with
+`affectedSession` and, beside the directory and the start's title or `null`, as
+`nativeSessionId` in `result`; events carry it, and the session's summary
+carries the ID the start named as `startedAs`. `prompt()`, `cancel()`,
+`readSession()`, and `sendInput()` accept either ID. A start ID names one
+session. A start fails with code `acp-session-exists`, and creates nothing, when
+its ID is already a session's start ID or agent ID, or when another start still
+creating its session named the same ID. Where a session holds the ID, the
+refusal's `result` names that session's agent ID as `nativeSessionId`. The
+driver forgets start IDs when it stops, and a start still creating its session
+when the driver stops fails with the retryable code `driver-stopped` and keeps
+nothing. A `mode` is set with `session/set_mode` before the first prompt. ACP
+reports a session's modes only once the session exists, so a mode the new
+session does not offer, or one the agent refuses to set, is found after
+`session/new`: the start is then unsupported or failed with
 `affectedSession: null`, the driver keeps nothing of the session, and it calls
 `session/close` when the agent advertises it. An agent without `session/close`
 keeps the empty session. Once the first prompt is sent the session stays: a
 start whose prompt fails, or ends with an unknown outcome, still names the
-session in `affectedSession`, and the driver keeps and lists it, because the
-agent may hold what the prompt did. A start with neither directory, or on a
-surface other than `headless`, is unsupported and creates nothing. An agent that
-refuses `session/new`, as one does that needs credentials it does not have,
-fails the start with code `session-new-failed` and the agent's message and error
-code. The driver does not call `authenticate`. ACP has no operation that sets a
-title, so a start's title is kept on the summary the driver holds and is lost
-when the agent lists the session itself.
+session in `affectedSession` and `result`, and the driver keeps and lists it,
+because the agent may hold what the prompt did. A start with neither directory,
+or on a surface other than `headless`, is unsupported and creates nothing. An
+agent that refuses `session/new`, as one does that needs credentials it does not
+have, fails the start with code `session-new-failed` and the agent's message and
+error code. The driver does not call `authenticate`. ACP has no operation that
+sets a title, so a start's title is kept on the summary the driver holds and is
+lost when the agent lists the session itself.
 
 A session the driver created stays open in the agent process, so later prompts
 for it call neither `resumeSession` nor `loadSession`. An agent need not list a
@@ -1279,11 +1287,13 @@ Payloads are:
 | `set-config-option` | `key` string, at most 256 characters, and arbitrary `value`                                                                                            |
 
 A `start` names a session that does not exist yet: the sender mints its native
-session ID, and the receipt's `result` repeats that ID beside the directory the
-session runs in. Cancellation admitted after a start is gated the way it is
-after a prompt, and the session is refreshed after the start whether it
-succeeded or failed, as after a prompt, so a start that emitted output before
-failing is not left at its first event.
+session ID, and the receipt's `result` names the session the start created, as
+`nativeSessionId`, beside the directory the session runs in. That is the ID the
+sender minted, except where the agent chooses its own, as an ACP agent does; the
+session's summary then carries the minted ID as `startedAs`. Cancellation
+admitted after a start is gated the way it is after a prompt, and the session is
+refreshed after the start whether it succeeded or failed, as after a prompt, so
+a start that emitted output before failing is not left at its first event.
 
 `force` is passed only to `prompt()` and `startSession()`. Bundled drivers
 currently do not change their behavior based on it. `requestedBy` is retained on

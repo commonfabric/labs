@@ -349,6 +349,13 @@ export class AcpDriver implements AgentDriver {
    */
   readonly #startedAs = new Map<string, string>();
   /**
+   * The IDs named by starts that have not yet created their session, each to
+   * the start's own reservation.
+   */
+  readonly #pendingStarts = new Map<string, object>();
+  /** Counts `stop()` calls, so a start that outlives one keeps nothing. */
+  #stops = 0;
+  /**
    * The updates of each session this driver has seen whole: one it created,
    * for as long as the agent runs, and one it loaded to run a prompt, until
    * that prompt ends. An agent that cannot load a session has no other copy,
@@ -460,6 +467,8 @@ export class AcpDriver implements AgentDriver {
     }
     this.#startedAs.clear();
     this.#records.clear();
+    this.#pendingStarts.clear();
+    this.#stops++;
     return this.#transport.stop();
   }
 
@@ -514,7 +523,7 @@ export class AcpDriver implements AgentDriver {
   }
 
   readSession(named: string): Promise<NativeSessionSnapshot> {
-    const nativeSessionId = this.#sessionNamed(named);
+    const nativeSessionId = this.#sessionNamed(named) ?? named;
     const loads = !this.#initialized || this.source.capabilities.read;
     const summary = this.#summaries.get(nativeSessionId);
     const events = this.#records.get(nativeSessionId);
@@ -618,7 +627,7 @@ export class AcpDriver implements AgentDriver {
     input: PromptInput,
     options: CommandExecutionOptions = {},
   ): Promise<CommandExecutionResult> {
-    const nativeSessionId = this.#sessionNamed(named);
+    const nativeSessionId = this.#sessionNamed(named) ?? named;
     if (
       this.#pendingPrompts.has(nativeSessionId) ||
       this.#activePrompts.has(nativeSessionId)
@@ -768,7 +777,8 @@ export class AcpDriver implements AgentDriver {
     input: StartInput,
     options: CommandExecutionOptions = {},
   ): Promise<CommandExecutionResult> {
-    if (!this.#transport.newSession || !this.#initialized) {
+    const newSession = this.#transport.newSession;
+    if (!newSession || !this.#initialized) {
       return unsupported("ACP source cannot create a session");
     }
     if (input.surface !== undefined && input.surface !== "headless") {
@@ -782,9 +792,55 @@ export class AcpDriver implements AgentDriver {
         "An ACP session needs a working directory, from the start or the source",
       );
     }
+    // A start ID names one session, so a retried start cannot create a
+    // second session under it. The refusal names the session that exists,
+    // for a sender whose first start's receipt was lost.
+    const existing = this.#sessionNamed(nativeSessionId);
+    if (existing !== undefined || this.#pendingStarts.has(nativeSessionId)) {
+      return {
+        status: "failed",
+        ...(existing === undefined
+          ? {}
+          : { result: { nativeSessionId: existing } }),
+        error: {
+          code: "acp-session-exists",
+          message: `ACP session already exists: ${nativeSessionId}`,
+          retryable: false,
+        },
+      };
+    }
+    const reservation = {};
+    this.#pendingStarts.set(nativeSessionId, reservation);
+    try {
+      return await this.#createSession(
+        (request) => newSession.call(this.#transport, request),
+        cwd,
+        nativeSessionId,
+        input,
+        options,
+      );
+    } finally {
+      if (this.#pendingStarts.get(nativeSessionId) === reservation) {
+        this.#pendingStarts.delete(nativeSessionId);
+      }
+    }
+  }
+
+  /**
+   * Creates, with `newSession`, the session a start named `nativeSessionId`,
+   * and runs its first prompt.
+   */
+  async #createSession(
+    newSession: (request: NewSessionRequest) => Promise<NewSessionResponse>,
+    cwd: string,
+    nativeSessionId: string,
+    input: StartInput,
+    options: CommandExecutionOptions,
+  ): Promise<CommandExecutionResult> {
+    const stops = this.#stops;
     let response: NewSessionResponse;
     try {
-      response = await this.#transport.newSession({ cwd, mcpServers: [] });
+      response = await newSession({ cwd, mcpServers: [] });
     } catch (error) {
       return {
         status: "failed",
@@ -828,6 +884,19 @@ export class AcpDriver implements AgentDriver {
         };
       }
     }
+    // A session created by an agent process that has since stopped ended
+    // with it.
+    if (this.#stops !== stops) {
+      return {
+        status: "failed",
+        error: {
+          code: "driver-stopped",
+          message: "The ACP agent stopped while the session was being created",
+          retryable: true,
+        },
+        affectedSession: null,
+      };
+    }
     const createdAt = new Date().toISOString();
     this.#startedAs.set(sessionId, nativeSessionId);
     this.#summaries.set(sessionId, {
@@ -843,8 +912,17 @@ export class AcpDriver implements AgentDriver {
     });
     this.#records.set(sessionId, []);
     this.#rememberSessionControls(sessionId, response);
+    const outcome = await this.#runPrompt(sessionId, input.text, options);
+    // The session stays whatever the prompt's outcome, so every outcome
+    // names it.
     return {
-      ...await this.#runPrompt(sessionId, input.text, options),
+      ...outcome,
+      result: {
+        ...outcome.result,
+        nativeSessionId: sessionId,
+        cwd,
+        title: input.title ?? null,
+      },
       affectedSession: sessionId,
     };
   }
@@ -862,23 +940,20 @@ export class AcpDriver implements AgentDriver {
   }
 
   /**
-   * The agent's ID of the session `named`: a session this driver created
-   * answers to the ID its start named as well as the agent's, and of several
-   * with one start ID the one whose prompt is running.
+   * The agent's ID of the session `named`, or `undefined` when the driver
+   * knows no such session: a session this driver created answers to the ID
+   * its start named as well as the agent's.
    */
-  #sessionNamed(named: string): string {
+  #sessionNamed(named: string): string | undefined {
     if (this.#summaries.has(named)) return named;
-    let found = named;
     for (const [sessionId, startedAs] of this.#startedAs) {
-      if (startedAs !== named) continue;
-      found = sessionId;
-      if (this.#activePrompts.has(sessionId)) break;
+      if (startedAs === named) return sessionId;
     }
-    return found;
+    return undefined;
   }
 
   async cancel(named: string): Promise<CommandExecutionResult> {
-    const nativeSessionId = this.#sessionNamed(named);
+    const nativeSessionId = this.#sessionNamed(named) ?? named;
     if (!this.#activePrompts.has(nativeSessionId)) {
       return unsupported(
         "ACP cancel is available only for a connector-owned prompt",
@@ -902,7 +977,7 @@ export class AcpDriver implements AgentDriver {
         ),
       );
     }
-    const nativeSessionId = this.#sessionNamed(named);
+    const nativeSessionId = this.#sessionNamed(named) ?? named;
     const turn = this.#turns.get(nativeSessionId);
     if (!turn) {
       return Promise.resolve(
