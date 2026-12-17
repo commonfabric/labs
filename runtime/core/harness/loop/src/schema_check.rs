@@ -53,7 +53,7 @@ const ANNOTATIONS: &[&str] = &[
 ];
 
 /// The keywords whose members are schemas that a `$ref` names.
-const DEFINITIONS: &[&str] = &["$defs", "definitions"];
+pub(crate) const DEFINITIONS: &[&str] = &["$defs", "definitions"];
 
 /// How many references the check follows without reading any of the value.
 /// A schema whose references lead back to themselves reaches it.

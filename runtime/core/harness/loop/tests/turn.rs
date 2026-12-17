@@ -416,15 +416,36 @@ async fn agent_15_a_model_that_stops_while_the_run_owes_is_reminded_twice_and_th
 
 #[tokio::test]
 async fn agent_16_submit_result_supplies_a_result_checked_against_the_profiles_schema() {
+    check_answer(json!({
+        "type": "object",
+        "properties": { "answer": { "type": "integer" } },
+        "required": ["answer"],
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_resolves_definitions_from_the_result_schema() {
+    for keyword in ["$defs", "definitions"] {
+        check_answer(json!({
+            (keyword): {
+                "answer": { "type": "integer" },
+                "reply": {
+                    "type": "object",
+                    "properties": { "answer": { "$ref": format!("#/{keyword}/answer") } },
+                    "required": ["answer"],
+                },
+            },
+            "$ref": format!("#/{keyword}/reply"),
+        }))
+        .await;
+    }
+}
+
+async fn check_answer(schema: Value) {
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
-    profile.owes = vec![ProfileOwed::Result {
-        schema: json!({
-            "type": "object",
-            "properties": { "answer": { "type": "integer" } },
-            "required": ["answer"],
-        }),
-    }];
+    profile.owes = vec![ProfileOwed::Result { schema }];
     let world = World::new(profile, vec![]);
     world.script.push([
         calls(&[("submit_result", json!({ "result": { "answer": "seven" } }))]),
@@ -2063,6 +2084,25 @@ async fn refused_at_open(
         .expect_err("the session opened");
     assert!(world.store.sessions().unwrap().is_empty());
     failure
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_refuses_uncheckable_definitions_at_open() {
+    for definition in [
+        json!({"$ref": "https://example.com/schema"}),
+        json!({"$ref": "#/$defs/missing"}),
+        json!({"$ref": "#/$defs/answer", "unknown": true}),
+        json!({"$ref": "#/properties/result"}),
+    ] {
+        let mut profile = profile();
+        profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
+        profile.owes = vec![ProfileOwed::Result {
+            schema: json!({"$defs": {"answer": definition}, "$ref": "#/$defs/answer"}),
+        }];
+        let failure = refused_at_open(profile, None, |_| {}).await;
+        assert_eq!(failure.class, Class::configuration());
+        assert_eq!(failure.field.as_deref(), Some("owes"));
+    }
 }
 
 #[tokio::test]

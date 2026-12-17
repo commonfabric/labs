@@ -46,6 +46,8 @@ pub struct Exchange {
     pub response_headers: Vec<(String, String)>,
     /// The response's body, as far as it arrived.
     pub response_body: Vec<u8>,
+    /// Whether the gateway read the body as events, even without a media type.
+    pub(crate) streamed: bool,
     /// Whether the response repeated a secret of the attempt, which was
     /// removed here. What the adapter read from it may still hold one.
     pub repeats_secret: bool,
@@ -584,9 +586,6 @@ impl RecordedResponse {
     pub fn of(exchange: &Exchange) -> Result<Self, String> {
         let status = exchange.status.ok_or("the gateway returned no response")?;
         let headers: BTreeMap<String, String> = exchange.response_headers.iter().cloned().collect();
-        let streamed = headers
-            .get("content-type")
-            .is_some_and(|kind| crate::http::is_event_stream(kind));
         let mut response = Self {
             status,
             headers,
@@ -594,7 +593,7 @@ impl RecordedResponse {
             events: None,
             text: None,
         };
-        if streamed {
+        if exchange.streamed {
             let mut events = crate::sse::Events::default();
             events.push(&exchange.response_body);
             let mut read = Vec::new();
@@ -695,6 +694,7 @@ mod tests {
             response_body:
                 b"data: {\"id\":\"chatcmpl-1\",\"created\":5,\"choices\":[]}\n\ndata: [DONE]\n\n"
                     .to_vec(),
+            streamed: true,
             repeats_secret: false,
             secrets: Redactor::default(),
         };
@@ -720,6 +720,7 @@ mod tests {
             status: Some(502),
             response_headers: vec![("content-type".into(), "text/html".into())],
             response_body: b"<html>bad gateway</html>".to_vec(),
+            streamed: false,
             repeats_secret: false,
             secrets: Redactor::default(),
         };
@@ -856,6 +857,7 @@ mod tests {
             status: Some(200),
             response_headers: Vec::new(),
             response_body: b"{}".to_vec(),
+            streamed: false,
             repeats_secret: false,
             secrets: Redactor::default(),
         };

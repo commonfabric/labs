@@ -94,7 +94,17 @@ The adapter `openai-compatible` speaks the formats `responses` and
 `chat-completions`. The adapter `codex` speaks `codex-responses`. A profile's
 `model.gateway` names an entry and its `model.model` names one of the entry's
 models. The controls a profile may state are `reasoning_effort` and
-`max_output_tokens`, and for the two Responses formats `verbosity`.
+`max_output_tokens`, and for the two Responses formats `verbosity`,
+`cache_affinity_key`, and `prompt_cache_key`.
+
+To share a prompt cache across sessions with a common prefix, set
+`model.controls.cache_affinity_key` to the same string in each profile.
+`prompt_cache_key` is an alias. If both are set, `cache_affinity_key` wins. Each
+supplied key must be nonempty and free of ASCII control characters. The default
+is the session identifier. The adapter shortens keys over 64 bytes to a prefix
+and a SHA-256 suffix. It sends the key as `prompt_cache_key` in the Responses
+request and as the Codex `session-id` header. The session's identity and
+attribution stay the same.
 
 A credential is `none`, an `api-key` from a variable or from the credential
 file, or a `sign-in` whose tokens are in the credential file. The credential

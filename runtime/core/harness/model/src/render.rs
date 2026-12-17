@@ -258,13 +258,16 @@ pub(crate) fn file_name(attachment: &Attachment) -> String {
     format!("attachment-{}", &digest[..digest.len().min(12)])
 }
 
-/// The key that keeps a session's requests on one cache of the service: the
-/// session's identifier, or where that is longer than the 64 characters a
-/// service accepts, its start and a digest of the whole.
+/// The default cache key for a session.
 pub(crate) fn affinity_key(session: &SessionId) -> String {
+    affinity_key_str(session.as_str())
+}
+
+/// Bounds a cache key to 64 bytes, retaining a UTF-8 prefix and a digest
+/// of the whole key when it exceeds the service's limit.
+pub(crate) fn affinity_key_str(id: &str) -> String {
     const BOUND: usize = 64;
     const DIGEST: usize = 40;
-    let id = session.as_str();
     if id.len() <= BOUND {
         return id.to_owned();
     }

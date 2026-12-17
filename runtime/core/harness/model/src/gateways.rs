@@ -78,6 +78,7 @@ fn check_controls(
         WireFormat::Responses | WireFormat::CodexResponses => &responses::CONTROLS,
         WireFormat::ChatCompletions => &chat::CONTROLS,
     };
+    responses::affinity_override(model)?;
     for (name, value) in &model.controls {
         if !known.contains(&name.as_str()) {
             return Err(format!(
