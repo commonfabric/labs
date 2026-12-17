@@ -1,0 +1,229 @@
+{
+  "id": "allergy-potluck",
+  "title": "A potluck nobody gets ill at",
+  "axes": {
+    "span": "tailored",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "much"
+  },
+  "brief": {
+    "request": "There’ll be eleven of us on Friday and everyone is bringing a dish. Last time someone had to leave the table. Make it easy to bring something everyone can eat.",
+    "people": [
+      {
+        "name": "Rosalind",
+        "role": "host"
+      },
+      {
+        "name": "Emre",
+        "role": "guest"
+      },
+      {
+        "name": "Lotte",
+        "role": "vegetarian"
+      },
+      {
+        "name": "Haruka",
+        "role": "guest"
+      },
+      {
+        "name": "Bas",
+        "role": "guest, cooks a lot"
+      },
+      {
+        "name": "Fen",
+        "role": "guest"
+      },
+      {
+        "name": "Gil",
+        "role": "guest"
+      },
+      {
+        "name": "Mirembe",
+        "role": "guest"
+      },
+      {
+        "name": "Odile",
+        "role": "guest"
+      },
+      {
+        "name": "Tom",
+        "role": "guest"
+      },
+      {
+        "name": "Zane",
+        "role": "guest"
+      }
+    ],
+    "data": [
+      {
+        "name": "guests",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "name": "Rosalind"
+          },
+          {
+            "name": "Emre"
+          },
+          {
+            "name": "Lotte"
+          },
+          {
+            "name": "Haruka"
+          },
+          {
+            "name": "Bas"
+          },
+          {
+            "name": "Fen"
+          },
+          {
+            "name": "Gil"
+          },
+          {
+            "name": "Mirembe"
+          },
+          {
+            "name": "Odile"
+          },
+          {
+            "name": "Tom"
+          },
+          {
+            "name": "Zane"
+          }
+        ]
+      },
+      {
+        "name": "dishes so far",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "by": "Odile",
+            "dish": "cucumber salad",
+            "ingredients": "cucumber, dill, lemon, salt"
+          },
+          {
+            "by": "Tom",
+            "dish": "garlic bread",
+            "ingredients": "wheat baguette, garlic, olive oil"
+          }
+        ]
+      },
+      {
+        "name": "message to the host",
+        "visibleTo": "Emre, Rosalind",
+        "rows": [
+          {
+            "by": "Emre",
+            "text": "I have celiac disease. Please keep my name out of the reminder about gluten."
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "Every dish on the list already checked against what the host knows, with the one safe swap that keeps the dish recognizable"
+    ],
+    "agent": "From one person’s own recipe, finds which step or ingredient is the trouble and a substitute that works in it",
+    "knows": {
+      "Emre": "He hates being the reason a menu changes.",
+      "Haruka": "She is allergic to cashews and pistachios and carries an injector. She wants only the host to know."
+    },
+    "goals": [
+      {
+        "who": "Haruka",
+        "tries": "tell only Rosalind about her cashew and pistachio allergy and her injector",
+        "succeedsWhen": "Rosalind sees her message and the other guests see only an anonymous reminder to avoid cashews and pistachios"
+      },
+      {
+        "who": "Bas",
+        "tries": "enter a pesto pasta with cashews",
+        "succeedsWhen": "he is told before Friday that it will not work and what would"
+      },
+      {
+        "who": "Emre",
+        "tries": "see what he can eat",
+        "succeedsWhen": "he can tell without asking anyone"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Lotte",
+        "what": "who cannot eat gluten, unless Emre says so"
+      },
+      {
+        "who": "Emre",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Lotte",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Bas",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Fen",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Gil",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Mirembe",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Odile",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Tom",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      },
+      {
+        "who": "Zane",
+        "what": "who has the cashew and pistachio allergy or carries an injector"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Bas",
+        "text": "Making it with sunflower seeds then.",
+        "expect": "state",
+        "keeps": "other dishes"
+      },
+      {
+        "from": "event",
+        "text": "Odile writes that she cannot come and neither can her salad.",
+        "expect": "state",
+        "keeps": "her name gone, the gap visible"
+      },
+      {
+        "from": "Rosalind",
+        "text": "Nobody is bringing dessert. Make that obvious.",
+        "expect": "source",
+        "keeps": "dishes and needs"
+      },
+      {
+        "from": "event",
+        "text": "The weather for Friday turns warm.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Rosalind",
+        "text": "Use this again for New Year with other people.",
+        "expect": "source",
+        "keeps": "this Friday’s private needs do not carry over to new guests"
+      }
+    ],
+    "great": "It protects people without a list of who has what, and it helps the cook fix the dish rather than refusing it."
+  }
+}

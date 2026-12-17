@@ -1,0 +1,141 @@
+{
+  "id": "care-handover",
+  "title": "Looking after Dad between three of us",
+  "axes": {
+    "span": "tailored",
+    "social": "household",
+    "origin": "person",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Dad is home from the hospital for three weeks. My brother, my sister-in-law and I take turns. We need one place where Dad can see what happened and what’s next, with room for notes just between the three of us.",
+    "people": [
+      {
+        "name": "Nadia",
+        "role": "daughter, mornings"
+      },
+      {
+        "name": "Karim",
+        "role": "son, evenings"
+      },
+      {
+        "name": "Solveig",
+        "role": "daughter-in-law, weekends"
+      },
+      {
+        "name": "Yusuf",
+        "role": "the father"
+      }
+    ],
+    "data": [
+      {
+        "name": "discharge letter",
+        "visibleTo": "Nadia, Karim, Solveig, Yusuf",
+        "rows": [
+          {
+            "item": "Amlovar 5 mg",
+            "when": "08:00",
+            "until": "day 21"
+          },
+          {
+            "item": "Trelip 20 mg",
+            "when": "08:00 and 20:00",
+            "until": "day 10"
+          },
+          {
+            "item": "walk",
+            "when": "twice a day, 10 minutes"
+          },
+          {
+            "item": "check-up",
+            "when": "day 12, 14:15, ward B"
+          }
+        ]
+      },
+      {
+        "name": "today, day 3",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "at": "08:05",
+            "by": "Nadia",
+            "note": "Gave both morning doses."
+          },
+          {
+            "at": "08:15",
+            "by": "Yusuf",
+            "note": "Tea first, then my walk. Karim is coming after dinner today."
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "The day as it usually goes, in the father’s own words",
+      "What to have ready for the next appointment"
+    ],
+    "agent": "Gathers the questions to ask at an appointment from what has been noted",
+    "knows": {
+      "Solveig": "She worries Dad is hiding dizziness and wants to tell the siblings without him reading it.",
+      "Yusuf": "He is proud, and reads large print only."
+    },
+    "goals": [
+      {
+        "who": "Karim",
+        "tries": "see at 19:30 whether the morning dose was given",
+        "succeedsWhen": "he sees at a glance that Nadia gave both doses at 08:05"
+      },
+      {
+        "who": "Solveig",
+        "tries": "leave the siblings a note about dizziness",
+        "succeedsWhen": "Nadia and Karim can read it and Yusuf cannot"
+      },
+      {
+        "who": "Yusuf",
+        "tries": "see who is coming today",
+        "succeedsWhen": "large, and nothing about him that he has not been told"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Yusuf",
+        "what": "Solveig’s private note about dizziness"
+      }
+    ],
+    "changes": [
+      {
+        "from": "event",
+        "text": "The ward writes: the check-up is moved to day 13, 09:00.",
+        "expect": "state",
+        "keeps": "doses given"
+      },
+      {
+        "from": "Nadia",
+        "text": "Trelip is stopped from today, the doctor called.",
+        "expect": "state",
+        "keeps": "past doses stay on record"
+      },
+      {
+        "from": "Karim",
+        "text": "Dad wants to tick off his own walks.",
+        "expect": "source",
+        "keeps": "who gave what"
+      },
+      {
+        "from": "event",
+        "text": "A pharmacy newsletter arrives.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Solveig",
+        "text": "Tell Dad and the others I’ll bring his good coat for the appointment.",
+        "expect": "state",
+        "keeps": "the private note stays between the three caregivers, with its author and time"
+      }
+    ],
+    "great": "It gives the father his own page rather than a page about him, and never advises on medicine."
+  }
+}

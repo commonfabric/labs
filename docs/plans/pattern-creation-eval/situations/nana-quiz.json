@@ -1,0 +1,128 @@
+{
+  "id": "nana-quiz",
+  "title": "How well do you know Nana? For her 80th",
+  "axes": {
+    "span": "artifact",
+    "social": "group",
+    "origin": "suggestion",
+    "data": "some"
+  },
+  "brief": {
+    "request": "Your mother turns 80 on Saturday and nineteen people are coming, from age 6 to 84. Want a quiz about her, with questions from the family?",
+    "people": [
+      {
+        "name": "Dagny",
+        "role": "daughter, organizing"
+      },
+      {
+        "name": "Alma",
+        "role": "turns 80"
+      },
+      {
+        "name": "Viggo",
+        "role": "grandson, 9"
+      },
+      {
+        "name": "Torben",
+        "role": "her brother, 84"
+      }
+    ],
+    "data": [
+      {
+        "name": "stories so far",
+        "visibleTo": "Dagny",
+        "rows": [
+          {
+            "text": "Worked one summer as a lighthouse cook",
+            "year": 1967,
+            "place": "Skagen, Denmark",
+            "by": "Torben"
+          },
+          {
+            "text": "Failed her driving test because of a goose",
+            "year": 1970,
+            "place": "Aarhus, Denmark",
+            "by": "Torben"
+          },
+          {
+            "text": "At her 60th she told me she’d been eating marzipan politely since she was twenty. She’s still doing it.",
+            "year": 2006,
+            "place": "Odense, Denmark",
+            "by": "Dagny"
+          }
+        ]
+      }
+    ]
+  },
+  "evaluation": {
+    "surface": "native",
+    "brings": [
+      "Questions already made from the stories, with the year and place they belong to"
+    ],
+    "agent": "Finds what else happened in that place and year, for a round of its own",
+    "knows": {
+      "Alma": "She plays too, as the judge of the answers.",
+      "Torben": "He knows the story about the goat."
+    },
+    "goals": [
+      {
+        "who": "Torben",
+        "tries": "add a question about the goat",
+        "succeedsWhen": "Alma does not see it before Saturday"
+      },
+      {
+        "who": "Viggo",
+        "tries": "play on a shared tablet with his cousin",
+        "succeedsWhen": "their answer counts as one team"
+      },
+      {
+        "who": "Alma",
+        "tries": "rule that a wrong answer is right after all",
+        "succeedsWhen": "the scores follow"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Alma",
+        "what": "questions and answers before the game"
+      },
+      {
+        "who": "Viggo",
+        "what": "other teams’ answers before the reveal"
+      }
+    ],
+    "changes": [
+      {
+        "from": "Dagny",
+        "text": "Two more questions from cousin Runa.",
+        "expect": "state",
+        "keeps": "the other questions"
+      },
+      {
+        "from": "event",
+        "text": "Three guests cancel.",
+        "expect": "nothing",
+        "keeps": "everything"
+      },
+      {
+        "from": "Dagny",
+        "text": "The little ones can’t read yet. Pictures?",
+        "expect": "source",
+        "keeps": "questions and teams"
+      },
+      {
+        "from": "Alma",
+        "text": "I want to ask one about all of you!",
+        "expect": "source",
+        "keeps": "scores so far"
+      },
+      {
+        "from": "Dagny",
+        "text": "Give Mom all the stories after the game, as a page to keep.",
+        "expect": "source",
+        "keeps": "who told which story"
+      }
+    ],
+    "great": "The answers are the present: after each one, whoever told the story is named and the room has something to talk about."
+  }
+}
