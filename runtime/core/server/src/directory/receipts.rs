@@ -14,9 +14,10 @@ use commonfabric_core_abi::space::{decode_evidence, read_arguments, space_verb};
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::space_instance::{
     AdminError, Call, Installation, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId, Subject,
+    branch_invocation, branch_save,
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
-use commonfabric_core_store::{events::EventTarget, log::EventOutcome, schema::Value};
+use commonfabric_core_store::{events::EventTarget, history::Branch, schema::Value};
 
 impl super::Directory {
     pub(crate) async fn branch_recorded(
@@ -30,8 +31,6 @@ impl super::Directory {
         if !peer.verified.covers(&space) {
             return Ok(false);
         }
-        let mut turn = self.shared.turn(space).await;
-        let actor = peer.session.principal;
         let target = EventTarget {
             instance: event.instance.as_slice().try_into()?,
             handler: event.handler,
@@ -41,32 +40,15 @@ impl super::Directory {
                 .map(TryInto::try_into)
                 .transpose()?,
         };
-        let id = event.client_event_id.clone();
-        let shared = self.shared.clone();
-        let peer = peer.clone();
-        pool.lookup(move || -> HostResult<bool> {
-            turn.slot.wake(&shared, space)?;
-            let Some(live) = turn
-                .slot
-                .live
-                .as_ref()
-                .filter(|l| l.can_read_branch_receipt(&peer, branch))
-            else {
-                return Ok(false);
-            };
-            if target == live.target(SpaceVerbId::Remove as u32) {
-                return Ok(live
-                    .branch_receipt(actor, branch, &id)
-                    .map_err(|_| "Branch lookup failed")?
-                    .is_some());
-            }
-            Ok(live
-                .core
-                .branch_receipt(actor, branch, target, &id)
-                .map_err(|_| "Branch lookup failed")?
-                .is_some())
-        })
-        .await?
+        self.recorded(
+            pool,
+            peer,
+            space,
+            Some(branch),
+            Some(target),
+            &event.client_event_id,
+        )
+        .await
     }
 
     /// A duplicate install has no sequence cost, even after the window moves.
@@ -84,23 +66,66 @@ impl super::Directory {
         {
             return Ok(false);
         }
+        self.recorded(pool, peer, space, branch, None, event).await
+    }
+
+    async fn recorded(
+        &self,
+        pool: &crate::http::LookupPool,
+        peer: &std::sync::Arc<Peer>,
+        space: super::SpaceId,
+        branch: Option<u64>,
+        target: Option<EventTarget>,
+        event: &[u8],
+    ) -> HostResult<bool> {
         let mut turn = self.shared.turn(space).await;
+        if turn.slot.live.is_none() {
+            let shared = self.shared.clone();
+            turn = pool
+                .lookup(move || -> HostResult<_> {
+                    turn.slot.wake(&shared, space)?;
+                    Ok(turn)
+                })
+                .await??;
+        }
+        let Some(live) = turn.slot.live.as_ref() else {
+            return Ok(false);
+        };
+        let actor = peer.session.principal;
+        let Some(id) = branch else {
+            return Ok(matches!(
+                live.core.saved_receipt(actor, event),
+                Ok(Some(_)) | Err(AdminError::Save(_))
+            ));
+        };
+        if !live.can_read_branch_receipt(peer, id) {
+            return Ok(false);
+        }
+        let remove = live.target(SpaceVerbId::Remove as u32);
+        let generation = live.generation;
+        // Maintenance can pause snapshot admission indefinitely. Release
+        // the writer before waiting for either the pool or the read lane.
+        drop(turn);
+        let readers = self.shared.readers(space).ok_or("Missing branch reader")?;
         let event = event.to_vec();
-        let shared = self.shared.clone();
-        let peer = peer.clone();
         pool.lookup(move || -> HostResult<bool> {
-            turn.slot.wake(&shared, space)?;
-            if let Some(id) = branch
-                && let Some(live) = turn.slot.live.as_ref()
-            {
-                return Ok(live.branch_install(&peer, id, &event)?.is_some());
-            }
-            Ok(turn.slot.live.as_ref().is_some_and(|live| {
-                matches!(
-                    live.core.saved_receipt(peer.session.principal, &event),
-                    Ok(Some(_)) | Err(AdminError::Save(_))
-                )
-            }))
+            let mut readers = readers.lock().unwrap();
+            let lane = readers
+                .as_mut()
+                .filter(|r| r.generation == generation)
+                .ok_or("Branch reader changed")?;
+            let events = lane.reader.read(|s| Branch::receipt_events(s, actor, id))?;
+            Ok(match target {
+                None => branch_save(&events, actor, &event).is_some(),
+                Some(target) => {
+                    let target = if target == remove {
+                        b"cf-space/remove".to_vec()
+                    } else {
+                        target.encode()
+                    };
+                    branch_invocation(&events, actor, &target, &event).is_some()
+                }
+            })
         })
         .await?
     }
@@ -391,17 +416,7 @@ impl Live {
         event: &[u8],
     ) -> Result<Option<call::Outcome>, AdminError> {
         let (_, events) = self.core.branch_image(owner, id)?;
-        Ok(events.into_iter().find_map(|e| {
-            if e.target == b"cf-space/remove"
-                && e.principal == actor.0
-                && let EventOutcome::Invocation { receipt, .. } = e.outcome
-                && receipt.event.as_deref() == Some(event)
-            {
-                Some(*receipt)
-            } else {
-                None
-            }
-        }))
+        Ok(branch_invocation(&events, actor, b"cf-space/remove", event).cloned())
     }
 
     pub(super) fn settle(

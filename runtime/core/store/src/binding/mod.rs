@@ -789,7 +789,8 @@ impl Store {
         if self.lock.is_some() && self.checkpointer.is_none() {
             // SQLite shares the WAL index by inode. Release the lease before
             // the first pragma on the replacement attaches a writable index.
-            let db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            let mut db = Database::connect(&self.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+            db.blob_work = self.db.blob_work.clone();
             db.keep_wal_on_close()?;
             db.include_work(self.db.take_work());
             self.db = db;
@@ -1238,7 +1239,9 @@ impl Store {
 
     /// Opens a separate read-only connection to the same space.
     pub fn reader(&self) -> Result<Reader> {
-        Reader::open(&self.path, self.readers.clone(), self.lock.is_none())
+        let mut reader = Reader::open(&self.path, self.readers.clone(), self.lock.is_none())?;
+        reader.db.blob_work = self.db.blob_work.clone();
+        Ok(reader)
     }
 
     /// Opens a read-only connection for a bulk load at a durable position.
@@ -1251,9 +1254,9 @@ impl Store {
         Ok(reader)
     }
 
-    /// Returns work observed on the writer connection and resets its counters.
+    /// Returns and resets work from the writer and its image blob reader.
     pub fn take_work(&self) -> Work {
-        self.db.take_work()
+        self.db.take_with_blobs()
     }
 
     /// Attributes work from an auxiliary read connection to this store.

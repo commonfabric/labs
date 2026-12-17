@@ -1112,16 +1112,13 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
     server.stop().await;
 }
 
-#[tokio::test]
-async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
+async fn install_setter(owner: &mut Socket, target: Space) -> ([u8; 32], u32, u32, [u8; 32]) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
-        space::arguments,
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::decode_executable;
-    let dir = tempfile::tempdir().unwrap();
     const REVIEWED: &str = r#"
 import { pattern, handler, type PatternState, type Default } from "@commonfabric/pattern-language";
 type State = {title: Default<string, "Room">};
@@ -1145,7 +1142,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         panic!("Expected an executable")
     };
     let hash = compiled.plan_hash;
-    // Pin the lineage before startup so the saved plan has the configured hash.
+    // Pin the lineage before installation so the saved plan has the configured hash.
     let bundle = SourceBundle {
         entry,
         modules,
@@ -1154,8 +1151,6 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let handler = plan.interface.verbs.first_key_value().unwrap().0.0;
     let view = plan.interface.outputs.first_key_value().unwrap().0.0;
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
     let instance: [u8; 32] = {
         let save = SourceMessage::SavePattern {
             request_id: 4,
@@ -1169,7 +1164,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             client_event_id: Some(vec![1; 32]),
             ..Default::default()
         };
-        let reply = exchange(&mut owner, save.encode_with(&options).unwrap()).await;
+        let reply = exchange(owner, save.encode_with(&options).unwrap()).await;
         let (response, _) = SourceMessage::decode_with(&reply).unwrap();
         let SourceMessage::SavePatternResult {
             result: SaveResult::Accepted {
@@ -1181,9 +1176,128 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             panic!("{response:?}")
         };
         assert_eq!(plan_hash, hash);
-        instantiate(&mut owner, target, &lock).await
+        instantiate(owner, target, &lock).await
     };
 
+    (instance, handler, view, hash)
+}
+
+async fn pause_reads(
+    path: std::path::PathBuf,
+) -> (
+    oneshot::Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
+    let (blocked, waiting) = oneshot::channel();
+    let (paused, ready) = oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let maintenance = std::thread::spawn(move || {
+        commonfabric_core_store::binding::pause_space_reads_for_test(
+            &path,
+            move || {
+                let _ = blocked.send(());
+            },
+            || {
+                paused.send(()).unwrap();
+                wait.recv_timeout(LIMIT).unwrap();
+            },
+        )
+        .unwrap()
+    });
+    timeout(LIMIT, ready).await.unwrap().unwrap();
+    (waiting, resume, maintenance)
+}
+
+#[tokio::test]
+async fn blocked_seal_keeps_another_spaces_burst_deadline_live() {
+    use commonfabric_core_abi::space::arguments;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, first) = setup(&server).await;
+    let second = (id(11), create(&mut owner, &genesis(11, 1, 8)).await);
+    let a = install_setter(&mut owner, first).await;
+    let b = install_setter(&mut owner, second).await;
+    let (mut browser, session) = signed_socket(&server).await;
+    let signer = key(1);
+    let mut previews = Vec::new();
+    for (slot, space_key, (space, _), (instance, handler, view, hash)) in
+        [(1u16, 10, first, a), (2, 11, second, b)]
+    {
+        let mut request = subscription(space, instance, view);
+        let ClientMessage::Subscribe(mut sub) = ClientMessage::decode(&request).unwrap() else {
+            unreachable!()
+        };
+        sub.sub_id = u32::from(slot);
+        request = ClientMessage::Subscribe(sub).encode().unwrap();
+        assert!(matches!(
+            ServerMessage::decode(&exchange(&mut browser, request).await),
+            Ok(ServerMessage::First(_))
+        ));
+        let mut setter = Setter::new(
+            session.clone(),
+            key(space_key).public_key(),
+            wire::Target {
+                instance,
+                handler,
+                owning_row: None,
+            },
+            hash,
+        )
+        .unwrap();
+        let args = arguments(&[(0, call::Value::text(&"Preview".into()))].into()).unwrap();
+        let t = now();
+        // Keep the first edit unsent so the seal has a missing predecessor.
+        setter
+            .edit(&signer, t, [20; 16], slot, 1, args.clone())
+            .unwrap();
+        let micro = setter
+            .edit(&signer, t + 1, [slot as u8; 16], slot, 2, args)
+            .unwrap();
+        let (_, changes) =
+            FrameMessage::decode_live(&exchange(&mut browser, micro[0].clone()).await).unwrap();
+        assert_eq!(changes[0].kind, LiveKind::Provisional);
+        previews.push(setter);
+    }
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("directory/data"),
+        first.0,
+    )
+    .join("space.sqlite");
+    let (waiting, resume, maintenance) = pause_reads(path).await;
+    browser
+        .send(Message::Binary(
+            previews[0].seal(&signer, now()).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    timeout(LIMIT, waiting).await.unwrap().unwrap();
+    let packets = [receive(&mut browser).await, receive(&mut browser).await];
+    assert!(packets.iter().any(|b| {
+        wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([2; 16]))
+    }));
+    assert!(packets.iter().any(|b| {
+        FrameMessage::decode_live(b).is_ok_and(|(_, changes)| {
+            changes
+                .iter()
+                .any(|c| c.sub_id == 2 && c.kind == LiveKind::Reverted)
+        })
+    }));
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    let (reply, _) = FrameMessage::decode_batch(&receive(&mut browser).await).unwrap();
+    assert!(matches!(reply.outcomes[0].kind, Outcome::Busy { .. }));
+    drop((owner, browser));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
+    use commonfabric_core_abi::space::arguments;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) =
         socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
@@ -1300,23 +1414,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         )
         .unwrap()[1952..]
         .to_vec();
-    let (blocked, waiting) = oneshot::channel();
-    let (paused, ready) = oneshot::channel();
-    let (resume, wait) = std::sync::mpsc::channel();
-    let maintenance = std::thread::spawn(move || {
-        commonfabric_core_store::binding::pause_space_reads_for_test(
-            &path,
-            move || {
-                let _ = blocked.send(());
-            },
-            || {
-                paused.send(()).unwrap();
-                wait.recv_timeout(LIMIT).unwrap();
-            },
-        )
-        .unwrap()
-    });
-    timeout(LIMIT, ready).await.unwrap().unwrap();
+    let (waiting, resume, maintenance) = pause_reads(path).await;
     browser
         .send(Message::Binary(lookup.encode().unwrap().into()))
         .await

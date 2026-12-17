@@ -4176,6 +4176,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn branch_lookup_yields_the_space_to_expiration_during_maintenance() -> HostResult<()> {
+        use crate::{http::socket::during_lookup, lifecycle::burst::Bursts};
+        use commonfabric_core_client::burst::Setter;
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        use commonfabric_core_protocol::interaction::Target;
+        use futures_util::{future::maybe_done, poll};
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (lease, mut writer, mut output) = connect(&host);
+        Arc::get_mut(&mut writer).unwrap().verified.live_edits = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &writer)?;
+        let shared = &directory.shared;
+        let pool = crate::http::lookup_pool()?;
+        let mut turn = shared.turn(id).await;
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let source = r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
+"#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!()
+        };
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+        let hash = compiled.plan_hash;
+        let lineage = plan.header.lineage;
+        live.save_system(writer.session, lineage, request, compiled)?;
+        let instance = *live
+            .core
+            .instantiate_event(
+                writer.session,
+                lineage,
+                &Default::default(),
+                false,
+                crate::lifecycle::now() as i64,
+                Some((&[33; 32], live.position + 1)),
+            )
+            .unwrap()
+            .instance_id
+            .as_bytes();
+        for label in crate::exec_core::principal_labels(writer.session.principal) {
+            live.core.admin_class(label).unwrap();
+        }
+        let base = live.core.store().read(|s| Ok(s.image_positions()?.batch))?;
+        let branch = live.core.branch(writer.session, base).unwrap();
+        let reader = live.core.store().reader()?;
+        shared.serve(
+            &mut turn.slot,
+            &writer,
+            Request::View(
+                ClientMessage::Subscribe(SubscribeMessage {
+                    sub_id: 1,
+                    request_id: 1,
+                    space: id.to_vec(),
+                    instance: instance.to_vec(),
+                    view: plan.interface.outputs.first_key_value().unwrap().0.0,
+                    parameters: vec![],
+                    window: ViewWindow {
+                        cursor: vec![],
+                        count: 10,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                }),
+                Default::default(),
+            ),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            &mut false,
+        )?;
+        let first = ServerMessage::decode(&output.try_recv()?.0)?;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        let key = SigningKey::from_seed(&[2; 32]);
+        let session = lease.interaction.clone();
+        let opened = tokio::time::Instant::now();
+        let deadline = opened
+            + Duration::from_millis(session.welcome.as_ref().unwrap().seal_deadline_ms.into());
+        let mut setter = Setter::new(
+            session.clone(),
+            SigningKey::from_seed(&[3; 32]).public_key(),
+            Target {
+                instance,
+                handler: plan.interface.verbs.first_key_value().unwrap().0.0,
+                owning_row: None,
+            },
+            hash,
+        )?;
+        let args = commonfabric_core_abi::space::arguments(
+            &[(0, crate::protocol::call::Value::text(&"Preview".into()))].into(),
+        )
+        .unwrap();
+        let now = crate::lifecycle::now();
+        setter.edit(&key, now, [7; 16], 0, 1, args.clone())?;
+        setter.settled([7; 16]);
+        let micro = setter.edit(&key, now + 1, [8; 16], 0, 2, args)?;
+        let mut bursts = Bursts::default();
+        let mut event = None;
+        bursts
+            .micro(&session, &micro[0], opened, |open, step| {
+                event = shared.micro(turn, &writer, open, step);
+                Ok(())
+            })
+            .unwrap();
+        let event = event.expect("accepted preview");
+        let change = |bytes: &[u8]| FrameMessage::decode_live(bytes).unwrap().1[0].kind;
+        assert_eq!(change(&output.try_recv()?.0), LiveKind::Provisional);
+
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let (paused, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(10);
+        let maintenance = std::thread::spawn(move || {
+            reader.pause_reads_for_test(
+                move || {
+                    let _ = blocked.send(());
+                },
+                || {
+                    paused.send(()).unwrap();
+                    wait.recv_timeout(limit).unwrap();
+                },
+            )
+        });
+        ready.await?;
+        // Queue the lookup first, then expire the burst and queue cleanup
+        // behind it before releasing the space to either waiter.
+        let held = shared.turn(id).await;
+        let mut lookup = Box::pin(directory.branch_recorded(&pool, &writer, branch, &event));
+        assert!(poll!(&mut lookup).is_pending());
+        let expired = bursts.drop_due(Some(deadline));
+        let mut pending = Some(maybe_done(lookup));
+        {
+            let mut cleanup = Box::pin(during_lookup(
+                &mut pending,
+                shared.clear_micro(id, &writer, expired[0].burst_id),
+            ));
+            assert!(poll!(&mut cleanup).is_pending());
+            drop(held);
+            tokio::time::timeout(limit, cleanup).await?;
+        }
+        tokio::time::timeout(limit, waiting).await??;
+        assert_eq!(change(&output.try_recv()?.0), LiveKind::Reverted);
+        resume.send(())?;
+        let mut lookup = std::pin::Pin::new(pending.as_mut().unwrap());
+        tokio::time::timeout(limit, lookup.as_mut()).await?;
+        assert!(!lookup.take_output().unwrap()?);
+        maintenance.join().unwrap()?;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn duplicate_branch_installation_skips_compiler_admission() -> HostResult<()> {
         use commonfabric_core_abi::{
             administration::Condition,

@@ -124,12 +124,25 @@ impl Branch {
     /// Loads a branch in this space and restore generation.
     pub fn open(store: &Store, actor: PrincipalId, id: u64) -> Result<Self> {
         authorize(store, actor, Role::Writer)?;
-        let entries = store.db().query(
+        let (batch, entries) = Self::entries(store.db(), id)?;
+        let mut branch = Self::base(store, id, batch)?;
+        branch.next = 1;
+        for entry in entries {
+            branch.apply(store, entry?)?;
+        }
+        Ok(branch)
+    }
+
+    fn entries(
+        db: binding::ReadOnlyDb<'_>,
+        id: u64,
+    ) -> Result<(u64, impl Iterator<Item = Result<Entry>> + use<>)> {
+        let entries = db.query(
             "SELECT k,v FROM meta WHERE k BETWEEN ? AND ? ORDER BY k",
             params![key(id, 0), key(id, u64::MAX)],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
-        let mut entries = entries.into_iter().enumerate().map(|(i, (k, v))| {
+        let mut entries = entries.into_iter().enumerate().map(move |(i, (k, v))| {
             if k != key(id, i as u64) {
                 return Err(Error::InvalidBranch);
             }
@@ -138,15 +151,38 @@ impl Branch {
         let Some(Entry::Base { generation, batch }) = entries.next().transpose()? else {
             return Err(Error::InvalidBranch);
         };
-        if store.db().identity()?.generation != generation {
+        if db.identity()?.generation != generation {
             return Err(Error::StaleBranch);
         }
-        let mut branch = Self::base(store, id, batch)?;
-        branch.next = 1;
-        for entry in entries {
-            branch.apply(store, entry?)?;
+        Ok((batch, entries))
+    }
+
+    /// Reads the private journal for receipt matching without rebuilding
+    /// the branch overlay. Check ownership in the same snapshot as the log.
+    pub fn receipt_events(
+        snapshot: &binding::Snapshot<'_>,
+        actor: PrincipalId,
+        id: u64,
+    ) -> binding::Result<Vec<BranchEvent>> {
+        if !snapshot
+            .me(actor)?
+            .and_then(|m| m.personal)
+            .is_some_and(|e| e.member.role.is_owner())
+        {
+            return Ok(Vec::new());
         }
-        Ok(branch)
+        let invalid = binding::Error::Format("Invalid branch journal");
+        let (_, entries) = Self::entries(snapshot.db().read_only(), id)
+            .map_err(|_| binding::Error::Format("Invalid branch journal"))?;
+        let mut events = Vec::new();
+        for entry in entries {
+            match entry {
+                Ok(Entry::Event { event, .. }) => events.push(*event),
+                Ok(Entry::Policy(_)) => {}
+                _ => return Err(invalid),
+            }
+        }
+        Ok(events)
     }
 
     fn current(&self, store: &Store) -> Result<()> {
