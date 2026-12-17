@@ -1,0 +1,428 @@
+//! Local experiment. Trusted installation supplies a closed graph and two pinned plans.
+//! Only the cursor crosses the request boundary. All query arguments stay in the host.
+use super::compose::Program;
+use super::*;
+use crate::auth::hex;
+use commonfabric_core_exec::{
+    Datum, Reference, Value,
+    eval::{EvalCounters, Evaluator},
+};
+use commonfabric_core_kernel::{Clearance, TimedLabel};
+use serde_json::{Value as J, json};
+use std::collections::BTreeSet;
+
+#[derive(Clone)]
+enum Slot {
+    Leaf(Datum),
+    List(Vec<Slot>),
+    Fields(BTreeMap<String, Slot>),
+}
+impl Slot {
+    fn at(&self, key: &J) -> Option<&Self> {
+        match self {
+            Self::List(a) => a.get(key.as_u64()? as usize),
+            Self::Fields(m) => m.get(key.as_str()?),
+            _ => None,
+        }
+    }
+    fn pack(&self, s: &J, mark: &TimedLabel) -> Option<Datum> {
+        let value = match self {
+            Self::Leaf(d) => return Some(d.clone()),
+            Self::List(a) => Value::Array(
+                a.iter()
+                    .map(|v| v.pack(&s["array"], mark))
+                    .collect::<Option<_>>()?,
+            ),
+            Self::Fields(m) => Value::Record(
+                keys(&s["fields"])?
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, k)| Some((i as u32, m.get(k)?.pack(&s["fields"][k], mark)?)))
+                    .collect::<Option<_>>()?,
+            ),
+        };
+        Some(Datum::new(value, mark.clone()))
+    }
+}
+fn keys(obj: &J) -> Option<Vec<&str>> {
+    let mut v: Vec<_> = obj.as_object()?.keys().map(String::as_str).collect();
+    v.sort_unstable();
+    Some(v)
+}
+struct Scope<'a> {
+    labels: &'a mut LabelDictionary,
+    display: &'a Clearance,
+    peer: &'a Peer,
+    mark: TimedLabel,
+}
+impl Scope<'_> {
+    fn see(&mut self, l: &TimedLabel) -> Option<()> {
+        let shape = self.labels.resolve(l).ok()?;
+        if !shape.exchange_units().is_empty()
+            || !self
+                .peer
+                .verified
+                .admits_label(&commonfabric_core_kernel::Label {
+                    confidentiality: shape.confidentiality().to_vec(),
+                    integrity: shape.integrity().to_vec(),
+                })
+            || !self.labels.can_access_id(self.display, l).ok()?
+        {
+            return None;
+        }
+        self.mark = self.labels.observe(&self.mark, l).ok()?;
+        Some(())
+    }
+    fn unpack(&mut self, v: &Datum, s: &J) -> Option<Slot> {
+        self.see(&v.label)?;
+        Some(match (&*v.value, s.as_str()) {
+            (_, Some("unknown")) => Slot::Leaf(Datum::new(Value::Undefined, self.mark.clone())),
+            (Value::Record(m), None) => {
+                let names = keys(&s["fields"])?;
+                if names.len() != m.len() {
+                    return None;
+                }
+                Slot::Fields(
+                    names
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, k)| {
+                            Some((
+                                k.to_owned(),
+                                self.unpack(m.get(&(i as u32))?, &s["fields"][k])?,
+                            ))
+                        })
+                        .collect::<Option<_>>()?,
+                )
+            }
+            (Value::Array(a), None) => Slot::List(
+                a.iter()
+                    .map(|x| self.unpack(x, &s["array"]))
+                    .collect::<Option<_>>()?,
+            ),
+            (Value::Number(_), Some("number"))
+            | (Value::Text(_), Some("string"))
+            | (Value::Reference(Reference::Row(_)), Some("RowRef"))
+            | (Value::Bool(_), Some("boolean")) => Slot::Leaf(v.clone()),
+            _ => return None,
+        })
+    }
+}
+// Values borrowed from the provider keep their original labels. All newly
+// constructed shapes also depend on earlier observations, including row order.
+type Vars = BTreeMap<String, Slot>;
+fn path<'a>(vars: &'a Vars, e: &J) -> Option<&'a Slot> {
+    match e[0].as_str()? {
+        "var" => vars.get(e[1].as_str()?),
+        "get" => path(vars, &e[1])?.at(&e[2]),
+        _ => None,
+    }
+}
+fn text(d: &Datum) -> Option<String> {
+    let Value::Text(t) = &*d.value else {
+        return None;
+    };
+    String::from_utf16(&t.to_utf16()).ok()
+}
+fn expr(vars: &Vars, e: &J, s: &J, mark: &TimedLabel) -> Option<Datum> {
+    let x = &e[1];
+    let y = &e[2];
+    let value = match e[0].as_str()? {
+        "lit" if x.is_number() => Value::Number(Number::new(x.as_f64()?)),
+        "lit" => Value::Text(Text::from(x.as_str()?)),
+        "object" => Value::Record(
+            keys(&s["fields"])?
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| Some((i as u32, expr(vars, &x[k], &s["fields"][k], mark)?)))
+                .collect::<Option<_>>()?,
+        ),
+        "add" => Value::Text(Text::from(
+            (text(&expr(vars, x, s, mark)?)? + &text(&expr(vars, y, s, mark)?)?).as_str(),
+        )),
+        "join" => {
+            let Slot::List(a) = path(vars, x)? else {
+                return None;
+            };
+            let words = a
+                .iter()
+                .map(|v| if let Slot::Leaf(d) = v { text(d) } else { None })
+                .collect::<Option<Vec<_>>>()?;
+            Value::Text(Text::from(
+                words.join(&text(&expr(vars, y, s, mark)?)?).as_str(),
+            ))
+        }
+        _ => return path(vars, e)?.pack(s, mark),
+    };
+    Some(Datum::new(value, mark.clone()))
+}
+// Capture only a public row identity. The native transport supplies user
+// input and signs a fresh ordinary provider call. Never copy read evidence.
+fn event(vars: &Vars, e: &J, b: &J, base: &str) -> Option<J> {
+    let x = &e[1];
+    Some(match e[0].as_str()? {
+        "lit" => x.clone(),
+        "var" if x == &b["arg"] => json!({"$input":b["input"]}),
+        "var" if x == "viewer" => json!({"$viewer":true}),
+        "object" => J::Object(
+            keys(x)?
+                .into_iter()
+                .enumerate()
+                .map(|(i, k)| Some((i.to_string(), event(vars, &x[k], b, base)?)))
+                .collect::<Option<_>>()?,
+        ),
+        "array" => J::Array(
+            x.as_array()?
+                .iter()
+                .map(|v| event(vars, v, b, base))
+                .collect::<Option<_>>()?,
+        ),
+        _ => {
+            let Slot::Leaf(d) = path(vars, e)? else {
+                return None;
+            };
+            let Value::Reference(Reference::Row(row)) = &*d.value else {
+                return None;
+            };
+            json!(format!("{base}/{}", row.id))
+        }
+    })
+}
+
+pub(super) fn arguments(
+    live: &Live,
+    peer: &Peer,
+    req: &client::BrowserSubscription,
+    installed: &InstancePlan,
+    p: &mut Projection,
+    deps: &mut BTreeSet<[u8; 32]>,
+) -> Option<Option<Vec<Datum>>> {
+    let Some(dir) = std::env::var_os("CF_NATIVE") else {
+        return Some(None);
+    };
+    let Some(output) = installed.plan.interface.outputs.get(&req.view) else {
+        return Some(None);
+    };
+    let name = String::from_utf16(&output.name.current.to_utf16()).ok()?;
+    if !matches!(name.as_str(), "[UIterminal]" | "[UIswift]") {
+        return Some(None);
+    }
+    let file = std::path::PathBuf::from(dir).join(hex(&p.policy.instance));
+    let cfg: J = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    let g = &cfg["graph"];
+    let source = cfg["source"].as_str()?;
+    let (base, key) = source.rsplit_once('/')?;
+    let id: Id = key.parse().ok()?;
+    let addr = *id.as_bytes();
+    let target = live.instance_plan(peer, addr, None)?;
+    if cfg["plan"] != hex(&installed.hash.0)
+        || cfg["providerPlan"] != hex(&target.hash.0)
+        || !peer.access(live)?.can_read()
+        || target.existence != Default::default()
+        || !target.plan.interface.requires.is_empty()
+    {
+        return None;
+    }
+    let mut edge = p.labels.public();
+    let mut found = false;
+    for ((handle, _, _), d) in &p.world.member_values {
+        if *handle != id {
+            return None;
+        }
+        found = true;
+        edge = p.labels.observe(&edge, &d.label).ok()?;
+    }
+    if !found || !p.labels.resolve(&edge).ok()?.exchange_units().is_empty() {
+        return None;
+    }
+    deps.insert(addr);
+    let cursor = match req.params.as_slice() {
+        [] => None,
+        [Literal::Number { value: n }] if f64::from_bits(n.bits()) == 0.0 => None,
+        [Literal::Number { value: n }] if f64::from_bits(n.bits()).is_finite() => Some(*n),
+        _ => return None,
+    };
+    let program = Program::load(live, &target)?;
+    let pd = program.declaration();
+    let mut nested = live.projection(peer, addr, &target, true)?;
+    deps.extend(nested.dependencies.iter().copied());
+    // Test fixture only. Tighten the transient provider snapshot before
+    // query evaluation. No durable label or policy is replaced.
+    if let Some(reader) = cfg["test_reader"].as_str() {
+        use commonfabric_core_kernel::{Atom, Label};
+        let restriction = nested
+            .labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(reader.into())]],
+                integrity: vec![],
+            })
+            .ok()?;
+        let keys = nested
+            .world
+            .rows
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        if keys.is_empty() {
+            return None;
+        }
+        for key in keys {
+            let row = nested.world.rows.get_mut(&key)?;
+            if cfg["test_shape"] == true {
+                row.existence = nested.labels.observe(&row.existence, &restriction).ok()?;
+            } else {
+                for field in row.fields.values_mut() {
+                    field.label = nested.labels.observe(&field.label, &restriction).ok()?;
+                }
+            }
+        }
+    }
+    let (caller, display) = nested
+        .policy
+        .session(&nested.session, 0, &nested.labels)
+        .ok()?;
+    let empty = Default::default();
+    let auth = Default::default();
+    let eval = Evaluator::new(
+        &pd.plan,
+        &nested.world,
+        &caller,
+        &live.application.identity,
+        &empty,
+        &auth,
+    );
+    let mark = nested.labels.public();
+    let mut scope = Scope {
+        labels: &mut nested.labels,
+        mark,
+        peer,
+        display: &display,
+    };
+    let mut vars = Vars::new();
+    let mut view = BTreeMap::new();
+    let mut counts = EvalCounters::default();
+    for pair in g["lets"].as_array()? {
+        let key = pair[0].as_str()?;
+        let e = &pair[1];
+        let x = &e[1];
+        let slot = match e[0].as_str()? {
+            "rows" | "query" | "scalar" => {
+                let v = pd.output(x.as_str()?).ok()?;
+                let columns = &pd.plan.interface.outputs[&v].fields;
+                let args = if e[0] == "query" {
+                    vec![expr(&vars, &e[3], &e[4], &scope.mark)?]
+                } else {
+                    vec![]
+                };
+                let result = eval
+                    .read_display(v, &display, &args, scope.labels, 16_777_216, &mut counts)
+                    .ok()?;
+                scope.see(&result.existence)?;
+                if e[0] == "rows" {
+                    let mut rows = vec![];
+                    for row in result.rows.iter().take(e[3].as_u64()?.min(50) as usize) {
+                        scope.see(&row.record.label)?;
+                        let mut fields = BTreeMap::new();
+                        for k in keys(&e[2]["fields"])? {
+                            let f = columns.values().find(|f| f.name.current == Text::from(k))?;
+                            fields.insert(
+                                k.to_owned(),
+                                scope.unpack(row.field(f.field).ok()?, &e[2]["fields"][k])?,
+                            );
+                        }
+                        rows.push(Slot::Fields(fields));
+                    }
+                    Slot::List(rows)
+                } else {
+                    let [row] = result.rows.as_slice() else {
+                        return None;
+                    };
+                    scope.see(&row.record.label)?;
+                    if columns.len() != 1 {
+                        return None;
+                    }
+                    scope.unpack(row.field(columns.values().next()?.field).ok()?, &e[2])?
+                }
+            }
+            "cursor" => Slot::Leaf(if let Some(n) = cursor {
+                Datum::new(Value::Number(n), scope.mark.clone())
+            } else {
+                expr(&vars, x, &J::Null, &scope.mark)?
+            }),
+            "get" => {
+                let Slot::Fields(m) = path(&vars, e)? else {
+                    return None;
+                };
+                Slot::Fields(m.clone())
+            }
+            "object" if key == "view" => {
+                for k in keys(&g["view"]["fields"])? {
+                    view.insert(
+                        k.to_owned(),
+                        expr(&vars, &x[k], &g["view"]["fields"][k], &scope.mark)?,
+                    );
+                }
+                continue;
+            }
+            _ => return None,
+        };
+        vars.insert(key.to_owned(), slot);
+    }
+    let public = scope
+        .labels
+        .resolve(&scope.mark)
+        .ok()?
+        .confidentiality()
+        .is_empty()
+        && p.labels.resolve(&edge).ok()?.confidentiality().is_empty();
+    if !g["view"].is_null() {
+        view.insert(
+            "bind_select".into(),
+            Datum::new(
+                Value::Text(Text::from(if public { "select" } else { "" })),
+                scope.mark.clone(),
+            ),
+        );
+    }
+    for (key, b) in g["actions"].as_object()? {
+        let descriptor = if public {
+            json!({"action":key,"verb":b["verb"],"args":event(&vars,&b["payload"],b,base)?})
+                .to_string()
+        } else {
+            String::new()
+        };
+        view.insert(
+            format!("bind_{key}"),
+            Datum::new(
+                Value::Text(Text::from(descriptor.as_str())),
+                scope.mark.clone(),
+            ),
+        );
+    }
+    let arg = Datum::new(
+        Value::Record(
+            view.into_values()
+                .enumerate()
+                .map(|(i, d)| (i as u32, d))
+                .collect(),
+        ),
+        scope.mark,
+    );
+    let data = commonfabric_core_exec::across::transfer_observing(
+        &arg,
+        &nested.labels,
+        &mut p.labels,
+        &edge,
+    )
+    .ok()?;
+    if cfg.get("test_reader").is_some()
+        && p.labels
+            .resolve(&data.label)
+            .ok()?
+            .confidentiality()
+            .is_empty()
+    {
+        return None;
+    }
+    Some(Some(vec![data]))
+}

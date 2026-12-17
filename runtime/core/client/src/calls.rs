@@ -213,7 +213,7 @@ impl Client {
             return Err(usage("Expected a reviewed space verb").into());
         }
         let (event, instances) = if reserved {
-            let arguments = values::reserved(&t.export, &args)?;
+            let arguments = values::reserved_at(&t.export, &args, Some(address))?;
             let evidence = if let Some(verb) = reviewed {
                 let surface = required_surface.unwrap_or(Surface::Terminal);
                 Some(

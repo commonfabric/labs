@@ -35,6 +35,12 @@ export type Principal = { readonly [principal]: true };
 /** The slot for a pattern's view in its result. */
 export declare const UI: unique symbol;
 
+/** The terminal view supplied by a presentation. */
+export const UIterminal: unique symbol = Symbol("UIterminal");
+
+/** The SwiftUI view supplied by a presentation. */
+export const UIswift: unique symbol = Symbol("UIswift");
+
 /** Plain text supplied to the host by the mounted pattern. */
 export const TITLE: unique symbol = Symbol("TITLE");
 

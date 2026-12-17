@@ -1,0 +1,116 @@
+"""Tighten an in-memory copy only. Test provider authorization and both rendered outputs."""
+
+from wire import *
+from render import decode, fill
+
+
+def response(addr, actor, arg=0, op="follow", scope=None, **other):
+    flags = ["--scope", json.dumps(scope)] if scope else []
+    p = sp.Popen(
+        [cf, "session", *flags], stdin=sp.PIPE, stdout=sp.PIPE, text=True, env=actor
+    )
+    try:
+        req = dict(id=1, op=op, address=addr, **other)
+        if op == "follow":
+            req.update(count=1, parameters=params(arg))
+        print(json.dumps(req), file=p.stdin, flush=True)
+        assert select.select([p.stdout], [], [], 12)[0]
+        return json.loads(p.stdout.readline())["reply"]
+    finally:
+        p.terminate()
+        p.wait(timeout=10)
+
+
+def check(r):
+    assert (
+        r["status"] in ("refused", "not-found")
+        and not r.get("edits")
+        and "draft" not in str(r)
+    ), str(r)[:70]
+
+
+def controls(n):
+    return [n["action"]] + [x for child in n["children"] for x in controls(child)]
+
+
+def restrict():
+    owner = call("identity")["did"]
+    catalog = json.loads((D / "catalog.json").read_text())
+    board = catalog["sources"]["topics"]
+    lamp = catalog["sources"]["studio"]
+    addrs = [
+        json.loads((D / f"topics-{t}.json").read_text())["follow"]
+        for t in ["terminal", "swiftUI"]
+    ]
+    file = D / "native" / addrs[0].split("cfrow1:")[1].split("/")[0]
+    original = file.read_text()
+    cfg = json.loads(original)
+    key = Path(env["HOME"]) / ("unrelated-" + secrets.token_hex(8))
+    other = call("keygen", str(key))["did"]
+    outside = dict(env, CF_KEY_FILE=str(key), CF_JOURNAL=str(key) + ".journal")
+    try:
+        for addr in addrs:
+            check(response(addr, outside))
+            check(response(addr, env, {"forged": 3}))
+        print("Unrelated signer and client-supplied view rejected on both targets")
+        check(
+            response(
+                lamp + "/setLevel",
+                outside,
+                op="call",
+                event=secrets.token_hex(32),
+                args={"0": 83},
+            )
+        )
+        print("Unrelated signer cannot write through the provider")
+        for addr in addrs:
+            r = response(addr, env, scope={"role": "reader"})
+            assert r["status"] == "first"
+            update = next(e for e in r["edits"] if e["op"] == "update")
+            tree = decode(next(iter(update["fields"].values())))
+            binding = json.loads(next(a for a in controls(tree) if a.startswith("{")))
+            payload = fill(binding["args"], {"text": "Must not appear"}, "Test")
+            for scope in [{"role": "reader"}, {"verbs": []}]:
+                denied = response(
+                    board + "/" + binding["verb"],
+                    env,
+                    op="call",
+                    event=secrets.token_hex(32),
+                    args=payload,
+                    scope=scope,
+                )
+                assert denied["status"] == "rejected", denied["status"]
+        print(
+            "Reader saw both views. Both captured verb calls rejected for reader and empty verb scopes."
+        )
+        for shape in [False, True]:
+            for who in [owner, other]:
+                file.write_text(
+                    json.dumps(dict(cfg, test_reader=who, test_shape=shape))
+                )
+                for addr in addrs:
+                    r = response(addr, env)
+                    if who == owner:
+                        assert r["status"] == "first" and "draft" in str(r)
+                        for e in r["edits"]:
+                            if e["op"] == "update":
+                                tree = decode(next(iter(e["fields"].values())))
+                                assert not any(controls(tree))
+                    else:
+                        check(r)
+            print(
+                "Restricted",
+                "row existence" if shape else "fields",
+                "on both targets. Authorized read-only. Other reader label refused.",
+            )
+        file.write_text(json.dumps(dict(cfg, providerPlan="0" * 64)))
+        for addr in addrs:
+            check(response(addr, env))
+        print("Provider plan mismatch rejected")
+    finally:
+        file.write_text(original)
+    assert int(one(read(lamp + "/level"))) == 20
+
+
+if __name__ == "__main__":
+    restrict()

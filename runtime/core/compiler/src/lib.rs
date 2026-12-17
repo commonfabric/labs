@@ -34,6 +34,8 @@ pub mod table {
         let mut table = super::vocabulary::language();
         for (name, kind, arities) in [
             ("TITLE", "const", &[0][..]),
+            ("UIterminal", "const", &[0][..]),
+            ("UIswift", "const", &[0][..]),
             ("open", "function", &[1][..]),
             ("Opened", "type", &[1][..]),
             ("RowRef", "type", &[0][..]),

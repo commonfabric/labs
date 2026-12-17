@@ -1,0 +1,300 @@
+use crossterm::event::{self, Event, KeyCode as K, KeyEventKind};
+use ratatui::{
+    backend::TestBackend,
+    prelude::*,
+    widgets::{Block, Padding, Paragraph, Wrap},
+};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    process::{Command, Stdio},
+};
+
+use std::{
+    io::{BufRead, BufReader},
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+struct Stream {
+    process: std::process::Child,
+    frames: mpsc::Receiver<Value>,
+}
+impl Stream {
+    fn open(app: &str) -> io::Result<Self> {
+        let mut process = Command::new("python3")
+            .args(["render.py", app, "terminal"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let output = process.stdout.take().unwrap();
+        let (tx, frames) = mpsc::sync_channel(4);
+        thread::spawn(move || {
+            for line in BufReader::new(output).lines().map_while(Result::ok) {
+                let Ok(frame) = serde_json::from_str(&line) else {
+                    break;
+                };
+                if tx.send(frame).is_err() {
+                    break;
+                }
+            }
+        });
+        Ok(Self { process, frames })
+    }
+    fn send(&mut self, n: &Value, text: &str) -> io::Result<()> {
+        writeln!(
+            self.process.stdin.as_mut().unwrap(),
+            "{}",
+            json!({"action":n["action"],"value":n["value"],"text":text})
+        )
+    }
+    fn next(&self) -> io::Result<Value> {
+        self.frames
+            .recv()
+            .map_err(|_| io::Error::other("Subscription closed"))
+    }
+}
+impl Drop for Stream {
+    fn drop(&mut self) {
+        self.process.stdin.take();
+        let _ = self.process.wait();
+    }
+}
+fn string<'a>(n: &'a Value, k: &str) -> &'a str {
+    n[k].as_str().unwrap_or("")
+}
+fn children(n: &Value) -> &[Value] {
+    n["children"].as_array().map(Vec::as_slice).unwrap_or(&[])
+}
+fn binding<'a>(n: &'a Value, key: &str) -> Option<&'a Value> {
+    if !string(n, "action").is_empty() && string(n, "key") == key {
+        return Some(n);
+    }
+    children(n).iter().find_map(|c| binding(c, key))
+}
+fn clean(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .collect()
+}
+fn line(n: &Value) -> Vec<Line<'static>> {
+    let style = string(n, "style");
+    let color = match style {
+        "gold" => Color::LightYellow,
+        "active" | "accent" => Color::LightCyan,
+        _ => Color::Reset,
+    };
+    let title = clean(string(n, "text"));
+    let marker = if style == "active" {
+        "› "
+    } else if string(n, "kind") == "tui-button" {
+        "  "
+    } else {
+        ""
+    };
+    title
+        .lines()
+        .enumerate()
+        .map(|(i, s)| {
+            if i == 0 {
+                Line::from(format!("{marker}{s}")).fg(color)
+            } else {
+                Line::from(s.to_owned()).dark_gray()
+            }
+        })
+        .collect()
+}
+type Draft = Option<(String, String)>;
+fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16) {
+    let items = children(n);
+    match string(n, "kind") {
+        "tui-stack" | "tui-split" => {
+            let dir = if n["kind"] == "tui-stack" {
+                Direction::Vertical
+            } else {
+                Direction::Horizontal
+            };
+            let rects = Layout::default()
+                .direction(dir)
+                .constraints(items.iter().map(|c| {
+                    let size = c["size"].as_u64().unwrap_or(0);
+                    if size == 0 {
+                        Constraint::Fill(1)
+                    } else {
+                        Constraint::Length(size.min(4096) as u16)
+                    }
+                }))
+                .split(area);
+            for (child, r) in items.iter().zip(rects.iter()) {
+                draw(f, *r, child, draft, scroll)
+            }
+        }
+        "tui-pane" => {
+            let mut rows = vec![];
+            for c in items {
+                rows.extend(line(c));
+                rows.push(Line::default());
+            }
+            let block = Block::bordered()
+                .title(format!(" {} ", clean(string(n, "text"))))
+                .padding(Padding::horizontal(1));
+            f.render_widget(
+                Paragraph::new(rows)
+                    .block(block)
+                    .wrap(Wrap { trim: true })
+                    .scroll((scroll, 0)),
+                area,
+            );
+        }
+        "tui-input" if draft.as_ref().is_some_and(|(k, _)| k == string(n, "key")) => {
+            let s = &draft.as_ref().unwrap().1;
+            f.render_widget(
+                Paragraph::new(format!("> {}▏", clean(s)))
+                    .yellow()
+                    .wrap(Wrap { trim: false }),
+                area,
+            )
+        }
+        "tui-text" | "tui-button" | "tui-input" => {
+            f.render_widget(Paragraph::new(line(n)).wrap(Wrap { trim: false }), area)
+        }
+        _ => f.render_widget(Paragraph::new("Unsupported control").red(), area),
+    }
+}
+fn main() -> io::Result<()> {
+    let a: Vec<_> = std::env::args().collect();
+    let app = a.get(1).expect("Pass a registered source");
+    let mut stream = Stream::open(app)?;
+    let mut screen = stream.next()?;
+    if a.len() > 2 {
+        if a[2] == "--press" {
+            let node =
+                binding(&screen["root"], &a[3]).ok_or(io::Error::other("Missing binding"))?;
+            stream.send(node, a.get(4).map(String::as_str).unwrap_or(""))?;
+            screen = stream.next()?;
+        }
+        let watch = a[2] == "--watch";
+        let (tx, rx) = mpsc::channel();
+        if watch {
+            thread::spawn(move || {
+                for line in io::stdin().lock().lines().map_while(Result::ok) {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        loop {
+            let mut term = Terminal::new(TestBackend::new(86, 22)).unwrap();
+            term.draw(|f| draw(f, f.area(), &screen["root"], &None, 0))
+                .unwrap();
+            let image = term
+                .backend()
+                .buffer()
+                .content
+                .chunks(86)
+                .map(|row| {
+                    row.iter()
+                        .map(|c| c.symbol())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !watch {
+                println!("{image}");
+                return Ok(());
+            }
+            println!("{}", json!(image));
+            io::stdout().flush()?;
+            loop {
+                if let Ok(line) = rx.try_recv() {
+                    if line == "quit" {
+                        return Ok(());
+                    }
+                    let (key, text) = line.split_once(' ').unwrap_or((&line, ""));
+                    let node =
+                        binding(&screen["root"], key).ok_or(io::Error::other("Missing key"))?;
+                    stream.send(node, text)?;
+                }
+                match stream.frames.recv_timeout(Duration::from_millis(20)) {
+                    Ok(next) => {
+                        screen = next;
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(io::Error::other("Subscription closed"));
+                    }
+                    _ => (),
+                }
+            }
+        }
+    }
+    ratatui::run(|t| {
+        let mut draft: Draft = None;
+        let mut scroll = 0;
+        loop {
+            match stream.frames.try_recv() {
+                Ok(next) => {
+                    if draft.as_ref().is_some_and(|(key, _)| {
+                        let previous = binding(&screen["root"], key);
+                        let current = binding(&next["root"], key);
+                        previous.map(|n| (&n["value"], &n["action"]))
+                            != current.map(|n| (&n["value"], &n["action"]))
+                    }) {
+                        draft = None;
+                    }
+                    screen = next;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    return Err(io::Error::other("Subscription closed"));
+                }
+                _ => (),
+            }
+            let root = &screen["root"];
+            t.draw(|f| draw(f, f.area(), root, &draft, scroll))?;
+            if !event::poll(Duration::from_millis(50))? {
+                continue;
+            }
+            let Event::Key(k) = event::read()? else {
+                continue;
+            };
+            if k.kind == KeyEventKind::Release {
+                continue;
+            }
+            if let Some((key, text)) = &mut draft {
+                match k.code {
+                    K::Esc => draft = None,
+                    K::Char(c) if text.chars().count() < 500 => text.push(c),
+                    K::Backspace => {
+                        text.pop();
+                    }
+                    K::Enter if !text.trim().is_empty() => {
+                        stream.send(binding(root, key).unwrap(), text)?;
+                        draft = None;
+                        scroll = 0;
+                    }
+                    _ => (),
+                }
+                continue;
+            }
+            match k.code {
+                K::Char('q') => return Ok(()),
+                K::PageDown => scroll = scroll.saturating_add(5),
+                K::PageUp => scroll = scroll.saturating_sub(5),
+                K::Char(ch) => {
+                    if let Some(n) = binding(root, &ch.to_string()) {
+                        if n["kind"] == "tui-input" {
+                            draft = Some((ch.to_string(), String::new()));
+                        } else {
+                            stream.send(n, "")?;
+                            scroll = 0;
+                        }
+                    }
+                }
+                _ => (),
+            }
+        }
+    })
+}

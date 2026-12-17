@@ -173,6 +173,10 @@ pub(super) fn declarations<'a>(
             };
             let name = if p.computed && graph.author(&body_file, p.key.span(), "UI") {
                 "[UI]".into()
+            } else if p.computed && graph.author(&body_file, p.key.span(), "UIterminal") {
+                "[UIterminal]".into()
+            } else if p.computed && graph.author(&body_file, p.key.span(), "UIswift") {
+                "[UIswift]".into()
             } else if p.computed && graph.author(&body_file, p.key.span(), "TITLE") {
                 "[TITLE]".into()
             } else if !p.computed

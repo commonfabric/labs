@@ -1590,6 +1590,21 @@ pub(super) fn view_image(
         .iter()
         .map(|p| constant_datum(p, &labels.public()))
         .collect::<Vec<_>>();
+    with_arguments(
+        plan, request, eval, display, labels, directory, &params, None,
+    )
+}
+
+pub(super) fn with_arguments(
+    plan: &ExecutablePlan,
+    request: &BrowserSubscription,
+    eval: &Evaluator,
+    display: &commonfabric_core_kernel::Clearance,
+    labels: &mut LabelDictionary,
+    directory: bool,
+    params: &[commonfabric_core_exec::Datum],
+    floor: Option<&commonfabric_core_kernel::TimedLabel>,
+) -> Result<views::Image, ReadFailure> {
     let mut counters = commonfabric_core_exec::eval::EvalCounters::default();
     let mut image = views::Image::new();
     let walked = views::walk(plan, request, |id, nested| {
@@ -1609,11 +1624,23 @@ pub(super) fn view_image(
                 .iter()
                 .any(|p| p.source == ParameterSource::Caller)
         {
-            params.as_slice()
+            params
         } else {
             &[]
         };
         let mut output = eval.read_display(id, display, args, labels, 16_777_216, &mut counters)?;
+        // Even an empty output or a constant heading can depend on the
+        // native composition resolving. Protect the whole occurrence.
+        if let Some(mark) = floor {
+            output.existence = labels
+                .observe(&output.existence, mark)
+                .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
+            for row in &mut output.rows {
+                row.record.label = labels
+                    .observe(&row.record.label, mark)
+                    .map_err(|_| commonfabric_core_exec::Refusal::Refused)?;
+            }
+        }
         let slot = if let Some(w) = nested {
             output =
                 eval.template_window(query, w, args, &output, labels, 16_777_216, &mut counters)?;

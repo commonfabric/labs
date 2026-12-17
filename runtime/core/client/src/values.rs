@@ -427,12 +427,23 @@ pub async fn event(
     ))
 }
 
-fn binding(v: &Json) -> Result<Value> {
+fn binding(v: &Json, base: Option<&Address>) -> Result<Value> {
     Ok(match v {
         Json::Null => Value::Unit,
         Json::Bool(b) => Value::Bool(*b),
         Json::Number(n) => Value::number(n.as_f64().ok_or("Invalid number")?),
         Json::String(s) => Value::text(&s.as_str().into()),
+        Json::Object(map) if map.len() == 1 && v["instance"].is_string() => {
+            let base = base.ok_or("Missing binding address")?;
+            let target = instance_address(base, text(&v["instance"])?)?;
+            let Some(Entity::Row(id)) = target.entity() else {
+                return Err("Expected instance row".into());
+            };
+            if base.space() != target.space() {
+                return Err("Expected same-space instance".into());
+            }
+            Value::Ref(*id)
+        }
         Json::Object(map) if map.len() == 1 && v["int"].is_i64() => {
             Value::Int(v["int"].as_i64().unwrap())
         }
@@ -446,7 +457,12 @@ fn binding(v: &Json) -> Result<Value> {
     })
 }
 
+#[cfg(test)]
 pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
+    reserved_at(export, args, None)
+}
+
+pub fn reserved_at(export: &Export, args: &Json, base: Option<&Address>) -> Result<Vec<u8>> {
     let Some(Type::Record(fs)) = &export.event else {
         return Err("Missing space verb type".into());
     };
@@ -468,7 +484,7 @@ pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
                 "bytes" => {
                     Value::Bytes(hex::decode(text(v)?).map_err(|_| usage("Expected hex bytes"))?)
                 }
-                "value" => binding(v)?,
+                "value" => binding(v, base)?,
                 "record" => {
                     let mut bindings = BTreeMap::new();
                     for (key, value) in v
@@ -476,7 +492,7 @@ pub fn reserved(export: &Export, args: &Json) -> Result<Vec<u8>> {
                         .ok_or_else(|| usage("Expected binding object"))?
                     {
                         let id = key.parse().map_err(|_| usage("Expected input ID"))?;
-                        if bindings.insert(id, binding(value)?).is_some() {
+                        if bindings.insert(id, binding(value, base)?).is_some() {
                             return Err(usage(&format!("Repeated input {key}")).into());
                         }
                     }
