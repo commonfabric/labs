@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     HostResult,
-    exec_core::{ExecSpaceCore, Worlds, install},
+    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
     http::PlanAssets,
     protocol::{ClientMessage, ServerMessage, with_generation},
     queue::{EventBatch, Limits, Paused, Queue, Running, SpaceConfig},
@@ -111,6 +111,7 @@ struct Interrupted {
     batch: Arc<EventBatch>,
     limits: Limits,
     retry: Option<usize>,
+    subscriptions: Option<Arc<RetrySubscriptions>>,
 }
 
 pub(super) struct EnginePanic(Option<Interrupted>);
@@ -634,7 +635,17 @@ impl Engine {
         generation: u64,
     ) -> HostResult<(Self, commonfabric_core_store::binding::Store)> {
         self.worlds.clone().run_tracked(move |worlds, interrupted| {
-            let store = self.drain(store, worlds, generation, interrupted)?;
+            // Move only the affected demands on unwind. The engine still owns
+            // the clients and cancels their connections when it drops.
+            let store = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.drain(store, worlds, generation, interrupted)
+            }))
+            .unwrap_or_else(|panic| {
+                if let Some(batch) = interrupted {
+                    batch.subscriptions = Some(self.core.take_subscriptions(&batch.batch.events));
+                }
+                std::panic::resume_unwind(panic)
+            })?;
             Ok((self, store))
         })
     }
@@ -656,6 +667,7 @@ impl Engine {
                         batch,
                         limits: queue.limits.clone(),
                         retry: None,
+                        subscriptions: None,
                     });
                 }
                 let source = self
@@ -800,6 +812,11 @@ impl Interrupted {
             self.limits.clone(),
             generation,
         )?;
+        engine.core.retry_subscriptions(
+            self.subscriptions
+                .clone()
+                .ok_or("Missing interrupted subscriptions")?,
+        );
         engine
             .worlds
             .clone()
@@ -820,6 +837,7 @@ impl Interrupted {
                         batch: self.batch.clone(),
                         limits: self.limits.clone(),
                         retry: Some(index),
+                        subscriptions: self.subscriptions.clone(),
                     });
                     let source = engine
                         .members
@@ -1165,6 +1183,7 @@ mod recovery {
     };
     use commonfabric_core_abi::{
         Core,
+        collaborative::{EDIT, Editor, Submission},
         session::{ClientKind, Open},
         space::{CreateResult, Genesis},
     };
@@ -1178,21 +1197,80 @@ mod recovery {
 
     #[test]
     fn interrupted_batch_retries_each_event_and_records_the_repeat_panic() -> HostResult<()> {
-        exercise(true)
+        exercise(Case::Batch)
+    }
+
+    #[test]
+    fn interrupted_batch_commits_editor_changes_around_a_repeat_panic() -> HostResult<()> {
+        exercise(Case::Edits)
     }
 
     #[test]
     fn panic_restarts_both_readers_and_a_reconnected_reader_gets_updates() -> HostResult<()> {
-        exercise(false)
+        exercise(Case::Publication)
     }
 
-    fn exercise(batch: bool) -> HostResult<()> {
+    enum Case {
+        Batch,
+        Edits,
+        Publication,
+    }
+
+    fn note() -> ExecutablePlan {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let source = r#"
+            import {type Text, type Default, type PatternState, handler, pattern, UI} from "@commonfabric/pattern-language";
+            interface Note { body: Default<Text,"abc"> }
+            const stamp = handler<void, Note>((_, s) => {
+                s.body.applyChanges([{from:0, to:0, insert:"!"}]);
+            });
+            export default pattern((s: PatternState<Note>) => ({
+                body:s.body, stamp:stamp(s), [UI]:<cf-code-editor $value={s.body}/>
+            }));
+        "#;
+        let response = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(executable),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        commonfabric_core_ir::plan::decode_executable(&executable.plan_bytes).unwrap()
+    }
+
+    fn exercise(case: Case) -> HostResult<()> {
+        let batch = !matches!(case, Case::Publication);
         let dir = tempfile::tempdir()?;
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
         let principal = PrincipalId(id);
-        let mut plan = fixture();
-        scan_template(&mut plan, REL, ROW);
+        let plan = if matches!(case, Case::Edits) {
+            note()
+        } else {
+            let mut plan = fixture();
+            scan_template(&mut plan, REL, ROW);
+            plan
+        };
+        let editor = plan
+            .interface
+            .text_editors
+            .iter()
+            .next()
+            .map(|(&view, holes)| Editor {
+                sub_id: 1,
+                view: view.0,
+                hole: holes.keys().next().unwrap().0,
+            });
         let hash = executable_hash(&plan).unwrap();
         let lineage = plan.header.lineage;
         let attempts = Arc::new(Mutex::new(Vec::new()));
@@ -1240,6 +1318,17 @@ mod recovery {
             w.install_root_candidate(root)?;
             w.set_root(Some(root.id))
         })?;
+        if editor.is_some() {
+            use crate::queue::SpaceCore;
+            let assets = PlanAssets::from_store(&store, hash)?;
+            let mut seed = crate::exec_core::Bootstrap::default();
+            let (&relation, def) = plan.relations.iter().next().unwrap();
+            let field = def.fields.keys().next().unwrap();
+            for input in plan.inputs.keys() {
+                seed.inputs.push([input.0, relation.0, field.0]);
+            }
+            ExecSpaceCore::new(assets, vec![principal], seed).open(&mut store)?;
+        }
         store.park()?;
         let shared = &directory.shared;
         let dispatch = |peer: &Arc<Peer>, message| {
@@ -1302,7 +1391,7 @@ mod recovery {
                 request_id: 1,
                 space: id.to_vec(),
                 instance: root.id.as_bytes().to_vec(),
-                view: VIEW.0,
+                view: editor.map_or(VIEW.0, |e| e.view),
                 parameters: vec![],
                 window: ViewWindow {
                     cursor: vec![],
@@ -1313,33 +1402,61 @@ mod recovery {
                 include_changes: false,
             })
         };
-        let event = |n| {
-            ClientMessage::decode(
+        let event = |n: u8| {
+            let mut message = ClientMessage::decode(
                 &Core::encode_event(&Event {
                     subscription: 1,
                     id: vec![n; 32],
                     space: id.to_vec(),
                     instance: root.id.as_bytes().to_vec(),
                     plan: hash,
-                    handler: HANDLER,
+                    handler: if editor.is_some() {
+                        *plan.handlers.keys().next().unwrap()
+                    } else {
+                        HANDLER
+                    },
                     target: None,
                     causes: Default::default(),
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
-                    arguments: [(
-                        KEY.0,
-                        Datum::new(
-                            Value::Int(7),
-                            commonfabric_core_kernel::LabelDictionary::new().public(),
-                        ),
-                    )]
-                    .into(),
+                    arguments: if editor.is_some() {
+                        Default::default()
+                    } else {
+                        [(
+                            KEY.0,
+                            Datum::new(
+                                Value::Int(7),
+                                commonfabric_core_kernel::LabelDictionary::new().public(),
+                            ),
+                        )]
+                        .into()
+                    },
                     dependencies: vec![],
                 })
                 .unwrap(),
             )
-            .unwrap()
+            .unwrap();
+            if let Some(editor) = editor
+                && n != 2
+            {
+                let ClientMessage::Event(event) = &mut message else {
+                    unreachable!()
+                };
+                event.handler = EDIT;
+                event.arguments = Submission {
+                    editor,
+                    base: 0,
+                    changes: vec![commonfabric_core_ir::collaborative::Change {
+                        from: 1,
+                        to: 1,
+                        insert: vec![u16::from(b'A' + n)],
+                    }],
+                }
+                .encode()
+                .unwrap();
+            }
+            message
         };
         let (_a, writer, mut first) = connect();
         let (_b, reader, mut second) = connect();
@@ -1358,7 +1475,7 @@ mod recovery {
         space_view.instance = turn.slot.live.as_ref().unwrap().instance.to_vec();
         space_view.view = 1;
         drop(turn);
-        dispatch(&space_reader, ClientMessage::Subscribe(space_view))?;
+        dispatch(&space_reader, ClientMessage::Subscribe(space_view.clone()))?;
         assert!(matches!(
             ServerMessage::decode(&space_output.try_recv()?.0)?,
             ServerMessage::First(_)
@@ -1381,6 +1498,9 @@ mod recovery {
         drop(turn);
         let error = dispatch(&writer, event(3)).unwrap_err();
         assert!(error.is::<EnginePanic>(), "{error}");
+        assert!(space_reader.closed.is_cancelled());
+        assert!(reader.closed.is_cancelled());
+        assert!(writer.closed.is_cancelled());
         let mut turn = shared.available(id).unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
@@ -1403,7 +1523,7 @@ mod recovery {
                     panic!("missing receipt")
                 };
                 assert_eq!(receipt.event, Some(vec![n as u8; 32]));
-                assert_eq!(*applied, n != 2);
+                assert_eq!(*applied, n != 2, "event {n}: {:?}", receipt.disposition);
                 if n == 2 {
                     assert_eq!(receipt.disposition, Disposition::Fault);
                 } else {
@@ -1428,10 +1548,13 @@ mod recovery {
         } else {
             drop(db);
             drop(turn);
-            assert!(space_reader.closed.is_cancelled());
-            assert!(reader.closed.is_cancelled());
-            assert!(writer.closed.is_cancelled());
             assert_eq!(head.batch, prior.batch + 1);
+            let (_space, reconnected, mut updates) = connect();
+            dispatch(&reconnected, ClientMessage::Subscribe(space_view))?;
+            assert!(matches!(
+                ServerMessage::decode(&updates.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
             let (_c, reader, mut output) = connect();
             let (_d, writer, _out) = connect();
             dispatch(&reader, subscribe())?;

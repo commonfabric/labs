@@ -126,6 +126,10 @@ where
         .collect()
 }
 
+// Recovery reads the interrupted subscriptions without publishing to their recipients.
+#[derive(Default)]
+pub(crate) struct RetrySubscriptions(BTreeMap<SessionId, (ActingSession, BTreeMap<u32, Demand>)>);
+
 struct Peer {
     session: BrowserSession,
     actor: ActingSession,
@@ -144,6 +148,7 @@ pub struct BrowserBindings {
     routes: dispatch::Routes,
     indexes: BTreeMap<RelationKey, Vec<Index>>,
     peers: BTreeMap<SessionId, Peer>,
+    retry: Option<Arc<RetrySubscriptions>>,
     revisions: BTreeMap<RelationKey, u64>,
     sites: text::Sites,
     session_edits:
@@ -375,6 +380,7 @@ impl BrowserBindings {
             routes: Default::default(),
             indexes: BTreeMap::new(),
             peers: BTreeMap::new(),
+            retry: None,
             revisions: BTreeMap::new(),
             sites: Default::default(),
             session_edits: Default::default(),
@@ -674,6 +680,15 @@ pub(crate) fn is_refresh(message: &EventMessage) -> bool {
 }
 
 impl BrowserBindings {
+    fn event_demands(&self, actor: ActingSession) -> Option<&BTreeMap<u32, Demand>> {
+        if let Some(retry) = &self.retry {
+            let (owner, demands) = retry.0.get(&actor.id)?;
+            return (*owner == actor).then_some(demands);
+        }
+        let peer = self.peers.get(&actor.id)?;
+        (peer.actor == actor).then_some(&peer.demand)
+    }
+
     fn report_event(
         &self,
         hash: PlanHash,
@@ -742,13 +757,13 @@ impl BrowserBindings {
         }
         if refresh {
             let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
-            let Some(peer) = self.peers.get(&actor.id) else {
+            let Some(demands) = self.event_demands(actor) else {
                 return decline(ReasonClass::NotFound);
             };
             let fields = views::session_fields(
                 plan,
                 &policy,
-                peer.demand
+                demands
                     .values()
                     .filter(|d| d.subscription.instance == request.target.instance)
                     .flat_map(|d| {
@@ -1036,11 +1051,11 @@ impl BrowserBindings {
         }
         // Stage only the session portion of a mixed handler. A declined
         // transaction must leave every subscription on its prior controls.
-        if let Some(peer) = self.peers.get(&actor.id) {
+        if let Some(demands) = self.event_demands(actor) {
             let inputs = views::session_fields(
                 plan,
                 &policy,
-                peer.demand
+                demands
                     .values()
                     .filter(|d| {
                         d.subscription.instance == request.target.instance && !d.remote.is_empty()
@@ -2520,6 +2535,23 @@ impl ExecSpaceCore {
     /// Provides the deployment key for standalone deliveries without a directory.
     pub fn bind_deployment(&mut self, host: &commonfabric_core_identity::SigningKey) {
         self.bindings.roots.standalone_redaction = Some(*host.redaction_key());
+    }
+
+    pub(crate) fn take_subscriptions(
+        &mut self,
+        events: &[AdmittedRequest],
+    ) -> Arc<RetrySubscriptions> {
+        let mut retry = RetrySubscriptions::default();
+        for event in events {
+            if let Some(peer) = self.bindings.peers.remove(&event.session.id) {
+                retry.0.insert(peer.actor.id, (peer.actor, peer.demand));
+            }
+        }
+        Arc::new(retry)
+    }
+
+    pub(crate) fn retry_subscriptions(&mut self, subscriptions: Arc<RetrySubscriptions>) {
+        self.bindings.retry = Some(subscriptions);
     }
 
     pub(crate) fn authorities(

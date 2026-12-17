@@ -124,12 +124,16 @@ pub fn owners(
 // contains the slots below it. Regions inherit their row, while lists
 // switch to the rows of their own delivered window.
 fn hidden_region(
-    plan: &ExecutablePlan,
+    eval: &Evaluator,
     template: TemplateId,
     row: &crate::eval::OutputRow,
     target: &views::Mount,
-    image: &views::Image,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
 ) -> Result<bool, Refusal> {
+    let plan = eval.plan();
+    let (_, parameters) = eval.delivered.ok_or(Refusal::Missing)?;
+    let mut outside_window = false;
     let mut pending = vec![(template, row.id == target.row)];
     let mut seen = PlanKeys::new();
     while let Some((id, owns_row)) = pending.pop() {
@@ -160,20 +164,46 @@ fn hidden_region(
                 TemplateNode::List {
                     view, window, item, ..
                 } if id != template => {
-                    let slot = (*view, views::window_id(plan, window)?);
-                    if let Some(output) = image.get(&slot).or_else(|| image.get(&(*view, 0)))
-                        && !output.rows.is_empty()
+                    let query = plan.views[view].query;
+                    let args = if plan.queries[&query]
+                        .parameters
+                        .iter()
+                        .any(|p| p.source == ParameterSource::Caller)
                     {
-                        let owns_row = output.rows.iter().any(|r| r.id == target.row);
-                        if *item == target.template && owns_row {
+                        parameters
+                    } else {
+                        &[]
+                    };
+                    let slot = views::window_id(plan, window)?;
+                    let base = eval.delivered_slot(query, 0, args);
+                    let bounded;
+                    let output = if let Some(output) = eval.delivered_slot(query, slot, args) {
+                        output
+                    } else if let Some(base) = base {
+                        bounded = eval
+                            .template_window(query, window, args, base, labels, BUDGET, counters)?;
+                        &bounded
+                    } else {
+                        continue;
+                    };
+                    let owns_row = output.rows.iter().any(|r| r.id == target.row);
+                    if *item == target.template {
+                        if owns_row {
                             return Ok(true);
                         }
+                        outside_window |=
+                            base.is_some_and(|b| b.rows.iter().any(|r| r.id == target.row));
+                    }
+                    if !output.rows.is_empty() {
                         pending.push((*item, owns_row));
                     }
                 }
                 _ => {}
             }
         }
+    }
+    if outside_window {
+        return Err(Refusal::Refused);
     }
     Ok(false)
 }
@@ -256,11 +286,10 @@ impl Windows {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
-        views: &views::Image,
+        evaluator: &Evaluator,
         roots: &mut RenderBatch,
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
-        identity: &SpaceIdentity,
         ids: &mut PlanTable<u32, u32>,
     ) -> Result<Vec<Command>, Refusal> {
         let mut output = vec![];
@@ -283,22 +312,62 @@ impl Windows {
         let mut owner_images = PlanTable::new();
         let mut rendered: Vec<Option<usize>> = vec![None; mounts.len()];
         'mount: for (index, m) in mounts.iter().enumerate() {
+            let host_plan = if m.parent == 0 {
+                root.plan
+            } else {
+                mounts[..index]
+                    .get(m.parent as usize - 1)
+                    .ok_or(Refusal::Missing)?
+                    .plan
+            };
+            let host = plans.get(&host_plan).ok_or(Refusal::Missing)?.verified();
+            let definition = host.templates.get(&m.template).ok_or(Refusal::Missing)?;
+            let slots = sites(&definition.root);
+            let site = slots.get(m.slot as usize).ok_or(Refusal::Missing)?;
+            // Check the declared site even when its owner or an ancestor is hidden.
+            let (interface, reference) = match site {
+                TemplateNode::Application { sub_plan, .. } => match host.sub_plans[sub_plan].target
+                {
+                    SubPlanTarget::Reference { interface } => {
+                        let Some(Binding::Column { field }) =
+                            host.interface.ref_sites.get(sub_plan)
+                        else {
+                            return Err(Refusal::Refused);
+                        };
+                        (Some(interface), Some(*field))
+                    }
+                    SubPlanTarget::Plan { hash } if hash == m.plan => (None, None),
+                    _ => return Err(Refusal::Refused),
+                },
+                TemplateNode::MemberView { interface, .. } => (Some(*interface), None),
+                _ => return Err(Refusal::InvalidInput),
+            };
+            let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
+            if interface.is_some_and(|id| !host.accepts_slot(id, &child)) {
+                return Err(Refusal::Refused);
+            }
+            let scalar = if let TemplateNode::Application { sub_plan, .. } = site
+                && host.interface.ref_outputs.contains_key(sub_plan)
+            {
+                let (view, field) = host
+                    .slot_output(*sub_plan, &child)
+                    .ok_or(Refusal::Missing)?;
+                if view != m.view {
+                    return Err(Refusal::InvalidInput);
+                }
+                Some(field)
+            } else {
+                None
+            };
             let owner_entry = if m.parent == 0 {
                 None
             } else {
-                let Some(parent_index) = *rendered[..index]
-                    .get(m.parent as usize - 1)
-                    .ok_or(Refusal::Missing)?
-                else {
+                let Some(parent_index) = rendered[m.parent as usize - 1] else {
                     continue;
                 };
                 Some(&self.entries[parent_index])
             };
             let parent = owner_entry.map_or(0, |entry| entry.id);
-            let host = plans[&owner_entry.map_or(root.plan, |entry| entry.plan)].verified();
-            let definition = host.templates.get(&m.template).ok_or(Refusal::Missing)?;
-            let slots = sites(&definition.root);
-            let site = slots.get(m.slot as usize).ok_or(Refusal::Missing)?;
             let (tree, owner_id) = if parent == 0 {
                 (subscriptions, id)
             } else {
@@ -316,9 +385,21 @@ impl Windows {
                 .clone()
                 .find(|(_, node, row)| node.template == m.template && row.id == m.row)
             else {
-                let delivered = owner_images.get(&m.parent).unwrap_or(views);
+                let world = World::default();
+                let nested;
+                let eval = if parent == 0 {
+                    evaluator
+                } else {
+                    nested = Evaluator {
+                        plan: &host,
+                        world: &world,
+                        delivered: Some((&owner_images[&m.parent], &[])),
+                        ..*evaluator
+                    };
+                    &nested
+                };
                 for (_, node, row) in owners {
-                    if hidden_region(&host, node.template, row, m, delivered)? {
+                    if hidden_region(eval, node.template, row, m, labels, counters)? {
                         continue 'mount;
                     }
                 }
@@ -333,33 +414,10 @@ impl Windows {
                 *slots::explicit(&mut parent_slot.instance) |= slots::CHILD;
             }
             let mut verbs = PlanTable::new();
-            let mut scalar = None;
             let key = match site {
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
-                    let target = SubPlanTarget::Plan { hash: m.plan };
-                    if site.target != target {
-                        let SubPlanTarget::Reference { interface } = site.target else {
-                            return Err(Refusal::Refused);
-                        };
-                        let provider = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
-                        if host.interface.ref_outputs.contains_key(sub_plan) {
-                            let (view, field) = host
-                                .slot_output(*sub_plan, &provider)
-                                .ok_or(Refusal::Missing)?;
-                            if view != m.view {
-                                return Err(Refusal::InvalidInput);
-                            }
-                            scalar = Some(field);
-                        }
-                        let Some(Binding::Column { field }) =
-                            host.interface.ref_sites.get(sub_plan)
-                        else {
-                            return Err(Refusal::Refused);
-                        };
-                        if !host.accepts_slot(interface, &provider) {
-                            return Err(Refusal::Refused);
-                        }
+                    if let Some(field) = reference {
                         let Some(reference) = fields.get(&field.0) else {
                             continue;
                         };
@@ -404,7 +462,7 @@ impl Windows {
                         instance: root.instance.clone(),
                         site: site.site,
                         owner: matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(m.row),
-                        target,
+                        target: SubPlanTarget::Plan { hash: m.plan },
                     }
                 }
                 TemplateNode::MemberView {
@@ -424,7 +482,6 @@ impl Windows {
                 }
                 _ => return Err(Refusal::InvalidInput),
             };
-            let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
             let delivered = views::restore(&child, &image, labels)?;
@@ -435,7 +492,7 @@ impl Windows {
                 &child,
                 &world,
                 &root.session,
-                identity,
+                evaluator.identity,
                 &bindings,
                 &authority,
             );
@@ -500,7 +557,7 @@ impl Windows {
                 });
             }
             // Several hidden slots can share the same list window.
-            owner_images.insert(index as u32 + 1, image);
+            owner_images.insert(index as u32 + 1, delivered);
             rendered[index] = Some(self.entries.len());
             self.entries.push(Entry {
                 id: local,

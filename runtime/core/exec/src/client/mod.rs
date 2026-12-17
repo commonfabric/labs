@@ -1746,12 +1746,11 @@ impl BrowserCore {
                         &sub,
                         &self.plans,
                         mounts,
-                        views,
+                        &evaluator,
                         &mut roots,
                         &mut batch.children,
                         &mut labels,
                         &mut counters,
-                        &identity,
                     )
                 } else {
                     slots::Library::new(self, &mut labels, &policy, &sub, &evaluator, views)

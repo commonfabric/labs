@@ -1175,6 +1175,10 @@ fn nested_delivery(selection: Selection) -> First {
                 default: None,
             };
             if matches!(selection, Selection::RegionList) {
+                host.constants[0] = Constant::Value {
+                    ty: INT,
+                    value: Literal::Int { value: 1 },
+                };
                 let mut list = host.templates[&TemplateId(0)].root.clone();
                 let TemplateNode::List { item, .. } = &mut list else {
                     unreachable!()
@@ -1402,6 +1406,34 @@ fn removing_a_provider_also_disposes_its_scalar_slots() {
 }
 
 #[test]
+fn expired_list_owner_still_requires_the_application_plan() {
+    let mut first = nested_delivery(Selection::RegionList);
+    let mounts = first.policy.mounts.as_mut().unwrap();
+    mounts[1].plan = mounts[0].plan;
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Refused));
+}
+
+#[test]
+fn expired_list_owner_must_be_inside_the_list_window() {
+    let mut first = nested_delivery(Selection::RegionList);
+    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    // The second subscription row falls outside the one-item list.
+    let extra = changes.remove(&(VIEW, 1)).unwrap();
+    let rows = changes.get_mut(&(VIEW, 0)).unwrap();
+    for mut edit in extra {
+        if let views::Edit::Place { at, .. } = &mut edit {
+            *at = 1;
+        }
+        rows.push(edit);
+    }
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Refused));
+}
+
+#[test]
 fn malformed_nested_mounts_are_refused() {
     for (selection, expected) in [
         (Selection::Region, Refusal::Missing),
@@ -1430,7 +1462,19 @@ fn malformed_nested_mounts_are_refused() {
 }
 
 fn nested_expiry(selection: Selection) {
-    let first = nested_delivery(selection);
+    check_nested_expiry(selection, nested_delivery(selection));
+}
+
+#[test]
+fn nested_expiry_uses_the_subscription_when_the_list_window_is_absent() {
+    let mut first = nested_delivery(Selection::RegionList);
+    let mounts = first.policy.mounts.as_mut().unwrap();
+    mounts[0].changes.remove(&(VIEW, 1));
+    mounts[1].row = Id::from_bytes([3; 32]);
+    check_nested_expiry(Selection::RegionList, first);
+}
+
+fn check_nested_expiry(selection: Selection, first: First) {
     let leaf_hash = first.policy.mounts.as_ref().unwrap()[1].plan;
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
