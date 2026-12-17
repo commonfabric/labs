@@ -1629,7 +1629,7 @@ impl<'a> Lower<'a, '_> {
         let fields = values
             .iter()
             .enumerate()
-            .map(|(i, v)| (i as u32, field_type(v.ty)))
+            .map(|(i, v)| (i as u32, self.sparse_field(v.ty)))
             .collect();
         let ty = self.record_type(names, fields);
         let record = self.value_record(&mut f, ty, &values);

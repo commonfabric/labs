@@ -228,6 +228,37 @@ fn record<'a>(
     ))
 }
 
+/// Projects named columns in the source shape using the view or relation IDs.
+pub(super) fn project_columns(
+    plan: &ExecutablePlan,
+    row_type: TypeId,
+    names: &Map<String, Shape>,
+    ids: &Map<String, u32>,
+    values: &PlanTable<u32, Datum>,
+) -> Result<Json> {
+    let TypeDef::Row { fields } = &plan.types[row_type.0 as usize] else {
+        return Err("missing view row".into());
+    };
+    let mut record = serde_json::Map::new();
+    for (name, shape) in names {
+        let Some(id) = ids.get(name) else {
+            if matches!(shape, Shape::Optional(_)) {
+                continue;
+            }
+            return Err(format!("missing column `{name}`"));
+        };
+        let field = fields.get(&FieldId(*id)).ok_or("unknown column")?;
+        match values.get(id) {
+            Some(v) if !matches!(*v.value, Value::Undefined) => {
+                record.insert(name.clone(), project(plan, field.ty, v, shape)?);
+            }
+            _ if field.optional || matches!(shape, Shape::Optional(_)) => {}
+            _ => return Err(format!("missing required field `{name}`")),
+        }
+    }
+    Ok(Json::Object(record))
+}
+
 pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shape) -> Result<Json> {
     if let Shape::Optional(t) = shape {
         return project(plan, ty, v, t);
@@ -255,15 +286,21 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
             };
             json!(text(cases.get(tag).ok_or("unknown enum case")?))
         }
-        Value::Union { tag, payload } if matches!(shape, Shape::Union(_)) => {
-            let TypeDef::Union { cases } = def else {
+        Value::Union { tag, payload } => {
+            let (TypeDef::Union { cases }, Shape::Union(variants)) = (def, shape) else {
                 return Err("expected a union export".into());
             };
             project(
                 plan,
                 *cases.get(tag).ok_or("unknown union case")?,
                 payload,
-                shape,
+                if matches!(*payload.value, Value::Record(_)) {
+                    variants
+                        .get(*tag as usize)
+                        .ok_or("missing union case shape")?
+                } else {
+                    shape
+                },
             )?
         }
         Value::Bool(b) => json!(b),

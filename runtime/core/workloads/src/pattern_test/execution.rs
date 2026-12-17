@@ -93,6 +93,56 @@ pub(super) struct Snapshot {
     pub(super) policy: client::BrowserPolicy,
 }
 
+impl Snapshot {
+    /// Resolves a bare collection's delivered references under the same session
+    /// and display clearances as the query that returned them.
+    fn project_references(
+        &self,
+        plan: &commonfabric_core_exec::VerifiedPlan,
+        source: &Pattern,
+        names: &Map<String, Shape>,
+        items: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> Result<Json> {
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            plan,
+            &self.world,
+            &self.session,
+            &self.identity,
+            &bindings,
+            &authority,
+        );
+        let mut result = Vec::with_capacity(items.len());
+        for item in items {
+            let Value::Reference(commonfabric_core_exec::Reference::Row(key)) = &*item.value else {
+                return Err("expected a row reference".into());
+            };
+            let relation = &plan.relations[&key.relation];
+            let ids = source
+                .names
+                .get(&ScopeName::Field(key.relation.0))
+                .ok_or("missing row names")?;
+            let row =
+                views::pack_reference(&evaluator, &self.display, key, labels).map_err(debug)?;
+            let mut values = PlanTable::new();
+            for (&id, field) in &row.fields {
+                let ty = &relation.fields[&FieldId(id)].ty;
+                values.insert(id, field.restore(plan, ty, labels).map_err(debug)?);
+            }
+            result.push(value::project_columns(
+                plan,
+                relation.row_type,
+                names,
+                ids,
+                &values,
+            )?);
+        }
+        Ok(Json::Array(result))
+    }
+}
+
 fn partition(scope: Scope, actor: u32) -> u32 {
     if scope == Scope::PerSpace { 0 } else { actor }
 }
@@ -596,11 +646,12 @@ impl Runner<'_> {
         index: usize,
         view: ViewId,
         params: Option<Json>,
-    ) -> Result<QueryOutput> {
-        let mut projection = self.projection(actor, index, view, params)?;
+    ) -> Result<(QueryOutput, Snapshot)> {
+        let (mut projection, snapshot) = self.projection(actor, index, view, params)?;
         let query = self.instances[index].plan.verified().views[&view].query;
         projection
             .remove(&(query, 0))
+            .map(|output| (output, snapshot))
             .ok_or_else(|| "missing delivered view".into())
     }
 
@@ -610,7 +661,7 @@ impl Runner<'_> {
         index: usize,
         view: ViewId,
         params: Option<Json>,
-    ) -> Result<views::Delivered> {
+    ) -> Result<(views::Delivered, Snapshot)> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
@@ -692,12 +743,19 @@ impl Runner<'_> {
             };
             // The renderer selects the active arms and list windows at this snapshot.
             views::walk(&plan, &request, read).map_err(|e| format!("projection refused: {e:?}"))?;
-            views::check(evaluator, &request, snap.display, &image, &mut self.labels)
-                .map_err(|e| format!("display refused: {e:?}"))?;
+            views::check(
+                evaluator,
+                &request,
+                snap.display.clone(),
+                &image,
+                &mut self.labels,
+            )
+            .map_err(|e| format!("display refused: {e:?}"))?;
         } else {
             read(view, None).map_err(|e| format!("query refused: {e:?}"))?;
         }
-        views::restore(&plan, &image, &mut self.labels).map_err(debug)
+        let delivered = views::restore(&plan, &image, &mut self.labels).map_err(debug)?;
+        Ok((delivered, snap))
     }
 
     pub(super) fn read(
@@ -708,43 +766,78 @@ impl Runner<'_> {
     ) -> Result<Json> {
         let index = target.instance;
         let plan = self.instances[index].plan.verified();
-        let (&view, out) = plan
+        let (&view, _) = plan
             .interface
             .outputs
             .iter()
             .find(|(_, o)| text(&o.name.current) == target.name)
             .ok_or("missing export")?;
-        let field = out
-            .fields
-            .values()
-            .next()
-            .ok_or("missing output field")?
-            .field;
-        let output = self.query(actor, index, view, params)?;
-        let shape = &self.instances[index].source.outputs[&target.name];
+        let (output, snap) = self.query(actor, index, view, params)?;
+        let source = self.instances[index].source;
         let plan = self.instances[index].plan.verified();
-        let shape = match shape {
+        let out = &plan.interface.outputs[&view];
+        let shape = match &source.outputs[&target.name] {
             Shape::Query(_, r) => r.as_ref(),
             s => s,
         };
-        let TypeDef::Row { fields } = &plan.types[plan.views[&view].row_type.0 as usize] else {
-            return Err("missing view row".into());
-        };
-        let ty = fields[&field].ty;
         let q = &plan.queries[&plan.views[&view].query];
-        if let Shape::Array(item) = shape
-            && (matches!(q.identity, ElementIdentity::Input { .. }) || output.rows.len() != 1)
-        {
+        let (item, many) = match shape {
+            Shape::Array(item)
+                if !matches!(q.identity, ElementIdentity::Untraced) || output.rows.len() != 1 =>
+            {
+                (item.as_ref(), true)
+            }
+            _ => (shape, false),
+        };
+        // A stored row and a record window export their columns individually.
+        // A single record-valued column can itself be the whole mapped item.
+        let column = out.fields.values().next().ok_or("missing output field")?;
+        let ty = column.ty.ty;
+        let split = matches!(item, Shape::Record(_))
+            && (out.fields.len() != 1
+                || column.name != out.name
+                || !matches!(plan.types[ty.0 as usize], TypeDef::Record { .. })
+                || plan.relations.values().any(|r| r.row_type == out.row_type)
+                || matches!(
+                    q.nodes[q.output.node.0 as usize].operator,
+                    Operator::Window { .. }
+                ));
+        let ids = out
+            .fields
+            .values()
+            .map(|c| (text(&c.name.current), c.field.0))
+            .collect();
+        let mut project = |row: &OutputRow| {
+            if split && let Shape::Record(names) = item {
+                return value::project_columns(
+                    &plan,
+                    out.row_type,
+                    names,
+                    &ids,
+                    row.fields().map_err(debug)?,
+                );
+            }
+            let datum = row.field(column.field).map_err(debug)?;
+            if let (Shape::Array(inner), Value::Array(items), TypeDef::Array { element }) =
+                (item, &*datum.value, &plan.types[ty.0 as usize])
+                && let Shape::Record(names) = inner.as_ref()
+                && matches!(
+                    plan.types[element.0 as usize],
+                    TypeDef::Reference {
+                        kind: RefKind::RowRef { .. }
+                    }
+                )
+            {
+                return snap.project_references(&plan, source, names, items, &mut self.labels);
+            }
+            value::project(&plan, ty, datum, item)
+        };
+        if many {
             return Ok(Json::Array(
-                output
-                    .rows
-                    .iter()
-                    .map(|row| value::project(&plan, ty, row.field(field).map_err(debug)?, item))
-                    .collect::<Result<_>>()?,
+                output.rows.iter().map(project).collect::<Result<_>>()?,
             ));
         }
-        let row = output.rows.first().ok_or("missing output row")?;
-        value::project(&plan, ty, row.field(field).map_err(debug)?, shape)
+        project(output.rows.first().ok_or("missing output row")?)
     }
 
     // Use field IDs from the installed verb. Omitting an optional field
@@ -950,7 +1043,7 @@ impl Runner<'_> {
             .next()
             .ok_or("missing output field")?
             .field;
-        let output = self.query(actor, index, view, params)?;
+        let (output, _) = self.query(actor, index, view, params)?;
         if let Some(Some(relation)) = scanned {
             let row = output.rows.get(i).ok_or("missing row")?;
             return Ok(Datum::new(
@@ -1571,4 +1664,87 @@ fn argument_payload(frame: &[u8]) -> Option<&[u8]> {
     // Handler, creation time, and an absent owning row.
     let mut rest = body.get(4 + 8..)?.strip_prefix(&[0])?;
     blob(&mut rest)
+}
+
+#[test]
+fn local_and_inline_rows_commit_the_same_values_and_field_labels() {
+    use commonfabric_core_compiler::{CompileRequest, LockMode, compile_test_bundle};
+
+    let pattern = r#"import {Confidential, Default, handler, MaxConfidentiality, pattern, PatternState, Principal, UserRole} from "@commonfabric/pattern-language";
+type State = {
+  recipient: Principal;
+  secret: Confidential<string, readonly [UserRole<"recipient">]>;
+  items: MaxConfidentiality<Default<{title:string; done:boolean}[], []>, readonly [UserRole<"recipient">]>;
+};
+const inline = handler<void, State>((_, s) => {
+  s.items.push({title:s.secret, done:false});
+});
+const local = handler<void, State>((_, s) => {
+  const next = {title:s.secret, done:false};
+  s.items.push(next);
+});
+export default pattern((s:PatternState<State>) => ({
+  inline:inline(s), local:local(s), items:s.items
+}));"#;
+    let test = r#"import {test} from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const add = test("append", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = List({recipient:ada, secret:"draft"});
+  return [
+    ada.sends(app.inline, undefined),
+    ada.sends(app.local, undefined),
+    ada.sees(app.items, [{title:"draft",done:false},{title:"draft",done:false}]),
+    ben.sees(app.items, []),
+  ];
+});"#;
+    let plan = compile_test_bundle(&CompileRequest {
+        entry: "main.test.ts".into(),
+        modules: [
+            ("main.tsx".into(), pattern.into()),
+            ("main.test.ts".into(), test.into()),
+        ]
+        .into(),
+        lock: None,
+        lock_mode: LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    .unwrap();
+    let test = &plan.tests[0];
+    let mut runner = setup::open(&plan, test, [1; 32], None).unwrap();
+    let (denied, allowed) = test.steps.split_last().unwrap();
+    for step in allowed {
+        runner.step(&step.action).unwrap();
+    }
+    let refusal = runner.step(&denied.action).unwrap_err();
+    assert_eq!(refusal, "query refused: Refused");
+    let snap = runner.snapshot(0, 0).unwrap();
+    let source = runner.instances[0].source;
+    let rows: Vec<_> = snap
+        .world
+        .rows
+        .iter()
+        .filter(|(k, _)| source.names[&ScopeName::Field(k.relation.0)].contains_key("title"))
+        .collect();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].1.existence, rows[1].1.existence);
+    let columns = &source.names[&ScopeName::Field(rows[0].0.relation.0)];
+    for name in ["title", "done"] {
+        let field = FieldId(columns[name]);
+        assert_eq!(
+            rows[0].1.fields[&field].label,
+            rows[1].1.fields[&field].label
+        );
+    }
+    let title = &rows[0].1.fields[&FieldId(columns["title"])];
+    assert!(
+        !runner
+            .labels
+            .resolve(&title.label)
+            .unwrap()
+            .confidentiality()
+            .is_empty()
+    );
 }

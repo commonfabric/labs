@@ -200,6 +200,18 @@ impl Frame {
 }
 
 impl<'a> Lower<'a, '_> {
+    /// Represents a possibly absent column by its payload type and presence bit.
+    pub(super) fn sparse_field(&self, ty: TypeId) -> FieldType {
+        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+            FieldType {
+                optional: true,
+                ..field_type(value)
+            }
+        } else {
+            field_type(ty)
+        }
+    }
+
     pub(super) fn frame(&mut self, file: &str, pure: bool) -> Frame {
         let id = FunctionId(self.plan.functions.len() as u32);
         let frame = Frame::empty(file, id, pure);
@@ -368,14 +380,7 @@ impl<'a> Lower<'a, '_> {
                         },
                     );
             }
-            let field = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
-                FieldType {
-                    optional: true,
-                    ..field_type(value)
-                }
-            } else {
-                field_type(ty)
-            };
+            let field = self.sparse_field(ty);
             fields.insert(FieldId(i as u32), field);
             f.events.insert(name.clone(), (FieldId(i as u32), ty));
         }
@@ -835,6 +840,20 @@ impl<'a> Lower<'a, '_> {
             .map_err(|error| self.locate(&f.file, e.span(), error))
     }
 
+    /// Reads a handler argument with its event influence.
+    fn event_field(&self, f: &mut Frame, name: &str, span: Span) -> Result<Value> {
+        let &(field, ty) = f
+            .events
+            .get(name)
+            .ok_or_else(|| f.fail("unknown event field"))?;
+        let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
+        Ok(f.push(
+            ty,
+            Operation::RowGet { row, field },
+            [self.influence(f, name, span, None, true)].into(),
+        ))
+    }
+
     fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.graph.budget.charge(&f.file, 32)?;
         let e = e.get_inner_expression();
@@ -954,18 +973,7 @@ impl<'a> Lower<'a, '_> {
                         days.trace,
                     ))
                 }
-                Binding::EventField(name) => {
-                    let (field, ty) = *f
-                        .events
-                        .get(&name)
-                        .ok_or_else(|| f.fail("unknown event field"))?;
-                    let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
-                    Ok(f.push(
-                        ty,
-                        Operation::RowGet { row, field },
-                        [self.influence(f, &name, s, None, true)].into(),
-                    ))
-                }
+                Binding::EventField(name) => self.event_field(f, &name, s),
                 _ => Err(f.fail("read a named scalar field")),
             };
         }
@@ -1385,9 +1393,17 @@ impl<'a> Lower<'a, '_> {
                 {
                     return self.expr(f, init);
                 }
-                Err(self
-                    .graph
-                    .error(&f.file, s, "PLAN-35", "use a constant scalar capture"))
+                Err(self.graph.error(
+                    &f.file,
+                    s,
+                    "PLAN-35",
+                    format!(
+                        "cannot capture `{}` here because it is not a scalar literal. \
+                         You can compute it inside the callback, read it from state, \
+                         or bind a constant scalar.",
+                        id.name
+                    ),
+                ))
             }
             Expression::ConditionalExpression(c) => {
                 let condition = self.expr(f, &c.test)?;
@@ -2198,6 +2214,20 @@ impl<'a> Lower<'a, '_> {
                         && self.state.get(&name).is_some_and(|s| s.explicit_ref)
                     {
                         Binding::Field(name)
+                    } else if decl.type_annotation.is_some()
+                        && matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
+                        && let Some(id) = decl
+                            .id
+                            .get_binding_identifier()
+                            .and_then(|i| i.symbol_id.get())
+                        && let Some(Ty::Record(fields)) =
+                            self.graph.facts.bindings.get(&(f.file.clone(), id))
+                        && fields.values().all(|field| field.attributes.is_empty())
+                    {
+                        // The annotation supplies the enum and union tags that
+                        // a literal alone cannot encode in the record slots.
+                        let ty = self.scalar(&Ty::Record(fields.clone()))?;
+                        Binding::Local(self.expected(f, e, ty)?)
                     } else {
                         Binding::Local(self.expr(f, e)?)
                     };
@@ -2671,6 +2701,107 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
+    /// Resolves a source name to the stable column and its initializer type.
+    fn row_field(
+        &mut self,
+        f: &Frame,
+        relation: RelationId,
+        name: &str,
+        span: Span,
+    ) -> Result<(u32, TypeId)> {
+        let field = *self.lock.fields[&relation.0]
+            .active
+            .get(name)
+            .ok_or_else(|| self.plan_error(&f.file, span, format!("unknown row field `{name}`")))?;
+        let ty = self.plan.relations[&relation].fields[&FieldId(field)]
+            .ty
+            .clone();
+        Ok((field, self.read_type(&ty)))
+    }
+
+    /// Evaluates the argument once and translates local record slots to
+    /// durable field IDs. The caller supplies defaults and checks the write.
+    fn creation_fields(
+        &mut self,
+        f: &mut Frame,
+        relation: RelationId,
+        arg: &'a Expression<'a>,
+    ) -> Result<(Vec<RecordEntry>, Trace)> {
+        let mut fields = vec![];
+        let mut trace = Trace::new();
+        if let Expression::ObjectExpression(obj) = arg.get_inner_expression() {
+            for prop in &obj.properties {
+                let ObjectPropertyKind::ObjectProperty(p) = prop else {
+                    return Err(self.plan_error(&f.file, prop.span(), "use named fields"));
+                };
+                let key = p
+                    .key
+                    .static_name()
+                    .filter(|_| !p.computed)
+                    .ok_or_else(|| self.plan_error(&f.file, p.span, "use named fields"))?;
+                let (field, ty) = self.row_field(f, relation, &key, p.span)?;
+                let value = self.expected(f, &p.value, ty)?;
+                trace.extend(value.trace);
+                fields.push(RecordEntry {
+                    field,
+                    value: value.id,
+                });
+            }
+            return Ok((fields, trace));
+        }
+
+        let span = arg.span();
+        let (record, names) = if matches!(self.binding(f, arg), Some(Binding::Event)) {
+            (None, f.events.keys().cloned().collect())
+        } else {
+            let value = self.expr(f, arg)?;
+            let names = self
+                .names
+                .get(&value.ty)
+                .cloned()
+                .ok_or_else(|| self.plan_error(&f.file, span, "append a record value"))?;
+            trace.extend(value.trace.iter().cloned());
+            (Some(value), names)
+        };
+        self.graph.budget.charge(&f.file, 64 * names.len())?;
+        // Preserve the original producers of direct event copies for the
+        // authorship check, and leave omitted optional fields absent.
+        let entries = match record.as_ref().and_then(|v| f.definition(v.id)) {
+            Some(Operation::RecordNew { fields }) => Some(
+                fields
+                    .iter()
+                    .map(|e| (e.field, e.value))
+                    .collect::<Map<_, _>>(),
+            ),
+            _ => None,
+        };
+        for (index, key) in names.iter().enumerate() {
+            let (field, ty) = self.row_field(f, relation, key, span)?;
+            let value = match (&record, &entries) {
+                (_, Some(entries)) => {
+                    let Some(&id) = entries.get(&(index as u32)) else {
+                        continue;
+                    };
+                    // The enclosing record already contributed the full trace.
+                    Value {
+                        id,
+                        ty: f.types[id.0 as usize],
+                        trace: Trace::new(),
+                    }
+                }
+                (Some(record), None) => self.member(f, record.clone(), key, span)?,
+                (None, None) => self.event_field(f, key, span)?,
+            };
+            let value = self.cast_value(f, value, ty, span)?;
+            trace.extend(value.trace);
+            fields.push(RecordEntry {
+                field,
+                value: value.id,
+            });
+        }
+        Ok((fields, trace))
+    }
+
     fn create(
         &mut self,
         f: &mut Frame,
@@ -2678,9 +2809,6 @@ impl<'a> Lower<'a, '_> {
         span: Span,
         arg: &'a Expression<'a>,
     ) -> Result<()> {
-        let Expression::ObjectExpression(obj) = arg.get_inner_expression() else {
-            return Err(f.fail("append a row literal"));
-        };
         let slot = self
             .state
             .get(name)
@@ -2688,33 +2816,7 @@ impl<'a> Lower<'a, '_> {
             .ok_or_else(|| f.fail("append to a row collection"))?;
         let relation = slot.relation;
         let row_type = self.plan.relations[&relation].row_type;
-        let mut fields = vec![];
-        let mut trace = Trace::new();
-        for prop in &obj.properties {
-            let ObjectPropertyKind::ObjectProperty(p) = prop else {
-                return Err(f.fail("use named fields"));
-            };
-            let key = p
-                .key
-                .static_name()
-                .filter(|_| !p.computed)
-                .ok_or_else(|| f.fail("use named fields"))?;
-            let field = *self.lock.fields[&relation.0]
-                .active
-                .get(key.as_ref())
-                .ok_or_else(|| f.fail("unknown row field"))?;
-            let ty = self.read_type(
-                &self.plan.relations[&relation].fields[&FieldId(field)]
-                    .ty
-                    .clone(),
-            );
-            let value = self.expected(f, &p.value, ty)?;
-            trace.extend(value.trace);
-            fields.push(RecordEntry {
-                field,
-                value: value.id,
-            });
-        }
+        let (mut fields, mut trace) = self.creation_fields(f, relation, arg)?;
         let rel = &self.plan.relations[&relation];
         for (&id, def) in &rel.fields {
             if !def.ty.optional && !fields.iter().any(|e| e.field == id.0) {

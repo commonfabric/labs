@@ -372,6 +372,28 @@ impl<'a> Checker<'a, '_> {
         }
         Ok(T::Record(fs.into()))
     }
+
+    /// Checks the exact set of writable columns and locates errors on the row
+    /// argument when a binding separates it from the field initializers.
+    fn check_creation(&mut self, arg: &'a Expression<'a>, expected: &Ty) -> Result<()> {
+        let actual = self.expr(arg, Some(expected))?;
+        let (T::Record(fields), T::Record(given)) = (expected, &actual) else {
+            return self.require(&actual, expected, arg.span());
+        };
+        if let Some(name) = given.keys().find(|k| !fields.contains_key(*k)) {
+            return Err(self.error(arg.span(), &format!("unexpected row field `{name}`")));
+        }
+        for (name, field) in fields.iter() {
+            let problem = match given.get(name) {
+                Some(v) if !self.assignable(&v.ty, &field.ty)? => "incompatible type for",
+                None if !matches!(field.ty, T::Optional(_)) => "missing required",
+                _ => continue,
+            };
+            return Err(self.error(arg.span(), &format!("{problem} row field `{name}`")));
+        }
+        Ok(())
+    }
+
     fn callback(
         &mut self,
         e: &'a Expression<'a>,
@@ -989,14 +1011,20 @@ impl<'a> Checker<'a, '_> {
                     return Err(self.error(s, "wrong collection method arity"));
                 }
                 for (i, x) in args.iter().enumerate() {
-                    if (n == "push" || i == 0 && n.starts_with("insert"))
-                        && matches!(x, Expression::ObjectExpression(_))
+                    if n == "push"
+                        || (i == 0
+                            && n.starts_with("insert")
+                            && matches!(x, Expression::ObjectExpression(_)))
                     {
                         let mut t = self.creation(row, s)?;
                         if let T::Record(fs) = &mut t {
                             Rc::make_mut(fs).retain(|_, f| !(f.default && f.readonly));
                         }
-                        self.checked(x, &t)?;
+                        if n == "push" {
+                            self.check_creation(x, &t)?;
+                        } else {
+                            self.checked(x, &t)?;
+                        }
                     } else {
                         self.checked(x, row)?;
                     }

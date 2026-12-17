@@ -5953,3 +5953,88 @@ export const App = pattern((s: PatternState<{}>) => {
     assert!(d.message.contains("number[]"), "{d:?}");
     assert!(d.message.contains("(number | string)[]"), "{d:?}");
 }
+
+#[test]
+fn pushes_a_local_record_with_a_default_and_an_optional_field() {
+    let source = LIST
+        .replace("priority:Default", "note?:string;priority:Default")
+        .replace(
+            "s.items.push({title});",
+            "const next={title};s.items.push(next);",
+        );
+    let (compiled, _) = accepted(&request(&source));
+    let write = compiled
+        .flows
+        .iter()
+        .find(|v| v.sink == "write to items")
+        .unwrap();
+    assert!(write.value.iter().any(|i| i.read == "title"));
+    assert_eq!(write.decision, flow::Decision::DecidedAtRunTime);
+}
+
+#[test]
+fn identifies_the_computed_local_at_the_callback_capture() {
+    let source = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { n: number }[] };
+const threshold = 1 + 2;
+export default pattern((s: PatternState<State>) => {
+  return { selected: s.items.filter(i => i.n > threshold).map(i => i.n) };
+});"#;
+    let d = refused(&request(source), "PLAN-35");
+    let line = source.lines().nth(4).unwrap();
+    assert_eq!((d.line, d.column), (5, line.find("threshold").unwrap() + 1));
+    assert!(d.message.contains("cannot capture `threshold`"), "{d:?}");
+    assert!(d.message.contains("scalar literal"));
+    assert!(d.message.contains("compute it inside the callback"));
+    assert!(d.message.contains("constant scalar"));
+}
+
+#[test]
+fn pushes_a_record_expression_with_nested_and_optional_fields() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type Item = { title: string; done: boolean; note?: string; detail: { count: number } };
+type State = {items: Item[]};
+function make(title:string):Item { return {title,done:false,detail:{count:1}}; }
+const add = handler<{title:string}, State>(({title},s)=>{s.items.push(make(title));});
+export default pattern((s:PatternState<State>)=>({add:add(s)}));"#;
+    accepted(&request(source));
+    accepted(&request(&source.replace(
+        "handler<{title:string}, State>(({title},s)=>{s.items.push(make(title));",
+        "handler<Item, State>((event,s)=>{s.items.push(event);",
+    )));
+}
+
+#[test]
+fn reports_invalid_row_fields_at_the_push_argument() {
+    for (literal, problem) in [
+        ("{priority:1}", "missing required row field `title`"),
+        ("{title:1}", "incompatible type for row field `title`"),
+        ("{title, extra:1}", "unexpected row field `extra`"),
+    ] {
+        let source = LIST.replace(
+            "s.items.push({title});",
+            &format!("const next={literal};s.items.push(next);"),
+        );
+        let d = refused(&request(&source), "Type error");
+        assert_eq!(d.message, problem);
+        assert_eq!(
+            (d.line, d.column),
+            (5, source.lines().nth(4).unwrap().rfind("next").unwrap() + 1)
+        );
+    }
+}
+
+#[test]
+fn local_row_keeps_the_confidential_source_in_the_write_check() {
+    let source = SECRET
+        .replace("visible:number", "items:{value:number}[]")
+        .replace(
+            "if(read(s)>0){s.visible=1;}",
+            "const next={value:s.secret};s.items.push(next);",
+        );
+    let d = refused(&request(&source), "D18");
+    assert!(
+        d.message.contains("secret") && d.message.contains("items"),
+        "{d:?}"
+    );
+}

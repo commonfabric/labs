@@ -642,7 +642,7 @@ fn application_support(
         }
     }
     while let Some((key, depth)) = pending.pop_front() {
-        let row = match support_row(evaluator, display, &key, labels, None) {
+        let row = match pack_reference(evaluator, display, &key, labels) {
             Ok(row) => row,
             // An absent target and a denied target produce the same delivery.
             Err(Refusal::Refused) => continue,
@@ -654,6 +654,17 @@ fn application_support(
         support.insert(key, row);
     }
     Ok(support)
+}
+
+/// Packs a referenced space row after checking membership, existence and
+/// every stored field against the session and display clearances.
+pub fn pack_reference(
+    evaluator: &Evaluator,
+    display: &Clearance,
+    key: &RowKey,
+    labels: &mut LabelDictionary,
+) -> Result<Row, Refusal> {
+    support_row(evaluator, display, key, labels, None)
 }
 
 // Applications follow shared rows. Member views select bound fields from the

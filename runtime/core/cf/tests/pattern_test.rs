@@ -1667,3 +1667,107 @@ export const reentry = test("restore a publisher's default presence", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn reads_stored_rows_by_name_and_mapped_rows_as_values() {
+    let dir = scenario(
+        r#"import { pattern, type PatternState } from "@commonfabric/pattern-language";
+type Item = { title: string; note?: string; mode: "open" | "closed"; info: { scores: number[] } };
+type State = { items: Item[]; tags: { label: string }[] };
+export default pattern((s: PatternState<State>) => ({
+  items: s.items, tags: s.tags,
+  first: s.items.filter(i => i.title === "A"), label: s.tags.filter(t => t.label === "work"),
+  prefix: s.items.slice(0, 2),
+  titles: s.items.map(i => i.title),
+  labels: s.tags.map(t => ({ label: t.label })),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("stored rows", t => {
+  const ada = t.owner("Ada");
+  const empty = List({ items: [], tags: [] });
+  const app = List({
+    items: [
+      { title: "A", mode: "open", info: { scores: [3, 5] } },
+      { title: "B", note: "ready", mode: "closed", info: { scores: [] } },
+    ],
+    tags: [{ label: "work" }],
+  });
+  return [
+    ada.sees(empty.items, []),
+    ada.sees(app.titles, ["A", "B"]),
+    ada.sees(app.labels, [{ label: "work" }]),
+    ada.sees(app.tags, [{ label: "work" }]),
+    ada.sees(app.label, [{ label: "work" }]),
+    ada.sees(app.first, [{ info: { scores: [3, 5] }, mode: "open", title: "A" }]),
+    ada.sees(app.prefix, [{ title: "A" }, { note: "ready", title: "B" }]),
+    ada.sees(app.items, [
+      { info: { scores: [3, 5] }, mode: "open", title: "A" },
+      { info: { scores: [] }, mode: "closed", note: "ready", title: "B" },
+    ]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS stored rows\n"
+    );
+}
+
+#[test]
+fn reads_an_appended_row_with_typed_literals_and_a_default() {
+    let dir = scenario(
+        r#"import { BlobRef, Default, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type Detail = { kind: "text"; title: string } | { kind: "score"; n: number };
+type Draft = { mode: "open" | "closed"; detail: Detail; file: BlobRef; note?: string };
+type State = { items: Default<{ mode: "open" | "closed"; detail: Detail; file: BlobRef; note?: string; priority: Default<number, 1> }[], []> };
+const add = handler<{ file: BlobRef; note: string }, State>(({ file, note }, s) => {
+  const next: Draft = { mode: "open", detail: { kind: "score", n: 2 }, file, note };
+  s.items.push(next);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { mockFile, test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("typed row", t => {
+  const ada = t.owner("Ada");
+  const app = List({});
+  return [
+    ada.sends(app.add, { file: mockFile("text/plain", "abc"), note: "draft" }),
+    ada.sees(app.items, [{ mode: "open", detail: { kind: "score", n: 2 }, file: mockFile("text/plain", "abc"), note: "draft", priority: 1 }]),
+  ];
+});"#,
+    );
+    assert_eq!(
+        run(dir.path(), &["main.test.ts"], 0),
+        "seed 0\nPASS typed row\n"
+    );
+}
+
+#[test]
+fn a_delivered_row_reference_does_not_grant_access_to_its_fields() {
+    let dir = scenario(
+        r#"import { Confidential, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+type State = {
+  recipient: Principal;
+  items: { label: Confidential<string, readonly [UserRole<"recipient">]> }[];
+};
+export default pattern((s: PatternState<State>) => ({ items: s.items, count: s.items.length }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const access = test("field access", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = List({ recipient: ada, items: [{ label: "private" }] });
+  return [
+    ada.sees(app.items, [{ label: "private" }]),
+    ben.sees(app.count, 1),
+    ben.sees(app.items, []),
+  ];
+});"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let failure = &report["tests"][0]["failure"];
+    assert_eq!(failure["detail"], "Refused");
+    assert_eq!(failure["step"], "ben.sees(app.items, [])");
+}
