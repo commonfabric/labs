@@ -714,11 +714,13 @@ impl<'a> Lower<'a, '_> {
                         .static_name()
                         .filter(|_| !p.computed)
                         .ok_or_else(|| f.fail("expected a named property"))?;
-                    let field = self.names[&ty]
-                        .iter()
-                        .position(|n| n == &name)
-                        .ok_or_else(|| f.fail("unknown record field"))?
-                        as u32;
+                    let Some(index) = self.names[&ty].iter().position(|n| n == &name) else {
+                        if self.undefined(f, &p.value) {
+                            continue;
+                        }
+                        return Err(f.fail("unknown record field"));
+                    };
+                    let field = index as u32;
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
                     trace.extend(v.trace);

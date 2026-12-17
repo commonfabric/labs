@@ -1003,12 +1003,18 @@ impl Lower<'_, '_> {
                 element: self.scalar(element)?,
             },
             Ty::Record(fields) => {
+                let mut names = Vec::with_capacity(fields.len());
                 let mut slots = Map::new();
-                for (i, field) in fields.values().enumerate() {
+                for (name, field) in fields.iter() {
                     if !field.attributes.is_empty() {
                         return Err(policy_error(
                             "nested record policies require a separate column",
                         ));
+                    }
+                    // An inferred `undefined` has no payload. Leaving its slot
+                    // out lets row creation apply the destination's default.
+                    if matches!(field.ty, Ty::Undefined) {
+                        continue;
                     }
                     let optional = matches!(field.ty, Ty::Optional(_));
                     let ty = self.scalar(match &field.ty {
@@ -1016,14 +1022,15 @@ impl Lower<'_, '_> {
                         other => other,
                     })?;
                     slots.insert(
-                        i as u32,
+                        names.len() as u32,
                         FieldType {
                             optional,
                             ..field_type(ty)
                         },
                     );
+                    names.push(name.clone());
                 }
-                return Ok(self.record_type(fields.keys().cloned().collect(), slots));
+                return Ok(self.record_type(names, slots));
             }
             Ty::Set(t) => TypeDef::Set {
                 element: self.scalar(t)?,

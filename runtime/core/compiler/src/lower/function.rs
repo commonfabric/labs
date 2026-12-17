@@ -2741,7 +2741,8 @@ impl<'a> Lower<'a, '_> {
                 let (field, ty, default) = self.row_field(f, relation, &key, p.span)?;
                 let value = if default.is_some()
                     && matches!(
-                        self.graph.checked(&f.file, p.value.span())?,
+                        self.graph
+                            .checked(&f.file, p.value.get_inner_expression().span())?,
                         Ty::Optional(_) | Ty::Undefined
                     ) {
                     let optional = self.optional(ty);

@@ -5955,6 +5955,39 @@ export const App = pattern((s: PatternState<{}>) => {
 }
 
 #[test]
+fn parenthesized_initializer_overrides_the_row_default() {
+    let source = LIST.replace("push({title})", "push({title,priority:0})");
+    let wrapped = source.replace("priority:0", "priority:(0)");
+    let plan = accepted(&request(&wrapped)).0.plan_hash;
+    assert_eq!(plan, accepted(&request(&source)).0.plan_hash);
+    assert_ne!(plan, accepted(&request(LIST)).0.plan_hash);
+}
+
+fn assert_undefined_matches_omission(list: &str) {
+    let source = list.replace(
+        "s.items.push({title});",
+        "const next={title};s.items.push(next);",
+    );
+    let explicit = source.replace("next={title}", "next={title,priority:undefined}");
+    assert_eq!(
+        accepted(&request(&explicit)).0.plan_hash,
+        accepted(&request(&source)).0.plan_hash
+    );
+}
+
+#[test]
+fn undefined_in_an_inferred_record_uses_the_row_default() {
+    assert_undefined_matches_omission(LIST);
+}
+
+#[test]
+fn undefined_in_an_inferred_record_omits_the_optional_column() {
+    assert_undefined_matches_omission(
+        &LIST.replace("priority:Default<number,1>", "priority?:number"),
+    );
+}
+
+#[test]
 fn pushes_a_local_record_with_a_default_and_an_optional_field() {
     let source = LIST
         .replace("priority:Default", "note?:string;priority:Default")
@@ -6009,7 +6042,12 @@ fn reports_invalid_row_fields_at_the_push_argument() {
     for (literal, problem) in [
         ("{priority:1}", "missing required row field `title`"),
         ("{title:1}", "incompatible type for row field `title`"),
+        (
+            "{title:undefined}",
+            "incompatible type for row field `title`",
+        ),
         ("{title, extra:1}", "unexpected row field `extra`"),
+        ("{title, extra:undefined}", "unexpected row field `extra`"),
     ] {
         let source = LIST.replace(
             "s.items.push({title});",
