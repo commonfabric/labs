@@ -369,16 +369,6 @@ export interface BrowserHostPage {
    * engine accepted with no exception. False while away.
    */
   tls?: boolean;
-
-  /**
-   * An identifier of the document the main frame shows, which the host gives
-   * each document the main frame commits and which differs from that of every
-   * other document of the session. A change of address by
-   * `history.pushState` or by a fragment keeps it. Optional: a host that does
-   * not report it leaves the harness unable to tell one document of a session
-   * from the next, which it then treats as one.
-   */
-  document?: string;
 }
 
 /** What `session-open` reports of the session it opened. */
@@ -863,8 +853,8 @@ const SESSION_KINDS: ReadonlySet<unknown> = new Set(BROWSER_HOST_SESSION_KINDS);
 
 /**
  * Helper for {@link isBrowserHostResult}, which checks a page. Only a named
- * session may be away or report `tls`, an away page carries no address, no
- * title, and `tls` false, and a document, where reported, is named.
+ * session may be away or report `tls`, and an away page carries no address,
+ * no title, and `tls` false.
  */
 const isPage = (value: unknown, named: boolean): value is BrowserHostPage => {
   if (
@@ -873,12 +863,7 @@ const isPage = (value: unknown, named: boolean): value is BrowserHostPage => {
   ) {
     return false;
   }
-  const { site, sites, away, tls, document } = value;
-  if (
-    document !== undefined && (typeof document !== "string" || document === "")
-  ) {
-    return false;
-  }
+  const { site, sites, away, tls } = value;
   if (site === undefined && sites === undefined) {
     return !named && away === undefined && tls === undefined;
   }

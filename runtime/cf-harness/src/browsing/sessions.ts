@@ -181,15 +181,16 @@ export interface BrowsingPassageRef {
   confidentiality: readonly CfcConfClause[];
 
   /**
-   * What the text lets a reader believe of where it came from: absent where
-   * an agent of the run ran a script in the document, gave it input or handed
-   * it to the person, since the text may then be the run's own (CFC BD34).
+   * What the text lets a reader believe of where it came from: absent where,
+   * before the read, an agent of the run had run a script in the session,
+   * given it input or handed it to the person, or the run had taken it over
+   * from an earlier job, since the text may then be the run's own (CFC BD34).
    */
   observed?: BrowserObservedPassageAtom;
 
   /**
-   * The address of the page the text was read on, without its fragment,
-   * under `confidentiality` and the address's own clause, which the person's
+   * The address of the page the text was read on, without its fragment or
+   * any user name or password, under `confidentiality` and the address's own clause, which the person's
    * display admits and no other reader does (CFC BD24, BD34). Absent where
    * the host reported the page by its origin alone, as it does a document
    * opened from a handle's value.
@@ -331,21 +332,12 @@ export class BrowsingSessions {
   #heldForSites = new Map<string, BrowsingHeldValue[]>();
 
   /**
-   * The documents of each session that an agent of the run ran a script in,
-   * gave input or handed to the person (CFC BD34): `every` one where the host
-   * does not name them, and `next` the one the host reports next, as for a
-   * session taken over from an earlier job.
+   * The sessions that an agent of the run ran a script in, gave input or
+   * handed to the person, and those it took over from an earlier job (CFC
+   * BD34). Each stays here for the rest of its life, since a page can bring
+   * back what was entered from its history or from the session's storage.
    */
-  #written = new Map<
-    string,
-    { every: boolean; next: boolean; documents: Set<string> }
-  >();
-
-  /**
-   * The document each session last showed, as the host named it, or `null`
-   * where it named none.
-   */
-  #documents = new Map<string, string | null>();
+  #written = new Set<string>();
 
   /**
    * Constructs the record of a scope whose sessions `host` holds. It adopts
@@ -387,11 +379,7 @@ export class BrowsingSessions {
       const session = newRecord(name, "locked-down", site);
       this.#sessions.set(name, session);
       this.holdAccountData(session);
-      this.#written.set(name, {
-        every: false,
-        next: true,
-        documents: new Set(),
-      });
+      this.#written.add(name);
     }
   }
 
@@ -701,8 +689,7 @@ export class BrowsingSessions {
         message: "the person has been asked to act in the session",
       };
     }
-    const writes = writesInto(operation);
-    if (writes) this.#writeInto(session, this.#documents.get(session));
+    if (writesInto(operation)) this.#written.add(session);
     const sent = send({
       session,
       ...(this.#holdsAccountData(session)
@@ -727,12 +714,9 @@ export class BrowsingSessions {
       this.#sessions.delete(session);
       this.#record.closed(session);
       this.#written.delete(session);
-      this.#documents.delete(session);
       return result;
     }
     if ("session" in result) {
-      this.#written.delete(session);
-      this.#documents.delete(session);
       const { kind, site } = result.session;
       this.#sessions.set(session, newRecord(session, kind, site));
       if (kind === "locked-down" && site !== null) {
@@ -757,54 +741,17 @@ export class BrowsingSessions {
         return misfit(result.page);
       }
       this.#notePage(noted, result.page);
-      this.#noteDocument(session, result.page, writes);
     }
     return result;
   }
 
   /**
-   * Whether an agent of the run may have run a script in the document `page`
-   * shows in the session named `name`, given it input or handed it to the
-   * person, so that text read on it may be the run's own (CFC BD34).
+   * Whether an agent of the run ran a script in the session named `name`,
+   * gave it input or handed it to the person, or the run took it over from an
+   * earlier job, so that text read in it may be the run's own (CFC BD34).
    */
-  wroteInto(name: string, page: BrowserHostPage): boolean {
-    const written = this.#written.get(name);
-    if (written === undefined) return false;
-    if (written.every || written.next) return true;
-    return page.document === undefined
-      ? written.documents.size > 0
-      : written.documents.has(page.document);
-  }
-
-  /**
-   * Helper for {@link perform}, which records that the document `document`
-   * of the session `name` was written into: `undefined` where no page of it
-   * has been reported yet, and `null` where the host names no documents.
-   */
-  #writeInto(name: string, document: string | null | undefined): void {
-    const written = this.#written.get(name) ??
-      { every: false, next: false, documents: new Set<string>() };
-    if (document === undefined) written.next = true;
-    else if (document === null) written.every = true;
-    else written.documents.add(document);
-    this.#written.set(name, written);
-  }
-
-  /**
-   * Helper for {@link perform}, which records the document `page` shows, and
-   * that it was written into when the operation that reported it wrote, or
-   * when it is the one a written `next` waited for. An away page shows no
-   * document of the session's.
-   */
-  #noteDocument(name: string, page: BrowserHostPage, wrote: boolean): void {
-    if (page.away === true) return;
-    const document = page.document ?? null;
-    this.#documents.set(name, document);
-    const written = this.#written.get(name);
-    if (wrote || written?.next === true) {
-      if (written !== undefined) written.next = false;
-      this.#writeInto(name, document);
-    }
+  wroteInto(name: string): boolean {
+    return this.#written.has(name);
   }
 
   /**
@@ -1128,8 +1075,8 @@ export class BrowsingSessions {
 }
 
 /**
- * Whether `operation` may put text into its session's document that the page
- * did not: a script, input, or a hand-off to the person.
+ * Whether `operation` may put text into its session that the site did not:
+ * a script, input, or a hand-off to the person.
  */
 const writesInto = (operation: BrowserHostOperation): boolean =>
   operation.action === "evaluate" || operation.action === "fill" ||

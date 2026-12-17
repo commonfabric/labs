@@ -42,9 +42,6 @@ interface FakeSession {
 
   /** The sites of the page's frames beside its own. */
   frames: string[];
-
-  /** How many documents the main frame has committed, this one included. */
-  documents: number;
 }
 
 /** An element that elevates nothing: a plain link with an ordinary name. */
@@ -86,18 +83,16 @@ export class FakeBrowserHost implements HarnessBrowserHost {
   >();
   #refusals = new Map<string, BrowserHostResult>();
   #touched: boolean;
-  #reportsDocuments: boolean;
   #handoffEnds: "done" | "declined" = "done";
   #person: { asked: () => void; answered: Promise<void> } | undefined;
 
   /**
    * Constructs a host in whose locked-down sessions the person has input as
    * soon as they open, so that they hold account data, unless `touched` is
-   * false, and which names each page's document unless `documents` is false.
+   * false.
    */
-  constructor(options: { touched?: boolean; documents?: boolean } = {}) {
+  constructor(options: { touched?: boolean } = {}) {
     this.#touched = options.touched ?? true;
-    this.#reportsDocuments = options.documents ?? true;
   }
 
   /** Every request the fake was sent, in order. */
@@ -194,16 +189,6 @@ export class FakeBrowserHost implements HarnessBrowserHost {
    * or a form of the page's own does.
    */
   commit(name: string, url: string): void {
-    const session = this.#session(name);
-    session.url = url;
-    session.documents += 1;
-  }
-
-  /**
-   * Has the session `name`'s page change its address to `url` by
-   * `history.pushState`, which keeps its document.
-   */
-  pushState(name: string, url: string): void {
     this.#session(name).url = url;
   }
 
@@ -321,7 +306,6 @@ export class FakeBrowserHost implements HarnessBrowserHost {
         account: { input: this.#touched, signOn: false, sites: [] },
         frames: [],
         elements: new Map(),
-        documents: 1,
       });
       return {
         status: "ok",
@@ -386,12 +370,8 @@ export class FakeBrowserHost implements HarnessBrowserHost {
           return { status: "off-site", message: "not the bound site" };
         }
         session.url = url;
-        session.documents += 1;
         return { status: "ok", page: this.#page(name) };
       }
-      case "reload":
-        session.documents += 1;
-        return { status: "ok", page: this.#page(name), text: session.text };
       case "sign-in":
         return session.kind !== "locked-down"
           ? { status: "wrong-kind", message: "read-only" }
@@ -473,9 +453,6 @@ export class FakeBrowserHost implements HarnessBrowserHost {
       site,
       sites: [site ?? "null", ...session.frames].sort(),
       ...(lockedDown ? { tls: session.tls } : {}),
-      ...(this.#reportsDocuments
-        ? { document: `${session.name}-doc-${session.documents}` }
-        : {}),
     };
   }
 

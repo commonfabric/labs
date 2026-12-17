@@ -63,9 +63,9 @@ export class BrowsingAnswerSlot {
    * selects from it can be found, when the page is on one site and has no
    * frame of another, so that the text is that site's. `credentialed` says
    * whether the session is locked-down, and `written` whether an agent of the
-   * run may have put text into the page's document. The page's address and
-   * whether it loaded securely are the host's, as the result reported them;
-   * an address the host gave by its origin alone is none.
+   * run may have put text into the session. The page's address and whether it
+   * loaded securely are the host's, as the result reported them; an address
+   * the host gave by its origin alone is none.
    */
   notePageText(
     page: BrowserHostPage,
@@ -82,12 +82,17 @@ export class BrowsingAnswerSlot {
       site !== null && site !== undefined &&
       (page.sites ?? [site]).every((each) => each === site)
     ) {
-      const url = withoutFragment(page.url);
+      // A host reports a document opened from a handle's value by its origin
+      // alone, which is no address of the page.
+      const shown = page.url.split("#")[0];
+      const url = URL.parse(shown)?.origin === shown
+        ? undefined
+        : addressOf(page.url);
       this.#texts.push({
         text,
         site,
         confidentiality,
-        ...(URL.parse(url)?.origin !== url ? { url } : {}),
+        ...(url !== undefined ? { url } : {}),
         ...(page.tls === true ? { secure: true as const } : {}),
         credentialed,
         observedAt,
@@ -137,7 +142,7 @@ export class BrowsingAnswerSlot {
  * fragment where the host gave more than its origin, whether the host
  * reported that it loaded over https with a certificate it accepted, whether
  * the session is locked-down, when, and whether an agent of the run may have
- * put text into its document.
+ * put text into its session.
  */
 export interface BrowsingPageRead {
   site: string;
@@ -314,8 +319,18 @@ const asShown = (text: string, wanted: string): string =>
       .join("\\s+"),
   ).exec(text)?.[0] ?? wanted;
 
-/** `url` without its fragment, which never reached the network. */
-const withoutFragment = (url: string): string => {
-  const at = url.indexOf("#");
-  return at === -1 ? url : url.slice(0, at);
+/**
+ * `url` without its fragment, which never reached the network, and without
+ * a user name or password, which a display must not show.
+ */
+const addressOf = (url: string): string => {
+  const parsed = URL.parse(url);
+  if (parsed === null) {
+    const at = url.indexOf("#");
+    return at === -1 ? url : url.slice(0, at);
+  }
+  parsed.hash = "";
+  parsed.username = "";
+  parsed.password = "";
+  return parsed.href;
 };

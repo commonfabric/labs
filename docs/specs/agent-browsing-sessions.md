@@ -1587,17 +1587,18 @@ authority on it, and the text does not carry `NetworkProvenance`. The atom is
 bound to the whole text by its digest, so a value that repeats part of a
 passage does not carry it.
 
-The harness gives no atom to a passage from a document that an agent of the
-run may have put text into: one it ran `evaluate` in, gave input with
-`fill`, `type`, `select` or `press`, or handed to the person, and the
-document a locked-down session taken over from an earlier job shows when the
-run takes it over. `BrowsingSessions` records these per document, by the
-`document` the browser host names on each page. A document the host newly
-commits starts clean; a `history.pushState` keeps the document. A host that
-names no documents leaves every later document of such a session without
-the atom. Such a passage keeps its text and label.
+The harness gives no atom to a passage read in a session that an agent of
+the run may have put text into before the read: one it ran `evaluate` in,
+gave input with `fill`, `type`, `select` or `press`, or handed to the
+person, and a locked-down session the run took over from an earlier job.
+`BrowsingSessions` records these per session, before it sends the
+operation, and a session stays recorded for the rest of its life, since a
+page can bring back what was entered from its history or from the
+session's storage. A run that needs a read the atom can vouch for opens a
+new session. Such a passage keeps its text and label.
 
-The passage also keeps the page's address, without its fragment, labeled
+The passage also keeps the page's address, without its fragment or any user
+name or password, labeled
 with the passage's label and the `url-address` clause of the site (CFC BD24),
 since an address can hold an account's identifier or a signed query. The
 person's display admits that clause, so it can link to the page; no other
@@ -1619,7 +1620,7 @@ cited and at most 50 of them, as `passage` events
 `{ url, label }` where it has one, and the job's record lists them as
 `passages`, so the address is kept at rest with the job's record under its
 label. A passage without `label.integrity`, because the run wrote into its
-document or because it was stored before passages carried the atom, is read
+session or because it was stored before passages carried the atom, is read
 by its label alone, with no claim of where it came from. A browsing run's answer is its
 text, since such a run has no result schema.
 CFS's `agent.job-status` passes the list through, and the Weaver shows each

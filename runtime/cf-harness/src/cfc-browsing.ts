@@ -134,8 +134,10 @@ export const BROWSER_PASSAGE_HARNESS = {
  * What a passage's text lets a reader believe (CFC BD34): that the harness
  * found this text, with each run of white space read as one space, in the
  * view a read showed the agent, which the harness may have shortened, of a
- * document every frame of which was on `site`, and which no agent of the run
- * had run a script in, given input or handed to the person; when the harness
+ * document every frame of which was on `site`, in a session that, before that
+ * read, no agent of the run had run a script in, given input or handed to the
+ * person, and that the run had not taken over from an earlier job; when the
+ * harness
  * recorded that read; and, where `secure` is set, that the document loaded
  * over https with a certificate the engine accepted with no exception. Every
  * field is that of the read the text was found in, from the harness's

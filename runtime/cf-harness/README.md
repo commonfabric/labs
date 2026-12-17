@@ -4410,13 +4410,14 @@ run's sessions keep. The main agent cites a passage in its answer to the person
 as `[[passage-…]]`, and each of its tools refuses an input that names one. Each
 passage also carries, from the harness's record of the read, a `BrowserObserved`
 atom (CFC BD34) naming the site, the digest of the text, whether the page loaded
-securely, and when it was read, unless an agent of the run ran a script in the
-page's document, gave it input or handed it to the person
-(`BrowsingSessions.wroteInto()`), and the page's address under its `url-address`
-clause, which only the person's display admits (`src/tools/answer.ts`). The
-agent runner keeps the passages a completed answer cites, with their labels and
-addresses, for the person's display, and for a later job of theirs whose ceiling
-admits a passage's label (CFC BD35).
+securely, and when it was read, unless, before the read, an agent of the run had
+run a script in the session, given it input or handed it to the person, or the
+run had taken it over from an earlier job (`BrowsingSessions.wroteInto()`), and
+the page's address under its `url-address` clause, which only the person's
+display admits (`src/tools/answer.ts`). The agent runner keeps the passages a
+completed answer cites, with their labels and addresses, for the person's
+display, and for a later job of theirs whose ceiling admits a passage's label
+(CFC BD35).
 
 The run records receipts (`src/contracts/browsing-receipt.ts`) through the
 embedder's callback: each subagent it starts, with its role, session, question
