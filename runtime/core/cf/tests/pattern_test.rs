@@ -1489,7 +1489,7 @@ export const team = test("only the roster reads the announcement", t => {
 }
 
 #[test]
-fn private_presence_is_visible_only_to_sessions_of_the_publisher() {
+fn private_presence_must_flow_to_every_reader_in_the_room() {
     let dir = scenario(
         r#"import { Confidential, CurrentPrincipal, handler, pattern, PatternState, Presence, present, UI } from "@commonfabric/pattern-language";
 type Private = readonly [
@@ -1515,6 +1515,137 @@ export const access = test("private presence", t => {
     ada.presses(button("Publish")),
     tab.sees(control("p", "").textContent, "Busy"),
     ben.sees(control("p", "").count, 0),
+    tab.sees(control("p", "").count, 0),
+    ada.presses(button("Publish")),
+    tab.sees(control("p", "").count, 0),
+    ada.sees(control("p", "").textContent, "Busy"),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn user_role_revokes_a_reader_on_commit() {
+    let dir = scenario(
+        r#"import { Confidential, handler, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+type State = {
+  recipient: Principal;
+  next: Principal;
+  note: Confidential<string, readonly [UserRole<"recipient">]>;
+};
+const transfer = handler<void, State>((_, s) => { s.recipient = s.next; });
+export default pattern((s: PatternState<State>) => ({
+  note: s.note, transfer: transfer(s)
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Inbox from "./main.tsx";
+export const access = test("transfer the note", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const inbox = Inbox({ recipient: ben, next: ada, note: "hello" });
+  return [
+    ben.sees(inbox.note, "hello"),
+    ada.sends(inbox.transfer, undefined),
+    ada.sees(inbox.note, "hello"),
+    ben.sees(inbox.note, "hello"),
+  ];
+});"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let failure = &report["tests"][0]["failure"];
+    assert_eq!(failure["line"], 11, "{report}");
+    assert_eq!(
+        failure["step"], r#"ben.sees(inbox.note, "hello")"#,
+        "{report}"
+    );
+    assert_eq!(failure["detail"], "query refused: Refused");
+}
+
+#[test]
+fn presence_defaults_publish_once_per_session_on_first_read() {
+    let dir = scenario(
+        r#"import { Default, handler, pattern, PatternState, Presence, present, UI } from "@commonfabric/pattern-language";
+type State = { status: Presence<Default<string, "online">> };
+const clear = handler<void, State>((_, s) => { s.status = undefined; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={clear(s)}>Clear</button>
+    {present(s.status).map(entry => <p>{entry.value}</p>)}
+  </div>
+}));"#,
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
+import Status from "./main.tsx";
+export const access = test("session defaults", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Status({});
+  return [
+    ada.sees(control("p", "").all.textContent, ["online"]),
+    ben.sees(control("p", "").all.textContent, ["online", "online"]),
+    ada.sees(control("p", "").all.textContent, ["online", "online"]),
+    ada.presses(button("Clear")),
+    ada.sees(control("p", "").all.textContent, ["online"]),
+    ben.sees(control("p", "").all.textContent, ["online"]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn presence_withholds_a_publication_without_the_required_integrity() {
+    let dir = scenario(
+        r#"import { Default, pattern, PatternState, Presence, present, RequiresIntegrity, UI } from "@commonfabric/pattern-language";
+type State = { status: Presence<RequiresIntegrity<Default<string, "Busy">, ["Reviewed"]>> };
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    {present(s.status).map(entry => <p>{entry.value}</p>)}
+  </div>
+}));"#,
+        r#"import { control, test } from "@commonfabric/pattern-language/test";
+import Status from "./main.tsx";
+export const access = test("publisher integrity", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = Status({});
+  return [
+    ada.sees(control("p", "").textContent, "Busy"),
+    ben.sees(control("p", "").all.textContent, ["Busy"]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn roster_changes_recheck_live_presence_grants() {
+    let dir = scenario(
+        r#"import { Confidential, Default, handler, pattern, PatternState, Presence, present, Principal, UI, UserRole } from "@commonfabric/pattern-language";
+type State = {
+  team: Principal[];
+  next: Principal[];
+  status: Presence<Confidential<Default<string, "online">, readonly [UserRole<"team">]>>;
+};
+const restrict = handler<void, State>((_, s) => { s.team = s.next; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={restrict(s)}>Restrict</button>
+    {present(s.status).map(entry => <p>{entry.value}</p>)}
+  </div>
+}));"#,
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
+import Status from "./main.tsx";
+export const access = test("remove a publisher", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Status({ team: [ada, ben], next: [ada] });
+  return [
+    ben.sees(control("p", "").count, 1),
+    ada.sees(control("p", "").count, 2),
+    ada.presses(button("Restrict")),
+    ada.sees(control("p", "").count, 1),
   ];
 });"#,
     );

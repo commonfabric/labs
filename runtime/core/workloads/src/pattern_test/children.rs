@@ -99,10 +99,10 @@ impl Instance<'_> {
     pub(super) fn project_children(
         &self,
         snap: &mut execution::Snapshot,
-        actor: client::BrowserSession,
-        policy: &client::BrowserPolicy,
         labels: &mut LabelDictionary,
     ) -> Result<()> {
+        let actor = &snap.browser;
+        let policy = &snap.policy;
         if self.children.committed.is_empty() {
             return Ok(());
         }
@@ -134,7 +134,7 @@ impl Instance<'_> {
             let provider = self.declaration(child.provider)?;
             let frame = child
                 .state
-                .snapshot_for(&provider, &actor, policy, labels)
+                .snapshot_for(&provider, actor, policy, labels)
                 .map_err(debug)?;
             if let Some(role) = policy.viewer_role {
                 host.world

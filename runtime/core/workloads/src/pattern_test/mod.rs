@@ -27,6 +27,7 @@ mod controls;
 mod effects;
 mod execution;
 mod gesture;
+mod presence;
 mod setup;
 mod value;
 
@@ -223,8 +224,6 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
 
 struct SessionRow {
     row: Row,
-    // First publication number and labeled value for each active field.
-    publications: Map<FieldId, (u64, Datum)>,
     order: Option<(u64, TimedLabel)>,
 }
 
@@ -236,6 +235,7 @@ struct Instance<'a> {
     creator: Text,
 
     sessions: Map<usize, Map<RowKey, SessionRow>>,
+    rooms: Map<FieldUse, presence::Room>,
 }
 struct Runner<'a> {
     space_id: [u8; 32],

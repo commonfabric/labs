@@ -11,7 +11,10 @@ declare const subset: unique symbol;
 type Step = { readonly [step]: true };
 
 /** A control in one instance's rendered view. */
-type Selector = { readonly [selector]: true };
+type Selector = { readonly [selector]: "single" };
+
+/** An intermediate selector path that cannot be observed or activated. */
+type Matches = { readonly [selector]: "all" };
 
 /** A rendered property evaluated by `sees()` in the acting session. */
 type Observation<T> = { readonly [observation]: T };
@@ -24,7 +27,7 @@ type Property<T, All extends boolean> = Observation<
 /** Rendered properties and attributes exposed by the native test compiler. */
 type Properties<All extends boolean> = {
   /** Number of matches, available only on the selector. */
-  readonly count: Observation<All extends true ? never : number>;
+  readonly count: All extends true ? Matches : Observation<number>;
 
   /** Text of the projected children. */
   readonly textContent: Property<string, All>;
@@ -65,7 +68,7 @@ type Properties<All extends boolean> = {
 /** A selector with observations for unique and repeated matches. */
 type Control = Selector & Properties<false> & {
   /** Properties of every match. */
-  readonly all: Properties<true>;
+  readonly all: Matches & Properties<true>;
 };
 
 /** The exports visible to the principal performing this step. */
@@ -73,7 +76,10 @@ interface Reads {
   /** Reads a value or evaluates a parameterized query at this step. */
   read<T>(
     output: T extends
-      Selector | Observation<unknown> | ((...args: never[]) => unknown) ? never
+      | Selector
+      | Matches
+      | Observation<unknown>
+      | ((...args: never[]) => unknown) ? never
       : T,
   ): T;
   read<P, R>(
@@ -153,7 +159,9 @@ interface Actor extends Principal {
 
   /** Compares a view's current value. */
   sees<T>(
-    output: T extends Selector | ((...args: never[]) => unknown) ? never : T,
+    output: T extends Selector | Matches | ((...args: never[]) => unknown)
+      ? never
+      : T,
     expected: NoInfer<Expected<T extends Observation<infer V> ? V : T>>,
   ): Step;
 
