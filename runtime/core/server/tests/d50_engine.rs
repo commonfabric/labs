@@ -914,10 +914,28 @@ fn assert_subscription_end(
 
 #[test]
 fn export_only_refusal_ends_the_local_space_wish_and_keeps_its_sibling() -> HostResult<()> {
+    check_export_refusal(Pressure::None)
+}
+
+#[test]
+fn backpressure_clears_a_refused_wish_and_resyncs_its_sibling() -> HostResult<()> {
+    check_export_refusal(Pressure::Full)?;
+    check_export_refusal(Pressure::AlreadyInvalidated)?;
+    check_export_refusal(Pressure::AfterRemoval)
+}
+
+enum Pressure {
+    None,
+    Full,
+    AlreadyInvalidated,
+    AfterRemoval,
+}
+
+fn check_export_refusal(pressure: Pressure) -> HostResult<()> {
     let dir = tempfile::tempdir()?;
     let principal = principal(1);
     let actor = ActingSession {
-        id: SessionId(3),
+        id: SessionId(1),
         principal,
     };
     let mut plan = wish_views(WishSource::Space);
@@ -968,6 +986,7 @@ fn export_only_refusal_ends_the_local_space_wish_and_keeps_its_sibling() -> Host
         assert!(render.starts_with(b"CRAB\x01\x00"), "{render:?}");
         Ok(render)
     };
+    let mut baselines = Vec::new();
     for request in requests {
         let ViewReply::Delivery(mut first) = engine.subscribe(
             CoreRead {
@@ -976,14 +995,13 @@ fn export_only_refusal_ends_the_local_space_wish_and_keeps_its_sibling() -> Host
                 worlds: &mut worlds,
             },
             actor,
-            request,
+            request.clone(),
         )?
         else {
             panic!("expected a baseline")
         };
         first.seq = first.sub_id.into();
-        let render = paint(&mut browser, ServerMessage::First(first))?;
-        assert!(render.len() > 14);
+        baselines.push((request, first));
     }
     let advance = |browser: &mut commonfabric_core_abi::Core,
                    seq,
@@ -1023,10 +1041,82 @@ fn export_only_refusal_ends_the_local_space_wish_and_keeps_its_sibling() -> Host
     )?;
     assert!(delivery.disconnect.is_empty());
     assert_subscription_end(&delivery, report.durable.generation, actor.id, 7)?;
-    let clear = delivery.frames.remove(&actor.id).unwrap();
+    let clear = &delivery.frames[&actor.id];
     assert_eq!(clear.deltas.len(), 1);
     assert_eq!(clear.deltas[0].sub_id, 1);
-    let render = advance(&mut browser, 3, clear)?;
+    let (render, next_seq) = if matches!(pressure, Pressure::None) {
+        for (_, first) in baselines {
+            assert!(paint(&mut browser, ServerMessage::First(first))?.len() > 14);
+        }
+        (
+            advance(&mut browser, 3, delivery.frames.remove(&actor.id).unwrap())?,
+            4,
+        )
+    } else {
+        use commonfabric_core_server::{
+            protocol::SubscriptionDelta,
+            queue::{BatchDelivery, FrameDelivery, Limits, SpaceConfig},
+        };
+        // A sibling delta at the current position occupies the only slot.
+        // A second forces resynchronization even without the removal.
+        let sibling = &baselines[1].1;
+        let fill = || {
+            let frame = FrameDelivery {
+                deltas: vec![SubscriptionDelta {
+                    sub_id: sibling.sub_id,
+                    request_id: None,
+                    positions: sibling.positions,
+                    delta: vec![],
+                }],
+                ..Default::default()
+            };
+            BatchDelivery {
+                frames: [(actor.id, frame)].into(),
+                ..Default::default()
+            }
+        };
+        let queued = match pressure {
+            Pressure::Full => vec![fill(), delivery],
+            Pressure::AlreadyInvalidated => vec![fill(), fill(), delivery],
+            Pressure::AfterRemoval => vec![delivery, fill(), fill()],
+            Pressure::None => unreachable!(),
+        };
+        let config = SpaceConfig {
+            id: vec![8; 32],
+            database: dir.path().join("space"),
+            limits: Limits {
+                max_outbound_messages: 1,
+                ..Default::default()
+            },
+        };
+        let mut messages = config
+            .drain_for_testing_only(
+                principal,
+                baselines,
+                queued,
+                &mut engine,
+                SpaceResources {
+                    sequencer: &mut seq,
+                    labels: &mut labels,
+                    worlds: &mut worlds,
+                    admission_work: Default::default(),
+                },
+            )?
+            .into_iter();
+        for _ in 0..2 {
+            assert!(paint(&mut browser, messages.next().unwrap())?.len() > 14);
+        }
+        let removal = messages.next().expect("missing terminal removal");
+        assert!(
+            matches!(&removal, ServerMessage::Frame(frame) if frame.deltas.len() == 1 && frame.deltas[0].sub_id == 1)
+        );
+        let render = paint(&mut browser, removal)?;
+        let replacement = messages.next().expect("missing sibling resync");
+        assert!(matches!(&replacement, ServerMessage::First(first) if first.sub_id == 2));
+        paint(&mut browser, replacement)?;
+        assert!(messages.next().is_none());
+        (render, 5)
+    };
     // Each view has one scalar hole. Only the first mount loses its value.
     let hole_update = |render: &[u8]| {
         let mut read = commonfabric_core_protocol::wire::Reader::new(render).unwrap();
@@ -1074,7 +1164,11 @@ fn export_only_refusal_ends_the_local_space_wish_and_keeps_its_sibling() -> Host
     let updates = &delivery.frames[&actor.id].deltas;
     assert_eq!(updates.len(), 1);
     assert_eq!(updates[0].sub_id, 2);
-    let render = advance(&mut browser, 4, delivery.frames.remove(&actor.id).unwrap())?;
+    let render = advance(
+        &mut browser,
+        next_seq,
+        delivery.frames.remove(&actor.id).unwrap(),
+    )?;
     let (updated, value) = hole_update(&render);
     assert_ne!(updated, cleared);
     assert_eq!(value, Scalar::Int(43));

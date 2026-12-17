@@ -818,8 +818,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     .or_insert_with(|| (acting, HashSet::new()));
                 if message.space != queue.id {
                     refusal(sub_id, request_id, Refusal::Refused)
-                } else if active.len() >= queue.limits.max_subscriptions_per_session
-                    && !active.contains(&sub_id)
+                } else if !active.contains(&sub_id)
+                    && active.len() + session.clearing()
+                        >= queue.limits.max_subscriptions_per_session
                 {
                     refusal(
                         sub_id,
@@ -1120,9 +1121,16 @@ impl Subscriptions {
                 session.closed.cancel();
             }
         }
+        let mut ended = HashMap::<_, Vec<_>>::new();
+        for &(id, sub, _) in &refusals {
+            ended.entry(id).or_default().push(sub);
+        }
         for (id, frame) in frames {
             if let Some(session) = active.get(&id) {
-                session.send(ServerMessage::Frame(frame));
+                session.enqueue(
+                    ServerMessage::Frame(frame),
+                    ended.get(&id).map_or(&[], Vec::as_slice),
+                );
             }
         }
         for (session, outcome) in overflow {
@@ -1208,6 +1216,70 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+impl SpaceConfig {
+    /// Runs checked engine deliveries through a paused writer, then drains
+    /// its queue and all requested replacements in socket order.
+    #[doc(hidden)]
+    pub fn drain_for_testing_only(
+        &self,
+        principal: commonfabric_core_store::events::PrincipalId,
+        baselines: Vec<(SubscribeMessage, FirstMessage)>,
+        batches: Vec<BatchDelivery>,
+        core: &mut ExecSpaceCore,
+        resources: SpaceResources,
+    ) -> HostResult<Vec<ServerMessage>> {
+        let queue = self.queue(true)?;
+        let (session, mut output) = queue.connect(principal, principal).ok_or("Session limit")?;
+        let actor = session.acting;
+        let mut subscribed = Subscriptions::default();
+        let mut messages = Vec::new();
+        let mut active = HashSet::new();
+        for (request, first) in baselines {
+            active.insert(request.sub_id);
+            session.subscribed(request);
+            session.send(ServerMessage::First(first));
+            let bytes = session
+                .next_write(Some(output.try_recv()?))
+                .ok_or("Missing first")?;
+            messages.push(ServerMessage::decode(&bytes)?);
+        }
+        subscribed.sessions.insert(actor.id, (actor, active));
+        for batch in batches {
+            subscribed.deliver(&queue, batch, &[], &[])?;
+        }
+        let mut worker = Worker {
+            core,
+            worlds: resources.worlds,
+            sequencer: resources.sequencer,
+            labels: resources.labels,
+            subscribed: &mut subscribed,
+        };
+        loop {
+            while let Ok(wake) = output.try_recv() {
+                if let Some(bytes) = session.next_write(Some(wake)) {
+                    messages.push(ServerMessage::decode(&bytes)?);
+                }
+            }
+            if session.closed.is_cancelled() {
+                return Err("Writer closed under backpressure".into());
+            }
+            if !session.begin_resync() {
+                return Ok(messages);
+            }
+            let request = session.resync_request().ok_or("Missing replacement")?;
+            worker.view(
+                &queue,
+                Request {
+                    session: session.clone(),
+                    message: ClientMessage::Subscribe(request),
+                    size: 0,
+                },
+                true,
+            )?;
+        }
+    }
 }
 
 #[test]
