@@ -26,9 +26,13 @@ use commonfabric_core_exec::{
     space_instance::{Session, SpaceInstance},
 };
 use commonfabric_core_ir::plan::{
-    FieldId, HandlerId, PlanHash, RelationId, VerbId, decode_hashed_executable,
+    FieldId, HandlerId, PlanHash, RelationId, VerbId, ViewId, decode_hashed_executable,
 };
 use commonfabric_core_kernel::LabelDictionary;
+use commonfabric_core_protocol::{
+    describe::row_binding,
+    payload::{Edit, decode_projection},
+};
 use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
@@ -285,8 +289,9 @@ type Board = {
   entries: Default<{ name: string }[], []>;
   topic?: Wish<string, "space", "topic">;
 };
-const file = handler<void, Pick<Board, "title">>((_, s) => {
+const file = handler<void, Pick<Board, "title" | "entries">>((_, s) => {
   s.title = "Filed";
+  s.entries.push({ name: "Letter" });
 });
 export const Inbox = pattern((s: PatternState<Board>) => ({
   file: file(s),
@@ -337,10 +342,15 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
     (hash, lock, *other.as_bytes())
 }
 
-async fn subscribe_inbox(browser: &mut socket::Socket, other: [u8; 32], view: u32) -> FirstMessage {
+async fn subscribe_inbox(
+    browser: &mut socket::Socket,
+    other: [u8; 32],
+    view: u32,
+    sub_id: u32,
+) -> FirstMessage {
     let request = ClientMessage::Subscribe(SubscribeMessage {
-        sub_id: 2,
-        request_id: 43,
+        sub_id,
+        request_id: 41 + sub_id,
         space: installed::id(7).to_vec(),
         instance: other.to_vec(),
         view,
@@ -361,7 +371,7 @@ async fn subscribe_inbox(browser: &mut socket::Socket, other: [u8; 32], view: u3
     let ServerMessage::First(first) = first else {
         panic!("{first:?}")
     };
-    assert_eq!(first.sub_id, 2);
+    assert_eq!(first.sub_id, sub_id);
     first
 }
 
@@ -380,7 +390,7 @@ async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() 
         root_lock.views.active["entry#Topics.[UI]"],
     )
     .await;
-    subscribe_inbox(&mut browser, other, view).await;
+    subscribe_inbox(&mut browser, other, view, 2).await;
 
     let mut event = socket::browser_event(&browser, 7, hash, &[8; 32]);
     event.subscription = 2;
@@ -424,11 +434,23 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     )
     .await;
     let export = lock.views.active["entry#Inbox.listing"];
-    let first = subscribe_inbox(&mut browser, other, export).await;
-    let binding = &first.dictionaries.identifiers;
-    assert_eq!(binding.len(), 73);
-    assert_eq!(&binding[36..68], &hash.0);
-    assert_eq!(&binding[68..72], &export.to_le_bytes());
+    let first = subscribe_inbox(&mut browser, other, export, 2).await;
+    let binding = row_binding(&first.dictionaries.identifiers, [2].into_iter(), 2)
+        .unwrap()
+        .unwrap();
+    assert_eq!(binding.instance, other);
+    assert_eq!(binding.plan_hash, hash);
+    assert_eq!(binding.view, export);
+    assert!(!binding.has_more);
+    let listing = |frame: &FrameMessage| {
+        let subs = frame.deltas.iter().map(|d| d.sub_id);
+        assert_eq!(
+            row_binding(&frame.dictionaries.identifiers, subs, 2).unwrap(),
+            Some(binding)
+        );
+        let row = frame.deltas.iter().find(|d| d.sub_id == 2).unwrap();
+        decode_projection(&row.delta, true).unwrap()
+    };
 
     let mut root = socket::browser_event(&browser, 7, root_hash, &[9; 32]);
     root.arguments.clear();
@@ -439,20 +461,54 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     assert!(engine.positions.space > ui.positions.space);
     let row = frame.deltas.iter().find(|d| d.sub_id == 2).unwrap();
     assert!(row.positions.space > first.positions.space, "{row:?}");
-    assert_eq!(&frame.dictionaries.identifiers[8..81], binding);
+    assert!(listing(&frame).is_empty());
 
-    // The browser consumes only the UI baseline and the mixed frame.
-    // Give those two deliveries consecutive browser ordinals.
-    let mut core = Core::default();
-    let mut mixed = frame.clone();
-    mixed.seq = ui.seq + 1;
-    for message in [ServerMessage::First(ui), ServerMessage::Frame(mixed)] {
-        let result = core.deliver(&message.encode().unwrap());
-        assert!(result.starts_with(b"CRAB\x01\x00"), "{result:?}");
-    }
+    // Replay each browser subscription with consecutive local ordinals.
+    let deliver = |mut baseline: FirstMessage, mut mixed: FrameMessage| {
+        let mut core = Core::default();
+        baseline.seq = 1;
+        mixed.seq = 2;
+        for message in [ServerMessage::First(baseline), ServerMessage::Frame(mixed)] {
+            let result = core.deliver(&message.encode().unwrap());
+            assert!(
+                result.starts_with(b"CRAB\x01\x00"),
+                "{result:?} {message:?}"
+            );
+        }
+    };
+    deliver(ui, frame.clone());
 
     send(&mut browser, &root).await;
     assert_eq!(receipt(&mut browser, &root).await, frame.outcomes[0].kind);
+
+    // A write to Inbox changes both the rendered title and the exported list.
+    let inbox = subscribe_inbox(
+        &mut browser,
+        other,
+        lock.views.active["entry#Inbox.[UI]"],
+        3,
+    )
+    .await;
+    let mut file = socket::browser_event(&browser, 7, hash, &[10; 32]);
+    file.subscription = 3;
+    file.instance = other.to_vec();
+    file.arguments.clear();
+    file.handler = HandlerId(lock.exports.active["verb:entry#Inbox.file"]);
+    send(&mut browser, &file).await;
+    let update = expect_subscription_update(&mut browser, &[2, 3], Some(10), "Letter").await;
+    let changes = listing(&update);
+    let edits = &changes[&(ViewId(export), 0)];
+    let letter = commonfabric_core_store::schema::Value::text(&"Letter".into());
+    assert!(edits.iter().any(|edit| {
+        let Edit::Update { fields, .. } = edit else {
+            return false;
+        };
+        fields
+            .values()
+            .flatten()
+            .any(|field| field.value.as_ref() == Some(&letter))
+    }));
+    deliver(inbox, update);
     drop(browser);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

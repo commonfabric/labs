@@ -485,6 +485,48 @@ impl Described {
     }
 }
 
+/// Resolves a row binding in delivery order. A mixed frame places its
+/// exported deltas last and its counted binding block before browser policies.
+pub fn row_binding(
+    identifiers: &[u8],
+    subscriptions: impl ExactSizeIterator<Item = u32>,
+    sub_id: u32,
+) -> Result<Option<crate::payload::RowBinding>> {
+    use crate::payload::{MAX_ITEMS, MIXED_FRAME, ROW_BINDING_BYTES, RowBinding};
+
+    if identifiers.is_empty() {
+        return Ok(None);
+    }
+    let mut read = Reader::payload(identifiers);
+    let total = subscriptions.len();
+    let mut subscriptions = subscriptions.peekable();
+    // A flat subscription ID can itself be u32::MAX.
+    let flat_with_marker = subscriptions.peek() == Some(&u32::MAX)
+        && total.checked_mul(ROW_BINDING_BYTES) == Some(identifiers.len());
+    let mut skip = 0;
+    if identifiers.starts_with(&MIXED_FRAME) && !flat_with_marker {
+        read.u32()?;
+        let count = read.count(MAX_ITEMS, ROW_BINDING_BYTES)?;
+        if count == 0 || count > total {
+            return Err(Error::Encoding);
+        }
+        skip = total - count;
+        read = Reader::payload(read.take(count * ROW_BINDING_BYTES)?);
+    }
+    let mut selected = None;
+    for sub in subscriptions.skip(skip) {
+        let (id, binding) = RowBinding::read(&mut read)?;
+        if id != sub {
+            return Err(Error::Encoding);
+        }
+        if id == sub_id {
+            selected = Some(binding);
+        }
+    }
+    read.finish()?;
+    selected.ok_or(Error::Encoding).map(Some)
+}
+
 /// Verifies the producer's identity and schema before replacing the browser
 /// metadata with the row client's smaller interface binding.
 pub fn matches_first(

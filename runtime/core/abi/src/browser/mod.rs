@@ -264,10 +264,7 @@ impl Core {
                 let bindings = if identifiers.remaining().starts_with(&MIXED_FRAME) {
                     identifiers.take(4)?;
                     table(&mut identifiers, ROW_BINDING_BYTES, |r| {
-                        let id = r.u32()?;
-                        r.take(32 + 32 + 4)?;
-                        boolean(r)?;
-                        Ok((id, ()))
+                        Ok((RowBinding::read(r)?.0, ()))
                     })?
                 } else {
                     PlanTable::new()
@@ -484,11 +481,6 @@ fn plans(bytes: &[u8]) -> Result<Vec<PlanBytes>> {
 }
 
 use evidence::decode as decode_binary;
-
-// A count outside the policy limit introduces a counted block of row
-// bindings before the ordinary policy table on a mixed Engine frame.
-const MIXED_FRAME: [u8; 4] = u32::MAX.to_le_bytes();
-const ROW_BINDING_BYTES: usize = 4 + 32 + 32 + 4 + 1;
 
 fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>> {
     if table.is_empty() {

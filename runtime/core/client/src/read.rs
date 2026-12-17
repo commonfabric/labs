@@ -12,13 +12,13 @@ use std::{
 use tokio::time::timeout;
 
 use commonfabric_core_address::parse_strict;
-use commonfabric_core_protocol::payload::{Changes, Edit, Field, decode_projection};
+use commonfabric_core_protocol::payload::{Changes, Edit, Field, RowBinding, decode_projection};
 use commonfabric_core_protocol::protocol::{
     Dictionaries, ReadOptions, ServerMessage, SubscribeMessage, ViewWindow,
 };
 use commonfabric_core_protocol::{
     administration::on_branch,
-    describe::{Describe, Described, Export, ExportKind},
+    describe::{Describe, Described, Export, ExportKind, row_binding},
     resolve::{Kind, Resolve, Resolved, ResolvedMessage, released_rows},
 };
 
@@ -532,14 +532,9 @@ impl FollowHandle {
         let packet = self.packet().await.map_err(ClientError::classify)?;
         // A plan can change between resolution and subscription, or while
         // following. Never name a field using a different plan's interface.
-        let binding = packet
-            .dictionaries
-            .identifiers
-            .chunks_exact(73)
-            .find(|entry| entry[..4] == self.id.to_le_bytes());
         if let Some(plan) = self.plan
-            && let Some(binding) = binding
-            && binding[36..68] != plan.0
+            && let Some(binding) = packet.binding
+            && binding.plan_hash != plan
         {
             self.cache.lock().unwrap().clear();
             return Err(ClientError::Refused {
@@ -550,7 +545,7 @@ impl FollowHandle {
         let export = self
             .export
             .as_ref()
-            .filter(|e| binding.is_none_or(|entry| entry[68..72] == e.id.to_le_bytes()));
+            .filter(|e| packet.binding.is_none_or(|entry| entry.view == e.id));
         TypedDelivery::decode(packet, export).map_err(ClientError::classify)
     }
 
@@ -585,6 +580,12 @@ impl FollowHandle {
         match message {
             ServerMessage::First(m) if m.sub_id == self.id && m.request_id == self.id => {
                 Ok(Packet {
+                    binding: row_binding(
+                        &m.dictionaries.identifiers,
+                        std::iter::once(m.sub_id),
+                        self.id,
+                    )
+                    .map_err(|_| "Invalid row binding")?,
                     rows: m.rows,
                     delta: false,
                     positions: m.positions,
@@ -593,12 +594,19 @@ impl FollowHandle {
                 })
             }
             ServerMessage::Frame(m) if !initial => {
+                let binding = row_binding(
+                    &m.dictionaries.identifiers,
+                    m.deltas.iter().map(|d| d.sub_id),
+                    self.id,
+                )
+                .map_err(|_| "Invalid row binding")?;
                 let d = m
                     .deltas
                     .into_iter()
                     .find(|d| d.sub_id == self.id)
                     .ok_or("Missing subscription delta")?;
                 Ok(Packet {
+                    binding,
                     rows: d.delta,
                     delta: true,
                     positions: d.positions,
@@ -612,6 +620,7 @@ impl FollowHandle {
 }
 
 pub(crate) struct Packet {
+    binding: Option<RowBinding>,
     pub rows: Vec<u8>,
     pub delta: bool,
     pub positions: commonfabric_core_protocol::protocol::Positions,
