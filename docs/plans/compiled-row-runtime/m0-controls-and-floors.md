@@ -164,7 +164,7 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F4 | A check of 1,000 label identifiers against a memo table |
   | F5 | One event: a function that reads one row, looks up one pair of labels in the memo table, writes one row, and adjusts one tally |
   | F6 | One transaction that writes one row and one log record, with one sync |
-  | F7 | One transaction that writes 100 rows and one log record, with one sync |
+  | F7 | One transaction that writes 100 rows and one log record, with one sync (also taken at 51 rows for a caught-up export relation and its watermark row) |
   | F8 | Two transactions in two database files, each with one sync, the second started when the first is durable |
   | F9 | Opening a database file and reading the pages for one indexed lookup, for 1 file, for 3 files in parallel, for 20 files in parallel, and for 100 files in parallel |
   | F10 | Loading 10,000 rows from SQLite into column arrays |
@@ -197,7 +197,7 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F37 | The resident memory of a process that holds F30's window, F31's window, and F32's window open and reads each again after each of 1,000 writes of F34, with a page cache of 64 MiB, less the resident memory of the same process on an empty file. And the size of the file as a multiple of the bytes of text it holds. Each is one figure at each size, read from outside the process, and not a series of samples. |
   | F38 | Verifying one ML-DSA-65 signature over a 256-byte message against an already-decoded public key in memory |
   | F39 | Checking one 16-byte keyed hash over a 128-byte frame and updating one row in a persistent 256-row column chunk in memory, with no SQLite call and no sync |
-  | F40 | Swapping an atomic `Arc` snapshot head and running a two-rank diamond wave ($C \to \{B_1, B_2\} \to A$) across space worker threads, where each rank reads the upstream snapshot array in memory and updates one derived slot |
+  | F40 | Swapping an atomic `Arc` snapshot head and running a two-rank diamond wave ($C \to \{B_1, B_2\} \to A$) across space worker threads, where each rank reads the upstream snapshot array in memory and updates one derived slot (also reporting its single-head atomic `Arc` swap alone) |
   | F41 | Computing both SHA-256 digests of CLIENT-65: `snapshot_digest` over five 32-byte bindings, five 64-byte canonical label records, and one 32-byte component provenance record, and `discloses_digest` over the five 32-byte values |
   | F42 | The arena and resident memory added by one per-viewer-class 50-row sorted window cursor and two-entry binding map over a shared 10,000-row column array in Rust, measured across 16 viewer classes as one figure (TGT-18) |
   | F43 | Dropping one session's 32-row persistent-chunk overlay root in memory, rebasing one remaining provisional text edit onto the durable string, and queueing revert deltas for four subscriber sockets |
@@ -238,12 +238,13 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | Waking a space parked on disk | F9 for one file + F1 in SQLite |
   | Read a mounted wish or foreign instance export whose published revision has not changed | F11 |
   | A join across two spaces | F3 across two sets of arrays |
-  | Hot one-hop derived view propagation in memory | F5 |
+  | Hot one-hop derived view propagation in memory | F5 + F40's single-head atomic `Arc` swap |
   | Hot three-hop diamond propagation ($C \to \{B_1, B_2\} \to A$) | F40 |
   | Hot fan-out from one producer commit to 100 open consumer spaces | F13 |
-  | Cross-space membership revocation across two derived hops | F4 + F40 |
+  | Hot cross-space membership revocation propagation in memory | F4 + F40 |
   | A rule fired across spaces, through both commits | 2 × F5 + F8 |
-  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 + 2 × F6 (or F9 for 3 files in parallel + F12 for a one-shot `once` read) |
+  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 + 2 × (F7 taken at 51 rows) |
+  | Cold three-hop chain read once | F9 for 3 files in parallel + F12 |
   | A summary from 100 spaces in parallel | F13 |
   | The same with all 100 spaces parked | F9 for 100 files |
   | A read from a mirror under a current lease | F1 in memory |
@@ -310,8 +311,10 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   identifier no parked or open row of "Rulings needed" cites, and on a
   built requirement of such a row that has no marker.
 - **Tests.** T-TGT-1: the script fails if a target row lacks a floor or
-  its sum of floors from M0.7's table, lacks a control where one exists,
-  or lacks its counts. A row for today's runtime carries the counts that
+  its sum of floors from M0.7's table (or the named asserting test where
+  TGT-18 gives a size, wire, or count bound no floor), lacks a control or a
+  recorded reason today's runtime has no counterpart (TGT-15, TGT-16), or
+  lacks its counts. A row for today's runtime carries the counts that
   runtime can report, and names each count it cannot. The marker script
   has tests of its own over a fixture tree and a fixture table of rows: it
   passes when every marker names a requirement an unruled row cites and
@@ -326,9 +329,12 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
 
 ## Gate
 
-- Every end-to-end target has a control under the stated conditions, and
-  every server target has a control or a recorded reason.
-- Every target has a floor or a stated sum of floors, by M0.7's table.
+- Every end-to-end target and every server target has a control under the
+  stated conditions, or a recorded reason today's runtime has no counterpart
+  (TGT-15, TGT-16).
+- Every read, write, memory, rate, and disk-size target has a floor or a
+  stated sum of floors by M0.7's table, and every size, wire, or count bound
+  that TGT-18 gives no floor names the test that asserts it (T-TGT-1).
 - The reference machine is chosen and its sync is verified.
 - The owner has read the floors against the targets. A target whose floor
   already misses it is changed in the specification, or the design that

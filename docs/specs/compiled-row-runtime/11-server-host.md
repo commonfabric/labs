@@ -76,9 +76,12 @@ One process serves many spaces. Its threads are of five kinds:
   ([Client and rendering](09-client-and-rendering.md)). Frames are binary.
   Their payload is the encoding the `abi` crate defines, which the host
   passes to the core unparsed beyond the envelope it needs for routing: the
-  space (or `burst_slot` on a continuation `micro` frame, resolved from the
-  session's open-burst table, CLIENT-113), the kind of message, and a
-  request identifier.
+  kind of message, the space (by full `SpaceId`, by the 32-byte
+  `space_digest` of [SPACE-1](21-spaces-and-membership.md#what-a-space-is) on
+  an opening `micro` frame or `seal`, or by `(session_slot, burst_slot)` on a
+  continuation `micro` frame resolved from the session's open-burst table,
+  CLIENT-113), and a request identifier on messages that pair a request with
+  a response or outcome (`micro` frames carry no request identifier).
 - **SERVER-9.** Every message kind has one specified byte encoding. A test
   encodes and decodes each kind. A size the server reports for a message is
   the length of its encoding.

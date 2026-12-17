@@ -43,7 +43,7 @@ success the sender may not observe, and retrieval.
   | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
-  | Optional sealed burst | A client sealing or replaying a micro-frame burst | Either `LiveBurst(burst_slot, burst_id, burst_created_at_ms, to_seq, chain_head)` on the burst's session or `ReplayBurst(burst_id, target_burst, burst_created_at_ms, coalesced_argument)` on recovery (CLIENT-115, CLIENT-116). Admitted or deferred with the invocation as an atomic two-event pair against SERVER-22's batch caps (or rejected with `pair-too-large` without consuming either key if an empty batch cannot fit both); once admitted, the burst runs first under `retry_key = burst_id` and the invocation runs second in the same batch under `client_event_id` |
+  | Optional sealed burst | A client sealing or replaying a micro-frame burst ahead of a second invocation | Either `LiveBurst(burst_slot, burst_id, after_burst_id, plan_hash, burst_created_at_ms, to_seq, chain_head)` on the burst's session or `ReplayBurst(burst_id, after_burst_id, target_burst, plan_hash, burst_created_at_ms, coalesced_argument)` when piggybacking recovery ahead of a distinct second invocation (CLIENT-115, CLIENT-116; standalone recovery of a burst alone sends an ordinary single `event` with `client_event_id = burst_id` and `sealed_burst = None`, and space-instance verbs of SPACE-25 disallow `sealed_burst` and are `rejected` as `invalid`). Admitted or deferred with the invocation as an atomic two-event pair against SERVER-22's batch caps (returning `busy` if `after_burst_id` is unsettled, or `rejected` with class `budget` and bound `batch-pair` of CALL-29 without consuming either key if an empty batch cannot fit both); once admitted, the burst runs first under `retry_key = burst_id` and the invocation runs second in the same batch under `client_event_id` |
   | Key slot, event sequence, and signature | The client or the shell | The session's key-indexed ML-DSA-65 interaction signature over `session_anchor` and `event_seq` (CLIENT-112), or signed gesture evidence where the action is trusted (CLIENT-65, SPACE-25) |
   | Request identifier | The client | Carried to the outcome and the deltas for tracing (SERVER-10). It identifies nothing durable. |
 
@@ -121,7 +121,7 @@ A client holds an event in one of these states:
 | --- | --- | --- |
 | Sent | The message left and no response has arrived | Waits |
 | Waiting | The last response was `busy` | Sends the same message after the stated time (CLIENT-24) |
-| Uncertain | The connection ended while the event was sent or waiting | For an ordinary event, re-signs under the new session's anchor and sends again, or queries `outcome` (CALL-18); for a reviewed action, queries `outcome` first without re-signing gesture evidence (CLIENT-112) |
+| Uncertain | The connection ended while the event was sent or waiting | For an ordinary event, re-signs under the new session's anchor and sends again, or queries `outcome` (CALL-18); for a reviewed action, queries `outcome` first without re-signing gesture evidence (CLIENT-112): applies if `Settled`, waits if `Admitted`, prompts for a fresh gesture if `NotRecorded` with `created_at_ms >= trimmed_before_ms`, and moves to `Unknowable` if `created_at_ms < trimmed_before_ms` |
 | Settled | An outcome arrived | Acts on it, and may forget the event |
 | Rejected | The response was `rejected` | Reports the reason. A corrected action is a new event with a new identifier. |
 | Unknowable | The event is uncertain and the retry window has passed | Reports that it cannot tell whether the action took effect, and reads the state the action would have changed |
@@ -130,19 +130,24 @@ A client holds an event in one of these states:
   its process ends retains the complete logical invocation of CALL-2:
   `client_event_id`, `target`, `created_at_ms`, `plan` hash, `arguments`,
   any predicting-client `dependencies` and `session-scope values`, and for
-  any unsettled burst its logical `(burst_id, target_burst,
-  burst_created_at_ms, coalesced_argument)` (or the signed message bytes
-  while on the same session). On a new session, ordinary events regenerate
-  `session_slot`, `event_seq`, any `ReplayBurst` encoding, and the
-  signature over the new `session_anchor` while keeping every logical field
-  unchanged; for an uncertain reviewed action (and any burst piggybacked on
-  one), the client queries `outcome` first for each key (CALL-18,
-  CLIENT-112, CLIENT-116), replays only an unrecorded `ReplayBurst`, and if
-  the reviewed action has no recorded outcome presents it on the refreshed
-  confirmed surface for a fresh gesture rather than re-signing old
-  evidence. A client that sends an action again under a new identifier has
-  asked for the action twice (STORE-16), and no rule of the server
-  protects it from that.
+  any unsettled burst its logical `(burst_id, after_burst_id, target_burst,
+  plan_hash, burst_created_at_ms, coalesced_argument)` (or the signed
+  message bytes while on the same session). On a new session, ordinary
+  events regenerate `session_slot`, `event_seq`, any `ReplayBurst` encoding
+  (or standalone recovery `event` with `client_event_id = burst_id` and
+  `sealed_burst = None`), and the signature over the new `session_anchor`
+  while keeping every logical field unchanged; for an uncertain reviewed
+  action (and any burst piggybacked on one), the client queries `outcome`
+  first for each key (CALL-18, CLIENT-112, CLIENT-116): applying `Settled`,
+  waiting until settled when `Admitted`, moving that key to `Unknowable`
+  without replaying or re-prompting when `NotRecorded` reports
+  `created_at_ms < trimmed_before_ms`, and when `created_at_ms >=
+  trimmed_before_ms` proves the key never ran, replaying an unrecorded
+  `burst_id` as a standalone single `event` first and presenting an
+  unrecorded reviewed action on the refreshed confirmed surface for a fresh
+  gesture rather than re-signing old evidence. A client that sends an action
+  again under a new identifier has asked for the action twice (STORE-16),
+  and no rule of the server protects it from that.
 
 ### What an outcome holds
 
@@ -187,15 +192,17 @@ enum Shown<T> { Value(T), Withheld }
 
   | Class | Stated when | Detail | Response or outcome |
   | --- | --- | --- | --- |
-  | `invalid` | The arguments do not decode against the event type | The position in the event type | `rejected` |
+  | `invalid` | The arguments do not decode against the event type, a `micro` or `seal` names a branch (LIFE-70), or a space-instance verb carries `sealed_burst` (SPACE-25) | The position in the event type | `rejected` |
   | `not-found` | The target or a reference names nothing this session may name: a missing row, a removed one, one the principal may not read, and a verb the caller's role does not admit are the same (DATA-61) | None | `rejected` |
   | `expired` | The created time is outside the retry window (STORE-17) | The window | `rejected` |
+  | `expired-burst` | A standalone `seal` or an `event` carrying `LiveBurst` names a burst whose seal deadline passed or whose live slot is no longer open on this session, leaving `burst_id` and `client_event_id` unconsumed for recovery (CLIENT-116) | The `burst_id` | `rejected` |
   | `dependency` | An event this one depends on was refused, or is not known (CLIENT-47) | The identifier of that event | Refused |
   | `handler` | The handler refused with `throw` (LANG-40) | The handler's text | Refused |
   | `policy` | A commit check refused a write or a flow | The record of LABEL-88 | Refused |
   | `guard` | A guard on a row version failed (STORE-22) | The row | Refused |
   | `evidence` | A trusted action's evidence is absent or does not verify (CLIENT-66) | Which covered field | Refused |
-  | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message is larger than one event may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message that is too large |
+  | `stale-render` | A reviewed action's `render_seq` delivery predates `history_floor` after a batch-log trim, so the historical render slice cannot be reconstructed and the shell must refresh and ask for a fresh gesture (CLIENT-68) | None | Refused |
+  | `budget` | The handler used its fuel, the event passed the hop bound (SERVER-27), a run or its commit reached another bound of the server, or the message (or `sealed_burst` pair) is larger than one event or one batch may be | The bound and its value (CALL-29) | Refused, and `rejected` for a message or pair rejected before admission |
   | `unavailable` | The commit relied on state of another space or server that could not be confirmed in time (XSPACE-34) | None | Refused |
 
   A detail is an observation and is delivered as CALL-15 says. A client
@@ -221,6 +228,7 @@ enum Shown<T> { Value(T), Withheld }
   | `call-depth` | A run's calls would nest deeper than a run's calls may ([CORE-73](04-core-execution.md#fuel)) |
   | `value-depth` | A value's records and arrays would nest deeper than a value's may (CORE-72) |
   | `unsealed-chain` | A session's unsealed `micro` chain would exceed `max_unsealed_frames` or `max_unsealed_bytes` ([CLIENT-115](09-client-and-rendering.md)) before a seal arrives |
+  | `batch-pair` | An `event` carrying a `sealed_burst` attachment and its burst together exceed what one empty batch of SERVER-22 admits ([CLIENT-115](09-client-and-rendering.md)). The message is `rejected` before admission without consuming either retry key so the caller seals the burst separately first |
 - **CALL-30.** Each bound of CALL-29 is a constant of the deployment, and
   `welcome` states the two a client sizes an event by, the largest event
   and the largest value
@@ -441,7 +449,9 @@ identifier and the step, and it keeps no journal.
 
 - **T-CALL-1. One contract.** One event, sent by a browser, by a row client,
   and by the setup tool, with equal arguments, gives equal rows, labels, and
-  outcomes. Each disposition and each reason class is encoded and decoded.
+  outcomes. Each disposition, each reason class of CALL-14 (including
+  `expired-burst` and `stale-render`), and each budget bound of CALL-29
+  (including `unsealed-chain` and `batch-pair`) is encoded and decoded.
   Apart from the positions CALL-13 lets the caller see, no byte of any
   outcome differs between two runs in which another principal sent a
   different number of events to the space.
@@ -487,7 +497,12 @@ identifier and the step, and it keeps no journal.
   two worlds, one in which a named row does not exist and one in which it exists
   and the caller may not read it, the `rejected` response has the same bytes.
   An event larger than one event may be is rejected as `budget` with the
-  bound `event-bytes` and its value, and leaves no record. An event whose
+  bound `event-bytes` and its value, a `sealed_burst` + `event` pair larger
+  than one empty batch is rejected as `budget` with the bound `batch-pair`
+  and its value, and a late `seal` or `LiveBurst` after `seal_deadline_ms`
+  is rejected as `expired-burst` naming `burst_id`, each leaving no record
+  so a query finds none (while a settled `stale-render` refusal records its
+  `Refused` outcome). An event whose
   commit would change more pages than one commit may is refused as `budget`
   with the bound `commit-pages` and its value, writes no row, and is
   recorded. After each, the space commits a smaller event and answers a
@@ -510,14 +525,20 @@ identifier and the step, and it keeps no journal.
   restart.** Evidence for one gesture is sent, the response is dropped on
   the same session, and the same message is sent again: the gesture digest
   is consumed once, the handler ran once, and both sendings end with the
-  same outcome. Across a dropped connection for a reviewed action—once lost
-  before admission and once lost after commit—the new session queries
-  `outcome` first, applies the recorded outcome in the post-commit case,
-  and requires a fresh gesture in the pre-admission case without accepting
-  re-signed old evidence. When a piggybacked `sealed_burst` + `event` pair
-  exceeds `SERVER-22`'s single-batch cap, `rejected(pair-too-large)` leaves
-  both keys unconsumed so sealing the burst first and sending the event
-  second succeeds. After a client process restarts following a plan upgrade
+  same outcome. Across a dropped connection for a reviewed action—tested
+  when lost before admission, while admitted and awaiting sync, after commit
+  within the retry window, and after commit followed by a retention trim
+  past `created_at_ms`—the new session queries `outcome` first: it requires
+  a fresh gesture only when `NotRecorded` has `created_at_ms >=
+  trimmed_before_ms` (without accepting re-signed old evidence), waits when
+  `Admitted` until settled without re-prompting, applies the recorded
+  outcome when `Settled`, and enters `Unknowable` without re-prompting or
+  resending when `NotRecorded` has `created_at_ms < trimmed_before_ms`. When
+  a piggybacked `sealed_burst` + `event` pair exceeds `SERVER-22`'s
+  single-batch cap, `rejected` with class `budget` and bound `batch-pair`
+  leaves both keys unconsumed so sealing the burst first and sending the
+  event second succeeds. After a client process restarts following a plan
+  upgrade
   while holding an unsettled ordinary event with a pending dependency and a
   session-scope input, reconnecting replays the retained logical invocation
   (`plan` hash, dependency, and session-scope input intact) and settles

@@ -127,39 +127,55 @@ cross-space queries (D51).
   parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
   the host opens any parked upstream spaces in parallel in read-only mode
   (XSPACE-8, STORE-90) and catches up in topological order against each
-  space's `upstream_watermarks` (STORE-87), evaluating these conditions in
+  space's `upstream_watermarks` (STORE-87) (carrying in a one-shot `once`
+  wave a request-local `TransientExportDelta` map so downstream hops see an
+  upstream hop's unwritten transient changes), evaluating these conditions in
   order:
   1. If `source_gen` differs from `watermark.source_gen` (SERVER-46), drop
      cached label translations for that source (XSPACE-44) and refresh the
      export from the source's current indexes.
-  2. Compute `row_changed = (source.space_pos != watermark.source_space_pos
-     || source.export_rev != watermark.export_rev)`, `clock_changed =
-     (watermark.next_clock_ms <= now_ms)`, and `auth_changed =` whether any
-     `(space, generation, policy_pos, grant_pos)` entry in
-     `watermark.authority_deps` differs from current authority state. If
-     none of the three holds, zero rows are read and the consumer's durable
+  2. Compute `upstream_transient_dirty` (whether this `once` wave produced a
+     `TransientExportDelta` for that upstream input), `row_changed =
+     (upstream_transient_dirty || source.space_pos !=
+     watermark.source_space_pos || source.export_rev !=
+     watermark.export_rev)`, `clock_changed = (watermark.next_clock_ms <=
+     now_ms)`, and `auth_changed =` whether any `(space, generation,
+     policy_pos, grant_pos)` entry in `watermark.authority_deps` differs from
+     current authority state (including transient upstream authority updates
+     in the wave). If none of `row_changed`, `clock_changed`, or
+     `auth_changed` holds, zero rows are read and the consumer's durable
      `interface_relation` rows (VIEW-77, VIEW-86) are current (even if
-     unrelated user-partition batches in the source advanced
-     `history_floor` past `watermark.source_batch`).
-  3. If `row_changed` holds and `watermark.source_batch <
-     source.history_floor` (STORE-64, STORE-67), or if `clock_changed`
-     crosses a date- or time-bucket boundary (VIEW-31) that the `expiry`
-     index alone does not enumerate, refresh the export from the source's
-     current indexes.
-  4. Otherwise apply every active invalidation together: seek
-     `change_index` in `watermark.source_space_pos ..= source.space_pos`
-     for bound key ranges (VIEW-58) when `row_changed` holds, seek the
-     source's `expiry` index in `watermark.next_clock_ms ..= now_ms`
-     (VIEW-38) when row expiry triggered `clock_changed`, and reevaluate
-     clearance and `LABEL-110` / grant checks over the consumer's derived
-     rows and carried labels when `auth_changed` holds (even with zero
-     `change_index` entries). Under sustained demand (a maintained
-     `subscribe` without `once`, a rule wake, or SERVER-63's budgeted hub
-     turn), the consumer promotes to writer mode once to commit updated
-     derived rows and `upstream_watermarks` while leaving the read-only
-     upstream source at zero syncs; under a one-shot `read` or `subscribe`
-     with `once` (READ-10, VIEW-10), every space in the chain runs
-     transiently in read-only mode with zero durable writes and zero syncs.
+     unrelated user-partition batches in the source advanced `history_floor`
+     past `watermark.source_batch`).
+  3. If `!upstream_transient_dirty` and `row_changed` holds with
+     `watermark.source_batch < source.history_floor` (STORE-64, STORE-67),
+     if an upstream `TransientExportDelta` carries a full export refresh, or
+     if `clock_changed` crosses a date- or time-bucket boundary (VIEW-31)
+     that the `expiry` index alone does not enumerate, refresh the export
+     from the source's current (or transient wave) export rows.
+  4. Otherwise apply every active invalidation together: when
+     `upstream_transient_dirty` holds, apply the upstream hop's in-memory
+     `TransientExportDelta` directly against the consumer's read-only
+     baseline projection (instead of seeking the upstream hop's unwritten
+     SQLite `change_index`), and when durable `row_changed` holds, seek
+     `change_index` in `watermark.source_space_pos ..= source.space_pos` for
+     bound key ranges (VIEW-58); seek the source's `expiry` index in
+     `watermark.next_clock_ms ..= now_ms` (VIEW-38) when row expiry triggered
+     `clock_changed`; and reevaluate clearance and `LABEL-110` / grant checks
+     over the consumer's derived rows and carried labels when `auth_changed`
+     holds (even with zero `change_index` entries). Under sustained demand (a
+     maintained `subscribe` without `once`, a rule wake, or SERVER-63's
+     budgeted hub turn), the consumer promotes to writer mode once to commit
+     updated derived rows and `upstream_watermarks` while leaving the
+     read-only upstream source at zero syncs; under a one-shot `read` or
+     `subscribe` with `once` (READ-10, VIEW-10), catch-up and watermark work
+     run transiently in read-only mode across the whole chain with zero
+     durable catch-up writes and zero syncs (emitting any changed export rows
+     as a `TransientExportDelta` to the next hop and discarding all
+     transient wave state on return), apart from a `skip` read that drops a
+     withheld contributor and owes a durable audit record under VIEW-10 and
+     LABEL-84, which promotes only the space owing the audit record onto the
+     durable-event path before returning.
 - **XSPACE-61.** Retargeting a dynamic wish or updating a row's cross-space
   reference decrements the incremental handle reference count (VIEW-92) on
   the old target, releasing its demand lease at zero, and mounts the new
@@ -237,15 +253,26 @@ over authenticated peer connections as follows:
   notifies $S_1$, which wakes $R$, drains every occurrence strictly after
   `(last_acked_pos, last_acked_ordinal)` in `(VIEW-65, VIEW-66)` order, and
   advances `(last_acked_batch, last_acked_pos, last_acked_ordinal)` as each
-  firing commits (so a `0 -> 1 -> 0` batch, a disconnect between two
-  firings of one batch, and a backup-and-restore of $C$ to an earlier
-  position under `source_gen + 1` each deliver every occurrence once,
-  reporting a trim-overflow fault if `source.history_floor` batch passed
-  `last_acked_batch`), whereas a _latest-state rule_ (VIEW-64) coalesces to
-  one run against the caught-up state with joined trigger labels. On peer
-  reconnect, $S_1$ re-presents each `RuleWatch` cursor and $S_2$
-  immediately delivers any pending `RuleWake`. On revocation (XSPACE-49),
-  $S_2$ cancels the watch and notifies $S_1$.
+  firing commits. Across quiet batches in $C@S_2$ that produce zero matching
+  occurrences after `(last_acked_pos, last_acked_ordinal)`, $S_2$ tracks the
+  highest durable match-free batch `verified_through_batch` and returns
+  `(source_gen, verified_through_batch)` on each `RuleWatch` renewal (and
+  before advancing `history_floor` while connected) so $S_1$'s directory
+  advances `last_acked_batch = verified_through_batch` without waking parked
+  $R$. When $C@S_2$ restores from backup to `(new_gen, restored_batch,
+  restored_pos)` (SERVER-46), $S_2$ re-anchors the watch cursor to `(new_gen,
+  restored_batch, min(last_acked_pos, restored_pos), if restored_pos <
+  last_acked_pos { u32::MAX } else { last_acked_ordinal })` so retained
+  unacknowledged occurrences and post-restore commits under `new_gen` each
+  fire once; a trim-overflow fault is reported only when
+  `source.history_floor > verified_through_batch` (so a `0 -> 1 -> 0` batch,
+  a disconnect between two firings of one batch, a quiet trim across
+  match-free batches, and a backup-and-restore under `source_gen + 1` each
+  behave deterministically), whereas a _latest-state rule_ (VIEW-64)
+  coalesces to one run against the caught-up state with joined trigger
+  labels. On peer reconnect, $S_1$ re-presents each `RuleWatch` cursor and
+  $S_2$ immediately delivers any pending `RuleWake`. On revocation
+  (XSPACE-49), $S_2$ cancels the watch and notifies $S_1$.
 - **XSPACE-65.** When the kernel on server $S_1$ checks point space
   membership `(principal, Space(C))`
   ([LABEL-110](08-labels-and-policy.md#the-acting-principal-and-evidence))
@@ -655,26 +682,32 @@ Label identifiers are local to a space
   grant-only invalidation holds when $B_1$, $B_2$, and $A$ are parked, $C$
   revokes the grant with zero row writes, and $A$ is reopened.
 - **T-XSPACE-17. Parked multi-hop catch-up.** Spaces $C \to B \to A$ are
-  populated with 10,000 rows in $C$ and parked, alongside 500 other parked
-  spaces derived from $C$. While $B$, $A$, and the 500 siblings stay
-  parked, $C$ commits 10,000 unrelated writes, 999 user-partition batches,
-  and 50 writes matching $B$'s bound key range: zero of the 502 parked
-  spaces open. Reading $A$ first via `subscribe` with `once` catches up the
-  chain transiently and returns the updated result with zero writes and
-  zero syncs on $C$, $B$, and $A$. Opening $A$ next with a maintained
-  `subscribe` opens $C$ and $B$ in parallel (`syncs` equals 0 on $C$), $B$
-  reads `change_index` entries proportional to 50 and promotes once to
-  commit its updated `interface_relation` and `upstream_watermarks`, and a
-  second park and wake with no new space-partition writes and no elapsed
-  `next_clock_ms` reads zero rows from $C$ even after further user-only
-  batches push `history_floor` past `source_batch`. Letting a row expiry
-  pass alongside one unrelated write in $C$ combines the `expiry` and
-  `change_index` seeks on wake, and crossing a midnight date-bucket
-  boundary refreshes the export without writing $C$. After $C$'s
-  `history_floor` trims past an unabsorbed space-partition write or $C$ is
-  restored with a higher generation, waking $A$ drops $B$'s cached label
-  translations for $C$ and refreshes from $C$'s current index to the exact
-  recomputed result.
+  populated with 10,000 rows in $C$, materialized with stored
+  `interface_relation` projections and `upstream_watermarks` in both $B$ and
+  $A$, and parked alongside 500 other parked spaces derived from $C$. While
+  $B$, $A$, and the 500 siblings stay parked, $C$ commits 10,000 unrelated
+  writes, 999 user-partition batches, and 50 counter writes matching $B$'s
+  bound key range: zero of the 502 parked spaces open. Reading $A$ first via
+  `subscribe` with `once` propagates $B$'s `TransientExportDelta` into $A$,
+  returns the exact updated counter across both stored projections (not $A$'s
+  stale stored projection), and leaves the database files, watermarks, and
+  writer epochs of $C$, $B$, and $A$ completely unchanged with zero writes
+  and zero syncs (whereas a `once` `skip` read on $A$ that drops a withheld
+  contributor under VIEW-10 and LABEL-84 promotes only $A$ to record its
+  durable audit event while leaving $C$ and $B$ at zero writes and zero
+  syncs). Opening $A$ next with a maintained `subscribe` opens $C$ and $B$
+  in parallel (`syncs` equals 0 on $C$), $B$ reads `change_index` entries
+  proportional to 50 and promotes once to commit its updated
+  `interface_relation` and `upstream_watermarks`, and a second park and wake
+  with no new space-partition writes and no elapsed `next_clock_ms` reads
+  zero rows from $C$ even after further user-only batches push
+  `history_floor` past `source_batch`. Letting a row expiry pass alongside
+  one unrelated write in $C$ combines the `expiry` and `change_index` seeks
+  on wake, and crossing a midnight date-bucket boundary refreshes the export
+  without writing $C$. After $C$'s `history_floor` trims past an unabsorbed
+  space-partition write or $C$ is restored with a higher generation, waking
+  $A$ drops $B$'s cached label translations for $C$ and refreshes from $C$'s
+  current index to the exact recomputed result.
 - **T-XSPACE-18. Multi-server chains, diamonds, parked rule watches, and
   remote space membership.** Across four separate server processes connected
   through the delay proxy:
@@ -699,8 +732,11 @@ Label identifiers are local to a space
      disconnect between two firings of one batch, and after $C$ is backed
      up at $p$, delivers $(p + 1, 0)$, and is restored to $p$ under
      `source_gen + 1` with a new $(p + 1, 0)$, deduplicate duplicate
-     `RuleWake` deliveries, and report trim overflow when `history_floor`
-     batch passes `last_acked_batch`.
+     `RuleWake` deliveries, advance `last_acked_batch` across 100 quiet
+     match-free batches in $C@S_2$ via `RuleWatch` renewal without waking $R$
+     so trimming `history_floor` across that quiet prefix reports zero
+     overflow, and report trim overflow when a disconnected `history_floor`
+     trim passes an unacknowledged batch containing a missed firing.
   4. A row stored in $A@S_1$ whose label carries `Space(C)` for $C@S_2$
      starts fail-closed, upgrades reactively when $S_2$ issues a
      per-principal `RoleCheck(C)` lease (with zero member-list rows sent to

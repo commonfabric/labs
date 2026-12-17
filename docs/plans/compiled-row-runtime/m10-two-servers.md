@@ -121,8 +121,9 @@ M10.6 last.
   resource, with the ceiling the source decides. Chained mirrors propagate
   `visited_path` and `max_upstream_hops` to refuse cross-server cycles and
   chains past 16 hops (XSPACE-62), coalesce diamond waves in an
-  arrival-relative `16 ms` window before the next frame tick without
-  blocking past that bound (XSPACE-63),
+  arrival-relative `16 ms` window, with delivery on the next frame tick
+  after the sibling mirror reaches the origin position or the window
+  expires, bounding the hold to `16 ms` plus one tick (XSPACE-63),
   and serve remote `Space(C)` checks from per-principal role leases without
   exposing the member list (XSPACE-65). A read for display may
   rely on a mirror within its lease. What a commit has to verify again is

@@ -171,7 +171,7 @@ of the specification is named neither by a work package nor here.
 | T-STORE-30 | M8.6 for interned signers and sealed bursts |
 | T-STORE-31 | M6.4 for read-only wakes and watermarks, and M8.6 for speculative live-root isolation and deadline revert |
 | T-VIEW-28 | M6.7 for unified wish and link views, and M8.6 for provisional deltas |
-| T-LABEL-43 | M6.2 for point space membership, and M8.6 for speculative micro-frame bounds |
+| T-LABEL-43 | M6.2 for point space membership against the role function, C.8 (after M6.4) for the 10,000-member grant and revocation wave, and M8.6 for speculative micro-frame bounds |
 | T-SERVER-18 | M6.4 and M6.5 for wave scheduling, wake policy, and cold-chain telemetry |
 | T-XSPACE-16, T-XSPACE-17 | M6.2 for derived reads and stored references, M6.7 for T-XSPACE-16's dynamic-wish cases, M6.4 for T-XSPACE-17's parked catch-up and read-only wakes, and M10 for the cross-server cases |
 | T-XSPACE-18 | M10.1 writes it, for M10.2's parked rule watches, M10.4's multi-hop mirrors, diamond coalescing, and role leases, and M10.5's role-lease commit fence |

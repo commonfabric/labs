@@ -100,9 +100,10 @@ Across spaces on one server:
 | Hot one-hop derived view propagation in memory, from a producer space's published head to a consumer space's maintained view head and subscriber delta queued | 0.35 ms | 1.0 ms |
 | Hot three-hop diamond propagation ($C \to \{B_1, B_2\} \to A$) at 10,000 rows per space, evaluating $A$ once while 10,000 parked consumers stay asleep | 0.80 ms | 2.2 ms |
 | Hot fan-out from one producer commit to 100 open consumer spaces in parallel, while 10,000 parked consumers stay asleep | 3.0 ms | 8.0 ms |
-| Cross-space membership revocation in a 10,000-member space, propagated across two derived hops to subscriber removal deltas queued | 0.50 ms | 1.5 ms |
+| Hot cross-space membership revocation propagation in memory, from a 10,000-member space's published revocation head across two derived hops to subscriber removal deltas queued | 0.50 ms | 1.5 ms |
 | A rule in one space fired by a commit in another, through both durable commits | 3.0 ms | 8.0 ms |
 | Cold three-hop chain wake and incremental catch-up ($C \to B \to A$ parked on solid-state storage, 50 relevant changes among 10,000 commits in $C$, persisting updated watermarks on $B$ and $A$ under sustained demand) | 22 ms | 50 ms |
+| Cold three-hop chain read once (`subscribe` with `once`, catching up $C \to B \to A$ transiently in read-only mode with 50 relevant changes among 10,000 commits in $C$ and zero durable catch-up writes across all three spaces, apart from a `skip` read that owes a VIEW-10 audit record) | 18 ms | 42 ms |
 | Read a summary and its labels from 100 spaces in parallel | 5 ms | 15 ms |
 | The same when all 100 spaces start parked on local solid-state storage | 40 ms | 100 ms |
 
@@ -497,7 +498,7 @@ five large-store sizes:
 
 | What is bounded | Bound |
 | --- | --- |
-| Wire overhead of one high-frequency continuation `micro` frame (envelope, `session_slot`, `burst_slot`, `burst_seq`, and 16-byte keyed hash, apart from `step_bytes`), and of a burst's opening `micro` frame (also binding the 32-byte `space_id`, direct `DATA-17` target identifiers, `burst_id`, and `created_at_ms` to `burst_slot`) | At most 36 bytes on a continuation frame, and at most 144 bytes on an opening frame, measured on encoded CONN-2 vectors for both instance and row-bound targets |
+| Wire overhead of one high-frequency continuation `micro` frame (CONN-6 envelope without `request_id`, `session_slot`, `burst_slot`, `burst_seq`, and 16-byte keyed hash, apart from `step_bytes`), and of a burst's opening `micro` frame (also binding the 32-byte `space_digest` of SPACE-1, 32-byte `plan_hash`, direct `DATA-17` target identifiers, `burst_id`, optional `after_burst_id`, and `created_at_ms` to `burst_slot`) | At most 36 bytes on a continuation frame, and at most 256 bytes on an opening frame, measured on encoded CONN-2 vectors for both instance and rotated row-bound targets |
 | Wire bytes of one key-indexed ML-DSA-65 interaction signature (`session_slot`, framing, and 3,309-byte signature, with no repeated public key) | At most 3,328 bytes |
 | Server memory per additional active viewer class on the open 10,000-row board workload with one 50-row sorted window subscribed per class and user-partition and `Home` wish bindings held fixed | At most 64 KiB in both the space's allocator arena and process resident memory across 16 additional viewer classes, printed beside floor F42 |
 | Parked non-rule-backed `DerivedExport` spaces woken on the foreground commit turn of an upstream space (and while `background_catchup` is `measure-only`) | 0 wakes, 0 pages read, and 0 bytes written (pages read and syncs of SERVER-63's optional idle `budgeted` sweep are counted and reported apart) |

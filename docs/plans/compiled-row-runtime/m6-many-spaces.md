@@ -28,7 +28,7 @@ figure to be compared with.
 ## Work packages
 
 M6.1 comes first. M6.2 to M6.5 own different modules and run at the same
-time. M6.7 needs M6.2. M6.6 needs all of them.
+time. M6.7 needs M6.2. M6.6 needs all of them and [C.8](contracts-lane.md).
 
 ### M6.1 Tests across spaces
 
@@ -82,8 +82,10 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   and requested fields are sent to the source. Identifiers of one space's
   dictionary are never compared with another's.
 - **Tests.** T-XSPACE-16's derived-read and stored-reference cases,
-  T-XSPACE-17's derived-read cases, and T-LABEL-43's cross-space membership
-  cases.
+  T-XSPACE-17's derived-read cases, and T-LABEL-43's cross-space
+  point-lookup and grant-revocation cases (with [C.8](contracts-lane.md)
+  completing its 10,000-member `~space/grant` and `~space/revoke` wave cases
+  before M6.6).
 
 ### M6.3 Rules across spaces, and two commits
 
@@ -172,7 +174,9 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   counts at three sizes, and what the figure does not exercise; for the
   viewer-class memory bound, the single arena and resident figures beside
   floor F42 (TGT-18); and for the zero-parked-wake count bound, the exact
-  wake, page-read, and write counts (which have no floor). The measurer also
+  foreground wake, page-read, and write counts with `background_catchup =
+  measure-only` (which have no floor; SERVER-63's optional idle-sweep page
+  reads and syncs are counted and reported apart). The measurer also
   runs the matched comparison of TGT-41: the implementer adds to
   `runtime/core/workloads/` an arrangement of each workload's rows as one
   encoded document per entity, with no index beyond the identifier, behind

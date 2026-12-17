@@ -29,11 +29,17 @@ the retrieval of [Invocation and outcomes](20-invocation-and-outcomes.md).
 ### What a space is
 
 - **SPACE-1.** A space's identifier is the identifier of a key, in the
-  formats of [IDENT-1](22-identity-and-delegation.md#principals). A _home
-  space_ is the space whose identifier is a person's principal identifier.
-  Every other space has a key made for it. That key signs the space's
-  genesis and is then discarded, and no message is accepted afterwards
-  because that key signed it.
+  formats of [IDENT-1](22-identity-and-delegation.md#principals) (1,952
+  bytes for an ML-DSA-65 key). Its compact 32-byte _space digest_
+  `space_digest = SHA256("cf-space-id-v2\0" || space_id)` binds session
+  interaction signatures ([CLIENT-112](09-client-and-rendering.md)) and
+  compact `micro` and `seal` routing ([SERVER-8](11-server-host.md)) to that
+  full identifier; the server directory indexes `space_digest` alongside the
+  full identifier when the directory entry is created (SPACE-6) and loaded at
+  startup. A _home space_ is the space whose identifier is a person's
+  principal identifier. Every other space has a key made for it. That key
+  signs the space's genesis and is then discarded, and no message is accepted
+  afterwards because that key signed it.
 - **SPACE-2.** The _genesis_ of a space is a signed statement with these
   parts and no others:
 
@@ -244,12 +250,16 @@ struct MembershipChange {
   The evidence is a zero-round-trip signature (`"cf-space-gesture-v2\0"`)
   by the session's signing key, referencing the session's key slot
   ([CONN-26](17-connection-and-compatibility.md#opening-a-session)), over
-  the session anchor, the space, the verb's permanent identifier, the
-  digest of the event's arguments in the encoding of the `abi` crate, the
-  client event identifier, the per-space event sequence (`be64(event_seq)`,
-  CLIENT-112), the
-  time of the gesture, and the kind of surface that showed the arguments:
-  `shell` or `terminal`. No pre-flight `review` or `nonce` message is sent.
+  the session anchor, the 32-byte `space_digest` (SPACE-1), the verb's
+  permanent identifier, the digest of the event's arguments in the encoding
+  of the `abi` crate, the client event identifier, the per-space event
+  sequence (`be64(event_seq)`, CLIENT-112), the time of the gesture, and the
+  kind of surface that showed the arguments: `shell` or `terminal`. No
+  pre-flight `review` or `nonce` message is sent, and no space-instance verb
+  carries a `sealed_burst` attachment ([CALL-2](20-invocation-and-outcomes.md):
+  any open pattern burst seals standalone before `cf-space-act` sends its
+  space-verb run, and a space-verb `event` carrying `sealed_burst` is
+  `rejected` as `invalid`).
   The server verifies each covered field against the session's
   authenticated key, its `session_anchor`, and the event that carries the
   evidence, builds none of it (LABEL-25), and consumes the gesture digest

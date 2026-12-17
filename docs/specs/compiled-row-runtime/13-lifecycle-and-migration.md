@@ -640,10 +640,12 @@ an outcome, a retry key, and a place in the batch log
   event identifier, `created_at_ms`, `session_slot`, `event_seq`, and an
   inline key-indexed ML-DSA-65 signature (`"cf-save-v2\0"`,
   [CLIENT-112](09-client-and-rendering.md#trusted-actions)) over
-  `session_anchor`, the space (and branch where present), the client event
-  identifier, `be64(event_seq)`, `be64(created_at_ms)`, the SHA-256 digest
-  of the canonical `abi`-encoded bundle and compile options, any expected
-  plan hash (LIFE-54), and any condition (LIFE-64). The server verifies the signature before
+  `session_anchor`, the 32-byte `space_digest`
+  ([SPACE-1](21-spaces-and-membership.md#what-a-space-is)) and branch where
+  present, the client event identifier, `be64(event_seq)`,
+  `be64(created_at_ms)`, the SHA-256 digest of the canonical `abi`-encoded
+  bundle and compile options, any expected plan hash (LIFE-54), and any
+  condition (LIFE-64). The server verifies the signature before
   queueing the compile ([SERVER-55](11-server-host.md)), and the installing
   event is the event of that identifier
   ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)),
@@ -695,8 +697,11 @@ an outcome, a retry key, and a place in the batch log
   `resolve` may name a branch of the space they name. The principal's
   role is its role in the space. A read on a branch is the read of
   LIFE-21, and an event sent to a branch is recorded in the branch's log
-  and sends no effect. A rehearsal of an upgrade (LIFE-16) is a `save`
-  that names a branch.
+  and sends no effect; branch-targeted writes always send discrete signed
+  `event`s ([CLIENT-112](09-client-and-rendering.md)), while `micro` and
+  `seal` operate on the space's main line only and are `rejected` as
+  `invalid` if they name a branch. A rehearsal of an upgrade (LIFE-16) is a
+  `save` that names a branch.
 - **LIFE-71.** Each space upgrades a lineage by its own event (LIFE-15). A
   tool that upgrades one lineage in many spaces sends one `save` to each,
   each with its condition, and reports each outcome. No operation

@@ -264,7 +264,9 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 
 - [ ] **Goal.** Every end-to-end target on compiled patterns in browsers
       through the proxy, together with the signed-interaction and
-      speculative-burst server targets and wire bounds of D52 (T-TGT-15).
+      speculative-burst server targets, wire bounds, and TGT-21 work-count
+      and unrelated-history scaling checks (at 100, 1,000, and 10,000 rows
+      of unrelated history with the visible window fixed) of D52 (T-TGT-15).
 - **Role.** The measurer.
 
 ## Gate
@@ -294,5 +296,7 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
 - M8.6 is merged with T-CLIENT-24, T-CLIENT-27, and T-CLIENT-32 passing in
-  a browser, and D52's signed-interaction and speculative-burst targets and
-  wire bounds hold (M8.7, T-TGT-15).
+  a browser, and D52's signed-interaction and speculative-burst targets,
+  wire bounds, and TGT-21 work-count and unrelated-history scaling checks
+  (across 100, 1,000, and 10,000 rows of unrelated history with the visible
+  window fixed) hold (M8.7, T-TGT-15).
