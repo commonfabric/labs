@@ -56,6 +56,9 @@ export interface HarnessModelAttemptDiagnostic {
   responseBodyTruncated?: boolean;
   errorDetail?: string;
 
+  /** The interrupted Bar attempt may have consumed unreported tokens. */
+  usageUnknown?: true;
+
   /**
    * The provider's stated reason for the failure, when the response, stream,
    * or error body carried one.
@@ -85,15 +88,17 @@ export interface HarnessModelAttemptDiagnostic {
 }
 
 /**
- * Optional host ceilings. A bounded turn makes one provider attempt, with no
- * transport retries; a client may issue it once more when the provider refused
- * the first attempt's access token, which it does before doing any work.
+ * Host ceilings and transport policy. A bounded turn has one attempt by
+ * default. A refused access token can be refreshed once outside that budget.
  */
 export interface HarnessModelLimits {
   /** Final serialized request bytes; this is a byte bound, not a token estimate. */
   maxInputBytes?: number;
   /** Generated tokens, including hidden reasoning, enforced by the provider. */
   maxOutputTokens?: number;
+
+  /** Host opt-in to one retry of a broken HTTP 200 body in a bounded Bar turn. */
+  barStreamRetry?: true;
 }
 
 export interface HarnessModelTurnRequest extends HarnessModelLimits {

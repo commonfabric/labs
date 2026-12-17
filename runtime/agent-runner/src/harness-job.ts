@@ -828,6 +828,7 @@ export const runHarnessJob = async (
       const loop = createInnerLoop({
         ...loopOptions,
         stopOnStructuredResult: true,
+        ...(spec.barStreamRetry ? { barStreamRetry: true } : {}),
         ...(spec.maxInputBytes !== undefined
           ? { maxInputBytes: spec.maxInputBytes }
           : {}),

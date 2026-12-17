@@ -152,6 +152,9 @@ class StreamInterrupted extends Error {
   }
 }
 
+/** A rejected body read before the terminal event. */
+class BodyReadInterrupted extends StreamInterrupted {}
+
 async function* parseSse(
   response: Response,
   signal?: AbortSignal,
@@ -178,7 +181,7 @@ async function* parseSse(
         read = await reader.read();
       } catch {
         if (signal?.aborted) throw abortReason(signal);
-        throw new StreamInterrupted("Codex Responses stream read failed");
+        throw new BodyReadInterrupted("Codex Responses stream read failed");
       }
       const { value, done } = read;
       if (signal?.aborted) throw abortReason(signal);
@@ -295,6 +298,7 @@ interface CodexExchange {
   credential: OpenAICodexOAuthCredential;
   body: string;
   affinityKey: string;
+  schedule: TransportRetrySchedule | undefined;
   /**
    * Set once the provider has refused the access token and the request is
    * being issued again with another: whether that one was refreshed for this
@@ -414,6 +418,7 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
   readonly #now: () => Date;
   readonly #monotonicNowMs: () => number;
   readonly #retrySchedule: TransportRetrySchedule;
+  readonly #barSchedule: TransportRetrySchedule;
   readonly #watchSleep: SleepWatch;
 
   constructor(options: OpenAICodexResponsesClientOptions) {
@@ -450,6 +455,11 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
     this.#now = options.now ?? (() => new Date());
     this.#monotonicNowMs = options.monotonicNowMs ?? (() => performance.now());
     this.#retrySchedule = new TransportRetrySchedule(options);
+    this.#barSchedule = new TransportRetrySchedule({
+      transportRetries: 1,
+      transportRetryDelayMs: 1_000,
+      transportRetryDelay: options.transportRetryDelay,
+    });
     this.#watchSleep = options.watchSleep ??
       ((onSlept) => watchMachineSleep(onSlept));
   }
@@ -630,7 +640,24 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
       parallel_tool_calls: true,
     });
     assertHarnessModelInputBound(body, request.maxInputBytes);
-    let exchange: CodexExchange = { request, credential, body, affinityKey };
+    // A native tool can run at the provider before the stream reaches us.
+    // Bar repeats only an exchange whose tools all wait for local dispatch.
+    const bounded = request.maxInputBytes !== undefined ||
+      request.maxOutputTokens !== undefined;
+    const retryBarStream = request.barStreamRetry === true &&
+      request.nativeModelToolIds.length === 0;
+    const schedule = retryBarStream
+      ? this.#barSchedule
+      : bounded
+      ? undefined
+      : this.#retrySchedule;
+    let exchange: CodexExchange = {
+      request,
+      credential,
+      body,
+      affinityKey,
+      schedule,
+    };
     // Nothing leaves this loop until an attempt reaches a completed terminal
     // response, so a tool call streamed by an attempt that failed is never
     // the one the harness dispatches.
@@ -652,8 +679,10 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
         };
         continue;
       }
-      if (outcome.retry === undefined) throw outcome.error;
-      await this.#retrySchedule.waitBefore(
+      if (outcome.retry === undefined || schedule === undefined) {
+        throw outcome.error;
+      }
+      await schedule.waitBefore(
         scheduledAttempt(exchange, attempt) + 1,
         request.signal,
       );
@@ -691,10 +720,9 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
   /**
    * Issues and records one exchange, which `interruption` cuts off as an
    * interrupted stream. An unbounded transient failure carries a retry kind
-   * when its schedule has an attempt left. Bounded calls, aborts and protocol
-   * failures end without another provider attempt, with one exception that
-   * holds for bounded calls too: a request whose access token the provider
-   * refused (a 401) is issued once more with a refreshed token.
+   * when its schedule has an attempt left. Bar can repeat a bounded turn
+   * after a broken HTTP 200 body. A 401 permits one credential refresh
+   * outside either schedule.
    */
   async #issue(
     exchange: CodexExchange,
@@ -711,8 +739,7 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
       redactCredentialValues(text, credential);
     const startedAt = this.#now();
     const startedAtMs = this.#monotonicNowMs();
-    const bounded = request.maxInputBytes !== undefined ||
-      request.maxOutputTokens !== undefined;
+    const { schedule } = exchange;
     const attemptBase = {
       type: "cf-harness.model-attempt" as const,
       providerId: this.providerId,
@@ -721,7 +748,7 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
       attempt,
       // the attempt a refused token is issued again as is one more than the
       // schedule's own
-      maxTransportAttempts: (bounded ? 1 : this.#retrySchedule.maxAttempts) +
+      maxTransportAttempts: (schedule?.maxAttempts ?? 1) +
         (exchange.reissued === undefined ? 0 : 1),
       startedAt: startedAt.toISOString(),
       request: {
@@ -733,13 +760,12 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
         serializedBytes: textBytes(body),
       },
     };
-    // Bounded and aborted calls record no scheduled retry. A refused token's
-    // reissue is not one: it is recorded, and made, for a bounded call too.
+    // A refused token's reissue is recorded separately from scheduled retries.
     // The abort itself is thrown after the failure record, so one arriving
     // during the write is reported as cancellation rather than a provider
     // failure.
     const failed = async (
-      kind: HarnessTransientFailureKind | undefined,
+      kind: HarnessTransientFailureKind | "broken_body" | undefined,
       record: Omit<HarnessModelAttemptDiagnostic, keyof typeof attemptBase>,
       error: HarnessControlError,
       reissue?: { credential: OpenAICodexOAuthCredential; fresh: boolean },
@@ -756,11 +782,12 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
         if (request.signal?.aborted) throw abortReason(request.signal);
         return { error, reissue };
       }
-      const retry = bounded || request.signal?.aborted
+      const retry = request.signal?.aborted ||
+          (schedule === this.#barSchedule && kind !== "broken_body")
         ? undefined
-        : this.#retrySchedule.retryAfter(
+        : schedule?.retryAfter(
           scheduledAttempt(exchange, attempt),
-          kind,
+          kind === "broken_body" ? "transport_error" : kind,
         );
       await emitAttempt(request.onAttempt, {
         ...attemptBase,
@@ -893,9 +920,17 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
       if (error instanceof StreamInterrupted) {
         // why the stream ended stays on the record, so a retry that succeeds
         // does not leave the interruption unexplained
+        const brokenBody = response.status === 200 &&
+          error instanceof BodyReadInterrupted;
         return await failed(
-          "transport_error",
-          { ...completed, errorDetail: redact(error.message) },
+          brokenBody ? "broken_body" : "transport_error",
+          {
+            ...completed,
+            errorDetail: redact(error.message),
+            ...(brokenBody && schedule === this.#barSchedule
+              ? { usageUnknown: true }
+              : {}),
+          },
           providerUnavailable(error.message),
         );
       }

@@ -255,7 +255,8 @@ export interface LocalJobHostMountSelection {
 }
 
 /** What a caller may ask of a profile. */
-export interface LocalJobNarrowing extends HarnessModelLimits {
+export interface LocalJobNarrowing
+  extends Pick<HarnessModelLimits, "maxInputBytes" | "maxOutputTokens"> {
   tools?: readonly string[];
   maxModelTurns?: number;
   reasoningEffort?: ReasoningEffort;
@@ -395,6 +396,7 @@ const profileOf = async (
     maxModelTurns,
     maxInputBytes,
     maxOutputTokens,
+    barStreamRetry,
     taskRole,
     retry,
     loomRetrievalConfig,
@@ -452,6 +454,18 @@ const profileOf = async (
     fail(`\`taskRole\` must be one of ${ROLES.join(", ")}`);
   }
   if (retry !== "never") fail("`retry` must be `never`");
+  if (
+    barStreamRetry !== undefined && (
+      barStreamRetry !== true || taskRole !== "context" ||
+      maxInputBytes === undefined || maxOutputTokens === undefined ||
+      !["preparation-prepare", "preparation-read", "preparation-compose"]
+        .includes(name)
+    )
+  ) {
+    fail(
+      "`barStreamRetry` requires true on a bounded Bar preparation context profile",
+    );
+  }
   if (
     loomRetrievalConfig !== undefined &&
     (typeof loomRetrievalConfig !== "string" ||
@@ -644,6 +658,7 @@ const profileOf = async (
     maxModelTurns: maxModelTurns as number,
     ...(typeof maxInputBytes === "number" ? { maxInputBytes } : {}),
     ...(typeof maxOutputTokens === "number" ? { maxOutputTokens } : {}),
+    ...(barStreamRetry === true ? { barStreamRetry } : {}),
     taskRole: taskRole as PromptSlotRole,
     ...(delivery === "file" ? { taskDelivery: delivery } : {}),
     retry: "never",

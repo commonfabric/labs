@@ -1514,24 +1514,24 @@ console `turn_failed` event, and the CLI's control failure all say what the
 provider said. A provider that returns a bare `503` states no reason, and the
 record carries none rather than a guess.
 
-A transient failure is issued again before anything reaches the harness. Three
-kinds qualify, and only these: a transport error, where no response arrived or
-its stream was cut off before the terminal event (a read that failed, a body
-that ended early, or a machine sleep); a `429` or `5xx` status; and a
-provider-stated error whose type or code names capacity, rate limiting, or a
-server-side fault — `server_is_overloaded` and `service_unavailable_error` among
-them. Anything else ends the exchange on its first attempt: a `4xx` refuses the
-request itself, a provider error naming the request cannot be cleared by
-waiting, and a body that is not SSE-framed JSON is a protocol failure, not a
-transient one.
+Bounded Codex turns make one attempt by default. A Bar host can opt in to a
+single transport retry with `barStreamRetry: true` on a preparation profile. The
+client requires both `maxInputBytes` and `maxOutputTokens` for this option. Only
+a rejected body read after HTTP 200 and before the terminal event qualifies, and
+only without provider-native tools. The client discards the partial output,
+waits one abortable second and repeats the same request once. The interrupted
+attempt carries `usageUnknown: true` because the provider may still charge for
+it. A 401 can trigger one reissue with a refreshed token outside the transport
+budget.
 
-Reissuing is safe because the harness dispatches nothing from an attempt that
-did not complete: a model exchange has no side effect until a tool call from its
-result is dispatched, and the client returns nothing until an attempt reaches a
-completed terminal response. Whatever a failed attempt streamed, tool calls
-included, is discarded with it. A `429` from the Codex provider is its usage
-limit, which the backoff does not clear; the retry there is bounded by the same
-schedule and costs seconds, not a turn.
+For calls without those limits, the general retry schedule covers transport
+errors (including a cut-off stream, early end of body or machine sleep), HTTP
+`429` or `5xx`, and a provider error naming capacity, rate limiting or a
+server-side fault such as `server_is_overloaded` or `service_unavailable_error`.
+A Codex `429` reports a usage limit that backoff may leave in place. Malformed
+SSE data and errors specific to the request end the exchange. The harness
+dispatches local tools only after the client returns a completed terminal
+response. It discards every tool call from a failed attempt.
 
 A Codex attempt that the machine sleeps through is cut off as a transport error.
 The provider can drop the connection while the machine is asleep without either
@@ -1541,21 +1541,20 @@ each open attempt is watched by `watchMachineSleep`
 (`src/model/machine-sleep.ts`): it reads the wall and monotonic clocks every
 `SLEEP_CHECK_EVERY_MS`, and a wall clock that ran `SLEEP_GAP_MS` or more ahead
 of the monotonic one, which does not advance while the machine sleeps, is a
-sleep. The attempt's record then says so in its `errorDetail`, and the schedule
-issues it again like any other transport error; the watch stops when the attempt
-ends. The gateway provider does not watch yet.
+sleep. The attempt's record reports sleep in `errorDetail`. The general schedule
+handles it as a transport error. Sleep alone does not qualify for the Bar retry.
+The watch stops when the attempt ends. The gateway provider does not watch yet.
 
-The bound is `transportRetries` attempts beyond the first — three unless a
-client is configured otherwise — with a backoff of `transportRetryDelayMs`
-before the second attempt, doubling before each attempt after it. An attempt
-that is followed by another says so: its record carries `retry`, naming the
-`kind` of transient failure (`transport_error`, `http_status`, or
-`provider_error`) and the `delayMs` waited before the next attempt. That kind is
-why the attempt was issued again, not how far it got: a stream cut off after its
-headers arrived is recorded with `outcome` `http_response` and retried as a
-`transport_error`. The last attempt of an exchange never carries one, however it
-ended. The backoff is waited out through an injected `transportRetryDelay`,
-which is how a test drives a retry sequence without a timer.
+The general schedule allows `transportRetries` attempts beyond the first — three
+unless a client is configured otherwise — with a backoff of
+`transportRetryDelayMs` before the second attempt, doubling before each attempt
+after it. The `retry` field records the `kind` of failure (`transport_error`,
+`http_status`, `provider_error` or `credential_refused`) and the `delayMs`
+before the next attempt. A stream cut off after headers arrived can have an
+`outcome` of `http_response` and a retry reason of `transport_error`. The last
+attempt of an exchange never carries one, however it ended. The backoff is
+waited out through an injected `transportRetryDelay`, which is how a test drives
+a retry sequence without a timer.
 
 ### Session-local address handles
 
