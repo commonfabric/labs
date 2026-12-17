@@ -5,6 +5,9 @@ use commonfabric_core_exec::{RowKey, World};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
+// A dormant reader can outlive any number of inserts and deletes.
+const MAX_DIRTY_ROWS: usize = 1024;
+
 #[derive(Default)]
 pub struct Worlds {
     pub(super) batch: collaborative::Batch,
@@ -267,19 +270,24 @@ impl Worlds {
             .chain(result.deletes.iter().copied())
         {
             self.touched.insert(k);
-            for ((lineage, _, _), entry) in &mut self.entries {
+            self.entries.retain(|(lineage, _, _), entry| {
                 if *lineage == k.0.lineage {
                     entry.dirty.insert(k);
                 }
-            }
+                entry.dirty.len() <= MAX_DIRTY_ROWS
+            });
         }
     }
 
     pub(super) fn committed(&mut self, generation: u64, batch: u64) {
         self.batch.finish();
-        // Entries with a contiguous edit stream only need the observed rows.
+        // Only complete entries with a contiguous edit stream can advance.
+        // A failed rebuild may still hold the current batch's scratch rows.
         self.entries.retain(|_, entry| {
-            if entry.head.0 != generation || entry.head.1.checked_add(1) != Some(batch) {
+            if entry.position.is_none()
+                || entry.head.0 != generation
+                || entry.head.1.checked_add(1) != Some(batch)
+            {
                 return false;
             }
             entry.head = (generation, batch);
@@ -920,6 +928,71 @@ mod tests {
             .project(&plan, principal, &policy, &labels, image.sequenced(), None)
             .unwrap();
         assert_eq!(retry.world.rows.len(), 1);
+    }
+
+    #[test]
+    fn inactive_projection_retains_bounded_dirty_rows_during_churn() -> HostResult<()> {
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let relation = key(&source, fixture::REL);
+        let mut cache = Worlds::default();
+        let reader = PrincipalId([1; 32]);
+        let writer = PrincipalId([2; 32]);
+        let at = |batch| {
+            MemoryImage::new(image::Positions {
+                batch,
+                ..Default::default()
+            })
+        };
+        cache.project(&plan, reader, &policy, &labels, at(0).sequenced(), None)?;
+        for n in 0..2048u64 {
+            cache.project(&plan, writer, &policy, &labels, at(2 * n).sequenced(), None)?;
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&n.to_le_bytes());
+            let mut create = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            create.upserts.push((
+                relation,
+                Row {
+                    id,
+                    partition: 0,
+                    owner: writer.0,
+                    issuer: None,
+                    labels: Default::default(),
+                    expiry: None,
+                    version: 1,
+                    occurrence: None,
+                    fields: [(fixture::KEY.0, Stored::Int(7))].into(),
+                    field_labels: Default::default(),
+                    reference_labels: Default::default(),
+                    visibility: Default::default(),
+                },
+            ));
+            cache.observe(&create);
+            cache.committed(0, 2 * n + 1);
+            let mut delete = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            delete.deletes.push((relation, id));
+            cache.observe(&delete);
+            cache.committed(0, 2 * n + 2);
+            assert!(
+                cache
+                    .entries
+                    .values()
+                    .all(|entry| entry.dirty.len() <= MAX_DIRTY_ROWS)
+            );
+        }
+        assert!(
+            cache
+                .project(&plan, reader, &policy, &labels, at(4096).sequenced(), None)?
+                .world
+                .rows
+                .is_empty()
+        );
+        Ok(())
     }
 
     #[test]

@@ -105,6 +105,17 @@ impl Drop for WorldPool {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct EnginePanic;
+
+impl std::fmt::Display for EnginePanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Engine turn failed")
+    }
+}
+
+impl std::error::Error for EnginePanic {}
+
 struct EngineWorlds {
     id: SpaceId,
     // Parked or idle engines must not keep a queue open during shutdown.
@@ -131,7 +142,7 @@ impl EngineWorlds {
                     // The step owns the engine and writer. Discard its projection
                     // before returning the fault to the directory turn.
                     spaces.remove(&id);
-                    Err("Engine turn failed".into())
+                    Err(EnginePanic.into())
                 });
                 let _ = send.send(result);
             }))
@@ -794,6 +805,80 @@ async fn a_space_panic_spares_the_only_lookup_worker_and_other_projections() -> 
     assert_eq!(pool.lookup(|| 42).await?, 42);
     directory.shutdown().await;
     assert!(a.run(project).is_err());
+    Ok(())
+}
+
+#[test]
+fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResult<()> {
+    use commonfabric_core_abi::space::{CreateResult, Genesis};
+    use commonfabric_core_identity::SigningKey;
+
+    let dir = tempfile::tempdir()?;
+    let directory = super::Directory::open(
+        dir.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )?;
+    let shared = &directory.shared;
+    let create = |seed| -> HostResult<_> {
+        let key = SigningKey::from_seed(&[seed; 32]);
+        let id = key.did().digest();
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: None,
+            created_at_ms: 0,
+            signature: vec![],
+        };
+        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        assert!(matches!(
+            directory.create(PrincipalId(id), &genesis)?,
+            CreateResult::Created { .. }
+        ));
+        Ok(id)
+    };
+    let read = |id| -> HostResult<_> {
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let core = &turn.slot.live.as_ref().unwrap().core;
+        Ok((
+            core.membership_position(),
+            core.members(PrincipalId(id)).unwrap(),
+        ))
+    };
+    let a = create(1)?;
+    let b = create(2)?;
+    let committed = read(a)?;
+    let other = read(b)?;
+    {
+        let mut turn = shared.available(a).unwrap();
+        let engine = shared.worlds.attach(a)?;
+        let fault = turn
+            .slot
+            .update(|live| {
+                let store = live.core.into_store()?;
+                engine.run(move |worlds| {
+                    let _writer = store;
+                    worlds.probe_projection(1, 9, false)?;
+                    panic!("injected engine fault")
+                })
+            })
+            .unwrap_err();
+        assert!(fault.is::<EnginePanic>());
+    }
+    assert_eq!(read(b)?, other);
+    assert_eq!(read(a)?, committed);
+    {
+        let mut turn = shared.available(a).unwrap();
+        assert!(
+            turn.slot
+                .update(|_| Err("Indeterminate commit".into()))
+                .is_err()
+        );
+    }
+    assert_eq!(read(a).unwrap_err().to_string(), "Space needs recovery");
     Ok(())
 }
 

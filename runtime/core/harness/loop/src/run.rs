@@ -1293,7 +1293,7 @@ impl Run {
                     // A response with no text and no tool call is a failed
                     // attempt, and the request is sent again under the same
                     // bound (AGENT-17).
-                    let retried = number < allowed;
+                    let retried = number < allowed && !self.flight.canceled.is_canceled();
                     let result = AttemptResult::Failed {
                         class: LoopClass::EmptyResponse.into(),
                         retried,

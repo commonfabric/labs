@@ -930,7 +930,29 @@ impl BrowserCore {
             if let Some((id, mount)) = self.subscriptions.mounted(&gesture.instance) {
                 (id, mount.plan, mount.template, mount.row.clone(), None)
             } else {
+                let instance = gesture.instance.clone();
                 let mut child = self.trees.event(&mut gesture, &self.plans)?;
+                let snapshot = &self.snapshots[&child.id];
+                let now = time
+                    .max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
+                if child.projected.is_some() && snapshot.deadlines.needs_refresh(now) {
+                    // Resolve the same mount through its current ancestors. Keep
+                    // the repaint unpublished until the submission succeeds.
+                    let (_, trees, _) = self.prepare_tick(time, Some(child.id))?;
+                    gesture.instance = instance;
+                    let current = trees
+                        .event(&mut gesture, &self.plans)
+                        .map_err(|_| Refusal::Refused)?;
+                    if current.id != child.id
+                        || current.plan != child.plan
+                        || current.instance != child.instance
+                        || current.projected != child.projected
+                        || current.binding != child.binding
+                    {
+                        return Err(Refusal::Refused);
+                    }
+                    child = current;
+                }
                 (
                     child.id,
                     child.plan,
@@ -1377,8 +1399,12 @@ impl BrowserCore {
         now_ms: f64,
         publish: impl FnOnce(BrowserBatch) -> Result<R, Refusal>,
     ) -> Result<R, Refusal> {
-        let (subscriptions, trees, batch) = self.prepare_tick(now_ms)?;
+        let time = seconds(now_ms)?;
+        let (subscriptions, trees, batch) = self.prepare_tick(time, None)?;
         let result = publish(batch)?;
+        for snapshot in self.snapshots.values_mut() {
+            snapshot.deadlines.painted_at = Some(time);
+        }
         self.trees = trees;
         self.subscriptions = subscriptions;
         self.staged.clear();
@@ -1389,9 +1415,9 @@ impl BrowserCore {
     #[cfg_attr(target_arch = "wasm32", inline(never))]
     fn prepare_tick(
         &mut self,
-        now_ms: f64,
+        now: i64,
+        only: Option<u32>,
     ) -> Result<(BrowserMounts, slots::Trees, BrowserBatch), Refusal> {
-        seconds(now_ms)?;
         let mut subscriptions = self.subscriptions.clone();
         let mut trees = self.trees.clone();
         let mut batch = BrowserBatch {
@@ -1401,7 +1427,7 @@ impl BrowserCore {
             },
             ..Default::default()
         };
-        self.refresh(&mut subscriptions, &mut trees, &mut batch, now_ms)?;
+        self.refresh(&mut subscriptions, &mut trees, &mut batch, now, only)?;
         Ok((subscriptions, trees, batch))
     }
 
@@ -1606,15 +1632,17 @@ impl BrowserCore {
         subscriptions: &mut BrowserMounts,
         trees: &mut slots::Trees,
         batch: &mut BrowserBatch,
-        now_ms: f64,
+        now: i64,
+        only: Option<u32>,
     ) -> Result<(), Refusal> {
         let Some(browser) = self.session.clone() else {
             return Ok(());
         };
         let identity = prediction_identity(&browser);
-        let now = seconds(now_ms)?;
-
-        let requests = crate::map_vec(self.snapshots.values(), |snapshot| snapshot.request.clone());
+        let requests = match only {
+            Some(id) => vec![self.snapshots[&id].request.clone()],
+            None => crate::map_vec(self.snapshots.values(), |snapshot| snapshot.request.clone()),
+        };
         let bindings = PlanTable::new();
         let authority = PlanTable::new();
         for request in requests {
@@ -1838,12 +1866,26 @@ impl Replay<'_> {
 
 #[derive(Default)]
 struct Deadlines {
+    painted_at: Option<i64>,
     rows: Vec<(Id, i64)>,
     // A field can expire while its row remains a valid gesture target.
     labels: PlanKeys<i64>,
 }
 
 impl Deadlines {
+    fn needs_refresh(&self, now: i64) -> bool {
+        // A replacement delivered since the last paint may remove the
+        // selected mount and its deadlines together.
+        let Some(painted_at) = self.painted_at else {
+            return true;
+        };
+        self.rows
+            .iter()
+            .map(|(_, end)| end)
+            .chain(&self.labels)
+            .any(|&end| painted_at <= end && end < now)
+    }
+
     fn include_fields<'a>(&mut self, fields: impl Iterator<Item = &'a views::Field>) {
         for label in fields.flat_map(|field| &field.labels) {
             self.include(&label.confidentiality);

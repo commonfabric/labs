@@ -981,3 +981,395 @@ fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
         );
     }
 }
+
+#[derive(Clone, Copy)]
+enum Selection {
+    Region,
+    Member,
+    Forwarded,
+    Dynamic,
+}
+
+fn application(plan: &mut ExecutablePlan, hash: PlanHash) -> TemplateNode {
+    let sub_plan = SubPlanUseId(plan.sub_plans.len() as u32);
+    plan.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            site: SiteId([10 + sub_plan.0 as u8; 32]),
+            mode: SubPlanMode::Once,
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    TemplateNode::Application {
+        sub_plan,
+        bindings: Default::default(),
+    }
+}
+
+// The view and the scalar export remain public after the selecting
+// column expires. Both use the same independently readable provider.
+fn public_provider() -> ExecutablePlan {
+    let mut leaf = fixture();
+    leaf.header.lineage = LineageId([7; 32]);
+    let text = plan_type(&mut leaf, TypeDef::String);
+    let row = plan_type(
+        &mut leaf,
+        TypeDef::Row {
+            fields: [(KEY, field(text))].into(),
+        },
+    );
+    let mut items = leaf.relations[&REL].clone();
+    items.row_type = row;
+    items.fields.get_mut(&KEY).unwrap().ty = field(text);
+    leaf.relations.insert(ITEMS, items);
+    scan_template(&mut leaf, ITEMS, row).prediction = Prediction::ConfirmedOnly;
+    leaf.templates
+        .get_mut(&TemplateId(0))
+        .unwrap()
+        .holes
+        .get_mut(&HoleId(0))
+        .unwrap()
+        .ty = text;
+    leaf.interface.outputs.insert(
+        VIEW,
+        ExportOutput {
+            name: name("title"),
+            row_type: row,
+            label: LabelExpr::Dynamic,
+            fields: [(
+                ExportFieldId(1),
+                ExportField {
+                    name: name("title"),
+                    field: KEY,
+                    ty: field(text),
+                },
+            )]
+            .into(),
+        },
+    );
+    leaf
+}
+
+fn nested_delivery(selection: Selection) -> First {
+    use commonfabric_core_store::schema::Value as Stored;
+    let mut leaf = public_provider();
+    let mut host = parent();
+    host.header.lineage = LineageId([8; 32]);
+    let mut item = host.templates.remove(&TemplateId(1)).unwrap();
+    let mut owner = TemplateId(0);
+    let value = match selection {
+        Selection::Member => Stored::Ref([4; 32]),
+        Selection::Region => {
+            host.types[MEMBER.0 as usize] = TypeDef::Bool;
+            owner = TemplateId(1);
+            let root = application(&mut host, executable_hash(&leaf).unwrap());
+            host.templates.insert(
+                owner,
+                TemplateDef {
+                    view: VIEW,
+                    root,
+                    holes: Default::default(),
+                },
+            );
+            host.templates.insert(
+                TemplateId(2),
+                TemplateDef {
+                    view: VIEW,
+                    root: TemplateNode::Fragment { children: vec![] },
+                    holes: Default::default(),
+                },
+            );
+            item.root = TemplateNode::Region {
+                selector: HoleId(0),
+                arms: [(1, owner), (0, TemplateId(2))].into(),
+                default: None,
+            };
+            Stored::Bool(true)
+        }
+        Selection::Forwarded => {
+            host.types[MEMBER.0 as usize] = TypeDef::Bool;
+            let ty = plan_type(&mut leaf, TypeDef::Bool);
+            leaf.inputs.insert(
+                INPUT,
+                InputDef {
+                    wish: None,
+                    scope: None,
+                    ty,
+                    kind: InputKind::Value,
+                    default: None,
+                    requires_integrity: None,
+                },
+            );
+            item.holes.clear();
+            item.root = application(&mut host, executable_hash(&leaf).unwrap());
+            let TemplateNode::Application { bindings, .. } = &mut item.root else {
+                unreachable!()
+            };
+            bindings.insert(INPUT, Binding::Column { field: KEY });
+            Stored::Bool(true)
+        }
+        Selection::Dynamic => {
+            host.types[MEMBER.0 as usize] = TypeDef::Reference {
+                kind: RefKind::PatternRef {
+                    interface: CONTRACT,
+                },
+            };
+            let mut body = PureBody::new(vec![ITEM]);
+            let reference = body.add(
+                MEMBER,
+                Operation::RowGet {
+                    row: ValueId(0),
+                    field: KEY,
+                },
+            );
+            let row = body.add(
+                ITEM,
+                Operation::RecordNew {
+                    fields: vec![RecordEntry {
+                        field: KEY.0,
+                        value: reference,
+                    }],
+                },
+            );
+            let function = body.finish(&mut host, ITEM, row);
+            let reads = &mut host.functions[function.0 as usize].effects.reads;
+            reads.relations.insert(ITEMS);
+            reads.fields.insert(FieldUse {
+                relation: ITEMS,
+                field: KEY,
+            });
+            let query = QueryId(1);
+            let q = host.queries.get_mut(&query).unwrap();
+            q.nodes.push(QueryNode {
+                row_type: ITEM,
+                operator: Operator::Project {
+                    from: edge(0, ITEM),
+                    sources: vec![],
+                    arguments: vec![],
+                    function,
+                    filter: false,
+                    first: false,
+                },
+            });
+            q.output = edge(1, ITEM);
+            let mut children = vec![];
+            for index in 0..2 {
+                let sub_plan = SubPlanUseId(index);
+                host.sub_plans.insert(
+                    sub_plan,
+                    SubPlanUse {
+                        site: SiteId([5 + index as u8; 32]),
+                        mode: SubPlanMode::PerRow { query },
+                        target: SubPlanTarget::Reference {
+                            interface: CONTRACT,
+                        },
+                        bindings: Default::default(),
+                    },
+                );
+                host.interface
+                    .ref_sites
+                    .insert(sub_plan, Binding::Column { field: KEY });
+                children.push(TemplateNode::Application {
+                    sub_plan,
+                    bindings: Default::default(),
+                });
+            }
+            host.interface
+                .ref_outputs
+                .insert(SubPlanUseId(1), ExportFieldId(1));
+            item.holes.clear();
+            item.root = TemplateNode::Fragment { children };
+            Stored::Opaque(2u32.to_le_bytes().to_vec())
+        }
+    };
+    host.templates.insert(TemplateId(0), item);
+    let mut root = fixture();
+    scan_template(&mut root, REL, ROW);
+    let host_hash = executable_hash(&host).unwrap();
+    let leaf_hash = executable_hash(&leaf).unwrap();
+    let apps = [
+        application(&mut root, host_hash),
+        application(&mut root, leaf_hash),
+    ];
+    let TemplateNode::Element { children, .. } =
+        &mut root.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    children.extend(apps);
+    let mut first = baseline(&root);
+    for plan in [&host, &leaf] {
+        first.plans.push(PlanBytes {
+            hash: executable_hash(plan).unwrap(),
+            bytes: encode_executable(plan).unwrap(),
+        });
+    }
+    let mount = |parent, template, slot, plan, value, label| {
+        let mut output = views::Output::default();
+        output.rows.push(views::Row {
+            id: Id::from_bytes([3; 32]),
+            label: Label::default(),
+            fields: [(
+                KEY.0,
+                views::Field {
+                    wrapped: false,
+                    value: Some(value),
+                    labels: vec![label],
+                    references: Default::default(),
+                },
+            )]
+            .into(),
+        });
+        views::Mount {
+            parent,
+            template,
+            row: Id::from_bytes([if parent == 0 { 1 } else { 3 }; 32]),
+            slot,
+            instance: Id::from_bytes([4; 32]),
+            plan,
+            view: VIEW,
+            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+        }
+    };
+    let expires = Label {
+        confidentiality: vec![vec![Atom::Expires(2)]],
+        ..Default::default()
+    };
+    let public = |parent, template, slot| {
+        mount(
+            parent,
+            template,
+            slot,
+            leaf_hash,
+            Stored::Text(b"public".to_vec()),
+            Label::default(),
+        )
+    };
+    let mut mounts = vec![
+        mount(0, TemplateId(0), 0, host_hash, value, expires),
+        public(1, owner, 0),
+        public(0, TemplateId(0), 1),
+    ];
+    if matches!(selection, Selection::Dynamic) {
+        mounts.push(public(1, owner, 1));
+    }
+    first.policy.mounts = Some(mounts);
+    first
+}
+
+#[test]
+fn removing_a_provider_also_disposes_its_scalar_slots() {
+    let mut first = nested_delivery(Selection::Dynamic);
+    let host = &mut first.policy.mounts.as_mut().unwrap()[0];
+    for edit in host.changes.values_mut().flatten() {
+        if let views::Edit::Update { label, .. } = edit {
+            *label = Some(Label {
+                confidentiality: vec![vec![Atom::Expires(1)]],
+                ..Default::default()
+            });
+        }
+    }
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let before = core.tick_composed(1000.).unwrap();
+    assert!(
+        before
+            .children
+            .iter()
+            .any(|c| matches!(c, Command::Minimum { text: Some(_), .. }))
+    );
+    let after = core.tick_composed(2000.).unwrap();
+    assert!(matches!(
+        after.children.as_slice(),
+        [Command::Render(Change::Unmount { .. })]
+    ));
+}
+
+#[test]
+fn malformed_nested_mounts_are_refused() {
+    for (selection, expected) in [
+        (Selection::Region, Refusal::Missing),
+        (Selection::Member, Refusal::Refused),
+        (Selection::Forwarded, Refusal::Missing),
+        (Selection::Dynamic, Refusal::Missing),
+    ] {
+        let mut first = nested_delivery(selection);
+        let mount = &mut first.policy.mounts.as_mut().unwrap()[1];
+        match selection {
+            Selection::Region => mount.row = Id::from_bytes([9; 32]),
+            Selection::Member => mount.instance = Id::from_bytes([9; 32]),
+            Selection::Forwarded => mount.parent = 2,
+            Selection::Dynamic => mount.slot = 2,
+        }
+        let mut core = BrowserCore::default();
+        core.first(first).unwrap();
+        assert_eq!(core.tick_composed(2000.).err(), Some(expected));
+    }
+}
+
+fn nested_expiry(selection: Selection) {
+    let first = nested_delivery(selection);
+    let leaf_hash = first.policy.mounts.as_ref().unwrap()[1].plan;
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let before = core.tick_composed(2000.).unwrap();
+    let mounted = before
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            Command::MountSlot { instance, plan, .. } if *plan == leaf_hash => Some(*instance),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [nested, sibling] = mounted[..] else {
+        panic!("{mounted:?}")
+    };
+    assert!(matches!(
+        core.submit(click(nested), 3000.),
+        Err(Refusal::Refused)
+    ));
+    let after = core.submit(click(sibling), 3000.).unwrap();
+    assert_eq!(after.event.unwrap().subscription, 1);
+    assert!(after.children.iter().any(|c| match selection {
+        // Clearing the region also unmounts all its slots.
+        Selection::Region => matches!(c, Command::Render(Change::SetRegion {arm: None, ..})),
+        _ => matches!(c, Command::Render(Change::Unmount {instance:InstanceRef::Explicit(id)}) if *id==nested),
+    }));
+    if matches!(selection, Selection::Dynamic) {
+        assert!(
+            before
+                .children
+                .iter()
+                .any(|c| matches!(c, Command::Minimum { text: Some(_), .. }))
+        );
+        assert!(
+            after
+                .children
+                .iter()
+                .any(|c| matches!(c, Command::Minimum { text: None, .. }))
+        );
+    }
+    assert!(core.submit(click(nested), 3000.).is_err());
+    assert!(core.tick_composed(4000.).unwrap().children.is_empty());
+}
+
+#[test]
+fn nested_expiry_of_region_selector() {
+    nested_expiry(Selection::Region);
+}
+
+#[test]
+fn nested_expiry_of_member_reference() {
+    nested_expiry(Selection::Member);
+}
+
+#[test]
+fn nested_expiry_of_forwarded_column() {
+    nested_expiry(Selection::Forwarded);
+}
+
+#[test]
+fn nested_expiry_of_dynamic_reference() {
+    nested_expiry(Selection::Dynamic);
+}

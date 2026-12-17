@@ -214,7 +214,17 @@ impl SpaceSlot {
     ) -> HostResult<()> {
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
-        self.live = Some(Box::new(apply(*live)?));
+        match apply(*live) {
+            Ok(live) => self.live = Some(Box::new(live)),
+            Err(error) => {
+                // A caught engine panic discarded the writer and its projection.
+                // Reopen from the store on wake. Storage failures stay fenced.
+                if error.is::<super::engine::EnginePanic>() {
+                    self.record = record;
+                }
+                return Err(error);
+            }
+        }
         self.record = record;
         Ok(())
     }

@@ -2955,6 +2955,10 @@ fn tick_composed_removes_only_the_expired_child() {
     assert_eq!(core.next_deadline(1999.), Some(3));
     let at = core.tick_composed(2000.).unwrap();
     assert!(at.roots.changes.is_empty() && at.children.is_empty());
+    assert!(matches!(
+        core.submit(click(expired), 3000.),
+        Err(Refusal::Refused)
+    ));
     let after = core.tick_composed(3000.).unwrap();
     assert!(after.roots.changes.is_empty());
     assert!(matches!(after.children.as_slice(),

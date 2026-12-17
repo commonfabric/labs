@@ -1077,7 +1077,11 @@ async fn cancellation_during_the_gateway_poll_keeps_completed_failures_without_r
         estimated_cost: None,
         estimate_gap: None,
     }));
-    for (reply, cost) in [(Reply::Fail(failure), Some(1.5)), (broken, None)] {
+    for (reply, cost, class) in [
+        (Reply::Fail(failure), Some(1.5), Class::gateway()),
+        (broken, None, Class::gateway()),
+        (blank(), None, LoopClass::EmptyResponse.into()),
+    ] {
         let events = cancel_during_gateway_poll(reply).await;
         let [
             EventBody::SessionOpened(_),
@@ -1093,7 +1097,7 @@ async fn cancellation_during_the_gateway_poll_keeps_completed_failures_without_r
         assert_eq!(
             attempt.result,
             harness_records::AttemptResult::Failed {
-                class: Class::gateway(),
+                class,
                 retried: false
             }
         );
