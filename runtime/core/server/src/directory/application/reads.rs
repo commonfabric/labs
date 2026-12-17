@@ -44,6 +44,10 @@ pub(in crate::directory) struct Named {
 }
 
 impl Named {
+    pub(super) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
+        self.windows.keys().copied()
+    }
+
     pub(super) fn demand(
         &mut self,
         demand: &commonfabric_core_exec::eval::indexed::groups::Demand,
@@ -73,11 +77,6 @@ impl Named {
     pub(super) fn indexed(&self) -> bool {
         !self.windows.is_empty() || self.search.is_some() || self.posting_query.is_some()
     }
-}
-
-/// Both views and verbs can reach additional rows through imported interfaces.
-pub(super) fn local(plan: &ExecutablePlan, named: Option<Named>) -> Option<Named> {
-    named.filter(|_| plan.interface.requires.is_empty())
 }
 
 /// Only a live peer's direct verb has a complete local effect summary.
@@ -299,6 +298,26 @@ pub(super) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, Sort
     windows
 }
 
+/// A viewer's flags can be joined after selection when the index orders
+/// and filters entirely on shared fields. Grouped lookups use two indexes.
+fn shared_order(plan: &ExecutablePlan, window: &SortedWindow) -> bool {
+    if local_fields(plan, window.relation) {
+        return true;
+    }
+    let commonfabric_core_store::schema::Index::Declared(id) = window.index else {
+        return false;
+    };
+    let Some(IndexDef::Ordered { keys }) = plan.relations[&window.relation]
+        .indexes
+        .get(&SearchIndexId(id))
+    else {
+        return false;
+    };
+    window.first.is_none() && keys.iter().all(|key| {
+        !matches!(key.column, OrderColumn::Field { field } if plan.interface.field_scopes.contains_key(&FieldUse { relation: window.relation, field }))
+    })
+}
+
 /// Only a sole use can replace a whole collection with a page. The
 /// subscriber's count applies to the root, never to a nested list.
 pub(super) fn view(
@@ -332,7 +351,7 @@ pub(super) fn view(
             && (window.rows.is_some()
                 || window.first.is_some()
                 || plan.interface.index_reads.contains_key(&view.query))
-            && local_fields(plan, window.relation)
+            && shared_order(plan, &window)
             && !plan.relations[&window.relation].allow_skip
         {
             if id == root && window.sorted && window.rows.is_none() {
@@ -587,6 +606,81 @@ pub(super) fn window_rows(
     window.seek(snapshot, key, owner, time, prefix, |class| {
         viewer.allows(class)
     })
+}
+
+/// Only physical candidates are shared. Each projection still applies its
+/// own dictionary, clearance, session columns and release checks. Keeping
+/// one bounded page also bounds retention across abandoned subscriptions.
+pub(super) struct SharedPage {
+    key: RelationKey,
+    index: commonfabric_core_store::schema::Index,
+    count: u32,
+    generation: u64,
+    batch: u64,
+    rows: Vec<Row>,
+}
+
+impl SharedPage {
+    pub(super) fn current(&self, generation: u64, batch: u64) -> Option<(RelationKey, &[Row])> {
+        ((self.generation, self.batch) == (generation, batch)).then_some((self.key, &self.rows))
+    }
+
+    pub(super) fn advance(
+        slot: &mut Option<Self>,
+        report: &commonfabric_core_store::sequencer::BatchReport,
+    ) {
+        let Some(page) = slot else { return };
+        if page.generation != report.durable.generation
+            || page.batch.checked_add(1) != Some(report.durable.batch)
+            || report.changed.iter().any(|(key, _)| *key == page.key)
+        {
+            *slot = None;
+        } else {
+            page.batch = report.durable.batch;
+        }
+    }
+}
+
+impl super::Worker {
+    pub(super) fn public_page(
+        &self,
+        snapshot: &Snapshot<'_>,
+        key: RelationKey,
+        window: &SortedWindow,
+        time: i64,
+        prefix: &[Option<Value>],
+    ) -> commonfabric_core_store::binding::Result<Option<Vec<Row>>> {
+        if !prefix.is_empty()
+            || window.first.is_some()
+            || !window.sorted
+            || window.rows.is_none_or(|n| n > 4096)
+        {
+            return configured_window(snapshot, key, window, time, prefix);
+        }
+        let count = window.rows.unwrap();
+        let head = snapshot.image_positions()?;
+        let mut page = self.page.borrow_mut();
+        if !super::read::check_loads()
+            && let Some(old) = page.as_ref()
+            && (old.key, old.index, old.count, old.generation, old.batch)
+                == (key, window.index, count, head.generation, head.batch)
+            && snapshot
+                .next_expiry(key, i64::MIN)?
+                .is_none_or(|t| t >= time)
+        {
+            return Ok(Some(old.rows.clone()));
+        }
+        let rows = configured_window(snapshot, key, window, time, prefix)?;
+        *page = rows.as_ref().map(|rows| SharedPage {
+            key,
+            index: window.index,
+            count,
+            generation: head.generation,
+            batch: head.batch,
+            rows: rows.clone(),
+        });
+        Ok(rows)
+    }
 }
 
 /// Configured collections span authors. Only the public class can use a

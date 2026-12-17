@@ -68,20 +68,29 @@ fn a_browser_decodes_only_the_sorted_window() {
     let checked = std::env::var_os("CF_CHECK_LOADS").is_some();
     assert_eq!(records.len(), 12);
     for (size, requests) in [1_000, 10_000].into_iter().zip(records.chunks_exact(6)) {
-        for request in &requests[..4] {
+        for (tab, request) in requests[..4].iter().enumerate() {
             assert_eq!(request["request"], "subscribe");
-            assert_eq!(request["rows_decoded"], 20 + if checked { size } else { 0 });
+            assert_eq!(
+                request["rows_decoded"],
+                if checked {
+                    size + 20
+                } else if tab == 0 {
+                    20
+                } else {
+                    0
+                }
+            );
         }
-        // A configured append needs the global occurrence order across
-        // authors. Fan-out adds one window for each of the two principals.
-        // Promotion reads the appended row and the row being changed.
+        // The global occurrence order is promoted once into the shared
+        // image. The request readers decode one shared public window and
+        // a point read for the second event's update.
         // Checked publications compare a full load for every tab.
         for (request, writer) in requests[4..].iter().zip([size, size + 2]) {
             assert_eq!(request["request"], "event");
             let decoded = if checked {
                 2 * writer + 4 * (size + 1 + 20)
             } else {
-                writer + 40
+                20 + u64::from(writer != size)
             };
             assert_eq!(request["rows_decoded"], decoded);
         }
@@ -338,7 +347,53 @@ async fn page_refusal(tab: &mut socket::Socket, view: u32, cursor: Vec<u8>) -> R
 }
 
 fn projection(bytes: &[u8], rank: Option<u64>) -> (Vec<u64>, std::collections::BTreeSet<[u8; 32]>) {
-    let edits = commonfabric_core_abi::decode_projection(bytes, rank.is_some()).unwrap();
+    use commonfabric_core_protocol::{payload, wire::Reader};
+    let mut input = Reader::payload(bytes);
+    let count = input.u32().unwrap();
+    // Each promotion replaces one confirmed row in the labeled window.
+    let delta = rank.is_some();
+    assert_eq!(count, if delta { 3 } else { 20 });
+    let projection = |input: &mut Reader<'_>| {
+        payload::read_edits::<commonfabric_core_exec::client::views::Field>(input).unwrap()
+    };
+    let edits = delta.then(|| {
+        assert_eq!(input.byte().unwrap(), 3);
+        projection(&mut input)
+    });
+    for _ in 0..if delta { 1 } else { count } {
+        if delta {
+            assert_eq!(input.byte().unwrap(), 0);
+        }
+        input.u32().unwrap();
+        input.fixed::<32>().unwrap();
+        input.u64().unwrap();
+        input.u32().unwrap();
+        if payload::boolean(&mut input).unwrap() {
+            input.u64().unwrap();
+        }
+        assert!(!payload::boolean(&mut input).unwrap());
+        assert_eq!(input.u32().unwrap(), 2);
+        let mut labeled = false;
+        for _ in 0..2 {
+            input.u32().unwrap();
+            labeled |= input.u32().unwrap() != 0;
+            assert!(payload::boolean(&mut input).unwrap());
+            assert!(matches!(
+                payload::stored(&mut input, 0).unwrap(),
+                Value::Number(_)
+            ));
+        }
+        if !delta {
+            assert!(labeled);
+        }
+    }
+    if delta {
+        assert_eq!(input.byte().unwrap(), 1);
+        input.u32().unwrap();
+        input.fixed::<32>().unwrap();
+    }
+    let edits = edits.unwrap_or_else(|| projection(&mut input));
+    input.finish().unwrap();
     let mut hidden = std::collections::BTreeSet::new();
     let mut ranks = vec![];
     for edit in edits.values().flatten() {

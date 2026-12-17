@@ -84,6 +84,27 @@ impl WorldPool {
         Ok(pool)
     }
 
+    /// Run a recipient's release checks without borrowing the space writer.
+    /// The caller joins before the next batch can advance this recipient.
+    pub(super) fn project<T: Send + 'static>(
+        &self,
+        step: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<std::sync::mpsc::Receiver<T>> {
+        let mut workers = self.workers.lock().expect("engine workers");
+        let (send, reply) = std::sync::mpsc::sync_channel(1);
+        workers
+            .front()?
+            .send
+            .send(Box::new(move |_| {
+                if let Ok(result) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(step)) {
+                    let _ = send.send(result);
+                }
+            }))
+            .ok()?;
+        workers.rotate_left(1);
+        Some(reply)
+    }
+
     fn attach(&self, id: SpaceId) -> HostResult<Arc<EngineWorlds>> {
         let mut workers = self.workers.lock().expect("engine workers");
         let worker = Arc::downgrade(&workers.front().ok_or("Engine pool stopped")?.send);
@@ -191,7 +212,7 @@ pub(super) struct Engine {
     root: commonfabric_core_store::instances::Instance,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
-    core: ExecSpaceCore,
+    core: std::cell::RefCell<ExecSpaceCore>,
     worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
     paused: Option<Paused>,
@@ -207,8 +228,8 @@ impl Engine {
         &self,
         hash: commonfabric_core_ir::plan::PlanHash,
         bytes: &[u8],
-    ) -> Option<&commonfabric_core_ir::plan::ExecutablePlan> {
-        self.core.matching_plan(hash, bytes)
+    ) -> Option<std::cell::Ref<'_, commonfabric_core_ir::plan::ExecutablePlan>> {
+        std::cell::Ref::filter_map(self.core.borrow(), |core| core.matching_plan(hash, bytes)).ok()
     }
 }
 
@@ -226,12 +247,32 @@ impl Engine {
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
         use crate::queue::SpaceCore;
         self.clients.get(&peer.id).is_some_and(|client| {
-            self.core.may_receive_plan(
+            self.core.borrow().may_receive_plan(
                 client.session.acting,
                 commonfabric_core_ir::plan::PlanHash(hash),
             )
         })
     }
+    pub(super) fn watches(
+        &self,
+        leases: &BTreeMap<crate::exec_core::Target, SpaceId>,
+        id: SpaceId,
+        watchers: &mut super::routing::Watchers,
+    ) {
+        let core = self.core.borrow();
+        for (&peer, client) in &self.clients {
+            for source in core
+                .session_targets(client.session.acting.id)
+                .filter_map(|target| leases.get(target))
+            {
+                watchers
+                    .entry(*source)
+                    .or_default()
+                    .insert((id, peer), client.peer.clone());
+            }
+        }
+    }
+
     pub fn active(&self) -> usize {
         self.clients
             .values()
@@ -386,17 +427,75 @@ pub(super) fn handles(
 }
 
 impl Live {
-    pub(super) fn retire_engine(&mut self) {
-        self.engine = None;
+    pub(super) fn attach_head(&self, directory: &Shared) -> HostResult<()> {
+        let id = self.core.space_id();
+        let mut engine = match self.application.space.take() {
+            Some(engine) if engine.head_reader().load().is_none() => engine,
+            previous => {
+                self.application.space.replace(previous);
+                super::application::Worker::engine(&directory.policy)?
+            }
+        };
+        engine.open_directory(self.core.store(), id)?;
+        if self.application.home {
+            engine.directory_home(&self.core, &directory.homes)?;
+        }
+        directory.heads.insert(id, engine.head_reader());
+        self.application.space.replace(Some(engine));
+        Ok(())
     }
 
-    /// A reply with no row changes still advances the image by one batch.
-    pub(super) fn advance_idle_engine(
-        &mut self,
-        report: &commonfabric_core_store::sequencer::BatchReport,
-    ) -> HostResult<()> {
-        if let Some(engine) = &mut self.engine {
-            engine.core.publish_effect(report, vec![])?;
+    /// Replaces installation state after a change of code or authority.
+    pub(super) fn retire_engine(&mut self) -> HostResult<()> {
+        let directory = self
+            .application
+            .directory
+            .upgrade()
+            .ok_or("Directory stopped")?;
+        self.attach_head(&directory)?;
+        self.application.clear_page();
+        self.application.leases.clear();
+        self.engine = None;
+        // A role or installation change may leave unaffected windows open.
+        // Transfer their demands even if they need no new projection.
+        let engine = self
+            .application
+            .space
+            .get_mut()
+            .as_ref()
+            .ok_or("Missing replacement engine")?;
+        for subscriber in self.subscribers.values_mut() {
+            for read in subscriber
+                .demands
+                .values_mut()
+                .filter_map(|d| d.application.as_mut())
+            {
+                read.lease.reattach(engine);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_space_engine<T>(
+        &self,
+        f: impl FnOnce(&mut ExecSpaceCore) -> HostResult<T>,
+    ) -> HostResult<T> {
+        if let Some(queue) = &self.engine {
+            f(&mut queue.core.borrow_mut())
+        } else {
+            let mut engine = self.application.space.borrow_mut();
+            f(engine.as_mut().ok_or("Missing space engine")?)
+        }
+    }
+
+    /// A queue's image and search ordinals belong to its installed root.
+    pub(super) fn retire_replaced_root(&mut self, root: Option<Instance>) -> HostResult<()> {
+        if self
+            .engine
+            .as_ref()
+            .is_some_and(|engine| Some(engine.root) != root)
+        {
+            self.retire_engine()?;
         }
         Ok(())
     }
@@ -438,12 +537,9 @@ impl Live {
             return Ok(self);
         }
         let actor = peer.session.principal;
-        let writing = matches!(message, ClientMessage::Event(_));
-        // A source save can replace the executable while the engine is
-        // paused. Its image and search ordinals belong to the old root.
-        if self.engine.as_ref().is_some_and(|e| e.root != root) {
-            self.retire_engine();
-        }
+        let writing =
+            matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
+        self.retire_replaced_root(Some(root))?;
         let mut store = self.core.into_store()?;
         if self.engine.is_none() {
             let directory = self
@@ -458,6 +554,7 @@ impl Live {
                 actor,
                 peer.limits.clone(),
                 self.generation,
+                self.application.space.get_mut().take(),
             )?;
             store = writer;
             self.engine = Some(engine);
@@ -471,6 +568,7 @@ impl Live {
         if writing || !engine.clients.contains_key(&peer.id) {
             engine
                 .core
+                .get_mut()
                 .prepare_writer(&mut store, paused.labels_mut(), actor)?;
         }
         let queue = &engine.queue;
@@ -480,7 +578,11 @@ impl Live {
                 .upgrade()
                 .is_some_and(|p| p.active() && !p.closed.is_cancelled());
             if !live {
-                engine.core.authorities().remove(&c.session.acting.id);
+                engine
+                    .core
+                    .get_mut()
+                    .authorities()
+                    .remove(&c.session.acting.id);
                 queue.disconnect(&c.session);
             }
             live
@@ -497,12 +599,13 @@ impl Live {
                 policy.configure(&mut self.core);
                 return Ok(self);
             };
-            let (_, reader) = crate::exec_core::Receipts::attach(&store, &engine.core)?;
+            let (_, reader) = crate::exec_core::Receipts::attach(&store, engine.core.get_mut())?;
             session
                 .delivery
                 .get_or_init(|| (peer.verified.clone(), reader));
             engine
                 .core
+                .get_mut()
                 .authorities()
                 .insert(session.acting.id, peer.verified.clone());
             slot.insert(Client {
@@ -579,6 +682,7 @@ impl Engine {
         actor: PrincipalId,
         limits: Limits,
         generation: u64,
+        existing: Option<ExecSpaceCore>,
     ) -> HostResult<(Self, Store)> {
         let policy = &directory.policy;
         let assets = PlanAssets::from_store(&store, root.plan)?;
@@ -609,7 +713,12 @@ impl Engine {
         };
         let queue = config.queue(true)?;
         let members = super::application::Members::new(&store, &assets, &seed)?;
-        let mut core = ExecSpaceCore::new(assets, principals, seed);
+        let mut core = if let Some(mut core) = existing {
+            core.configure_directory(assets, principals, seed);
+            core
+        } else {
+            ExecSpaceCore::new(assets, principals, seed)
+        };
         #[cfg(test)]
         {
             core.before_invoke = policy.before_invoke.clone();
@@ -627,12 +736,20 @@ impl Engine {
         );
         let running = Running::from_store(store, &config, &mut core, &queue, Some(generation))?;
         let (writer, paused) = running.pause()?;
+        directory.heads.insert(id, core.head_reader());
+        if core
+            .head_reader()
+            .load()
+            .is_some_and(|head| head.has_home())
+        {
+            core.mount_home(PrincipalId(id), core.head_reader());
+        }
         Ok((
             Engine {
                 id,
                 root,
                 queue,
-                core,
+                core: core.into(),
                 worlds: directory.worlds.attach(id)?,
                 members,
                 paused: Some(paused),
@@ -640,6 +757,103 @@ impl Engine {
             },
             writer,
         ))
+    }
+
+    pub(super) fn mount_home(&self, id: SpaceId) {
+        let mut core = self.core.borrow_mut();
+        let reader = core.head_reader();
+        core.mount_home(PrincipalId(id), reader);
+    }
+
+    /// Sends a synced directory batch through the same worker and release
+    /// machinery as a queued browser event, preserving all live recipients.
+    pub(super) fn committed(
+        mut self,
+        mut store: Store,
+        mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
+        report: commonfabric_core_store::sequencer::BatchReport,
+    ) -> HostResult<(
+        Self,
+        Store,
+        Option<commonfabric_core_store::sequencer::SequencerState>,
+    )> {
+        use commonfabric_core_store::{
+            labels::LabelStore,
+            sequencer::{BatchLimits, Sequencer},
+        };
+        self.worlds.clone().run_tracked(move |worlds, interrupted| {
+            let mut labels = LabelStore::open(&store)?;
+            let source = self
+                .members
+                .as_ref()
+                .map(|m| m.source(&store))
+                .transpose()?;
+            let mut sequencer = match &mut state {
+                Some(state) if state.holds(&store)? => Sequencer::resume(&mut store, state),
+                _ => Sequencer::open(&mut store, BatchLimits::default())?,
+            };
+            let mut run = || {
+                self.core.get_mut().row_committed(
+                    crate::queue::SpaceResources {
+                        sequencer: &mut sequencer,
+                        labels: &mut labels,
+                        admission_work: Default::default(),
+                        worlds,
+                    },
+                    &report,
+                    Default::default(),
+                )
+            };
+            let mut delivery = if let Some(source) = source {
+                commonfabric_core_exec::client::member::with_source(source, run)?
+            } else {
+                run()?
+            };
+            self.paused().replace_labels(labels);
+            for client in self.clients.values() {
+                let id = client.session.acting.id;
+                if delivery.disconnect.contains(&id) {
+                    if let Some(peer) = client.peer.upgrade() {
+                        peer.closed.cancel();
+                    }
+                    continue;
+                }
+                let ended = delivery
+                    .refusals
+                    .iter()
+                    .filter_map(|(session, first)| (*session == id).then_some(first))
+                    .collect::<Vec<_>>();
+                let frame = delivery.frames.remove(&id);
+                if frame.is_some() || !ended.is_empty() {
+                    let frame = frame.unwrap_or_default();
+                    client.session.enqueue(
+                        ServerMessage::Frame(crate::protocol::FrameMessage {
+                            deltas: frame.deltas,
+                            dictionaries: frame.dictionaries,
+                            ..Default::default()
+                        }),
+                        &ended,
+                    );
+                }
+                for (session, stream) in &delivery.streams {
+                    if *session == id {
+                        client.session.send(ServerMessage::Stream(stream.clone()));
+                    }
+                }
+                for first in ended {
+                    client.session.unsubscribed(first.sub_id);
+                    self.queue.request(
+                        client.session.clone(),
+                        ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage {
+                            sub_id: first.sub_id,
+                        }),
+                        0,
+                    )?;
+                }
+            }
+            let store = self.drain(store, worlds, report.durable.generation, interrupted)?;
+            Ok((self, store, state))
+        })
     }
 
     fn pump(
@@ -655,7 +869,8 @@ impl Engine {
             }))
             .unwrap_or_else(|panic| {
                 if let Some(batch) = interrupted {
-                    batch.subscriptions = Some(self.core.take_subscriptions(&batch.batch.events));
+                    batch.subscriptions =
+                        Some(self.core.get_mut().take_subscriptions(&batch.batch.events));
                 }
                 std::panic::resume_unwind(panic)
             })?;
@@ -688,7 +903,7 @@ impl Engine {
                     .as_ref()
                     .map(|m| m.source(running.store()))
                     .transpose()?;
-                let run = || running.step(queue, &mut self.core, worlds, step);
+                let run = || running.step(queue, self.core.get_mut(), worlds, step);
                 if let Some(source) = source {
                     commonfabric_core_exec::client::member::with_source(source, run)?;
                 } else {
@@ -706,7 +921,7 @@ impl Engine {
                     continue;
                 }
                 if let Some(relay) = peer.presence.get()
-                    && let Some(reads) = self.core.presence_updates(
+                    && let Some(reads) = self.core.get_mut().presence_updates(
                         client.session.acting,
                         self.id,
                         peer.verified.cap(),
@@ -733,7 +948,13 @@ impl Engine {
                         {
                             peer.send(bytes);
                         } else {
-                            peer.send(with_generation(bytes, generation)?);
+                            let delta = match message {
+                                Ok(ServerMessage::Frame(frame)) => !frame.deltas.is_empty(),
+                                Err(_) => crate::protocol::FrameMessage::decode_batch(&bytes)
+                                    .is_ok_and(|(frame, _)| !frame.deltas.is_empty()),
+                                _ => false,
+                            };
+                            peer.enqueue(with_generation(bytes, generation)?, delta);
                         }
                     }
                 }
@@ -824,8 +1045,9 @@ impl Interrupted {
             self.batch.events[start].session.principal,
             self.limits.clone(),
             generation,
+            None,
         )?;
-        engine.core.retry_subscriptions(
+        engine.core.get_mut().retry_subscriptions(
             self.subscriptions
                 .clone()
                 .ok_or("Missing interrupted subscriptions")?,
@@ -843,6 +1065,7 @@ impl Interrupted {
                         .ok_or("Missing session authority")?;
                     engine
                         .core
+                        .get_mut()
                         .authorities()
                         .insert(event.session.id, authority.clone());
                     *interrupted = Some(Interrupted {
@@ -857,7 +1080,7 @@ impl Interrupted {
                         .as_ref()
                         .map(|m| m.source(running.store()))
                         .transpose()?;
-                    let mut run = || running.retry(&mut engine.core, worlds, event);
+                    let mut run = || running.retry(engine.core.get_mut(), worlds, event);
                     if let Some(source) = source {
                         commonfabric_core_exec::client::member::with_source(source, run)?;
                     } else {
@@ -890,7 +1113,7 @@ impl Live {
             .unwrap()
             .resume(self.core.into_store()?);
         let editor = control.editor;
-        if running.editor(&engine.core, &session, control)? {
+        if running.editor(engine.core.get_mut(), &session, control)? {
             peer.rooms.lock().unwrap().insert(editor);
         } else {
             peer.rooms.lock().unwrap().remove(&editor);
@@ -905,7 +1128,11 @@ impl Live {
         if let Some(engine) = &mut self.engine
             && let Some(client) = engine.clients.remove(&id)
         {
-            engine.core.authorities().remove(&client.session.acting.id);
+            engine
+                .core
+                .get_mut()
+                .authorities()
+                .remove(&client.session.acting.id);
             engine.queue.disconnect(&client.session);
             self.core = Self::pump(
                 &mut self.engine,
@@ -929,15 +1156,13 @@ impl Peer {
     ) {
         self.closed.cancel();
         let id = self.id;
-        let spaces = {
-            let subs = self.subs.lock().unwrap();
-            self.rooms
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|e| SpaceId::try_from(subs.get(&e.sub_id)?.as_slice()).ok())
-                .collect::<std::collections::BTreeSet<_>>()
-        };
+        let spaces = self
+            .subs
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|space| SpaceId::try_from(space.as_slice()).ok())
+            .collect::<std::collections::BTreeSet<_>>();
         for space in spaces {
             let directory = shared.clone();
             let state = state.clone();
@@ -947,14 +1172,18 @@ impl Peer {
                     .slot
                     .live
                     .as_ref()
-                    .is_none_or(|live| live.engine.is_none())
+                    .is_none_or(|live| live.engine.is_none() && !live.subscribers.contains_key(&id))
                 {
                     return;
                 }
                 if let Err(error) = state
                     .lookup(move || {
-                        turn.slot
-                            .update(|live| live.disconnect(id, &directory.policy))
+                        turn.slot.update(|live| {
+                            let mut live = live.disconnect(id, &directory.policy)?;
+                            live.subscribers.remove(&id);
+                            directory.finish_sources(&mut live)?;
+                            Ok(live)
+                        })
                     })
                     .await
                     .and_then(|result| result)
@@ -1155,7 +1384,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         },
         queue: queue.clone(),
         clients: Default::default(),
-        core,
+        core: core.into(),
         worlds: pool.attach([1; 32])?,
         members: None,
         paused: Some(paused),
@@ -1228,7 +1457,25 @@ mod recovery {
         exercise(Case::Connector)
     }
 
+    #[test]
+    fn automatic_installation_rebuilds_before_the_next_projection_and_write() -> HostResult<()> {
+        exercise(Case::Automatic)
+    }
+
+    #[tokio::test]
+    async fn harness_publication_precedes_the_next_row_commit() -> HostResult<()> {
+        exercise(Case::Harness)
+    }
+
+    #[tokio::test]
+    async fn consecutive_harness_batches_publish_in_one_turn() -> HostResult<()> {
+        exercise(Case::TwoBatches)
+    }
+
     enum Case {
+        TwoBatches,
+        Harness,
+        Automatic,
         Connector,
         Batch,
         Edits,
@@ -1271,6 +1518,7 @@ mod recovery {
         store: Store,
         principal: PrincipalId,
         root: Instance,
+        publish: Option<u8>,
     ) -> HostResult<(Store, crate::connectors::OutboxDispatcher, u64)> {
         use commonfabric_core_store::{
             events::{Admission, EventAdmission, EventTarget, reserved_bound},
@@ -1290,9 +1538,14 @@ mod recovery {
             panic!("expected a new event")
         };
         let mut store = admission.into_store();
+        let relation = commonfabric_core_store::schema::RelationKey {
+            lineage: root.lineage,
+            relation: REL,
+        };
+        let indexes = store.indexes(relation)?;
         let mut sequencer = Sequencer::open(&mut store, Default::default())?;
         let time = sequencer.coarse_time_ms();
-        let key = [4; 32];
+        let key = [publish.unwrap_or(4); 32];
         // An unavailable destination produces a terminal reply without row changes.
         let binding = Binding {
             grant: [6; 32],
@@ -1307,6 +1560,25 @@ mod recovery {
             vec![source.queue(root.plan.0, vec![], None, time, [0; 32])],
             &mut |_: &_, _: &mut OverlayView<'_>| {
                 let mut overlay = EventOverlay::new(log::EventOutcome::Accepted(vec![]));
+                if let Some(n) = publish {
+                    overlay.upserts.push((
+                        relation,
+                        commonfabric_core_store::binding::Row {
+                            id: [n; 32],
+                            partition: 0,
+                            owner: instance,
+                            issuer: None,
+                            labels: Default::default(),
+                            expiry: None,
+                            version: 1,
+                            occurrence: None,
+                            fields: confirmed(n, 1).row.fields,
+                            field_labels: Default::default(),
+                            reference_labels: Default::default(),
+                            visibility: indexes.iter().map(|&index| (index, 0)).collect(),
+                        },
+                    ));
+                }
                 overlay.outbox.push(OutboxEntry {
                     idempotency_key: key,
                     sink: vec![5; 32],
@@ -1414,6 +1686,25 @@ mod recovery {
         }
         store.park()?;
         let shared = &directory.shared;
+        if matches!(case, Case::Edits) {
+            let mut writer = shared.available(id).unwrap();
+            writer.slot.wake(shared, id)?;
+            let pinned = shared.heads.get(id).unwrap();
+            let old = Arc::downgrade(&pinned);
+            std::thread::scope(|scope| {
+                let read = scope.spawn(|| {
+                    shared.load_home(id).unwrap();
+                    shared.homes.get(id).unwrap()
+                });
+                assert!(Arc::ptr_eq(&read.join().unwrap(), pinned.home().unwrap()));
+            });
+            drop(writer);
+            assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
+            assert!(shared.heads.get(id).is_none());
+            assert!(pinned.home().is_some());
+            drop(pinned);
+            assert!(old.upgrade().is_none());
+        }
         let dispatch = |peer: &Arc<Peer>, message| {
             shared.dispatch(
                 shared.available(id),
@@ -1547,7 +1838,7 @@ mod recovery {
             turn.slot.wake(shared, id)?;
             turn.slot.update(|mut live| {
                 let (store, dispatcher, previous) =
-                    suspend_connector(live.core.into_store()?, principal, root)?;
+                    suspend_connector(live.core.into_store()?, principal, root, None)?;
                 suspended = Some((dispatcher, previous));
                 live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
                 shared.policy.configure(&mut live.core);
@@ -1562,6 +1853,101 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if matches!(case, Case::Harness | Case::TwoBatches) {
+            let mut turn = shared.available(id).unwrap();
+            // The dispatcher can publish a durable batch independently of
+            // the directory's writer. The queued response commits next.
+            let mut suspended = None;
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                if matches!(case, Case::TwoBatches) {
+                    store = suspend_connector(store, principal, root, Some(76))?.0;
+                }
+                let (store, dispatcher, previous) =
+                    suspend_connector(store, principal, root, Some(77))?;
+                suspended = Some((dispatcher, previous));
+                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                shared.policy.configure(&mut live.core);
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut suspended,
+                    std::task::Waker::noop(),
+                    &mut None,
+                    &mut None,
+                )
+            })?;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert_eq!(
+                shared.heads.get(id).unwrap().root.positions(),
+                &live.core.store().read(|s| s.image_positions())?
+            );
+            let key = commonfabric_core_store::schema::RelationKey {
+                lineage,
+                relation: REL,
+            };
+            let head = shared.heads.get(id).unwrap();
+            let rows = head.root.relation(key).unwrap();
+            assert!(rows.slot(&[77; 32]).is_some());
+            if matches!(case, Case::TwoBatches) {
+                assert!(rows.slot(&[76; 32]).is_some());
+            }
+            assert!(
+                matches!(ServerMessage::decode(&second.try_recv()?.0)?, ServerMessage::Frame(frame) if !frame.deltas.is_empty())
+            );
+            drop(turn);
+            dispatch(&writer, event(1))?;
+            assert!(
+                matches!(ServerMessage::decode(&second.try_recv()?.0)?,ServerMessage::Frame(frame) if !frame.deltas.is_empty())
+            );
+            return Ok(());
+        }
+        if matches!(case, Case::Automatic) {
+            // Automatic follows publish after the request turn has returned.
+            {
+                let mut turn = shared.available(id).unwrap();
+                let live = turn.slot.live.as_mut().unwrap();
+                live.publication_changed(true)?;
+                live.with_space_engine(|core| {
+                    assert!(core.head_reader().load().is_some());
+                    Ok(())
+                })?;
+            }
+            let (_lease, peer, mut output) = connect();
+            dispatch(&peer, subscribe())?;
+            assert!(matches!(
+                ServerMessage::decode(&output.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
+            dispatch(&peer, event(1))?;
+            assert!(
+                matches!(ServerMessage::decode(&output.try_recv()?.0)?,ServerMessage::Frame(frame) if !frame.deltas.is_empty())
+            );
+            return Ok(());
+        }
+        if matches!(case, Case::Edits) {
+            // The writer is unavailable throughout the Home read. Pin
+            // the same exported artifact through both directory paths.
+            let held = shared.available(id).unwrap();
+            assert!(shared.available(id).is_none());
+            shared.load_home(id)?;
+            let head = shared.heads.get(id).unwrap();
+            assert!(head.attach_home(principal, &mut Default::default()));
+            assert!(Arc::ptr_eq(
+                head.home().unwrap(),
+                &shared.homes.get(id).unwrap()
+            ));
+            assert_eq!(
+                head.root.positions(),
+                &held
+                    .slot
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .core
+                    .store()
+                    .read(|s| s.image_positions())?
+            );
         }
         if let Some((_, previous)) = &suspended {
             use commonfabric_core_store::events::reserved_bound;
@@ -1637,6 +2023,7 @@ mod recovery {
         } else {
             engine
                 .core
+                .get_mut()
                 .observe_commits(|_, _| panic!("injected publication panic"));
         }
         drop(turn);

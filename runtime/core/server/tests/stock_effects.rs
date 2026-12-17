@@ -987,14 +987,37 @@ async fn signed_directory_compiled_demand_publishes_pending_and_settled_position
     directory_demand(false).await
 }
 
+// The compiler's internal demand view projects the request tuple. Neither
+// recording the request nor settling it changes that tuple. Check the durable
+// positions on explicit window replies and reject unsolicited empty deltas.
 async fn assert_position(socket: &mut Socket, space: u64) {
-    let reply = receive(socket).await;
-    let ServerMessage::Frame(frame) = reply else {
-        panic!("{reply:?}")
-    };
-    assert_eq!(frame.deltas.len(), 1);
-    assert_eq!(frame.deltas[0].sub_id, 1);
-    assert_eq!(frame.deltas[0].positions.space, space);
+    for request_id in 43.. {
+        let window = ClientMessage::Window(commonfabric_core_server::protocol::WindowMessage {
+            sub_id: 1,
+            request_id,
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+        });
+        socket
+            .send(Message::Binary(window.encode().unwrap().into()))
+            .await
+            .unwrap();
+        let reply = receive(socket).await;
+        let ServerMessage::Frame(frame) = reply else {
+            panic!("{reply:?}")
+        };
+        assert_eq!(frame.deltas.len(), 1);
+        let delta = &frame.deltas[0];
+        assert_eq!(delta.sub_id, 1);
+        assert_eq!(delta.request_id, Some(request_id));
+        if delta.positions.space == space {
+            return;
+        }
+        // The reply can race the connector's durable commit.
+        assert_eq!(delta.positions.space, space - 1);
+    }
 }
 
 async fn directory_demand(restart: bool) {
@@ -1075,8 +1098,9 @@ async fn directory_demand(restart: bool) {
                 subscribe_in(&mut different, space, view, &instance, "two").await,
                 2
             );
-            Sink::reply(sink.accept_body(b"two").await).await;
+            let held = sink.accept_body(b"two").await;
             assert_position(&mut different, 3).await;
+            Sink::reply(held).await;
             assert_position(&mut different, 4).await;
             assert_eq!(sink.keys.len(), 2);
             drop(child);

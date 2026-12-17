@@ -29,6 +29,8 @@ pub enum Target {
 #[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
 pub(super) enum Owner {
     Row(RowKey),
+    Window(usize, RowKey),
+    Reader(usize),
     Instance(Id),
     Subscription(SessionId, u32),
 }
@@ -37,6 +39,7 @@ pub(super) type Dependencies = Mutex<Handles<Owner, Target>>;
 
 /// A single immutable cut. The root includes generation, batch, space and
 /// user positions. Readers can retain this cut across subsequent commits.
+#[derive(Clone)]
 pub struct PublishedSpaceHead {
     pub space: [u8; 32],
     pub root: Arc<image::Root>,
@@ -57,7 +60,23 @@ pub struct PublishedExport {
 }
 
 impl PublishedSpaceHead {
-    pub(super) fn home(&self) -> Option<&Arc<roots::Snapshot>> {
+    /// A watched Home can outlive its idle writer. Keep its last immutable
+    /// cut until the next wake or the last watcher disconnects.
+    pub(crate) fn park_home(&self, homes: &roots::Homes) {
+        if let Some(home) = self.home()
+            && self.roles.role(PrincipalId(self.space)) == Some(Role::Owner)
+        {
+            homes.park(self.space, home.clone());
+        } else {
+            homes.remove(self.space);
+        }
+    }
+
+    pub(crate) fn has_home(&self) -> bool {
+        self.home().is_some()
+    }
+
+    pub(crate) fn home(&self) -> Option<&Arc<roots::Snapshot>> {
         self.local.get(&self.space)
     }
 
@@ -66,6 +85,7 @@ impl PublishedSpaceHead {
         self.export_positions
             .get(name)
             .map(|position| position.revision)
+            .or_else(|| self.home()?.revisions.get(name).copied())
     }
 
     /// Pins the current local root for a reader of this space.
@@ -115,32 +135,93 @@ impl PublishedSpaceHead {
 /// Only the sequencer writes, always into the inactive slot. A reader
 /// retries only if publication overtook it, and holds a guard just long
 /// enough to pin the immutable head. No reader waits on a writer lock.
-#[derive(Default)]
-struct Slots {
+struct Slots<T> {
     current: AtomicUsize,
-    heads: [RwLock<Option<Arc<PublishedSpaceHead>>>; 2],
+    heads: [RwLock<Option<Arc<T>>>; 2],
 }
 
-#[derive(Clone, Default)]
-pub struct HeadReader(Arc<Slots>);
+impl<T> Default for Slots<T> {
+    fn default() -> Self {
+        Self {
+            current: Default::default(),
+            heads: Default::default(),
+        }
+    }
+}
 
-impl HeadReader {
-    /// Pins the latest complete head without entering the space turn.
-    pub fn load(&self) -> Option<Arc<PublishedSpaceHead>> {
+impl<T> Slots<T> {
+    fn load(&self) -> Option<Arc<T>> {
         loop {
-            let index = self.0.current.load(Ordering::Acquire);
-            if let Ok(head) = self.0.heads[index].try_read()
-                && index == self.0.current.load(Ordering::Acquire)
+            let index = self.current.load(Ordering::Acquire);
+            if let Ok(head) = self.heads[index].try_read()
+                && index == self.current.load(Ordering::Acquire)
             {
                 return head.clone();
             }
         }
     }
 
+    fn publish(&self, head: Option<T>) {
+        let next = self.current.load(Ordering::Relaxed) ^ 1;
+        *self.heads[next].write().expect("inactive head") = head.map(Arc::new);
+        self.current.store(next, Ordering::Release);
+        // Readers pin an Arc under the guard. Once it drains, the retired
+        // slot must release its copy even if no further publication occurs.
+        self.heads[next ^ 1].write().expect("retired head").take();
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct HeadReader(Arc<Slots<PublishedSpaceHead>>);
+
+impl HeadReader {
+    /// Pins the latest complete head without entering the space turn.
+    pub fn load(&self) -> Option<Arc<PublishedSpaceHead>> {
+        self.0.load()
+    }
+
     fn publish(&self, head: Option<PublishedSpaceHead>) {
-        let next = self.0.current.load(Ordering::Relaxed) ^ 1;
-        *self.0.heads[next].write().expect("inactive head") = head.map(Arc::new);
-        self.0.current.store(next, Ordering::Release);
+        self.0.publish(head)
+    }
+}
+
+/// Registration and parking serialize changes to the directory. Batch
+/// publication writes just one slot and lookup takes neither writer lock.
+#[derive(Default)]
+pub(crate) struct HeadTable {
+    registration: Mutex<()>,
+    readers: Slots<BTreeMap<[u8; 32], HeadReader>>,
+}
+
+impl HeadTable {
+    pub fn get(&self, id: [u8; 32]) -> Option<Arc<PublishedSpaceHead>> {
+        self.readers.load()?.get(&id)?.load()
+    }
+
+    pub fn insert(&self, id: [u8; 32], reader: HeadReader) {
+        let _writing = self.registration.lock().expect("head registration");
+        let current = self.readers.load();
+        if current
+            .as_ref()
+            .and_then(|t| t.get(&id))
+            .is_some_and(|old| Arc::ptr_eq(&old.0, &reader.0))
+        {
+            return;
+        }
+        let mut next = current.as_deref().cloned().unwrap_or_default();
+        next.insert(id, reader);
+        self.readers.publish(Some(next));
+    }
+
+    pub fn retain(&self, keep: impl Fn(&[u8; 32]) -> bool) {
+        let _writing = self.registration.lock().expect("head registration");
+        if let Some(current) = self.readers.load()
+            && current.keys().any(|id| !keep(id))
+        {
+            let mut next = (*current).clone();
+            next.retain(|id, _| keep(id));
+            self.readers.publish(Some(next));
+        }
     }
 }
 
@@ -160,7 +241,7 @@ pub(super) struct Publication {
 
     pub exports: Arc<BTreeMap<Text, PublishedExport>>,
     export_positions: Arc<BTreeMap<Text, ExportPosition>>,
-    pub dependencies: Dependencies,
+    pub dependencies: Arc<Dependencies>,
     pub instances: BTreeMap<Id, Arc<LoadedInstance>>,
 }
 
@@ -215,7 +296,7 @@ impl Publication {
     fn unload(&mut self, id: Id) {
         self.instances.remove(&id);
         self.dependencies
-            .get_mut()
+            .lock()
             .expect("handle table")
             .replace(Owner::Instance(id), BTreeSet::new());
     }
@@ -269,7 +350,7 @@ impl Publication {
 
     /// Net keys come from the sequencer, including derived writes.
     pub fn changed(&mut self, root: &image::Root, changed: &[RowKey]) {
-        let handles = self.dependencies.get_mut().expect("handle table");
+        let mut handles = self.dependencies.lock().expect("handle table");
         for &(key, id) in changed {
             let Some(source) = root.relation(key) else {
                 continue;
@@ -284,7 +365,82 @@ impl Publication {
     }
 }
 
-pub(super) fn targets(fields: &BTreeMap<u32, Stored>) -> BTreeSet<Target> {
+pub(crate) type WindowTargets = BTreeMap<RowKey, BTreeSet<Target>>;
+
+/// An indexed window may load a row before full relation promotion. Keep
+/// its references alive until the last such window drops or retargets it.
+#[derive(Default)]
+pub(crate) struct WindowLease {
+    table: std::sync::Weak<Dependencies>,
+    id: usize,
+    rows: WindowTargets,
+    targets: BTreeSet<Target>,
+}
+
+impl Drop for WindowLease {
+    fn drop(&mut self) {
+        if let Some(table) = self.table.upgrade() {
+            let mut handles = table.lock().expect("handle table");
+            handles.replace(Owner::Reader(self.id), Default::default());
+            for &key in self.rows.keys() {
+                handles.replace(Owner::Window(self.id, key), Default::default());
+            }
+        }
+    }
+}
+
+impl WindowLease {
+    pub(crate) fn reattach(&mut self, engine: &ExecSpaceCore) {
+        let previous = std::mem::take(self);
+        self.update(engine, &previous.rows, previous.targets.clone());
+    }
+
+    pub(crate) fn targets(&self) -> &BTreeSet<Target> {
+        &self.targets
+    }
+
+    pub fn update(
+        &mut self,
+        engine: &ExecSpaceCore,
+        rows: &WindowTargets,
+        targets: BTreeSet<Target>,
+    ) {
+        let table = &engine.bindings.publication.dependencies;
+        if !self.table.ptr_eq(&Arc::downgrade(table)) {
+            static NEXT: AtomicUsize = AtomicUsize::new(1);
+            *self = Self {
+                table: Arc::downgrade(table),
+                id: NEXT.fetch_add(1, Ordering::Relaxed),
+                rows: Default::default(),
+                targets: Default::default(),
+            };
+        }
+        if self.targets != targets {
+            table
+                .lock()
+                .expect("handle table")
+                .replace(Owner::Reader(self.id), targets.clone());
+            self.targets = targets;
+        }
+        if self.rows == *rows {
+            return;
+        }
+        let mut handles = table.lock().expect("handle table");
+        for &key in self.rows.keys() {
+            if !rows.contains_key(&key) {
+                handles.replace(Owner::Window(self.id, key), Default::default());
+            }
+        }
+        for (&key, targets) in rows {
+            if self.rows.get(&key) != Some(targets) {
+                handles.replace(Owner::Window(self.id, key), targets.clone());
+            }
+        }
+        self.rows.clone_from(rows);
+    }
+}
+
+pub(crate) fn targets(fields: &BTreeMap<u32, Stored>) -> BTreeSet<Target> {
     let mut ids = BTreeSet::new();
     for value in fields.values() {
         demand::collect(value, &mut ids);
@@ -339,6 +495,291 @@ impl LoadedInstance {
 }
 
 impl ExecSpaceCore {
+    /// The application verifies dynamic instance plans outside the configured
+    /// installation. Share the same leases for their authenticated bindings.
+    pub(crate) fn track_directory_instance(
+        &mut self,
+        instance: instances::Instance,
+        bindings: &BTreeMap<InputId, instances::Binding>,
+    ) {
+        let state = &mut self.bindings.publication;
+        let id = instance.id;
+        if state
+            .instances
+            .get(&id)
+            .is_some_and(|old| old.instance == instance && old.bindings == *bindings)
+        {
+            return;
+        }
+        let loaded = Arc::new(LoadedInstance {
+            instance,
+            bindings: bindings.clone(),
+        });
+        state
+            .dependencies
+            .lock()
+            .expect("handle table")
+            .replace(Owner::Instance(id), loaded.targets());
+        state.instances.insert(id, loaded);
+    }
+
+    /// Stage a directory root with its owning image before exposing it to
+    /// wish readers. A dynamic instance has no configured installation.
+    pub(crate) fn directory_home(
+        &mut self,
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        homes: &roots::Homes,
+    ) -> HostResult<()> {
+        let space = core.space_id();
+        self.refresh_home(core, core.store().read(|s| s.root_instance())?)?;
+        let image = self.image.as_ref().ok_or("Missing directory image")?;
+        self.bindings.publish(image.sequenced());
+        homes.mount(space, self.head_reader());
+        Ok(())
+    }
+
+    fn refresh_home(
+        &mut self,
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        root: Option<instances::Instance>,
+    ) -> HostResult<()> {
+        let space = core.space_id();
+        let store = core.store();
+        let Some(root) = root else {
+            self.bindings.roots.local = Default::default();
+            return Ok(());
+        };
+        let descriptor = store.installation(root.lineage)?;
+        if self
+            .bindings
+            .roots
+            .local
+            .get(&space)
+            .is_some_and(|s| s.matches(&root))
+            && match &descriptor {
+                Some(current) => {
+                    self.assets.root(root.plan).is_some()
+                        && self
+                            .bindings
+                            .installations
+                            .get(&root.lineage)
+                            .is_some_and(|state| {
+                                &state.descriptor == current && state.owner == *root.id.as_bytes()
+                            })
+                }
+                None => !self.bindings.installations.contains_key(&root.lineage),
+            }
+        {
+            return Ok(());
+        }
+        let assets = match PlanAssets::from_store(store, root.plan) {
+            Ok(assets) => assets,
+            Err(error) => {
+                use commonfabric_core_verify::PlanRejection;
+                match error.downcast_ref::<PlanRejection>() {
+                    None | Some(PlanRejection::Encoding(_) | PlanRejection::HashMismatch) => {
+                        return Err(error);
+                    }
+                    Some(reason) => {
+                        eprintln!(
+                            "Home plan {} unavailable: {reason}",
+                            crate::auth::hex(&root.plan.0)
+                        );
+                        self.bindings.roots.local = Default::default();
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if descriptor.is_some() {
+            let seed = install::bindings(
+                store,
+                assets.entries[&root.plan].installed.verified().executable(),
+            )?;
+            self.configure_directory(assets, vec![PrincipalId(space)], seed);
+            self.bindings.preflight(store)?;
+            self.image = self.bindings.load(store)?;
+        } else {
+            let snapshot = roots::Snapshot::dynamic(
+                core,
+                root,
+                assets,
+                self.image.as_mut().ok_or("Missing directory image")?,
+                &self.bindings.publication.dependencies,
+            )?;
+            self.bindings.roots.local =
+                Arc::new(snapshot.map(|s| (space, s)).into_iter().collect());
+        }
+        Ok(())
+    }
+
+    /// Opens the shared image before any configured browser queue is needed.
+    pub(crate) fn open_directory(&mut self, store: &Store, space: [u8; 32]) -> HostResult<()> {
+        self.bindings.roots.space = space;
+        self.bindings.roots.roles = SpaceRoles::new(store.members());
+        self.image = self.bindings.load(store)?;
+        self.bindings.publish(
+            self.image
+                .as_ref()
+                .ok_or("Missing directory image")?
+                .sequenced(),
+        );
+        Ok(())
+    }
+
+    /// Adds configured plans to the directory engine. The publication slot
+    /// stays attached to the space across the queue handoff.
+    pub(crate) fn configure_directory(
+        &mut self,
+        assets: Arc<PlanAssets>,
+        principals: Vec<PrincipalId>,
+        seed: Bootstrap,
+    ) {
+        self.bindings.directory_image = self.image.take();
+        self.assets = assets.clone();
+        self.bindings.replace_assets(assets);
+        self.bindings.principals = principals;
+        self.bindings.seed = seed;
+    }
+
+    /// Promotes a relation once on the read that needs its complete contents.
+    /// An index-only demand leaves the relation in the durable index.
+    pub(crate) fn directory_root(
+        &mut self,
+        store: &Store,
+        plan: &ExecutablePlan,
+        relation: RelationId,
+        at: &image::Positions,
+    ) -> HostResult<image::Root> {
+        // Administrative commits and source replacement have no row report.
+        // Never serve a projection from a different cut than its dictionary.
+        if self
+            .image
+            .as_ref()
+            .is_none_or(|i| i.sequenced().positions() != at)
+        {
+            if store.read(|s| s.image_positions())? != *at {
+                return Err("Stale directory reader".into());
+            }
+            self.open_directory(store, self.bindings.roots.space)?;
+        }
+        let image = self.image.as_mut().ok_or("Missing directory image")?;
+        if image.sequenced().relation(key(plan, relation)).is_none() {
+            world::promote(
+                &self.bindings.publication.dependencies,
+                image,
+                store,
+                plan,
+                [relation].into(),
+            )?;
+            self.bindings.publish(image.sequenced());
+        }
+        Ok(image.sequenced().clone())
+    }
+
+    /// Recovers the net keys from batches committed outside the row queue.
+    /// Only the final cut has readable row values in the store.
+    pub(crate) fn external_report(&mut self, store: &Store) -> HostResult<Option<BatchReport>> {
+        let image = self.image.as_mut().ok_or("Missing directory image")?;
+        let before = image.sequenced().positions().clone();
+        let head = store.read(|s| s.image_positions())?;
+        if before == head {
+            return Ok(None);
+        }
+        if head.generation != before.generation || head.batch <= before.batch {
+            return Err("Invalid external batch position".into());
+        }
+        let mut changed = BTreeSet::new();
+        for batch in before.batch + 1..=head.batch {
+            let record = store
+                .read(|s| commonfabric_core_store::log::read_batch(s, head.generation, batch))?
+                .ok_or("Missing external batch")?;
+            changed.extend(
+                record
+                    .prior_rows
+                    .into_iter()
+                    .map(|row| (row.relation, row.id)),
+            );
+            if batch < head.batch {
+                let mut partitions = record.header.partition_positions;
+                partitions.remove(&0);
+                image.sequence(image::DeltaBatch {
+                    positions: image::PositionDelta {
+                        generation: head.generation,
+                        batch,
+                        space_position: record.header.space_position,
+                        partitions,
+                    },
+                    changes: vec![],
+                })?;
+                // Advance the private image between durable records. Readers
+                // see only the final cut with all changed keys installed.
+                image.publish_durable();
+            }
+        }
+        self.bindings.root = Some(image.sequenced().clone());
+        Ok(Some(BatchReport {
+            durable: commonfabric_core_store::sequencer::SpacePositions {
+                generation: head.generation,
+                batch: head.batch,
+                space_position: head.space_position,
+                partition_positions: head
+                    .partitions
+                    .iter()
+                    .map(|(&id, &position)| (id, position))
+                    .collect(),
+            },
+            changed: changed.into_iter().collect(),
+            ..Default::default()
+        }))
+    }
+
+    /// Advances a directory writer with no attached queue sessions.
+    pub(crate) fn directory_committed(
+        &mut self,
+        store: &Store,
+        report: &BatchReport,
+    ) -> HostResult<()> {
+        let image = self.image.as_mut().ok_or("Missing directory image")?;
+        let before = image.sequenced().positions().batch;
+        if before.checked_add(1) != Some(report.durable.batch) && before != report.durable.batch {
+            // Plane writers can advance the durable head outside row admission.
+            return self.open_directory(store, self.bindings.roots.space);
+        }
+        let labels = LabelStore::open(store)?;
+        self.bindings.publication.position = labels.position();
+        self.bindings.publication.reconcile_instances(store)?;
+        if report.changed.is_empty()
+            && before != report.durable.batch
+            && !self.bindings.root_required()
+        {
+            return self.publish_effect(report, vec![]);
+        }
+        install_synced(image, store, report)?;
+        let state = &mut self.bindings.publication;
+        state.changed(image.sequenced(), &report.changed);
+
+        for &(key, _) in &report.changed {
+            self.bindings.revisions.insert(key, report.durable.batch);
+        }
+        let space = self.bindings.roots.space;
+        if let Some(snapshot) = self.bindings.roots.local.get(&space)
+            && let Some(next) =
+                snapshot.advance(space, store, image.sequenced(), &labels, &report.changed)?
+        {
+            Arc::make_mut(&mut self.bindings.roots.local).insert(space, Arc::new(next));
+        } else {
+            self.bindings.publish_roots(
+                store,
+                &labels,
+                image.sequenced(),
+                Some(&report.changed),
+            )?;
+        }
+        self.bindings.publish(image.sequenced());
+        Ok(())
+    }
+
     /// Reuses a demanded instance while its authenticated bindings match. A root
     /// lookup follows the current designation. The caller still authorizes
     /// each use, including the live check for a one-shot verb.
@@ -377,7 +818,7 @@ impl ExecSpaceCore {
         }
         state
             .dependencies
-            .get_mut()
+            .lock()
             .expect("handle table")
             .replace(Owner::Instance(id), loaded.targets());
         state.instances.insert(id, loaded.clone());
@@ -467,12 +908,21 @@ impl ExecSpaceCore {
         Ok(())
     }
 
+    pub(crate) fn session_targets(&self, id: SessionId) -> impl Iterator<Item = &Target> {
+        self.bindings
+            .peers
+            .get(&id)
+            .into_iter()
+            .flat_map(|p| p.demand.values())
+            .flat_map(|d| &d.targets_read)
+    }
+
     /// Drains coalesced first-acquire and last-release transitions for the directory.
     pub fn take_dependency_changes(&mut self) -> BTreeMap<Target, bool> {
         self.bindings
             .publication
             .dependencies
-            .get_mut()
+            .lock()
             .expect("handle table")
             .take_changes()
     }
@@ -629,12 +1079,16 @@ pub(super) fn install_report(
     sequencer: &Sequencer,
     report: &BatchReport,
 ) -> HostResult<()> {
+    install_synced(image, sequencer.store(), report)
+}
+
+fn install_synced(image: &mut MemoryImage, store: &Store, report: &BatchReport) -> HostResult<()> {
     let head = &report.durable;
     if head.generation != image.sequenced().positions().generation {
         return Err("Report belongs to another generation".into());
     }
     if image.sequenced().positions().batch != head.batch {
-        let changes = sequencer.store().reader()?.read(|snapshot| {
+        let changes = store.read(|snapshot| {
             report
                 .changed
                 .iter()

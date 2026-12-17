@@ -509,7 +509,20 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
         panic!()
     };
     assert_ne!(engine.dictionaries.plans, [0; 4]);
-    assert_eq!(first.rows, engine.rows);
+    // Engine deliveries also carry prediction rows. Compare the exported
+    // scan at the same window size for first delivery, update and resume.
+    let exported = |rows: &[u8], delta| {
+        commonfabric_core_abi::describe::project_rows(
+            rows,
+            delta,
+            fixture::VIEW.0,
+            &[fixture::KEY.0].into(),
+            request.window.count,
+        )
+        .unwrap()
+        .0
+    };
+    assert_eq!(first.rows, exported(&engine.rows, false));
     let event = Core::encode_event(&socket::browser_event(&s, 1, server.hash, &[42; 32])).unwrap();
     let packet = exchange(&mut s, event).await;
     let ServerMessage::Frame(frame) = ServerMessage::decode(&packet).unwrap() else {
@@ -517,11 +530,19 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
     };
     assert_eq!(&frame.dictionaries.identifiers[36..68], &server.hash.0);
     assert_eq!(frame.dictionaries.plans, [0; 4]);
-    // A write through another execution session invalidates the browser image.
-    assert!(matches!(
-        Control::decode(&browser.next().await.unwrap().unwrap().into_data()),
-        Some(Control::Closing { .. })
-    ));
+    let ServerMessage::Frame(peer) = tokio::time::timeout(LIMIT, socket::receive(&mut browser))
+        .await
+        .unwrap()
+    else {
+        panic!("Expected the attached browser to receive the row write")
+    };
+    assert_eq!(peer.deltas.len(), 1);
+    assert_eq!(
+        peer.deltas[0].positions.space,
+        frame.deltas[0].positions.space
+    );
+    assert_eq!(frame.deltas[0].delta, exported(&peer.deltas[0].delta, true));
+    drop(browser);
     let mut browser = server
         .connect_kind(ClientKind::Engine(CoreSupport {
             formats: vec![1],
@@ -554,7 +575,7 @@ async fn t_read_1_and_6_row_sessions_follow_the_interface_and_resume() {
     let ServerMessage::First(caught) = ServerMessage::decode(&bytes).unwrap() else {
         panic!()
     };
-    assert_eq!(caught.rows, refreshed.rows);
+    assert_eq!(caught.rows, exported(&refreshed.rows, false));
     assert_eq!(caught.positions, frame.deltas[0].positions);
     server.stop().await;
 }

@@ -23,10 +23,31 @@ use commonfabric_core_ir::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(in crate::directory) enum Released {
+    Ready(Vec<u8>),
+    Pending(Pending),
+}
+
+type CheckedWindow = (super::ui::Browser, Recipient, Dictionaries, Vec<u8>);
+pub(in crate::directory) struct Pending(std::sync::mpsc::Receiver<Option<CheckedWindow>>);
+
+impl Pending {
+    pub fn finish(self, read: &mut Read, tables: &mut Dictionaries) -> Option<Vec<u8>> {
+        let (browser, recipient, dictionaries, bytes) = self.0.recv().ok()??;
+        read.unchanged = browser.unchanged;
+        read.browser = Some(browser);
+        read.recipient = recipient;
+        *tables = dictionaries;
+        Some(bytes)
+    }
+}
+
 pub(crate) struct Read {
+    pub(in crate::directory) lease: crate::exec_core::WindowLease,
     // Hold the worker's verification cache entry for this subscription.
     _plan: std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
     session_independent: bool,
+    destinations: std::cell::RefCell<super::ui::Destinations>,
     grouped: commonfabric_core_exec::eval::indexed::groups::Demand,
     initial: Option<Box<InstancePlan>>,
     delivery: Option<Delivery>,
@@ -226,9 +247,11 @@ impl Read {
             return None;
         }
         Some(Self {
+            lease: Default::default(),
             instance,
             hash: plan.hash,
             _plan: plan.plan.clone(),
+            destinations: Default::default(),
             session_independent: super::reads::session_independent(&plan.plan),
             grouped: Default::default(),
             initial: Some(Box::new(plan)),
@@ -286,7 +309,10 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
     ) -> Option<Vec<u8>> {
-        self.release_with(live, peer, demand, sub, tables, delta, None)
+        match self.release_with(live, peer, demand, sub, tables, delta, None, None)? {
+            Released::Ready(bytes) => Some(bytes),
+            Released::Pending(job) => job.finish(self, tables),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -299,7 +325,8 @@ impl Read {
         tables: &mut Dictionaries,
         delta: bool,
         fanout: Option<&mut Fanout>,
-    ) -> Option<Vec<u8>> {
+        background: Option<&std::sync::Arc<Peer>>,
+    ) -> Option<Released> {
         self.limit = None;
         self.deferred = false;
         // Each peer reopens the installation under its own live authority,
@@ -370,13 +397,35 @@ impl Read {
         let skip = self.browser.is_some()
             || plan.queries[&plan.views[&self.slot].query].row_set_mode
                 == commonfabric_core_ir::plan::RowSetMode::Skip;
+        let mut names = if installed.branch.is_some() {
+            None
+        } else {
+            let cached = live.application.executable.borrow();
+            let windows = cached.get(&self.hash).map(|code| &code.windows);
+            super::reads::view(
+                plan,
+                self.slot,
+                &request.params,
+                cursor.is_empty().then_some(*count),
+                windows.unwrap_or(&BTreeMap::new()),
+            )
+        };
+        if let Some(named) = &mut names {
+            named.demand(&self.grouped);
+        }
+        // The full-load oracle scans all relations but confirms the same
+        // authored windows and retains only handles from their shown rows.
+        let windows = names
+            .iter()
+            .flat_map(super::reads::Named::window_relations)
+            .collect();
         let compute = |named| {
             let mut failure = None;
             let mut dependencies = BTreeSet::new();
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 let mut projection =
-                    live.projection_of(peer, self.instance, &installed, skip, named)?;
+                    live.projection_of(peer, self.instance, &installed, skip, named, &windows)?;
                 if scan.is_some() {
                     projection.search = scan.take();
                 }
@@ -393,6 +442,7 @@ impl Read {
                         assets.as_deref(),
                         &request,
                         projection,
+                        &self.destinations,
                         &mut dependencies,
                         &mut failure,
                         scan,
@@ -426,22 +476,6 @@ impl Read {
             .map_or_else(|| crate::lifecycle::now() / 1000, |f| f.time);
         let fan_out = fanout.is_some();
         let evaluate = || {
-            let mut names = if installed.branch.is_some() || !plan.interface.requires.is_empty() {
-                None
-            } else {
-                let cached = live.application.executable.borrow();
-                let windows = cached.get(&self.hash).map(|code| &code.windows);
-                super::reads::view(
-                    plan,
-                    self.slot,
-                    &request.params,
-                    cursor.is_empty().then_some(*count),
-                    windows.unwrap_or(&BTreeMap::new()),
-                )
-            };
-            if let Some(named) = &mut names {
-                named.demand(&self.grouped);
-            }
             let pin = fan_out || check_loads() || names.as_ref().is_some_and(|n| n.indexed());
             let compare = || {
                 let narrowed = names.is_some();
@@ -510,6 +544,19 @@ impl Read {
                                 "CF_CHECK_LOADS: policy {:?}",
                                 self.slot
                             );
+                            assert!(
+                                a.rows
+                                    .iter()
+                                    .map(|e| (e.relation, &e.row))
+                                    .eq(b.rows.iter().map(|e| (e.relation, &e.row))),
+                                "CF_CHECK_LOADS: confirmed rows {:?}",
+                                self.slot
+                            );
+                            assert_eq!(
+                                a.pins, b.pins,
+                                "CF_CHECK_LOADS: handle pins {:?}",
+                                self.slot
+                            );
                             assert_eq!(a.positions, b.positions);
                             assert_eq!(a.classes, b.classes);
                             assert_eq!(a.plans, b.plans);
@@ -531,10 +578,14 @@ impl Read {
         };
         let (rendered, failure, dependencies) = if let Some(cache) = fanout
             && !check_loads()
-            && self.session_independent
-            && let Some(key) =
-                Group::new(peer, demand, &installed, &request, self.browser.is_some())
-        {
+            && let Some(key) = Group::new(
+                peer,
+                demand,
+                &installed,
+                &request,
+                self.browser.is_some(),
+                self.session_independent,
+            ) {
             if let Some((image, deps)) = cache.images.get(&key) {
                 (Some(image.clone()), None, deps.clone())
             } else {
@@ -558,10 +609,82 @@ impl Read {
             }
         });
         let rendered = rendered?;
+        use crate::exec_core::Target;
+        let mut targets = BTreeSet::new();
+        if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {
+            targets.extend(dependencies.iter().copied().map(Target::Handle));
+        }
+        for wish in plan
+            .inputs
+            .values()
+            .filter_map(|input| input.wish.as_ref())
+            .filter(|wish| wish.source == commonfabric_core_ir::plan::WishSource::Home)
+        {
+            for source in [Some(peer.session.principal), peer.verified.read_home()]
+                .into_iter()
+                .flatten()
+            {
+                if dependencies.contains(&source.0) {
+                    targets.insert(Target::Wish {
+                        space: source.0,
+                        instance: None,
+                        name: wish.name.clone(),
+                    });
+                }
+            }
+        }
+        live.with_space_engine(|engine| {
+            self.lease.update(engine, &rendered.pins, targets);
+            Ok(())
+        })
+        .ok()?;
         let session = BrowserSession {
             principal: did(&peer.session.principal.0),
             id: peer.id.to_vec(),
         };
+        // Once all reads and mount decisions have finished, the recipient
+        // check and encoding need no access to the store or other peers.
+        if let Some(peer) = background
+            && delta
+            && self.browser.is_some()
+            && assets.is_none()
+            && installed.branch.is_none()
+            && rendered.providers.is_empty()
+            && let Some(directory) = live.application.directory.upgrade()
+        {
+            let checked = live.application.checked(&installed)?;
+            let mut browser = self.browser.take()?;
+            let mut recipient =
+                std::mem::replace(&mut self.recipient, Recipient::new(session.clone()));
+            self.positions = rendered.positions;
+            self.dependencies = dependencies;
+            let peer = peer.clone();
+            let request_id = demand.request;
+            let job = directory.worlds.project(move || {
+                let mut tables = Dictionaries::default();
+                let verified = checked.verified();
+                let release = Release {
+                    plan: &verified,
+                    session: &session,
+                    policy: &rendered.policy,
+                };
+                let bytes = browser.release(
+                    None,
+                    &peer,
+                    request_id,
+                    &mut tables,
+                    &mut recipient,
+                    &installed,
+                    None,
+                    release,
+                    request,
+                    &rendered,
+                    true,
+                )?;
+                Some((browser, recipient, tables, bytes))
+            })?;
+            return Some(Released::Pending(Pending(job)));
+        }
         if let Some(browser) = &mut self.browser {
             let release = Release {
                 plan: &verified,
@@ -569,9 +692,9 @@ impl Read {
                 policy: &rendered.policy,
             };
             let bytes = browser.release(
-                live,
+                Some(live),
                 peer,
-                demand,
+                demand.request,
                 tables,
                 &mut self.recipient,
                 &installed,
@@ -583,7 +706,8 @@ impl Read {
             )?;
             self.positions = rendered.positions;
             self.dependencies = dependencies;
-            return Some(bytes);
+            self.unchanged = browser.unchanged;
+            return Some(Released::Ready(bytes));
         }
         let Rendered {
             policy,
@@ -691,7 +815,7 @@ impl Read {
         self.dependencies = dependencies;
         self.positions = positions;
         self.recipient = next;
-        Some(bytes)
+        Some(Released::Ready(bytes))
     }
 
     /// Evaluates the view over one projection and checks what the recipient
@@ -723,6 +847,7 @@ impl Read {
             scan,
         )?;
         let Projection {
+            pins,
             mut policy,
             session,
             world,
@@ -756,7 +881,14 @@ impl Read {
                     return None;
                 }
             };
-        live.release_links(peer, &installed.plan, &mut image, dependencies);
+        self.destinations.borrow_mut().release(
+            live,
+            peer,
+            installed,
+            &policy,
+            &mut image,
+            dependencies,
+        )?;
         for packed in image.values() {
             if !peer.verified.admits_label(&packed.existence)
                 || packed.rows.iter().chain(packed.support.values()).any(|r| {
@@ -787,6 +919,7 @@ impl Read {
             .map(|id| Some((id, super::ui::portable(classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         Some(Rendered {
+            pins: visible_pins(pins, &image),
             image,
             policy,
             classes,
@@ -796,6 +929,20 @@ impl Read {
             providers: Default::default(),
         })
     }
+}
+
+pub(super) fn visible_pins(
+    mut pins: crate::exec_core::WindowTargets,
+    image: &views::Image,
+) -> crate::exec_core::WindowTargets {
+    if !pins.is_empty() {
+        let shown: BTreeSet<_> = image
+            .values()
+            .flat_map(|output| output.rows.iter().map(|r| *r.id.as_bytes()))
+            .collect();
+        pins.retain(|(_, id), _| shown.contains(id));
+    }
+    pins
 }
 
 impl Projection {
@@ -973,6 +1120,7 @@ impl Projection {
 /// A checked image before recipient-specific diffing, ID allocation and redaction.
 #[derive(Clone)]
 pub(super) struct Rendered {
+    pub pins: crate::exec_core::WindowTargets,
     pub policy: client::BrowserPolicy,
     pub positions: Positions,
     pub image: views::Image,
@@ -1000,6 +1148,7 @@ impl Default for Fanout {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Group {
+    session: Option<[u8; 32]>,
     authority: String,
     principal: [u8; 32],
     redaction: [u8; 32],
@@ -1019,6 +1168,7 @@ impl Group {
         installed: &InstancePlan,
         request: &client::BrowserSubscription,
         browser: bool,
+        independent: bool,
     ) -> Option<Self> {
         use commonfabric_core_kernel::{Atom, Label};
         if demand.branch.is_some()
@@ -1038,6 +1188,7 @@ impl Group {
             return None;
         };
         Some(Self {
+            session: (!independent).then_some(peer.id),
             authority: peer.authority.to_string(),
             principal: peer.session.principal.0,
             redaction: digest,

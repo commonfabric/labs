@@ -273,6 +273,7 @@ impl SpaceSlot {
         &mut self,
         idle_after: Duration,
         catalog: &Catalog,
+        homes: &crate::exec_core::roots::Homes,
         id: SpaceId,
     ) -> HostResult<bool> {
         if let Some(live) = &mut self.live
@@ -283,6 +284,12 @@ impl SpaceSlot {
         {
             if !live.consumers.is_empty() {
                 catalog.replace_follows(id, &super::follow::index(live)?)?;
+            }
+            if matches!(self.record,Registration::Active{owner,..} if owner==id)
+                && let Some(head) =
+                    live.with_space_engine(|engine| Ok(engine.head_reader().load()))?
+            {
+                head.park_home(homes);
             }
             self.readers.lock().unwrap().take();
             if !self.live.take().unwrap().park()? {
@@ -539,10 +546,12 @@ impl Registries {
 }
 
 pub(crate) struct Shared {
+    weak: std::sync::Weak<Self>,
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
     pub(super) homes: crate::exec_core::roots::Homes,
+    pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
     effects: Registries,
@@ -694,17 +703,21 @@ impl Directory {
         }
         let catalog = Catalog::open(&root, import)?;
         let resume = reconcile(&root, &policy, &effects, &catalog)?;
-        let shared = Arc::new(Shared {
+        let worlds = super::engine::WorldPool::new(workers)?;
+        let homes = crate::exec_core::roots::Homes::default();
+        let shared = Arc::new_cyclic(|weak| Shared {
+            weak: weak.clone(),
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
-            homes: Default::default(),
+            heads: homes.heads.clone(),
+            homes,
             watchers: Default::default(),
             authority: Default::default(),
             effects,
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
-            worlds: super::engine::WorldPool::new(workers)?,
+            worlds,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
@@ -1013,8 +1026,8 @@ impl SpaceSlot {
             if let Some(live) =
                 self.open(&directory.root, &directory.policy, id, &directory.effects)?
             {
-                directory.prepare_live(id, &live, self.home(id))?;
                 let mut live = live;
+                directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
@@ -1118,7 +1131,7 @@ impl Shared {
             let Some(mut turn) = self.lease(id).try_turn() else {
                 continue;
             };
-            match turn.slot.park_idle(idle, &self.catalog, id) {
+            match turn.slot.park_idle(idle, &self.catalog, &self.homes, id) {
                 Ok(false) => continue,
                 Ok(true) => parked += 1,
                 Err(error) => {
@@ -1135,6 +1148,7 @@ impl Shared {
             });
             !targets.is_empty()
         });
+        self.heads.retain(|id| registry.slots.contains_key(id));
         self.homes
             .retain(|id| registry.slots.contains_key(id) || watchers.contains_key(id));
         let second = crate::lifecycle::now() / 1000;
@@ -1149,6 +1163,10 @@ impl Shared {
     /// Never wait for another writer while holding the consumer's turn.
     pub(super) fn load_home(&self, id: SpaceId) -> HostResult<()> {
         if self.homes.get(id).is_none() {
+            // A resident Home with no designation is a published miss.
+            if self.heads.get(id).is_some() {
+                return Ok(());
+            }
             let Some(mut turn) = self.lease(id).try_turn() else {
                 return Err("Home writer busy".into());
             };
@@ -1162,10 +1180,11 @@ impl Shared {
         Ok(())
     }
 
-    fn prepare_live(&self, id: SpaceId, live: &Live, home: bool) -> HostResult<()> {
-        if home {
-            self.homes.load(&live.core, id)?;
-        }
+    fn prepare_live(&self, id: SpaceId, live: &mut Live, home: bool) -> HostResult<()> {
+        live.application.directory = self.weak.clone();
+        live.application.homes = self.homes.clone();
+        live.application.home = home;
+        live.attach_head(self)?;
         self.ingress
             .lock()
             .unwrap()
@@ -1251,7 +1270,8 @@ impl Shared {
         };
         directory.sync_all()?;
         self.catalog.mark_open(id, actor.0)?;
-        self.prepare_live(id, &live, actor.0 == id)?;
+        let mut live = live;
+        self.prepare_live(id, &mut live, actor.0 == id)?;
         slot.record = record;
         slot.live = Some(Box::new(live));
         slot.last_activity = Instant::now();
