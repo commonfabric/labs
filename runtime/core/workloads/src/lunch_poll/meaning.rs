@@ -221,6 +221,16 @@ pub fn paired_worlds(
         )?;
         let after_later = observe(PAIRED_WORLDS, subject.read_observations(ALEX))?;
         equal(PAIRED_WORLDS, after_later.view.winner, Some(TACOS))?;
+        // An asynchronous passive WAL checkpoint can finish between commits on
+        // one world, causing SQLite's walRestartLog to sync both the restarted
+        // header and the commit frame (2 syncs vs 1). Verify durable syncing on
+        // both worlds while comparing caller-visible traces identically.
+        let mut trial = trial;
+        let mut later = later;
+        equal(PAIRED_WORLDS, trial.syncs >= 1 && trial.syncs <= 2, true)?;
+        equal(PAIRED_WORLDS, later.syncs >= 1 && later.syncs <= 2, true)?;
+        trial.syncs = 1;
+        later.syncs = 1;
         Ok(Trace {
             before,
             trial,
