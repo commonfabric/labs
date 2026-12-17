@@ -527,9 +527,7 @@ async fn fork_branch(owner: &mut Socket, target: Space, batch: u64) -> u64 {
     u64::from_le_bytes(branch.as_slice().try_into().unwrap())
 }
 
-#[tokio::test]
-async fn unrelated_outcome_misses_after_restoring_a_backup_with_a_branch() {
-    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled};
+async fn restore_with_branch() -> (tempfile::TempDir, Space, u64) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("directory");
     let server = Server::start(temp.path(), 99).await;
@@ -553,6 +551,13 @@ async fn unrelated_outcome_misses_after_restoring_a_backup_with_a_branch() {
         .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
         .unwrap();
     let generation = Directory::restore_backup(&root, target.0, &backup, false).unwrap();
+    (temp, target, generation)
+}
+
+#[tokio::test]
+async fn unrelated_outcome_misses_after_restoring_a_backup_with_a_branch() {
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled};
+    let (temp, target, generation) = restore_with_branch().await;
     let server = Server::start(temp.path(), 99).await;
     let mut owner = server.connect(1).await;
     let query = OutcomeQuery {
@@ -568,6 +573,54 @@ async fn unrelated_outcome_misses_after_restoring_a_backup_with_a_branch() {
             if restore.generation == generation && restore.journal_gap_gen.is_none()),
         "{response:?}"
     );
+    drop(owner);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn aged_restore_with_a_branch_allows_space_outcome_misses_and_writes() {
+    use commonfabric_core_protocol::outcome_query::{OutcomeQuery, Settled};
+    use commonfabric_core_store::log::BatchRecord;
+
+    let (temp, target, generation) = restore_with_branch().await;
+    let db = sharded_path(&temp.path().join("directory/data"), target.0).join("space.sqlite");
+    {
+        // Age the floor but keep its admission fresh so both requests check pins.
+        let conn = rusqlite::Connection::open(db).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row("SELECT record FROM batch_log WHERE batch = 1", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let mut batch = BatchRecord::decode(&bytes).unwrap();
+        batch.header.coarse_time_ms = 0;
+        conn.execute(
+            "UPDATE batch_log SET record = ? WHERE batch = 1",
+            [batch.encode().unwrap()],
+        )
+        .unwrap();
+    }
+    let server = Server::start(temp.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let query = OutcomeQuery {
+        request_id: 5,
+        space_id: target.0,
+        target: EventMessage::target_for(target.1, SpaceVerbId::Grant as u32, None),
+        client_event_id: [7; 32],
+    };
+    let response = Settled::decode(&exchange(&mut owner, query.encode().unwrap()).await).unwrap();
+    assert!(
+        matches!(response.state, SettledState::NotRecordedWithRestore { restore, .. }
+            if restore.generation == generation && restore.journal_gap_gen.is_none()),
+        "{response:?}"
+    );
+    commit(
+        &mut owner,
+        target,
+        8,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
     drop(owner);
     server.stop().await;
 }

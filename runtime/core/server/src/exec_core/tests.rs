@@ -477,6 +477,21 @@ fn cold_bound_input_and_first_event_charge_external_reads_to_the_store() -> Host
 
 #[test]
 fn cold_scan_and_installed_image_deliver_the_same_rows() {
+    check_cold_scan(0);
+}
+
+#[test]
+fn cold_projection_drops_expired_external_values_between_batches() {
+    let counts = check_cold_scan(1025);
+    assert!(counts.len() > 1);
+    assert_eq!(counts.iter().sum::<usize>(), 1025);
+    assert!(
+        counts[..counts.len() - 1].iter().all(|&n| n > 0),
+        "{counts:?}"
+    );
+}
+
+fn check_cold_scan(expired: usize) -> Vec<usize> {
     let dir = tempfile::tempdir().unwrap();
     let plan = external_text_plan();
     let hash = write(dir.path(), &plan);
@@ -514,6 +529,23 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
             Ok(())
         })
         .unwrap();
+    for start in (0..expired).step_by(128) {
+        store
+            .write(|w| {
+                for i in start..(start + 128).min(expired) {
+                    let mut id = [0; 32];
+                    id[24..].copy_from_slice(&(i as u64).to_be_bytes());
+                    let mut row = empty(id, actor.principal.0, 0, &indexes);
+                    row.version = 1;
+                    row.expiry = Some(commonfabric_core_store::TimestampSecs(1));
+                    row.fields.insert(0, Stored::Int(42));
+                    row.fields.insert(1, Stored::Text(vec![b'x'; 8192]));
+                    w.upsert(relation, &row)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+    }
     let mut labels = LabelStore::open(&store).unwrap();
     let mut subscribe = |sub_id| {
         let mut request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
@@ -535,7 +567,7 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
         if sub_id == 1 {
             let work = sequencer.store().take_work();
             let after = binding::thread_io();
-            assert_eq!(work.rows_decoded, 2);
+            assert_eq!(work.rows_decoded, 2 + expired as u64);
             assert!(work.bytes_read >= 2 * 8192, "{work:?}");
             assert_eq!(work.bytes_read, after.bytes_read - before.bytes_read);
             assert_eq!(after.opens, before.opens);
@@ -546,9 +578,12 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
         }
         first.rows
     };
+    world::EXPIRED_PER_BATCH.take();
     let cold = subscribe(1);
+    let counts = world::EXPIRED_PER_BATCH.take();
     assert!(cold.len() > 4);
     assert_eq!(cold, subscribe(2));
+    counts
 }
 
 #[test]

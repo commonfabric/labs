@@ -143,9 +143,9 @@ pub enum ScanBatch<'a> {
 pub type ScanHeader = ([u8; 32], u32, [u8; 32]);
 
 #[derive(Clone, Copy)]
-pub(super) struct Observer<'a> {
-    visit: &'a (dyn Fn(ScanBatch<'_>) + Sync),
-    inline: bool,
+pub(super) enum Observer<'a> {
+    Inline(&'a dyn Fn(ScanBatch<'_>)),
+    Parallel(&'a (dyn Fn(ScanBatch<'_>) + Sync)),
 }
 
 impl super::Reader {
@@ -166,10 +166,7 @@ impl super::Reader {
                 db: s.db,
                 catalog: s.catalog,
                 combined: s.combined,
-                observe: Some(Observer {
-                    visit: &observe,
-                    inline: false,
-                }),
+                observe: Some(Observer::Parallel(&observe)),
             };
             arena.load_relation_from_snapshot(&snapshot, relation, columns)
         })
@@ -196,13 +193,11 @@ impl Snapshot<'_> {
         arena: &crate::image::MemoryAccounting,
         relation: RelationKey,
         columns: &crate::image::RelationColumnSpec,
-        observe: impl Fn(ScanBatch<'_>) + Sync,
+        observe: impl FnMut(ScanBatch<'_>),
     ) -> Result<(crate::image::Positions, Arc<crate::image::RelationImage>)> {
+        let observe = std::cell::RefCell::new(observe);
         let snapshot = Snapshot {
-            observe: Some(Observer {
-                visit: &observe,
-                inline: true,
-            }),
+            observe: Some(Observer::Inline(&|batch| observe.borrow_mut()(batch))),
             ..*self
         };
         arena.load_relation_from_snapshot(&snapshot, relation, columns)
@@ -264,8 +259,13 @@ impl Snapshot<'_> {
             ranges.last_mut().unwrap().push(read_row(raw, schema)?);
             Ok(true)
         })?;
-        if let Some(observe) = self.observe {
-            (observe.visit)(ScanBatch::Headers(
+        let (inline, parallel) = match self.observe {
+            Some(Observer::Inline(visit)) => (Some(visit), None),
+            Some(Observer::Parallel(visit)) => (None, Some(visit)),
+            None => (None, None),
+        };
+        if let Some(visit) = inline.or(parallel.map(|visit| visit as &dyn Fn(ScanBatch<'_>))) {
+            visit(ScanBatch::Headers(
                 &mut ranges
                     .iter()
                     .flatten()
@@ -274,7 +274,6 @@ impl Snapshot<'_> {
         }
         let catalog = self.catalog;
         let table = table.as_str();
-        let observe = self.observe;
         // Only blobs needed again must survive a range. Keep a single
         // seek per distinct hash without pinning all payloads until EOF.
         let mut last = HashMap::new();
@@ -292,7 +291,7 @@ impl Snapshot<'_> {
         let mut fetched = HashMap::new();
         let count = ranges.len();
         let mut attempts = vec![0; count];
-        let width = if count <= 1 || observe.is_some_and(|o| o.inline) {
+        let width = if count <= 1 || inline.is_some() {
             1
         } else {
             std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
@@ -329,13 +328,17 @@ impl Snapshot<'_> {
                             row.decode_with_blobs(None, catalog, table, schema, &mut blobs)
                         })
                         .collect::<Result<Vec<_>>>()?;
-                    if let Some(observe) = observe {
-                        (observe.visit)(ScanBatch::Rows(&decoded));
+                    if let Some(visit) = parallel {
+                        visit(ScanBatch::Rows(&decoded));
                     }
                     Ok(decoded)
                 };
                 if width == 1 {
-                    consume(decode()?)?;
+                    let decoded = decode()?;
+                    if let Some(visit) = inline {
+                        visit(ScanBatch::Rows(&decoded));
+                    }
+                    consume(decoded)?;
                     continue;
                 }
                 if i + 1 == count {

@@ -7,6 +7,7 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static EXPIRED_PER_BATCH: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     static DECODER_THREADS: Arc<DecoderThreads> = Default::default();
     static READER_THREADS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
@@ -148,9 +149,6 @@ pub(super) fn promote_with(
         1
     };
     let pending = relations.into_iter().collect::<Vec<_>>();
-    // Inline scans share the caller's connection. Keep visible values until
-    // all headers are known so projection can resolve forward references
-    // without reopening the external blob database.
     let mut hydration =
         hydration.filter(|h| h.worlds.touched.is_empty() && (width == 1 || pending.len() <= width));
     let principal = hydration.as_ref().map(|h| h.query.actor.principal);
@@ -160,9 +158,12 @@ pub(super) fn promote_with(
         width
     };
     for batch in pending.chunks(batch_size) {
-        let (loaded, prepared) = if width == 1 || batch.len() == 1 {
+        let mut scan = hydration
+            .as_ref()
+            .map(|h| h.begin(plan, image.sequenced(), batch.len()))
+            .transpose()?;
+        let loaded = if width == 1 || batch.len() == 1 {
             let mut relations = Vec::with_capacity(batch.len());
-            let visible = std::sync::Mutex::new(Vec::new());
             for &r in batch {
                 let relation = key(plan, r);
                 let mut columns = checked(client::storage_columns(plan, r))?;
@@ -172,17 +173,26 @@ pub(super) fn promote_with(
                 let loader = std::thread::current().id();
                 #[cfg(test)]
                 let decoders = DECODER_THREADS.with(Arc::clone);
+                let mut accepted = Ok(());
                 let (loaded, work) = store.read_counted(|s| {
                     s.load_inline(&arena, relation, &columns, |batch| {
                         #[cfg(test)]
                         observe_decoder(&decoders, loader, &batch);
                         collect_targets(&refs, &batch);
-                        if let Some(p) = principal {
-                            let rows = Batch::visible(r, plan.relations[&r].scope, p, batch);
-                            visible.lock().expect("Visible rows").push(rows);
+                        #[cfg(test)]
+                        if matches!(batch, binding::ScanBatch::Rows(_)) {
+                            EXPIRED_PER_BATCH.with_borrow_mut(|counts| counts.push(0));
+                        }
+                        if let Some(scan) = &mut scan
+                            && accepted.is_ok()
+                        {
+                            let p = scan.query.actor.principal;
+                            accepted =
+                                scan.accept(Batch::visible(r, plan.relations[&r].scope, p, batch));
                         }
                     })
                 })?;
+                accepted?;
                 relations.push((
                     relation,
                     loaded,
@@ -190,18 +200,7 @@ pub(super) fn promote_with(
                     work,
                 ));
             }
-            let prepared = hydration
-                .as_mut()
-                .map(|h| {
-                    h.collect(
-                        plan,
-                        image.sequenced(),
-                        batch.len(),
-                        visible.into_inner().expect("Visible rows"),
-                    )
-                })
-                .transpose()?;
-            (relations, prepared)
+            relations
         } else {
             std::thread::scope(|scope| -> HostResult<_> {
                 let mut tasks = Vec::new();
@@ -242,15 +241,24 @@ pub(super) fn promote_with(
                     })?);
                 }
                 drop(tx);
-                let prepared = hydration
+                let accepted = scan
                     .as_mut()
-                    .map(|h| h.collect(plan, image.sequenced(), batch.len(), rx));
+                    .map(|scan| rx.into_iter().try_for_each(|b| scan.accept(b)));
                 let mut loaded = Vec::with_capacity(batch.len());
                 for task in tasks {
                     loaded.push(task.join().map_err(|_| "Relation loader failed")??);
                 }
-                Ok((loaded, prepared.transpose()?))
+                accepted.transpose()?;
+                Ok(loaded)
             })?
+        };
+        let prepared = match (scan, hydration.as_mut()) {
+            (Some(scan), Some(h)) => {
+                let mut projection = scan.finish()?;
+                let output = h.query.evaluate(h.verified, h.demand, &mut projection)?;
+                Some((projection, output))
+            }
+            _ => None,
         };
         // Only publish the projection after ordered installation validates
         // every reader against the sequenced position.
@@ -317,14 +325,22 @@ impl Batch {
     }
 }
 
-impl Hydration<'_, '_> {
-    fn collect(
-        &mut self,
-        plan: &ExecutablePlan,
+struct ProjectionScan<'a> {
+    plan: &'a ExecutablePlan,
+    query: &'a projection::Read<'a>,
+    projection: Projection,
+    pending: usize,
+    remaining: usize,
+    queued: Vec<Vec<ConfirmedRow>>,
+}
+
+impl<'a> Hydration<'a, '_> {
+    fn begin(
+        &self,
+        plan: &'a ExecutablePlan,
         root: &image::Root,
-        mut pending: usize,
-        batches: impl IntoIterator<Item = Batch>,
-    ) -> HostResult<(Projection, Output)> {
+        pending: usize,
+    ) -> HostResult<ProjectionScan<'a>> {
         let loaded = loaded_relations(plan, root);
         let mut projection = Projection {
             loaded,
@@ -343,43 +359,61 @@ impl Hydration<'_, '_> {
             vec![],
         )?;
         projection.mark_current(self.verified.hash(), self.query.policy);
-        // A row can refer to a later range or another relation. Register
-        // every visible target before decoding the first reference. The
-        // writer alone owns the dictionary and the non-Send World.
-        let mut queued = Vec::new();
-        let mut remaining = 0usize;
-        let mut batches = batches.into_iter();
-        while pending != 0 {
-            match batches.next().ok_or("Missing relation headers")? {
-                Batch::Ids(relation, ids) => {
-                    pending -= 1;
-                    projection.loaded.insert(relation);
-                    remaining += ids.len();
-                    let expected = projection.references.len() + ids.len();
-                    projection
-                        .references
-                        .extend(ids.into_iter().map(|id| (id, relation)));
-                    if projection.references.len() != expected {
-                        return Err("Duplicate row identity".into());
+        Ok(ProjectionScan {
+            plan,
+            query: self.query,
+            projection,
+            pending,
+            remaining: 0,
+            queued: Vec::new(),
+        })
+    }
+}
+
+impl ProjectionScan<'_> {
+    // References can name later ranges or other relations. Once the final
+    // header arrives, each batch can be applied and dropped on the writer.
+    fn accept(&mut self, batch: Batch) -> HostResult<()> {
+        match batch {
+            Batch::Ids(relation, ids) => {
+                self.pending = self
+                    .pending
+                    .checked_sub(1)
+                    .ok_or("Unexpected relation headers")?;
+                self.projection.loaded.insert(relation);
+                self.remaining += ids.len();
+                let references = &mut self.projection.references;
+                let expected = references.len() + ids.len();
+                references.extend(ids.into_iter().map(|id| (id, relation)));
+                if references.len() != expected {
+                    return Err("Duplicate row identity".into());
+                }
+                if self.pending == 0 {
+                    for rows in std::mem::take(&mut self.queued) {
+                        self.apply(rows)?;
                     }
                 }
-                batch => queued.push(batch),
             }
+            Batch::Rows(rows) if self.pending != 0 => self.queued.push(rows),
+            Batch::Rows(rows) => self.apply(rows)?,
         }
-        let mut batches = queued.into_iter().chain(batches);
-        while remaining != 0 {
-            let Some(Batch::Rows(rows)) = batches.next() else {
-                return Err("Incomplete relation".into());
-            };
-            remaining = remaining
-                .checked_sub(rows.len())
-                .ok_or("Unexpected row count")?;
-            projection.update(plan, self.query.policy, self.query.labels, rows, true)?;
+        Ok(())
+    }
+
+    fn apply(&mut self, rows: Vec<ConfirmedRow>) -> HostResult<()> {
+        self.remaining = self
+            .remaining
+            .checked_sub(rows.len())
+            .ok_or("Unexpected row count")?;
+        self.projection
+            .update(self.plan, self.query.policy, self.query.labels, rows, true)
+    }
+
+    fn finish(self) -> HostResult<Projection> {
+        if self.pending != 0 || self.remaining != 0 {
+            return Err("Incomplete relation".into());
         }
-        let output = self
-            .query
-            .evaluate(self.verified, self.demand, &mut projection)?;
-        Ok((projection, output))
+        Ok(self.projection)
     }
 }
 
@@ -709,6 +743,12 @@ impl Projection {
                 if t >= policy.time as i64 {
                     self.expiry = Some(self.expiry.map_or(t, |old| old.min(t)));
                 } else {
+                    #[cfg(test)]
+                    EXPIRED_PER_BATCH.with_borrow_mut(|counts| {
+                        if let Some(count) = counts.last_mut() {
+                            *count += 1;
+                        }
+                    });
                     self.expired.insert(row.relation);
                 }
             }

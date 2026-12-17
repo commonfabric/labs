@@ -268,7 +268,7 @@ impl SpaceInstance {
     /// Advances a bounded amount of history on a writer turn. A branch pins
     /// its base and clock skew extends the lifetime of every retry key.
     pub fn retain_outcomes(&mut self, now_ms: i64, lead: u64) -> binding::Result<()> {
-        use commonfabric_core_store::{binding::Retention, log};
+        use commonfabric_core_store::{binding::Retention, history::Branch, log};
         let window = AdmissionConfig::default()
             .retry_window_ms
             .saturating_add(lead);
@@ -285,11 +285,13 @@ impl SpaceInstance {
             return Ok(());
         };
         if let Some(owner) = self.owners().next() {
-            for branch in self
-                .branches(owner)
-                .map_err(|_| Error::Format("Cannot read retention pins"))?
-            {
-                keep_from = keep_from.min(branch.base_batch);
+            const INVALID_PIN: Error = Error::Format("Cannot read retention pins");
+            for id in self.branch_ids(owner).map_err(|_| INVALID_PIN)? {
+                if let Some(branch) =
+                    Branch::open_current(&self.store, owner, id).map_err(|_| INVALID_PIN)?
+                {
+                    keep_from = keep_from.min(branch.base_batch());
+                }
             }
         }
         for _ in 0..2 {

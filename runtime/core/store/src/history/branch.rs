@@ -123,14 +123,21 @@ impl Branch {
 
     /// Loads a branch in this space and restore generation.
     pub fn open(store: &Store, actor: PrincipalId, id: u64) -> Result<Self> {
+        Self::open_current(store, actor, id)?.ok_or(Error::StaleBranch)
+    }
+
+    /// Returns no branch for a journal retained from an earlier restore generation.
+    pub fn open_current(store: &Store, actor: PrincipalId, id: u64) -> Result<Option<Self>> {
         authorize(store, actor, Role::Writer)?;
-        let (batch, entries) = Self::entries(store.db(), id)?.ok_or(Error::StaleBranch)?;
+        let Some((batch, entries)) = Self::entries(store.db(), id)? else {
+            return Ok(None);
+        };
         let mut branch = Self::base(store, id, batch)?;
         branch.next = 1;
         for entry in entries {
             branch.apply(store, entry?)?;
         }
-        Ok(branch)
+        Ok(Some(branch))
     }
 
     // A restore retains the journal but advances the space generation.
