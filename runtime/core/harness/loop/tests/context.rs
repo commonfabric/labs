@@ -502,3 +502,94 @@ async fn agent_19_a_context_read_from_the_log_is_measured_on_the_services_count(
     }
     assert!(!resumed_at.is_empty());
 }
+
+#[tokio::test]
+async fn restart_keeps_a_consumed_caller_message_before_the_summary() {
+    let mut halt = None;
+    let mut uninterrupted = None;
+    for restart in [false, true] {
+        let mut world = World::new(replacing(200, 0.25), tools());
+        if restart {
+            world.restart(halt);
+        }
+        world.script.push([
+            calls(&[("look", json!({}))]),
+            says("Summary."),
+            says("done"),
+        ]);
+        let session = world.open("one").await;
+        world
+            .harness
+            .start(
+                &session,
+                harness_loop::TurnStart {
+                    parts: vec![part(PromptRole::Context, "look")],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        world
+            .harness
+            .message(
+                &session,
+                vec![part(PromptRole::Context, "also this")],
+                &Default::default(),
+            )
+            .await
+            .unwrap();
+        let result = world.harness.drive(&session).await;
+        let report = if restart {
+            result.unwrap_err();
+            world.restart(None);
+            world.harness.restore(&session, None).await.unwrap();
+            world.harness.drive(&session).await.unwrap()
+        } else {
+            let events = world.events(&session);
+            halt = Some(
+                events
+                    .iter()
+                    .find(|e| matches!(e.body, EventBody::ContextReplaced(_)))
+                    .unwrap()
+                    .position
+                    + 1,
+            );
+            assert!(events.iter().any(|e| matches!(&e.body, EventBody::ModelMessage(m) if m.raw.as_ref().unwrap().through.is_some())));
+            result.unwrap()
+        };
+        assert!(matches!(report.outcome, RunOutcome::Completed { .. }));
+        let requests = world.script.seen();
+        assert_eq!(requests.len(), 3);
+        assert!(
+            matches!(&requests[2].context[..], [ContextItem::Prompt {..}, ContextItem::Prompt { text, .. }, ContextItem::Summary { .. }] if text == "also this"),
+            "{:?}",
+            requests[2].context
+        );
+        if let Some(expected) = &uninterrupted {
+            assert_eq!(&requests[2].shown, expected);
+        } else {
+            uninterrupted = Some(requests[2].shown.clone());
+        }
+
+        world.script.push([says("finished")]);
+        let second = world.turn(&session, vec![command("new prompt")]).await;
+        assert!(matches!(second.outcome, RunOutcome::Completed { .. }));
+        let requests = world.script.seen();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            matches!(
+                &requests[3].context[..],
+                [
+                    ContextItem::Prompt { text: first, .. },
+                    ContextItem::Prompt { text: added, .. },
+                    ContextItem::Summary { text: summary },
+                    ContextItem::Model { text: Some(reply), .. },
+                    ContextItem::Prompt { text: next, .. },
+                ] if first == "look" && added == "also this" && summary == "Summary."
+                    && reply == "done" && next == "new prompt"
+            ),
+            "{:?}",
+            requests[3].context
+        );
+    }
+}

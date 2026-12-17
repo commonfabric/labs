@@ -16,8 +16,10 @@ use commonfabric_core_kernel::{IntegrityAtom, Label};
 use commonfabric_core_protocol::{
     argument::{Argument, encode_arguments},
     describe::{Callable, Describe, Described, Export, ExportKind, Field, Type},
+    interaction,
     lifecycle::{PROTOCOL, WRITE_BOUND, description_bytes, welcome_bytes},
     outcome::{self, Disposition, ObservationLabel, Shown, Value as Data},
+    outcome_query::{OutcomeQuery, Settled, SettledState},
     payload::{evidence, server},
     protocol::{
         ClientMessage, EventMessage, EventOutcome, FirstMessage, FrameMessage, Outcome,
@@ -58,6 +60,7 @@ pub struct Pattern {
     pub profile: &'static str,
     pub window: u32,
     pub authored: bool,
+    pub response: Option<Label>,
     trigger: Option<Label>,
     pub progress: bool,
     pub history: Vec<(u8, u64)>,
@@ -75,6 +78,7 @@ impl Pattern {
             profile: "main",
             window: 100,
             authored: true,
+            response: None,
             trigger: None,
             progress: false,
             history: vec![],
@@ -162,7 +166,7 @@ impl Pattern {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let (ws, elevated) = self.open(signer);
+        let (ws, elevated, anchor) = self.open(signer);
         let mut worker = Worker {
             child,
             ws,
@@ -170,6 +174,7 @@ impl Pattern {
             signer,
             lease,
             elevated,
+            anchor,
             seq: 0,
             sub: 0,
         };
@@ -177,7 +182,8 @@ impl Pattern {
         if self.trigger.is_some() {
             // Keep the subscription alive while the worker uses its
             // response-bound session for the result.
-            let (ws, elevated) = self.open(signer);
+            let (ws, elevated, anchor) = self.open(signer);
+            worker.anchor = anchor;
             assert!(elevated);
             worker.subscription = Some(std::mem::replace(&mut worker.ws, ws));
             worker.seq = 0;
@@ -276,6 +282,11 @@ impl Pattern {
                 if i == 0 {
                     evidence::encode(&mut w, stamp).unwrap();
                 }
+            } else if let Some(response) = &self.response
+                && i == labels - 2 - usize::from(self.progress)
+            {
+                w.u32(if self.authored { 2 } else { 1 }).unwrap();
+                evidence::encode(&mut w, response).unwrap();
             } else if self.authored && i == labels - 5 - usize::from(self.progress) {
                 w.u32(1).unwrap();
                 evidence::encode(
@@ -330,7 +341,7 @@ impl Pattern {
         self.check_arguments(worker, event, text);
         // Engine handlers receive the start of the current second.
         let time = time / 1000 * 1000;
-        let accepted = !worker.elevated
+        let accepted = worker.elevated == self.response.is_some()
             && self.requester == 1
             && self.result.is_none()
             && match event.handler {
@@ -383,7 +394,7 @@ impl Pattern {
         .unwrap();
     }
 
-    fn open(&self, signer: u8) -> (Socket, bool) {
+    fn open(&self, signer: u8) -> (Socket, bool, [u8; 32]) {
         self.discover(&["base", WRITE_BOUND]);
         let (stream, _) = self.listener.accept().unwrap();
         stream
@@ -424,28 +435,44 @@ impl Pattern {
         let signature = key(99)
             .try_sign(&welcome_bytes(&open.client_nonce, &principal))
             .unwrap();
-        send(
-            &mut ws,
-            Control::Welcome {
-                offers,
-                principal,
-                expires: now() + 300000,
-                renewal_nonce: [3; 16],
-                retry_window_ms: 60000,
-                limits: Limits {
-                    message: 65536,
-                    max_event_bytes: None,
-                    max_value_bytes: None,
-                    window: self.window,
-                    events_per_second: 10,
-                },
-                token: [1; 32],
-                server_signature: signature.to_vec(),
-            }
-            .encode()
-            .unwrap(),
+        let anchor = commonfabric_core_identity::session_anchor(
+            key(99).did().as_str(),
+            &[1; 16],
+            &open.client_nonce,
+            key(signer).public_key(),
         );
-        (ws, elevated)
+        let binding = interaction::Session {
+            session_slot: 0,
+            session_anchor: anchor,
+            welcome: Some(interaction::Limits {
+                micro_mac_key: [7; 32],
+                seal_age_ms: 500,
+                max_unsealed_frames: 2,
+                max_unsealed_bytes: 1024,
+                seal_deadline_ms: 1000,
+                render_validity_ms: 60000,
+            }),
+        };
+        let welcome = Control::Welcome {
+            offers,
+            principal,
+            expires: now() + 300000,
+            renewal_nonce: [3; 16],
+            retry_window_ms: 60000,
+            limits: Limits {
+                message: 65536,
+                max_event_bytes: None,
+                max_value_bytes: None,
+                window: self.window,
+                events_per_second: 10,
+            },
+            token: [1; 32],
+            server_signature: signature.to_vec(),
+        }
+        .encode()
+        .unwrap();
+        send(&mut ws, binding.attach(&welcome).unwrap());
+        (ws, elevated, anchor)
     }
 }
 type Socket = WebSocket<TcpStream>;
@@ -513,6 +540,7 @@ pub struct Worker {
     signer: u8,
     lease: u64,
     elevated: bool,
+    anchor: [u8; 32],
     seq: u64,
     sub: u32,
 }
@@ -538,7 +566,7 @@ impl Worker {
             .get_mut()
             .shutdown(std::net::Shutdown::Both)
             .unwrap();
-        (self.ws, self.elevated) = pattern.open(self.signer);
+        (self.ws, self.elevated, self.anchor) = pattern.open(self.signer);
         self.seq = 0;
         self.subscribe(pattern);
     }
@@ -593,7 +621,7 @@ impl Worker {
                 .encode()
                 .unwrap()
             } else if let Some(d) = Describe::decode(&bytes) {
-                Described {
+                let mut description = Described {
                     seq,
                     request_id: d.request_id,
                     lineage: LineageId(INSTANCE),
@@ -606,9 +634,72 @@ impl Worker {
                     indexes: vec![],
                 }
                 .encode()
+                .unwrap();
+                // The server supplies the space signing key as extension 16.
+                let count = u32::from_le_bytes(description[18..22].try_into().unwrap());
+                description[18..22].copy_from_slice(&(count + 1).to_le_bytes());
+                description.push(16);
+                let owner = key(1);
+                let public = owner.public_key();
+                description.extend((public.len() as u32).to_le_bytes());
+                description.extend(public);
+                let size = (description.len() - 10) as u32;
+                description[6..10].copy_from_slice(&size.to_le_bytes());
+                description
+            } else if let Some(q) = OutcomeQuery::decode(&bytes) {
+                Settled {
+                    seq,
+                    request_id: q.request_id,
+                    state: SettledState::NotRecordedWithRestore {
+                        trimmed_before_ms: 0,
+                        restore: commonfabric_core_protocol::outcome_query::RestoreGeneration {
+                            generation: 1,
+                            journal_gap_gen: None,
+                        },
+                    },
+                }
+                .encode()
                 .unwrap()
+            } else if let Ok(signed) = interaction::Signed::decode(&bytes) {
+                let payload = signed
+                    .payload(self.anchor, None, commonfabric_core_identity::sha256)
+                    .unwrap();
+                commonfabric_core_identity::verify_indexed(
+                    key(self.signer).public_key(),
+                    0,
+                    signed.session_slot,
+                    &payload,
+                    &signed.signature,
+                )
+                .unwrap();
+                assert_eq!(signed.space, key(1).public_key().as_slice());
+                let interaction::Body::Invoke(invocation) = signed.body else {
+                    panic!("Expected invocation")
+                };
+                let interaction::Action::Event(event) = invocation.action else {
+                    panic!("Expected event")
+                };
+                assert!(event.dependencies.is_empty());
+                return ClientMessage::Event(EventMessage {
+                    client_event_id: invocation.client_event_id,
+                    space: key(1).did().digest().to_vec(),
+                    instance: event.target.instance.to_vec(),
+                    plan: Some(event.plan_hash),
+                    handler: event.target.handler,
+                    created_at_ms: invocation.created_at_ms as f64,
+                    owning_row: event.target.owning_row.map(|r| r.to_vec()),
+                    arguments: event.arguments,
+                    session_values: event.session_scope_values,
+                    dependencies: vec![],
+                    evidence: Some(bytes.to_vec()),
+                });
             } else {
-                return ClientMessage::decode(&bytes).unwrap();
+                let message = ClientMessage::decode(&bytes).unwrap();
+                assert!(
+                    !matches!(message, ClientMessage::Event(_)),
+                    "Unsigned event"
+                );
+                return message;
             };
             self.seq = seq;
             send(&mut self.ws, reply);

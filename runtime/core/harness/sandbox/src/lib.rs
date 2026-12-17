@@ -16,8 +16,8 @@ use std::{
 
 use harness_loop::{BoxFuture, Call, Canceled, Fault, Opening, Provider};
 use harness_records::{
-    Boundary, CallId, Class, DescribedTool, EffectClass, Health, NetworkPosture, ProviderEntry,
-    ProviderSource, SnapshotProfile, ToolName, ToolOutcome, TrustKind,
+    Boundary, CallId, Class, DescribedTool, EffectClass, Health, Label, NetworkPosture,
+    ProviderEntry, ProviderSource, SnapshotProfile, ToolName, ToolOutcome, TrustKind,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -103,6 +103,7 @@ struct Opened {
 pub struct Sandbox {
     work: PathBuf,
     settings: Settings,
+    release: Label,
     session: Arc<Mutex<Session>>,
 }
 
@@ -160,8 +161,16 @@ impl Sandbox {
         Ok(Self {
             work: work.into(),
             settings,
+            release: Label::default(),
             session: Default::default(),
         })
+    }
+
+    /// A networked guest without a configured release can receive only
+    /// public inputs. An offline guest needs no network release.
+    pub fn with_release(mut self, release: Label) -> Self {
+        self.release = release;
+        self
     }
 }
 
@@ -191,12 +200,20 @@ impl Provider for Sandbox {
                         | harness_records::EnforcementMode::Observe
                 );
             let runtime = Arc::new(runtime);
-            let driver = Driver::new(runtime.clone(), mounts, profile.enforcement, &self.work)?;
+            let network = !matches!(profile.network, NetworkPosture::None {});
+            let release =
+                (network || opening.entry.destination.is_some()).then(|| self.release.clone());
+            let driver = Driver::new(
+                runtime.clone(),
+                mounts,
+                profile.enforcement,
+                &self.work,
+                release,
+            )?;
             self.session.lock().unwrap().opened = Some(Arc::new(Opened {
                 runtime,
                 driver: tokio::sync::Mutex::new(driver),
             }));
-            let network = !matches!(profile.network, NetworkPosture::None {});
             Ok(opening
                 .entry
                 .tools

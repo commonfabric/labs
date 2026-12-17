@@ -335,6 +335,7 @@ impl Shared {
 
 impl Handler for Shared {
     fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply {
+        let arrived = clock::now();
         let authorized = self.authorized(&request);
         let mut state = self.lock();
         let index = state.received.len();
@@ -353,7 +354,7 @@ impl Handler for Shared {
             headers: request.headers.clone(),
             body: request.body.clone(),
             authorized,
-            arrived: clock::now(),
+            arrived,
             left: None,
             closed: None,
             dropped: None,
@@ -499,9 +500,9 @@ impl Handler for Shared {
     }
 
     fn written(&self, request: usize, sent: bool) {
+        let now = Some(clock::now());
         let mut state = self.lock();
         state.writing -= 1;
-        let now = Some(clock::now());
         if sent {
             state.received[request].left = now;
         } else {

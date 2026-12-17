@@ -147,6 +147,9 @@ pub trait Handler: Send + Sync + 'static {
     /// Returns the reply to `request`, which arrived from `peer`.
     fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply;
 
+    /// Called after any scripted delay, before writing the first response byte.
+    fn writing(&self, _request: usize) {}
+
     /// Hears that the response of a [`Reply::Tracked`] is no longer being
     /// written. `sent` is whether all of it was written and flushed.
     fn written(&self, _request: usize, _sent: bool) {}
@@ -172,6 +175,10 @@ impl<H: Handler> Handler for Delayed<H> {
         let reply = self.handler.handle(request, peer);
         thread::sleep(self.delay);
         reply
+    }
+
+    fn writing(&self, request: usize) {
+        self.handler.writing(request);
     }
 
     fn written(&self, request: usize, sent: bool) {
@@ -382,6 +389,9 @@ fn serve(connection: Connection, handler: &dyn Handler) {
             Reply::Tracked { response, request } => (response, Some(request)),
             Reply::Drop => break,
         };
+        if let Some(request) = tracked {
+            handler.writing(request);
+        }
         let sent = write_response(&mut writer, &response).is_ok();
         let incomplete = matches!(response.body, Body::Incomplete { .. });
         if sent && matches!(response.body, Body::Incomplete { silent: true, .. }) {

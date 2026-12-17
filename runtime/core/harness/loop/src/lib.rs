@@ -16,6 +16,21 @@
 #[cfg(all(feature = "faults", not(debug_assertions)))]
 compile_error!("The feature `faults` is for tests, and no release has it.");
 
+/// Context lifetimes for the idle-session test.
+#[derive(Clone, Copy, Debug)]
+pub enum Work {
+    Load,
+    Drop,
+}
+
+pub static OBSERVER: std::sync::OnceLock<fn(Work)> = std::sync::OnceLock::new();
+
+pub(crate) fn observe(work: Work) {
+    if let Some(observer) = OBSERVER.get() {
+        observer(work);
+    }
+}
+
 mod calls;
 mod child;
 pub mod config;
@@ -40,6 +55,7 @@ pub use gateway::{
     ModelResponse, ModelSupport, NativeTool, OfferedTool, Parts, Purpose, RequestedCall,
 };
 pub use handles::without_addresses;
+pub use labels::include_inputs;
 pub use provider::{Call, Fault, Files, Opening, Progress, Provider, Providers, Reference};
 pub use session::{Harness, Offer, OpenRequest, Opened, RunView, Started, TurnStart};
 pub use signal::{BoxFuture, Canceled, Clock};

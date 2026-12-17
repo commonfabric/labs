@@ -695,6 +695,12 @@ impl Run {
             && mode != EnforcementMode::Disabled
         {
             let entry = &self.live.profile().providers[self.live.providers[*place].entry];
+            if enforcing(mode) && !labels::within(&head.conversation, &self.live.profile().ceiling)
+            {
+                return self
+                    .refuse(prepared, Shown::refused(LoopClass::Ceiling.into(), NO_FLOW))
+                    .await;
+            }
             if let Some(destination) = &entry.destination {
                 let mut sent = head.conversation.clone();
                 for reference in &prepared.references {
@@ -1196,12 +1202,13 @@ impl Run {
                             .or(reference.referent.label.as_ref())
                     })
                     .collect();
-                let assigned = assign(
-                    entry.trust,
-                    &returned,
-                    entry.default_label.as_ref(),
-                    &passed,
-                );
+                let mut minimum = entry.default_label.clone();
+                if entry.trust == TrustKind::LabeledByOrigin
+                    && let Some(inputs) = self.live.providers[place].provider.retained_inputs()
+                {
+                    labels::include_inputs(minimum.get_or_insert_default(), &inputs);
+                }
+                let assigned = assign(entry.trust, &returned, minimum.as_ref(), &passed);
                 // The raw record keeps the outcome whole, as the provider
                 // returned it.
                 let outcome = *returned;

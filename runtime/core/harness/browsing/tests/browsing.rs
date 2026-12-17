@@ -146,10 +146,20 @@ struct Reader {
 
 impl Reader {
     async fn open(host: &BrowserHost, png_limit: u64) -> Self {
+        Self::with_bounds(host, png_limit, Label::default(), Label::default()).await
+    }
+
+    async fn with_bounds(
+        host: &BrowserHost,
+        png_limit: u64,
+        ceiling: Label,
+        release: Label,
+    ) -> Self {
         let entry: ProviderEntry =
             serde_json::from_value(entry(&host.address().to_string())).unwrap();
-        let provider = Browsing::new(&entry, Some(Label::default())).unwrap();
+        let provider = Browsing::new(&entry, Some(release)).unwrap();
         let mut profile = kit_base_profile().unwrap();
+        profile.ceiling = ceiling.clone();
         profile.providers.push(entry);
         profile.attachments = Some(AttachmentBounds {
             media_types: vec!["image/png".into()],
@@ -160,7 +170,7 @@ impl Reader {
             call: "first".into(),
             session: "reader".into(),
             run: "task".into(),
-            ceiling: Label::default(),
+            ceiling,
             conversation: Label::default(),
             evidence: vec![],
             delegate: None,
@@ -384,4 +394,39 @@ async fn expired_calls_and_cross_session_access_never_reach_the_host() {
         }
     );
     assert!(host.recorded().is_empty());
+}
+
+#[tokio::test]
+async fn a_page_requires_both_bounds_and_keeps_the_first_input_across_public_calls() {
+    let host = BrowserHost::start(SITE, |_| {
+        Some(Reply::page(
+            "https://bread.test/list",
+            json!({"kind":"text","title":"List","text":"bread"}),
+        ))
+    })
+    .unwrap();
+    let private: Label =
+        serde_json::from_value(json!({"confidentiality":[[{"user":"baker"}]],"integrity":[]}))
+            .unwrap();
+    for (ceiling, release) in [
+        (private.clone(), Label::default()),
+        (Label::default(), private.clone()),
+    ] {
+        let mut reader = Reader::with_bounds(&host, 0, ceiling, release).await;
+        reader.context.conversation = private.clone();
+        assert!(matches!(
+            reader.read("text").await.disposition,
+            Disposition::Refused { .. }
+        ));
+        assert_eq!(reader.provider.retained_inputs(), Some(Label::default()));
+    }
+    assert!(host.recorded().is_empty());
+    let mut reader = Reader::with_bounds(&host, 0, private.clone(), private.clone()).await;
+    reader.context.conversation = private.clone();
+    assert_eq!(reader.read("text").await.disposition, Disposition::Ok);
+    reader.context.call = "second".into();
+    reader.context.conversation = Label::default();
+    assert_eq!(reader.read("text").await.disposition, Disposition::Ok);
+    assert_eq!(reader.provider.retained_inputs(), Some(private));
+    assert_eq!(host.recorded().len(), 2);
 }

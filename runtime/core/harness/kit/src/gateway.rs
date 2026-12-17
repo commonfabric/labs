@@ -144,8 +144,8 @@ pub struct Recorded {
     pub step: Option<usize>,
     /// When the request arrived, on the kit's clock ([`clock::now`]).
     pub arrived: Duration,
-    /// When its response left. Absent while the response is held, and for a
-    /// request that got none.
+    /// When the gateway began sending the response. Absent for a held,
+    /// dropped or incomplete response.
     pub left: Option<Duration>,
     /// When the gateway saw, while it held the response, that the harness
     /// had closed the request's connection.
@@ -157,6 +157,14 @@ pub struct Recorded {
 }
 
 impl Recorded {
+    /// Counts complete JSON objects in the HTTP request body. A malformed
+    /// object or a body encoded as a JSON string fails the measurement.
+    pub fn wire_bodies(&self) -> Result<usize, serde_json::Error> {
+        serde_json::Deserializer::from_slice(&self.body)
+            .into_iter::<serde_json::Map<String, Value>>()
+            .try_fold(0, |n, body| body.map(|_| n + 1))
+    }
+
     /// The request as a wait of the harness on the gateway (HTEST-1): from
     /// its arrival to the departure of its response or the first close of
     /// its connection.
@@ -191,8 +199,11 @@ impl Recorded {
     }
 }
 
+type Route = Box<dyn FnMut(&RequestView) -> Result<usize, String> + Send>;
+
 #[derive(Default)]
 struct State {
+    route: Option<Route>,
     /// The step the next expected request is served by.
     next: usize,
     recorded: Vec<Recorded>,
@@ -208,6 +219,8 @@ struct State {
     abandoned: BTreeSet<usize>,
     /// How many responses have been decided and are still being written.
     writing: usize,
+    /// Start times of socket writes, by request, until the write completes.
+    write_starts: BTreeMap<usize, Duration>,
     /// Whether the harness's process has ended and the kit has not said yet
     /// what its store holds. A request waits for that.
     undecided: bool,
@@ -454,9 +467,20 @@ impl Shared {
 
 impl Handler for Shared {
     fn handle(&self, request: Request, peer: &Peer<'_>) -> Reply {
+        let arrived = clock::now();
         let compact = request.path() == crate::wire::COMPACT;
         let format = crate::wire::format_at(request.path());
+        // Concurrent sessions can decode their large prompts in parallel.
+        // Sequential scripts preserve the order the requests arrived in.
         let mut state = self.lock();
+        let routed = if state.route.is_some() {
+            drop(state);
+            let view = read_request(self.script.format, &request.body);
+            state = self.lock();
+            Some(view)
+        } else {
+            None
+        };
         let index = state.recorded.len();
         state.recorded.push(Recorded {
             method: request.method.clone(),
@@ -465,7 +489,7 @@ impl Handler for Shared {
             body: request.body,
             format,
             step: None,
-            arrived: clock::now(),
+            arrived,
             left: None,
             closed: None,
             dropped: None,
@@ -554,7 +578,14 @@ impl Handler for Shared {
             state.next = step;
             state.repeated.extend(&unstored[place..]);
         }
-        let step = state.next;
+        let (step, routed) = match (&mut state.route, routed) {
+            (Some(route), Some(Ok(view))) => match route(&view) {
+                Ok(step) => (step, Some(view)),
+                Err(problem) => return refuse(state, problem),
+            },
+            (_, Some(Err(problem))) => return refuse(state, problem),
+            _ => (state.next, None),
+        };
         let Some(expected) = self.script.steps.get(step) else {
             let steps = self.script.steps.len();
             return refuse(
@@ -583,11 +614,14 @@ impl Handler for Shared {
                 ),
             );
         }
-        let view = match read_request(wanted, &state.recorded[index].body) {
+        let view = match routed
+            .filter(|_| wanted == self.script.format)
+            .map_or_else(|| read_request(wanted, &state.recorded[index].body), Ok)
+        {
             Ok(view) => view,
             Err(problem) => return refuse(state, format!("request {number}: {problem}")),
         };
-        state.next = step + 1;
+        state.next += 1;
         state.recorded[index].step = Some(step);
         for wanted in &expected.capture {
             match capture(wanted, &view) {
@@ -639,14 +673,19 @@ impl Handler for Shared {
         }
     }
 
+    fn writing(&self, request: usize) {
+        // The harness can sync as soon as it receives the response.
+        self.lock().write_starts.insert(request, clock::now());
+    }
+
     fn written(&self, request: usize, sent: bool) {
         let mut state = self.lock();
         state.writing -= 1;
-        let now = Some(clock::now());
+        let started = state.write_starts.remove(&request);
         if sent {
-            state.recorded[request].left = now;
+            state.recorded[request].left = started;
         } else {
-            state.recorded[request].dropped = now;
+            state.recorded[request].dropped = Some(clock::now());
         }
         self.changed.notify_all();
     }
@@ -700,6 +739,14 @@ impl Gateway {
         })
     }
 
+    /// Selects independent script steps by request for concurrent runs.
+    /// Install before the first request on a single-format gateway.
+    pub fn route(&self, route: impl FnMut(&RequestView) -> Result<usize, String> + Send + 'static) {
+        let mut state = self.shared.lock();
+        assert!(state.recorded.is_empty());
+        state.route = Some(Box::new(route));
+    }
+
     /// Where the gateway listens.
     pub fn address(&self) -> &Address {
         self.server.address()
@@ -732,9 +779,9 @@ impl Gateway {
         state.writing == 0
     }
 
-    /// Every request received so far, in the order they arrived. A response
-    /// that is being written has left before this returns, so the time a
-    /// request's response left is there once the peer has read the response.
+    /// Every request received so far, in the order they arrived. Waits up to
+    /// the write limit plus the scripted delay for writes to finish. Only a
+    /// completed response has a departure time.
     pub fn recorded(&self) -> Vec<Recorded> {
         let state = self.shared.lock();
         let (state, _waited) = self
@@ -755,7 +802,18 @@ impl Gateway {
 
     /// How many steps of the script no request has reached.
     pub fn steps_left(&self) -> usize {
-        self.shared.script.steps.len() - self.shared.lock().next
+        let state = self.shared.lock();
+        let reached = if state.route.is_some() {
+            state
+                .recorded
+                .iter()
+                .filter_map(|r| r.step)
+                .collect::<BTreeSet<_>>()
+                .len()
+        } else {
+            state.next
+        };
+        self.shared.script.steps.len() - reached
     }
 
     /// Waits until `count` requests have arrived. Returns whether they did
@@ -809,7 +867,12 @@ impl Gateway {
 
     /// Sends the response of a held step. `step` counts from 0.
     pub fn release(&self, step: usize) {
-        self.shared.lock().released.insert(step);
+        self.release_all([step]);
+    }
+
+    /// Releases the initial responses of a concurrent sample together.
+    pub fn release_all(&self, steps: impl IntoIterator<Item = usize>) {
+        self.shared.lock().released.extend(steps);
         self.shared.changed.notify_all();
     }
 
@@ -974,6 +1037,22 @@ mod tests {
         );
         assert_eq!(gateway.steps_left(), 0);
         assert_eq!(gateway.problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_wire_counter_detects_duplicate_and_double_encoded_bodies() {
+        let gateway = gateway(WireFormat::Responses, vec![message("one")]);
+        post(
+            &gateway,
+            "/v1/responses",
+            &json!({"model":"m","input":"hello"}),
+        );
+        let mut request = gateway.recorded().pop().unwrap();
+        assert_eq!(request.wire_bodies().unwrap(), 1);
+        request.body.extend_from_within(..);
+        assert_eq!(request.wire_bodies().unwrap(), 2);
+        request.body = br#""{}""#.to_vec();
+        assert!(request.wire_bodies().is_err());
     }
 
     #[test]
@@ -1223,6 +1302,32 @@ mod tests {
         // The times are on the kit's clock, which every wait shares.
         let wait = recorded[0].wait();
         assert!(before <= wait.from && wait.to.unwrap() <= after);
+    }
+
+    #[test]
+    fn an_incomplete_write_never_publishes_a_departure() {
+        use std::io::Read;
+
+        let step = Step {
+            respond: Respond::Silent(RawReply {
+                status: 200,
+                content_type: "application/json".into(),
+                body: "{".into(),
+            }),
+            ..message("unused")
+        };
+        let gateway = gateway(WireFormat::Responses, vec![step]);
+        let mut stream = sent(&gateway, "go");
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        stream.read_exact(&mut [0]).unwrap();
+        // The writer waits for the peer to close. Inspect the snapshot a
+        // reader would get if its wait expired here.
+        let left = gateway.shared.lock().recorded[0].left;
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(left, None);
+        let recorded = gateway.recorded();
+        assert_eq!(recorded[0].left, None);
+        assert!(recorded[0].dropped.is_some());
     }
 
     #[test]

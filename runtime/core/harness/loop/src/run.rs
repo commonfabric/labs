@@ -528,6 +528,7 @@ impl Run {
             store: store.clone(),
             session: live.id.clone(),
         };
+        crate::observe(crate::Work::Load);
         let mut run = Self {
             handles: Handles::new(store.clone(), live.id.clone(), live.salt),
             offered: live.offered(),
@@ -548,16 +549,43 @@ impl Run {
             live,
             flight,
         };
-        for event in store.context_events(&run.live.id).map_err(failure::store)? {
-            run.context
-                .apply(&event, &|content| run.files.value(content))
-                .map_err(failure::corrupt)?;
-        }
-        for event in store
-            .events(&run.live.id, stored.run_from, u64::MAX >> 1)
-            .map_err(failure::store)?
-        {
-            run.fold(&event).map_err(failure::corrupt)?;
+        let events = store.context_events(&run.live.id).map_err(failure::store)?;
+        let replacement = events
+            .iter()
+            .position(|event| matches!(event.body, EventBody::ContextReplaced(_)))
+            .unwrap_or(0);
+        let mut next = stored.run_from;
+        for (index, event) in events.into_iter().enumerate() {
+            if event.position > next {
+                for missing in store
+                    .events(&run.live.id, next, event.position - next)
+                    .map_err(failure::store)?
+                {
+                    run.fold(&missing).map_err(failure::corrupt)?;
+                }
+            }
+            // A retained response releases prompts in their original order
+            // even on later turns. Its calls and text are already summarized.
+            if index < replacement
+                && let EventBody::ModelMessage(message) = &event.body
+            {
+                let through = message
+                    .raw
+                    .as_ref()
+                    .and_then(|raw| raw.through)
+                    .ok_or_else(|| {
+                        failure::corrupt("a retained response lacks its prompt position")
+                    })?;
+                run.context.release(through);
+            } else {
+                run.context
+                    .apply(&event, &|content| run.files.value(content))
+                    .map_err(failure::corrupt)?;
+            }
+            if event.position >= next {
+                run.fold(&event).map_err(failure::corrupt)?;
+                next = event.position + 1;
+            }
         }
         run.resumed = run.state.open_calls();
         run.deadline = Timestamp(

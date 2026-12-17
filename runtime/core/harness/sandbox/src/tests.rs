@@ -194,3 +194,55 @@ async fn agent_18_a_call_canceled_before_the_driver_runs_returns_a_fault() {
         .await;
     assert_eq!(result.unwrap_err(), fault("Sandbox call canceled."));
 }
+
+#[tokio::test]
+async fn a_sandbox_never_receives_an_input_above_the_run_bound() {
+    let (_root, sandbox) = opened().await;
+    let mut context: harness_records::CallContext =
+        serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
+    context.conversation = std::mem::take(&mut context.ceiling);
+    let result = sandbox
+        .invoke(Call {
+            context: &context,
+            tool: &ToolName::new("bash").unwrap(),
+            input: &json!({"command":"pwd"}),
+            references: &[],
+            canceled: &Canceled::new(),
+            files: &Unused,
+            progress: &Unused,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        result.disposition,
+        harness_records::Disposition::Refused { .. }
+    ));
+}
+
+#[test]
+fn a_mounted_label_must_fit_both_the_session_and_the_network_destination() {
+    let (root, mut profile) = fixture();
+    let context: harness_records::CallContext =
+        serde_json::from_str(include_str!("../../records/examples/CallContext.read.json")).unwrap();
+    profile.mounts[0].label = Some(context.ceiling.clone());
+    let mounts = Mounts::open(&profile, &root.path().join("work"), &[]).unwrap();
+    let request = Request::new("bash", &json!({"command":"pwd"}), &context, &mounts).unwrap();
+    let public = Label::default();
+    assert!(context.conversation.is_public());
+    assert!(!cfc::admits(
+        &request.label,
+        &context.ceiling,
+        Some(&public)
+    ));
+    assert!(!cfc::admits(
+        &request.label,
+        &public,
+        Some(&context.ceiling)
+    ));
+    assert!(cfc::admits(
+        &request.label,
+        &context.ceiling,
+        Some(&context.ceiling)
+    ));
+    assert!(cfc::admits(&request.label, &context.ceiling, None));
+}

@@ -303,6 +303,17 @@ impl Service {
         configuration: &Configuration,
         injected: &Injected,
     ) -> Result<Arc<Self>, String> {
+        Self::open_with_store(home, configuration, injected, StoreOptions::default())
+    }
+
+    /// The measurement host can disable sync on its private store to
+    /// isolate the cost of a step without changing the deployed CLI.
+    pub fn open_with_store(
+        home: &Home,
+        configuration: &Configuration,
+        injected: &Injected,
+        store_options: StoreOptions,
+    ) -> Result<Arc<Self>, String> {
         let mut named = home.profiles()?;
         for profile in named.values_mut() {
             order_providers(profile);
@@ -312,7 +323,7 @@ impl Service {
         #[cfg_attr(not(feature = "faults"), expect(unused_mut))]
         let mut surfaces = HeldCaptures::default();
         #[cfg_attr(not(feature = "faults"), expect(unused_mut))]
-        let mut store_options = StoreOptions::default();
+        let mut store_options = store_options;
         #[cfg_attr(not(feature = "faults"), expect(unused_mut))]
         let mut options = Options::default();
         #[cfg(feature = "faults")]

@@ -168,6 +168,28 @@ fn unbounded(row: &Request) -> bool {
     row.task.as_ref().is_some_and(|task| task.ceiling.is_none())
 }
 
+/// The conversation label belongs to the run even when the model
+/// supplied neither a structured result nor a final message.
+fn completed(
+    outcome: RunOutcome,
+    labels: Option<harness_records::EventLabels>,
+    typed: bool,
+) -> Option<(Option<String>, Option<Label>)> {
+    let RunOutcome::Completed {
+        result, message, ..
+    } = outcome
+    else {
+        return None;
+    };
+    let text = match result {
+        Some(serde_json::Value::String(text)) if !typed => Some(text),
+        Some(value) => Some(value.to_string()),
+        None if typed => None,
+        None => message,
+    };
+    Some((text, labels.map(|l| l.conversation)))
+}
+
 fn output_bound(response: &Label, conversation: &Label) -> Label {
     let mut label = commonfabric_core_kernel::join_labels(&response.0, &conversation.0);
     label.integrity.clear();
@@ -1016,21 +1038,10 @@ impl Worker {
                 for event in page {
                     match event.body {
                         EventBody::RunCompleted(ended) => {
-                            if let RunOutcome::Completed {
-                                result, message, ..
-                            } = ended.report.outcome
+                            if let Some(answer) =
+                                completed(ended.report.outcome, event.labels, typed)
                             {
-                                return Ok((
-                                    match result {
-                                        Some(serde_json::Value::String(text)) if !typed => {
-                                            Some(text)
-                                        }
-                                        Some(value) => Some(value.to_string()),
-                                        None if typed => None,
-                                        None => message,
-                                    },
-                                    event.labels.map(|l| l.conversation),
-                                ));
+                                return Ok(answer);
                             }
                         }
                         EventBody::RunFailed(_) | EventBody::RunCancelled(_) => {
@@ -1429,6 +1440,31 @@ pub(crate) fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_completed_run_keeps_its_label_without_report_fields() {
+        let conversation = Label(commonfabric_core_kernel::Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User("reader".into())]],
+            ..Default::default()
+        });
+        for message in [None, Some("answer".to_string())] {
+            let outcome = RunOutcome::Completed {
+                result: None,
+                message: message.clone(),
+                ending: harness_records::Ending::Completed,
+            };
+            let labels = harness_records::EventLabels {
+                event: None,
+                conversation: conversation.clone(),
+            };
+            let (text, bound) = completed(outcome, Some(labels), false).unwrap();
+            assert_eq!(text, message);
+            assert_eq!(
+                output_bound(&Label::default(), &bound.unwrap()),
+                conversation
+            );
+        }
+    }
 
     fn claimed() -> Request {
         Request {

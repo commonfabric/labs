@@ -76,6 +76,12 @@ fn part_item(part: &RecordedPart) -> ContextItem {
     }
 }
 
+impl Drop for Context {
+    fn drop(&mut self) {
+        crate::observe(crate::Work::Drop);
+    }
+}
+
 impl Context {
     fn push(&mut self, item: ContextItem) {
         let size = size(&item);
@@ -94,7 +100,7 @@ impl Context {
 
     /// Moves into the context the queued parts of the events before the
     /// position `through`.
-    fn release(&mut self, through: u64) {
+    pub(crate) fn release(&mut self, through: u64) {
         let held = self
             .queued
             .iter()

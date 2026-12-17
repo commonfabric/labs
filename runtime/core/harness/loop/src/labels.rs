@@ -50,6 +50,12 @@ pub(crate) fn join(a: &Label, b: &Label) -> Label {
     Label(joined)
 }
 
+/// Includes the confidentiality of inputs retained by a service without
+/// letting those inputs vouch for its output.
+pub fn include_inputs(label: &mut Label, inputs: &Label) {
+    label.0.confidentiality = join(label, inputs).0.confidentiality;
+}
+
 /// The label the kernel gives an external ingest of the origin a provider
 /// states, on top of the confidentiality the configuration gives the
 /// provider. RULING-PENDING(LABEL-102) covers the kernel's function. `None`

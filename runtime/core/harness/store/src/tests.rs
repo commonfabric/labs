@@ -4,145 +4,18 @@
 use std::fs;
 
 use harness_records::{
-    Attribution, CancelRequested, ContextReplaced, ContextReplacement, CredentialBinding,
-    Disposition, EnforcementMode, EventBody, EventKind, HandleEntry, HandleSource, IdempotencyKey,
-    InputSummary, Label, Limits, ModelChoice, ModelMessage, ModelSnapshot, NetworkPosture, Profile,
-    Referent, ReplacementMethod, RunEnded, RunOutcome, RunUsage, SessionOpened, ShownOutcome,
-    ShownView, TerminalReport, ToolCallOutcome, ToolCallRecord, TurnStarted, UsageTotal,
+    CancelRequested, ContextReplaced, EnforcementMode, EventBody, EventKind, HandleEntry,
+    HandleSource, Referent, ReplacementMethod, RunEnded, RunOutcome, RunUsage, TerminalReport,
+    TurnStarted, UsageTotal,
     usage::{CostGap, CostTotal, EstimateTotal},
 };
-use serde_json::Map;
 
 use super::*;
 
-fn snapshot(id: &str, key: Option<&str>) -> Snapshot {
-    Snapshot {
-        schema: Stamp::current(),
-        session: id.into(),
-        opened: Timestamp(1),
-        idempotency_key: key.map(IdempotencyKey::from),
-        profile_name: None,
-        profile: Profile {
-            instructions: None,
-            model: ModelChoice {
-                gateway: "gateway".into(),
-                model: "model".into(),
-                controls: Map::new(),
-                native_tools: Vec::new(),
-            },
-            limits: Limits {
-                model_requests: 10,
-                tool_calls: 10,
-                elapsed_ms: 1000,
-                output_bytes: 1000,
-                model_attempts: std::num::NonZeroU32::MIN,
-                context_tokens: None,
-                cost: None,
-            },
-            ceiling: Label::default(),
-            enforcement: EnforcementMode::EnforceExplicit,
-            context_replacement: ContextReplacement::Never {},
-            providers: Vec::new(),
-            loop_tools: Vec::new(),
-            child_profiles: Vec::new(),
-            mounts: Vec::new(),
-            working_directory: "/".into(),
-            network: NetworkPosture::None {},
-            skills: Vec::new(),
-            owes: Vec::new(),
-            owed_reminders: None,
-            attachments: None,
-            idle_ms: None,
-            pending_ms: None,
-        },
-        model: ModelSnapshot {
-            gateway: "gateway".into(),
-            adapter: "adapter".into(),
-            format: harness_records::WireFormat::Responses,
-            model: "model".into(),
-            context_tokens: None,
-            native_tools: Vec::new(),
-            controls: Map::new(),
-            compacts: false,
-        },
-        credential: CredentialBinding {
-            owner: "owner".into(),
-            source: "source".into(),
-            account: None,
-        },
-        workspace: "/workspace".into(),
-        providers: Vec::new(),
-        tools: Vec::new(),
-        reduced_assurance: Vec::new(),
-        attribution: Attribution::default(),
-        parent: None,
-        caller: None,
-        child_profiles: std::collections::BTreeMap::new(),
-    }
-}
-
-fn new_event(body: EventBody) -> NewEvent {
-    NewEvent {
-        time: Timestamp(2),
-        turn: None,
-        run: None,
-        body,
-        labels: None,
-    }
-}
-
-fn new_session(id: &str, key: Option<&str>) -> NewSession {
-    NewSession {
-        snapshot: snapshot(id, key),
-        opened: new_event(EventBody::SessionOpened(SessionOpened { profile: None })),
-        salt: None,
-    }
-}
-
-/// A model's message whose text is `bytes` long.
-fn message(bytes: usize) -> NewEvent {
-    new_event(EventBody::ModelMessage(ModelMessage {
-        response: "response".into(),
-        attempt: "attempt".into(),
-        text: Some("m".repeat(bytes)),
-        calls: Vec::new(),
-        raw: None,
-    }))
-}
-
-/// A tool call's outcome whose view is `bytes` long.
-fn outcome(bytes: usize) -> NewEvent {
-    new_event(EventBody::ToolCallOutcome(Box::new(ToolCallOutcome {
-        record: ToolCallRecord {
-            call: "call".into(),
-            response: "response".into(),
-            ordinal: 0,
-            tool: "tool".into(),
-            provider: None,
-            effect: None,
-            input: InputSummary {
-                text: "{}".into(),
-                bytes: 2,
-                bound: 256,
-            },
-            outcome: ShownOutcome {
-                disposition: Disposition::Ok,
-                view: Some(ShownView {
-                    text: "o".repeat(bytes),
-                    fields: None,
-                    attachments: Vec::new(),
-                    cut: None,
-                }),
-            },
-            started: Timestamp(2),
-            ended: Timestamp(3),
-            decisions: Vec::new(),
-            delegate: None,
-            receipts: Vec::new(),
-        },
-        raw: None,
-    })))
-}
+use crate as store;
+#[path = "../tests/support/events.rs"]
+mod events;
+use events::*;
 
 fn turn_started(turn: &str, run: &str) -> NewEvent {
     new_event(EventBody::TurnStarted(TurnStarted {
@@ -185,17 +58,6 @@ fn run_ended(session: &str, turn: &str, run: &str) -> NewEvent {
     })))
 }
 
-/// A directory of this user alone, as a work root is (AGENT-37).
-fn work_root() -> tempfile::TempDir {
-    let mut builder = tempfile::Builder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        builder.permissions(fs::Permissions::from_mode(0o700));
-    }
-    builder.tempdir().unwrap()
-}
-
 fn open(root: &Path) -> Store {
     Store::open(
         root,
@@ -205,12 +67,6 @@ fn open(root: &Path) -> Store {
         },
     )
     .unwrap()
-}
-
-async fn opened(store: &Store, id: &str) -> SessionId {
-    let created = store.create(new_session(id, None)).await.unwrap();
-    assert!(matches!(created, Created::New(_)));
-    id.into()
 }
 
 #[tokio::test]
@@ -571,6 +427,62 @@ async fn agent_47_a_log_with_an_event_removed_is_refused() {
 }
 
 #[tokio::test]
+async fn agent_47_verification_finds_the_first_gap_in_existing_and_changed_logs() {
+    let root = work_root();
+    let store = open(root.path());
+    let session = opened(&store, "one").await;
+    let other = opened(&store, "two").await;
+    store
+        .record(&session, (0..5).map(|_| message(10)).collect())
+        .unwrap();
+    store.sync().await.unwrap();
+    let no = store.number(&session).unwrap();
+    drop(store);
+
+    // Open a log that already has a gap when the index is built.
+    let db = Connection::open(root.path().join(STORE_FILE)).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER event_insert;
+         DROP TRIGGER event_delete;
+         DROP TRIGGER event_move;
+         DROP VIEW after_gap;
+         DROP TABLE event_gap;
+         CREATE TEMP TABLE saved AS SELECT * FROM event;",
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM event WHERE key BETWEEN ?1 AND ?2",
+        params![key(no, 2), key(no, 3)],
+    )
+    .unwrap();
+    let store = open(root.path());
+    let missing = |position| StoreError::Incomplete {
+        session: session.clone(),
+        position,
+    };
+    assert_eq!(store.verify(&session).unwrap_err(), missing(2));
+    store.verify(&other).unwrap();
+
+    for position in [3, 2] {
+        db.execute(
+            "INSERT INTO event SELECT * FROM saved WHERE key = ?1",
+            [key(no, position)],
+        )
+        .unwrap();
+        if position == 3 {
+            assert_eq!(store.verify(&session).unwrap_err(), missing(2));
+        }
+    }
+    store.verify(&session).unwrap();
+    db.execute(
+        "UPDATE event SET key = ?1 WHERE key = ?2",
+        params![key(no, 7), key(no, 4)],
+    )
+    .unwrap();
+    assert_eq!(store.verify(&session).unwrap_err(), missing(4));
+}
+
+#[tokio::test]
 async fn agent_47_an_event_that_does_not_parse_is_refused() {
     let root = work_root();
     let session: SessionId = "one".into();
@@ -590,6 +502,80 @@ async fn agent_47_an_event_that_does_not_parse_is_refused() {
         store.events(&session, 0, 100).unwrap_err(),
         StoreError::Corrupt { .. }
     ));
+}
+
+fn replaced() -> NewEvent {
+    new_event(EventBody::ContextReplaced(ContextReplaced {
+        method: ReplacementMethod::Summary,
+        summary: Some("summary".into()),
+        raw: None,
+    }))
+}
+
+#[tokio::test]
+async fn an_unguarded_release_index_is_upgraded_for_context_reads() {
+    let root = work_root();
+    let store = open(root.path());
+    let session = opened(&store, "one").await;
+    store
+        .record(&session, vec![turn_started("turn", "run"), replaced()])
+        .unwrap();
+    store.sync().await.unwrap();
+    drop(store);
+
+    let db = Connection::open(root.path().join(STORE_FILE)).unwrap();
+    db.execute_batch(
+        "DROP INDEX event_releases;
+         CREATE INDEX event_releases ON event (key)
+         WHERE kind = 'model-message'
+           AND json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL;",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open(root.path());
+    assert_eq!(store.context_events(&session).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn run_25_building_the_release_index_isolates_a_malformed_model_message() {
+    let root = work_root();
+    let store = open(root.path());
+    let damaged = opened(&store, "damaged").await;
+    let healthy = opened(&store, "healthy").await;
+    for session in [&damaged, &healthy] {
+        store
+            .record(
+                session,
+                vec![turn_started("turn", "run"), message(10), replaced()],
+            )
+            .unwrap();
+    }
+    store.sync().await.unwrap();
+    let damaged_key = key(store.number(&damaged).unwrap(), 2);
+    drop(store);
+
+    // The malformed message precedes the replacement, so only the release
+    // index can bring it into the context read.
+    let db = Connection::open(root.path().join(STORE_FILE)).unwrap();
+    db.execute("DROP INDEX event_releases", []).unwrap();
+    db.execute(
+        "UPDATE event SET body = CAST('{' AS BLOB) WHERE key = ?1",
+        [damaged_key],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open(root.path());
+    assert!(matches!(
+        store.context_events(&damaged),
+        Err(StoreError::Corrupt { session, .. }) if session == damaged
+    ));
+    store.record(&healthy, vec![message(20)]).unwrap();
+    store.sync().await.unwrap();
+    let context = store.context_events(&healthy).unwrap();
+    let positions: Vec<_> = context.iter().map(|event| event.position).collect();
+    assert_eq!(positions, [1, 3, 4]);
 }
 
 #[tokio::test]
@@ -683,13 +669,6 @@ async fn agent_19_the_context_is_read_from_the_last_replacement_with_the_turns_p
     let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
-    let replaced = || {
-        new_event(EventBody::ContextReplaced(ContextReplaced {
-            method: ReplacementMethod::Summary,
-            summary: Some("summary".into()),
-            raw: None,
-        }))
-    };
     store
         .record(
             &session,
@@ -1157,4 +1136,34 @@ fn agent_37_a_root_that_another_user_can_reach_is_refused() {
     assert!(!files::is_private(0, 0o40700, 501));
     assert!(!files::is_private(501, 0o40700, 0));
     assert!(!files::is_private(501, 0o40740, 501));
+}
+
+#[tokio::test]
+async fn t_htest_4_waiting_sessions_share_a_durable_commit() {
+    let root = work_root();
+    let store = Store::open(root.path(), StoreOptions::default()).unwrap();
+    let mut sessions = Vec::new();
+    for n in 0..100 {
+        sessions.push(opened(&store, &format!("job-{n}")).await);
+    }
+    let release = store.hold();
+    let before = store.commits();
+    let mut waits = Vec::new();
+    for id in &sessions {
+        store.record(id, vec![message(4096)]).unwrap();
+        waits.push(store.sync());
+    }
+    drop(release);
+    for wait in waits {
+        wait.await.unwrap();
+    }
+    let commits = store.commits() - before;
+    assert!(commits < sessions.len() as u64);
+    assert_eq!(commits, 1);
+    drop(store);
+    let reopened = Store::open(root.path(), StoreOptions::default()).unwrap();
+    for id in &sessions {
+        assert_eq!(reopened.events(id, 1, 1).unwrap().len(), 1);
+    }
+    println!("{commits} commit for {} waiting sessions", sessions.len());
 }

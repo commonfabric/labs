@@ -44,8 +44,12 @@ pub(super) fn context(
         "inputs": {"cwd": cwd},
     });
     if !input.0.confidentiality.is_empty() {
-        envelope["cfcInputLabels"] =
-            json!({"version": 1, "entries": [{"path": ["argv"], "label": input_label(input)}]});
+        let label = input_label(input);
+        let mut entries = vec![json!({"path":["argv"],"label":label})];
+        if tool != "bash" {
+            entries.push(json!({"path":["stdin"],"label":label}));
+        }
+        envelope["cfcInputLabels"] = json!({"version":1,"entries":entries});
     }
     envelope
 }
@@ -124,9 +128,73 @@ pub(super) fn result(bytes: &[u8], id: &str) -> Option<Label> {
     Some(label)
 }
 
+pub(super) fn admits(input: &Label, ceiling: &Label, release: Option<&Label>) -> bool {
+    kernel::within_ceiling(&input.0, &ceiling.0)
+        && release.is_none_or(|target| kernel::within_ceiling(&input.0, &target.0))
+}
+
+/// A reusable guest has to attest to public native reads. The host
+/// accounts for the inputs sent over the lifetime of that guest separately.
+pub(super) fn observation(
+    native: Option<Label>,
+    inputs: &Label,
+    persistent: bool,
+) -> Option<Label> {
+    let mut label = native?;
+    if persistent && !label.is_public() {
+        return None;
+    }
+    harness_loop::include_inputs(&mut label, inputs);
+    Some(label)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_write_seeds_both_the_path_and_contents() {
+        let call: CallContext =
+            serde_json::from_str(include_str!("../../records/examples/CallContext.read.json"))
+                .unwrap();
+        let envelope = context(
+            &call,
+            "write_file",
+            "/",
+            EnforcementMode::EnforceExplicit,
+            1,
+            &call.ceiling,
+        );
+        let entries = &envelope["cfcInputLabels"]["entries"];
+        assert_eq!(entries[0]["path"], json!(["argv"]));
+        assert_eq!(
+            entries[1],
+            json!({"path":["stdin"],"label":input_label(&call.ceiling)})
+        );
+    }
+
+    #[test]
+    fn a_reused_guest_keeps_inputs_and_needs_public_native_attestation() {
+        let mut inputs = Label::default();
+        for user in ["ada", "bea", "ada"] {
+            let input =
+                serde_json::from_value(json!({"confidentiality":[[{"user":user}]],"integrity":[]}))
+                    .unwrap();
+            harness_loop::include_inputs(&mut inputs, &input);
+        }
+        harness_loop::include_inputs(&mut inputs, &Label::default());
+        assert_eq!(inputs.0.confidentiality.len(), 2);
+        assert_eq!(
+            observation(Some(Label::default()), &inputs, true),
+            Some(inputs.clone())
+        );
+        assert_eq!(observation(None, &inputs, true), None);
+        assert_eq!(observation(Some(inputs.clone()), &inputs, true), None);
+        assert_eq!(
+            observation(Some(inputs.clone()), &Label::default(), false),
+            Some(inputs)
+        );
+    }
 
     #[test]
     fn tool_7_only_a_bound_readable_record_gives_a_label() {

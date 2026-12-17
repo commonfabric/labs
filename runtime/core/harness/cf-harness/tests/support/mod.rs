@@ -227,6 +227,9 @@ impl World {
                 );
                 path
             }
+            None if BINARY == "cf-harness" => {
+                std::env::current_exe().unwrap().with_file_name(BINARY)
+            }
             None => PathBuf::from(BINARY),
         };
         binary::command(&path, &self.place, name)
