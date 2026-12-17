@@ -6,13 +6,11 @@ import { sha256 } from "@commonfabric/content-hash";
 import { rows } from "@commonfabric/pattern-language/fabrichat";
 
 import { run } from "../integration/browser.ts";
-import { receive } from "../integration/directory.ts";
+import { ReviewLabels, templateEvidence } from "../src/trusted/interaction.ts";
 import {
-  decodeSpaceMessage,
-  encodeSpaceMessage,
   type EventMessage,
+  type FirstMessage,
   FrameWriter,
-  type Positions,
   spaceArguments,
 } from "../src/protocol/mod.ts";
 import { encodeSignedGestureEvidence } from "../src/trusted/review.ts";
@@ -73,13 +71,11 @@ export function roomRows(history: boolean): SeedRow[] {
   }));
 }
 
-/** Obtains one CLIENT-90 challenge for each send on this mounted fixture. */
-export async function reviewSend(
+/** Pins the room title and its delivered labels for a reviewed send. */
+export function reviewSend(
   demo: Pick<Demo, "space" | "chat" | "root" | "signers">,
-  socket: WebSocket,
   user: number,
-  positions: Positions,
-  requestId: number,
+  first: FirstMessage,
 ) {
   const { root, chat, space, signers } = demo;
   if (!chat) throw new Error("Expected an endorsed room");
@@ -92,26 +88,21 @@ export async function reviewSend(
     rows,
     holes,
   } = chat;
-  const response = receive(socket);
-  socket.send(
-    encodeSpaceMessage({
-      kind: "review",
-      requestId,
-      space,
-      instance,
-      verbId: verb,
-      action: {
-        owningRow: instance,
-        templateHash: template,
-        actionNode: Number(action),
-        positions,
-      },
-    }),
-  );
-  const challenge = decodeSpaceMessage(await response);
-  if (challenge.kind !== "nonce" || challenge.requestId !== requestId) {
-    throw new Error("Missing room send challenge");
-  }
+  const { positions, seq, subId } = first;
+  const view = root.rootViewId;
+  const labels = new ReviewLabels();
+  labels.apply(first.rows, false);
+  const name = String(holes[0]);
+  const column = chat.columns.get(view);
+  if (column === undefined) throw new Error("Missing room title column");
+  const bindings = labels.bindings({
+    view,
+    template: 0,
+    planHash,
+    columns: new Map([[name, column]]),
+    disclosed: { [name]: "Design studio" },
+  });
+  if (!bindings) throw new Error("Missing room title labels");
   const encoder = new TextEncoder();
   const disclosure = sha256(
     encoder.encode(JSON.stringify([[String(holes[0]), "Design studio"]])),
@@ -128,13 +119,19 @@ export async function reviewSend(
     },
     disclosed_digest: disclosure,
     user_inputs: {},
-    nonce: challenge.nonce,
+    nonce: crypto.getRandomValues(new Uint8Array(32)).toHex(),
     gesture_time: Date.now(),
   });
   const signature = signers.keys[user].sign(
     encoder.encode("cf-gesture\n" + payload),
   );
-  const evidence = encodeSignedGestureEvidence({ payload, signature });
+  const evidence = templateEvidence(
+    { seq, bindings },
+    { subId, view },
+    positions,
+    encodeSignedGestureEvidence({ payload, signature }),
+    payload,
+  );
   return (body: string): EventMessage => {
     const writer = new FrameWriter("payload");
     const row = Uint8Array.fromHex(rows[user]);

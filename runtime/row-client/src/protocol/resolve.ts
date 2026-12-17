@@ -13,6 +13,7 @@ import { branchField, readBranch, writeHash } from "./source.ts";
 /** A canonical designation at the session's deployment. */
 export interface Resolve extends Session {
   readonly kind: "resolve";
+  readonly coordinates?: boolean;
   readonly branch?: bigint;
   readonly requestId: number;
   readonly address: string;
@@ -39,6 +40,8 @@ export type Designation =
 /** One sequenced response, correlated by the client's request number. */
 export interface ResolvedMessage extends Session {
   readonly kind: "resolved";
+  readonly spaceKey?: Bytes;
+  readonly reservedPlan?: string;
   readonly seq: bigint;
   readonly requestId: number;
   readonly result:
@@ -162,6 +165,14 @@ export function encodeResolution(message: Resolve | ResolvedMessage): Bytes {
   if (message.kind === "resolve" && message.branch !== undefined) {
     fields.push(branchField(message.branch));
   }
+  if (message.kind === "resolve") {
+    if (message.coordinates) fields.push([3, Uint8Array.of(1)]);
+  } else {
+    if (message.spaceKey) fields.push([16, message.spaceKey]);
+    if (message.reservedPlan) {
+      fields.push([17, Uint8Array.fromHex(message.reservedPlan)]);
+    }
+  }
   return w.finishMessage(fields, message.session);
 }
 
@@ -175,7 +186,10 @@ function readResolution(
   let branch: bigint | undefined;
   const route = r.endMessage((key, value) => {
     if (tag === 20 && key === 6) branch = readBranch(value, branch);
-    if (key !== 1 && key !== 2) return;
+    if (
+      key !== 1 && key !== 2 &&
+      !(tag === 20 ? key === 3 : key === 16 || key === 17)
+    ) return;
     if (fields.has(key)) throw new TypeError("Duplicate resolution field");
     fields.set(key, value);
   });
@@ -195,6 +209,7 @@ function readResolution(
       ...(branch !== undefined && { branch }),
       requestId,
       address: address(payload),
+      ...(fields.get(3)?.toHex() === "01" && { coordinates: true }),
     };
   }
   const body = new FrameReader(payload, "payload");
@@ -219,7 +234,20 @@ function readResolution(
       throw new TypeError("Invalid resolution");
   }
   body.end();
-  return { ...route, kind: "resolved", seq, requestId, result };
+  const spaceKey = fields.get(16);
+  const plan = fields.get(17);
+  if (spaceKey && spaceKey.length !== 1952 || plan && plan.length !== 32) {
+    throw new TypeError("Invalid signing coordinates");
+  }
+  return {
+    ...route,
+    kind: "resolved",
+    seq,
+    requestId,
+    result,
+    ...(spaceKey && { spaceKey }),
+    ...(plan && { reservedPlan: plan.toHex() }),
+  };
 }
 
 /** Decodes one complete resolution request or reply. */

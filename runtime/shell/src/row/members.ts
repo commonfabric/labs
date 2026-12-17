@@ -252,23 +252,21 @@ export async function membersPanel(
   did: string,
   directory: (principal: string) => Promise<PersonalDirectory>,
 ) {
-  const { driver, exchange, nextRequest } = connection;
+  const { driver } = connection;
   const instance = await driver.spaceInstance();
   const space = spaceDigest(did);
   const refresh = () => membersPanel(panel, device, connection, did, directory);
   const description = await driver.describe(instance);
   async function review(verbId: ReviewedVerb, args: Bytes, details: string) {
-    const { evidence } = await device.reviewSpace(
+    const action = await device.reviewSpace(
       {
         space,
         verbId,
         arguments: args,
-        requestId: nextRequest(),
       },
       () => details,
-      exchange,
     );
-    committed(await driver.call(verbId, args, { instance, evidence }));
+    committed(await driver.invokeReviewed(action));
   }
   panel.replaceChildren(element("h2", "Members"));
   if (!description.exports.some((e) => e.name === "members")) {

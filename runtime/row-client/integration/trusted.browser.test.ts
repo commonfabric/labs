@@ -4,6 +4,7 @@ import type { Page } from "playwright-core";
 
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { decodeSigned } from "../src/trusted/interaction.ts";
 import { SigningKey } from "../src/identity/mod.ts";
 import {
   type GuestEvent,
@@ -89,9 +90,18 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
         [dir],
         async (addr) =>
           await chrome(async (page) => {
+            const signed: ReturnType<typeof decodeSigned>[] = [];
+            page.on("websocket", (socket) =>
+              socket.on("framesent", ({ payload }) => {
+                if (typeof payload !== "string" && payload[5] === 41) {
+                  signed.push(decodeSigned(new Uint8Array(payload)));
+                }
+              }));
             const origin = "http://" + addr;
             page.on("console", (m) => {
-              if (m.type() === "error") console.error(m.text());
+              if (m.type() === "error") {
+                console.error(m.text());
+              }
             });
             await page.route(
               origin + "/review.js",
@@ -120,12 +130,13 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
             const main = page.locator("main");
             for (const [index, note] of ["Plant roses", "Sow peas"].entries()) {
               await input.fill(note, { timeout: 10000 });
-              expect(await main.getAttribute("data-request")).toBe("review");
+              expect(await main.getAttribute("data-request")).toBeNull();
               expect(await main.getAttribute("data-events")).toBe(
                 index === 0 ? null : "1",
               );
-              if (index === 0) await input.press("Enter");
-              else await page.locator("cf-submit-input button").click();
+              if (index === 0) {
+                await input.press("Enter");
+              } else await page.locator("cf-submit-input button").click();
               const dialog = page.locator("dialog");
               expect(await dialog.innerText({ timeout: 5000 })).toContain(
                 "Garden room",
@@ -139,11 +150,13 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
                 String(index + 1),
               );
               expect(await main.getAttribute("data-outcome")).toBe("committed");
-              const size = Number(
-                await main.getAttribute("data-evidence-bytes"),
-              );
-              expect(size).toBeGreaterThan(5261);
-              expect(size).toBeLessThan(6000);
+              expect(signed).toHaveLength(index + 1);
+              expect(signed[index]).toMatchObject({
+                kind: "event",
+                authority: { kind: "review" },
+                eventSeq: BigInt(index + 1),
+              });
+              expect(await main.getAttribute("data-request")).toBeNull();
             }
             expect((await page.locator("main p").allTextContents()).sort())
               .toEqual([

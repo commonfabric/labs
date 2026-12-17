@@ -133,13 +133,12 @@ async function admin(
   handler: number,
   args: Bytes,
   event: string,
-  evidence?: Bytes,
 ) {
   const { driver } = connection;
   const instance = await driver.spaceInstance();
   committed(
     await driver.invoke(
-      driver.event(handler, args, event, { instance, evidence }),
+      driver.event(handler, args, event, { instance }),
     ),
   );
 }
@@ -518,7 +517,6 @@ async function members(connection: DeviceConnection) {
 
 async function confirmRoom(
   device: DeviceIdentity,
-  connection: DeviceConnection,
   room: Room,
   grants: Grant[],
   fresh: boolean,
@@ -526,7 +524,6 @@ async function confirmRoom(
   const actions = grants.map((g) => ({
     space: room.genesis.space,
     verbId: spaceVerbs.grant,
-    requestId: connection.nextRequest(),
     arguments: grantArgs(g),
   }));
   const terms = actions.map((action) => reviewTerms(action.arguments));
@@ -548,8 +545,6 @@ async function confirmRoom(
     actions,
     fresh ? "Create space" : "Confirm remaining grants",
     [...new Set(terms.map(grantDisclosure)), details].join("\n"),
-    connection.exchange,
-    fresh ? room.genesis : undefined,
   );
 }
 
@@ -594,7 +589,6 @@ async function driveRoom(
       if (initial) return;
       const reviewed = await confirmRoom(
         device,
-        await connect(did),
         room,
         subjects.map((s) => grants.get(s)!),
         false,
@@ -603,13 +597,7 @@ async function driveRoom(
     },
     async grant(s, event) {
       const proof = proofs.get(s)!;
-      await admin(
-        await connect(did),
-        spaceVerbs.grant,
-        proof.arguments,
-        event,
-        proof.evidence,
-      );
+      committed(await (await connect(did)).driver.invokeReviewed(proof, event));
     },
     async record(event) {
       const { driver } = await connect(did);
@@ -734,11 +722,9 @@ async function confirmChange(
       space,
       verbId: spaceVerbs[act],
       arguments: args,
-      requestId: connection.nextRequest(),
     }],
     "Confirm space action — " + act,
     details.join("\n"),
-    connection.exchange,
   );
 }
 
@@ -807,13 +793,7 @@ async function driveChange(
       } else committed(await target.send(spaceVerbs.leave, fields(), event));
     } else {
       const [proof] = proofs;
-      await admin(
-        connection,
-        proof.handler,
-        proof.arguments,
-        event,
-        proof.evidence,
-      );
+      committed(await connection.driver.invokeReviewed(proof, event));
     }
   });
   if (!before) await notify();
@@ -849,7 +829,6 @@ export async function proposeSpaceAct(
   if (proposal.act === "create") {
     const proofs = await confirmRoom(
       device,
-      await connect(principal),
       proposal,
       proposal.subjects,
       true,
@@ -886,7 +865,6 @@ export async function resumeSpaceAct(
     throw new Error("Invalid space action");
   }
   localSpace(proposal.origin.address);
-  const homeConnection = await connect(device.principal);
   if (proposal.act === "create") {
     localSpace(proposal.source);
     const { grants, inputs } = roomArguments(
@@ -904,7 +882,6 @@ export async function resumeSpaceAct(
       [],
       "Resume room creation",
       encode(proposal),
-      homeConnection.exchange,
     );
     await driveRoom(device, connect, home, run.runId, proposal);
   } else {
@@ -917,7 +894,6 @@ export async function resumeSpaceAct(
       [],
       "Resume space action",
       encode(proposal),
-      homeConnection.exchange,
     );
     await driveChange(device, connect, home, run.runId, proposal);
   }

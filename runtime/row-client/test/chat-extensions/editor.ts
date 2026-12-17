@@ -7,11 +7,8 @@ import type { Page, WebSocket } from "playwright-core";
 import { run } from "../../integration/browser.ts";
 import { commitGesture } from "../../scripts/browser-transfers.ts";
 import { parseDid } from "../../src/identity/mod.ts";
-import {
-  decodeClientMessage,
-  decodeTextEdit,
-  textHandler,
-} from "../../src/protocol/mod.ts";
+import { decodeSigned } from "../../src/trusted/interaction.ts";
+import { decodeTextEdit, textHandler } from "../../src/protocol/mod.ts";
 import { provision } from "./catalog.ts";
 import { instantiatePlan } from "./instantiate.ts";
 import type { Person } from "./server.ts";
@@ -89,9 +86,9 @@ async function editor(
         throw new Error("Expected binary editor traffic");
       }
       const bytes = new Uint8Array(payload);
-      if (bytes[5] !== 3) return;
-      const message = decodeClientMessage(bytes);
-      if (message.kind === "event" && message.handler === textHandler) {
+      if (bytes[5] !== 41) return;
+      const message = decodeSigned(bytes);
+      if (message.kind === "event" && message.target.handler === textHandler) {
         decodeTextEdit(message.arguments);
         edits.push(bytes.byteLength);
       }

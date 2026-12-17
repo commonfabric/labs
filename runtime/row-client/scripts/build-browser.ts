@@ -122,6 +122,7 @@ export async function build(
   seed?: string | object,
   cacheAssets = false,
   pattern?: string,
+  browserEntry?: string,
 ) {
   const output = resolve(directory);
   const assets = resolve(output, "public");
@@ -183,7 +184,7 @@ export async function build(
     "-p",
     "commonfabric-core-server",
   );
-  const { js: bundle, worker, map } = await buildShell();
+  const { js: bundle, worker, map } = await buildShell(browserEntry);
   const binary = await Deno.readFile(resolve(assets, wasm));
   // The static entry uses the page bundle as its worker. Bind both worker
   // inputs to this build before hashing the page, avoiding a self-reference.
@@ -195,6 +196,7 @@ export async function build(
     ]
   ) {
     const literal = JSON.stringify(alias);
+    if (browserEntry && alias === "/main.js") continue;
     if (!source.includes(literal)) throw new Error("Missing static asset URL");
     source = source.replaceAll(literal, JSON.stringify(path));
   }

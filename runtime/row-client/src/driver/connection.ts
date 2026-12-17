@@ -1,5 +1,6 @@
 /** Routes the ordered WebSocket stream to independently authenticated leases. */
 
+import { deviceInvitation, interactionSession } from "../host/transport.ts";
 import { decodePresence, type PresenceMessage } from "../protocol/presence.ts";
 import {
   type Delegation,
@@ -225,7 +226,15 @@ export class Connection {
 
   /** Returns the authenticated session binding for signed requests. */
   interaction(session: number) {
-    return this.#leases.get(session)?.proof?.interaction;
+    return this.#leases.get(session)?.proof?.interaction ??
+      (!this.#identity && session === 0
+        ? interactionSession(this.#socket)
+        : undefined);
+  }
+
+  /** Resolves the public coordinates known to a linked invitee. */
+  invitation(space: string, instance: string) {
+    if (!this.#identity) return deviceInvitation(this.#socket, space, instance);
   }
 
   /** Socket authority bound to every challenge signature. */

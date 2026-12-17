@@ -5,17 +5,17 @@ import {
   type PresenceMessage,
   type PresentMessage,
 } from "../protocol/presence.ts";
-import { discontinuity, sessionSocket } from "../host/transport.ts";
+import {
+  checkedSpaceKey,
+  discontinuity,
+  sessionSocket,
+} from "../host/transport.ts";
 import {
   saveOutcomeQuery,
   signInvocation,
   signSave,
 } from "../trusted/interaction.ts";
-import {
-  didFromDigest,
-  didFromPublicKey,
-  type SigningKey,
-} from "../identity/mod.ts";
+import { didFromDigest, type SigningKey } from "../identity/mod.ts";
 import {
   type Bytes,
   type Column,
@@ -71,7 +71,7 @@ type Request =
   | OutcomeQuery
   | Resolve
   | Describe
-  | SpaceRequest;
+  | Extract<SpaceRequest, { kind: "create" }>;
 
 /** Optional destination and evidence for an invocation. */
 type CallOptions = Pick<EventMessage, "branch" | "planHash" | "evidence"> & {
@@ -114,7 +114,6 @@ function encodeRequest(request: Request) {
       return encodeDescription(request);
     case "resolve":
       return encodeResolution(request);
-    case "review":
     case "create":
       return encodeSpaceMessage(request);
     default:
@@ -143,8 +142,11 @@ async function bootstrap(base: string, token: string, planHash?: string) {
     headers: { Authorization: "Bearer " + token },
   });
   if (!response.ok) throw new Error("Bootstrap failed with " + response.status);
-  const { spaceId, instances }: { spaceId: string; instances: Root[] } =
-    await response.json();
+  const { spaceId, spaceKey, instances }: {
+    spaceId: string;
+    spaceKey?: string;
+    instances: Root[];
+  } = await response.json();
   const root = planHash === undefined
     ? instances[0]
     : instances.find((item) => item.planHash === planHash);
@@ -154,7 +156,7 @@ async function bootstrap(base: string, token: string, planHash?: string) {
   ) {
     throw new Error("Missing or invalid bootstrap root");
   }
-  return { spaceId, root };
+  return { spaceId, spaceKey, root };
 }
 
 /** One space connection and its transcript in CLIENT-14 order. */
@@ -166,6 +168,8 @@ export class RowDriver {
   readonly #key: SigningKey;
   #reserved?: { instance: string; planHash: string };
   #spaceKey?: Bytes;
+  #lookup?: Promise<void>;
+  #reservedPlan?: string;
   #sequence = 0n;
   readonly #messages: Delivery[] = [];
   readonly #rooms = new Set<(message: PresenceMessage) => void>();
@@ -288,13 +292,23 @@ export class RowDriver {
   /** Resolves a canonical address on main or in a private branch. */
   async resolve(address: string, { branch }: { branch?: bigint } = {}) {
     const requestId = ++this.#request;
-    const result = await this.#exchange(
-      { kind: "resolve", requestId, address, branch },
-      (m) =>
-        m.kind === "resolved" && m.requestId === requestId
-          ? m.result
-          : undefined,
+    const reply = await this.#exchange(
+      {
+        kind: "resolve",
+        requestId,
+        address,
+        branch,
+        coordinates: !this.#spaceKey,
+      },
+      (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
     );
+    const { result } = reply;
+    if (
+      reply.spaceKey && result.kind === "found" && result.space === this.#space
+    ) {
+      this.bindSpaceKey(reply.spaceKey);
+      this.#reservedPlan = reply.reservedPlan;
+    }
     if (
       branch === undefined && result.kind === "found" &&
       result.target.kind === "instance" && result.space === this.#space &&
@@ -309,16 +323,18 @@ export class RowDriver {
   }
 
   /** Requests the structural interface at the selected branch. */
-  describe(
+  async describe(
     instance = this.root.instanceId,
     { branch }: { branch?: bigint } = {},
   ) {
     const requestId = ++this.#request;
-    return this.#exchange(
+    const description = await this.#exchange(
       { kind: "describe", requestId, instance, space: this.#space, branch },
       (m) =>
         m.kind === "described" && m.requestId === requestId ? m : undefined,
     );
+    if (description.spaceKey) this.bindSpaceKey(description.spaceKey);
+    return description;
   }
 
   /** Reads a projected baseline without retaining a subscription. */
@@ -526,7 +542,11 @@ export class RowDriver {
       space: this.#space,
       instance: options.instance ?? this.root.instanceId,
       planHash: options.planHash ??
-        (options.instance ? undefined : this.root.planHash),
+        (options.instance
+          ? (options.instance === this.#reserved?.instance
+            ? this.#reserved.planHash
+            : undefined)
+          : this.root.planHash),
       ...(options.branch !== undefined && { branch: options.branch }),
       ...(options.evidence && { evidence: options.evidence }),
       handler,
@@ -575,7 +595,7 @@ export class RowDriver {
     const { instance, planHash, handler } = target;
     const terms = args.slice();
     if (
-      !this.#spaceKey || !this.#connection.interaction(this.session) ||
+      !this.#connection.interaction(this.session) ||
       this.#key.did !== this.principal
     ) {
       throw new Error("Missing signed space session");
@@ -592,6 +612,31 @@ export class RowDriver {
           ? message.outcomes.find((item) =>
             item.clientEventId === event.clientEventId
           )
+          : undefined,
+      true,
+    );
+  }
+
+  /** Signs the terms confirmed by the trusted shell against this space. */
+  async invokeReviewed(action: {
+    space: string;
+    handler: 1 | 2 | 4 | 5 | 6;
+    arguments: Bytes;
+    createdAtMs: number;
+  }, clientEventId?: string) {
+    const { space, handler, createdAtMs } = action;
+    if (space !== this.#space) throw new Error("Wrong reviewed space");
+    const args = action.arguments.slice();
+    const instance = await this.spaceInstance();
+    const event = {
+      ...this.event(handler, args, clientEventId, { instance }),
+      createdAtMs,
+    };
+    return this.#exchange(
+      event,
+      (m) =>
+        m.kind === "frame"
+          ? m.outcomes.find((o) => o.clientEventId === event.clientEventId)
           : undefined,
       true,
     );
@@ -766,10 +811,42 @@ export class RowDriver {
 
   /** Installs the full SPACE-1 key after checking the directory address. */
   bindSpaceKey(key: Bytes) {
+    this.#spaceKey = checkedSpaceKey(this.#space, key);
+  }
+
+  /** A redeeming principal knows the reserved instance before membership. */
+  async #coordinates(instance?: string) {
+    const requestId = ++this.#request;
+    const invitation = instance &&
+      this.#connection.invitation(this.#space, instance);
+    if (invitation) {
+      const { spaceKey, reservedPlan } = await invitation;
+      this.bindSpaceKey(spaceKey);
+      this.#reservedPlan = reservedPlan;
+      return;
+    }
+    const address = instance
+      ? this.#reservedAddress().replace(/~space$/, "cfrow1:" + instance)
+      : this.#reservedAddress();
+    const reply = await this.#exchange(
+      { kind: "resolve", requestId, address, coordinates: true },
+      (m) => m.kind === "resolved" && m.requestId === requestId ? m : undefined,
+    );
+    if (!reply.spaceKey) {
+      throw new RowUnavailable("Space signing coordinates unavailable");
+    }
+    this.bindSpaceKey(reply.spaceKey);
+    this.#reservedPlan = reply.reservedPlan;
+    const { result } = reply;
     if (
-      didFromPublicKey(key) !== didFromDigest(Uint8Array.fromHex(this.#space))
-    ) throw new Error("Wrong space key");
-    this.#spaceKey = key.slice();
+      !instance && result.kind === "found" && result.space === this.#space &&
+      result.target.kind === "instance"
+    ) {
+      this.#reserved = {
+        instance: result.entity,
+        planHash: result.target.plan,
+      };
+    }
   }
 
   #send(request: Request, reviewedSpace = false) {
@@ -843,12 +920,30 @@ export class RowDriver {
     select: (message: Delivery) => T | undefined,
     reviewedSpace = false,
   ): Promise<T> {
+    if (request.kind === "event" || request.kind === "save" && !request.check) {
+      const redeem = request.kind === "event" &&
+        request.handler === spaceVerbs.redeem && !request.planHash;
+      if (!this.#spaceKey || redeem && !this.#reservedPlan) {
+        this.#lookup ??= this.#coordinates(
+          redeem && request.kind === "event" ? request.instance : undefined,
+        ).finally(() => this.#lookup = undefined);
+        await this.#lookup;
+      }
+      if (request.kind === "event" && !request.planHash) {
+        const planHash = redeem
+          ? this.#reservedPlan
+          : request.instance === this.#reserved?.instance
+          ? this.#reserved.planHash
+          : (await this.describe(request.instance, request)).planHash;
+        request = { ...request, planHash };
+      }
+    }
     let index = this.#messages.length;
     this.#send(request, reviewedSpace);
     while (true) {
       const message = await this.receive(index++);
       if (
-        (request.kind === "describe" || request.kind === "review") &&
+        (request.kind === "describe" || request.kind === "resolve") &&
         message.kind === "refusal" && message.requestId === request.requestId &&
         message.subId === 0
       ) {
@@ -918,7 +1013,7 @@ export class RowDriver {
     try {
       const connection = new Connection(socket, server);
       const welcome = await connection.open(key);
-      const { spaceId, root } = await bootstrap(
+      const { spaceId, spaceKey, root } = await bootstrap(
         base,
         welcome.token.toHex(),
         planHash,
@@ -926,7 +1021,11 @@ export class RowDriver {
       if (socket.readyState !== WebSocket.OPEN) {
         throw new Error("Row session closed during bootstrap");
       }
-      return new RowDriver(connection, spaceId, key, welcome, root);
+      const driver = new RowDriver(connection, spaceId, key, welcome, root);
+      if (spaceKey !== undefined) {
+        driver.bindSpaceKey(Uint8Array.fromHex(spaceKey));
+      }
+      return driver;
     } catch (error) {
       socket.close();
       throw error;

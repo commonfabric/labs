@@ -9,6 +9,7 @@ import {
   authenticateSocket,
   discontinuity,
   sessionSocket,
+  signSocketInvocation,
 } from "../src/host/transport.ts";
 import { didFromDigest, parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
@@ -34,8 +35,6 @@ import {
   inviteArguments,
   type Positions,
   type RowDelivery,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
 } from "../src/protocol/mod.ts";
 
@@ -478,7 +477,7 @@ async function recover(
       const index = observer.messages.length;
       await wire(d, async (socket) => {
         await subscribe(socket, d.space, observer.root, false);
-        socket.send(encodeMessage(event));
+        socket.send(await signSocketInvocation(socket, event));
         socket.close();
       });
       const positions = await change(observer, index, description, 30);
@@ -722,22 +721,23 @@ async function createSpace(d: Deployment, origin: string, rooted: boolean) {
         instance: string,
         handler: number,
         args: Bytes,
-        evidence?: Bytes,
+        reviewed = false,
       ) => {
         const clientEventId = crypto.getRandomValues(new Uint8Array(32))
           .toHex();
-        socket.send(encodeMessage({
-          kind: "event",
-          space,
-          instance,
-          handler,
-          clientEventId,
-          createdAtMs: Date.now(),
-          arguments: args,
-          evidence,
-          sessionValues: new Uint8Array(),
-          dependencies: [],
-        }));
+        socket.send(
+          await signSocketInvocation(socket, {
+            kind: "event",
+            space,
+            instance,
+            handler,
+            clientEventId,
+            createdAtMs: Date.now(),
+            arguments: args,
+            sessionValues: new Uint8Array(),
+            dependencies: [],
+          }, reviewed ? "terminal" : false),
+        );
         const frame = decodeServerMessage(await receive(socket));
         assert(frame.kind === "frame");
         assertEquals(frame.outcomes[0]?.clientEventId, clientEventId);
@@ -785,11 +785,6 @@ async function createSpace(d: Deployment, origin: string, rooted: boolean) {
         async (guest) => {
           assertEquals((await read(guest, instance, 1)).kind, "refusal");
           const verbId = spaceVerbs.invite;
-          owner.send(
-            encodeSpaceMessage({ kind: "review", requestId: 2, space, verbId }),
-          );
-          const nonce = decodeSpaceMessage(await receive(owner));
-          assert(nonce.kind === "nonce");
           const id = crypto.getRandomValues(new Uint8Array(16));
           const args = inviteArguments({
             id,
@@ -799,21 +794,7 @@ async function createSpace(d: Deployment, origin: string, rooted: boolean) {
             expiresAtMs: BigInt(Date.now() + 60_000),
             note: "Join",
           });
-          const signed = spaceReviewSigningBytes({
-            space,
-            verbId,
-            arguments: args,
-            nonce: nonce.nonce,
-            gestureTimeMs: BigInt(Date.now()),
-            surface: "terminal",
-          });
-          await invoke(
-            owner,
-            instance,
-            verbId,
-            args,
-            spaceReviewEvidence(signed, d.key.sign(signed)),
-          );
+          await invoke(owner, instance, verbId, args, true);
           await invoke(guest, instance, spaceVerbs.redeem, invitationKey(id));
           const me = await read(guest, instance, 1);
           assert(me.kind === "first" && me.rows.length > 0);

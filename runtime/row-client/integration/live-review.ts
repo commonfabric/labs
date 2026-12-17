@@ -31,6 +31,10 @@ const host = new RowClientHost({
   core: bindWasmCore(wasm.instance.exports),
   codec: browserCoreCodec,
   transport: {
+    get welcome() {
+      return transport.welcome;
+    },
+    deliverySequence: (seq) => transport.deliverySequence(seq),
     listen: (listener) => transport.listen(listener),
     close: () => transport.close(),
     send(bytes) {
@@ -41,7 +45,6 @@ const host = new RowClientHost({
       ) root.dataset.request = "review";
       if (message.kind === "event") {
         root.dataset.events = String(++events);
-        root.dataset.evidenceBytes = String(message.evidence?.length);
       }
       return transport.send(bytes);
     },

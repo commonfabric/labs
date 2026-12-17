@@ -110,12 +110,14 @@ const probe = {
       dependencies,
     }));
   },
-  release(withEvidence: boolean) {
+  release(refuse: boolean) {
     const event = held.shift();
     if (!event) throw new Error("Missing pending event");
     holding = held.length !== 0;
-    const message = withEvidence
-      ? { ...event, evidence: new TextEncoder().encode("page-script") }
+    // Keep the envelope valid so the server can settle the bad arguments
+    // and refuse the dependent event on the same session.
+    const message = refuse
+      ? { ...event, arguments: Uint8Array.of(255) }
       : event;
     const states: string[] = [];
     const counter = document.querySelector("strong")!;

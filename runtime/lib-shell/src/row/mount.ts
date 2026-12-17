@@ -36,6 +36,7 @@ import type {
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { registerComponents } from "../../../row-client/src/boot/components.ts";
 import { guestSession } from "../../../row-client/src/guest/compiled.ts";
+import { querySocketOutcome } from "../../../row-client/src/host/transport.ts";
 import type { UnconfirmedAction } from "../../../row-client/src/host/pending-events.ts";
 import type { HostTheme } from "../../../ui/src/v2/components/cf-theme/row.ts";
 import { connectDevice } from "./connection.ts";
@@ -113,7 +114,7 @@ async function engine(
         return;
       }
       if (control.kind === "welcome" && proof && !active) {
-        proof.accept(control);
+        proof.accept(control, socket);
         active = true;
       } else if (control.kind !== "renewed" || !active) {
         throw new Error("Unexpected engine control message");
@@ -719,6 +720,10 @@ export async function mountAddress(
         watch(active, active.socket);
         // A renewal during the handshake left this session on the old chain.
         if (renewal !== renewals) renew(active);
+      },
+      queryOutcome(event) {
+        if (!pattern) throw new Error("Missing active pattern");
+        return querySocketOutcome(pattern.socket, event);
       },
       send: (bytes) => pattern?.send(bytes) ?? false,
       discard() {

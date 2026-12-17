@@ -6,14 +6,21 @@ import { PendingEventsStore } from "../src/host/pending-events.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import { RowClientHost } from "../src/host/row-client-host.ts";
-import type { RowTransportListener } from "../src/host/transport.ts";
+import {
+  bindBootstrapKey,
+  bindSigningSocket,
+  type RowTransportListener,
+  WebSocketRowTransport,
+} from "../src/host/transport.ts";
 import {
   type Bytes,
   decodeClientMessage,
   decodeControl,
   decodeOutcomeQuery,
+  decodeResolution,
   decodeServerMessage,
   encodeControl,
+  encodeDescription,
   encodeMessage,
   encodeResolution,
   encodeSettled,
@@ -37,6 +44,7 @@ import {
   snapshotDigest,
   spaceDigest,
   stepHead,
+  templateEvidence,
   verify,
 } from "../src/trusted/interaction.ts";
 
@@ -377,6 +385,192 @@ describe("D52 session-bound interactions", () => {
     }
   });
 
+  function sharedSocket() {
+    const { key, binding } = fixture();
+    const sent: Bytes[] = [];
+    const target = new EventTarget();
+    let closed = false;
+    const socket = Object.assign(target, {
+      url: "ws://localhost",
+      readyState: WebSocket.OPEN,
+      send(bytes: Bytes) {
+        sent.push(bytes);
+      },
+      close() {
+        closed = true;
+        target.dispatchEvent(new Event("close"));
+      },
+    }) as WebSocket;
+    const spaceKey = new SigningKey(bytes(32, 10));
+    const space = parseDid(spaceKey.did)!.toHex();
+    bindSigningSocket(
+      socket,
+      {
+        kind: "welcome",
+        principal: key.did,
+        expires: 60000n,
+        renewalNonce: bytes(16),
+        retryWindowMs: 100n,
+        token: bytes(),
+        limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+        serverSignature: bytes(0),
+      },
+      binding,
+      key,
+    );
+    const transport = new WebSocketRowTransport(socket);
+    const deliver = (wire: Bytes) =>
+      target.dispatchEvent(
+        new MessageEvent("message", { data: wire.slice().buffer }),
+      );
+    const instance = bytes(32, 1).toHex();
+    const event = encodeMessage({
+      kind: "event",
+      space,
+      instance,
+      planHash: bytes().toHex(),
+      handler: 1,
+      arguments: bytes(0),
+      sessionValues: bytes(0),
+      dependencies: [],
+      createdAtMs: 1,
+      clientEventId: bytes().toHex(),
+    });
+    return {
+      socket,
+      sent,
+      transport,
+      deliver,
+      space,
+      instance,
+      event,
+      publicKey: spaceKey.publicKey,
+      closed: () => closed,
+    };
+  }
+
+  it("checks the bootstrap key before signing without a lookup", () => {
+    const { socket, transport, sent, event, space, publicKey } = sharedSocket();
+    expect(() =>
+      bindBootstrapKey(socket, {
+        spaceId: space,
+        spaceKey: bytes(1952).toHex(),
+      })
+    ).toThrow("Wrong space key");
+    bindBootstrapKey(socket, { spaceId: space, spaceKey: publicKey.toHex() });
+    transport.send(event);
+    expect(sent).toHaveLength(1);
+    expect(decodeSigned(sent[0])).toMatchObject({ spaceId: publicKey });
+    transport.close();
+  });
+
+  for (const mismatch of [false, true]) {
+    const result = mismatch
+      ? "rejects a mismatched key"
+      : "learns a shared space key";
+    it(result + " from the requested description", () => {
+      const {
+        sent,
+        transport,
+        deliver,
+        space,
+        instance,
+        event,
+        publicKey,
+        closed,
+      } = sharedSocket();
+      transport.send(
+        encodeDescription({ kind: "describe", requestId: 1, space, instance }),
+      );
+      deliver(
+        encodeDescription({
+          kind: "described",
+          seq: 1n,
+          requestId: 1,
+          lineage: bytes().toHex(),
+          planHash: bytes().toHex(),
+          exports: [],
+          spaceKey: mismatch ? bytes(1952) : publicKey,
+        }),
+      );
+      expect(closed()).toBe(mismatch);
+      if (!mismatch) {
+        expect(transport.deliverySequence(1n)).toBe(2n);
+        transport.send(event);
+        expect(decodeSigned(sent[1])).toMatchObject({ spaceId: publicKey });
+      }
+    });
+    it(result + " from a single lookup for concurrent writes", async () => {
+      const {
+        sent,
+        transport,
+        deliver,
+        space,
+        instance,
+        event,
+        publicKey,
+        closed,
+      } = sharedSocket();
+      transport.listen({
+        connected() {},
+        receive() {
+          throw new Error("Private lookup leaked");
+        },
+        fail(error) {
+          throw error;
+        },
+      });
+      transport.send(event);
+      transport.send(
+        encodeMessage({
+          kind: "save",
+          space,
+          requestId: 2,
+          clientEventId: bytes(32, 2).toHex(),
+          lockMode: "init",
+          bundle: { entry: "app.ts", modules: new Map([["app.ts", bytes(1)]]) },
+        }),
+      );
+      expect(sent).toHaveLength(1);
+      const request = decodeResolution(sent[0]);
+      if (request.kind !== "resolve") throw new Error("Expected lookup");
+      expect(request.coordinates).toBe(true);
+      deliver(encodeResolution({
+        kind: "resolved",
+        seq: 1n,
+        requestId: request.requestId,
+        spaceKey: mismatch ? bytes(1952) : publicKey,
+        result: {
+          kind: "found",
+          space,
+          entity: instance,
+          target: {
+            kind: "instance",
+            plan: bytes().toHex(),
+            lineage: bytes().toHex(),
+          },
+          canonical: request.address,
+        },
+      }));
+      expect(closed()).toBe(mismatch);
+      if (mismatch) {
+        expect(sent).toHaveLength(1);
+        return;
+      }
+      await Promise.resolve();
+      transport.send(event);
+      expect(sent.slice(1).map((b) => decodeSigned(b).kind)).toEqual([
+        "event",
+        "save",
+        "event",
+      ]);
+      for (const wire of sent.slice(1)) {
+        expect(decodeSigned(wire)).toMatchObject({ spaceId: publicKey });
+      }
+      expect(transport.deliverySequence(1n)).toBe(2n);
+    });
+  }
+
   it("keeps the caller's SPACE-25 recovery ID even when the reply is lost", async () => {
     const { key, binding } = fixture();
     const sent: Bytes[] = [];
@@ -628,6 +822,7 @@ describe("D52 session-bound interactions", () => {
     const row = bytes(32, 6);
     const target = {
       view: 1,
+      template: 0,
       planHash: bytes().toHex(),
       columns: new Map([["0", 2]]),
       disclosed: { "0": "Room" },
@@ -665,6 +860,70 @@ describe("D52 session-bound interactions", () => {
     const digest = snapshotDigest(pinned);
     return { labels, packet, target, pinned, digest };
   }
+
+  it("signs the labels of the mounted template when two windows share a view", () => {
+    const { labels, packet, target, digest } = confirmedProjection();
+    const second = packet(false, 2, 5);
+    const delta = new FrameWriter("payload");
+    delta.u32(1);
+    delta.u8(3);
+    delta.u32(1);
+    delta.u32(target.view);
+    delta.u32(1);
+    delta.bytes(second.subarray(16));
+    labels.apply(delta.finish(), true);
+    const expected = new ReviewLabels();
+    expected.apply(second, false);
+    const mounted = labels.bindings({ ...target, template: 1 })!;
+    expect(snapshotDigest(mounted)).toEqual(
+      snapshotDigest(expected.bindings(target)!),
+    );
+    expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+    expect(snapshotDigest(mounted)).not.toEqual(digest);
+    expect(labels.bindings({ ...target, template: 2 })).toBeUndefined();
+    const { key, publicKey, binding } = fixture();
+    const instance = bytes(32, 3).toHex();
+    const evidence = templateEvidence(
+      { seq: 2n, bindings: mounted },
+      { subId: 1, view: 1 },
+      { space: 2n },
+      bytes(1),
+      JSON.stringify({
+        template_hash: bytes().toHex(),
+        action_node: "0",
+        instance,
+        owning_row: instance,
+        gesture_time: 10,
+        user_inputs: {},
+      }),
+    );
+    const signed = decodeSigned(signInvocation(
+      {
+        kind: "event",
+        handler: 1,
+        instance,
+        planHash: target.planHash,
+        space: parseDid(key.did)!.toHex(),
+        clientEventId: bytes().toHex(),
+        createdAtMs: 10,
+        arguments: bytes(0),
+        sessionValues: bytes(0),
+        dependencies: [],
+        evidence,
+      },
+      publicKey,
+      binding,
+      key,
+      1n,
+      1,
+    ));
+    expect(signed).toMatchObject({
+      authority: {
+        kind: "review",
+        snapshotDigest: snapshotDigest(expected.bindings(target)!),
+      },
+    });
+  });
 
   it("keeps confirmed review labels on window replies with and without a cursor", () => {
     const { labels, packet, target, digest } = confirmedProjection();

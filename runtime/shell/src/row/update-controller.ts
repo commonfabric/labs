@@ -94,6 +94,7 @@ export async function startSession(runtime: Runtime) {
   const session = new RowSession(deployment, device.principal, tab, {
     connect: (principal) => peer.connect(principal),
     subscribeFresh: (space) => peer.subscribeFresh(space),
+    queryOutcome: peer.queryOutcome,
     send: (bytes) => peer.send(bytes),
     discard: (space, reason) => peer.discard(space, reason),
     buildScope: "startup",

@@ -14,6 +14,10 @@ import {
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 
 import { browserCoreCodec } from "../../core/abi/browser-codec.ts";
+import {
+  bindBootstrapKey,
+  querySocketOutcome,
+} from "../../row-client/src/host/transport.ts";
 import { receive } from "../../row-client/conformance/matrix.ts";
 import { parseDid, SigningKey } from "../../row-client/src/identity/mod.ts";
 import { bootRowShell, readLocation } from "../src/row/mod.ts";
@@ -73,7 +77,9 @@ async function runtime() {
         if (!response.ok) {
           throw new Error("Bootstrap failed " + response.status);
         }
-        const { spaceId: space, instances } = await response.json();
+        const metadata = await response.json();
+        bindBootstrapKey(socket, metadata);
+        const { spaceId: space, instances } = metadata;
         if (
           space !== id ||
           instances.length !== 1
@@ -132,6 +138,8 @@ async function runtime() {
         });
         host.subscribe(sub);
       },
+      queryOutcome: (event: Parameters<typeof querySocketOutcome>[1]) =>
+        querySocketOutcome(socket, event),
       send: (bytes: Uint8Array<ArrayBuffer>) => live.send(bytes),
       discard: unexpected,
       replace: unexpected,

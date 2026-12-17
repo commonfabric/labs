@@ -3,11 +3,8 @@
 import type { Browser, Page } from "playwright-core";
 
 import { bindFixture } from "../integration/browser.ts";
-import {
-  decodeClientMessage,
-  decodeServerMessage,
-  textHandler,
-} from "../src/protocol/mod.ts";
+import { decodeSigned } from "../src/trusted/interaction.ts";
+import { decodeServerMessage, textHandler } from "../src/protocol/mod.ts";
 import { transfers } from "./browser-transfers.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import { burst, tally } from "./bench-stress.ts";
@@ -331,10 +328,10 @@ async function viewer(
         return fail(new Error("Expected binary request"));
       }
       sent += payload.length;
-      if (!receipt || id) return;
-      const msg = decodeClientMessage(new Uint8Array(payload));
-      if (msg.kind === "event" && msg.handler === handler) {
-        id = msg.clientEventId;
+      if (!receipt || id || payload[5] !== 41) return;
+      const msg = decodeSigned(new Uint8Array(payload));
+      if (msg.kind === "event" && msg.target.handler === handler) {
+        id = msg.clientEventId.toHex();
       }
     });
     socket.on("framereceived", ({ payload }) => {

@@ -1,18 +1,19 @@
 /** Signed provisioning shared by disposable clients. */
 
 import { RowDriver } from "../src/driver/mod.ts";
-import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import {
+  authenticateSocket,
+  sessionSocket,
+  signSocketInvocation,
+} from "../src/host/transport.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   decodeServerMessage,
   decodeSpaceMessage,
-  encodeMessage,
   encodeSpaceMessage,
   genesisSigningBytes,
   type ResultValue,
   spaceArguments,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
 } from "../src/protocol/mod.ts";
 
@@ -36,7 +37,11 @@ export async function createSpace(
   const closed = Promise.withResolvers<void>();
   socket.onclose = () => closed.resolve();
   try {
-    await authenticateSocket(socket, { identity, key });
+    await authenticateSocket(socket, {
+      identity,
+      key,
+      spaceKeys: [signer.publicKey],
+    });
     socket.send(
       encodeSpaceMessage({
         kind: "create",
@@ -55,37 +60,25 @@ export async function createSpace(
     const instance = reply.result.spaceInstance;
     if (writer) {
       const verbId = spaceVerbs.grant;
-      socket.send(
-        encodeSpaceMessage({ kind: "review", requestId: 2, space, verbId }),
-      );
-      const review = decodeSpaceMessage(await receive(socket));
-      if (review.kind !== "nonce") throw new Error("Missing grant review");
       const args = spaceArguments(
         new Map<number, ResultValue>([[1, {
           kind: "bytes",
           value: parseDid(writer)!,
         }], [2, { kind: "enum", value: 2 }]]),
       );
-      const signed = spaceReviewSigningBytes({
-        space,
-        verbId,
-        arguments: args,
-        nonce: review.nonce,
-        gestureTimeMs: BigInt(Date.now()),
-        surface: "terminal",
-      });
-      socket.send(encodeMessage({
-        kind: "event",
-        space,
-        instance,
-        handler: verbId,
-        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-        createdAtMs: Date.now(),
-        arguments: args,
-        sessionValues: new Uint8Array(),
-        dependencies: [],
-        evidence: spaceReviewEvidence(signed, key.sign(signed)),
-      }));
+      socket.send(
+        await signSocketInvocation(socket, {
+          kind: "event",
+          space,
+          instance,
+          handler: verbId,
+          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+          createdAtMs: Date.now(),
+          arguments: args,
+          sessionValues: new Uint8Array(),
+          dependencies: [],
+        }, "terminal"),
+      );
       const reply = decodeServerMessage(await receive(socket));
       if (reply.kind !== "frame" || reply.outcomes[0]?.kind !== "committed") {
         throw new Error("Writer grant failed");

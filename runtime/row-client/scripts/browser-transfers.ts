@@ -4,6 +4,7 @@ import { expect } from "@std/expect";
 
 import type { Page, WebSocket } from "playwright-core";
 
+import { decodeSigned } from "../src/trusted/interaction.ts";
 import {
   decodeClientMessage,
   decodeServerMessage,
@@ -48,9 +49,13 @@ export async function commitGesture(
   let id: string | undefined;
   const sent = socket.waitForEvent("framesent", ({ payload }) => {
     if (typeof payload === "string") return false;
-    const message = decodeClientMessage(new Uint8Array(payload));
+    const message = payload[5] === 41
+      ? decodeSigned(new Uint8Array(payload))
+      : decodeClientMessage(new Uint8Array(payload));
     if (message.kind !== "event") return false;
-    id = message.clientEventId;
+    id = typeof message.clientEventId === "string"
+      ? message.clientEventId
+      : message.clientEventId.toHex();
     return true;
   });
   const committed = socket.waitForEvent("framereceived", ({ payload }) => {

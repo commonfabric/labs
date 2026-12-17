@@ -880,7 +880,6 @@ interface ReviewRow {
 }
 
 interface ReviewWindow {
-  view: number;
   label?: Bytes;
   rows: Map<string, ReviewRow>;
 }
@@ -896,7 +895,7 @@ export class ReviewLabels {
     for (const { view, template, edits } of projectionEdits(bytes, delta)) {
       const key = view + "/" + template;
       const window: ReviewWindow = this.#windows.get(key) ??
-        { view, rows: new Map() };
+        { rows: new Map() };
       this.#windows.set(key, window);
       for (const edit of edits) {
         if (edit.kind === "existence") window.label = edit.label.slice();
@@ -922,6 +921,7 @@ export class ReviewLabels {
   bindings(
     target: {
       view: number;
+      template: number;
       owningRow?: string;
       columns: ReadonlyMap<string, number>;
       disclosed: Record<string, string>;
@@ -929,34 +929,33 @@ export class ReviewLabels {
     },
   ): Binding[] | undefined {
     if (!target.columns.size) return [];
-    for (const window of this.#windows.values()) {
-      if (window.view !== target.view || !window.label) continue;
-      const id = target.owningRow ??
-        (window.rows.size === 1 ? window.rows.keys().next().value : undefined);
-      if (!id) continue;
-      const row = window.rows.get(id);
-      if (!row?.label) continue;
-      const result: Binding[] = [];
-      for (const [name, column] of target.columns) {
-        const labels = row.columns.get(column);
-        if (!labels) return;
-        const records = [window.label, row.label, ...labels];
-        result.push({
-          name: text.encode(name),
-          value: text.encode(target.disclosed[name]),
-          threshold: Uint8Array.fromHex(target.planHash),
-          label: payload((w) => {
-            for (const record of records) w.blob(record);
-          }),
-          provenance: payload((w) => {
-            w.u32(window.view);
-            w.bytes(Uint8Array.fromHex(id));
-            w.u32(column);
-          }),
-        });
-      }
-      return result;
+    const window = this.#windows.get(target.view + "/" + target.template);
+    if (!window?.label) return;
+    const id = target.owningRow ??
+      (window.rows.size === 1 ? window.rows.keys().next().value : undefined);
+    if (!id) return;
+    const row = window.rows.get(id);
+    if (!row?.label) return;
+    const result: Binding[] = [];
+    for (const [name, column] of target.columns) {
+      const labels = row.columns.get(column);
+      if (!labels) return;
+      const records = [window.label, row.label, ...labels];
+      result.push({
+        name: text.encode(name),
+        value: text.encode(target.disclosed[name]),
+        threshold: Uint8Array.fromHex(target.planHash),
+        label: payload((w) => {
+          for (const record of records) w.blob(record);
+        }),
+        provenance: payload((w) => {
+          w.u32(target.view);
+          w.bytes(Uint8Array.fromHex(id));
+          w.u32(column);
+        }),
+      });
     }
+    return result;
   }
 }
 
@@ -967,6 +966,7 @@ export function templateEvidence(
   positions: { space: bigint; user?: bigint },
   proof: Bytes,
   json: string,
+  decisionVerb?: number,
 ) {
   const e = JSON.parse(json);
   const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
@@ -979,7 +979,7 @@ export function templateEvidence(
   const evidence: Review = {
     kind: "review",
     templateHash: Uint8Array.fromHex(e.template_hash),
-    actionNode: Number(e.action_node),
+    actionNode: decisionVerb ?? Number(e.action_node),
     path: payload((w) => {
       w.u32(sub.subId);
       w.u32(sub.view);
@@ -1012,7 +1012,7 @@ export function signInvocation(
   key: SigningKey,
   eventSeq: bigint,
   requestId: number,
-  reviewedSpace = false,
+  reviewedSpace: boolean | "terminal" = false,
 ) {
   if (
     !request.planHash || (reviewedSpace && !!request.evidence) ||
@@ -1020,7 +1020,7 @@ export function signInvocation(
       didFromDigest(Uint8Array.fromHex(request.space))
   ) throw new Error("Invalid signed event target");
   let authority: Event["authority"] = reviewedSpace
-    ? { kind: "space", surface: 1 }
+    ? { kind: "space", surface: reviewedSpace === "terminal" ? 2 : 1 }
     : { kind: "ordinary" };
   let createdAtMs = BigInt(request.createdAtMs);
   if (request.evidence) {

@@ -6,17 +6,18 @@ import {
   type Bytes,
   type Challenge,
   type CoreSupport,
-  type Genesis,
+  encodeControl,
   genesisSigningBytes,
   type Open,
   type ReviewedVerb,
-  type SpaceReply,
-  type SpaceRequest,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   type Welcome,
 } from "@commonfabric/row-client/protocol";
 
+import { bindSigningSocket } from "../../../row-client/src/host/transport.ts";
+import {
+  checkedWelcome,
+  sessionAnchor,
+} from "../../../row-client/src/trusted/interaction.ts";
 import { RowDriver } from "../../../row-client/src/driver/mod.ts";
 import {
   decodeDelegation,
@@ -321,7 +322,7 @@ export class DeviceIdentity {
       ...(core
         ? { clientKind: "engine" as const, core }
         : { clientKind: "row" as const }),
-      understands,
+      understands: [...new Set([...understands, "d52"])],
       requires: ["base"],
       clientNonce: clientNonce.slice(),
       signingKey: this.#key.did,
@@ -333,7 +334,7 @@ export class DeviceIdentity {
     let used = false;
     return {
       message,
-      accept: (welcome: Welcome) => {
+      accept: (welcome: Welcome, socket?: WebSocket) => {
         if (
           used || welcome.principal !== this.#principal ||
           !verifyPrincipalSignature(
@@ -343,6 +344,22 @@ export class DeviceIdentity {
           )
         ) {
           throw new Error("Invalid device session");
+        }
+        if (socket && welcome.interaction) {
+          const anchor = sessionAnchor(
+            identity,
+            challenge.nonce,
+            clientNonce,
+            this.#key.publicKey,
+          );
+          bindSigningSocket(
+            socket,
+            welcome,
+            checkedWelcome(encodeControl(welcome), 0, anchor),
+            this.#key,
+            [],
+            identity,
+          );
         }
         used = true;
         this.#now = () =>
@@ -428,7 +445,7 @@ export class DeviceIdentity {
     return statement;
   }
 
-  /** Obtains a template challenge through the authenticated session. */
+  /** Confirms the displayed template with the session's signing key. */
   async reviewPattern(fetchReview: () => Promise<Review>) {
     return await confirmAction(
       await fetchReview(),
@@ -437,95 +454,46 @@ export class DeviceIdentity {
     );
   }
 
-  /** Binds the trusted disclosure to the frozen argument bytes and server nonce. */
+  /** Confirms the frozen arguments that the directory driver will sign. */
   async reviewSpace(
-    action: {
-      space: string;
-      verbId: ReviewedVerb;
-      arguments: Bytes;
-      requestId: number;
-    },
+    action: { space: string; verbId: ReviewedVerb; arguments: Bytes },
     describe: (verb: ReviewedVerb, args: Bytes) => string,
-    exchange: (
-      request: Extract<SpaceRequest, { kind: "review" }>,
-    ) => Promise<SpaceReply>,
   ) {
     const [proof] = await this.reviewBatch(
       [action],
       "Confirm space action — " + actions[action.verbId],
       action.space + "\n" + describe(action.verbId, action.arguments.slice()),
-      exchange,
     );
     return proof;
   }
 
-  /** A single trusted gesture can cover several separately challenged grants. */
+  /** A single trusted gesture can authorize several separate grants. */
   async reviewBatch(
     actions: readonly {
       space: string;
       verbId: ReviewedVerb;
-      requestId: number;
       arguments: Bytes;
     }[],
     title: string,
     details: string,
-    exchange: (
-      request: Extract<SpaceRequest, { kind: "review" }>,
-    ) => Promise<SpaceReply>,
-    genesis?: Genesis,
   ) {
     if (!details.trim()) throw new Error("Missing review details");
-    const frozen = actions.map((action) => ({
-      ...action,
-      arguments: action.arguments.slice(),
+    const frozen = actions.map(({ space, verbId, arguments: args }) => ({
+      space,
+      handler: verbId,
+      bytes: args.slice(),
     }));
-    const challenges = [];
-    const nonces = new Set<string>();
-    for (const action of frozen) {
-      const { space, verbId, requestId } = action;
-      const reply = await exchange({
-        kind: "review",
+    const gesture = await confirmInShell(title, details, () => this.#now());
+    return frozen.map(({ space, handler, bytes }) =>
+      Object.freeze({
         space,
-        verbId,
-        requestId,
-        ...(genesis && { genesis }),
-      });
-      if (
-        reply.kind !== "nonce" || reply.requestId !== requestId ||
-        reply.expiresAtMs <= this.#now() || nonces.has(reply.nonce)
-      ) {
-        throw new Error("Invalid review challenge");
-      }
-      nonces.add(reply.nonce);
-      challenges.push({
-        action,
-        nonce: reply.nonce,
-        expiresAtMs: reply.expiresAtMs,
-      });
-    }
-    const gestureTimeMs = await confirmInShell(
-      title,
-      details,
-      () => this.#now(),
+        handler,
+        get arguments() {
+          return bytes.slice();
+        },
+        createdAtMs: Number(gesture),
+      })
     );
-    return challenges.map(({ action, nonce, expiresAtMs }) => {
-      if (gestureTimeMs >= expiresAtMs) throw new Error("Review expired");
-      const { space, verbId, arguments: args } = action;
-      const signed = spaceReviewSigningBytes({
-        space,
-        verbId,
-        arguments: args,
-        nonce,
-        gestureTimeMs,
-        surface: "shell",
-      });
-      return {
-        space,
-        handler: verbId,
-        arguments: args,
-        evidence: spaceReviewEvidence(signed, this.#key.sign(signed)),
-      };
-    });
   }
 
   /** Releases the transient signer before any public statement is recorded. */

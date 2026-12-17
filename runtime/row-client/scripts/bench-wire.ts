@@ -2,7 +2,11 @@
 
 import { receive } from "../integration/directory.ts";
 import { browserSupport } from "../src/boot/manifest.ts";
-import { authenticateSocket, sessionSocket } from "../src/host/transport.ts";
+import {
+  authenticateSocket,
+  sessionSocket,
+  signSocketInvocation,
+} from "../src/host/transport.ts";
 import {
   type Bytes,
   decodeServerMessage,
@@ -70,7 +74,9 @@ export async function wire(
       request: SubscribeMessage | EventMessage,
       connection = socket,
     ) => {
-      const bytes = encodeMessage(request);
+      const bytes = request.kind === "event"
+        ? await signSocketInvocation(connection, request)
+        : encodeMessage(request);
       const response = wireReply(() => receive(connection));
       const start = performance.now();
       connection.send(bytes);
@@ -163,7 +169,7 @@ export async function wire(
         break;
       case "chat": {
         if (first?.kind !== "first") throw new Error("Expected room baseline");
-        const send = await reviewSend(demo, socket, 0, first.positions, 3);
+        const send = reviewSend(demo, 0, first);
         await exchange("commit", send(title));
         break;
       }

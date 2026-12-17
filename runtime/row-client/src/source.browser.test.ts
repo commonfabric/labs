@@ -8,7 +8,7 @@ import {
 } from "../conformance/mod.ts";
 import { chrome, run, unitOnly } from "../integration/browser.ts";
 import type * as protocol from "./protocol/mod.ts";
-import { encodeMessage } from "./protocol/mod.ts";
+import { signSocketInvocation } from "./host/transport.ts";
 
 describe("directory source", { ignore: unitOnly }, () => {
   it("returns the installed plan digest in the committed save outcome", async () => {
@@ -29,17 +29,21 @@ describe("directory source", { ignore: unitOnly }, () => {
             const source =
               `import {pattern,type PatternState} from "@commonfabric/pattern-language";
 export const App = pattern((s:PatternState<{title:string}>)=>({title:s.title}));`;
-            owner.send(encodeMessage({
-              kind: "save",
-              space,
-              requestId: 5,
-              lockMode: "init",
-              condition: { kind: "first" },
-              bundle: {
-                entry,
-                modules: new Map([[entry, new TextEncoder().encode(source)]]),
-              },
-            }));
+            owner.send(
+              await signSocketInvocation(owner, {
+                clientEventId: crypto.getRandomValues(new Uint8Array(32))
+                  .toHex(),
+                kind: "save",
+                space,
+                requestId: 5,
+                lockMode: "init",
+                condition: { kind: "first" },
+                bundle: {
+                  entry,
+                  modules: new Map([[entry, new TextEncoder().encode(source)]]),
+                },
+              }),
+            );
             const hex = (await receive(owner)).toHex();
             await chrome(async (page) => {
               const saved = await page.evaluate(async ({ bundle, hex }) => {

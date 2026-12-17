@@ -537,7 +537,9 @@ describe("runTransition()", () => {
       const grants = [...report.spaces, report.directory!].flatMap((s) =>
         s.grants
       );
-      expect(new Set(grants.map((g) => g.nonce)).size).toBe(grants.length);
+      expect(new Set(grants.map((g) => g.clientEventId)).size).toBe(
+        grants.length,
+      );
       expect(grants.every((g) => g.surface === "terminal")).toBe(true);
       expect(report.principalMap[binding.legacy]).toBe(owner.did);
       expect(report.principalMap[absent]).toBeUndefined();

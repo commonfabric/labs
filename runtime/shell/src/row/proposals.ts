@@ -1,11 +1,13 @@
 /** Home's reviewed decisions use the exact bundled proposal schema. */
 
-import {
-  type DeviceConnection,
-  type DeviceIdentity,
-  spaceDigest,
+import type {
+  DeviceConnection,
+  DeviceIdentity,
 } from "@commonfabric/lib-shell/row";
-import { encodeSignedGestureEvidence } from "@commonfabric/row-client";
+import {
+  encodeSignedGestureEvidence,
+  interaction,
+} from "@commonfabric/row-client";
 import {
   decodeRows,
   type ResultValue,
@@ -104,45 +106,44 @@ export async function proposalsPanel(
             const settlement = crypto.getRandomValues(new Uint8Array(32))
               .toHex();
             const { proposalId } = proposal;
-            const proof = await device.reviewPattern(async () => {
-              const reply = await connection.exchange({
-                kind: "review",
-                requestId: connection.nextRequest(),
-                space: spaceDigest(device.principal),
-                verbId: verb.id,
-                instance,
-              });
-              if (reply.kind !== "nonce") throw new Error("Review refused");
-              const sub = subscription + 1;
-              const fresh = await driver.subscribe(sub, undefined, {
-                ...options,
-                once: true,
-              });
-              if (
-                fresh.kind !== "first" ||
-                !Number.isSafeInteger(Number(fresh.positions.space))
-              ) throw new Error("Review unavailable");
-              const current = decodeRows(fresh, sub, api);
-              const edit = current.edits.find((e) => e.kind === "update");
-              if (
-                current.instance !== instance || current.view !== view.id ||
-                !pending(edit?.fields.get(column)?.value).some((row) =>
-                  JSON.stringify(row) === JSON.stringify(proposal)
-                )
-              ) throw new Error("Proposal changed");
-              return {
+            const sub = subscription + 1;
+            const fresh = await driver.subscribe(sub, undefined, {
+              ...options,
+              once: true,
+            });
+            if (
+              fresh.kind !== "first" ||
+              !Number.isSafeInteger(Number(fresh.positions.space))
+            ) throw new Error("Review unavailable");
+            const current = decodeRows(fresh, sub, api);
+            const edit = current.edits.find((e) => e.kind === "update");
+            if (
+              current.instance !== instance || current.view !== view.id ||
+              !pending(edit?.fields.get(column)?.value).some((row) =>
+                JSON.stringify(row) === JSON.stringify(proposal)
+              )
+            ) throw new Error("Proposal changed");
+            const proof = await device.reviewPattern(() =>
+              Promise.resolve({
                 plan_hash: planHash,
                 template_hash: planHash,
                 action_node: name + " proposal",
                 instance,
                 owning_row: instance,
-                positions: { space: Number(fresh.positions.space) },
+                positions: {
+                  space: Number(fresh.positions.space),
+                  ...(fresh.positions.user !== undefined &&
+                    { user: Number(fresh.positions.user) }),
+                },
                 disclosed_bindings: {},
                 inputs: ["proposalId", "settlement"],
-                nonce: reply.nonce,
-                decision: { values: { proposalId, settlement }, proposal },
-              };
-            });
+                nonce: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+                decision: {
+                  values: { proposalId, settlement },
+                  proposal,
+                },
+              })
+            );
             const args = spaceArguments(
               new Map<number, ResultValue>([
                 [0, { kind: "text", value: proposalId }],
@@ -153,7 +154,16 @@ export async function proposalsPanel(
               await driver.invoke(driver.event(verb.id, args, settlement, {
                 instance,
                 planHash,
-                evidence: encodeSignedGestureEvidence(proof),
+                evidence: interaction.templateEvidence(
+                  { seq: fresh.seq, bindings: [] },
+                  { subId: sub, view: view.id },
+                  fresh.positions,
+                  encodeSignedGestureEvidence(proof),
+                  proof.payload,
+                  // Home names the decision in the gesture and identifies it
+                  // by the bundled verb in the numeric action slot.
+                  verb.id,
+                ),
               })),
             );
           });

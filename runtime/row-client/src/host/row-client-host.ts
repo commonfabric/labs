@@ -1,5 +1,12 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
+import { equal } from "@std/assert/equal";
+
+import {
+  decodeExecutablePlan,
+  type Window as ListWindow,
+} from "@commonfabric/pattern-compiler/plan";
+
 import {
   ReviewLabels,
   saveOutcomeQuery,
@@ -207,6 +214,8 @@ function copyWindow(window: ViewWindow): ViewWindow {
 export class RowClientHost {
   readonly #options: RowClientHostOptions;
   readonly #renderer: Renderer;
+  readonly #renderSequences = new WeakMap<Bytes, bigint>();
+  readonly #reviewPlans = new Map<string, Bytes | Map<number, number[]>>();
   readonly #guestCalls = new Map<
     string,
     (reply: Awaited<ReturnType<SubmitGuest>>) => void
@@ -449,6 +458,34 @@ export class RowClientHost {
     });
   }
 
+  /** Mirrors views::window_id. Slot zero belongs to the subscription.
+   * The core visits lists right to left and shares equal window definitions. */
+  #windowIndex(hash: string, parent: number, list: number) {
+    const plan = this.#reviewPlans.get(hash);
+    if (!plan || list < 0) return;
+    if (plan instanceof Map) return plan.get(parent)?.[list];
+    const { templates } = decodeExecutablePlan(plan);
+    const slots = new Map<number, number[]>();
+    const windows: ListWindow[] = [];
+    for (const [id, definition] of [...templates].sort(([a], [b]) => a - b)) {
+      const nodes = [definition.root];
+      const indices: number[] = [];
+      while (nodes.length) {
+        const node = nodes.pop()!;
+        if ("children" in node) {
+          for (const child of node.children) nodes.push(child);
+        } else if (node.variant === "List") {
+          windows.push(node.window);
+          indices.push(windows.findIndex((w) => equal(w, node.window)) + 1);
+        }
+      }
+      // The renderer numbers lists in document order.
+      if (indices.length) slots.set(id, indices.reverse());
+    }
+    this.#reviewPlans.set(hash, slots);
+    return slots.get(parent)?.[list];
+  }
+
   /** Pin the displayed row and positions at focus. Confirmation signs only this challenge. */
   #review(target: Parameters<NonNullable<RendererOptions["onReview"]>>[0]) {
     const confirm = this.#options.confirmReview;
@@ -462,7 +499,15 @@ export class RowClientHost {
     const owningRow = target.owningRow ?? instance;
     const requestId = ++this.#nextRequest;
     const transport = this.#options.transport;
-    const bindings = sub.render?.labels.bindings(target);
+    const template = target.list
+      ? this.#windowIndex(
+        target.list.parent.planHash,
+        target.list.parent.templateId,
+        target.list.index,
+      )
+      : 0;
+    if (template === undefined) return;
+    const bindings = sub.render?.labels.bindings({ ...target, template });
     const render = sub.render && bindings
       ? { seq: sub.render.seq, bindings }
       : undefined;
@@ -1032,6 +1077,20 @@ export class RowClientHost {
       );
       return;
     }
+    // A signing lookup can advance the socket while the core is painting.
+    // Pin the wire sequence before queueing or partitioning this projection.
+    const transport = this.#options.transport;
+    if (transport.welcome?.interaction && transport.deliverySequence) {
+      const seq = transport.deliverySequence(message.seq);
+      if (message.kind === "first") {
+        this.#renderSequences.set(message.rows, seq);
+      }
+      if (message.kind === "frame") {
+        for (const change of message.deltas) {
+          this.#renderSequences.set(change.delta, seq);
+        }
+      }
+    }
     this.#receiveView(message, bytes, deliveryBytes);
   }
 
@@ -1381,6 +1440,16 @@ export class RowClientHost {
 
   #applyDelivery(message: ViewMessage, epoch: number): void {
     const transport = this.#options.transport;
+    if (
+      this.#options.confirmReview && transport.welcome?.interaction &&
+      (message.kind === "first" || message.kind === "frame") &&
+      message.plans.length
+    ) {
+      const plans = new FrameReader(message.plans, "payload");
+      plans.list(() =>
+        this.#reviewPlans.set(plans.bytes(32).toHex(), plans.blob().slice())
+      );
+    }
     const render = (projection: Bytes, previous?: ReviewLabels) => {
       if (
         !transport.welcome?.interaction ||
@@ -1395,7 +1464,7 @@ export class RowClientHost {
         throw error;
       }
       return {
-        seq: transport.deliverySequence?.(message.seq) ?? message.seq,
+        seq: this.#renderSequences.get(projection) ?? message.seq,
         labels,
       };
     };

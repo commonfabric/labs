@@ -62,6 +62,9 @@ export interface RecoveryPeer {
   /** Discards derived state and outstanding deliveries for the old history. */
   discard(space: string, reason: "generation" | "regression"): void;
 
+  /** Checks journaled invocations before releasing retries. */
+  queryOutcome?: Parameters<PendingEventsStore["recover"]>[1];
+
   /** Sends one canonical wire image over the authenticated connection. */
   send(bytes: Bytes): boolean;
 
@@ -129,6 +132,11 @@ export class RowSession {
       }
       await this.#peer.connect(this.#principal);
       await this.#peer.subscribeFresh();
+      if (this.#peer.queryOutcome && this.#readable) {
+        for (const { clientEventId } of this.#store.actions) {
+          await this.#store.recover(clientEventId, this.#peer.queryOutcome);
+        }
+      }
     } finally {
       this.#connecting = false;
     }
@@ -149,7 +157,7 @@ export class RowSession {
   /** Registers a replayable core event before its first transmission. */
   submit(event: EventMessage, label: string) {
     if (this.#paused) throw new Error("Session paused");
-    this.#store.track(event, label);
+    this.#store.track(event, label, this.#generations.get(event.space));
     this.#live.add(0, event);
     this.flush();
   }

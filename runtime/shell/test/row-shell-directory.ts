@@ -7,19 +7,13 @@ import { sha256 } from "@commonfabric/content-hash";
 import { parseAddressStrict } from "@commonfabric/row-client/address";
 import {
   type Bytes,
-  decodeSpaceMessage,
-  encodeMessage,
-  encodeSpaceMessage,
   inviteArguments,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
 } from "@commonfabric/row-client/protocol";
 
 import {
   addArguments,
   committed,
-  receive,
 } from "../../row-client/conformance/matrix.ts";
 import { run, withServer } from "../../row-client/integration/browser.ts";
 import {
@@ -34,7 +28,10 @@ import {
   assetPath,
   buildManifest,
 } from "../../row-client/src/boot/manifest.ts";
-import { authenticateSocket } from "../../row-client/src/host/transport.ts";
+import {
+  authenticateSocket,
+  signSocketInvocation,
+} from "../../row-client/src/host/transport.ts";
 import {
   didFromDigest,
   parseDid,
@@ -218,11 +215,6 @@ export async function invite(deployment: Installed, key: SigningKey) {
   await authenticateSocket(socket, { key, identity: deployment.identity });
   const { space, instance } = deployment;
   const verbId = spaceVerbs.invite;
-  socket.send(
-    encodeSpaceMessage({ kind: "review", space, verbId, requestId: 2 }),
-  );
-  const review = decodeSpaceMessage(await receive(socket));
-  if (review.kind !== "nonce") throw new Error("Missing review nonce");
   const id = crypto.getRandomValues(new Uint8Array(16));
   const secret = crypto.getRandomValues(new Uint8Array(32));
   const args = inviteArguments({
@@ -235,27 +227,20 @@ export async function invite(deployment: Installed, key: SigningKey) {
     inviterName: "Renée",
     expiresAtMs: BigInt(Date.now() + 60000),
   });
-  const signed = spaceReviewSigningBytes({
-    space,
-    verbId,
-    arguments: args,
-    nonce: review.nonce,
-    gestureTimeMs: BigInt(Date.now()),
-    surface: "shell",
-  });
   const clientEventId = crypto.getRandomValues(new Uint8Array(32)).toHex();
-  socket.send(encodeMessage({
-    kind: "event",
-    space,
-    instance,
-    handler: verbId,
-    clientEventId,
-    createdAtMs: Date.now(),
-    arguments: args,
-    evidence: spaceReviewEvidence(signed, key.sign(signed)),
-    sessionValues: new Uint8Array(),
-    dependencies: [],
-  }));
+  socket.send(
+    await signSocketInvocation(socket, {
+      kind: "event",
+      space,
+      instance,
+      handler: verbId,
+      clientEventId,
+      createdAtMs: Date.now(),
+      arguments: args,
+      sessionValues: new Uint8Array(),
+      dependencies: [],
+    }, true),
+  );
   expect((await receipt(socket)).outcomes[0]).toMatchObject({
     kind: "committed",
     clientEventId,
@@ -316,7 +301,7 @@ export async function seedCounter(
     sessionValues: new Uint8Array(),
     arguments: addArguments(7),
   };
-  socket.send(encodeMessage(event));
+  socket.send(await signSocketInvocation(socket, event));
   committed(event, (await receipt(socket)).outcomes[0]);
   return root;
 }

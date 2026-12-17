@@ -2,6 +2,7 @@
 
 import { browserCoreCodec } from "../../../core/abi/browser-codec.ts";
 import { RowClientHost, type RowTransportListener } from "../host/mod.ts";
+import { querySocketOutcome } from "../host/transport.ts";
 import { PendingEventsStore } from "../host/pending-events.ts";
 import { decodeControl } from "../protocol/mod.ts";
 import type { RenderEvent } from "../render/mod.ts";
@@ -232,10 +233,17 @@ export const host = new BrowserHost({
       "cf-row-v1",
     );
     live.binaryType = "arraybuffer";
-    live.onopen = () => {
+    live.onopen = async () => {
       if (config.history) toolbar = mountHistory(root, live, settled, show);
-      if (readable) replay();
-      else {
+      if (readable) {
+        for (const { clientEventId } of events.actions) {
+          await events.recover(
+            clientEventId,
+            (event) => querySocketOutcome(live, event),
+          );
+        }
+        replay();
+      } else {
         const warning = document.createElement("p");
         warning.setAttribute("role", "alert");
         warning.textContent =

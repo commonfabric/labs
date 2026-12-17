@@ -379,11 +379,9 @@ async function browserRuntime(
           );
         }
       },
+      queryOutcome: (event) => primary.driver.queryOutcome(event),
       send(bytes) {
-        if (pattern) return pattern.send(bytes);
-        if (primary.socket.readyState !== WebSocket.OPEN) return false;
-        primary.socket.send(bytes);
-        return true;
+        return pattern?.send(bytes) ?? false;
       },
       discard() {
         release();
