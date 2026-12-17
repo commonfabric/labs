@@ -119,6 +119,18 @@ impl<K, V> PlanMap<K, V> {
 /// Exclusive access to one key in a plan table.
 pub struct PlanEntry<'a, K, V>(&'a mut PlanMap<K, V>, K);
 
+impl<'a, K: Ord, V> PlanEntry<'a, K, V> {
+    /// Returns the value, inserting `value` on the first lookup.
+    pub fn or_insert(self, value: V) -> &'a mut V {
+        let Self(map, key) = self;
+        let index = map.position(&key).unwrap_or_else(|index| {
+            map.0.insert(index, (key, value));
+            index
+        });
+        &mut map.0[index].1
+    }
+}
+
 impl<'a, K: Ord, V: Default> PlanEntry<'a, K, V> {
     /// Returns the value, creating a default on the first lookup.
     pub fn or_default(self) -> &'a mut V {
