@@ -643,6 +643,45 @@ fn presence_requirements(
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+impl Release<'_> {
+    /// Resolves a room grant against the materialized subscription image.
+    pub fn presence_grant(
+        &self,
+        cap: commonfabric_core_store::schema::Role,
+        world: &World,
+        display: &Clearance,
+        field: &FieldUse,
+        labels: &mut LabelDictionary,
+    ) -> Result<presence::Grant, Refusal> {
+        let plan = self.plan;
+        let role = self.policy.viewer_role.ok_or(Refusal::Refused)?.min(cap);
+        let def = &plan.relations[&field.relation].fields[&field.field];
+        let label = presence::declared(world, field)?;
+        let declared = views::portable(labels, label)?;
+        let mut readable = labels
+            .can_access_id(display, label)
+            .map_err(|_| Refusal::Refused)?;
+        if def.storage == StorageClass::CollaborativeText {
+            readable &= self.policy.inputs.iter().any(|(input, binding)| {
+                binding == field && world.may_receive_presence(labels, display, *input)
+            });
+        }
+        let relation = &plan.relations[&field.relation].policies;
+        let required = presence_requirements(&plan.policies, self.policy, relation, def)?;
+        let mut grant =
+            presence::Grant::resolve(role, &self.session.principal, readable, declared, &required);
+        for id in [relation.write_ceiling, def.write_ceiling]
+            .into_iter()
+            .flatten()
+        {
+            let ceiling = world.policies.get(&id).ok_or(Refusal::Refused)?;
+            grant.ceilings.push(views::portable(labels, ceiling)?);
+        }
+        Ok(grant)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Recipient {
     /// Resolves the current subscription against exactly the labels admitted
     /// with its image. No room identifier comes from the publisher.
@@ -660,7 +699,6 @@ impl Recipient {
         if fields.is_empty() {
             return Ok(vec![]);
         }
-        let role = sub.policy.viewer_role.ok_or(Refusal::Refused)?.min(cap);
         let mut labels = LabelDictionary::default();
         let mut classes = PlanTable::new();
         for (&key, label) in &self.labels {
@@ -677,35 +715,14 @@ impl Recipient {
             &classes,
         )?;
         let (_, display) = sub.policy.session(&self.session, 0, &labels)?;
+        let release = Release {
+            plan,
+            session: &self.session,
+            policy: &sub.policy,
+        };
         let mut grants = Vec::new();
         for field in fields {
-            let def = &plan.relations[&field.relation].fields[&field.field];
-            let label = presence::declared(&world, &field)?;
-            let declared = views::portable(&labels, label)?;
-            let mut readable = labels
-                .can_access_id(&display, label)
-                .map_err(|_| Refusal::Refused)?;
-            if def.storage == StorageClass::CollaborativeText {
-                readable &= sub.policy.inputs.iter().any(|(input, binding)| {
-                    binding == &field && world.may_receive_presence(&mut labels, &display, *input)
-                });
-            }
-            let relation = &plan.relations[&field.relation].policies;
-            let required = presence_requirements(&plan.policies, &sub.policy, relation, def)?;
-            let mut grant = presence::Grant::resolve(
-                role,
-                &self.session.principal,
-                readable,
-                declared,
-                &required,
-            );
-            for id in [relation.write_ceiling, def.write_ceiling]
-                .into_iter()
-                .flatten()
-            {
-                let ceiling = world.policies.get(&id).ok_or(Refusal::Refused)?;
-                grant.ceilings.push(views::portable(&labels, ceiling)?);
-            }
+            let grant = release.presence_grant(cap, &world, &display, &field, &mut labels)?;
             grants.push((field, grant));
         }
         Ok(grants)

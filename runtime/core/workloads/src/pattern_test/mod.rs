@@ -27,6 +27,7 @@ mod controls;
 mod effects;
 mod execution;
 mod gesture;
+mod presence;
 mod setup;
 mod value;
 
@@ -234,6 +235,7 @@ struct Instance<'a> {
     creator: Text,
 
     sessions: Map<usize, Map<RowKey, SessionRow>>,
+    rooms: Map<FieldUse, presence::Room>,
 }
 struct Runner<'a> {
     space_id: [u8; 32],
@@ -241,6 +243,7 @@ struct Runner<'a> {
     members: Vec<commonfabric_core_exec::runtime::SpaceMember>,
     // Steps and ephemeral rows use session indices. Durable rows use the principal.
     session_principals: Vec<usize>,
+    presence_leases: Map<usize, i64>,
     instances: Vec<Instance<'a>>,
     store: effects::Writer,
     effects: effects::Effects,
@@ -304,6 +307,7 @@ impl Runner<'_> {
             }
             Action::Wait(ms) => {
                 self.time = self.time.checked_add(*ms).ok_or("clock overflow")?;
+                self.expire_presence();
                 self.settle()
             }
             Action::See(actor, target, params, expected) => {

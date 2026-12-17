@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Refusal,
-    cfc::Session,
+    cfc::{Session, resolve_readers},
     client::views,
     eval::{OutputRow, QueryBindings},
     runtime::{
@@ -16,14 +16,15 @@ use commonfabric_core_server::exec_core::composition::Frame;
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
+    instances::Source,
+    labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     schema::{
-        RelationKey,
+        RelationKey, Value as Stored,
         outcome::{Outcome as Receipt, Reason},
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
-use commonfabric_core_store::{instances::Source, labels::LabelStore};
 
 /// DATA-43 test creation accepts an empty Members input. Keep its
 /// existence separate from the instance's ordinary scalar fields.
@@ -88,6 +89,8 @@ pub(super) struct Snapshot {
     pub(super) display: Clearance,
     pub(super) identity: SpaceIdentity,
     partition: u32,
+    pub(super) browser: client::BrowserSession,
+    pub(super) policy: client::BrowserPolicy,
 }
 
 fn partition(scope: Scope, actor: u32) -> u32 {
@@ -102,49 +105,78 @@ fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
     }
 }
 
-// Resolve CurrentPrincipal with the authenticated viewer. The core checks
-// static declarations, handler identities and access to the resulting label.
+/// Reads a principal or roster from the bound singleton field.
+fn role_members(value: &Stored) -> Result<Vec<String>> {
+    fn principal(value: &Stored) -> Result<String> {
+        let (Stored::Text(bytes) | Stored::Opaque(bytes)) = value else {
+            return Err("expected a principal".into());
+        };
+        let name = Text::from_index_key(bytes).map_err(debug)?;
+        String::from_utf16(&name.to_utf16()).map_err(debug)
+    }
+    match value {
+        Stored::Array(items) => items
+            .iter()
+            .map(|v| principal(v.as_ref().ok_or("missing principal")?))
+            .collect(),
+        v => Ok(vec![principal(v)?]),
+    }
+}
+
+/// Resolves dynamic clauses as a whole so static alternatives keep their
+/// disjunctive meaning. The executor binds independent module and static clauses.
 fn principal_bindings(
     plan: &ExecutablePlan,
     viewer: &str,
+    inputs: &PlanTable<InputId, FieldUse>,
+    rows: &[client::ConfirmedRow],
     labels: &mut LabelDictionary,
     classes: &mut Map<u32, TimedLabel>,
 ) -> Result<Map<PolicyId, u32>> {
     let mut bindings = Map::new();
+    let mut roles = Map::new();
     for (&id, policy) in &plan.policies {
-        let mut label = Label::default();
-        let mut dynamic = false;
+        let mut clauses = PlanKeys::new();
         for clause in &policy.confidentiality.clauses {
-            let mut alternatives = vec![];
+            let mut dynamic = false;
+            let mut alternatives = PlanKeys::new();
             for mut atom in clause.alternatives.iter().cloned() {
-                if atom.kind == atom_kind::MODULE_POLICY {
-                    // Resolved by the executor against the authenticated space.
-                    continue;
-                }
-                for parameter in &mut atom.parameters {
-                    if matches!(
-                        parameter,
-                        AtomParameter::Context {
-                            value: ContextValue::Principal
-                        }
-                    ) {
+                match atom.parameters.as_mut_slice() {
+                    [AtomParameter::Input { input }] => {
+                        let binding = inputs.get(input).ok_or("missing role input")?;
+                        let value = rows
+                            .iter()
+                            .find(|row| row.relation == binding.relation)
+                            .and_then(|row| row.row.fields.get(&binding.field.0))
+                            .ok_or("missing role value")?;
+                        roles.insert(*input, role_members(value)?);
+                        dynamic = true;
+                    }
+                    [
+                        parameter @ AtomParameter::Context {
+                            value: ContextValue::Principal,
+                        },
+                    ] => {
+                        // The viewer also binds Service and DisplayableToUser.
                         *parameter = AtomParameter::Principal {
                             value: viewer.into(),
                         };
                         dynamic = true;
                     }
+                    _ => {}
                 }
-                alternatives.push(
-                    commonfabric_core_exec::cfc::lower_atom(atom)
-                        .map_err(debug)?
-                        .ok_or("unresolved confidentiality atom")?,
-                );
+                alternatives.insert(atom);
             }
-            if !alternatives.is_empty() || clause.alternatives.is_empty() {
-                label.confidentiality.push(alternatives);
+            if dynamic {
+                clauses.insert(PolicyClause { alternatives });
             }
         }
-        if dynamic {
+        if !clauses.is_empty() {
+            let label = Label {
+                confidentiality: resolve_readers(&Confidentiality { clauses }, viewer, &roles)
+                    .map_err(debug)?,
+                ..Default::default()
+            };
             // Reserve a snapshot-local class above the durable classes in use.
             let class = classes
                 .keys()
@@ -289,7 +321,20 @@ impl Runner<'_> {
     }
 
     pub(super) fn snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
+        self.snapshot_for_view(actor, index, None)
+    }
+
+    fn snapshot_for_view(
+        &mut self,
+        actor: usize,
+        index: usize,
+        view: Option<ViewId>,
+    ) -> Result<Snapshot> {
         let mut snap = self.local_snapshot(actor, index)?;
+        if let Some(view) = view {
+            self.subscribe_presence(actor, index, view, &snap)?;
+        }
+        self.project_presence(actor, index, &mut snap)?;
         if self.role(actor).is_some_and(space::Role::can_read) {
             let plan = self.instances[index].plan.verified();
             let mut edges = std::collections::BTreeMap::new();
@@ -329,20 +374,14 @@ impl Runner<'_> {
         interface: InterfaceId,
         label: commonfabric_core_kernel::TimedLabel,
     ) -> Result<()> {
-        let snap = self.local_snapshot(actor, provider)?;
+        let mut snap = self.local_snapshot(actor, provider)?;
+        self.project_presence(actor, provider, &mut snap)?;
         let source = &self.instances[provider];
-        let browser = client::BrowserSession {
-            id: (actor as u64).to_le_bytes().to_vec(),
-            principal: self.actors[self.session_principals[actor]]
-                .key
-                .did()
-                .to_string(),
-        };
         let id = commonfabric_core_ir::identity::Id::from_bytes(source.id);
         let frame = Frame::directory(
             source.plan.verified().hash(),
             id,
-            browser,
+            snap.browser,
             snap.session,
             snap.world,
             0,
@@ -369,7 +408,7 @@ impl Runner<'_> {
             .map_err(debug)
     }
 
-    fn local_snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
+    pub(super) fn local_snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
         let principal = &self.actors[self.session_principals[actor]];
@@ -420,13 +459,10 @@ impl Runner<'_> {
             principal: principal.key.did().to_string(),
         };
         classes.insert(self.public, self.labels.public());
-        let bindings =
-            principal_bindings(&plan, &browser.principal, &mut self.labels, &mut classes)?;
         let space = commonfabric_core_identity::derive_child_seed(&self.seed, "space");
         let mut policy = client::BrowserPolicy {
             viewer_role: self.role(actor),
             policy_space: Some(space),
-            bindings,
             instance: instance.id,
             time: (self.time / 1000) as u64,
             partition: partition_id,
@@ -513,10 +549,19 @@ impl Runner<'_> {
                 rows.push(client::ConfirmedRow { relation, row });
             }
         }
+        policy.bindings = principal_bindings(
+            &plan,
+            &browser.principal,
+            &policy.inputs,
+            &rows,
+            &mut self.labels,
+            &mut classes,
+        )?;
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
-        for (key, SessionRow { row, order }) in instance.sessions.get(&actor).into_iter().flatten()
+        for (key, SessionRow { row, order, .. }) in
+            instance.sessions.get(&actor).into_iter().flatten()
         {
             world.rows.insert(key.clone(), row.clone());
             world
@@ -532,9 +577,15 @@ impl Runner<'_> {
             display,
             identity: self.store.space_identity().map_err(debug)?,
             partition: partition_id,
+            browser,
+            policy,
         };
-        if policy.viewer_role.is_some_and(space::Role::can_read) {
-            instance.project_children(&mut snapshot, browser, &policy, &mut self.labels)?;
+        if snapshot
+            .policy
+            .viewer_role
+            .is_some_and(space::Role::can_read)
+        {
+            instance.project_children(&mut snapshot, &mut self.labels)?;
         }
         Ok(snapshot)
     }
@@ -563,7 +614,7 @@ impl Runner<'_> {
         if !space::admits_message(self.role(actor), space::SpaceMessageKind::Read, true) {
             return Err("read refused: not-found".into());
         }
-        let mut snap = self.snapshot(actor, index)?;
+        let mut snap = self.snapshot_for_view(actor, index, Some(view))?;
         self.demand(actor, index, view, &mut snap)?;
         let plan = self.instances[index].plan.verified();
         let query = plan.views[&view].query;
@@ -1367,6 +1418,7 @@ impl Runner<'_> {
         for entry in changes.iter().filter(|entry| entry.text.is_some()) {
             class(&entry.label)?;
         }
+        let durable_change = !records.is_empty() || !deletes.is_empty();
         let mut sequencer = Sequencer::open(&mut self.store, Default::default()).map_err(debug)?;
         if let Disposition::Committed { positions, .. } = &mut disposition {
             let durable = sequencer.durable();
@@ -1466,11 +1518,23 @@ impl Runner<'_> {
                 instance.children.insert(state);
             }
             let rows = instance.sessions.entry(actor).or_default();
+            let mut published = PlanKeys::new();
             for (k, edit) in edits {
+                if plan.relations[&k.relation].presence() {
+                    published.insert(k.relation);
+                }
                 if let Some(v) = edit {
                     rows.insert(k, v);
                 } else {
                     rows.remove(&k);
+                }
+            }
+            if !instance.rooms.is_empty() {
+                if durable_change {
+                    self.refresh_presence(index)?;
+                }
+                if !published.is_empty() {
+                    self.publish_presence(actor, index, &published)?;
                 }
             }
         }

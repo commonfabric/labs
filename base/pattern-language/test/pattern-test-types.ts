@@ -29,7 +29,33 @@ export const sample = test("count votes", (t) => {
   ada.sees(p.tally, [{ votes: "two" }]);
   // @ts-expect-error A verb is not a query.
   ada.sees(p.vote, undefined).given({ flavor: "a" });
+  // @ts-expect-error Rendered text is a string.
+  ada.sees(control("status", "Tally").textContent, 2);
+  // @ts-expect-error Count applies to the selector itself.
+  ada.sees(button("Add").all.count, [1]);
+  // @ts-expect-error A group of matches needs a rendered property.
+  ada.sees(button("Add").all, {});
+  // @ts-expect-error A predicate cannot observe a count on all matches.
+  ada.sees(button("Add").all.count, () => true);
+  ada.sees(p.flavors, ({ read }) => {
+    // @ts-expect-error A selector is not an instance export.
+    read(button("Add"));
+    // @ts-expect-error A group of matches is not an instance export.
+    read(button("Add").all);
+    // @ts-expect-error A rendered count is not an instance export.
+    read(button("Add").count);
+    // @ts-expect-error A repeated property is not an instance export.
+    read(button("Add").all.textContent);
+    // @ts-expect-error Only instance exports are available to read().
+    read(button("Add").textContent);
+    return [];
+  });
   return [
+    ada.sees(control("status", "Tally").textContent, "Two"),
+    ada.sees(button("Add").style.backgroundColor, "blue"),
+    ada.sees(button("Add").all.style.color, ["white"]),
+    ada.sees(field("New flavor").count, 1),
+    ada.sees(control("p", "").all.textContent, ["Tea"]),
     ada.fills(field("New flavor"), "plum"),
     ada.presses(button("Add", p)),
     t.stranger("eve").lacks(control("button", "Add")),
