@@ -6491,9 +6491,11 @@ export class CfHarnessPromptLoop {
         ),
       };
     }
-    if (toolId === "read_value" && isObjectNotArray(output)) {
-      // The value reaches the model; its label stays on the artifact as the
-      // observation the run's model context accumulates.
+    if (
+      (toolId === "read_value" || toolId === "pattern_preview") &&
+      isObjectNotArray(output)
+    ) {
+      // The label stays on the artifact and the model-context observation.
       const { cfc, ...publicOutput } = output;
       const label = isObjectNotArray(cfc) ? cfc.observedLabel : undefined;
       return {

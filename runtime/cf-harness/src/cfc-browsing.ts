@@ -384,7 +384,7 @@ export const browsingCeilingAdmits = (
 };
 
 /** Whether page caveats are all that `clause` is made up of. */
-const isCaveatClause = (clause: CfcConfClause): boolean => {
+export const isCaveatClause = (clause: CfcConfClause): boolean => {
   const alternatives = clauseAlternatives(clause);
   return alternatives.length > 0 && alternatives.every(isPageCaveat);
 };
