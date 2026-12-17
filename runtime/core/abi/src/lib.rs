@@ -61,6 +61,7 @@ pub mod space {
         Some(w.finish())
     }
 }
+pub use commonfabric_core_protocol::interaction;
 use commonfabric_core_protocol::wire;
 
 pub use browser::outcome;

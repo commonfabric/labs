@@ -304,3 +304,67 @@ pub fn verify_principal_signature(
     }
     Ok(key)
 }
+
+/// Computes SHA-256 over a canonical interaction transcript.
+pub fn sha256(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    Sha256::digest(bytes).into()
+}
+
+/// SPACE-1 compact route for a full space identifier.
+pub fn space_digest(space_id: &[u8]) -> [u8; 32] {
+    sha256(&[b"cf-space-id-v2\0".as_slice(), space_id].concat())
+}
+
+/// CONN-26 binds a connection challenge to the authenticated device key.
+pub fn session_anchor(
+    server_did: &str,
+    challenge: &[u8; 16],
+    client: &[u8; 16],
+    key: &PublicKey,
+) -> [u8; 32] {
+    sha256(
+        &[
+            b"cf-session-v2\0".as_slice(),
+            server_did.as_bytes(),
+            challenge,
+            client,
+            key,
+        ]
+        .concat(),
+    )
+}
+
+/// HMAC-SHA256 truncated to its first 128 bits for transport and span tokens.
+pub fn mac128(key: &[u8; 32], bytes: &[u8]) -> [u8; 16] {
+    // RFC 5869 Extract is exactly HMAC(salt, input).
+    let (tag, _) = Hkdf::<Sha256>::extract(Some(key), bytes);
+    tag[..16].try_into().unwrap()
+}
+
+/// Verifies the raw IDENT-1 signature with the authenticated slot's key.
+pub fn verify_indexed(
+    key: &PublicKey,
+    expected_slot: u16,
+    slot: u16,
+    payload: &[u8],
+    signature: &[u8],
+) -> Result<(), IdentityError> {
+    if slot != expected_slot {
+        return Err(IdentityError::KeyMismatch);
+    }
+    check_payload(payload)?;
+    let signature = signature
+        .try_into()
+        .map_err(|_| IdentityError::InvalidLength)?;
+    let public =
+        ml_dsa_65::PublicKey::try_from_bytes(*key).map_err(|_| IdentityError::InvalidSignature)?;
+    if !public.verify(
+        payload,
+        signature,
+        did_from_public_key(key).as_str().as_bytes(),
+    ) {
+        return Err(IdentityError::InvalidSignature);
+    }
+    Ok(())
+}

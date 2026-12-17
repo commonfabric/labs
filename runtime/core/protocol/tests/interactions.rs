@@ -1,0 +1,188 @@
+#![cfg(all(feature = "tooling", not(target_arch = "wasm32")))]
+
+use commonfabric_core_identity::{SigningKey, session_anchor, sha256, space_digest};
+use commonfabric_core_kernel::trusted::interaction::{Binding, Delivery, Refusal, Verifier};
+use commonfabric_core_protocol::{interaction::*, session::Control};
+use serde_json::Value;
+
+fn bytes(x: &Value) -> Vec<u8> {
+    let hex = x.as_str().unwrap();
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+#[test]
+fn c1_interactions() {
+    let v: Value =
+        serde_json::from_str(include_str!("../../abi/vectors/interactions.json")).unwrap();
+    let signer = SigningKey::from_seed(&[0; 32]);
+    let key = signer.public_key();
+    let anchor = session_anchor(v["serverDid"].as_str().unwrap(), &[1; 16], &[2; 16], key);
+    assert_eq!(anchor.as_slice(), bytes(&v["anchor"]));
+    assert_eq!(space_digest(&[12; 1952]).as_slice(), bytes(&v["space"]));
+    let mut heads = [[0; 32]; 3];
+    let mut target = None;
+    for c in v["accepted"].as_array().unwrap() {
+        let f = bytes(&c["hex"]);
+        let encoded = match f[5] {
+            14 | 15 => {
+                let session = Session::decode(&f).unwrap();
+                assert_eq!(session.session_anchor, anchor);
+                use commonfabric_core_identity::verify_principal_signature;
+                use commonfabric_core_protocol::lifecycle::{open_bytes, welcome_bytes};
+                let server = v["serverDid"].as_str().unwrap();
+                match Control::decode(&f).unwrap() {
+                    Control::Open(o) => {
+                        let public = verify_principal_signature(
+                            &o.signing_key,
+                            &open_bytes(&[1; 16], server, "example.org"),
+                            &o.signature,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            session_anchor(server, &[1; 16], &o.client_nonce, &public),
+                            anchor
+                        );
+                    }
+                    Control::Welcome {
+                        principal,
+                        server_signature,
+                        ..
+                    } => {
+                        verify_principal_signature(
+                            server,
+                            &welcome_bytes(&[2; 16], &principal),
+                            &server_signature,
+                        )
+                        .unwrap();
+                    }
+                    _ => unreachable!(),
+                }
+
+                session
+                    .attach(&Control::decode(&f).unwrap().encode().unwrap())
+                    .unwrap()
+            }
+            39 => {
+                let m = Micro::verified(&f, 0, &[8; 32]).unwrap();
+                assert!(Micro::verified(&f, 0, &[9; 32]).is_err());
+                assert_eq!(m.step_bytes, bytes(&c["step"]));
+                let slot = m.burst_slot as usize;
+                let head = &mut heads[slot];
+                let trace = |seq: u16| {
+                    v["trace"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|x| x["slot"] == slot && x["seq"] == seq)
+                        .unwrap()
+                };
+                if let Some(o) = &m.opening {
+                    target = Some(o.target.clone());
+                    *head = o.initial_head(anchor, sha256).unwrap();
+                    assert_eq!(head.as_slice(), bytes(&trace(0)["head"]));
+                }
+                assert!(f.len() - m.step_bytes.len() <= if m.opening.is_some() { 256 } else { 36 });
+                *head = step_head(*head, m.burst_seq.into(), &m.step_bytes, sha256);
+                assert_eq!(head.as_slice(), bytes(&trace(m.burst_seq)["head"]));
+                m.encode().unwrap()
+            }
+            43 => Failure::decode(&f).unwrap().encode().unwrap(),
+            _ => {
+                let msg = Signed::decode(&f).unwrap();
+                let payload = msg.payload(anchor, target.as_ref(), sha256).unwrap();
+                assert_eq!(sha256(&payload).as_slice(), bytes(&c["payloadHash"]));
+                let verifier = Verifier {
+                    anchor,
+                    slot: 0,
+                    space_digest: space_digest(&[12; 1952]),
+                };
+                let verify = |v: &Verifier| msg.verify(v, key, [0; 32], [3; 32], target.as_ref());
+                verify(&verifier).unwrap();
+                assert!(
+                    verify(&Verifier {
+                        slot: 1,
+                        ..verifier
+                    })
+                    .is_err()
+                );
+                assert!(
+                    verify(&Verifier {
+                        space_digest: [1; 32],
+                        ..verifier
+                    })
+                    .is_err()
+                );
+                assert!(
+                    verify(&Verifier {
+                        anchor: session_anchor(
+                            v["serverDid"].as_str().unwrap(),
+                            &[3; 16],
+                            &[2; 16],
+                            key
+                        ),
+                        ..verifier
+                    })
+                    .is_err()
+                );
+                if c["name"] == "space" {
+                    assert!(msg.verify(&verifier, key, [1; 32], [3; 32], None).is_err());
+                }
+                let mut changed = msg.clone();
+                changed.signature[0] ^= 1;
+                assert!(
+                    changed
+                        .verify(&verifier, key, [0; 32], [3; 32], target.as_ref())
+                        .is_err()
+                );
+                if let Body::Invoke(Invocation {
+                    action: Action::Event(e),
+                    ..
+                }) = &msg.body
+                    && let Authority::Reviewed(r) = &e.authority
+                {
+                    let mut b = Binding {
+                        name: b"cost",
+                        value: b"10",
+                        label: b"label",
+                        provenance: b"provenance",
+                        threshold: b"threshold",
+                    };
+                    let delivery = Delivery {
+                        expected: r,
+                        rendered_at_ms: 100,
+                        validity_ms: 10,
+                        acts_for: false,
+                    };
+                    let check = |review, now, b: &Binding<'_>| {
+                        delivery.check(review, now, std::slice::from_ref(b), sha256)
+                    };
+                    assert_eq!(check(r, 110, &b), Ok(()));
+                    assert_eq!(check(r, 111, &b), Err(Refusal::StaleRender));
+                    let mut changed = r.clone();
+                    changed.render_seq += 1;
+                    assert_eq!(check(&changed, 110, &b), Err(Refusal::Invalid));
+                    b.label = b"changed";
+                    assert_eq!(check(r, 110, &b), Err(Refusal::Invalid));
+                }
+                msg.encode().unwrap()
+            }
+        };
+        assert_eq!(encoded, f, "{}", c["name"]);
+    }
+    for c in v["refused"].as_array().unwrap() {
+        let f = bytes(&c["hex"]);
+        assert!(
+            match f[5] {
+                14 | 15 => Session::decode(&f).is_err(),
+                39 => Micro::decode(&f).is_err(),
+                43 => Failure::decode(&f).is_err(),
+                _ => Signed::decode(&f).is_err(),
+            },
+            "{}",
+            c["name"]
+        );
+    }
+}
