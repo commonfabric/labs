@@ -1095,7 +1095,7 @@ impl Browser {
             else {
                 return None;
             };
-            append_delta(tables, frame.dictionaries)?;
+            *tables = frame.dictionaries;
             *recipient = checked.into_recipient();
             frame.deltas.pop()?.delta
         } else {
@@ -1338,7 +1338,10 @@ fn count(bytes: &[u8]) -> Option<u32> {
 /// The directory publishes every changed subscription in one frame. Each
 /// checked root contributes one policy and may reuse the same label classes.
 /// New provider plans can enter several mounted windows in the same frame.
-fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
+pub(in crate::directory) fn append_delta(
+    tables: &mut Dictionaries,
+    next: Dictionaries,
+) -> Option<()> {
     if tables.identifiers.is_empty() {
         *tables = next;
         return Some(());

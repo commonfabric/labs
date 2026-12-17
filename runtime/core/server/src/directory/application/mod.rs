@@ -18,7 +18,7 @@ mod ui;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
 
-pub(super) use ui::{Ui, combine_deliveries, outside_url};
+pub(super) use ui::{Ui, append_delta, combine_deliveries, outside_url};
 
 use super::{CreationPolicy, Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;

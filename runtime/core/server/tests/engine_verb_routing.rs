@@ -31,7 +31,8 @@ use commonfabric_core_ir::plan::{
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_protocol::{
     describe::row_binding,
-    payload::{Edit, decode_projection},
+    payload::{Changes, Edit, Field, MIXED_FRAME, RowBinding, decode_projection},
+    wire::Reader,
 };
 use commonfabric_core_server::{
     exec_core::Bootstrap,
@@ -347,6 +348,7 @@ async fn subscribe_inbox(
     other: [u8; 32],
     view: u32,
     sub_id: u32,
+    count: u32,
 ) -> FirstMessage {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id,
@@ -357,7 +359,7 @@ async fn subscribe_inbox(
         parameters: vec![],
         window: ViewWindow {
             cursor: vec![],
-            count: 10,
+            count,
         },
         held_plan_hashes: vec![],
         positions: None,
@@ -390,7 +392,7 @@ async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() 
         root_lock.views.active["entry#Topics.[UI]"],
     )
     .await;
-    subscribe_inbox(&mut browser, other, view, 2).await;
+    subscribe_inbox(&mut browser, other, view, 2, 10).await;
 
     let mut event = socket::browser_event(&browser, 7, hash, &[8; 32]);
     event.subscription = 2;
@@ -419,6 +421,35 @@ async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() 
     task.await.unwrap().unwrap();
 }
 
+/// Replays a browser subscription with consecutive local ordinals.
+fn deliver(mut baseline: FirstMessage, mut mixed: FrameMessage) {
+    let mut core = Core::default();
+    baseline.seq = 1;
+    mixed.seq = 2;
+    for message in [ServerMessage::First(baseline), ServerMessage::Frame(mixed)] {
+        let result = core.deliver(&message.encode().unwrap());
+        assert!(
+            result.starts_with(b"CRAB\x01\x00"),
+            "{result:?} {message:?}"
+        );
+    }
+}
+
+/// Checks that the exported Inbox projection contains the newly filed entry.
+fn assert_letter(changes: &Changes<Field>, export: u32) {
+    let edits = &changes[&(ViewId(export), 0)];
+    let letter = commonfabric_core_store::schema::Value::text(&"Letter".into());
+    assert!(edits.iter().any(|edit| {
+        let Edit::Update { fields, .. } = edit else {
+            return false;
+        };
+        fields
+            .values()
+            .flatten()
+            .any(|field| field.value.as_ref() == Some(&letter))
+    }));
+}
+
 #[tokio::test]
 async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     let (dir, root_hash, root_lock, _) = seed_board();
@@ -434,7 +465,7 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     )
     .await;
     let export = lock.views.active["entry#Inbox.listing"];
-    let first = subscribe_inbox(&mut browser, other, export, 2).await;
+    let first = subscribe_inbox(&mut browser, other, export, 2, 10).await;
     let binding = row_binding(&first.dictionaries.identifiers, [2].into_iter(), 2)
         .unwrap()
         .unwrap();
@@ -463,19 +494,6 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     assert!(row.positions.space > first.positions.space, "{row:?}");
     assert!(listing(&frame).is_empty());
 
-    // Replay each browser subscription with consecutive local ordinals.
-    let deliver = |mut baseline: FirstMessage, mut mixed: FrameMessage| {
-        let mut core = Core::default();
-        baseline.seq = 1;
-        mixed.seq = 2;
-        for message in [ServerMessage::First(baseline), ServerMessage::Frame(mixed)] {
-            let result = core.deliver(&message.encode().unwrap());
-            assert!(
-                result.starts_with(b"CRAB\x01\x00"),
-                "{result:?} {message:?}"
-            );
-        }
-    };
     deliver(ui, frame.clone());
 
     send(&mut browser, &root).await;
@@ -487,6 +505,7 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
         other,
         lock.views.active["entry#Inbox.[UI]"],
         3,
+        10,
     )
     .await;
     let mut file = socket::browser_event(&browser, 7, hash, &[10; 32]);
@@ -496,20 +515,58 @@ async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
     file.handler = HandlerId(lock.exports.active["verb:entry#Inbox.file"]);
     send(&mut browser, &file).await;
     let update = expect_subscription_update(&mut browser, &[2, 3], Some(10), "Letter").await;
-    let changes = listing(&update);
-    let edits = &changes[&(ViewId(export), 0)];
-    let letter = commonfabric_core_store::schema::Value::text(&"Letter".into());
-    assert!(edits.iter().any(|edit| {
-        let Edit::Update { fields, .. } = edit else {
-            return false;
-        };
-        fields
-            .values()
-            .flatten()
-            .any(|field| field.value.as_ref() == Some(&letter))
-    }));
+    assert_letter(&listing(&update), export);
     deliver(inbox, update);
     drop(browser);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn observer_receives_a_mixed_frame_when_a_later_browser_window_is_unchanged() {
+    let (dir, _, _, _) = seed_board();
+    let (hash, lock, other) = install_inbox(dir.path());
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let url = format!("ws://{addr}/ws");
+    let (mut observer, _) = socket::open_engine(url.clone(), 2).await;
+    let ui = lock.views.active["entry#Inbox.[UI]"];
+    let export = lock.views.active["entry#Inbox.listing"];
+    let first = subscribe_inbox(&mut observer, other, ui, 1, 10).await;
+    // Both windows observe Inbox, but the empty window never shows its title.
+    subscribe_inbox(&mut observer, other, ui, 2, 0).await;
+    let rows = subscribe_inbox(&mut observer, other, export, 3, 10).await;
+    let binding = row_binding(&rows.dictionaries.identifiers, [3].into_iter(), 3)
+        .unwrap()
+        .unwrap();
+
+    let (author, _) = socket::open_engine(url, 1).await;
+    let (mut author, _) =
+        socket::subscription(author, installed::id(7).to_vec(), other.to_vec(), false, ui).await;
+    let mut file = socket::browser_event(&author, 7, hash, &[11; 32]);
+    file.arguments.clear();
+    file.handler = HandlerId(lock.exports.active["verb:entry#Inbox.file"]);
+    send(&mut author, &file).await;
+    expect_update(&mut author, Some(11), "Filed").await;
+
+    let frame = expect_subscription_update(&mut observer, &[1, 3], None, "Filed").await;
+    let mut identifiers = Reader::payload(&frame.dictionaries.identifiers);
+    assert_eq!(identifiers.fixed::<4>().unwrap(), MIXED_FRAME);
+    assert_eq!(identifiers.u32().unwrap(), 1, "one export binding");
+    assert_eq!(RowBinding::read(&mut identifiers).unwrap(), (3, binding));
+    assert_eq!(identifiers.u32().unwrap(), 1, "one browser policy");
+    assert_eq!(
+        identifiers.u32().unwrap(),
+        1,
+        "policy for the visible window"
+    );
+    assert_eq!(frame.deltas[1].sub_id, 3);
+    let changes = decode_projection(&frame.deltas[1].delta, true).unwrap();
+    assert_letter(&changes, export);
+    deliver(first, frame);
+
+    // A fresh baseline on the same socket also rules out a queued duplicate.
+    subscribe_inbox(&mut observer, other, export, 4, 10).await;
+    drop((author, observer));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

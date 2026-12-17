@@ -3437,22 +3437,9 @@ impl Live {
                         }
                         _ => {}
                     }
-                    // Row bindings are fixed-width records. Only browser
-                    // subscriptions contribute to the counted policy table.
-                    let browser = demand
-                        .application
-                        .as_ref()
-                        .is_some_and(|read| read.is_browser());
-                    let tables = if browser {
-                        &mut batch.dictionaries
-                    } else {
-                        &mut rows.dictionaries
-                    };
-                    let before = (
-                        tables.plans.len(),
-                        tables.identifiers.len(),
-                        tables.labels.len(),
-                    );
+                    // Merging browser dictionaries rewrites counts and can
+                    // reorder classes. Stage each release until its delta survives.
+                    let mut tables = Dictionaries::default();
                     let released = if let Some(mut read) = demand.application.take() {
                         use super::application::Released;
                         let result = read.release_with(
@@ -3460,7 +3447,7 @@ impl Live {
                             &peer,
                             demand,
                             sub,
-                            tables,
+                            &mut tables,
                             true,
                             Some(&mut fanout),
                             background,
@@ -3475,22 +3462,28 @@ impl Live {
                             None => None,
                         }
                     } else {
-                        demand.release(self, &peer, sub, tables, true)
+                        demand.release(self, &peer, sub, &mut tables, true)
                     };
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
                         if outcome.is_none()
                             && demand.application.as_ref().is_some_and(|r| r.unchanged)
                         {
-                            tables.plans.truncate(before.0);
-                            tables.identifiers.truncate(before.1);
-                            tables.labels.truncate(before.2);
                             return true;
                         }
-                        let deltas = if browser {
-                            policies.push(before.1..tables.identifiers.len());
+                        let deltas = if demand.application.as_ref().is_some_and(|r| r.is_browser())
+                        {
+                            let start = batch.dictionaries.identifiers.len();
+                            if super::application::append_delta(&mut batch.dictionaries, tables)
+                                .is_none()
+                            {
+                                ended.push((sub, demand.request));
+                                return false;
+                            }
+                            policies.push(start..batch.dictionaries.identifiers.len());
                             &mut batch.deltas
                         } else {
+                            rows.dictionaries.identifiers.extend(tables.identifiers);
                             &mut rows.deltas
                         };
                         deltas.push(SubscriptionDelta {
