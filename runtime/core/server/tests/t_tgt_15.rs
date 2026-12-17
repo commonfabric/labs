@@ -211,24 +211,49 @@ fn reviewed(
         }
         _ => "committed",
     };
+    let projection = read_edits::<commonfabric_core_protocol::payload::Field>(&mut rows).unwrap();
+    rows.finish().unwrap();
+    let (&(_, slot), edits) = projection
+        .iter()
+        .find(|((view, _), _)| *view == template.view)
+        .unwrap();
+    let owner = if slot == 0 {
+        instance
+    } else {
+        edits
+            .iter()
+            .find_map(|edit| match edit {
+                Edit::Update { id, .. } => Some(*id.as_bytes()),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let commonfabric_core_ir::plan::EventBindingTarget::Reviewed { discloses, .. } =
+        &template.reviewed(0).unwrap().target
+    else {
+        unreachable!()
+    };
+    let hole = discloses.iter().next().unwrap();
+    let name = hole.0.to_string();
+    let column = template.holes[hole].field.0;
+    let disclosure = json!([[name, "Room"]]).to_string();
     let created = now();
     let payload = json!({
         "plan_hash":hex::encode(hash),"template_hash":hex::encode(template_hash),"action_node":"0",
-        "instance":hex::encode(instance),"owning_row":hex::encode(instance),"positions":positions,
-        "disclosed_digest":hex::encode(content_hash(br#"[["0","Room"]]"#)),
+        "instance":hex::encode(instance),"owning_row":hex::encode(owner),"positions":positions,
+        "disclosed_digest":hex::encode(content_hash(disclosure.as_bytes())),
         "user_inputs":{"detail":value},"nonce":hex::encode(key_bytes),"gesture_time":created
     })
     .to_string();
     let payload = payload.replacen("large reviewed input", r"\u006carge reviewed input", 1);
     let mut path = first.sub_id.to_le_bytes().to_vec();
-    path.extend(template.view.0.to_le_bytes());
+    let root = projection.keys().find(|(_, slot)| *slot == 0).unwrap().0;
+    path.extend(root.0.to_le_bytes());
     path.extend(payload.as_bytes());
     use commonfabric_core_protocol::{
         payload::{Edit, evidence, read_edits},
         wire::Writer,
     };
-    let projection = read_edits::<commonfabric_core_protocol::payload::Field>(&mut rows).unwrap();
-    rows.finish().unwrap();
     if burst.is_none() {
         let fields = projection
             .values()
@@ -258,8 +283,6 @@ fn reviewed(
                 .any(|f| matches!(f,Some(Stored::Blob(b)) if b.hash==content_hash(b"board file")))
         );
     }
-    let edits = &projection[&(template.view, 0)];
-    let column = template.holes.first_key_value().unwrap().1.field.0;
     let mut labels = Writer::payload();
     let mut provenance = template.view.0.to_le_bytes().to_vec();
     for edit in edits {
@@ -282,7 +305,7 @@ fn reviewed(
         }
     }
     let shown = [Binding {
-        name: b"0",
+        name: name.as_bytes(),
         value: b"Room",
         label: &labels.finish(),
         provenance: &provenance,
@@ -300,7 +323,7 @@ fn reviewed(
         action_node: 0,
         path,
         instance_handle: instance.to_vec(),
-        row_handle: instance.to_vec(),
+        row_handle: owner.to_vec(),
         rendered_positions,
         render_seq: first.seq,
         snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
@@ -328,7 +351,7 @@ fn reviewed(
                 target: wire::Target {
                     instance,
                     handler,
-                    owning_row: None,
+                    owning_row: (owner != instance).then_some(owner),
                 },
                 plan_hash: hash,
                 arguments: arguments(&[(0, detail)].into()).unwrap(),
@@ -1862,6 +1885,92 @@ async fn configured_members_require_independent_local_authority_and_clearance() 
 }
 
 #[tokio::test]
+async fn nested_member_mounts_reuse_verified_providers_on_main_and_branch() -> HostResult<()> {
+    if !measure::child() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let source = BOARD
+        .replace("interface Pin {", "const Badge = pattern((s: PatternState<{}>) => ({[UI]:<span>Badge</span>})); interface Pin {")
+        .replace("<strong>", "<strong><Badge/>")
+        .replace("{card.title}", "{card}{card.title}");
+    let (lock, _, _) = setup_source(dir, 0, &[1], 2, &source).await;
+    let db = Store::open(installed::path(dir, 7))?;
+    let instance = *db
+        .reader()?
+        .read(|s| s.root_instance())?
+        .unwrap()
+        .id
+        .as_bytes();
+    let mut members = Vec::new();
+    for n in [10, 11] {
+        members.push(
+            *db.configured_instance(commonfabric_core_ir::plan::LineageId([n; 32]))?
+                .as_bytes(),
+        );
+    }
+    let target = (
+        id(7),
+        *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes(),
+    );
+    let position = db.reader()?.read(|s| Ok(s.image_positions()?.batch))?;
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let mut admin = server.connect(1).await;
+    let fork = event(
+        target,
+        80,
+        SpaceVerbId::Branch,
+        arguments(&[(1, call::Value::Bytes(position.to_le_bytes().to_vec()))].into()).unwrap(),
+        None,
+    );
+    let frame = invoke(&mut admin, fork).await;
+    let Outcome::Receipt(r) = &frame.replies[0].kind else {
+        panic!("{frame:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Bytes(bytes)),
+        ..
+    } = &r.disposition
+    else {
+        panic!("{frame:?}")
+    };
+    let branch = Some(u64::from_le_bytes(bytes.as_slice().try_into()?));
+    let request = ClientMessage::decode(&subscription(
+        id(7),
+        instance,
+        lock.views.active["entry#default.[UI]"],
+    ))
+    .unwrap();
+    for (index, scope) in [None, branch, None, branch].into_iter().enumerate() {
+        let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        measure::start();
+        let reply = exchange(&mut tab, request.encode_scoped(scope)?).await;
+        let work = measure::take();
+        let ServerMessage::First(first) = ServerMessage::decode(&reply)? else {
+            panic!("{:?}", ServerMessage::decode(&reply))
+        };
+        let mounts =
+            commonfabric_core_abi::resolve::released_mounts(&first.dictionaries.identifiers, false)
+                .unwrap();
+        for member in &members {
+            assert!(mounts.contains(member), "{mounts:?}");
+        }
+        if index >= 2 {
+            assert_eq!(
+                (work.plan_scans, work.plan_verifications),
+                (0, 0),
+                "{work:?}"
+            );
+        }
+    }
+    drop(admin);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn configured_members_follow_the_fork_and_its_private_edits() -> HostResult<()> {
     let temp = tempfile::tempdir()?;
     let dir = temp.path();
@@ -2072,13 +2181,39 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
 
 #[tokio::test]
 async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -> HostResult<()> {
-    let tmp = tempfile::tempdir()?;
-    let dir = tmp.path();
     let source = BOARD.replace(
         "s.saved=detail.value;",
         r#"if(detail.value==="committed") throw new Error("Declined"); s.saved=detail.value;"#,
     );
-    let (lock, plan, hash) = setup_source(dir, 100, &[1], 1, &source).await;
+    reviewed_after_edit(&source, ReviewEdit::Change).await
+}
+
+#[tokio::test]
+async fn reviewed_slice_when_change_is_first_retained_batch() -> HostResult<()> {
+    reviewed_after_edit(BOARD, ReviewEdit::Trim).await
+}
+
+#[tokio::test]
+async fn reviewed_slice_after_owner_deletion() -> HostResult<()> {
+    let source = BOARD
+        .replace("{file:BlobRef}[]", "{file:BlobRef,name:string}[]")
+        .replace("s.files.push({file})", r#"s.files.push({file,name:"Room"})"#)
+        .replace(r#"Pick<State,"title">>(({value},s)=>{s.title=value;"#, r#"Pick<State,"files">>(({value},s)=>{const row=s.files.find(r=>r.name===value); if(row!==undefined)s.files.remove(row);"#)
+        .replace("<cf-input discloses={[s.title]} oncf-submit={send(s)}/>", "")
+        .replace(r#"<img src={item.file} alt="file"/>"#, r#"<div><img src={item.file} alt="file"/>{item.name}<cf-input discloses={[item.name]} oncf-submit={send(s)}/></div>"#);
+    reviewed_after_edit(&source, ReviewEdit::Delete).await
+}
+
+enum ReviewEdit {
+    Change,
+    Trim,
+    Delete,
+}
+
+async fn reviewed_after_edit(source: &str, change: ReviewEdit) -> HostResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let (lock, plan, hash) = setup_source(dir, 100, &[1], 1, source).await;
     let instance = installed::root(dir, 7, &key(1), &plan);
     let server = Server::start(dir, 99).await;
     let (browser, session) = signed_socket(&server).await;
@@ -2090,12 +2225,14 @@ async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -
         lock.views.active["entry#default.[UI]"],
     )
     .await;
-    let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
-    let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
-    assert!(
-        matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
-        "{frame:?}"
-    );
+    if matches!(change, ReviewEdit::Change) {
+        let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
+        let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
+            "{frame:?}"
+        );
+    }
     // Commit a separate edit before submitting another review of the original delivery.
     let mut setter = Setter::new(
         session.clone(),
@@ -2108,6 +2245,11 @@ async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -
         hash.0,
     )
     .unwrap();
+    let value = if matches!(change, ReviewEdit::Delete) {
+        "Room"
+    } else {
+        "Changed"
+    };
     let edit = setter
         .edit(
             &key(1),
@@ -2115,7 +2257,7 @@ async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -
             [6; 16],
             2,
             78,
-            arguments(&[(0, call::Value::text(&"Changed".into()))].into()).unwrap(),
+            arguments(&[(0, call::Value::text(&value.into()))].into()).unwrap(),
         )
         .unwrap();
     let frame = FrameMessage::decode_batch(&exchange(&mut browser, edit[0].clone()).await)?.0;
@@ -2123,15 +2265,38 @@ async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -
         matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
         "{frame:?}"
     );
+    if matches!(change, ReviewEdit::Trim) {
+        // Model the retained log while the browser still holds the delivery.
+        let mut db = rusqlite::Connection::open(installed::path(dir, 7))?;
+        let tx = db.transaction()?;
+        let batch: u64 = tx.query_row("SELECT max(batch) FROM batch_log", [], |r| r.get(0))?;
+        tx.execute("DELETE FROM batch_log WHERE batch < ?", [batch])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES('history_floor',?)",
+            [batch.to_le_bytes()],
+        )?;
+        tx.commit()?;
+    }
     let stale = reviewed(&first, &session, instance, &plan, hash.0, 79, None);
-    let frame = FrameMessage::decode_batch(&exchange(&mut browser, stale).await)?.0;
+    let reply = exchange(&mut browser, stale).await;
+    let frame = FrameMessage::decode_batch(&reply)
+        .unwrap_or_else(|e| {
+            panic!(
+                "{e:?} {:?} {:?}",
+                Control::decode(&reply),
+                wire::Failure::decode(&reply)
+            )
+        })
+        .0;
     assert!(
         matches!(&frame.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == call::ReasonClass::Evidence),
         "{frame:?}"
     );
     drop(browser);
     server.stop().await;
-    assert_original_disclosure(dir, 7, 77, 0)?;
+    if matches!(change, ReviewEdit::Change) {
+        assert_original_disclosure(dir, 7, 77, 0)?;
+    }
     assert_original_disclosure(dir, 7, 79, 0)
 }
 

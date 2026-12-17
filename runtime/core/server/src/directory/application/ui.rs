@@ -445,7 +445,7 @@ pub(super) fn collection<'a>(
                                     peer,
                                     row.instance,
                                     installed.branch.as_ref().map(|(v, _)| v.branch_id),
-                                    asset,
+                                    |_| asset,
                                 )
                                 .ok_or_else(unavailable)?;
                             if child.hash.0 != row.plan || child.branch.is_none() {
@@ -514,7 +514,7 @@ pub(super) fn collection<'a>(
                     peer,
                     id,
                     installed.branch.as_ref().map(|(v, _)| v.branch_id),
-                    Some(asset),
+                    |_| Some(asset),
                 )?;
                 child.ui = Some(Ui::load(store, &child.plan, id)?);
                 let mut execution = live.execution();
@@ -1005,7 +1005,7 @@ impl Browser {
         delta: bool,
     ) -> Option<read::Rendered> {
         let plan = installed.plan.as_ref();
-        let mut windows = windows::Windows::default();
+        let mut windows = windows::Windows::new(installed);
         let saved = apply_controls(
             &self.controls,
             plan,
@@ -1045,10 +1045,7 @@ impl Browser {
         let project = project_windows(installed, assets)?;
         let assets_for_members;
         let members = if inputs::member_input(plan).is_some() {
-            assets_for_members = live
-                .application
-                .assets(live.core.store(), installed.hash)
-                .ok()?;
+            assets_for_members = windows.assets(live, installed.hash)?;
             let mut views = super::reads::mounted(plan, request.view, false)?.0;
             views.insert(request.view);
             collection(

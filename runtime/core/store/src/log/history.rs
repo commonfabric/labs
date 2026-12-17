@@ -244,8 +244,8 @@ pub(crate) fn read_batch_header(db: &Database, batch: u64) -> Result<Header> {
     Ok(header)
 }
 
-/// Reconstructs the latest retained batch within both clocks of a delivered
-/// render. A batch that only touched other users can share these positions.
+/// Reconstructs the latest state within both clocks of a delivered render.
+/// The first retained batch still holds the rows from just before it.
 pub fn rebuild_at_positions(
     snapshot: &Snapshot<'_>,
     generation: u64,
@@ -254,9 +254,11 @@ pub fn rebuild_at_positions(
     relations: &[RelationKey],
 ) -> Result<RebuiltState> {
     let db = snapshot.db();
-    let mut batch = head_batch(db)?;
+    check_generation(db, generation)?;
+    let head = head_batch(db)?;
+    let mut batch = head;
     let floor = history_floor(snapshot)?;
-    while batch > floor {
+    while batch > 0 && batch >= floor {
         let header = read_batch_header(db, batch)?;
         if header.space_position <= space
             && user.is_none_or(|(part, position)| {
@@ -267,7 +269,18 @@ pub fn rebuild_at_positions(
         }
         batch -= 1;
     }
-    rebuild_at_batch(snapshot, generation, batch, relations)
+    if batch < floor {
+        use crate::sequencer::change_floor;
+        if batch + 1 != floor
+            || space < change_floor(snapshot, 0)?
+            || matches!(user, Some((part, position)) if position < change_floor(snapshot, part)?)
+        {
+            return Err(Error::Format(
+                "Render positions are outside retained history",
+            ));
+        }
+    }
+    rewind(snapshot, head, batch, relations, None)
 }
 
 /// Rewinds the named relations from the snapshot's head to a retained batch.
@@ -285,7 +298,7 @@ pub(crate) fn rebuild_with_senders(
     generation: u64,
     target_batch: u64,
     relations: &[RelationKey],
-    mut origins: Option<&mut crate::binding::sender::Origins>,
+    origins: Option<&mut crate::binding::sender::Origins>,
 ) -> Result<RebuiltState> {
     let db = snapshot.db();
     check_generation(db, generation)?;
@@ -295,6 +308,17 @@ pub(crate) fn rebuild_with_senders(
         return Err(Error::Format("Target batch is outside retained history"));
     }
 
+    rewind(snapshot, head, target_batch, relations, origins)
+}
+
+fn rewind(
+    snapshot: &Snapshot<'_>,
+    head: u64,
+    target_batch: u64,
+    relations: &[RelationKey],
+    mut origins: Option<&mut crate::binding::sender::Origins>,
+) -> Result<RebuiltState> {
+    let db = snapshot.db();
     let mut state = RebuiltState::new();
     for &relation in relations {
         state.insert(

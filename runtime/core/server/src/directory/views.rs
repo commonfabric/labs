@@ -506,17 +506,17 @@ impl Live {
         id: [u8; 32],
         branch: Option<u64>,
     ) -> Option<InstancePlan> {
-        self.instance_with_asset(peer, id, branch, None)
+        self.instance_with_asset(peer, id, branch, |_| None)
     }
 
     /// A member reuses the consumer's verified imports after the same visibility,
     /// version and lineage checks as a direct request.
-    pub(super) fn instance_with_asset(
+    pub(super) fn instance_with_asset<'a>(
         &self,
         peer: &super::Peer,
         id: [u8; 32],
         branch: Option<u64>,
-        asset: Option<&crate::http::PlanAsset>,
+        asset: impl FnOnce(PlanHash) -> Option<&'a crate::http::PlanAsset>,
     ) -> Option<InstancePlan> {
         let id = Id::from_bytes(id);
         let (row, existence) = self.visible_instance(peer, id, branch)?;
@@ -544,7 +544,7 @@ impl Live {
             snapshot = Some((view, image));
         }
         let bytes = bytes.or_else(|| self.core.executable_bytes(hash).ok().flatten())?;
-        let plan = if let Some(asset) = asset {
+        let plan = if let Some(asset) = asset(hash) {
             if hash != asset.installed.verified().hash() {
                 return None;
             }

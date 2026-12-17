@@ -13,6 +13,7 @@ use commonfabric_core_kernel::Clearance;
 
 #[derive(Default)]
 pub(super) struct Windows {
+    branch: Option<u64>,
     pub origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     assets: BTreeMap<PlanHash, std::sync::Arc<PlanAssets>>,
     pub mounts: Vec<views::Mount>,
@@ -22,6 +23,13 @@ pub(super) struct Windows {
 }
 
 impl Windows {
+    pub(super) fn new(installed: &InstancePlan) -> Self {
+        Self {
+            branch: installed.branch.as_ref().map(|(view, _)| view.branch_id),
+            ..Default::default()
+        }
+    }
+
     pub(super) fn assets(
         &mut self,
         live: &Live,
@@ -75,12 +83,16 @@ impl Windows {
                             continue;
                         }
                         let id = projected::member(value)?;
-                        let mut installed = live.instance_plan(peer, *id.as_bytes(), None)?;
+                        let mut installed =
+                            live.instance_with_asset(peer, *id.as_bytes(), self.branch, |hash| {
+                                self.assets.get(&hash)?.installed_plan(hash)
+                            })?;
                         let hash = installed.hash;
                         let contract = host.interface.requires.get(interface)?;
                         let query = contract.queries.get(&ExportQueryId(view.0))?;
                         let assets = self.assets(live, hash)?;
-                        let provider = assets.entries.get(&hash)?.installed.verified();
+                        let asset = assets.installed_plan(hash)?;
+                        let provider = asset.installed.verified();
                         if !inputs::accepts(host, contract, &provider)
                             || !query.parameters.is_empty()
                         {
@@ -95,7 +107,9 @@ impl Windows {
                             &installed.plan,
                             *id.as_bytes(),
                         )?);
-                        let projection = live.composed(
+                        let mut execution = live.execution();
+                        execution.member_asset = Some(asset);
+                        let projection = execution.composed(
                             peer,
                             *id.as_bytes(),
                             &installed,
@@ -136,7 +150,8 @@ impl Windows {
                                     .get(use_id)
                                     .map(|o| *o.id.as_bytes())
                                     .unwrap_or(request.instance.as_slice().try_into().ok()?);
-                                let Some(source) = live.instance_plan(peer, origin, None) else {
+                                let Some(source) = live.instance_plan(peer, origin, self.branch)
+                                else {
                                     continue;
                                 };
                                 let Some(program) = compose::Program::load(live, &source) else {
@@ -580,14 +595,8 @@ impl Live {
     ) -> Option<Action> {
         let mut execution = self.execution();
         execution.render_positions = Some(action.positions);
-        let data = execution.project_for(
-            peer.session.principal,
-            Some(peer),
-            instance,
-            installed,
-            true,
-        )?;
-        let mut original = self.compose_projection(peer, installed, true, data, 0)?;
+        let mut original =
+            execution.composed(peer, instance, installed, true, LabelDictionary::new(), 0)?;
         self.review_action(
             peer,
             instance,
@@ -627,7 +636,7 @@ impl Live {
         let mut fresh;
         let (projection, dictionary) = match source {
             Review::Fresh(dictionary) => {
-                fresh = self.composed(
+                fresh = self.execution().composed(
                     peer,
                     instance,
                     &installed,

@@ -126,30 +126,28 @@ impl Policy {
         let labels = LabelStore::open(store)?;
         let mut relations = BTreeMap::new();
         let mut declarations = PolicySet::new();
-        for plan in store.retained_plans()? {
-            let lineage = plan.header.lineage;
+        for plan in store.retained_declarations()?.iter() {
+            let lineage = plan.lineage;
             if let Some(head) = store.active_plan(lineage)?
-                && head
-                    != commonfabric_core_ir::plan::executable_hash(&plan)
-                        .map_err(binding::Error::from)?
+                && head != plan.hash
             {
                 continue;
             }
-            for (relation, def) in plan.relations {
+            for (&relation, def) in &plan.relations {
                 let key = RelationKey { lineage, relation };
-                if relations.get(&key).is_some_and(|prior| prior != &def) {
+                if relations.get(&key).is_some_and(|prior| prior != def) {
                     return Err(Error::AmbiguousPlan(key));
                 }
-                relations.insert(key, def);
+                relations.insert(key, def.clone());
             }
-            for (id, def) in plan.policies {
+            for (&id, def) in &plan.policies {
                 let key = (lineage, id);
-                if declarations.get(&key).is_some_and(|old| old != &def)
+                if declarations.get(&key).is_some_and(|old| old != def)
                     && !labels.policies().contains_key(&key)
                 {
                     return Err(Error::PolicyUnavailable(key));
                 }
-                declarations.insert(key, def);
+                declarations.insert(key, def.clone());
             }
         }
         declarations.extend(labels.policies().clone());

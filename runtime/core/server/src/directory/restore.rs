@@ -615,7 +615,7 @@ pub(super) struct Journal {
     // A clean close can certify only the interval this writer observed.
     incomplete: bool,
     frame_bytes: u64,
-    pub(super) pending: bool,
+    pending: bool,
     checkpoint: CheckpointResult,
 }
 
@@ -704,7 +704,6 @@ impl Journal {
 
     pub(super) fn complete(slot: &mut Option<Self>, previous: bool) {
         if let Some(journal) = slot {
-            journal.pending |= journal.frames().is_ok_and(|frames| frames >= 512);
             journal.incomplete = previous;
         }
     }
@@ -752,6 +751,12 @@ impl Journal {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    // Ingress reservations and dispatch records append through independent
+    // connections. Check the shared WAL when the space turn ends.
+    pub(super) fn needs_maintenance(&self) -> bool {
+        self.pending || self.frames().is_ok_and(|frames| frames >= 512)
     }
 
     fn frames(&self) -> HostResult<u64> {
@@ -1841,5 +1846,69 @@ fn reused_wal_recovers_after_reader_release_and_bounds_the_next_large_write() ->
         .run()?;
     assert!(journal.maintain(4096)?.is_none());
     assert!(!journal.pending);
+    Ok(())
+}
+
+#[tokio::test]
+async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
+    use commonfabric_core_store::outbox::{Binding, Reservation};
+
+    let root = tempfile::tempdir()?;
+    let (directory, id) = super::application::test_directory(root.path())?;
+    let shared = &directory.shared;
+    let mut turn = shared.turn(id).await;
+    turn.slot.wake(shared, id)?;
+    let live = turn.slot.live.as_mut().unwrap();
+    let worker = &mut live.application;
+    let previous = Journal::begin(&mut worker.journal, live.core.store())?;
+    let journal = worker.journal.as_ref().unwrap();
+    capture_changes(
+        &journal.source,
+        &journal.log,
+        live.instance,
+        &live.core.store().authority_records()?,
+    )?;
+    Journal::complete(&mut worker.journal, previous);
+    let path = worker.journal.as_ref().unwrap().path.clone();
+    assert!(!worker.needs_maintenance());
+
+    for dispatch in [false, true] {
+        let mut checkpoints = 0;
+        for number in 1..=1050 {
+            if dispatch {
+                let attempt = Attempt {
+                    number,
+                    reservation: Reservation {
+                        idempotency_key: [1; 32],
+                        sink_id: [2; 32],
+                        digest: [3; 32],
+                        principal: id,
+                        binding: Binding {
+                            grant: [4; 32],
+                            idempotent: true,
+                            response_label: Default::default(),
+                            instance: [5; 32],
+                            handler: 0,
+                            owning_row: None,
+                        },
+                        reserved_at_ms: 0,
+                    },
+                    egress: None,
+                };
+                capture_attempt(&path, &attempt, &[])?;
+            } else {
+                append_bound(&path, u64::from(number))?;
+            }
+            if worker.needs_maintenance() {
+                assert!(worker.maintain(&mut live.core)?.is_none());
+                checkpoints += 1;
+            }
+            assert!(
+                worker.journal.as_ref().unwrap().frames()? < 512,
+                "dispatch={dispatch}"
+            );
+        }
+        assert!(checkpoints >= 2);
+    }
     Ok(())
 }

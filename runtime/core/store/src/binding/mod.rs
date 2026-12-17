@@ -34,7 +34,8 @@ use std::{
 };
 
 use commonfabric_core_ir::plan::{
-    ExecutablePlan, LineageId, PlanHash, RelationId, encode_executable, executable_hash,
+    ExecutablePlan, LineageId, PlanHash, PolicyDef, PolicyId, RelationDef, RelationId,
+    encode_executable, executable_hash,
 };
 use rusqlite::{OpenFlags, Transaction, TransactionBehavior, params};
 
@@ -417,6 +418,20 @@ impl TextMerges {
         }
         Ok(merges)
     }
+}
+
+/// The declarations history reads need from one retained executable.
+pub struct PlanDeclarations {
+    pub lineage: LineageId,
+    pub relations: BTreeMap<RelationId, RelationDef>,
+    pub(crate) hash: PlanHash,
+    pub(crate) policies: BTreeMap<PolicyId, PolicyDef>,
+}
+
+struct DeclarationCache {
+    version: i64,
+    changes: u64,
+    plans: Arc<[PlanDeclarations]>,
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
@@ -829,6 +844,45 @@ impl Store {
             crate::log::meta(&self.db, "batch")?,
             version,
         ))
+    }
+
+    /// Shares immutable declarations across branch reads. Active versions,
+    /// labels and overrides are resolved independently for each read.
+    pub fn retained_declarations(&self) -> Result<Arc<[PlanDeclarations]>> {
+        // Both counters belong to this connection. Only cache committed
+        // snapshots so a rollback cannot leave provisional declarations.
+        let changes = self.db.db.total_changes();
+        let version = self
+            .db
+            .query("PRAGMA data_version", [], |r| r.get::<_, i64>(0))?[0];
+        let committed = self.db.db.is_autocommit();
+        if committed
+            && let Some(cache) = self.db.declarations.borrow().as_ref()
+            && cache.version == version
+            && cache.changes == changes
+        {
+            return Ok(cache.plans.clone());
+        }
+        let plans = self
+            .retained_plans()?
+            .into_iter()
+            .map(|plan| {
+                Ok(PlanDeclarations {
+                    hash: executable_hash(&plan)?,
+                    lineage: plan.header.lineage,
+                    relations: plan.relations,
+                    policies: plan.policies,
+                })
+            })
+            .collect::<Result<Arc<[_]>>>()?;
+        if committed {
+            self.db.declarations.replace(Some(DeclarationCache {
+                version,
+                changes,
+                plans: plans.clone(),
+            }));
+        }
+        Ok(plans)
     }
 
     /// Returns retained executables for adopting an installation without a descriptor.

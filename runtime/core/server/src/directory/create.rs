@@ -403,6 +403,13 @@ impl Drop for Turn {
                 .any(|s| s.peer.strong_count() != 0)
                 || live.engine.as_ref().is_some_and(|e| e.active() > 0)
         });
+        // The lease drops after the writer unlocks. Wake maintenance then.
+        self.lease.maintenance = !self.sweeping
+            && self
+                .slot
+                .live
+                .as_ref()
+                .is_some_and(|live| live.application.needs_maintenance());
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -412,13 +419,6 @@ impl Drop for Turn {
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         resident.fenced = matches!(self.slot.record, Registration::Fenced);
-        // The lease drops after the writer unlocks. Wake maintenance then.
-        self.lease.maintenance = !self.sweeping
-            && self
-                .slot
-                .live
-                .as_ref()
-                .is_some_and(|live| live.application.needs_maintenance());
         if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }

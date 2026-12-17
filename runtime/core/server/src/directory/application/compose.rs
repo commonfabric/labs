@@ -670,7 +670,9 @@ impl Live {
         }
         Some(nested.provider_expiry)
     }
+}
 
+impl Execution<'_> {
     pub(super) fn composed(
         &self,
         peer: &Peer,
@@ -683,7 +685,7 @@ impl Live {
         if depth >= 12 {
             return None;
         }
-        let current = self.execution().project_with(
+        let current = self.project_with(
             peer.session.principal,
             Some(peer),
             instance,
@@ -692,9 +694,12 @@ impl Live {
             labels,
             None,
         )?;
-        self.compose_projection(peer, installed, skip, current, depth)
+        self.live?
+            .compose_projection(peer, installed, skip, current, depth)
     }
+}
 
+impl Live {
     pub(super) fn compose_projection(
         &self,
         peer: &Peer,
@@ -817,7 +822,7 @@ impl Live {
             }
             let provider = Program::load(self, &target)?;
             let pd = provider.declaration();
-            let mut nested = self.composed(
+            let mut nested = self.execution().composed(
                 peer,
                 *id.as_bytes(),
                 &target,

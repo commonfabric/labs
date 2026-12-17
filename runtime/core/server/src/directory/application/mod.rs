@@ -263,7 +263,7 @@ impl Worker {
     }
 
     pub(super) fn needs_maintenance(&self) -> bool {
-        self.journal.as_ref().is_some_and(|j| j.pending) || self.low_ingress()
+        self.journal.as_ref().is_some_and(|j| j.needs_maintenance()) || self.low_ingress()
     }
 
     fn low_ingress(&self) -> bool {
@@ -283,7 +283,7 @@ impl Worker {
             super::measurement::record(super::measurement::Observation::IngressReplenished);
         }
         if let Some(journal) = &mut self.journal
-            && journal.pending
+            && journal.needs_maintenance()
         {
             return journal.maintain(4096);
         }
@@ -549,7 +549,8 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
     ) -> Option<Projection> {
-        self.composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
+        self.execution()
+            .composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
     }
 
     /// Limits the consumer before resolving the handles selected by its view.
@@ -1936,15 +1937,14 @@ pub(crate) fn bind_locked_inputs(
     (resolved == bindings.len()).then_some(())
 }
 
-#[tokio::test]
-async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> {
+#[cfg(test)]
+pub(super) fn test_directory(root: &std::path::Path) -> HostResult<(super::Directory, [u8; 32])> {
     use commonfabric_core_abi::space::Genesis;
     use commonfabric_core_exec::space_instance::PrincipalId;
     use commonfabric_core_identity::SigningKey;
 
-    let root = tempfile::tempdir()?;
     let directory = super::Directory::open(
-        root.path(),
+        root,
         CreationPolicy {
             default: Some(1),
             ..Default::default()
@@ -1961,6 +1961,13 @@ async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> 
     };
     genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
     directory.create(PrincipalId(id), &genesis)?;
+    Ok((directory, id))
+}
+
+#[tokio::test]
+async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> {
+    let root = tempfile::tempdir()?;
+    let (directory, id) = test_directory(root.path())?;
     let shared = &directory.shared;
     let mut first = shared.turn(id).await;
     first.slot.wake(shared, id)?;

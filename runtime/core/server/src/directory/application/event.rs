@@ -1050,10 +1050,23 @@ impl Live {
                     let payload = envelope
                         .payload(anchor, None, commonfabric_core_identity::sha256)
                         .map_err(|_| binding::Error::Format("Invalid review payload"))?;
+                    // A deleted owner can prevent current authorization entirely.
+                    // Recover the signed delivery for audit only, before any paired setter.
+                    let slice = execution.render_slice.take().or_else(|| {
+                        if branch.is_some()
+                            || !installed.plan.interface.reviewed_writers.contains(&handler)
+                        {
+                            return None;
+                        }
+                        let action = crate::directory::gesture::challenge(peer, message)?;
+                        let original =
+                            self.original_action(peer, instance, handler, &action, &installed)?;
+                        crate::directory::gesture::original_slice(peer, message, &original)
+                    });
                     if let Some(outcome) = admit_review(
                         &mut queued,
                         &payload,
-                        execution.render_slice.take().as_deref().unwrap_or_default(),
+                        slice.as_deref().unwrap_or_default(),
                         paired.as_ref().map(|(e, _)| e.byte_len()),
                         signature,
                     ) {
@@ -1910,21 +1923,6 @@ impl Execution<'_> {
                         .as_ref()
                         .map(|(_, t)| (t, installed.hash, handler, event.ingress)),
                 );
-                // A paired setter is already visible to authorization. Audit
-                // the signed delivery before that prefix and any later commits.
-                if matches!(
-                    approval,
-                    Err(commonfabric_core_kernel::trusted::Refusal::Digest)
-                ) && let Some((action, _)) = &template
-                    && let Some(live) = self.live
-                {
-                    self.render_slice.set(
-                        live.original_action(peer, instance, handler, action, installed)
-                            .and_then(|original| {
-                                crate::directory::gesture::original_slice(peer, message, &original)
-                            }),
-                    );
-                }
                 let approval = approval
                     .map_err(|_| review_failure(peer, message))?
                     .ok_or_else(|| review_failure(peer, message))?;
@@ -2447,6 +2445,7 @@ impl Execution<'_> {
                 super::compose::Program::load(live, forwarded).ok_or(ReasonClass::Invalid)?;
             let destination = provider.declaration();
             let mut recipient = live
+                .execution()
                 .composed(peer, id, forwarded, false, labels, 0)
                 .ok_or(ReasonClass::Policy)?;
             let mut frame = recipient.frame(forwarded.hash).ok_or(ReasonClass::Policy)?;

@@ -239,7 +239,7 @@ pub(super) fn public_base(
     if !branch.events().is_empty() || !branch.overrides().is_empty() {
         return Some(());
     }
-    let retained = store.retained_plans().ok()?;
+    let retained = store.retained_declarations().ok()?;
     for (&key, rows) in base {
         let def = &plan.relations[&key.relation];
         let p = &def.policies;
@@ -252,12 +252,11 @@ pub(super) fn public_base(
             || def.fields.values().any(|f| {
                 f.floor.is_some() || f.ty.requires_integrity.is_some() || f.write_ceiling.is_some()
             })
-            || !retained.iter().any(|v| {
-                v.header.lineage == key.lineage && v.relations.get(&key.relation) == Some(def)
-            })
+            || !retained
+                .iter()
+                .any(|v| v.lineage == key.lineage && v.relations.get(&key.relation) == Some(def))
             || retained.iter().any(|v| {
-                v.header.lineage == key.lineage
-                    && v.relations.get(&key.relation).is_some_and(|d| d != def)
+                v.lineage == key.lineage && v.relations.get(&key.relation).is_some_and(|d| d != def)
             })
         {
             continue;
