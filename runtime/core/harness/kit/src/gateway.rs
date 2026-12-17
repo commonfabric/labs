@@ -740,7 +740,9 @@ impl Gateway {
         let (state, _waited) = self
             .shared
             .changed
-            .wait_timeout_while(state, WRITE_LIMIT, |state| state.writing > 0)
+            .wait_timeout_while(state, WRITE_LIMIT.saturating_add(self.delay), |state| {
+                state.writing > 0
+            })
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         state.recorded.clone()
     }
