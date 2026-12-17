@@ -14,7 +14,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, Scope, TemplateNode};
+use commonfabric_core_ir::plan::{ExecutablePlan, Scope, TemplateNode, VerbId};
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
@@ -575,6 +575,13 @@ pub(super) fn handles(
         || !plan.plan.interface.opened_handlers.is_empty()
         || accepts_files(&plan.plan)
         || linked_child(live,&plan)
+        // Without a mounted plan, exported calls name a verb. The directory
+        // resolves its handler and checks the caller's grant.
+        || matches!(message, ClientMessage::Event(m)
+            if m.plan.is_some()
+                && !crate::exec_core::is_refresh(m)
+                && plan.plan.interface.verbs.contains_key(&VerbId(m.handler))
+                && !live.engine.as_ref().is_some_and(|e| e.delivered(peer, plan.hash.0)))
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
         // An indexed page of plain scalar rows carries confirmed storage
         // keys for prediction and the directory's scan-limit disclosure.
