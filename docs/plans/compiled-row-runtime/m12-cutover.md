@@ -61,6 +61,7 @@ something others depend on. Each is confirmed by the owner before it runs.
   configuration, deployment, backup, "Observability". The deployment
   documents indexed in `docs/development/README.md`.
 - **Rules.** A backup is restored once, as a test, before the switch.
+- **Tests.** T-SERVER-14's backup and deployment-restore cases.
 
 ### M12.3 The switch
 

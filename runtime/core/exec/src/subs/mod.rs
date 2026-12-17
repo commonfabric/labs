@@ -603,17 +603,19 @@ fn evaluate(
             };
             frame.check_view(evaluator, view, args, &request.display)?;
             let output = if let Some(window) = window
-                && evaluator.delivered.is_some()
-                && let Some(output) = evaluator.delivered_slot(
+                && let Some(output) = evaluator.delivered_window(
                     view.query,
-                    crate::client::views::window_id(plan, window)?,
+                    window,
                     args,
-                ) {
+                    frame.labels,
+                    frame.fuel,
+                    frame.counters,
+                )? {
                 Rc::new(output.clone())
             } else {
                 let output = frame.query(evaluator, view.query, args)?;
                 match window {
-                    Some(window) => Rc::new(evaluator.template_window(
+                    Some(window) => Rc::new(evaluator.window_from_rows(
                         view.query,
                         window,
                         args,

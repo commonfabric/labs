@@ -660,6 +660,7 @@ async fn canceling_a_run_closes_the_connection_of_a_slow_stream_at_once() {
         };
         let (result, ()) = tokio::join!(ask.send(&*gateway), cancel);
         let failure = checked(result.unwrap_err());
+        assert!(failure.canceled);
         assert_eq!(failure.message, "The model request was canceled.");
         assert_eq!(failure.retry_after_ms, None);
         assert!(started.elapsed() < Duration::from_secs(5));

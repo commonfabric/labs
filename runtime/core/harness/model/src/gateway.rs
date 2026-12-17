@@ -953,7 +953,7 @@ impl Gateway for ModelGateway {
                 // Leaving this branch drops the attempt and with it the
                 // connection, so nothing more is received or paid for
                 // (AGENT-18).
-                () = request.canceled.canceled() => Err(failure::canceled()),
+                () = request.canceled.canceled() => Err(GatewayFailure::canceled()),
                 result = self.attempt(request, parts, wait, &mut redactor) => result,
             };
             result.map_err(|mut failure| {

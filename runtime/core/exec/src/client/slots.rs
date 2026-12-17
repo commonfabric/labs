@@ -241,11 +241,11 @@ impl Trees {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
+        evaluator: &Evaluator,
         roots: &mut RenderBatch,
         out: &mut Vec<Command>,
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
-        identity: &SpaceIdentity,
     ) -> Result<(), Refusal> {
         let tree = self.trees.entry(id).or_default();
         let commands = tree.windows.get_or_insert_default().paint(
@@ -254,10 +254,10 @@ impl Trees {
             root,
             plans,
             mounts,
+            evaluator,
             roots,
             labels,
             counters,
-            identity,
             &mut tree.ids,
         )?;
         self.translate(id, commands.into_iter(), out)

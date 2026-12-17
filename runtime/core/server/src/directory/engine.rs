@@ -3,18 +3,19 @@
 
 use super::{
     Peer, SpaceId,
-    create::{CreationPolicy, Live},
+    create::{CreationPolicy, Live, Shared, SpaceSlot},
 };
 use crate::{
     HostResult,
-    exec_core::{ExecSpaceCore, Worlds, install},
+    exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
     http::PlanAssets,
-    protocol::{ClientMessage, with_generation},
-    queue::{Paused, Queue, Running, SpaceConfig},
+    protocol::{ClientMessage, ServerMessage, with_generation},
+    queue::{EventBatch, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{ExecutablePlan, Scope, SinkClass, TemplateNode};
+use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -44,12 +45,154 @@ struct Client {
     presence_position: Option<commonfabric_core_kernel::MemoPosition>,
 }
 
+// A projection contains Rc values. Keep it on one worker even when the
+// next directory turn arrives on a different thread. The space turn bounds
+// each engine to one outstanding job and stays held through publication.
+type Job = Box<dyn FnOnce(&mut BTreeMap<SpaceId, Worlds>) + Send>;
+struct Worker {
+    send: Arc<std::sync::mpsc::Sender<Job>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+pub(super) struct WorldPool {
+    workers: std::sync::Mutex<std::collections::VecDeque<Worker>>,
+}
+
+impl WorldPool {
+    pub(super) fn new(count: usize) -> HostResult<Self> {
+        let mut pool = Self {
+            workers: Default::default(),
+        };
+        for _ in 0..count {
+            let (send, jobs) = std::sync::mpsc::channel::<Job>();
+            let thread = std::thread::Builder::new()
+                .name("row-engine".into())
+                .spawn(move || {
+                    let mut spaces = BTreeMap::new();
+                    for job in jobs {
+                        job(&mut spaces);
+                    }
+                })?;
+            pool.workers
+                .get_mut()
+                .expect("engine workers")
+                .push_back(Worker {
+                    send: Arc::new(send),
+                    thread,
+                });
+        }
+        Ok(pool)
+    }
+
+    fn attach(&self, id: SpaceId) -> HostResult<Arc<EngineWorlds>> {
+        let mut workers = self.workers.lock().expect("engine workers");
+        let worker = Arc::downgrade(&workers.front().ok_or("Engine pool stopped")?.send);
+        workers.rotate_left(1);
+        Ok(Arc::new(EngineWorlds { id, worker }))
+    }
+
+    pub(super) fn shutdown(&self) {
+        let workers = std::mem::take(&mut *self.workers.lock().expect("engine workers"));
+        for Worker { send, thread } in workers {
+            drop(send);
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for WorldPool {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+struct Interrupted {
+    prior: u64,
+    batch: Arc<EventBatch>,
+    limits: Limits,
+    retry: Option<usize>,
+    subscriptions: Option<Arc<RetrySubscriptions>>,
+}
+
+pub(super) struct EnginePanic(Option<Interrupted>);
+
+impl std::fmt::Debug for EnginePanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
+
+impl std::fmt::Display for EnginePanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Engine turn failed")
+    }
+}
+
+impl std::error::Error for EnginePanic {}
+
+struct EngineWorlds {
+    id: SpaceId,
+    // Parked or idle engines must not keep a queue open during shutdown.
+    worker: Weak<std::sync::mpsc::Sender<Job>>,
+}
+
+impl EngineWorlds {
+    #[cfg(test)]
+    fn run<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Worlds) -> HostResult<T> + Send + 'static,
+    ) -> HostResult<T> {
+        self.run_tracked(move |worlds, _| step(worlds))
+    }
+
+    fn run_tracked<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Worlds, &mut Option<Interrupted>) -> HostResult<T> + Send + 'static,
+    ) -> HostResult<T> {
+        let id = self.id;
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let (send, reply) = std::sync::mpsc::sync_channel(1);
+        self.worker
+            .upgrade()
+            .ok_or("Engine pool stopped")?
+            .send(Box::new(move |spaces| {
+                let _guard = runtime.as_ref().map(|handle| handle.enter());
+                let mut interrupted = None;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    step(spaces.entry(id).or_default(), &mut interrupted)
+                }))
+                .unwrap_or_else(|_| {
+                    // The step owns the engine and writer. Discard its projection
+                    // before returning the fault to the directory turn.
+                    spaces.remove(&id);
+                    Err(EnginePanic(interrupted).into())
+                });
+                let _ = send.send(result);
+            }))
+            .map_err(|_| "Engine worker stopped")?;
+        reply.recv()?
+    }
+}
+
+impl Drop for EngineWorlds {
+    fn drop(&mut self) {
+        // Retirement and reattachment are ordered by the same space turn.
+        let id = self.id;
+        if let Some(worker) = self.worker.upgrade() {
+            let _ = worker.send(Box::new(move |spaces| {
+                spaces.remove(&id);
+            }));
+        }
+    }
+}
+
 pub(super) struct Engine {
     id: SpaceId,
     root: commonfabric_core_store::instances::Instance,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
     core: ExecSpaceCore,
+    worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
     paused: Option<Paused>,
 }
@@ -67,14 +210,19 @@ impl Engine {
     ) -> Option<&commonfabric_core_ir::plan::ExecutablePlan> {
         self.core.matching_plan(hash, bytes)
     }
+}
 
-    pub(super) fn retire(self) {
-        for client in self.clients.into_values() {
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for client in self.clients.values() {
             if let Some(peer) = client.peer.upgrade() {
                 peer.closed.cancel();
             }
         }
     }
+}
+
+impl Engine {
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
         use crate::queue::SpaceCore;
         self.clients.get(&peer.id).is_some_and(|client| {
@@ -239,9 +387,7 @@ pub(super) fn handles(
 
 impl Live {
     pub(super) fn retire_engine(&mut self) {
-        if let Some(engine) = self.engine.take() {
-            engine.retire();
-        }
+        self.engine = None;
     }
 
     pub(super) fn engine_turn(
@@ -289,58 +435,21 @@ impl Live {
         }
         let mut store = self.core.into_store()?;
         if self.engine.is_none() {
-            let assets = PlanAssets::from_store(&store, root.plan)?;
-            let seed = install::bindings(
-                &store,
-                assets.entries[&root.plan].installed.verified().executable(),
-            )?;
-            let founder = store.root_founder()?.unwrap_or(actor);
-            let space = SpaceInstance::open(store, policy.sender_role)?;
-            let mut principals: Vec<_> = space
-                .members(founder)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|m| match m.subject {
-                    Subject::Principal(p) => Some(p),
-                    _ => None,
-                })
-                .collect();
-            if !principals.contains(&actor) {
-                principals.push(actor);
-            }
-            store = space.into_store()?;
-            let config = SpaceConfig {
-                id: id.to_vec(),
-                database: Default::default(),
-                limits: peer.limits.clone(),
-            };
-            let queue = config.queue(true)?;
-            let members = super::application::Members::new(&store, &assets, &seed)?;
-            let mut core = ExecSpaceCore::new(assets, principals, seed);
-            for (target, ceiling) in &policy.outcome_policies {
-                core.set_outcome_policy(
-                    crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
-                    *ceiling,
-                );
-            }
-            core.route_roots(
-                id,
-                commonfabric_core_exec::roles::SpaceRoles::new(store.members()),
-                self.application.homes.clone(),
-            );
-            let running =
-                Running::from_store(store, &config, &mut core, &queue, Some(self.generation))?;
-            let (writer, paused) = running.pause()?;
-            store = writer;
-            self.engine = Some(Engine {
-                id,
+            let directory = self
+                .application
+                .directory
+                .upgrade()
+                .ok_or("Directory stopped")?;
+            let (engine, writer) = Engine::open(
+                store,
+                &directory,
                 root,
-                queue,
-                core,
-                members,
-                paused: Some(paused),
-                clients: BTreeMap::new(),
-            });
+                actor,
+                peer.limits.clone(),
+                self.generation,
+            )?;
+            store = writer;
+            self.engine = Some(engine);
         }
         let engine = self.engine.as_mut().unwrap();
 
@@ -406,7 +515,7 @@ impl Live {
             engine.clients[&peer.id].session.expect_reply();
         }
         queue.request(engine.clients[&peer.id].session.clone(), message, size)?;
-        self.core = Self::pump(engine, store, policy, self.generation)?;
+        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         if writing {
             self.publish_response(*root.id.as_bytes())?;
         }
@@ -428,36 +537,154 @@ impl Live {
                 }
             }
             let store = self.core.into_store()?;
-            self.core = Self::pump(engine, store, policy, self.generation)?;
+            self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         }
         self.publish_home(home)?;
         Ok(self)
     }
 
     fn pump(
-        engine: &mut Engine,
+        slot: &mut Option<Engine>,
         store: commonfabric_core_store::binding::Store,
         policy: &CreationPolicy,
         generation: u64,
     ) -> HostResult<SpaceInstance> {
-        let queue = &engine.queue;
-        let mut running = engine.paused.take().unwrap().resume(store);
+        let engine = slot.take().expect("active engine");
+        let (engine, store) = engine.pump(store, generation)?;
+        *slot = Some(engine);
+        let mut core = SpaceInstance::open(store, policy.sender_role)?;
+        policy.configure(&mut core);
+        Ok(core)
+    }
+}
+
+impl Engine {
+    fn open(
+        mut store: Store,
+        directory: &Shared,
+        root: Instance,
+        actor: PrincipalId,
+        limits: Limits,
+        generation: u64,
+    ) -> HostResult<(Self, Store)> {
+        let policy = &directory.policy;
+        let assets = PlanAssets::from_store(&store, root.plan)?;
+        let seed = install::bindings(
+            &store,
+            assets.entries[&root.plan].installed.verified().executable(),
+        )?;
+        let founder = store.root_founder()?.unwrap_or(actor);
+        let space = SpaceInstance::open(store, policy.sender_role)?;
+        let id = space.space_id();
+        let mut principals: Vec<_> = space
+            .members(founder)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| match m.subject {
+                Subject::Principal(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        if !principals.contains(&actor) {
+            principals.push(actor);
+        }
+        store = space.into_store()?;
+        let config = SpaceConfig {
+            id: id.to_vec(),
+            database: Default::default(),
+            limits,
+        };
+        let queue = config.queue(true)?;
+        let members = super::application::Members::new(&store, &assets, &seed)?;
+        let mut core = ExecSpaceCore::new(assets, principals, seed);
+        #[cfg(test)]
+        {
+            core.before_invoke = policy.before_invoke.clone();
+        }
+        for (target, ceiling) in &policy.outcome_policies {
+            core.set_outcome_policy(
+                crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
+                *ceiling,
+            );
+        }
+        core.route_roots(
+            id,
+            commonfabric_core_exec::roles::SpaceRoles::new(store.members()),
+            directory.homes.clone(),
+        );
+        let running = Running::from_store(store, &config, &mut core, &queue, Some(generation))?;
+        let (writer, paused) = running.pause()?;
+        Ok((
+            Engine {
+                id,
+                root,
+                queue,
+                core,
+                worlds: directory.worlds.attach(id)?,
+                members,
+                paused: Some(paused),
+                clients: BTreeMap::new(),
+            },
+            writer,
+        ))
+    }
+
+    fn pump(
+        mut self,
+        store: commonfabric_core_store::binding::Store,
+        generation: u64,
+    ) -> HostResult<(Self, commonfabric_core_store::binding::Store)> {
+        self.worlds.clone().run_tracked(move |worlds, interrupted| {
+            // Move only the affected demands on unwind. The engine still owns
+            // the clients and cancels their connections when it drops.
+            let store = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.drain(store, worlds, generation, interrupted)
+            }))
+            .unwrap_or_else(|panic| {
+                if let Some(batch) = interrupted {
+                    batch.subscriptions = Some(self.core.take_subscriptions(&batch.batch.events));
+                }
+                std::panic::resume_unwind(panic)
+            })?;
+            Ok((self, store))
+        })
+    }
+
+    fn drain(
+        &mut self,
+        store: commonfabric_core_store::binding::Store,
+        worlds: &mut Worlds,
+        generation: u64,
+        interrupted: &mut Option<Interrupted>,
+    ) -> HostResult<commonfabric_core_store::binding::Store> {
+        let queue = &self.queue;
+        let mut running = self.paused.take().unwrap().resume(store);
         loop {
             while let Some(step) = queue.take_step() {
-                let source = engine
+                if let Some(batch) = step.batch() {
+                    *interrupted = Some(Interrupted {
+                        prior: running.durable_batch()?,
+                        batch,
+                        limits: queue.limits.clone(),
+                        retry: None,
+                        subscriptions: None,
+                    });
+                }
+                let source = self
                     .members
                     .as_ref()
                     .map(|m| m.source(running.store()))
                     .transpose()?;
-                let run = || running.step(queue, &mut engine.core, &mut Worlds::default(), step);
+                let run = || running.step(queue, &mut self.core, worlds, step);
                 if let Some(source) = source {
                     commonfabric_core_exec::client::member::with_source(source, run)?;
                 } else {
                     run()?;
                 }
+                *interrupted = None;
             }
             let mut resync = false;
-            for client in engine.clients.values_mut() {
+            for client in self.clients.values_mut() {
                 let Some(peer) = client.peer.upgrade() else {
                     continue;
                 };
@@ -466,31 +693,31 @@ impl Live {
                     continue;
                 }
                 if let Some(relay) = peer.presence.get()
-                    && let Some(reads) = engine.core.presence_updates(
+                    && let Some(reads) = self.core.presence_updates(
                         client.session.acting,
-                        engine.id,
+                        self.id,
                         peer.verified.cap(),
                         running.policy_position(),
                         &mut client.presence_position,
                     )
                 {
-                    relay.replace(peer.id, engine.id, reads);
+                    relay.replace(peer.id, self.id, reads);
                 }
                 while let Ok(wake) = client.output.try_recv() {
                     if let Some(bytes) = client.session.next_write(Some(wake)) {
-                        if let Ok(message) = crate::protocol::ServerMessage::decode(&bytes) {
-                            peer.ids.lock().unwrap().delivery(engine.id, &message);
+                        let message = ServerMessage::decode(&bytes);
+                        if let Ok(message) = &message {
+                            peer.ids.lock().unwrap().delivery(self.id, message);
                         }
-                        if matches!(
-                            crate::protocol::ServerMessage::decode(&bytes),
-                            Ok(crate::protocol::ServerMessage::Refusal(_))
-                        ) || matches!(
-                            bytes.get(5),
-                            Some(
-                                &commonfabric_core_abi::collaborative::TEXT
-                                    | &commonfabric_core_abi::collaborative::PRESENCE
+                        if matches!(message, Ok(ServerMessage::Refusal(_)))
+                            || matches!(
+                                bytes.get(5),
+                                Some(
+                                    &commonfabric_core_abi::collaborative::TEXT
+                                        | &commonfabric_core_abi::collaborative::PRESENCE
+                                )
                             )
-                        ) {
+                        {
                             peer.send(bytes);
                         } else {
                             peer.send(with_generation(bytes, generation)?);
@@ -507,10 +734,126 @@ impl Live {
             }
         }
         let (store, paused) = running.pause()?;
-        engine.paused = Some(paused);
-        let mut core = SpaceInstance::open(store, policy.sender_role)?;
-        policy.configure(&mut core);
-        Ok(core)
+        self.paused = Some(paused);
+        Ok(store)
+    }
+}
+
+impl EnginePanic {
+    pub(super) fn recover(
+        &mut self,
+        slot: &mut SpaceSlot,
+        directory: Weak<Shared>,
+        id: SpaceId,
+    ) -> HostResult<()> {
+        let Some(mut interrupted) = self.0.take() else {
+            return Ok(());
+        };
+        let directory = directory.upgrade().ok_or("Directory stopped")?;
+        loop {
+            slot.wake(&directory, id)?;
+            let live = slot.live.as_ref().ok_or("Missing space")?;
+            // A panic during publication can follow a successful commit.
+            // The space turn excludes other writers between these two heads.
+            let head = live.core.store().read(|s| s.image_positions())?.batch;
+            let committed = match head.checked_sub(interrupted.prior) {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err("Unexpected batch during panic recovery".into()),
+            };
+            let start = match interrupted.retry {
+                None if committed => return Ok(()),
+                None => 0,
+                Some(index) => index + 1,
+            };
+            let generation = live.generation;
+            let mut store = slot.live.take().unwrap().core.into_store()?;
+            if !committed && let Some(index) = interrupted.retry {
+                crate::exec_core::record_fault(
+                    &mut store,
+                    &interrupted.batch.events[index],
+                    &interrupted.limits,
+                )?;
+            }
+            if start == interrupted.batch.events.len() {
+                drop(store);
+                return slot.wake(&directory, id);
+            }
+            match interrupted.retry_from(store, &directory, generation, start) {
+                Ok(()) => return slot.wake(&directory, id),
+                Err(mut error) => {
+                    let Some(next) = error.downcast_mut::<EnginePanic>().and_then(|e| e.0.take())
+                    else {
+                        return Err(error);
+                    };
+                    interrupted = next;
+                }
+            }
+        }
+    }
+}
+
+impl Interrupted {
+    // Keep the admitted inputs, including ingress, time and randomness. A
+    // healthy replacement engine can sequence the rest one event at a time.
+    fn retry_from(
+        self,
+        store: Store,
+        directory: &Shared,
+        generation: u64,
+        start: usize,
+    ) -> HostResult<()> {
+        let root = store.read(|s| s.root_instance())?.ok_or("Missing root")?;
+        let (mut engine, store) = Engine::open(
+            store,
+            directory,
+            root,
+            self.batch.events[start].session.principal,
+            self.limits.clone(),
+            generation,
+        )?;
+        engine.core.retry_subscriptions(
+            self.subscriptions
+                .clone()
+                .ok_or("Missing interrupted subscriptions")?,
+        );
+        engine
+            .worlds
+            .clone()
+            .run_tracked(move |worlds, interrupted| {
+                let mut running = engine.paused.take().unwrap().resume(store);
+                for index in start..self.batch.events.len() {
+                    let event = &self.batch.events[index];
+                    let (authority, _) = self.batch.sessions[index]
+                        .delivery
+                        .get()
+                        .ok_or("Missing session authority")?;
+                    engine
+                        .core
+                        .authorities()
+                        .insert(event.session.id, authority.clone());
+                    *interrupted = Some(Interrupted {
+                        prior: running.durable_batch()?,
+                        batch: self.batch.clone(),
+                        limits: self.limits.clone(),
+                        retry: Some(index),
+                        subscriptions: self.subscriptions.clone(),
+                    });
+                    let source = engine
+                        .members
+                        .as_ref()
+                        .map(|m| m.source(running.store()))
+                        .transpose()?;
+                    let mut run = || running.retry(&mut engine.core, worlds, event);
+                    if let Some(source) = source {
+                        commonfabric_core_exec::client::member::with_source(source, run)?;
+                    } else {
+                        run()?;
+                    }
+                    *interrupted = None;
+                }
+                Ok(())
+            })
     }
 }
 
@@ -541,7 +884,7 @@ impl Live {
         }
         let (store, paused) = running.pause()?;
         engine.paused = Some(paused);
-        self.core = Self::pump(engine, store, policy, self.generation)?;
+        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         Ok(self)
     }
 
@@ -551,7 +894,12 @@ impl Live {
         {
             engine.core.authorities().remove(&client.session.acting.id);
             engine.queue.disconnect(&client.session);
-            self.core = Self::pump(engine, self.core.into_store()?, policy, self.generation)?;
+            self.core = Self::pump(
+                &mut self.engine,
+                self.core.into_store()?,
+                policy,
+                self.generation,
+            )?;
         }
         Ok(self)
     }
@@ -602,5 +950,624 @@ impl Peer {
                 }
             });
         }
+    }
+}
+
+#[tokio::test]
+async fn a_space_panic_spares_the_only_lookup_worker_and_other_projections() -> HostResult<()> {
+    // Set the worker count in a child process so other tests keep their environment.
+    const TEST: &str =
+        "directory::engine::a_space_panic_spares_the_only_lookup_worker_and_other_projections";
+    if std::env::var("CF_DIRECTORY_WORKERS").as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST])
+            .env("CF_DIRECTORY_WORKERS", "1")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let directory = super::Directory::open(dir.path(), Default::default())?;
+    let pool = crate::http::lookup_pool()?;
+    let a = directory.shared.worlds.attach([1; 32])?;
+    let b = directory.shared.worlds.attach([2; 32])?;
+    let project = |worlds: &mut Worlds| worlds.probe_projection(1, 9, false);
+    assert_eq!(b.run(project)?, (false, 1));
+    let broken = a.clone();
+    let result = pool
+        .lookup(move || {
+            broken.run(move |worlds| -> HostResult<()> {
+                project(worlds)?;
+                panic!("injected engine fault")
+            })
+        })
+        .await;
+    assert_eq!(pool.lookup(move || b.run(project)).await??, (true, 1));
+    assert!(result?.is_err());
+    assert_eq!(a.run(project)?, (false, 1));
+    assert!(
+        pool.lookup(|| panic!("injected lookup fault"))
+            .await
+            .is_err()
+    );
+    assert_eq!(pool.lookup(|| 42).await?, 42);
+    directory.shutdown().await;
+    assert!(a.run(project).is_err());
+    Ok(())
+}
+
+#[test]
+fn directory_turn_reopens_after_an_engine_panic_at_the_last_commit() -> HostResult<()> {
+    use commonfabric_core_abi::space::{CreateResult, Genesis};
+    use commonfabric_core_identity::SigningKey;
+
+    let dir = tempfile::tempdir()?;
+    let directory = super::Directory::open(
+        dir.path(),
+        CreationPolicy {
+            default: Some(2),
+            ..Default::default()
+        },
+    )?;
+    let shared = &directory.shared;
+    let create = |seed| -> HostResult<_> {
+        let key = SigningKey::from_seed(&[seed; 32]);
+        let id = key.did().digest();
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: None,
+            created_at_ms: 0,
+            signature: vec![],
+        };
+        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        assert!(matches!(
+            directory.create(PrincipalId(id), &genesis)?,
+            CreateResult::Created { .. }
+        ));
+        Ok(id)
+    };
+    let read = |id| -> HostResult<_> {
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let core = &turn.slot.live.as_ref().unwrap().core;
+        Ok((
+            core.membership_position(),
+            core.members(PrincipalId(id)).unwrap(),
+        ))
+    };
+    let a = create(1)?;
+    let b = create(2)?;
+    let committed = read(a)?;
+    let other = read(b)?;
+    {
+        let mut turn = shared.available(a).unwrap();
+        let engine = shared.worlds.attach(a)?;
+        let fault = turn
+            .slot
+            .update(|live| {
+                let store = live.core.into_store()?;
+                engine.run(move |worlds| {
+                    let _writer = store;
+                    worlds.probe_projection(1, 9, false)?;
+                    panic!("injected engine fault")
+                })
+            })
+            .unwrap_err();
+        assert!(fault.is::<EnginePanic>());
+    }
+    assert_eq!(read(b)?, other);
+    assert_eq!(read(a)?, committed);
+    {
+        let mut turn = shared.available(a).unwrap();
+        assert!(
+            turn.slot
+                .update(|_| Err("Indeterminate commit".into()))
+                .is_err()
+        );
+    }
+    assert_eq!(read(a).unwrap_err().to_string(), "Space needs recovery");
+    Ok(())
+}
+
+#[test]
+fn engine_worlds_survive_turns_and_retire_with_the_engine() -> HostResult<()> {
+    let pool = WorldPool::new(1)?;
+    let engine = pool.attach([1; 32])?;
+    let other = pool.attach([2; 32])?;
+    let project = |batch, time, changed| {
+        move |worlds: &mut Worlds| worlds.probe_projection(batch, time, changed)
+    };
+    assert_eq!(engine.run(project(1, 9, false))?, (false, 1));
+    assert_eq!(other.run(project(1, 9, false))?, (false, 1));
+    assert_eq!(engine.run(project(1, 10, false))?, (true, 1));
+    assert_eq!(engine.run(project(1, 11, false))?, (false, 0));
+    assert_eq!(engine.run(project(1, 9, false))?, (false, 1));
+    assert_eq!(engine.run(project(2, 9, false))?, (false, 1));
+    assert_eq!(engine.run(project(2, 9, true))?, (false, 1));
+    drop(engine);
+    let reopened = pool.attach([1; 32])?;
+    assert_eq!(reopened.run(project(2, 9, true))?, (false, 1));
+    Ok(())
+}
+
+#[test]
+fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
+    use crate::{
+        exec_core::fixture::*,
+        protocol::{SubscribeMessage, ViewWindow},
+    };
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_ir::plan::{encode_executable, executable_hash};
+    use commonfabric_core_store::{binding::Store, instances::Instance, members::Role};
+
+    let dir = tempfile::tempdir()?;
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let hash = executable_hash(&plan).unwrap();
+    std::fs::write(
+        dir.path()
+            .join(format!("{}.plan", crate::auth::hex(&hash.0))),
+        encode_executable(&plan).unwrap(),
+    )?;
+    let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[])?);
+    let principal = PrincipalId(SigningKey::from_seed(&[1; 32]).did().to_bytes());
+    let seed =
+        serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))?;
+    let mut core = ExecSpaceCore::new(plans, vec![principal], seed);
+    core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    let config = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("db"),
+        limits: Default::default(),
+    };
+    let queue = config.queue(true)?;
+    let mut store = Store::open(&config.database)?;
+    store.set_member(Subject::Principal(principal), Some(Role::Owner))?;
+    let running = Running::from_store(store, &config, &mut core, &queue, None)?;
+    let (mut store, paused) = running.pause()?;
+    let lineage = plan.header.lineage;
+    let id = store.configured_instance(lineage)?;
+    let pool = WorldPool::new(1)?;
+    let mut engine = Engine {
+        id: [1; 32],
+        root: Instance {
+            id,
+            plan: hash,
+            owner: None,
+            lineage,
+        },
+        queue: queue.clone(),
+        clients: Default::default(),
+        core,
+        worlds: pool.attach([1; 32])?,
+        members: None,
+        paused: Some(paused),
+    };
+    let (session, _output) = queue.connect(principal, principal).unwrap();
+    for sub_id in [1, 2] {
+        let request = ClientMessage::Subscribe(SubscribeMessage {
+            sub_id,
+            request_id: 1,
+            space: config.id.clone(),
+            instance: id.as_bytes().to_vec(),
+            view: VIEW.0,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        });
+        queue.request(session.clone(), request, 1)?;
+        (engine, store) = engine.pump(store, 1)?;
+        assert_eq!(
+            engine.worlds.run(|worlds| Ok(worlds.mark_projection()))?,
+            Some(sub_id == 2)
+        );
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod recovery {
+    use super::*;
+    use crate::{
+        exec_core::fixture::*,
+        protocol::{Disposition, SubscribeMessage, ViewWindow},
+    };
+    use commonfabric_core_abi::{
+        Core,
+        collaborative::{EDIT, Editor, Submission},
+        session::{ClientKind, Open},
+        space::{CreateResult, Genesis},
+    };
+    use commonfabric_core_exec::{
+        Datum, Value, client::Event, space_instance::Session as SpaceSession,
+    };
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_ir::plan::executable_hash;
+    use commonfabric_core_store::{binding::Store, instances::Instance, log};
+    use std::sync::Mutex;
+
+    #[test]
+    fn interrupted_batch_retries_each_event_and_records_the_repeat_panic() -> HostResult<()> {
+        exercise(Case::Batch)
+    }
+
+    #[test]
+    fn interrupted_batch_commits_editor_changes_around_a_repeat_panic() -> HostResult<()> {
+        exercise(Case::Edits)
+    }
+
+    #[test]
+    fn panic_restarts_both_readers_and_a_reconnected_reader_gets_updates() -> HostResult<()> {
+        exercise(Case::Publication)
+    }
+
+    enum Case {
+        Batch,
+        Edits,
+        Publication,
+    }
+
+    fn note() -> ExecutablePlan {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let source = r#"
+            import {type Text, type Default, type PatternState, handler, pattern, UI} from "@commonfabric/pattern-language";
+            interface Note { body: Default<Text,"abc"> }
+            const stamp = handler<void, Note>((_, s) => {
+                s.body.applyChanges([{from:0, to:0, insert:"!"}]);
+            });
+            export default pattern((s: PatternState<Note>) => ({
+                body:s.body, stamp:stamp(s), [UI]:<cf-code-editor $value={s.body}/>
+            }));
+        "#;
+        let response = compile_in_process(&CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        });
+        let CompileResponse::Analyzed {
+            executable: Some(executable),
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        commonfabric_core_ir::plan::decode_executable(&executable.plan_bytes).unwrap()
+    }
+
+    fn exercise(case: Case) -> HostResult<()> {
+        let batch = !matches!(case, Case::Publication);
+        let dir = tempfile::tempdir()?;
+        let key = SigningKey::from_seed(&[1; 32]);
+        let id = key.did().digest();
+        let principal = PrincipalId(id);
+        let plan = if matches!(case, Case::Edits) {
+            note()
+        } else {
+            let mut plan = fixture();
+            scan_template(&mut plan, REL, ROW);
+            plan
+        };
+        let editor = plan
+            .interface
+            .text_editors
+            .iter()
+            .next()
+            .map(|(&view, holes)| Editor {
+                sub_id: 1,
+                view: view.0,
+                hole: holes.keys().next().unwrap().0,
+            });
+        let hash = executable_hash(&plan).unwrap();
+        let lineage = plan.header.lineage;
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let trace = attempts.clone();
+        let hook: crate::exec_core::BeforeInvoke = Arc::new(move |size, event| {
+            let ordinal = event.message.client_event_id[0];
+            trace.lock().unwrap().push((size, ordinal));
+            if ordinal == 2 {
+                panic!("injected handler panic");
+            }
+        });
+        let directory = super::super::Directory::open(
+            dir.path(),
+            CreationPolicy {
+                default: Some(1),
+                before_invoke: batch.then_some(hook),
+                ..Default::default()
+            },
+        )?;
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: Some(lineage),
+            created_at_ms: 7,
+            signature: vec![],
+        };
+        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        assert!(matches!(
+            directory.create(principal, &genesis)?,
+            CreateResult::Created { .. }
+        ));
+        directory.park_idle(std::time::Duration::ZERO)?;
+        let mut store = Store::open(
+            super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite"),
+        )?;
+        store.install_plan(&plan)?;
+        let root = Instance {
+            id: store.configured_instance(lineage)?,
+            lineage,
+            plan: hash,
+            owner: None,
+        };
+        store.write(|w| {
+            w.initialize_root(Some(principal))?;
+            w.install_root_candidate(root)?;
+            w.set_root(Some(root.id))
+        })?;
+        if editor.is_some() {
+            use crate::queue::SpaceCore;
+            let assets = PlanAssets::from_store(&store, hash)?;
+            let mut seed = crate::exec_core::Bootstrap::default();
+            let (&relation, def) = plan.relations.iter().next().unwrap();
+            let field = def.fields.keys().next().unwrap();
+            for input in plan.inputs.keys() {
+                seed.inputs.push([input.0, relation.0, field.0]);
+            }
+            ExecSpaceCore::new(assets, vec![principal], seed).open(&mut store)?;
+        }
+        store.park()?;
+        let shared = &directory.shared;
+        let dispatch = |peer: &Arc<Peer>, message| {
+            shared.dispatch(
+                shared.available(id),
+                Default::default(),
+                peer,
+                crate::http::socket::Request::View(message, Default::default()),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let auth = crate::auth::Auth::new(SigningKey::from_seed(&[99; 32]), Default::default())?;
+        let connect = || {
+            let nonce = [1; 16];
+            let authority = "example.com";
+            let open = Open {
+                kind: ClientKind::Row,
+                understands: vec!["base".into()],
+                requires: vec![],
+                client_nonce: nonce,
+                signing_key: key.did().to_string(),
+                signature: key
+                    .try_sign(&crate::lifecycle::open_bytes(
+                        &nonce,
+                        auth.identity(),
+                        authority,
+                    ))
+                    .unwrap()
+                    .to_vec(),
+                chain: vec![],
+                scope: None,
+                client: None,
+            };
+            let (lease, _) = auth.deployment.open(&nonce, authority, open, None).unwrap();
+            let (peer, output) = Peer::channel(
+                (
+                    lease.public_id,
+                    commonfabric_core_address::parse_strict("cf://example.com")
+                        .unwrap()
+                        .authority()
+                        .clone(),
+                ),
+                true,
+                Default::default(),
+                SpaceSession {
+                    principal,
+                    session_signing_key: id,
+                    acts_for: false,
+                },
+                lease.verified().unwrap(),
+                auth.sessions(),
+                lease.token,
+            );
+            (lease, peer, output)
+        };
+        let subscribe = || {
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: root.id.as_bytes().to_vec(),
+                view: editor.map_or(VIEW.0, |e| e.view),
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+            })
+        };
+        let event = |n: u8| {
+            let mut message = ClientMessage::decode(
+                &Core::encode_event(&Event {
+                    subscription: 1,
+                    id: vec![n; 32],
+                    space: id.to_vec(),
+                    instance: root.id.as_bytes().to_vec(),
+                    plan: hash,
+                    handler: if editor.is_some() {
+                        *plan.handlers.keys().next().unwrap()
+                    } else {
+                        HANDLER
+                    },
+                    target: None,
+                    causes: Default::default(),
+                    session_values: Default::default(),
+                    created_at: crate::lifecycle::now() as f64,
+                    owning_row: None,
+                    arguments: if editor.is_some() {
+                        Default::default()
+                    } else {
+                        [(
+                            KEY.0,
+                            Datum::new(
+                                Value::Int(7),
+                                commonfabric_core_kernel::LabelDictionary::new().public(),
+                            ),
+                        )]
+                        .into()
+                    },
+                    dependencies: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap();
+            if let Some(editor) = editor
+                && n != 2
+            {
+                let ClientMessage::Event(event) = &mut message else {
+                    unreachable!()
+                };
+                event.handler = EDIT;
+                event.arguments = Submission {
+                    editor,
+                    base: 0,
+                    changes: vec![commonfabric_core_ir::collaborative::Change {
+                        from: 1,
+                        to: 1,
+                        insert: vec![u16::from(b'A' + n)],
+                    }],
+                }
+                .encode()
+                .unwrap();
+            }
+            message
+        };
+        let (_a, writer, mut first) = connect();
+        let (_b, reader, mut second) = connect();
+        for (peer, output) in [(&writer, &mut first), (&reader, &mut second)] {
+            dispatch(peer, subscribe())?;
+            assert!(matches!(
+                ServerMessage::decode(&output.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
+        }
+        let (_space_lease, space_reader, mut space_output) = connect();
+        let turn = shared.available(id).unwrap();
+        let ClientMessage::Subscribe(mut space_view) = subscribe() else {
+            unreachable!()
+        };
+        space_view.instance = turn.slot.live.as_ref().unwrap().instance.to_vec();
+        space_view.view = 1;
+        drop(turn);
+        dispatch(&space_reader, ClientMessage::Subscribe(space_view.clone()))?;
+        assert!(matches!(
+            ServerMessage::decode(&space_output.try_recv()?.0)?,
+            ServerMessage::First(_)
+        ));
+        let mut turn = shared.available(id).unwrap();
+        let live = turn.slot.live.as_mut().unwrap();
+        let prior = live.reader.borrow_mut().read(|s| s.image_positions())?;
+        let engine = live.engine.as_mut().unwrap();
+        if batch {
+            let session = &engine.clients[&writer.id].session;
+            for n in [1, 2] {
+                session.expect_reply();
+                engine.queue.request(session.clone(), event(n), 1)?;
+            }
+        } else {
+            engine
+                .core
+                .observe_commits(|_, _| panic!("injected publication panic"));
+        }
+        drop(turn);
+        let error = dispatch(&writer, event(3)).unwrap_err();
+        assert!(error.is::<EnginePanic>(), "{error}");
+        assert!(space_reader.closed.is_cancelled());
+        assert!(reader.closed.is_cancelled());
+        assert!(writer.closed.is_cancelled());
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let mut db = live.reader.borrow_mut();
+        let head = db.read(|s| s.image_positions())?;
+        if batch {
+            assert_eq!(
+                *attempts.lock().unwrap(),
+                [(3, 1), (3, 2), (1, 1), (1, 2), (1, 3)]
+            );
+            assert_eq!(head.batch, prior.batch + 3);
+            for n in 1..=3 {
+                let record = db
+                    .read(|s| log::read_batch(s, head.generation, prior.batch + n))?
+                    .unwrap();
+                let [event] = record.events.as_slice() else {
+                    panic!("expected one retry")
+                };
+                let log::EventOutcome::Invocation { receipt, applied } = &event.outcome else {
+                    panic!("missing receipt")
+                };
+                assert_eq!(receipt.event, Some(vec![n as u8; 32]));
+                assert_eq!(*applied, n != 2, "event {n}: {:?}", receipt.disposition);
+                if n == 2 {
+                    assert_eq!(receipt.disposition, Disposition::Fault);
+                } else {
+                    assert!(matches!(receipt.disposition, Disposition::Committed { .. }));
+                }
+            }
+            drop(db);
+            drop(turn);
+            let (_lease, retry, mut output) = connect();
+            dispatch(&retry, event(2))?;
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&output.try_recv()?.0)? else {
+                panic!("missing fault on redelivery")
+            };
+            let [outcome] = frame.outcomes.as_slice() else {
+                panic!("expected one outcome")
+            };
+            assert_eq!(outcome.client_event_id, [2; 32]);
+            assert!(matches!(
+                outcome.summary().kind,
+                crate::protocol::Outcome::Fault
+            ));
+        } else {
+            drop(db);
+            drop(turn);
+            assert_eq!(head.batch, prior.batch + 1);
+            let (_space, reconnected, mut updates) = connect();
+            dispatch(&reconnected, ClientMessage::Subscribe(space_view))?;
+            assert!(matches!(
+                ServerMessage::decode(&updates.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
+            let (_c, reader, mut output) = connect();
+            let (_d, writer, _out) = connect();
+            dispatch(&reader, subscribe())?;
+            assert!(matches!(
+                ServerMessage::decode(&output.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
+            dispatch(&writer, event(4))?;
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&output.try_recv()?.0)? else {
+                panic!("missing frame")
+            };
+            assert!(!frame.deltas.is_empty());
+        }
+        Ok(())
     }
 }

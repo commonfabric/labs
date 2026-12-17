@@ -84,6 +84,7 @@ pub fn calls(calls: &[(&str, Value)]) -> Reply {
 /// again.
 pub fn fails(class: Class, retry: bool) -> Reply {
     Reply::Fail(GatewayFailure {
+        canceled: false,
         class,
         message: "The gateway failed.".into(),
         detail: Some("the operator's detail of the gateway".into()),
@@ -215,15 +216,10 @@ impl Gateway for Script {
                 Some(Reply::Fail(failure) | Reply::Break(failure)) => Err(failure),
                 Some(Reply::Hang | Reply::Stall) => {
                     request.canceled.canceled().await;
-                    Err(GatewayFailure {
-                        class: Class::gateway(),
-                        message: "The request was canceled.".into(),
-                        detail: None,
-                        retry_after_ms: None,
-                        usage: None,
-                    })
+                    Err(GatewayFailure::canceled())
                 }
                 None => Err(GatewayFailure {
+                    canceled: false,
                     class: Class::gateway(),
                     message: "The script has no reply for this request.".into(),
                     detail: None,

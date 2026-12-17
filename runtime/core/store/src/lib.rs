@@ -80,3 +80,15 @@ impl TimestampSecs<i64> {
         TimestampSecs(u64::try_from(self.0).unwrap_or_default()).millis()
     }
 }
+
+#[test]
+fn signed_deadlines_expire_at_the_exact_millisecond() {
+    for seconds in [-2_i64, 0, 2] {
+        let end = TimestampSecs(seconds);
+        assert!(!end.expired_at_ms(seconds * 1000 - 1));
+        assert!(end.expired_at_ms(seconds * 1000));
+        assert!(end.expired_at_ms(seconds * 1000 + 1));
+    }
+    assert!(!TimestampSecs(i64::MAX).expired_at_ms(i64::MAX));
+    assert!(TimestampSecs(i64::MIN).expired_at_ms(i64::MIN));
+}

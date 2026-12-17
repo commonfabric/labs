@@ -113,9 +113,10 @@ evidence, and the 10,000-member `T-LABEL-43` wave cases).
 - **Files owned.** `runtime/core/server/src/directory/`.
 - **Tests.** A parked space with a due rule is woken at its time. A parked
   space with nothing due holds no memory and no open file, by measurement.
-  The directory's memory per parked space is reported. T-STORE-31's
-  read-only wake and watermark cases, T-XSPACE-17's parked catch-up and
-  wake cases, and T-SERVER-18's wake-policy and cold-chain telemetry cases.
+  The directory's memory per parked space is reported. T-SERVER-14's
+  directory-generation and restore cases, T-STORE-31's read-only wake and
+  watermark cases, T-XSPACE-17's parked catch-up and wake cases, and
+  T-SERVER-18's wake-policy and cold-chain telemetry cases.
 
 ### M6.5 Threads and fairness
 

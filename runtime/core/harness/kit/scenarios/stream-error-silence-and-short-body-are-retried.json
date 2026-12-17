@@ -154,7 +154,7 @@
     "gateways": {
       "kit": {
         "bounds": {
-          "idle_ms": 250
+          "idle_ms": 2000
         }
       }
     }

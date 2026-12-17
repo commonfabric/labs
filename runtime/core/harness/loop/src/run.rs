@@ -1170,27 +1170,30 @@ impl Run {
         let sent = self.attend(self.live.gateway.send(request, &parts)).await;
         let arrived = parts.arrived.load(std::sync::atomic::Ordering::Acquire);
         let unreported = || usage::unreported(&self.live.profile().model.model);
-        match sent {
+        let (stop, usage) = match sent {
             Ok(Ok(mut response)) => {
                 response.usage.get_or_insert_with(unreported);
-                Ok(Ok(response))
+                return Ok(Ok(response));
             }
+            // The adapter can observe cancellation during its poll, after
+            // attend checked the same signal. Its error ends the wait just
+            // like the signal, without recording a failed model attempt.
+            Ok(Err(failure)) if failure.canceled => (Stop::Cancel, failure.usage),
             Ok(Err(mut failed)) => {
                 if arrived {
                     failed.usage.get_or_insert_with(|| Box::new(unreported()));
                 }
-                Ok(Err(failed))
+                return Ok(Err(failed));
             }
-            Err(stop) => {
-                if arrived {
-                    let record = self.usage_of(attempt, unreported(), None);
-                    self.push(record, None);
-                    // The run ends now, and takes the record with it.
-                    self.last_attempt = std::mem::take(&mut self.pending);
-                }
-                Err(stop)
-            }
+            Err(stop) => (stop, None),
+        };
+        if arrived || usage.is_some() {
+            let record = self.usage_of(attempt, usage.map_or_else(unreported, |u| *u), None);
+            self.push(record, None);
+            // The run ends now, and takes the record with it.
+            self.last_attempt = std::mem::take(&mut self.pending);
         }
+        Err(stop)
     }
 
     /// Replaces the context with a summary of it, as an event. A
@@ -1290,7 +1293,7 @@ impl Run {
                     // A response with no text and no tool call is a failed
                     // attempt, and the request is sent again under the same
                     // bound (AGENT-17).
-                    let retried = number < allowed;
+                    let retried = number < allowed && !self.flight.canceled.is_canceled();
                     let result = AttemptResult::Failed {
                         class: LoopClass::EmptyResponse.into(),
                         retried,
@@ -1313,7 +1316,9 @@ impl Run {
                 Ok(response) => return Ok((attempt, number, started, response)),
                 Err(failed) => failed,
             };
-            let wait = failed.retry_after_ms.filter(|_| number < allowed);
+            let wait = failed
+                .retry_after_ms
+                .filter(|_| number < allowed && !self.flight.canceled.is_canceled());
             let result = AttemptResult::Failed {
                 class: failed.class.clone(),
                 retried: wait.is_some(),
