@@ -4455,7 +4455,13 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::Withdraw).await
     }
 
+    #[tokio::test]
+    async fn a_revoked_writers_deferred_key_stays_pinned_after_refusal() -> HostResult<()> {
+        check_local_retry(LocalRetry::Revoke).await
+    }
+
     enum LocalRetry {
+        Revoke,
         Live,
         Restart,
         Busy,
@@ -4611,6 +4617,54 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         };
         submit(&mut turn, 1, &first, "seed")?;
         submit(&mut turn, 2, &first, "x")?;
+        if matches!(case, LocalRetry::Revoke) {
+            let live = turn.slot.live.as_ref().unwrap();
+            let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+            let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
+            assert_eq!(scan.targets.len(), 1);
+            let key = scan.targets.first().unwrap();
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                store.set_member(
+                    Subject::Principal(second.session.principal),
+                    Some(Role::Owner),
+                )?;
+                store.set_member(Subject::Principal(first.session.principal), None)?;
+                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                shared.policy.configure(&mut live.core);
+                live.application.issue_time = Some(at);
+                Ok(live
+                    .drain_issue_scan(Some(ingress), Some(&first), &shared.policy)?
+                    .0)
+            })?;
+            let db = rusqlite::Connection::open(&path)?;
+            let outcome: Vec<u8> = db.query_row(
+                "SELECT outcome FROM events WHERE ingress=?",
+                [ingress],
+                |r| r.get(0),
+            )?;
+            assert_eq!(outcome, b"refused");
+            assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
+            submit(&mut turn, 3, &second, "y")?;
+            let live = turn.slot.live.as_ref().unwrap();
+            let rows = live.core.store().read(|s| s.scan_relation(markers))?;
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.id != key[36..]));
+            assert!(
+                rows.iter()
+                    .any(|row| row.fields[&7] == Value::Bytes(second.session.principal.0.to_vec()))
+            );
+            let writer: Vec<u8> = db.query_row(
+                "SELECT writer FROM issue_writers JOIN issue_sources USING(target) WHERE target=?",
+                [key],
+                |r| r.get(0),
+            )?;
+            assert_eq!(
+                rmp_serde::from_slice::<RuleWriter>(&writer)?.actor,
+                first.session.principal
+            );
+            return Ok(());
+        }
         if matches!(case, LocalRetry::Withdraw) {
             let live = turn.slot.live.as_ref().unwrap();
             let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
@@ -4769,9 +4823,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Deferred,
         Restart,
         QueueFailure,
-        EngineWrite(Option<&'static str>),
+        EngineWrite(EngineCase),
         StaleAuthority,
         FailedRank,
+    }
+
+    #[derive(Clone, Copy)]
+    enum EngineCase {
+        Publish,
+        Panic,
+        Fail(&'static str),
     }
 
     #[tokio::test]
@@ -4812,10 +4873,25 @@ export const Tasks=pattern((s:PatternState<State>)=>{
 
     #[tokio::test]
     async fn engine_output_waits_for_durable_intent_and_recovery_fires_once() -> HostResult<()> {
-        for table in [None, Some("rule_intents"), Some("rule_queue")] {
-            check_rule_delivery(false, Role::Writer, AuthorityCase::EngineWrite(table)).await?;
+        for case in [
+            EngineCase::Publish,
+            EngineCase::Fail("rule_intents"),
+            EngineCase::Fail("rule_queue"),
+        ] {
+            check_rule_delivery(false, Role::Writer, AuthorityCase::EngineWrite(case)).await?;
         }
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_precommit_panic_replays_the_write_and_fires_the_dependent_rule_once()
+    -> HostResult<()> {
+        check_rule_delivery(
+            false,
+            Role::Writer,
+            AuthorityCase::EngineWrite(EngineCase::Panic),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -5080,10 +5156,18 @@ export const Work=pattern((s:PatternState<State>)=>{
             }],
         )?;
         let effects = Arc::new(registry);
+        let panic_once = std::sync::atomic::AtomicBool::new(true);
+        let before_invoke: crate::exec_core::BeforeInvoke = Arc::new(move |_, _| {
+            if panic_once.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                panic!("injected pre-commit panic");
+            }
+        });
         let directory = super::super::Directory::with_effects(
             dir.path(),
             super::super::CreationPolicy {
                 default: Some(4),
+                before_invoke: matches!(case, AuthorityCase::EngineWrite(EngineCase::Panic))
+                    .then_some(before_invoke),
                 ..Default::default()
             },
             effects.clone(),
@@ -5260,7 +5344,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     .map(|(id, _)| (*id, EXPORT))
                     .collect::<Vec<_>>(),
             )?;
-            if let AuthorityCase::EngineWrite(table) = case {
+            if let AuthorityCase::EngineWrite(engine_case) = case {
                 use commonfabric_core_exec::{Datum, client::Event};
                 use commonfabric_core_store::instances::Instance;
                 let mut store = Store::open(path(source))?;
@@ -5339,9 +5423,21 @@ export const Work=pattern((s:PatternState<State>)=>{
                     dependencies: vec![],
                 })
                 .unwrap();
-                let Some(table) = table else {
-                    dispatch(ClientMessage::decode(&message)?)?;
-                    assert!(output.try_recv().is_ok());
+                let EngineCase::Fail(table) = engine_case else {
+                    let result = dispatch(ClientMessage::decode(&message)?);
+                    if matches!(engine_case, EngineCase::Panic) {
+                        let error = result.unwrap_err();
+                        assert!(error.is::<super::super::engine::EnginePanic>(), "{error}");
+                        assert_eq!(
+                            binding::ParkedRead::open(path(source))?
+                                .head()
+                                .space_position,
+                            1
+                        );
+                    } else {
+                        result?;
+                        assert!(output.try_recv().is_ok());
+                    }
                     assert_eq!(shared.catalog.pending_rules(None)?.len(), 1);
                     assert!(
                         shared

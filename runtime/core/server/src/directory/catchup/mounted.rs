@@ -6,6 +6,7 @@ use crate::directory::{
     Directory,
     catalog::Catalog,
     create::{Shared, SpaceSlot},
+    routing::Waves,
 };
 use std::sync::{Arc, Mutex};
 
@@ -13,17 +14,24 @@ fn busy() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::WouldBlock, "Projection writer busy")
 }
 
-pub(super) struct Reservation<'a> {
-    host: &'a Shared,
+pub(super) struct Reservation {
+    waves: Arc<Mutex<Waves>>,
     space: SpaceId,
     epoch: u64,
 }
 
-impl Reservation<'_> {
-    pub(super) fn validate(
-        &self,
-    ) -> HostResult<std::sync::MutexGuard<'_, crate::directory::routing::Waves>> {
-        let waves = self.host.waves.lock().unwrap();
+impl Reservation {
+    fn capture(host: &Shared, space: SpaceId) -> Option<Self> {
+        let waves = host.waves.lock().unwrap();
+        (!waves.reserved.contains_key(&space)).then(|| Self {
+            waves: host.waves.clone(),
+            space,
+            epoch: waves.epoch,
+        })
+    }
+
+    pub(super) fn validate(&self) -> HostResult<std::sync::MutexGuard<'_, Waves>> {
+        let waves = self.waves.lock().unwrap();
         if waves.epoch != self.epoch || waves.reserved.contains_key(&self.space) {
             return Err(busy().into());
         }
@@ -36,9 +44,9 @@ trait Bound: Send {
         &mut self,
         live: Option<(SpaceId, &mut binding::Store)>,
         inputs: Option<&BTreeSet<SpaceId>>,
-        reservation: Option<Reservation<'_>>,
+        reservation: Option<Reservation>,
     ) -> HostResult<()>;
-    fn start(&mut self) -> HostResult<Pending>;
+    fn start(&mut self, reservation: Reservation) -> HostResult<Pending>;
 }
 
 struct Projection<E> {
@@ -51,7 +59,7 @@ impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
         &mut self,
         live: Option<(SpaceId, &mut binding::Store)>,
         inputs: Option<&BTreeSet<SpaceId>>,
-        reservation: Option<Reservation<'_>>,
+        reservation: Option<Reservation>,
     ) -> HostResult<()> {
         let mut state = self.state.lock().unwrap();
         let (cold, engine) = &mut *state;
@@ -82,7 +90,7 @@ impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
         Ok(())
     }
 
-    fn start(&mut self) -> HostResult<Pending> {
+    fn start(&mut self, reservation: Reservation) -> HostResult<Pending> {
         let state = self.state.clone();
         let nodes = self.nodes.clone();
         let (permit, permits) = mpsc::channel();
@@ -101,7 +109,8 @@ impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
                         engine,
                         Execution {
                             turns: Some(&turns),
-                            ..Default::default()
+                            reservation: Some(reservation),
+                            live: None,
                         },
                     );
                     let _ = turns.results.send(work.map(Some));
@@ -138,7 +147,7 @@ struct Hub {
 }
 
 pub(in crate::directory) struct Mounted {
-    sweep: IdleSweep,
+    pub(super) sweep: IdleSweep,
     inputs: BTreeMap<SpaceId, BTreeSet<SpaceId>>,
     downstream: BTreeMap<SpaceId, BTreeSet<SpaceId>>,
     hubs: BTreeMap<SpaceId, Arc<Mutex<Hub>>>,
@@ -172,9 +181,9 @@ impl Mounted {
             let Some(hub) = self.hubs.get(&id) else {
                 return Ok(true);
             };
-            if host.waves.lock().unwrap().reserved.contains_key(&id) {
+            let Some(reservation) = Reservation::capture(host, id) else {
                 return Ok(false);
-            }
+            };
             let Some(turn) = host.available(id) else {
                 return Ok(false);
             };
@@ -184,7 +193,7 @@ impl Mounted {
                 return Ok(true);
             }
             if hub.pending.is_none() {
-                hub.pending = Some(hub.bound.start()?);
+                hub.pending = Some(hub.bound.start(reservation)?);
             }
             let step = hub.pending.as_mut().unwrap();
             let result = resume(
@@ -377,15 +386,7 @@ impl Shared {
     ) -> HostResult<()> {
         let mut hub = hub.lock().unwrap();
         let reservation = if inputs.is_none() {
-            let waves = self.waves.lock().unwrap();
-            if waves.reserved.contains_key(&space) {
-                return Err(busy().into());
-            }
-            Some(Reservation {
-                host: self,
-                space,
-                epoch: waves.epoch,
-            })
+            Some(Reservation::capture(self, space).ok_or_else(busy)?)
         } else {
             None
         };

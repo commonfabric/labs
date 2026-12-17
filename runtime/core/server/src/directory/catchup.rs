@@ -35,7 +35,7 @@ pub(super) fn projection_busy(error: &(dyn std::error::Error + 'static)) -> bool
 struct Execution<'a> {
     turns: Option<&'a Turns>,
     live: Option<(SpaceId, &'a mut binding::Store)>,
-    reservation: Option<mounted::Reservation<'a>>,
+    reservation: Option<mounted::Reservation>,
 }
 
 pub type Export = (SpaceId, ExportKey);
@@ -742,7 +742,13 @@ impl ColdCatchup {
                         let total = work.entry(node.id).or_default();
                         if let Some(turns) = turns {
                             let (next, complete) = persist_background(
-                                node, engine, read, updates, outputs, turns, total,
+                                node,
+                                engine,
+                                read,
+                                (updates, outputs),
+                                turns,
+                                reservation.as_ref(),
+                                total,
                             )?;
                             reads.insert(node.id, next);
                             if !complete {
@@ -845,9 +851,9 @@ fn persist_background(
     node: &Node,
     engine: &impl ColdEngine,
     read: ParkedRead,
-    updates: Vec<Refresh>,
-    outputs: BTreeMap<ExportKey, TransientExportDelta>,
+    (updates, outputs): (Vec<Refresh>, BTreeMap<ExportKey, TransientExportDelta>),
     turns: &Turns,
+    reservation: Option<&mounted::Reservation>,
     total: &mut Work,
 ) -> HostResult<(ParkedRead, bool)> {
     let head = read.head().clone();
@@ -893,6 +899,9 @@ fn persist_background(
         return Ok((read, false));
     }
     *total += read.take_work();
+    // Serialize validation and commit, releasing the wave mutex before
+    // yielding to the next idle permit.
+    let waves = reservation.map(|r| r.validate()).transpose()?;
     *total += read.catch_up(|writer| {
         for (mut update, pages) in staged {
             for rows in pages {
@@ -915,6 +924,7 @@ fn persist_background(
         writer.trim_export_changes()?;
         Ok(())
     })?;
+    drop(waves);
     checkpoint(Some(turns))?;
     let read = ParkedRead::open(&node.path)?;
     let complete = read.head() == &head && read.writer_version()? == (file, epoch + 1);
@@ -1173,6 +1183,52 @@ mod tests {
             while job.resume(Instant::now() + IDLE_BUDGET, || true)?.is_none() {}
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_wave_during_budgeted_reevaluation_defers_the_background_commit() -> HostResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let host = &directory.shared;
+        let ([source, hub], mut engine) = setup(root.path());
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        for node in [&source, &hub] {
+            std::fs::create_dir_all(path(node.id).parent().unwrap())?;
+            std::fs::rename(&node.path, path(node.id))?;
+        }
+        engine.reserve = Some(std::sync::Arc::downgrade(host));
+        directory.bind_cold_projection(HUB, hub.inputs, engine.clone())?;
+        let mut cold = host.cold.lock().unwrap();
+        cold.sweep.mode = BackgroundCatchup::Budgeted;
+        cold.sweep.advanced(
+            HUB,
+            &mut ExportMetrics {
+                parked: 2,
+                wakes: 1,
+                ..Default::default()
+            },
+            1,
+        );
+        let mut drain = || -> HostResult<()> {
+            while !cold.sweep.queue.is_empty() {
+                cold.idle(host)?;
+            }
+            Ok(())
+        };
+        assert!(projection_busy(&*drain().unwrap_err()));
+        let read = ParkedRead::open(path(HUB))?;
+        assert!(read.snapshot().watermark(SOURCE, KEY)?.is_none());
+        assert!(read.snapshot().get(engine.relation, &[0; 32])?.is_none());
+        drop(read);
+        drain()?;
+        let read = ParkedRead::open(path(HUB))?;
+        assert!(read.snapshot().watermark(SOURCE, KEY)?.is_some());
+        assert_eq!(
+            read.snapshot().get(engine.relation, &[0; 32])?,
+            Some(engine.row(0, 1))
+        );
+        Ok(())
     }
 
     #[test]

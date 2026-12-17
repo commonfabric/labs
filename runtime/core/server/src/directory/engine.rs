@@ -1257,8 +1257,9 @@ impl EnginePanic {
         };
         let directory = directory.upgrade().ok_or("Directory stopped")?;
         loop {
-            slot.wake(&directory, id)?;
-            let live = slot.live.as_ref().ok_or("Missing space")?;
+            // Keep the original writer and targets staged across all retries.
+            // Waking transfers the intent and must wait for the final cut.
+            let live = slot.reopen(&directory, id)?.ok_or("Missing space")?;
             // A panic during publication can follow a successful commit.
             // The space turn excludes other writers between these two heads.
             let head = live.core.store().read(|s| s.image_positions())?.batch;
@@ -1268,12 +1269,15 @@ impl EnginePanic {
                 _ => return Err("Unexpected batch during panic recovery".into()),
             };
             let start = match interrupted.retry {
-                None if committed => return Ok(()),
+                None if committed => {
+                    drop(live);
+                    return slot.wake(&directory, id);
+                }
                 None => 0,
                 Some(index) => index + 1,
             };
             let generation = live.generation;
-            let mut store = slot.live.take().unwrap().core.into_store()?;
+            let mut store = live.core.into_store()?;
             if !committed && let Some(index) = interrupted.retry {
                 crate::exec_core::record_fault(
                     &mut store,

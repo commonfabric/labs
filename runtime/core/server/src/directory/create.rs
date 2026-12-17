@@ -445,7 +445,9 @@ impl Sweeper {
                         if let Err(error) = shared.sweep(idle) {
                             eprintln!("Directory parking failed: {error}");
                         }
-                        if let Err(error) = shared.cold.lock().unwrap().idle(&shared) {
+                        if let Err(error) = shared.cold.lock().unwrap().idle(&shared)
+                            && !super::catchup::projection_busy(&*error)
+                        {
                             eprintln!("Idle projection failed: {error}");
                         }
                         swept = Instant::now();
@@ -567,7 +569,7 @@ pub(crate) struct Shared {
     #[cfg(test)]
     pub(super) issue_busy: tokio::sync::Notify,
     pub(super) federation: super::federation::Federation,
-    pub(super) waves: Mutex<super::routing::Waves>,
+    pub(super) waves: Arc<Mutex<super::routing::Waves>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
@@ -1063,6 +1065,10 @@ impl SpaceSlot {
         Ok(())
     }
 
+    pub(super) fn reopen(&self, directory: &Shared, id: SpaceId) -> HostResult<Option<Live>> {
+        self.open(&directory.root, &directory.policy, id, &directory.effects)
+    }
+
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
         self.wake_for(directory, id, None)
     }
@@ -1085,9 +1091,7 @@ impl SpaceSlot {
             } else {
                 directory.catch_up(id)?;
             }
-            if let Some(live) =
-                self.open(&directory.root, &directory.policy, id, &directory.effects)?
-            {
+            if let Some(live) = self.reopen(directory, id)? {
                 if let Some(cut) = super::restore::transfer_engine_intent(
                     live.core.store(),
                     id,

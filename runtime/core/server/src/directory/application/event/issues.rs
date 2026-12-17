@@ -192,14 +192,9 @@ impl Live {
                     continue;
                 }
                 outcome = "delivered";
-            } else if let Some(retained) = &scan.retained {
-                restore::settle_withdrawn(
-                    self.core.store().path(),
-                    batch,
-                    retained,
-                    &scan.deferred,
-                )?;
             }
+            // A refusal settles the scan but cannot establish withdrawal.
+            // Keep its source and writer pinned to the triggering event.
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
             store.write(|w| {
