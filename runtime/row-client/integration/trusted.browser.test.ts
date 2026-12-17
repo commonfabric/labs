@@ -6,6 +6,7 @@ import { describe, it } from "@commonfabric/test-support/test";
 
 import { SigningKey } from "../src/identity/mod.ts";
 import {
+  type GuestEvent,
   type Review,
   ReviewBook,
   type SignedGesture,
@@ -233,6 +234,59 @@ describe("shell boundaries", { ignore: unitOnly }, () => {
       );
       await page.locator('cf-drop-zone[data-dropped="item-7"]').waitFor();
     }));
+
+  it("refuses invalid guest labels without changing the next event", async () =>
+    open(async (page) => {
+      const result = await page.evaluate(async () => {
+        const received: GuestEvent[] = [];
+        const refusals: string[] = [];
+        const done = Promise.withResolvers<void>();
+        const event = {
+          send(event: GuestEvent) {
+            received.push(event);
+          },
+        };
+        const first = "a".repeat(20_000);
+        const second = "b".repeat(13_000);
+        const guest = await document.reviewApi.openGuest(
+          `<script>
+            const values = [];
+            onmessage = ({data}) => {
+              values.push(data);
+              if (data !== "go") return;
+              for (const verb of ["oversized", "malformed", "valid", "done"]) {
+                parent.postMessage({verb, value: values}, "*");
+              }
+            };
+          </script>`,
+          new Map([
+            ["oversized", { requires: [first, second], event }],
+            ["malformed", { requires: ["\uD800"], event }],
+            ["valid", { requires: [first], event }],
+          ]),
+          (reason) => {
+            if (reason === "channel") done.resolve();
+            else refusals.push(reason);
+          },
+        );
+        try {
+          guest.deliver("first", [first]);
+          guest.deliver("overflow", ["team", second]);
+          guest.deliver("malformed", [["alice", "\uDC00"]]);
+          guest.deliver("go", [first]);
+          await done.promise;
+          return { received, refusals };
+        } finally {
+          guest.dispose();
+        }
+      });
+      expect(result.refusals).toEqual(["label", "label", "label", "label"]);
+      expect(result.received).toEqual([{
+        integrity: "guest",
+        value: ["first", "go"],
+        label: ["a".repeat(20_000)],
+      }]);
+    }, await browserWasm()));
 
   it("T-CLIENT-16 blocks guest fetch, preserves taint and caps the whole frame", async () =>
     open(async (page, origin) => {

@@ -16,10 +16,36 @@ describe("Guest delivery", () => {
       },
     };
     expect(guestCanWrite(core, [[]], { requires: [] })).toBe(false);
+    expect(guestCanWrite(core, Array(1), { requires: [] })).toBe(false);
+    expect(guestCanWrite(core, [], { requires: [Array(1)] })).toBe(false);
     expect(guestCanWrite(core, [], { requires: [{ expires: -1 }] })).toBe(
       false,
     );
   });
+
+  it(
+    "refuses unencodable observations and destinations and accepts the next valid write",
+    { ignore: unitOnly },
+    async () => {
+      const { instance } = await WebAssembly.instantiate(await browserWasm());
+      const core = bindWasmCore(instance.exports);
+      // Two singleton clauses use 26 bytes in addition to the UTF-16 text.
+      const atLimit = ["a".repeat(20_000), "b".repeat(12_755)];
+      expect(guestCanWrite(core, atLimit, { requires: atLimit })).toBe(true);
+      for (
+        const requires of [
+          ["\uD800"],
+          [["alice", "\uDC00"]],
+          ["a".repeat(32_768)],
+          ["b".repeat(1_048_577)],
+        ]
+      ) {
+        expect(guestCanWrite(core, [], { requires })).toBe(false);
+        expect(guestCanWrite(core, requires, { requires: [] })).toBe(false);
+      }
+      expect(guestCanWrite(core, ["🙂"], { requires: ["🙂"] })).toBe(true);
+    },
+  );
 
   it(
     "requires every clause and allows narrower alternatives and earlier expiry",

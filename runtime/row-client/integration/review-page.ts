@@ -7,6 +7,7 @@ import { bindWasmCore } from "../src/worker/wasm.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   confirmAction,
+  type GuestDestination,
   type GuestEvent,
   mountGuest,
   type Review,
@@ -28,14 +29,36 @@ const field = bindTextField(
   "cf-change",
 );
 field.write("");
+
+async function openGuest(
+  source: string,
+  destinations: ReadonlyMap<string, GuestDestination>,
+  refused: Parameters<typeof mountGuest>[5],
+) {
+  const host = document.createElement("cf-iframe") as CFIframe;
+  document.querySelector("main")!.append(host);
+  const { instance } = await WebAssembly.instantiateStreaming(
+    fetch("/guest.wasm"),
+  );
+  const guest = mountGuest(
+    bindWasmCore(instance.exports),
+    host,
+    source,
+    destinations,
+    4,
+    refused,
+  );
+  await guest.ready;
+  return guest;
+}
+
 const api = {
+  openGuest,
   edits,
   reset: () => field.write(""),
   signingKey: Array.from(parseDid(key.did)!),
   confirm: (review: Review) => confirmAction(review, key),
   async guest(source: string) {
-    const host = document.createElement("cf-iframe") as CFIframe;
-    document.querySelector("main")!.append(host);
     const events: GuestEvent[] = [];
     const refusals: string[] = [];
     const done = Promise.withResolvers<void>();
@@ -48,24 +71,17 @@ const api = {
         check();
       },
     };
-    const { instance } = await WebAssembly.instantiateStreaming(
-      fetch("/guest.wasm"),
-    );
-    const guest = mountGuest(
-      bindWasmCore(instance.exports),
-      host,
+    const guest = await openGuest(
       source,
       new Map([
         ["public", { requires: [], event: handler }],
         ["private", { requires: ["alice"], event: handler }],
       ]),
-      4,
       (reason) => {
         refusals.push(reason);
         check();
       },
     );
-    await guest.ready;
     guest.deliver("confidential", ["alice"]);
     guest.deliver("go", []);
     await done.promise;

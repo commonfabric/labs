@@ -11,11 +11,23 @@ export type Requirements = readonly Clause[];
 
 function valid(clause: Clause): boolean {
   if (typeof clause === "string") return clause.length > 0;
+  if (!clause || typeof clause !== "object") return false;
   if ("expires" in clause) {
     return Number.isSafeInteger(clause.expires) && clause.expires >= 0;
   }
-  return Array.isArray(clause) && clause.length > 0 &&
-    clause.every((a) => typeof a === "string" && a.length > 0);
+  if (!Array.isArray(clause) || !clause.length) return false;
+  for (const user of clause) {
+    if (typeof user !== "string" || !user.length) return false;
+  }
+  return true;
+}
+
+function validRequirements(requirements: Requirements): boolean {
+  if (!Array.isArray(requirements)) return false;
+  for (const clause of requirements) {
+    if (!valid(clause)) return false;
+  }
+  return true;
 }
 
 type GuestCore = Pick<ReturnType<typeof bindWasmCore>, "guestCanWrite">;
@@ -39,19 +51,36 @@ function label(requirements: Requirements) {
   return writer.finish();
 }
 
-/** The host binds a local Wasm instance before receiving synchronous events. */
+/** Returns false for labels that cannot be encoded or that the kernel refuses. */
 export function guestCanWrite(
   core: GuestCore,
   observed: Requirements,
   target: Pick<GuestDestination, "requires" | "requiresIntegrity">,
 ): boolean {
-  if (!observed.every(valid) || !target.requires.every(valid)) return false;
+  if (!validRequirements(observed) || !validRequirements(target.requires)) {
+    return false;
+  }
   const writer = new FrameWriter();
-  writer.blob(label(observed));
-  writer.blob(label(target.requires));
-  writer.bool((target.requiresIntegrity?.length ?? 0) > 0);
-  const reply = readCoreReply(core.guestCanWrite(writer.finish()));
-  return reply.length === 1 && reply[0] === 1;
+  try {
+    writer.blob(label(observed));
+    writer.blob(label(target.requires));
+    writer.bool((target.requiresIntegrity?.length ?? 0) > 0);
+  } catch (error) {
+    if (error instanceof RangeError) return false;
+    throw error;
+  }
+  const response = core.guestCanWrite(writer.finish());
+  try {
+    const reply = readCoreReply(response);
+    return reply.length === 1 && reply[0] === 1;
+  } catch (error) {
+    if (
+      error instanceof Error &&
+      (error.cause === "invalid_encoding" || error.cause === "invalid_label" ||
+        error.cause === "limit_exceeded")
+    ) return false;
+    throw error;
+  }
 }
 
 /** An event retains its guest provenance when forwarded to a verb. */
@@ -99,7 +128,7 @@ export function mountGuest(
   frame.srcdoc =
     '<!doctype html><meta http-equiv="Content-Security-Policy" content="' +
     policy + '">' + source;
-  const taint: Clause[] = [];
+  let taint: Clause[] = [];
   const times: number[] = [];
   const receive = (event: MessageEvent) => {
     if (
@@ -126,11 +155,20 @@ export function mountGuest(
   return {
     ready: ready.promise,
     deliver(value: unknown, label: Requirements) {
-      if (!label.every(valid)) throw new Error("Invalid guest label");
+      if (!validRequirements(label)) return refused("label");
+      const next = taint.slice();
       for (const clause of label) {
-        if (!guestCanWrite(core, [clause], { requires: taint })) {
-          taint.push(structuredClone(clause));
+        if (!guestCanWrite(core, [clause], { requires: next })) {
+          next.push(structuredClone(clause));
         }
+      }
+      if (next.length !== taint.length) {
+        // Public data can flow to any valid guest label. Have the kernel
+        // decode the complete label before exposing the value to the frame.
+        if (!guestCanWrite(core, [], { requires: next })) {
+          return refused("label");
+        }
+        taint = next;
       }
       frame.contentWindow?.postMessage(value, "*");
     },

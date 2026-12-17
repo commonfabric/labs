@@ -122,11 +122,29 @@ impl Proxy {
     }
 }
 
-fn read(rx: &mut TcpStream) -> io::Result<Vec<u8>> {
+const HEADER: usize = 15;
+
+#[test]
+fn rejects_header_only_frames_before_scheduling() {
+    let mut frame = 15_u32.to_le_bytes().to_vec();
+    frame.extend(b"CRPW\x03");
+    frame.resize(4 + 15, 0);
+    assert_eq!(
+        read(&mut frame.as_slice()).unwrap_err().kind(),
+        io::ErrorKind::InvalidData
+    );
+}
+
+fn read(rx: &mut impl Read) -> io::Result<Vec<u8>> {
     let mut prefix = [0; 4];
     rx.read_exact(&mut prefix)?;
     let n = u32::from_le_bytes(prefix) as usize;
-    assert!((15..=2 * commonfabric_core_abi::MAX_FRAME_BYTES).contains(&n));
+    if !(HEADER + 1..=2 * commonfabric_core_abi::MAX_FRAME_BYTES).contains(&n) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid peer frame length",
+        ));
+    }
     let mut frame = vec![0; 4 + n];
     frame[..4].copy_from_slice(&prefix);
     rx.read_exact(&mut frame[4..])?;
@@ -189,7 +207,7 @@ impl Delivery {
                 }
                 Action::Drop => return Ok(()),
                 // Flip the first ciphertext byte after the length and header.
-                Action::Tamper => bytes[4 + 15] ^= 1,
+                Action::Tamper => bytes[4 + HEADER] ^= 1,
                 Action::Replay => replay = true,
                 Action::Truncate => {
                     tx.write_all(&bytes[..bytes.len() - 1])?;
