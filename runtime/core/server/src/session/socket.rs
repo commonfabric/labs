@@ -377,6 +377,37 @@ impl Routing {
         } else {
             (request, extensions, Default::default())
         };
+        if !prepare
+            && extensions.branch.is_none()
+            && matches!(&request, Request::View(ClientMessage::Event(_), _))
+        {
+            return directory
+                .enqueue(state, peer, admission, request, extensions)
+                .await
+                .map_err(|_| Closing::Restart);
+        }
+        let request = if extensions.branch.is_none()
+            && (matches!(request, Request::Describe(_) | Request::Resolve(..))
+                || matches!(&request,Request::View(ClientMessage::Subscribe(m),options) if options.once && m.view==1))
+        {
+            let shared = directory.clone();
+            let reader = peer.clone();
+            let Some(request) = state
+                .lookup(move || {
+                    shared
+                        .read_metadata(&reader, &request)
+                        .is_none()
+                        .then_some(request)
+                })
+                .await
+                .map_err(|_| Closing::Restart)?
+            else {
+                return Ok(());
+            };
+            request
+        } else {
+            request
+        };
         let turn = directory.route(&peer, &request).await;
         let sessions = state.auth.sessions();
         let token = lease.token;

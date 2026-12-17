@@ -1,7 +1,7 @@
 //! A socket's identifiers are scoped by the space that sent them. A hit
 //! establishes identity only. Event execution still checks current clearance.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_abi::{
     Core,
@@ -16,12 +16,24 @@ use super::{Identifier, Resolver, Target};
 use crate::protocol::{EventMessage, ReasonClass};
 
 #[derive(Default)]
-pub struct SessionIds(BTreeSet<(Identifier, Identifier)>);
+pub struct SessionIds {
+    live: BTreeMap<(Identifier, u32), Visible>,
+    known: BTreeSet<(Identifier, Identifier)>,
+    order: std::collections::VecDeque<(Identifier, Identifier)>,
+}
 
 impl SessionIds {
     /// Records a released identifier only on the session that received it.
     pub fn sent(&mut self, space: Identifier, id: Identifier) {
-        self.0.insert((space, id));
+        // Only one-shot results and receipts share the history budget.
+        const MAX_IDENTIFIERS: usize = 65_536;
+        let key = (space, id);
+        if self.known.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > MAX_IDENTIFIERS {
+                self.known.remove(&self.order.pop_front().unwrap());
+            }
+        }
     }
 
     pub fn resolved(&mut self, result: &Resolved) {
@@ -40,7 +52,11 @@ impl SessionIds {
     }
 
     pub fn contains(&self, space: Identifier, id: Identifier) -> bool {
-        self.0.contains(&(space, id))
+        self.known.contains(&(space, id))
+            || self
+                .live
+                .range((space, 0)..=(space, u32::MAX))
+                .any(|(_, view)| view.contains(id))
     }
 
     /// Provisional owners are validated against predecessor receipts by the
@@ -242,9 +258,200 @@ impl Resolver<'_> {
     }
 }
 
+#[derive(Ord, PartialOrd, Eq, PartialEq, Clone, Copy)]
+enum Source {
+    Relation(u32),
+    View(ViewId, u32),
+    Support(ViewId, u32, RelationId),
+}
+
+type References = BTreeMap<u32, BTreeSet<Identifier>>;
+
+/// Keep only identifier provenance. A field replacement releases its old
+/// references while the same identifier can remain visible in another row.
+#[derive(Default)]
+struct Visible {
+    instance: Option<Identifier>,
+    mounts: BTreeSet<Identifier>,
+    inputs: BTreeSet<Identifier>,
+    rows: BTreeMap<(Source, Identifier), References>,
+    counts: BTreeMap<Identifier, usize>,
+}
+
+fn references(value: &commonfabric_core_store::schema::Value, ids: &mut BTreeSet<Identifier>) {
+    use commonfabric_core_store::schema::Value;
+    match value {
+        Value::Ref(id) => {
+            ids.insert(*id);
+        }
+        Value::Record(fields) => fields.values().for_each(|v| references(v, ids)),
+        Value::Array(items) => items.iter().flatten().for_each(|v| references(v, ids)),
+        Value::Union(_, Some(v)) => references(v, ids),
+        _ => {}
+    }
+}
+
+impl Visible {
+    fn contains(&self, id: Identifier) -> bool {
+        self.instance == Some(id)
+            || self.inputs.contains(&id)
+            || self.mounts.contains(&id)
+            || self.counts.contains_key(&id)
+    }
+
+    fn remove(&mut self, key: (Source, Identifier)) -> Option<References> {
+        let fields = self.rows.remove(&key)?;
+        for id in std::iter::once(&key.1).chain(fields.values().flatten()) {
+            let count = self.counts.get_mut(id).unwrap();
+            *count -= 1;
+            if *count == 0 {
+                self.counts.remove(id);
+            }
+        }
+        Some(fields)
+    }
+
+    fn insert(&mut self, key: (Source, Identifier), fields: References) {
+        for &id in std::iter::once(&key.1).chain(fields.values().flatten()) {
+            *self.counts.entry(id).or_default() += 1;
+        }
+        self.rows.insert(key, fields);
+    }
+
+    fn edits(
+        &mut self,
+        input: &mut commonfabric_core_protocol::wire::Reader<'_>,
+    ) -> commonfabric_core_protocol::Result<()> {
+        use commonfabric_core_protocol::payload::{Edit, Field, read_edits};
+        for ((view, slot), edits) in read_edits::<Field>(input)? {
+            let source = Source::View(view, slot);
+            for edit in edits {
+                match edit {
+                    Edit::Existence(_) => (),
+                    Edit::Remove(id) => {
+                        self.remove((source, *id.as_bytes()));
+                    }
+                    Edit::Place { id, .. } => {
+                        let key = (source, *id.as_bytes());
+                        if !self.rows.contains_key(&key) {
+                            self.insert(key, Default::default());
+                        }
+                    }
+                    Edit::Update {
+                        id,
+                        fields,
+                        support,
+                        label,
+                    } => {
+                        let source = support.map_or(source, |rel| Source::Support(view, slot, rel));
+                        let key = (source, *id.as_bytes());
+                        let mut refs = self.remove(key).unwrap_or_default();
+                        if support.is_some() {
+                            if label.is_none() {
+                                continue;
+                            }
+                            refs.clear();
+                        }
+                        for (column, field) in fields {
+                            refs.remove(&column);
+                            if let Some(field) = field {
+                                let mut ids: BTreeSet<_> = field.references.into_keys().collect();
+                                if let Some(value) = field.value {
+                                    references(&value, &mut ids);
+                                }
+                                if !ids.is_empty() {
+                                    refs.insert(column, ids);
+                                }
+                            }
+                        }
+                        self.insert(key, refs);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn apply(&mut self, bytes: &[u8], delta: bool) -> commonfabric_core_protocol::Result<()> {
+        use commonfabric_core_protocol::{
+            Error,
+            payload::{MAX_ITEMS, optional, stored},
+            wire::Reader,
+        };
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let mut input = Reader::payload(bytes);
+        for _ in 0..input.count(MAX_ITEMS, 1)? {
+            let tag = if delta { input.byte()? } else { 0 };
+            if tag == 3 {
+                self.edits(&mut input)?;
+                continue;
+            }
+            let key = (Source::Relation(input.u32()?), input.fixed()?);
+            self.remove(key);
+            if tag == 1 {
+                continue;
+            }
+            if !matches!(tag, 0 | 2) {
+                return Err(Error::Encoding);
+            }
+            input.take(12)?;
+            optional(&mut input, |r| r.u64())?;
+            optional(&mut input, |r| r.u64())?;
+            let mut fields = References::new();
+            for _ in 0..input.count(MAX_ITEMS, 9)? {
+                let column = input.u32()?;
+                input.u32()?;
+                if let Some(value) = optional(&mut input, |r| stored(r, 0))? {
+                    let mut ids = BTreeSet::new();
+                    references(&value, &mut ids);
+                    if !ids.is_empty() {
+                        fields.insert(column, ids);
+                    }
+                }
+            }
+            self.insert(key, fields);
+        }
+        if !delta && !input.remaining().is_empty() {
+            self.edits(&mut input)?;
+        }
+        input.finish()
+    }
+}
+
 impl SessionIds {
-    fn rows(&mut self, space: Identifier, bytes: &[u8], delta: bool) {
-        if let Some(ids) = commonfabric_core_abi::resolve::released_rows(bytes, delta) {
+    pub(crate) fn target(&mut self, space: Identifier, sub: u32, instance: Identifier) {
+        if let Some(view) = self.live.get_mut(&(space, sub)) {
+            view.instance = Some(instance);
+        }
+    }
+
+    pub(crate) fn session_inputs(
+        &mut self,
+        space: Identifier,
+        sub: u32,
+        inputs: BTreeSet<Identifier>,
+    ) {
+        if let Some(view) = self.live.get_mut(&(space, sub)) {
+            view.inputs = inputs;
+        }
+    }
+
+    pub(crate) fn end(&mut self, space: Identifier, sub: u32) {
+        self.live.remove(&(space, sub));
+    }
+
+    pub(crate) fn once(&mut self, space: Identifier, first: &crate::protocol::FirstMessage) {
+        use commonfabric_core_abi::resolve::{released_mounts, released_rows};
+        for ids in [
+            released_mounts(&first.dictionaries.identifiers, false),
+            released_rows(&first.rows, false),
+            released_rows(&first.support_rows, false),
+        ]
+        .into_iter()
+        .flatten()
+        {
             for id in ids {
                 self.sent(space, id);
             }
@@ -254,31 +461,69 @@ impl SessionIds {
     /// The socket records only deliveries selected for transmission, after
     /// backpressure has discarded superseded frames.
     pub(crate) fn delivery(&mut self, space: Identifier, message: &crate::protocol::ServerMessage) {
+        self.batch(space, message, &[]);
+    }
+
+    pub(crate) fn batch(
+        &mut self,
+        space: Identifier,
+        message: &crate::protocol::ServerMessage,
+        policies: &[std::ops::Range<usize>],
+    ) {
         use crate::protocol::{Disposition, Outcome, ServerMessage, Shown, call};
-        let mut mounted = |table: &[u8], delta| {
-            if let Some(ids) = commonfabric_core_abi::resolve::released_mounts(table, delta) {
-                for id in ids {
-                    self.sent(space, id);
-                }
-            }
-        };
+        use commonfabric_core_abi::resolve::{first_target, released_mounts};
         match message {
             ServerMessage::First(m) => {
-                mounted(&m.dictionaries.identifiers, false);
+                let table = &m.dictionaries.identifiers;
+                let mut view = Visible {
+                    instance: first_target(table)
+                        .filter(|(actual, _)| *actual == space)
+                        .map(|(_, instance)| instance),
+                    mounts: released_mounts(table, false)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                };
                 for rows in [&m.rows, &m.support_rows] {
-                    self.rows(space, rows, false);
+                    if view.apply(rows, false).is_err() {
+                        view.mounts.extend(
+                            commonfabric_core_abi::resolve::released_rows(rows, false)
+                                .unwrap_or_default(),
+                        );
+                    }
                 }
-                if let Some((actual, instance)) =
-                    commonfabric_core_abi::resolve::first_target(&m.dictionaries.identifiers)
-                    && actual == space
-                {
-                    self.sent(space, instance);
-                }
+                self.live.insert((space, m.sub_id), view);
             }
             ServerMessage::Frame(m) => {
-                mounted(&m.dictionaries.identifiers, true);
-                for delta in &m.deltas {
-                    self.rows(space, &delta.delta, true);
+                let table = &m.dictionaries.identifiers;
+                let mounts = policies
+                    .is_empty()
+                    .then(|| released_mounts(table, true))
+                    .flatten();
+                for (index, delta) in m.deltas.iter().enumerate() {
+                    if let Some(view) = self.live.get_mut(&(space, delta.sub_id)) {
+                        if let Some(range) = policies.get(index) {
+                            let start = range.start.max(4);
+                            if let Some(policy) = table.get(start..range.end)
+                                && policy.starts_with(&delta.sub_id.to_le_bytes())
+                            {
+                                let mut single = 1u32.to_le_bytes().to_vec();
+                                single.extend(policy);
+                                if let Some(ids) = released_mounts(&single, true) {
+                                    view.mounts = ids.into_iter().collect();
+                                }
+                            }
+                        } else if let Some(ids) = &mounts {
+                            view.mounts = ids.iter().copied().collect();
+                        }
+                        if view.apply(&delta.delta, true).is_err() {
+                            view.mounts.extend(
+                                commonfabric_core_abi::resolve::released_rows(&delta.delta, true)
+                                    .unwrap_or_default(),
+                            );
+                        }
+                    }
                 }
                 for reply in &m.replies {
                     if let Outcome::Receipt(receipt) = &reply.kind
@@ -295,5 +540,152 @@ impl SessionIds {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use crate::protocol::{
+        FirstMessage, FrameMessage, Positions, ServerMessage, SubscriptionDelta,
+    };
+
+    #[test]
+    fn session_draft_survives_history_pressure_only_while_its_binding_is_live() {
+        use crate::protocol::ClientMessage;
+        use commonfabric_core_exec::client::{Event, session_key};
+        let space = [1; 32];
+        let instance = [2; 32];
+        let key = session_key(instance, RelationId(3), 4);
+        let input = *key.id.as_bytes();
+        let mut ids = SessionIds::default();
+        let event = Event {
+            subscription: 1,
+            id: vec![5; 32],
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            plan: PlanHash([6; 32]),
+            handler: HandlerId(1),
+            target: None,
+            causes: Default::default(),
+            session_values: [(
+                (key, FieldId(1)),
+                Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
+            )]
+            .into(),
+            created_at: 0.,
+            owning_row: None,
+            arguments: Default::default(),
+            dependencies: vec![],
+        };
+        let ClientMessage::Event(draft) =
+            ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        for sub_id in [1, 2] {
+            ids.delivery(
+                space,
+                &ServerMessage::First(FirstMessage {
+                    seq: 1,
+                    sub_id,
+                    request_id: sub_id,
+                    positions: Default::default(),
+                    dictionaries: Default::default(),
+                    rows: vec![],
+                    support_rows: vec![],
+                    changes: None,
+                }),
+            );
+            ids.target(space, sub_id, instance);
+            ids.session_inputs(space, sub_id, [input].into());
+        }
+        assert!(ids.permits(&draft));
+        for n in 0..=65_536u32 {
+            let mut other = [4; 32];
+            other[..4].copy_from_slice(&n.to_le_bytes());
+            ids.sent(space, other);
+        }
+        assert!(ids.permits(&draft));
+        ids.session_inputs(space, 2, BTreeSet::new());
+        assert!(ids.permits(&draft));
+        ids.end(space, 1);
+        assert!(ids.contains(space, instance));
+        assert!(!ids.contains(space, input));
+        assert!(!ids.permits(&draft));
+    }
+
+    #[test]
+    fn visible_targets_survive_history_pressure_until_the_last_subscription_releases_them() {
+        let space = [1; 32];
+        let id = [2; 32];
+        let instance = [3; 32];
+        let mut ids = SessionIds::default();
+        let positions = Positions {
+            space: 1,
+            user: None,
+        };
+        let mut rows = 1u32.to_le_bytes().to_vec();
+        rows.extend(1u32.to_le_bytes());
+        rows.extend(id);
+        rows.extend([0; 18]);
+        for sub_id in [1, 2] {
+            ids.delivery(
+                space,
+                &ServerMessage::First(FirstMessage {
+                    seq: 1,
+                    sub_id,
+                    request_id: sub_id,
+                    positions,
+                    dictionaries: Default::default(),
+                    rows: rows.clone(),
+                    support_rows: vec![],
+                    changes: None,
+                }),
+            );
+            ids.target(space, sub_id, instance);
+        }
+        for n in 0..=65_536u32 {
+            let mut other = [4; 32];
+            other[..4].copy_from_slice(&n.to_le_bytes());
+            ids.sent(space, other);
+        }
+        let event = EventMessage {
+            client_event_id: vec![5; 32],
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            plan: None,
+            handler: 1,
+            created_at_ms: 0.,
+            owning_row: Some(id.to_vec()),
+            arguments: vec![],
+            session_values: vec![0; 4],
+            dependencies: vec![],
+            evidence: None,
+        };
+        assert!(ids.permits(&event));
+        let mut delta = 1u32.to_le_bytes().to_vec();
+        delta.push(1);
+        delta.extend(1u32.to_le_bytes());
+        delta.extend(id);
+        ids.delivery(
+            space,
+            &ServerMessage::Frame(FrameMessage {
+                seq: 2,
+                deltas: vec![SubscriptionDelta {
+                    sub_id: 1,
+                    request_id: None,
+                    positions,
+                    delta,
+                }],
+                ..Default::default()
+            }),
+        );
+        assert!(ids.permits(&event));
+        ids.end(space, 2);
+        assert!(!ids.contains(space, id));
+        assert!(ids.contains(space, instance));
+        ids.end(space, 1);
+        assert!(!ids.contains(space, instance));
     }
 }

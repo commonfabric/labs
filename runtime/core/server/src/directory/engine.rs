@@ -390,6 +390,17 @@ impl Live {
         self.engine = None;
     }
 
+    /// A reply with no row changes still advances the image by one batch.
+    pub(super) fn advance_idle_engine(
+        &mut self,
+        report: &commonfabric_core_store::sequencer::BatchReport,
+    ) -> HostResult<()> {
+        if let Some(engine) = &mut self.engine {
+            engine.core.publish_effect(report, vec![])?;
+        }
+        Ok(())
+    }
+
     pub(super) fn engine_turn(
         mut self,
         peer: &Arc<Peer>,
@@ -453,12 +464,14 @@ impl Live {
         }
         let engine = self.engine.as_mut().unwrap();
 
+        let paused = engine.paused.as_mut().expect("paused engine");
+        if writing {
+            paused.refresh_admission(&mut store, &engine.queue)?;
+        }
         if writing || !engine.clients.contains_key(&peer.id) {
-            engine.core.prepare_writer(
-                &mut store,
-                engine.paused.as_mut().unwrap().labels_mut(),
-                actor,
-            )?;
+            engine
+                .core
+                .prepare_writer(&mut store, paused.labels_mut(), actor)?;
         }
         let queue = &engine.queue;
         engine.clients.retain(|_, c| {
@@ -1210,7 +1223,13 @@ mod recovery {
         exercise(Case::Publication)
     }
 
+    #[tokio::test]
+    async fn engine_event_follows_a_no_op_connector_response() -> HostResult<()> {
+        exercise(Case::Connector)
+    }
+
     enum Case {
+        Connector,
         Batch,
         Edits,
         Publication,
@@ -1248,8 +1267,72 @@ mod recovery {
         commonfabric_core_ir::plan::decode_executable(&executable.plan_bytes).unwrap()
     }
 
+    fn suspend_connector(
+        store: Store,
+        principal: PrincipalId,
+        root: Instance,
+    ) -> HostResult<(Store, crate::connectors::OutboxDispatcher, u64)> {
+        use commonfabric_core_store::{
+            events::{Admission, EventAdmission, EventTarget, reserved_bound},
+            outbox::{self, Binding},
+            sequencer::{BatchOptions, EventOverlay, OutboxEntry, OverlayView, Sequencer},
+        };
+
+        let instance = *root.id.as_bytes();
+        let target = EventTarget {
+            instance,
+            handler: HANDLER.0,
+            owning_row: None,
+        };
+        let (bound, append) = crate::queue::journal(&store)?;
+        let mut admission = EventAdmission::open(store, Default::default(), bound, append)?;
+        let Admission::New(source) = admission.admit(principal, target, None, 7, 7)? else {
+            panic!("expected a new event")
+        };
+        let mut store = admission.into_store();
+        let mut sequencer = Sequencer::open(&mut store, Default::default())?;
+        let time = sequencer.coarse_time_ms();
+        let key = [4; 32];
+        // An unavailable destination produces a terminal reply without row changes.
+        let binding = Binding {
+            grant: [6; 32],
+            idempotent: false,
+            response_label: Default::default(),
+            instance,
+            handler: 99,
+            owning_row: None,
+        };
+        let batch = sequencer.durable().batch + 1;
+        sequencer.submit(
+            vec![source.queue(root.plan.0, vec![], None, time, [0; 32])],
+            &mut |_: &_, _: &mut OverlayView<'_>| {
+                let mut overlay = EventOverlay::new(log::EventOutcome::Accepted(vec![]));
+                overlay.outbox.push(OutboxEntry {
+                    idempotency_key: key,
+                    sink: vec![5; 32],
+                    payload: vec![],
+                    label: 0,
+                    principal: principal.0,
+                    expires_at_ms: i64::MAX,
+                });
+                Ok(overlay)
+            },
+            BatchOptions {
+                coarse_time_ms: time,
+                write_plane: Some(Box::new(|w, _| {
+                    outbox::bind(w, batch, key, time, false, &binding)
+                })),
+                ..Default::default()
+            },
+        )?;
+        let mut dispatcher = crate::connectors::OutboxDispatcher::open(store, Default::default())?;
+        let previous = reserved_bound(dispatcher.outbox().store())?;
+        let store = std::mem::replace(dispatcher.store_mut(), Store::open_in_memory()?);
+        Ok((store, dispatcher, previous))
+    }
+
     fn exercise(case: Case) -> HostResult<()> {
-        let batch = !matches!(case, Case::Publication);
+        let batch = matches!(case, Case::Batch | Case::Edits);
         let dir = tempfile::tempdir()?;
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
@@ -1458,6 +1541,19 @@ mod recovery {
             }
             message
         };
+        let mut suspended = None;
+        if matches!(case, Case::Connector) {
+            let mut turn = shared.available(id).unwrap();
+            turn.slot.wake(shared, id)?;
+            turn.slot.update(|mut live| {
+                let (store, dispatcher, previous) =
+                    suspend_connector(live.core.into_store()?, principal, root)?;
+                suspended = Some((dispatcher, previous));
+                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                shared.policy.configure(&mut live.core);
+                Ok(live)
+            })?;
+        }
         let (_a, writer, mut first) = connect();
         let (_b, reader, mut second) = connect();
         for (peer, output) in [(&writer, &mut first), (&reader, &mut second)] {
@@ -1466,6 +1562,54 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if let Some((_, previous)) = &suspended {
+            use commonfabric_core_store::events::reserved_bound;
+
+            let mut turn = shared.available(id).unwrap();
+            let live = turn.slot.live.as_ref().unwrap();
+            let engine_bound = reserved_bound(live.core.store())?;
+            assert!(engine_bound > *previous);
+            let queue = live.engine.as_ref().unwrap().queue.clone();
+            turn.slot.update(|live| {
+                live.drive_connectors(
+                    &shared.policy,
+                    &mut suspended,
+                    std::task::Waker::noop(),
+                    &mut None,
+                    &mut None,
+                )
+            })?;
+            let latest = |live: &Live| {
+                live.reader.borrow_mut().read(|s| {
+                    let head = s.image_positions()?;
+                    log::read_batch(s, head.generation, head.batch)
+                })
+            };
+            let live = turn.slot.live.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&queue, &live.engine.as_ref().unwrap().queue));
+            let reply = latest(live)?.unwrap();
+            assert!(reply.prior_rows.is_empty());
+            let response = reply.events[0].ingress;
+            let bound = reserved_bound(live.core.store())?;
+            assert!(engine_bound < response && response <= bound);
+            drop(turn);
+
+            dispatch(&writer, event(1))?;
+            let turn = shared.available(id).unwrap();
+            let batch = latest(turn.slot.live.as_ref().unwrap())?.unwrap();
+            let next = batch.events[0].ingress;
+            assert!(
+                next > response,
+                "engine {next} must follow outbox {response}"
+            );
+            assert!(next > bound);
+            assert!(batch.events[0].outcome.applied());
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&second.try_recv()?.0)? else {
+                panic!("missing reader update")
+            };
+            assert!(!frame.deltas.is_empty());
+            return Ok(());
         }
         let (_space_lease, space_reader, mut space_output) = connect();
         let turn = shared.available(id).unwrap();

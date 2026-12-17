@@ -11,7 +11,7 @@ use commonfabric_core_ir::{
 use commonfabric_core_kernel::{IntegrityAtom, Label, LabelDictionary, can_write};
 use commonfabric_core_store::{
     binding::{Row, RowLabels},
-    events::{Admission, EventTarget},
+    events::{Admission, AdmittedEvent, EventTarget, InternalEvent, reserved_bound},
     labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     schema::{RelationKey, Value},
@@ -363,6 +363,49 @@ impl OutboxDispatcher {
         std::mem::take(&mut self.publications)
     }
 
+    /// Resumes admission before a tick can deliver a harness request, its
+    /// notice, or a connector reply. Active channels retain their attempts.
+    pub(crate) fn resume_writer(&mut self, store: Store, previous: u64) -> HostResult<Store> {
+        if reserved_bound(&store)? == previous {
+            return Ok(std::mem::replace(self.store_mut(), store));
+        }
+        let (bound, append) = journal(&store)?;
+        let admission = EventAdmission::open(store, Default::default(), bound, append)?;
+        Ok(self.outbox.resume(admission))
+    }
+
+    fn admit_harness(
+        &mut self,
+        principal: PrincipalId,
+        instance: [u8; 32],
+        id: RequestId,
+        now: i64,
+    ) -> HostResult<(AdmittedEvent, InternalEvent)> {
+        let Admission::New(entry) = self.outbox.admission_mut().admit(
+            principal,
+            EventTarget {
+                instance,
+                handler: u32::MAX,
+                owning_row: Some(id),
+            },
+            None,
+            now,
+            now,
+        )?
+        else {
+            return Err("Missing harness admission".into());
+        };
+        let notice = self.outbox.admission_mut().reserve_internal(
+            principal,
+            EventTarget {
+                instance,
+                handler: super::NOTICE,
+                owning_row: Some(id),
+            },
+        )?;
+        Ok((entry, notice))
+    }
+
     pub(super) fn harness(
         &mut self,
         target: &Harness,
@@ -456,20 +499,7 @@ impl OutboxDispatcher {
                 })?,
             ))
         })?;
-        let Admission::New(entry) = self.outbox.admission_mut().admit(
-            request.principal,
-            EventTarget {
-                instance: target.instance,
-                handler: u32::MAX,
-                owning_row: Some(id),
-            },
-            None,
-            now,
-            now,
-        )?
-        else {
-            return Err("Missing harness admission".into());
-        };
+        let (entry, notice) = self.admit_harness(request.principal, target.instance, id, now)?;
         let event = entry.queue(
             pattern.hash().0,
             vec![LoggedArgument {
@@ -578,14 +608,6 @@ impl OutboxDispatcher {
                 .map(|index| (index, stamp))
                 .collect(),
         };
-        let notice = self.outbox.admission_mut().reserve_internal(
-            request.principal,
-            EventTarget {
-                instance: target.instance,
-                handler: super::NOTICE,
-                owning_row: Some(id),
-            },
-        )?;
         let firing = commonfabric_core_store::sequencer::RuleFiring {
             source_ingress: event.ingress,
             rule: super::NOTICE,
@@ -621,6 +643,35 @@ mod tests {
     use super::*;
     use commonfabric_core_exec::{Datum, Reference, Value as V};
     use commonfabric_core_ir::plan::Text;
+
+    #[test]
+    fn harness_admission_skips_the_block_allocated_during_connector_suspension() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dir.path().join("space.sqlite"))?;
+        let mut dispatcher = OutboxDispatcher::open(store, Default::default())?;
+        let principal = PrincipalId([1; 32]);
+        let instance = [2; 32];
+        let previous = reserved_bound(dispatcher.outbox().store())?;
+        let store = std::mem::replace(dispatcher.store_mut(), Store::open_in_memory()?);
+        let (bound, append) = journal(&store)?;
+        let mut writer = EventAdmission::open(store, Default::default(), bound, append)?;
+        let other = writer.reserve_internal(
+            principal,
+            EventTarget {
+                instance,
+                handler: 1,
+                owning_row: None,
+            },
+        )?;
+        let floor = reserved_bound(writer.store())?;
+        assert!(floor >= other.ingress() && other.ingress() > previous);
+        let _spare = dispatcher.resume_writer(writer.into_store(), previous)?;
+        let (entry, notice) = dispatcher.admit_harness(principal, instance, [3; 32], 100)?;
+        assert!(entry.ingress() > floor);
+        assert!(notice.ingress() > entry.ingress());
+        assert!(reserved_bound(dispatcher.outbox().store())? >= notice.ingress());
+        Ok(())
+    }
 
     #[test]
     fn refuses_empty_prompts_and_triggers_with_exchange_units() {

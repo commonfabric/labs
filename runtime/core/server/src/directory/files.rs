@@ -203,19 +203,32 @@ impl Shared {
         };
         let jobs = self.root.join("file-jobs");
         std::fs::create_dir_all(&jobs).ok()?;
-        std::fs::write(jobs.join(hex(&turn.id)), []).ok()?;
+        // The marker survives a restart. The live sweeper receives the
+        // deadline directly while the writer still owns this space.
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(jobs.join(hex(&turn.id)))
+            .ok()?;
+        let staged = now();
         let Some(code) = store_file(
             live.core.store(),
             &self.policy,
             peer.session.principal,
             &file,
             bytes,
-            now(),
+            staged,
         )
         .ok()?
         else {
             return Some(Err(()));
         };
+        self.schedule_file_collection(
+            turn.id,
+            staged
+                .saturating_add(self.policy.upload_lifetime_ms)
+                .saturating_add(self.policy.file_retention_ms),
+        );
         Some(Ok(
             serde_json::json!({"hash":hex(&file.hash),"mediaType":file.media_type,"size":file.size,"receipt":hex(&code)}),
         ))
@@ -269,6 +282,18 @@ impl Shared {
             )
             .ok()?;
         (content_hash(&bytes) == file.hash).then_some((file.media_type, bytes))
+    }
+
+    fn schedule_file_collection(&self, id: SpaceId, deadline: u64) {
+        self.file_deadlines
+            .lock()
+            .unwrap()
+            .entry(id)
+            .and_modify(|at| *at = (*at).min(deadline))
+            .or_insert(deadline);
+        if let Some(signal) = self.parking_signal() {
+            let _ = signal.try_send(());
+        }
     }
 
     pub(super) fn collect_files(&self) -> HostResult<()> {

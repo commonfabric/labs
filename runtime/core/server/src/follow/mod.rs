@@ -56,8 +56,108 @@ impl From<&Follow> for Key {
 pub(crate) struct Service {
     runtime: OnceLock<Runtime>,
     mirrors: Mutex<BTreeMap<Key, Weak<Mirror>>>,
-    proofs: Mutex<BTreeMap<Key, Vec<u8>>>,
-    plans: Mutex<BTreeMap<Hash, Arc<InstalledPlan>>>,
+    proofs: Mutex<Proofs>,
+    plans: Mutex<Cache<Hash, Arc<InstalledPlan>, 128>>,
+}
+
+/// A parked destination keeps its follows. Pin proofs by the active
+/// follow records across destinations, independently of resident mirrors.
+#[derive(Default)]
+struct Proofs {
+    destinations: BTreeMap<SpaceId, BTreeSet<Key>>,
+    active: BTreeMap<Key, (usize, Option<Vec<u8>>)>,
+    inactive: Cache<Key, Vec<u8>, 4096>,
+}
+
+impl Proofs {
+    fn valid(proof: &[u8]) -> bool {
+        proof
+            .get(32..40)
+            .is_some_and(|bytes| u64::from_le_bytes(bytes.try_into().unwrap()) > now())
+    }
+
+    fn get(&mut self, key: &Key) -> Option<&Vec<u8>> {
+        if let Some((_, entry)) = self.active.get_mut(key) {
+            if entry.as_ref().is_some_and(|proof| !Self::valid(proof)) {
+                *entry = None;
+            }
+            return entry.as_ref();
+        }
+        if self
+            .inactive
+            .get(key)
+            .is_some_and(|proof| !Self::valid(proof))
+        {
+            self.inactive.remove(key);
+        }
+        self.inactive.get(key)
+    }
+
+    fn insert(&mut self, key: Key, proof: Vec<u8>) {
+        if !Self::valid(&proof) {
+            return;
+        }
+        if let Some((_, entry)) = self.active.get_mut(&key) {
+            *entry = Some(proof);
+        } else {
+            self.inactive.insert(key, proof);
+        }
+    }
+
+    fn update(&mut self, id: SpaceId, keys: &BTreeSet<Key>) {
+        let previous = self.destinations.remove(&id).unwrap_or_default();
+        for &key in keys.difference(&previous) {
+            self.active
+                .entry(key)
+                .or_insert_with(|| (0, self.inactive.remove(&key)))
+                .0 += 1;
+        }
+        for key in previous.difference(keys) {
+            let (count, _) = self.active.get_mut(key).unwrap();
+            *count -= 1;
+            if *count == 0
+                && let Some((_, Some(proof))) = self.active.remove(key)
+            {
+                self.insert(*key, proof);
+            }
+        }
+        if !keys.is_empty() {
+            self.destinations.insert(id, keys.clone());
+        }
+    }
+}
+
+struct Cache<K, V, const LIMIT: usize> {
+    entries: BTreeMap<K, V>,
+    order: std::collections::VecDeque<K>,
+}
+
+impl<K, V, const LIMIT: usize> Default for Cache<K, V, LIMIT> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: Default::default(),
+        }
+    }
+}
+
+impl<K: Ord + Copy, V, const LIMIT: usize> Cache<K, V, LIMIT> {
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let value = self.entries.remove(key)?;
+        self.order.retain(|k| k != key);
+        Some(value)
+    }
+    fn insert(&mut self, key: K, value: V) {
+        if self.entries.insert(key, value).is_none() {
+            self.order.push_back(key);
+            if self.order.len() > LIMIT {
+                self.entries.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
 }
 
 struct Runtime {
@@ -137,6 +237,7 @@ impl Service {
             keys.insert(Key::from(f));
             active.insert(f.follow_id);
         }
+        self.proofs.lock().unwrap().update(id, &keys);
         live.stages.retain(|id, _| active.contains(id));
         live.consumers.retain(|s| keys.remove(&s.0.key));
         let mut mirrors = self.mirrors.lock().unwrap();
@@ -165,6 +266,10 @@ impl Service {
             s.0.changed.notify_one();
         }
         Ok(())
+    }
+
+    pub(super) fn deleted(&self, id: SpaceId) {
+        self.proofs.lock().unwrap().update(id, &BTreeSet::new());
     }
 
     pub(super) fn changed(&self, source: Hash) {
@@ -307,5 +412,42 @@ impl Shared {
             }
         }
         Ok(count)
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+
+    #[test]
+    fn active_follows_share_a_proof_until_expiry_or_last_unfollow() {
+        let key = |n: u32| Key {
+            source: [1; 32],
+            lineage: [2; 32],
+            issuer: {
+                let mut id = [0; 32];
+                id[..4].copy_from_slice(&n.to_le_bytes());
+                id
+            },
+        };
+        let proof = |expires: u64| [[0; 32].as_slice(), &expires.to_le_bytes()].concat();
+        let valid = proof(u64::MAX);
+        let mut proofs = Proofs::default();
+        proofs.insert(key(0), valid.clone());
+        proofs.update([1; 32], &[key(0)].into());
+        proofs.update([2; 32], &[key(0)].into());
+        proofs.update([1; 32], &BTreeSet::new());
+        proofs.insert(key(1), proof(0));
+        for n in 2..4100 {
+            proofs.insert(key(n), valid.clone());
+        }
+        assert_eq!(proofs.get(&key(0)), Some(&valid));
+        assert!(proofs.get(&key(1)).is_none());
+        assert!(proofs.get(&key(2)).is_none());
+        proofs.update([2; 32], &BTreeSet::new());
+        for n in 4100..8196 {
+            proofs.insert(key(n), valid.clone());
+        }
+        assert!(proofs.get(&key(0)).is_none());
     }
 }

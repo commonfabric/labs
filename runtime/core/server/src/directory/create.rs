@@ -185,18 +185,30 @@ impl Live {
     }
 }
 
+pub(super) struct ReadLane {
+    pub reader: commonfabric_core_store::binding::Reader,
+    pub generation: u64,
+    pub instance: SpaceId,
+}
+
+type Readers = Arc<Mutex<Option<ReadLane>>>;
+
 pub(crate) struct SpaceSlot {
+    readers: Readers,
     record: Registration,
     pub(super) live: Option<Box<Live>>,
     pub(super) last_activity: Instant,
+    pub(super) delivering: Option<Arc<tokio::sync::Notify>>,
 }
 
 impl SpaceSlot {
     fn new(record: Registration) -> Self {
         Self {
             record,
+            readers: Default::default(),
             live: None,
             last_activity: Instant::now(),
+            delivering: None,
         }
     }
 
@@ -205,6 +217,7 @@ impl SpaceSlot {
     }
 
     pub(super) fn fence(&mut self) {
+        self.readers.lock().unwrap().take();
         self.record = Registration::Fenced;
         self.live = None;
     }
@@ -222,6 +235,7 @@ impl SpaceSlot {
         match apply(*live) {
             Ok(live) => self.live = Some(Box::new(live)),
             Err(mut error) => {
+                self.readers.lock().unwrap().take();
                 if let Some(panic) = error.downcast_mut::<super::engine::EnginePanic>() {
                     self.record = record;
                     if let Err(error) = panic.recover(self, directory, id) {
@@ -263,12 +277,14 @@ impl SpaceSlot {
     ) -> HostResult<bool> {
         if let Some(live) = &mut self.live
             && self.last_activity.elapsed() >= idle_after
+            && self.delivering.is_none()
             && !live.application.pending
             && live.active_subscriptions() == 0
         {
             if !live.consumers.is_empty() {
                 catalog.replace_follows(id, &super::follow::index(live)?)?;
             }
+            self.readers.lock().unwrap().take();
             if !self.live.take().unwrap().park()? {
                 catalog.parked(id)?;
             }
@@ -283,12 +299,16 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 #[derive(Default)]
 struct Registry {
     slots: BTreeMap<SpaceId, Resident>,
+    signal: Option<mpsc::SyncSender<()>>,
 }
 
 struct Resident {
+    readers: Readers,
     slot: Slot,
     callers: usize,
     open: bool,
+    subscribed: bool,
+    activity: Instant,
     fenced: bool,
 }
 
@@ -319,10 +339,38 @@ pub(crate) struct Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
+        if let Some(live) = &self.slot.live {
+            if let Ok(mut readers) = self.slot.readers.try_lock()
+                && readers.is_none()
+                && let Ok(reader) = live.core.store().reader()
+            {
+                *readers = Some(ReadLane {
+                    reader,
+                    generation: live.generation,
+                    instance: live.instance,
+                });
+            }
+        } else {
+            self.slot.readers.lock().unwrap().take();
+        }
+        let subscribed = self.slot.live.as_ref().is_some_and(|live| {
+            live.subscribers
+                .values()
+                .any(|s| s.peer.strong_count() != 0)
+                || live.engine.as_ref().is_some_and(|e| e.active() > 0)
+        });
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
+        let changed = resident.open != self.slot.live.is_some()
+            || resident.activity != self.slot.last_activity
+            || resident.subscribed != subscribed;
+        resident.subscribed = subscribed;
+        resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         resident.fenced = matches!(self.slot.record, Registration::Fenced);
+        if changed && let Some(signal) = &registry.signal {
+            let _ = signal.try_send(());
+        }
     }
 }
 
@@ -366,34 +414,71 @@ impl Sweeper {
         let idle = Duration::from_millis(settings.idle_ms);
         let interval = Duration::from_millis(settings.sweep_ms.get());
         let (signal, receiver) = mpsc::sync_channel(1);
+        shared.registry.lock().unwrap().signal = Some(signal.clone());
         let thread = thread::Builder::new()
             .name("directory-parking".into())
             .spawn(move || {
                 let mut swept = Instant::now();
+                let mut signaled = false;
+                if let Err(error) = shared.collect_files() {
+                    eprintln!("File collection failed: {error}");
+                }
                 while !shared.stop.is_cancelled() {
                     if swept.elapsed() >= interval {
                         if let Err(error) = shared.collect_files() {
                             eprintln!("File collection failed: {error}");
                         }
+                        #[cfg(test)]
+                        shared.collected.notify_one();
                         if let Err(error) = shared.sweep(idle) {
                             eprintln!("Directory parking failed: {error}");
                         }
                         swept = Instant::now();
                     }
-                    let mut delay = interval.saturating_sub(swept.elapsed());
+                    // A socket's last strong reference wakes the sweeper.
+                    // Until then a subscribed space cannot become idle.
+                    let retry = interval.saturating_sub(swept.elapsed());
+                    let mut delay = shared
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .slots
+                        .values()
+                        .filter(|s| s.open && (signaled || !s.subscribed))
+                        .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
+                        .min();
+                    if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
+                        let files =
+                            Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
+                                .max(retry);
+                        delay = Some(delay.map_or(files, |d| d.min(files)));
+                    }
                     match shared.catalog.earliest() {
                         Ok(Some(at)) => match at.duration_since(SystemTime::now()) {
-                            Ok(wait) => delay = delay.min(wait),
+                            Ok(wait) => delay = Some(delay.map_or(wait, |d| d.min(wait))),
                             Err(_) => match shared.wake_due(SystemTime::now()) {
                                 Ok(n) if n > 0 => continue,
-                                Ok(_) => (),
-                                Err(error) => eprintln!("Directory timer failed: {error}"),
+                                result => {
+                                    if let Err(error) = result {
+                                        eprintln!("Directory timer failed: {error}");
+                                    }
+                                    delay = Some(retry);
+                                }
                             },
                         },
                         Ok(None) => (),
-                        Err(error) => eprintln!("Directory schedule failed: {error}"),
+                        Err(error) => {
+                            eprintln!("Directory schedule failed: {error}");
+                            delay = Some(retry);
+                        }
                     }
-                    let _ = receiver.recv_timeout(delay);
+                    signaled = if let Some(delay) = delay {
+                        receiver.recv_timeout(delay).is_ok()
+                    } else if receiver.recv().is_err() {
+                        break;
+                    } else {
+                        true
+                    };
                 }
             })?;
         Ok(Self {
@@ -455,6 +540,8 @@ impl Registries {
 
 pub(crate) struct Shared {
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
+    #[cfg(test)]
+    pub(super) collected: tokio::sync::Notify,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -467,6 +554,7 @@ pub(crate) struct Shared {
     pub(super) root: PathBuf,
     pub(crate) policy: CreationPolicy,
     pub(super) previews: Mutex<space_instance::SenderQueueQuota>,
+    pub(super) pending: Mutex<BTreeMap<SpaceId, super::routing::Pending>>,
     pub(super) ingress: Mutex<BTreeMap<SpaceId, super::routing::Ingress>>,
     registry: Arc<Mutex<Registry>>,
     pub(super) catalog: Arc<Catalog>,
@@ -608,6 +696,8 @@ impl Directory {
         let resume = reconcile(&root, &policy, &effects, &catalog)?;
         let shared = Arc::new(Shared {
             file_deadlines: Default::default(),
+            #[cfg(test)]
+            collected: Default::default(),
             homes: Default::default(),
             watchers: Default::default(),
             authority: Default::default(),
@@ -621,6 +711,7 @@ impl Directory {
             root,
             policy,
             registry: Default::default(),
+            pending: Default::default(),
             ingress: Default::default(),
             catalog: Arc::new(catalog),
             following: Default::default(),
@@ -925,7 +1016,6 @@ impl SpaceSlot {
                 directory.prepare_live(id, &live, self.home(id))?;
                 let mut live = live;
                 directory.following.watch(&mut live)?;
-                directory.file_deadlines.lock().unwrap().remove(&id);
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -937,13 +1027,29 @@ impl SpaceSlot {
 }
 
 impl Shared {
+    pub(super) fn parking_signal(&self) -> Option<mpsc::SyncSender<()>> {
+        self.registry.lock().unwrap().signal.clone()
+    }
+
+    pub(super) fn readers(&self, id: SpaceId) -> Option<Readers> {
+        let registry = self.registry.lock().unwrap();
+        let slot = registry.slots.get(&id)?;
+        (slot.open && !slot.fenced).then(|| slot.readers.clone())
+    }
+
     fn lease(&self, id: SpaceId) -> Lease {
         let mut registry = self.registry.lock().expect("directory registry");
-        let slot = registry.slots.entry(id).or_insert_with(|| Resident {
-            slot: Arc::new(SpaceMutex::new(SpaceSlot::new(Registration::Unknown))),
-            callers: 0,
-            open: false,
-            fenced: false,
+        let slot = registry.slots.entry(id).or_insert_with(|| {
+            let slot = SpaceSlot::new(Registration::Unknown);
+            Resident {
+                readers: slot.readers.clone(),
+                slot: Arc::new(SpaceMutex::new(slot)),
+                callers: 0,
+                open: false,
+                subscribed: false,
+                activity: Instant::now(),
+                fenced: false,
+            }
         });
         slot.callers += 1;
         Lease {
@@ -1002,7 +1108,9 @@ impl Shared {
             .expect("directory registry")
             .slots
             .iter()
-            .filter_map(|(&id, r)| (r.open && r.callers == 0).then_some(id))
+            .filter_map(|(&id, r)| {
+                (r.open && r.callers == 0 && r.activity.elapsed() >= idle).then_some(id)
+            })
             .collect();
         let mut parked = 0;
         let mut failure = None;
@@ -1072,6 +1180,8 @@ impl Shared {
         self.ingress.lock().unwrap().remove(&id);
         publish(&self.root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
+        self.following.deleted(id);
+        self.file_deadlines.lock().unwrap().remove(&id);
         remove_data(&self.root, id)?;
         self.catalog.release(id)
     }

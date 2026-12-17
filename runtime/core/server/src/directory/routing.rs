@@ -35,7 +35,17 @@ use crate::{
 
 pub(crate) type DeliveryQueue = mpsc::Receiver<(Vec<u8>, OwnedSemaphorePermit)>;
 
+struct Description {
+    space: SpaceId,
+    instance: SpaceId,
+    role: Role,
+    head: (u64, u64),
+    value: commonfabric_core_abi::describe::Described,
+}
+
 pub(crate) struct Peer {
+    parking: std::sync::OnceLock<std::sync::mpsc::SyncSender<()>>,
+    description: Mutex<Option<Description>>,
     creation_reviews: Mutex<Vec<commonfabric_core_store::space::ReviewNonce>>,
     pub(super) id: SpaceId,
     pub engine: bool,
@@ -77,6 +87,14 @@ pub(super) fn needs_person(verb: SpaceVerbId) -> bool {
         )
 }
 
+impl Drop for Peer {
+    fn drop(&mut self) {
+        if let Some(signal) = self.parking.get() {
+            let _ = signal.try_send(());
+        }
+    }
+}
+
 impl Peer {
     pub fn channel(
         identity: (SpaceId, commonfabric_core_address::Authority),
@@ -90,6 +108,8 @@ impl Peer {
         let (output, receiver) = mpsc::channel(Limits::default().max_outbound_messages);
         (
             Arc::new(Self {
+                parking: Default::default(),
+                description: Default::default(),
                 id: identity.0,
                 authority: identity.1,
                 engine,
@@ -133,6 +153,21 @@ impl Peer {
     pub(super) fn read_access(&self, live: &Live) -> Option<Role> {
         self.access(live)
             .max(self.reader(live).map(|_| Role::Reader))
+    }
+
+    pub(super) fn authenticated(&self) -> bool {
+        self.registry.principal(&self.token)
+            == Some(PrincipalId(self.verified.principal().digest()))
+    }
+
+    pub(super) fn direct(&self) -> bool {
+        self.authenticated()
+            && !self.session.acts_for
+            && self.verified.unrestricted()
+            && self.verified.chain().is_empty()
+            && !self.verified.has_read_grant()
+            && self.verified.write_bound().is_none()
+            && self.verified.live(crate::lifecycle::now()).is_ok()
     }
 
     pub(super) fn active(&self) -> bool {
@@ -237,7 +272,7 @@ impl Peer {
 pub(super) type Watchers = BTreeMap<SpaceId, BTreeMap<(SpaceId, SpaceId), Weak<Peer>>>;
 
 pub(super) struct Subscriber {
-    peer: Weak<Peer>,
+    pub(super) peer: Weak<Peer>,
     pub(super) demands: BTreeMap<u32, Demand>,
 }
 
@@ -263,7 +298,383 @@ fn frame() -> FrameMessage {
     }
 }
 
+struct Waiting {
+    admission: Admission,
+    peer: Arc<Peer>,
+    request: Request,
+    extensions: Options,
+    done: tokio::sync::oneshot::Sender<HostResult<()>>,
+    bytes: usize,
+}
+
+#[derive(Default)]
+pub(super) struct Pending {
+    queue: std::collections::VecDeque<Waiting>,
+    bytes: usize,
+    in_flight: usize,
+}
+
 impl Shared {
+    /// A single task drains each FIFO. Dropping a socket's receiver cannot
+    /// abandon a request already admitted on another socket.
+    pub(crate) async fn enqueue(
+        self: &Arc<Self>,
+        state: &Arc<crate::http::HttpState>,
+        peer: Arc<Peer>,
+        admission: Admission,
+        request: Request,
+        extensions: Options,
+    ) -> HostResult<()> {
+        let Request::View(ClientMessage::Event(m), _) = &request else {
+            unreachable!()
+        };
+        let id: SpaceId = m.space.as_slice().try_into()?;
+        let bytes = m.arguments.len()
+            + m.session_values.len()
+            + m.evidence.as_ref().map_or(0, Vec::len)
+            + m.dependencies.iter().map(Vec::len).sum::<usize>()
+            + m.client_event_id.len()
+            + 512;
+        let (done, wait) = tokio::sync::oneshot::channel();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let start = !pending.contains_key(&id);
+            let lane = pending.entry(id).or_default();
+            if lane.queue.len() + lane.in_flight >= peer.limits.max_queued_requests
+                || lane.bytes + bytes > peer.limits.max_queue_bytes
+            {
+                if start {
+                    pending.remove(&id);
+                }
+                let mut f = frame();
+                f.outcomes.push(EventOutcome {
+                    client_event_id: m.client_event_id.clone(),
+                    kind: crate::protocol::Outcome::Busy {
+                        retry_after_ms: peer.limits.retry_after_ms,
+                    },
+                });
+                peer.send(ServerMessage::Frame(f).encode()?);
+                return Ok(());
+            }
+            lane.bytes += bytes;
+            lane.queue.push_back(Waiting {
+                admission,
+                peer,
+                request,
+                extensions,
+                done,
+                bytes,
+            });
+            if start {
+                let shared = self.clone();
+                let state = state.clone();
+                self.tasks.spawn(async move {
+                    shared.run_pending(id, state).await;
+                });
+            }
+        }
+        wait.await?
+    }
+
+    async fn run_pending(self: Arc<Self>, id: SpaceId, state: Arc<crate::http::HttpState>) {
+        loop {
+            let turn = self.turn(id).await;
+            let shared = self.clone();
+            let result = state.lookup(move || shared.drain_pending(turn)).await;
+            let mut pending = self.pending.lock().unwrap();
+            if result.is_err() || pending[&id].queue.is_empty() {
+                pending.remove(&id);
+                break;
+            }
+        }
+    }
+
+    fn drain_pending(self: &Arc<Self>, mut turn: Turn) {
+        let id = turn.id;
+        let mut batch = Vec::new();
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let lane = pending.get_mut(&id).unwrap();
+            let limits = commonfabric_core_store::sequencer::BatchLimits::default();
+            let mut remaining = limits.max_bytes;
+            while let Some(item) = lane.queue.front() {
+                if !batch.is_empty() && (item.bytes > remaining || batch.len() >= limits.max_events)
+                {
+                    break;
+                }
+                remaining = remaining.saturating_sub(item.bytes);
+                lane.in_flight += 1;
+                batch.push(lane.queue.pop_front().unwrap());
+            }
+        }
+        let mut committed = 0;
+        if batch.len() > 1
+            && batch.iter().all(|w| !w.admission.deferred)
+            && turn.slot.live.is_some()
+            && !turn.slot.home(id)
+        {
+            let calls = batch
+                .iter()
+                .map(|w| {
+                    let Request::View(ClientMessage::Event(m), _) = &w.request else {
+                        unreachable!()
+                    };
+                    (&*w.peer, m)
+                })
+                .collect::<Vec<_>>();
+            let recorded = super::work::kind(&batch[0].request);
+            let start = std::time::Instant::now();
+            let result = turn.slot.update(|mut live| {
+                live.application.directory = Arc::downgrade(self);
+                live.application.homes = self.homes.clone();
+                if recorded.is_some() {
+                    live.core.store().take_work();
+                    live.reader.borrow().take_work();
+                }
+                let (mut live, replies, changed) = live.application_group(&calls, &self.policy)?;
+                committed = replies.len();
+                if committed > 0 {
+                    let replies = calls.iter().zip(replies).map(|((peer, m), kind)| {
+                        (
+                            *peer,
+                            EventOutcome {
+                                client_event_id: m.client_event_id.clone(),
+                                kind,
+                            },
+                        )
+                    });
+                    let instance = calls[0].1.instance.as_slice().try_into()?;
+                    live.release(replies, changed, None, Publication::Application(instance))?;
+                }
+                if committed > 0
+                    && let Some(kind) = recorded
+                {
+                    super::work::record(
+                        kind,
+                        start.elapsed(),
+                        live.reader.borrow().take_work(),
+                        live.core.store().take_work(),
+                    );
+                }
+                Ok(live)
+            });
+            if let Err(error) = result {
+                eprintln!("Directory batch failed: {error}");
+                return;
+            }
+        }
+        let rest = batch.split_off(committed.max(1));
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let lane = pending.get_mut(&id).unwrap();
+            lane.in_flight = 0;
+            lane.bytes -= batch.iter().map(|w| w.bytes).sum::<usize>();
+            for item in rest.into_iter().rev() {
+                lane.queue.push_front(item);
+            }
+        }
+        if committed == 0 {
+            let Waiting {
+                admission,
+                peer,
+                request,
+                extensions,
+                done,
+                ..
+            } = batch.pop().unwrap();
+            let result = if peer.authenticated() {
+                self.dispatch(
+                    Some(turn),
+                    admission,
+                    &peer,
+                    request,
+                    extensions,
+                    Default::default(),
+                )
+            } else {
+                Err("Session ended".into())
+            };
+            let _ = done.send(result);
+        } else {
+            turn.slot.last_activity = std::time::Instant::now();
+            for item in batch {
+                let _ = item.done.send(Ok(()));
+            }
+        }
+    }
+
+    // Only reuse an interface for the same socket and committed head.
+    // A change to membership, existence or the installed plan falls back to
+    // the writer. The reader mutex also fences parking and deletion.
+    pub(crate) fn read_metadata(&self, peer: &Peer, request: &Request) -> Option<()> {
+        use commonfabric_core_abi::resolve::{Kind, Resolved};
+        use commonfabric_core_address::{Address, Entity};
+        let id = request.space(&*peer.subs.lock().ok()?)?.try_into().ok()?;
+        if !peer.direct() || !peer.verified.covers(&id) {
+            return None;
+        }
+        let readers = self.readers(id)?;
+        let mut guard = readers.lock().ok()?;
+        let lane = guard.as_mut()?;
+        let (head, position, me) = lane
+            .reader
+            .read(|s| {
+                let p = s.image_positions()?;
+                if let Request::Describe(m) = request
+                    && m.instance != lane.instance
+                {
+                    let id = commonfabric_core_ir::identity::Id::from_bytes(m.instance);
+                    if s.instance_label(id)?.is_some() || s.instance(id)?.is_none() {
+                        return Ok(None);
+                    }
+                }
+                Ok(Some((
+                    (p.generation, p.batch),
+                    p.space_position,
+                    s.me(peer.session.principal)?,
+                )))
+            })
+            .ok()??;
+        let me = me?;
+        let role = me.role;
+        if (role == Role::Sender && !self.policy.sender_role) || !peer.direct() {
+            return None;
+        }
+        match request {
+            Request::View(ClientMessage::Subscribe(m), options)
+                if options.once
+                    && !peer.engine
+                    && m.instance == lane.instance
+                    && m.view == 1
+                    && matches!(m.parameters.as_slice(), [] | [0, 0, 0, 0])
+                    && options.projection.is_none()
+                    && m.window.cursor.is_empty()
+                    && (1..=65536).contains(&m.window.count) =>
+            {
+                use commonfabric_core_exec::client::views::{
+                    self as rows, Field, Image, Output, Row,
+                };
+                use commonfabric_core_ir::{identity::Id, plan::ViewId};
+                use commonfabric_core_store::schema::Value;
+                let subs = peer.subs.lock().ok()?;
+                if subs.contains_key(&m.sub_id)
+                    || subs.len() >= peer.limits.max_subscriptions_per_session
+                {
+                    return None;
+                }
+                drop(subs);
+                let values = [
+                    Some(Value::Enum(role as u32)),
+                    Some(Value::Bool(me.from_own_entry)),
+                    me.personal.map(|entry| Value::Bytes(entry.id.to_vec())),
+                ];
+                let mut output = Output::default();
+                output.rows.push(Row {
+                    id: Id::from_bytes(lane.instance),
+                    label: Default::default(),
+                    fields: values
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, v)| {
+                            Some((
+                                i as u32 + 1,
+                                Field {
+                                    value: Some(v?),
+                                    wrapped: false,
+                                    labels: vec![Default::default()],
+                                    references: Default::default(),
+                                },
+                            ))
+                        })
+                        .collect(),
+                });
+                let slot = (ViewId(m.view), 0);
+                let edits = rows::diff(&Image::new(), &Image::from([(slot, output)]));
+                let rows =
+                    commonfabric_core_abi::space::projection(m.view, edits.get(&slot)?, false)?;
+                let mut dictionaries = frame().dictionaries;
+                dictionaries.identifiers.extend(m.sub_id.to_le_bytes());
+                dictionaries.identifiers.extend(lane.instance);
+                dictionaries.identifiers.extend(views::plan().0);
+                dictionaries.identifiers.extend(m.view.to_le_bytes());
+                dictionaries.identifiers.push(0);
+                let first = ServerMessage::First(FirstMessage {
+                    seq: 1,
+                    sub_id: m.sub_id,
+                    request_id: m.request_id,
+                    positions: crate::protocol::Positions {
+                        space: position.checked_add(1)?,
+                        user: None,
+                    },
+                    dictionaries,
+                    rows,
+                    support_rows: vec![],
+                    changes: None,
+                });
+                let bytes = with_generation(first.encode().ok()?, lane.generation).ok()?;
+                if let ServerMessage::First(m) = &first {
+                    peer.ids.lock().ok()?.once(id, m);
+                }
+                peer.send(bytes);
+            }
+            Request::Describe(m) => {
+                let cache = peer.description.lock().ok()?;
+                let d = cache.as_ref()?;
+                if (d.space, d.instance, d.role, d.head) != (id, m.instance, role, head) {
+                    return None;
+                }
+                let mut value = d.value.clone();
+                value.request_id = m.request_id;
+                let bytes = value.encode()?;
+                peer.ids.lock().ok()?.sent(id, m.instance);
+                peer.send(bytes);
+            }
+            Request::Resolve(m, Some(address)) if address.tokens().is_empty() => {
+                let entity = lane.instance;
+                let (kind, canonical) = match address.entity() {
+                    None => (Kind::Space, address.to_string()),
+                    Some(target)
+                        if *target == Entity::SpaceInstance || *target == Entity::Row(entity) =>
+                    {
+                        (
+                            Kind::Instance {
+                                lineage: views::LINEAGE,
+                                plan: views::plan(),
+                            },
+                            Address::new(
+                                address.authority().clone(),
+                                Some(address.space()?.into()),
+                                Some(Entity::Row(entity)),
+                                vec![],
+                            )
+                            .ok()?
+                            .to_string(),
+                        )
+                    }
+                    _ => return None,
+                };
+                let result = Resolved::Found {
+                    kind,
+                    space: id,
+                    entity,
+                    canonical,
+                };
+                peer.resolved.lock().ok()?.resolved(&result);
+                peer.ids.lock().ok()?.resolved(&result);
+                peer.send(
+                    ResolvedMessage {
+                        seq: 1,
+                        request_id: m.request_id,
+                        result,
+                    }
+                    .encode()?,
+                );
+            }
+            _ => return None,
+        }
+        Some(())
+    }
+
     /// Queue on the destination before consuming a blocking worker permit.
     pub(crate) async fn route(&self, peer: &Peer, request: &Request) -> Option<Turn> {
         let id = match request {
@@ -515,7 +926,15 @@ impl Shared {
             live.application.homes = self.homes.clone();
         }
         let instance = match &request {
-            Request::View(ClientMessage::Subscribe(m), _) => Some(&m.instance),
+            Request::View(ClientMessage::Subscribe(m), options) => {
+                if !options.once
+                    && peer.parking.get().is_none()
+                    && let Some(signal) = self.parking_signal()
+                {
+                    let _ = peer.parking.set(signal);
+                }
+                Some(&m.instance)
+            }
             Request::View(ClientMessage::Event(m), _) => Some(&m.instance),
             _ => None,
         };
@@ -552,7 +971,16 @@ impl Shared {
             live.reader.borrow().take_work();
             live.core.store().take_work();
         }
+        let unsubscribe = match &request {
+            Request::View(ClientMessage::Unsubscribe(m), _) => Some(m.sub_id),
+            _ => None,
+        };
         let result = self.serve(slot, peer, request, extensions, compiled, admission);
+        if let Some(sub) = unsubscribe
+            && !peer.subs.lock().unwrap().contains_key(&sub)
+        {
+            peer.ids.lock().unwrap().end(id, sub);
+        }
         if let Some(live) = slot.live.as_mut() {
             self.finish_sources(live);
         }
@@ -681,9 +1109,13 @@ impl Shared {
         });
     }
 
-    // The dispatcher holds the writer during network attempts. Local
-    // harness work resumes on worker events or at the request deadline.
-    pub(super) fn deliver(self: &Arc<Self>, turn: Turn) {
+    // One dispatcher owns the live reservations even between writer turns.
+    pub(super) fn deliver(self: &Arc<Self>, mut turn: Turn) {
+        if let Some(wait) = &turn.slot.delivering {
+            wait.notify_one();
+            return;
+        }
+        turn.slot.delivering = Some(Arc::default());
         let shared = self.clone();
         self.tasks.spawn(async move {
             let permit = tokio::select! {
@@ -691,40 +1123,143 @@ impl Shared {
                 _ = shared.stop.cancelled() => return,
                 permit = shared.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
             };
-            let _ = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if let Err(error) = shared.drain(turn)
-                    && !shared.stop.is_cancelled()
-                {
-                    eprintln!("Directory effect delivery failed: {error}");
-                }
-            })
-            .await;
+            if let Err(error) = shared.drain(turn, permit).await
+                && !shared.stop.is_cancelled()
+            {
+                eprintln!("Directory effect delivery failed: {error}");
+            }
         });
     }
 
-    fn drain(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
-        turn.slot.wake(self, turn.id)?;
-        let mut deadline = None;
-        while turn
-            .slot
-            .live
-            .as_ref()
-            .is_some_and(|l| l.application.pending)
-        {
-            turn.slot.update(|live| {
-                let effects = live.application.effects.clone();
-                live.deliver(&self.policy, &effects, &self.stop, &mut deadline)
-            })?;
+    // Refresh and delivery acquire the space turns before the worker.
+    // A sleeping connector owns neither resource.
+    async fn wait_delivery(
+        &self,
+        id: SpaceId,
+        signal: &tokio::sync::Notify,
+        at: i64,
+    ) -> HostResult<(Turn, OwnedSemaphorePermit)> {
+        let delay = at.saturating_sub(crate::lifecycle::now() as i64).max(0) as u64;
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Err("Directory stopped".into()),
+            _ = signal.notified() => (),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => (),
         }
-        let notices = match turn.slot.live.as_ref() {
-            Some(live) => live.notices()?,
-            None => vec![],
+        tokio::select! {
+            _ = self.stop.cancelled() => Err("Directory stopped".into()),
+            pair = async {
+                let turn = self.turn(id).await;
+                let permit = self.deliveries.clone().acquire_owned().await.expect("delivery pool");
+                (turn, permit)
+            } => Ok(pair),
+        }
+    }
+
+    async fn drain(
+        self: &Arc<Self>,
+        mut turn: Turn,
+        mut permit: OwnedSemaphorePermit,
+    ) -> HostResult<()> {
+        struct Wake(Arc<tokio::sync::Notify>);
+        impl std::task::Wake for Wake {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        let id = turn.id;
+        let signal = turn.slot.delivering.clone().expect("delivery owner");
+        let waker = std::task::Waker::from(Arc::new(Wake(signal.clone())));
+        let mut suspended = None;
+        let mut deadline = None;
+        let notices = loop {
+            use std::ops::ControlFlow::{Break, Continue};
+            let shared = self.clone();
+            let waker = waker.clone();
+            // Return the dispatcher to the async task before waiting on its
+            // channels. A refresh holding this turn may need the last thread.
+            let step = tokio::task::spawn_blocking(move || -> HostResult<_> {
+                let _permit = permit;
+                turn.slot.wake(&shared, id)?;
+                while turn
+                    .slot
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.application.pending || suspended.is_some())
+                {
+                    if shared.stop.is_cancelled() {
+                        return Err("Directory stopped".into());
+                    }
+                    let mut next = None;
+                    turn.slot.update(|live| {
+                        live.drive_connectors(
+                            &shared.policy,
+                            &mut suspended,
+                            &waker,
+                            &mut next,
+                            &mut deadline,
+                        )
+                    })?;
+                    if let Some(at) = next
+                        && !turn.slot.live.as_ref().unwrap().application.pending
+                    {
+                        return Ok(Continue((at, suspended, deadline)));
+                    }
+                }
+                turn.slot.delivering = None;
+                let notices = match turn.slot.live.as_ref() {
+                    Some(live) => live.notices()?,
+                    None => vec![],
+                };
+                shared.schedule_worker(id, deadline);
+                Ok(Break(notices))
+            })
+            .await??;
+            match step {
+                Break(notices) => break notices,
+                Continue((at, dispatcher, worker_deadline)) => {
+                    suspended = dispatcher;
+                    deadline = worker_deadline;
+                    (turn, permit) = self.wait_delivery(id, &signal, at).await?;
+                }
+            }
         };
-        let source = turn.id;
+        for notice in notices {
+            let home = notice.requester;
+            let mut destination = self.turn(home).await;
+            let shared = self.clone();
+            let (notice, delivered) = tokio::task::spawn_blocking(move || -> HostResult<_> {
+                destination.slot.wake(&shared, home)?;
+                let mut delivered = true;
+                if destination.slot.home(home) && destination.slot.live.is_some() {
+                    destination
+                        .slot
+                        .update(|live| live.announce(&notice, &mut delivered, &shared.policy))?;
+                }
+                Ok((notice, delivered))
+            })
+            .await??;
+            if delivered {
+                let mut origin = self.turn(id).await;
+                let shared = self.clone();
+                tokio::task::spawn_blocking(move || -> HostResult<()> {
+                    origin.slot.wake(&shared, id)?;
+                    if origin.slot.live.is_some() {
+                        origin
+                            .slot
+                            .update(|live| live.acknowledge_notice(&notice, &shared.policy))?;
+                    }
+                    Ok(())
+                })
+                .await??;
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule_worker(self: &Arc<Self>, id: SpaceId, deadline: Option<i64>) {
         // Keep one wake-up per space, including while its writer is parked.
         // A completed request must not keep either a timer or the writer alive.
-        let id = source;
         let mut timers = self.worker_timers.lock().expect("worker timers");
         if let Some(previous) = timers.remove(&id) {
             previous.abort();
@@ -747,31 +1282,6 @@ impl Shared {
             });
             timers.insert(id, timer.abort_handle());
         }
-        drop(timers);
-        drop(turn);
-        for notice in notices {
-            let home = notice.requester;
-            let mut destination = tokio::runtime::Handle::current().block_on(self.turn(home));
-            destination.slot.wake(self, home)?;
-            let mut delivered = true;
-            if destination.slot.home(home) && destination.slot.live.is_some() {
-                destination
-                    .slot
-                    .update(|live| live.announce(&notice, &mut delivered, &self.policy))?;
-            }
-            drop(destination);
-            if !delivered {
-                continue;
-            }
-            let mut origin = tokio::runtime::Handle::current().block_on(self.turn(source));
-            origin.slot.wake(self, source)?;
-            if origin.slot.live.is_some() {
-                origin
-                    .slot
-                    .update(|live| live.acknowledge_notice(&notice, &self.policy))?;
-            }
-        }
-        Ok(())
     }
 
     // The directory binds delegates and workers to the signing key.
@@ -1185,7 +1695,6 @@ impl Shared {
                             peer.busy(&request);
                             return Ok(());
                         }
-                        peer.ids.lock().unwrap().sent(id, app.instance());
                     }
                     let first = ServerMessage::First(FirstMessage {
                         seq: 1,
@@ -1197,8 +1706,26 @@ impl Shared {
                         support_rows: vec![],
                         changes: demand.application.as_mut().and_then(|app| app.paint()),
                     });
-                    peer.ids.lock().unwrap().delivery(id, &first);
                     let bytes = with_generation(first.encode()?, live.generation)?;
+                    {
+                        let mut ids = peer.ids.lock().unwrap();
+                        if options.once {
+                            if let ServerMessage::First(m) = &first {
+                                ids.once(id, m);
+                            }
+                            if let Some(app) = &demand.application {
+                                ids.sent(id, app.instance());
+                            }
+                        } else {
+                            ids.delivery(id, &first);
+                            if let Some(app) = &mut demand.application {
+                                ids.target(id, m.sub_id, app.instance());
+                                if let Some(inputs) = app.take_session_inputs() {
+                                    ids.session_inputs(id, m.sub_id, inputs);
+                                }
+                            }
+                        }
+                    }
                     let issues = demand
                         .application
                         .as_ref()
@@ -1277,8 +1804,8 @@ impl Shared {
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
                 let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
-                live.subscribers.insert(peer.id, subscriber);
                 if deferred {
+                    live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
                     return Ok(());
                 }
@@ -1289,8 +1816,12 @@ impl Shared {
                         positions,
                         delta,
                     });
-                    Some(batch.encode_batch(live.generation, &[])?)
+                    let result = live.send_batch(peer, batch, &[], &[], Some(&mut subscriber));
+                    live.subscribers.insert(peer.id, subscriber);
+                    result?;
+                    return Ok(());
                 } else {
+                    live.subscribers.insert(peer.id, subscriber);
                     peer.refuse_bound(&request, bound);
                     return Ok(());
                 }
@@ -1616,7 +2147,11 @@ impl Shared {
                 };
                 let state = live.lookup(key, peer)?;
                 if matches!(state, crate::protocol::SettledState::Found(_)) {
-                    peer.retries.lock().unwrap().insert(key);
+                    let mut retries = peer.retries.lock().unwrap();
+                    retries.insert(key);
+                    if retries.len() > peer.limits.max_busy_ids_per_session {
+                        retries.pop_first();
+                    }
                 }
                 Settled {
                     seq: 1,
@@ -1628,6 +2163,20 @@ impl Shared {
             _ => None,
         };
         if let Some(bytes) = response {
+            if let Request::Describe(m) = &request
+                && branch.is_none()
+                && peer.direct()
+                && let Some(value) = commonfabric_core_abi::describe::Described::decode(&bytes)
+                && let Ok(p) = live.reader.borrow_mut().read(|s| s.image_positions())
+            {
+                *peer.description.lock().unwrap() = Some(Description {
+                    space: id,
+                    instance: m.instance,
+                    role: access,
+                    head: (p.generation, p.batch),
+                    value,
+                });
+            }
             peer.send(bytes);
         } else {
             peer.refuse(&request);
@@ -1718,25 +2267,30 @@ impl Live {
         )
     }
 
-    fn release(
+    fn release<'a>(
         &mut self,
-        mut reply: Option<(&Peer, EventOutcome)>,
+        replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
         changed: bool,
         branch: Option<u64>,
         publication: Publication,
     ) -> HostResult<()> {
         // Keep the author's outcome atomic with its own deltas. A writer
         // without subscriptions can receive the receipt immediately.
-        let author_result = if let Some((caller, _)) = &reply
-            && (!changed || !self.subscribers.contains_key(&caller.id))
-        {
-            let (caller, event) = reply.take().unwrap();
-            let mut batch = frame();
-            batch.replies.push(event);
-            self.send_batch(caller, batch, &[])
-        } else {
-            Ok(())
-        };
+        let mut authors = BTreeMap::new();
+        let mut author_result = Ok(());
+        for (caller, event) in replies {
+            if changed && self.subscribers.contains_key(&caller.id) {
+                // Each socket waits for its reply before submitting another event.
+                authors.insert(caller.id, event);
+            } else {
+                let mut batch = frame();
+                batch.replies.push(event);
+                if let Err(error) = self.send_batch(caller, batch, &[], &[], None) {
+                    caller.closed.cancel();
+                    author_result = Err(error);
+                }
+            }
+        }
         if changed {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
@@ -1747,6 +2301,7 @@ impl Live {
 
                 let mut batch = frame();
                 let mut ended = Vec::new();
+                let mut policies = Vec::new();
                 subscriber.demands.retain(|&sub, demand| {
                     if branch.is_some() && branch != demand.branch {
                         return true;
@@ -1820,6 +2375,9 @@ impl Live {
                             tables.labels.truncate(before.2);
                             return true;
                         }
+                        // The wire combines policies from several subscriptions.
+                        // Keep the boundaries for per-subscription mount lifetimes.
+                        policies.push(before.1..tables.identifiers.len());
                         batch.deltas.push(SubscriptionDelta {
                             sub_id: sub,
                             request_id: None,
@@ -1843,17 +2401,24 @@ impl Live {
                 for (sub, _) in &ended {
                     subs.remove(sub);
                 }
-                if self.send_batch(&peer, batch, &ended).is_err() {
+                if self
+                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber))
+                    .is_err()
+                {
                     peer.closed.cancel();
                 }
                 !subscriber.demands.is_empty()
             };
-            let author = reply.and_then(|(peer, event)| {
-                let mut subscriber = subscribers.remove(&peer.id)?;
-                publish(&mut subscriber, Some(event)).then_some((peer.id, subscriber))
-            });
+            let mut retained = BTreeMap::new();
+            for (id, event) in authors {
+                if let Some(mut subscriber) = subscribers.remove(&id)
+                    && publish(&mut subscriber, Some(event))
+                {
+                    retained.insert(id, subscriber);
+                }
+            }
             subscribers.retain(|_, subscriber| publish(subscriber, None));
-            subscribers.extend(author);
+            subscribers.extend(retained);
             self.subscribers = subscribers;
         }
         author_result
@@ -1861,7 +2426,14 @@ impl Live {
 
     /// Registers exactly the frame being queued. Only a subscription end
     /// needs the consuming batch encoder for its additional extension.
-    fn send_batch(&self, peer: &Peer, batch: FrameMessage, ended: &[(u32, u32)]) -> HostResult<()> {
+    fn send_batch(
+        &self,
+        peer: &Peer,
+        batch: FrameMessage,
+        ended: &[(u32, u32)],
+        policies: &[std::ops::Range<usize>],
+        subscriber: Option<&mut Subscriber>,
+    ) -> HostResult<()> {
         let mut message = ServerMessage::Frame(batch);
         let bytes = if ended.is_empty() {
             with_generation(message.encode()?, self.generation)?
@@ -1874,10 +2446,25 @@ impl Live {
         if let ServerMessage::Frame(frame) = &mut message {
             frame.normalize_replies();
         }
-        peer.ids
-            .lock()
-            .unwrap()
-            .delivery(self.core.space_id(), &message);
+        {
+            let mut ids = peer.ids.lock().unwrap();
+            ids.batch(self.core.space_id(), &message, policies);
+            if let (Some(subscriber), ServerMessage::Frame(frame)) = (subscriber, &message) {
+                for delta in &frame.deltas {
+                    if let Some(inputs) = subscriber
+                        .demands
+                        .get_mut(&delta.sub_id)
+                        .and_then(|d| d.application.as_mut())
+                        .and_then(super::application::Read::take_session_inputs)
+                    {
+                        ids.session_inputs(self.core.space_id(), delta.sub_id, inputs);
+                    }
+                }
+            }
+            for &(sub, _) in ended {
+                ids.end(self.core.space_id(), sub);
+            }
+        }
         peer.send(bytes);
         Ok(())
     }
@@ -2086,9 +2673,7 @@ mod tests {
     use commonfabric_core_identity::SigningKey;
     use commonfabric_core_store::binding::Store;
 
-    #[test]
-    fn a_failed_author_frame_still_publishes_the_committed_instance() {
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default()).unwrap();
+    fn connect(host: &Deployment) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
         let signer = SigningKey::from_seed(&[2; 32]);
         let principal = PrincipalId(signer.did().digest());
         let session = Session {
@@ -2096,39 +2681,329 @@ mod tests {
             session_signing_key: principal.0,
             acts_for: false,
         };
-        let connect = || {
-            let nonce = [3; 16];
-            let challenge = open_bytes(&nonce, host.key.did().as_str(), "localhost");
-            let open = Open {
-                kind: ClientKind::Row,
-                understands: vec!["base".into()],
-                requires: vec![],
-                client_nonce: [4; 16],
-                signing_key: signer.did().to_string(),
-                signature: signer.try_sign(&challenge).unwrap().to_vec(),
-                chain: vec![],
-                scope: None,
-                client: None,
-            };
-            let verified =
-                verify_open(&host.key, &open, &challenge, None, crate::lifecycle::now()).unwrap();
-            let (lease, _) = host.open(&nonce, "localhost", open, None).unwrap();
-            let (peer, rx) = Peer::channel(
-                (
-                    lease.public_id,
-                    commonfabric_core_address::Authority::new("localhost", None).unwrap(),
-                ),
-                false,
-                Limits::default(),
-                session,
-                verified,
-                host.sessions.clone(),
-                lease.token,
-            );
-            (lease, peer, rx)
+
+        let nonce = [3; 16];
+        let challenge = open_bytes(&nonce, host.key.did().as_str(), "localhost");
+        let open = Open {
+            kind: ClientKind::Row,
+            understands: vec!["base".into()],
+            requires: vec![],
+            client_nonce: [4; 16],
+            signing_key: signer.did().to_string(),
+            signature: signer.try_sign(&challenge).unwrap().to_vec(),
+            chain: vec![],
+            scope: None,
+            client: None,
         };
-        let (_writer, author, _output) = connect();
-        let (_reader, subscriber, mut updates) = connect();
+        let verified =
+            verify_open(&host.key, &open, &challenge, None, crate::lifecycle::now()).unwrap();
+        let (lease, _) = host.open(&nonce, "localhost", open, None).unwrap();
+        let (peer, rx) = Peer::channel(
+            (
+                lease.public_id,
+                commonfabric_core_address::Authority::new("localhost", None).unwrap(),
+            ),
+            false,
+            Limits::default(),
+            session,
+            verified,
+            host.sessions.clone(),
+            lease.token,
+        );
+        (lease, peer, rx)
+    }
+
+    fn create_space(
+        directory: &super::super::Directory,
+        peer: &Peer,
+    ) -> HostResult<(SpaceId, SpaceId)> {
+        let key = SigningKey::from_seed(&[3; 32]);
+        let id = key.did().digest();
+        let mut genesis = commonfabric_core_abi::space::Genesis {
+            space_id: id,
+            first_owner: peer.session.principal.0,
+            root: None,
+            created_at_ms: 0,
+            signature: vec![],
+        };
+        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        let CreateResult::Created { space_instance, .. } =
+            directory.create(peer.session.principal, &genesis)?
+        else {
+            panic!()
+        };
+        Ok((id, space_instance))
+    }
+
+    #[tokio::test]
+    async fn cross_space_refresh_can_run_during_a_connector_wait_with_one_permit() -> HostResult<()>
+    {
+        use std::time::Duration;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let _others = shared
+            .deliveries
+            .acquire_many((directory.delivery_permits() - 1) as u32)
+            .await?;
+        let mut turn = shared.turn(id).await;
+        turn.slot.wake(shared, id)?;
+        let signal = Arc::new(tokio::sync::Notify::new());
+        turn.slot.delivering = Some(signal.clone());
+        let permit = shared.deliveries.clone().acquire_owned().await?;
+        drop((turn, permit));
+        let waiting = shared.wait_delivery(id, &signal, crate::lifecycle::now() as i64 + 60_000);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        shared.refresh_sources(id, [7; 32], BTreeSet::new());
+        shared.tasks.close();
+        tokio::time::timeout(Duration::from_secs(10), shared.tasks.wait()).await?;
+        signal.notify_one();
+        let (mut turn, _permit) = tokio::time::timeout(Duration::from_secs(10), waiting).await??;
+        assert_eq!(turn.id, id);
+        assert_eq!(directory.delivery_permits(), 0);
+        turn.slot.delivering = None;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_wakes_collection_in_an_already_subscribed_space() -> HostResult<()> {
+        use std::time::Duration;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("parking.json"),
+            r#"{"idle_ms":3600000,"sweep_ms":10}"#,
+        )?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                max_file_bytes: 10,
+                max_pending_file_bytes: 10,
+                upload_lifetime_ms: 50,
+                ..Default::default()
+            },
+        )?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            view: 1,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        shared.dispatch(
+            Some(shared.turn(id).await),
+            Default::default(),
+            &peer,
+            Request::View(ClientMessage::Subscribe(request), Default::default()),
+            Default::default(),
+            Default::default(),
+        )?;
+        assert!(matches!(
+            ServerMessage::decode(&out.try_recv()?.0)?,
+            ServerMessage::First(_)
+        ));
+        let turn = shared.turn(id).await;
+        let path = turn
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .path()
+            .with_file_name("files.sqlite");
+        drop(turn);
+        let marker = dir.path().join("file-jobs").join(crate::auth::hex(&id));
+        std::fs::create_dir_all(marker.parent().unwrap())?;
+        std::fs::File::create(&marker)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        let modified = marker.metadata()?.modified()?;
+        // Re-arm the idle job twice with exactly the same marker timestamp.
+        for bytes in [b"first".as_slice(), b"second"] {
+            let result = shared.upload(shared.turn(id).await, &peer, "text/plain".into(), bytes);
+            assert!(matches!(result, Some(Ok(_))));
+            assert_eq!(marker.metadata()?.modified()?, modified);
+            assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    shared.collected.notified().await;
+                    if shared.file_deadlines.lock().unwrap().get(&id) == Some(&u64::MAX) {
+                        break;
+                    }
+                }
+            })
+            .await?;
+        }
+        let db = rusqlite::Connection::open(path)?;
+        for table in ["pending", "files"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, u64>(0))?,
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn description_reads_a_committed_snapshot_while_the_writer_holds_the_turn() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (id, space_instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let describe = |request_id| {
+            Request::Describe(crate::protocol::Describe {
+                space: id,
+                instance: space_instance,
+                request_id,
+            })
+        };
+        shared.dispatch(
+            shared.available(id),
+            Default::default(),
+            &peer,
+            describe(1),
+            Default::default(),
+            Default::default(),
+        )?;
+        let mut expected =
+            commonfabric_core_abi::describe::Described::decode(&output.try_recv()?.0).unwrap();
+        expected.request_id = 2;
+        let me = || {
+            Request::View(
+                ClientMessage::Subscribe(SubscribeMessage {
+                    sub_id: 1,
+                    request_id: 5,
+                    space: id.to_vec(),
+                    instance: space_instance.to_vec(),
+                    view: 1,
+                    parameters: vec![],
+                    window: ViewWindow {
+                        cursor: vec![],
+                        count: 1,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                }),
+                crate::protocol::ReadOptions {
+                    once: true,
+                    ..Default::default()
+                },
+            )
+        };
+        shared.dispatch(
+            shared.available(id),
+            Default::default(),
+            &peer,
+            me(),
+            Default::default(),
+            Default::default(),
+        )?;
+        let baseline = output.try_recv()?.0;
+        let held = shared.available(id).unwrap();
+        assert!(shared.available(id).is_none());
+        shared.read_metadata(&peer, &me()).unwrap();
+        assert_eq!(output.try_recv()?.0, baseline);
+        shared.read_metadata(&peer, &describe(2)).unwrap();
+        assert_eq!(
+            commonfabric_core_abi::describe::Described::decode(&output.try_recv()?.0),
+            Some(expected)
+        );
+        drop(held);
+        assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
+        assert!(shared.read_metadata(&peer, &describe(3)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn group_publication_continues_when_a_caller_disconnects_between_outcomes() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (_writer, author, _out) = connect(&host);
+        let (id, _) = create_space(&directory, &author)?;
+        let mut turn = directory.shared.available(id).unwrap();
+        turn.slot.wake(&directory.shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        // Disconnect the middle caller exactly as the committed batch
+        // starts publishing, after the first socket received its outcome.
+        let (_first, first, before) = connect(&host);
+        let (_lost, lost, disconnected) = connect(&host);
+        let (_last, last, after) = connect(&host);
+        let mut disconnected = Some(disconnected);
+        let replies = [&first, &lost, &last]
+            .into_iter()
+            .enumerate()
+            .map(|(i, peer)| {
+                if i == 1 {
+                    assert_eq!(before.len(), 1);
+                    drop(disconnected.take());
+                }
+                (
+                    &**peer,
+                    EventOutcome {
+                        client_event_id: vec![i as u8; 32],
+                        kind: Outcome::Committed {
+                            allocations: vec![],
+                        },
+                    },
+                )
+            });
+        live.release(replies, false, None, Publication::Space)
+            .unwrap();
+        assert!(lost.closed.is_cancelled());
+        for (mut output, n) in [(before, 0), (after, 2)] {
+            let (bytes, _) = output.try_recv().unwrap();
+            let (batch, _) = FrameMessage::decode_batch(&bytes).unwrap();
+            assert_eq!(batch.outcomes.len(), 1);
+            assert_eq!(batch.outcomes[0].client_event_id, vec![n; 32]);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_failed_author_frame_still_publishes_the_committed_instance() {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default()).unwrap();
+        let (_writer, author, _output) = connect(&host);
+        let (_reader, subscriber, mut updates) = connect(&host);
+        let session = author.session;
+        let principal = session.principal;
         let mut store = Store::open_in_memory().unwrap();
         let plan = crate::exec_core::fixture::fixture();
         store.install_plan(&plan).unwrap();

@@ -18,7 +18,7 @@ use std::{
 
 use commonfabric_core_store::{
     binding::{self, Store, Work},
-    events::{AdmissionConfig, IngressReservations, ReadAdmission},
+    events::{AdmissionConfig, IngressReservations, ReadAdmission, reserved_bound},
     labels::LabelStore,
     log,
     sequencer::{BatchLimits, Sequencer, SequencerState},
@@ -326,7 +326,43 @@ pub(crate) struct Paused {
     subscribed: Subscriptions,
 }
 
+fn open_queue_writer(
+    store: &mut Store,
+    limits: &super::Limits,
+) -> HostResult<(SequencerState, IngressReservations<'static>, ReadAdmission)> {
+    let sequencing = SequencerState::open(
+        store,
+        BatchLimits {
+            max_events: limits.max_batch_events,
+            max_bytes: limits.batch_bytes(),
+        },
+    )?;
+    let admission_config = AdmissionConfig::default();
+    let mut ingress = open_ingress(store, admission_config)?;
+    let block = ingress.take_block(store)?;
+    let admission = ReadAdmission::open(store, admission_config, block)?;
+    admission.take_work();
+    Ok((sequencing, ingress, admission))
+}
+
 impl Paused {
+    /// A connector can advance both ingress and the writer epoch without
+    /// changing rows. Refresh the drained queue before it admits another
+    /// event from an older block (STORE-13).
+    pub(crate) fn refresh_admission(&mut self, store: &mut Store, queue: &Queue) -> HostResult<()> {
+        let mut state = queue.state.lock().expect("queue lock");
+        let admission = state.admission.as_mut().expect("active admission");
+        if admission.events.ingress_bound() != reserved_bound(store)? {
+            (self.sequencing, self.ingress, admission.events) =
+                open_queue_writer(store, &queue.limits)?;
+            admission.last_time = Sequencer::resume(store, &mut self.sequencing).coarse_time_ms();
+            admission.lookups = 0;
+            drop(state);
+            self.labels = LabelStore::open(store)?;
+        }
+        Ok(())
+    }
+
     /// The dictionary the writer resumes with after the directory turn.
     pub(crate) fn labels_mut(&mut self) -> &mut LabelStore {
         &mut self.labels
@@ -435,18 +471,7 @@ impl Running {
         }
         core.open(&mut store)?;
         let labels = LabelStore::open(&store)?;
-        let mut sequencing = SequencerState::open(
-            &mut store,
-            BatchLimits {
-                max_events: config.limits.max_batch_events,
-                max_bytes: config.limits.batch_bytes(),
-            },
-        )?;
-        let admission_config = AdmissionConfig::default();
-        let mut ingress = open_ingress(&mut store, admission_config)?;
-        let block = ingress.take_block(&mut store)?;
-        let admission = ReadAdmission::open(&store, admission_config, block)?;
-        admission.take_work();
+        let (mut sequencing, ingress, admission) = open_queue_writer(&mut store, &config.limits)?;
         store.take_work();
         let last_time = Sequencer::resume(&mut store, &mut sequencing).coarse_time_ms();
         queue.state.lock().expect("queue lock").admission = Some(AdmissionState {
