@@ -672,7 +672,7 @@ impl<'a> Lower<'a, '_> {
                     }
                 }
             };
-            let value = self.cast_value(f, value, ty)?;
+            let value = self.cast_value(f, value, ty, span)?;
             self.arguments
                 .entry(input)
                 .or_default()

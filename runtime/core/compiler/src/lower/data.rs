@@ -128,7 +128,128 @@ impl<'a> Lower<'a, '_> {
         }
     }
 
-    pub(super) fn cast_value(&mut self, f: &mut Frame, v: Value, ty: TypeId) -> Result<Value> {
+    /// Bounds expansion of shared types in diagnostics. A stored row reference
+    /// ends at its declared name, including when a field refers to its own row.
+    pub(super) fn type_name(&self, ty: TypeId) -> String {
+        self.describe_type(ty, &mut 128)
+    }
+
+    fn describe_type(&self, ty: TypeId, remaining: &mut usize) -> String {
+        if *remaining == 0 {
+            return "…".into();
+        }
+        *remaining -= 1;
+        let Some(def) = self.plan.types.get(ty.0 as usize) else {
+            return "unknown".into();
+        };
+        let mut nested = |id| self.describe_type(id, remaining);
+        match def {
+            TypeDef::Unit => "undefined".into(),
+            TypeDef::Bool => "boolean".into(),
+            TypeDef::Number => "number".into(),
+            TypeDef::Int => "bigint".into(),
+            TypeDef::String => "string".into(),
+            TypeDef::Decimal { .. } => "Decimal".into(),
+            TypeDef::Bytes => "Uint8Array".into(),
+            TypeDef::Principal => "Principal".into(),
+            TypeDef::Time => "Time".into(),
+            TypeDef::Date => "Date".into(),
+            TypeDef::Opaque | TypeDef::FunctionLocal { .. } => "unknown".into(),
+            TypeDef::Blob => "BlobRef".into(),
+            TypeDef::Vector { .. } => "Vector".into(),
+            TypeDef::UnavailableReason => "UnavailableReason".into(),
+            TypeDef::Signature { .. } => "Function".into(),
+            TypeDef::Available { value } => format!("Available<{}>", nested(*value)),
+            TypeDef::Set { element } => format!("Set<{}>", nested(*element)),
+            TypeDef::Map { key, value } => format!("Map<{}, {}>", nested(*key), nested(*value)),
+            TypeDef::Optional { value } => format!("{} | undefined", nested(*value)),
+            TypeDef::Array { element } => {
+                let item = nested(*element);
+                match self.plan.types.get(element.0 as usize) {
+                    Some(
+                        TypeDef::Union { .. } | TypeDef::Enum { .. } | TypeDef::Optional { .. },
+                    ) => {
+                        format!("({item})[]")
+                    }
+                    _ => format!("{item}[]"),
+                }
+            }
+            TypeDef::Enum { cases } => cases
+                .values()
+                .map(crate::types::literal_shape)
+                .collect::<Vec<_>>()
+                .join(" | "),
+            TypeDef::Union { cases } => cases
+                .values()
+                .map(|id| nested(*id))
+                .collect::<Vec<_>>()
+                .join(" | "),
+            TypeDef::Record { fields } => {
+                let names = self.names.get(&ty);
+                let parts = fields
+                    .iter()
+                    .map(|(&index, field)| {
+                        let value = nested(field.ty);
+                        match names.and_then(|ns| ns.get(index as usize)) {
+                            Some(name) => {
+                                let optional = if field.optional { "?" } else { "" };
+                                format!("{name}{optional}: {value}")
+                            }
+                            None => value,
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if names.is_some() {
+                    format!("{{ {parts} }}")
+                } else {
+                    format!("[{parts}]")
+                }
+            }
+            TypeDef::Row { .. } => {
+                use crate::ast_lib::AstKind;
+                self.row_types
+                    .iter()
+                    .find_map(|((file, id), (row, _))| {
+                        if *row != ty {
+                            return None;
+                        }
+                        match self.graph.sources[file.as_str()].decls.get(id)? {
+                            AstKind::TSInterfaceDeclaration(d) => Some(d.id.name.to_string()),
+                            AstKind::TSTypeAliasDeclaration(d) => Some(d.id.name.to_string()),
+                            _ => None,
+                        }
+                    })
+                    .unwrap_or_else(|| "Row".into())
+            }
+            TypeDef::Reference { kind } => match kind {
+                RefKind::RowRef { row_type } => nested(*row_type),
+                RefKind::Collection { row_type } => format!("Collection<{}>", nested(*row_type)),
+                RefKind::FieldRef { .. } => "FieldRef".into(),
+                RefKind::Writable { .. } => "Writable".into(),
+                RefKind::Output { .. } => "Output".into(),
+                RefKind::Query { .. } => "Query".into(),
+                RefKind::Members { .. } => "Members".into(),
+                RefKind::PerRowRef { .. } => "PerRowRef".into(),
+                RefKind::PatternRef { .. } => "PatternRef".into(),
+                RefKind::Verb { .. } => "Verb".into(),
+                RefKind::Instance { .. } => "InstanceRef".into(),
+            },
+        }
+    }
+
+    pub(super) fn cast_value(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        span: Span,
+    ) -> Result<Value> {
+        self.convert_value(f, v, ty)
+            .map_err(|error| self.locate(&f.file, span, error))
+    }
+
+    pub(super) fn convert_value(&mut self, f: &mut Frame, v: Value, ty: TypeId) -> Result<Value> {
         if matches!(
             self.plan.types[ty.0 as usize],
             TypeDef::Reference {
@@ -139,7 +260,7 @@ impl<'a> Lower<'a, '_> {
             && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
         {
             let (member, _) = self.instance(f, v)?;
-            return self.cast_value(f, member, ty);
+            return self.convert_value(f, member, ty);
         }
         if ty == v.ty {
             return Ok(v);
@@ -155,7 +276,7 @@ impl<'a> Lower<'a, '_> {
                 && cases.values().any(|&payload| payload == value)
             {
                 let present = self.present(f, v)?;
-                return self.cast_value(f, present, ty);
+                return self.convert_value(f, present, ty);
             }
             if matches!(
                 self.plan.types[v.ty.0 as usize],
@@ -180,8 +301,9 @@ impl<'a> Lower<'a, '_> {
             return self.stringify(f, v);
         }
         Err(f.fail(&format!(
-            "incompatible values {:?} and {:?}",
-            self.plan.types[v.ty.0 as usize], self.plan.types[ty.0 as usize]
+            "Incompatible values. Expected `{}`, but received `{}`.",
+            self.type_name(ty),
+            self.type_name(v.ty)
         )))
     }
 
@@ -227,7 +349,13 @@ impl<'a> Lower<'a, '_> {
                 let (ty, operation) = match name {
                     "size" => (TypeDef::Number, Operation::BlobSize { value: v.id }),
                     "type" => (TypeDef::String, Operation::BlobType { value: v.id }),
-                    _ => return Err(f.fail("a BlobRef exposes only type and size")),
+                    _ => {
+                        return Err(self.plan_error(
+                            &f.file,
+                            span,
+                            "a BlobRef exposes only type and size",
+                        ));
+                    }
                 };
                 Ok(f.push(self.ty(ty), operation, v.trace))
             }
@@ -236,8 +364,9 @@ impl<'a> Lower<'a, '_> {
                     .names
                     .get(&v.ty)
                     .and_then(|ns| ns.iter().position(|n| n == name))
-                    .ok_or_else(|| f.fail(&format!("unknown record field {name}")))?
-                    as u32;
+                    .ok_or_else(|| {
+                        self.plan_error(&f.file, span, format!("unknown record field {name}"))
+                    })? as u32;
                 let mut trace = v.trace;
                 if self.member_records.contains(&v.ty)
                     && let TypeDef::Reference {
@@ -273,10 +402,12 @@ impl<'a> Lower<'a, '_> {
                         .outputs
                         .iter()
                         .find(|(_, e)| e.name.current.index_key() == name.as_bytes())
-                        .ok_or_else(|| f.fail("unknown member export"))?;
+                        .ok_or_else(|| self.plan_error(&f.file, span, "unknown member export"))?;
                     let ty = self.read_type(&def.ty.clone());
                     let op = LibraryOpId::member(LibraryOpId::MEMBER_VALUE, v.ty, field)
-                        .ok_or_else(|| f.fail("member exceeds plan limits"))?;
+                        .ok_or_else(|| {
+                            self.plan_error(&f.file, span, "member exceeds plan limits")
+                        })?;
                     let mut trace = v.trace;
                     trace.insert(self.influence(
                         f,
@@ -311,16 +442,19 @@ impl<'a> Lower<'a, '_> {
                             .relations
                             .iter()
                             .find(|(_, r)| r.row_type == v.ty)
-                            .ok_or_else(|| f.fail("unknown materialized row"))?;
+                            .ok_or_else(|| {
+                                self.plan_error(&f.file, span, "unknown materialized row")
+                            })?;
                         (relation, v)
                     } else {
-                        self.resolve_row(f, v)?
+                        self.resolve_row(f, v)
+                            .map_err(|error| self.locate(&f.file, span, error))?
                     };
                 let field = FieldId(
                     *self.lock.fields[&relation.0]
                         .active
                         .get(name)
-                        .ok_or_else(|| f.fail("unknown reference field"))?,
+                        .ok_or_else(|| self.plan_error(&f.file, span, "unknown reference field"))?,
                 );
                 let def = self.plan.relations[&relation].fields[&field].clone();
                 let mut trace = row.trace;
@@ -346,8 +480,13 @@ impl<'a> Lower<'a, '_> {
                             v.trace.clone(),
                         );
                         let field = self.member(&mut arm, record, name, span)?;
-                        if result.replace(field.ty).is_some_and(|t| t != field.ty) {
-                            return Err(f.fail("incompatible variant fields"));
+                        if let Some(other) = result.replace(field.ty)
+                            && other != field.ty
+                        {
+                            return Err(self.plan_error(&f.file, span, format!(
+                                "Field `{name}` has incompatible types `{}` and `{}`. Narrow the union before reading it.",
+                                self.type_name(other), self.type_name(field.ty)
+                            )));
                         }
                         arm.block.exit = Exit::Yield {
                             value: Some(field.id),
@@ -357,7 +496,8 @@ impl<'a> Lower<'a, '_> {
                     }
                     arms.insert(tag, arm.into_arm());
                 }
-                let ty = result.ok_or_else(|| f.fail("unknown variant field"))?;
+                let ty = result
+                    .ok_or_else(|| self.plan_error(&f.file, span, "unknown variant field"))?;
                 for arm in arms.values_mut() {
                     arm.body.result = Some(ty)
                 }
@@ -385,14 +525,10 @@ impl<'a> Lower<'a, '_> {
                     count.trace,
                 ))
             }
-            _ => Err(self.graph.error(
+            _ => Err(self.plan_error(
                 &f.file,
                 span,
-                "PLAN-61",
-                format!(
-                    "cannot read {name} on {:?}",
-                    self.plan.types[v.ty.0 as usize]
-                ),
+                format!("Cannot read `{name}` on `{}`.", self.type_name(v.ty)),
             )),
         }
     }
@@ -419,7 +555,7 @@ impl<'a> Lower<'a, '_> {
         );
         let field = self.member(&mut yes, row, m.property.name.as_str(), m.span)?;
         let ty = self.optional(field.ty);
-        let field = self.cast_value(&mut yes, field, ty)?;
+        let field = self.cast_value(&mut yes, field, ty, m.span)?;
         let mut no = self.branch_frame(f, 1)?;
         let none = no.push(ty, Operation::OptionalNone, Trace::new());
         if !f.pure {
@@ -452,7 +588,9 @@ impl<'a> Lower<'a, '_> {
         {
             for (i, pat) in a.elements.iter().enumerate() {
                 if let Some(pat) = pat {
-                    let value = self.tuple_field(f, &v, i as u32)?;
+                    let value = self
+                        .tuple_field(f, &v, i as u32)
+                        .map_err(|error| self.locate(&f.file, pat.span(), error))?;
                     self.bind_value(f, pat, value)?;
                 }
             }
@@ -465,7 +603,10 @@ impl<'a> Lower<'a, '_> {
                     .key
                     .static_name()
                     .filter(|_| !prop.computed)
-                    .ok_or_else(|| f.fail("expected a named property"))?;
+                    .ok_or_else(|| {
+                        self.graph
+                            .error(&f.file, prop.span, "PLAN-61", "expected a named property")
+                    })?;
                 let value = self.member(f, v.clone(), &name, prop.span)?;
                 self.bind_value(f, &prop.value, value)?;
             }
@@ -476,6 +617,16 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn expected(
+        &mut self,
+        f: &mut Frame,
+        e: &'a Expression<'a>,
+        ty: TypeId,
+    ) -> Result<Value> {
+        self.expected_value(f, e, ty)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
+    }
+
+    fn expected_value(
         &mut self,
         f: &mut Frame,
         e: &'a Expression<'a>,
@@ -496,7 +647,7 @@ impl<'a> Lower<'a, '_> {
                 Expression::ObjectExpression(_) | Expression::StringLiteral(_)
             ) {
                 let v = self.expected(f, e, value)?;
-                return self.cast_value(f, v, ty);
+                return self.cast_value(f, v, ty, e.span());
             }
         }
         if let Expression::StringLiteral(l) = e
@@ -629,7 +780,7 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(ty, Operation::ArrayNew { elements }, trace));
         }
         let v = self.expr(f, e)?;
-        self.cast_value(f, v, ty)
+        self.cast_value(f, v, ty, e.span())
     }
 
     pub(super) fn undefined(&self, f: &Frame, e: &Expression) -> bool {
@@ -801,9 +952,9 @@ impl<'a> Lower<'a, '_> {
         } else if op == "??" && left.ty != ty {
             keep.push(ty, Operation::OptionalGet { value: left.id }, left.trace)
         } else {
-            self.cast_value(&mut keep, left, ty)?
+            self.cast_value(&mut keep, left, ty, expression.left.span())?
         };
-        let other = self.cast_value(&mut evaluate, other, ty)?;
+        let other = self.cast_value(&mut evaluate, other, ty, right.span())?;
         if !f.pure {
             f.branch.extend(evaluate.branch.iter().cloned());
         }
@@ -886,36 +1037,48 @@ impl<'a> Lower<'a, '_> {
         result: Option<TypeId>,
     ) -> Result<Option<Value>> {
         let Expression::StaticMemberExpression(m) = sw.discriminant.get_inner_expression() else {
-            return Err(f.fail("switch on a union discriminant"));
+            return Err(self.plan_error(
+                &f.file,
+                sw.discriminant.span(),
+                "switch on a union discriminant",
+            ));
         };
         let union = self.expr(f, &m.object)?;
-        let variants = self
-            .variants
-            .get(&union.ty)
-            .cloned()
-            .ok_or_else(|| f.fail("expected a union"))?;
+        let variants =
+            self.variants.get(&union.ty).cloned().ok_or_else(|| {
+                self.plan_error(&f.file, sw.discriminant.span(), "expected a union")
+            })?;
         let mut arms = Map::new();
         let mut trace = union.trace.clone();
         for (index, case) in sw.cases.iter().enumerate() {
             let Some(Expression::StringLiteral(s)) = &case.test else {
-                return Err(f.fail("use literal cases"));
+                return Err(self.plan_error(&f.file, case.span, "use literal cases"));
             };
             let tag = Ty::tagged_case(
                 &variants,
                 m.property.name.as_str(),
                 &crate::frontend::literal(s),
             )
-            .ok_or_else(|| f.fail("unknown union tag"))? as u32;
+            .ok_or_else(|| self.plan_error(&f.file, case.span, "unknown union tag"))?
+                as u32;
             let mut arm = self.branch_frame(f, tag)?;
             arm.branch.extend(union.trace.clone());
             arm.returns = result;
             let terminated = self.case_body(&mut arm, &case.consequent)?;
             if !terminated && index + 1 < sw.cases.len() {
-                return Err(f.fail("end each case with break, return or throw"));
+                return Err(self.plan_error(
+                    &f.file,
+                    case.span,
+                    "end each case with break, return or throw",
+                ));
             }
             if let Some(ty) = result {
                 let Exit::Return { value: Some(value) } = arm.block.exit else {
-                    return Err(f.fail("expected a return in each case"));
+                    return Err(self.plan_error(
+                        &f.file,
+                        case.span,
+                        "expected a return in each case",
+                    ));
                 };
                 arm.block.result = Some(ty);
                 arm.block.exit = Exit::Yield { value: Some(value) };
@@ -923,7 +1086,7 @@ impl<'a> Lower<'a, '_> {
             f.merge_bindings(&arm);
             trace.extend(arm.branch.iter().cloned());
             if arms.insert(tag, arm.into_arm()).is_some() {
-                return Err(f.fail("duplicate case"));
+                return Err(self.plan_error(&f.file, case.span, "duplicate case"));
             }
         }
         let op = Operation::Switch {
@@ -944,7 +1107,11 @@ impl<'a> Lower<'a, '_> {
         let mut terminated = false;
         for st in statements {
             if terminated {
-                return Err(f.fail("unreachable statement after case exit"));
+                return Err(self.plan_error(
+                    &f.file,
+                    st.span(),
+                    "unreachable statement after case exit",
+                ));
             }
             terminated = match st {
                 Statement::BlockStatement(b) => self.case_body(f, &b.body)?,

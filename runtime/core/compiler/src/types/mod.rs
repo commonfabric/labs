@@ -106,7 +106,7 @@ pub(crate) enum Ty {
 }
 use Ty as T;
 
-fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
+pub(crate) fn literal_shape(text: &commonfabric_core_ir::plan::Text) -> String {
     match std::str::from_utf8(text.index_key()) {
         Ok(s) => serde_json::to_string(s).unwrap(),
         Err(_) => {
@@ -413,7 +413,7 @@ impl<'a> Source<'a> {
 #[derive(Default, Clone)]
 struct Flow {
     facts: Map<Path, Ty>,
-    writes: bool,
+    first_write: Option<Span>,
 }
 type CheckedCall<'a> = (&'a CallExpression<'a>, Ty, Vec<Ty>);
 
