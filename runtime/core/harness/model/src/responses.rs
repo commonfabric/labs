@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use harness_loop::{ContextItem, GatewayFailure, ModelRequest, Parts, Purpose, RequestedCall};
-use harness_records::{Attachment, CallId, PromptRole, WireFormat};
+use harness_records::{Attachment, CallId, ModelChoice, PromptRole, WireFormat};
 use serde_json::{Map, Value, json};
 
 use crate::{
@@ -35,7 +35,35 @@ impl Dialect {
 }
 
 /// The controls a profile may state for this format.
-pub(crate) const CONTROLS: [&str; 3] = ["max_output_tokens", "reasoning_effort", "verbosity"];
+pub(crate) const CONTROLS: [&str; 5] = [
+    "max_output_tokens",
+    "reasoning_effort",
+    "verbosity",
+    "cache_affinity_key",
+    "prompt_cache_key",
+];
+
+/// Checks both spellings before shortening the key for the Codex header.
+pub(crate) fn affinity_override(model: &ModelChoice) -> Result<Option<&str>, String> {
+    let mut selected = None;
+    for name in ["cache_affinity_key", "prompt_cache_key"] {
+        if let Some(value) = model.controls.get(name) {
+            let Some(key) = value.as_str() else {
+                return Err(format!("`{name}` is not a string"));
+            };
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii() && !b.is_ascii_control()) {
+                return Err(format!(
+                    "`{name}` must be a nonempty printable ASCII string"
+                ));
+            }
+            if key.trim_ascii() != key {
+                return Err(format!("`{name}` has leading or trailing ASCII whitespace"));
+            }
+            selected.get_or_insert(key);
+        }
+    }
+    Ok(selected)
+}
 
 fn text_part(text: impl Into<String>) -> Value {
     json!({ "type": "input_text", "text": text.into() })
@@ -389,6 +417,7 @@ pub(crate) fn body(
     dialect: Dialect,
     entry: &ModelEntry,
     stream: bool,
+    affinity: &str,
 ) -> Result<Value, GatewayFailure> {
     let mut input = input(request, dialect)?.items;
     if request.purpose == Purpose::Summary {
@@ -445,10 +474,7 @@ pub(crate) fn body(
         body.insert("text".into(), json!({ "verbosity": verbosity }));
     }
     body.insert("include".into(), json!(["reasoning.encrypted_content"]));
-    body.insert(
-        "prompt_cache_key".into(),
-        render::affinity_key(request.session).into(),
-    );
+    body.insert("prompt_cache_key".into(), affinity.into());
     match (control(request, "reasoning_effort"), dialect) {
         (Some(effort), _) => {
             body.insert(
@@ -1025,4 +1051,27 @@ pub(crate) fn read_compaction(
         reported_model: reported_model(response),
         evidence: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_keys_require_printable_ascii_and_allow_only_interior_spaces() {
+        for name in ["cache_affinity_key", "prompt_cache_key"] {
+            let mut model = ModelChoice {
+                gateway: "codex".into(),
+                model: "test".into(),
+                controls: Map::new(),
+                native_tools: vec![],
+            };
+            for key in [" shared", "shared ", "   ", "\tshared", "shared\t", "café"] {
+                model.controls.insert(name.into(), key.into());
+                assert!(affinity_override(&model).is_err(), "{name} = {key:?}");
+            }
+            model.controls.insert(name.into(), "shared prefix".into());
+            assert_eq!(affinity_override(&model), Ok(Some("shared prefix")));
+        }
+    }
 }

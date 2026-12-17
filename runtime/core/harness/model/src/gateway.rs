@@ -348,6 +348,16 @@ enum Reading {
     Compaction(Vec<Sent>),
 }
 
+impl Reading {
+    /// Codex can omit the media type of a successful event stream.
+    fn streamed(&self, status: u16, content_type: Option<&str>) -> bool {
+        match content_type {
+            Some(kind) => http::is_event_stream(kind),
+            None => (200..300).contains(&status) && matches!(self, Self::Responses(Dialect::Codex)),
+        }
+    }
+}
+
 /// The request of an attempt, as it is written to the gateway.
 struct Outgoing<'a> {
     path: &'a str,
@@ -578,6 +588,7 @@ impl ModelGateway {
         &self,
         request: &ModelRequest<'_>,
         stream: bool,
+        affinity: &str,
         wait: u64,
     ) -> Result<(Vec<Header>, Vec<Secret>, Guard), GatewayFailure> {
         let mut headers = vec![
@@ -620,10 +631,7 @@ impl ModelGateway {
         if self.entry.config.adapter == Adapter::Codex {
             headers.push(Header::plain("originator", ORIGINATOR));
             headers.push(Header::plain("openai-beta", "responses=experimental"));
-            headers.push(Header::plain(
-                "session-id",
-                render::affinity_key(request.session),
-            ));
+            headers.push(Header::plain("session-id", affinity));
             if let Some(id) = request_id() {
                 headers.push(Header::plain("x-client-request-id", id));
             }
@@ -651,10 +659,7 @@ impl ModelGateway {
         let transport =
             |error| transport(error, wait, bound, Duration::from_millis(bounds.idle_ms));
         let model = self.model_name.as_str();
-        let streamed = reply
-            .header("content-type")
-            .is_some_and(http::is_event_stream);
-        if !streamed {
+        if !seen.streamed {
             let body = reply
                 .collect(bound, || parts.arrived())
                 .await
@@ -746,6 +751,7 @@ impl ModelGateway {
             status: None,
             response_headers: Vec::new(),
             response_body: Vec::new(),
+            streamed: false,
             repeats_secret: false,
             secrets: Redactor::default(),
         };
@@ -763,6 +769,7 @@ impl ModelGateway {
                     )
                 })?;
             seen.status = Some(reply.status);
+            seen.streamed = reading.streamed(reply.status, reply.header("content-type"));
             seen.response_headers = SHOWN_RESPONSE_HEADERS
                 .iter()
                 .filter_map(|name| Some(((*name).to_owned(), reply.header(name)?.to_owned())))
@@ -818,6 +825,17 @@ impl ModelGateway {
         let format = self.format();
         let compaction = request.purpose == Purpose::Summary && self.model.compaction;
         let stream = !compaction && self.streams();
+        let affinity = responses::affinity_override(request.model)
+            .map_err(|problem| {
+                failure::fails(
+                    format!("The request cannot be sent because {problem}."),
+                    None,
+                )
+            })?
+            .map_or_else(
+                || render::affinity_key(request.session),
+                render::affinity_key_str,
+            );
         let (path, body, reading) = match (format, compaction) {
             (_, true) => {
                 let (body, sent) = responses::compaction_body(&request)?;
@@ -825,12 +843,12 @@ impl ModelGateway {
             }
             (WireFormat::Responses, _) => (
                 format.path(),
-                responses::body(&request, Dialect::Gateway, &self.model, stream)?,
+                responses::body(&request, Dialect::Gateway, &self.model, stream, &affinity)?,
                 Reading::Responses(Dialect::Gateway),
             ),
             (WireFormat::CodexResponses, _) => (
                 format.path(),
-                responses::body(&request, Dialect::Codex, &self.model, stream)?,
+                responses::body(&request, Dialect::Codex, &self.model, stream, &affinity)?,
                 Reading::Responses(Dialect::Codex),
             ),
             (WireFormat::ChatCompletions, _) => (
@@ -839,7 +857,7 @@ impl ModelGateway {
                 Reading::Chat,
             ),
         };
-        let (headers, secrets, guard) = self.headers(&request, stream, wait).await?;
+        let (headers, secrets, guard) = self.headers(&request, stream, &affinity, wait).await?;
         let sent = secrets.first().cloned();
         *redactor = Redactor::new(secrets);
         let pricing = self.pricing();
@@ -970,6 +988,27 @@ mod tests {
     use harness_records::{AttributionField, AttributionSource, AttributionValue};
 
     use super::*;
+
+    #[test]
+    fn only_codex_defaults_to_events_without_a_media_type() {
+        let codex = Reading::Responses(Dialect::Codex);
+        assert!(codex.streamed(200, None));
+        assert!(codex.streamed(201, None));
+        for kind in ["text/plain", "application/problem+json", ""] {
+            assert!(!codex.streamed(201, Some(kind)), "{kind:?}");
+        }
+        assert!(!codex.streamed(429, None));
+        assert!(codex.streamed(200, Some("Text/Event-Stream; charset=utf-8")));
+        assert!(!codex.streamed(200, Some("Application/JSON; charset=utf-8")));
+        for reading in [
+            Reading::Responses(Dialect::Gateway),
+            Reading::Chat,
+            Reading::Compaction(vec![]),
+        ] {
+            assert!(!reading.streamed(200, None));
+            assert!(reading.streamed(200, Some("text/event-stream")));
+        }
+    }
 
     fn field(value: &str) -> Option<AttributionField> {
         Some(AttributionField {

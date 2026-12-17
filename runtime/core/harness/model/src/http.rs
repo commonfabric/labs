@@ -154,8 +154,7 @@ impl Header {
     }
 }
 
-/// Whether a `content-type` is that of a stream of events. The name of a
-/// media type has no case.
+/// Recognizes an event stream regardless of media type case or parameters.
 pub(crate) fn is_event_stream(content_type: &str) -> bool {
     let kind = content_type.split(';').next().unwrap_or_default().trim();
     kind.eq_ignore_ascii_case("text/event-stream")

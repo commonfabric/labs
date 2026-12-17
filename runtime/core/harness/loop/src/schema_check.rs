@@ -6,12 +6,12 @@
 //! [`unsupported`] finds it, so that a session is not offered a tool whose
 //! inputs the loop could not hold to their schema.
 
-use std::cmp::Ordering;
+use std::{cmp::Ordering, collections::HashSet};
 
 use serde_json::{Number, Value};
 
 /// The keywords the check applies. A `$ref` is followed where it names a
-/// place in its own schema.
+/// schema position in its own document.
 const KEYWORDS: &[&str] = &[
     "type",
     "enum",
@@ -64,17 +64,73 @@ fn referenced<'a>(root: &'a Value, reference: &str) -> Option<&'a Value> {
     root.pointer(reference.strip_prefix('#')?)
 }
 
+/// Embeds a result schema in the input of `submit_result`. Local pointers
+/// keep their targets because only the two definitions maps stay at the root.
+pub(crate) fn embed_result(input: &mut Value, result: &Value) {
+    // Visit schema positions before moving the maps so their members get
+    // the same treatment. A literal object can also have a `$ref` member.
+    fn rebase(schema: &mut Value, root: &Value) {
+        let Some(object) = schema.as_object_mut() else {
+            return;
+        };
+        for (keyword, value) in object {
+            match keyword.as_str() {
+                "$ref" => {
+                    let Value::String(reference) = value else {
+                        continue;
+                    };
+                    if let Some(pointer) = reference.strip_prefix("#/") {
+                        let first = pointer.split('/').next().unwrap();
+                        if DEFINITIONS.contains(&first) && root.get(first).is_some() {
+                            continue;
+                        }
+                    } else if reference != "#" {
+                        continue;
+                    }
+                    reference.insert_str(1, "/properties/result");
+                }
+                name if name == "properties" || DEFINITIONS.contains(&name) => {
+                    if let Some(members) = value.as_object_mut() {
+                        for member in members.values_mut() {
+                            rebase(member, root);
+                        }
+                    }
+                }
+                "items" | "additionalProperties" | "not" => rebase(value, root),
+                "anyOf" | "oneOf" | "allOf" => {
+                    if let Some(members) = value.as_array_mut() {
+                        for member in members {
+                            rebase(member, root);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut schema = result.clone();
+    rebase(&mut schema, result);
+    if let Some(object) = schema.as_object_mut() {
+        for &name in DEFINITIONS {
+            if let Some(map) = object.remove(name) {
+                input[name] = map;
+            }
+        }
+    }
+    input["properties"]["result"] = schema;
+}
+
 /// The first keyword of `schema` that the check does not apply, with where
 /// it is.
 pub(crate) fn unsupported(schema: &Value) -> Option<String> {
-    fn members(root: &Value, value: &Value, below: &str) -> Option<String> {
-        value
-            .as_object()
-            .into_iter()
-            .flatten()
-            .find_map(|(name, member)| walk(root, member, &format!("{below}/{name}")))
-    }
-    fn walk(root: &Value, schema: &Value, at: &str) -> Option<String> {
+    fn walk<'a>(
+        schema: &'a Value,
+        at: &str,
+        positions: &mut HashSet<String>,
+        pending: &mut Vec<(&'a str, String)>,
+    ) -> Option<String> {
+        positions.insert(format!("#{at}"));
         let object = match schema {
             Value::Bool(_) => return None,
             Value::Object(object) => object,
@@ -86,20 +142,26 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
                 return Some(format!("{below}: the keyword's value is not of its form"));
             }
             let found = match keyword.as_str() {
-                "properties" => members(root, value, &below),
-                keyword if DEFINITIONS.contains(&keyword) => members(root, value, &below),
-                "items" | "additionalProperties" | "not" => walk(root, value, &below),
-                "anyOf" | "oneOf" | "allOf" => value
-                    .as_array()
+                name if name == "properties" || DEFINITIONS.contains(&name) => value
+                    .as_object()
                     .into_iter()
                     .flatten()
-                    .enumerate()
-                    .find_map(|(index, member)| walk(root, member, &format!("{below}/{index}"))),
-                "$ref" => value
-                    .as_str()
-                    .and_then(|reference| referenced(root, reference))
-                    .is_none()
-                    .then(|| format!("{below}: names no place in this schema")),
+                    .find_map(|(name, member)| {
+                        let name = name.replace('~', "~0").replace('/', "~1");
+                        walk(member, &format!("{below}/{name}"), positions, pending)
+                    }),
+                "items" | "additionalProperties" | "not" => walk(value, &below, positions, pending),
+                "anyOf" | "oneOf" | "allOf" => {
+                    value.as_array().into_iter().flatten().enumerate().find_map(
+                        |(index, member)| {
+                            walk(member, &format!("{below}/{index}"), positions, pending)
+                        },
+                    )
+                }
+                "$ref" => {
+                    pending.push((value.as_str().unwrap(), below));
+                    None
+                }
                 keyword if KEYWORDS.contains(&keyword) || ANNOTATIONS.contains(&keyword) => None,
                 _ => Some(below),
             };
@@ -109,7 +171,20 @@ pub(crate) fn unsupported(schema: &Value) -> Option<String> {
         }
         None
     }
-    walk(schema, schema, "")
+
+    // Only schema positions participate in rebasing. Check references after
+    // the walk so forward and recursive references can name any such position.
+    let mut positions = HashSet::new();
+    let mut pending = Vec::new();
+    if let Some(problem) = walk(schema, "", &mut positions, &mut pending) {
+        return Some(problem);
+    }
+    for (reference, at) in pending {
+        if !positions.contains(reference) {
+            return Some(format!("{at}: expected a local schema reference"));
+        }
+    }
+    None
 }
 
 /// Whether the value of a keyword the check applies has the form the
@@ -456,8 +531,69 @@ mod tests {
         );
         assert_eq!(
             unsupported(&json!({ "$ref": "https://example.com/schema" })),
-            Some("/$ref: names no place in this schema".into())
+            Some("/$ref: expected a local schema reference".into())
         );
+    }
+
+    #[test]
+    fn embedding_moves_only_references_in_schema_positions() {
+        let literal = json!({ "$ref": "#" });
+        let schema = json!({
+            "$defs": { "a": { "items": { "$ref": "#" } } },
+            "definitions": { "b": { "not": { "$ref": "#/properties/a~1b" } } },
+            "properties": { "a/b": { "const": literal, "enum": [literal] } },
+            "default": literal,
+            "examples": [literal],
+            "allOf": [{ "additionalProperties": { "$ref": "#/properties/a~1b" } }],
+            "anyOf": [{ "$ref": "#/$defs" }, { "$ref": "#/definitions" }],
+            "oneOf": [{ "$ref": "#/$defs/a" }, { "$ref": "#/definitions/b" }],
+        });
+        let mut input = json!({ "properties": {} });
+        embed_result(&mut input, &schema);
+
+        let result = &input["properties"]["result"];
+        assert_eq!(input["$defs"]["a"]["items"]["$ref"], "#/properties/result");
+        let target = "#/properties/result/properties/a~1b";
+        assert_eq!(input["definitions"]["b"]["not"]["$ref"], target);
+        assert_eq!(result["allOf"][0]["additionalProperties"]["$ref"], target);
+        for name in ["properties", "default", "examples", "anyOf", "oneOf"] {
+            assert_eq!(result[name], schema[name], "{name}");
+        }
+    }
+
+    #[test]
+    fn references_can_only_target_schema_positions() {
+        for map in ["$defs", "definitions"] {
+            let literal = json!({ "$ref": "#/properties/result" });
+            let mut schema = json!({
+                "properties": { "result": true },
+                (map): { "A": {
+                    "default": literal, "const": literal, "enum": [literal], "examples": [literal],
+                    "properties": { "default": { "anyOf": [true] } }
+                } },
+                "$ref": format!("#/{map}/A/properties/default/anyOf/0"),
+            });
+            assert_eq!(unsupported(&schema), None);
+            for path in ["default", "const", "enum/0", "examples/0"] {
+                schema["$ref"] = json!(format!("#/{map}/A/{path}"));
+                assert_eq!(
+                    unsupported(&schema),
+                    Some("/$ref: expected a local schema reference".into())
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn admission_accepts_mutually_recursive_references() {
+        let schema = json!({
+            "$ref": "#/$defs/A",
+            "$defs": {
+                "A": { "properties": { "child": { "$ref": "#/$defs/B" } } },
+                "B": { "properties": { "parent": { "$ref": "#/$defs/A" } } },
+            },
+        });
+        assert_eq!(unsupported(&schema), None);
     }
 
     #[test]

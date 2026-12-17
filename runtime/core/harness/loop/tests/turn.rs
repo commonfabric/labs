@@ -416,19 +416,76 @@ async fn agent_15_a_model_that_stops_while_the_run_owes_is_reminded_twice_and_th
 
 #[tokio::test]
 async fn agent_16_submit_result_supplies_a_result_checked_against_the_profiles_schema() {
+    check_answer(json!({
+        "type": "object",
+        "properties": { "answer": { "type": "integer" } },
+        "required": ["answer"],
+    }))
+    .await;
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_resolves_definitions_from_the_result_schema() {
+    for keyword in ["$defs", "definitions"] {
+        check_answer(json!({
+            (keyword): {
+                "answer": { "type": "integer" },
+                "reply": {
+                    "type": "object",
+                    "properties": { "answer": { "$ref": format!("#/{keyword}/answer") } },
+                    "required": ["answer"],
+                },
+            },
+            "$ref": format!("#/{keyword}/reply"),
+        }))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_preserves_references_to_a_property_named_result() {
+    for keyword in ["$defs", "definitions"] {
+        check_submission(
+            json!({
+                (keyword): { "A": { "$ref": "#/properties/result" } },
+                "properties": {
+                    "result": { "type": "integer" },
+                    "other": { "$ref": format!("#/{keyword}/A") },
+                },
+            }),
+            json!({ "other": {} }),
+            json!({ "result": 1, "other": 2 }),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_recurses_into_the_result_schema() {
+    check_submission(
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": { "value": { "type": "integer" }, "next": { "$ref": "#" } },
+        }),
+        json!({ "value": 1, "next": { "result": { "value": 2 } } }),
+        json!({ "value": 1, "next": { "value": 2 } }),
+    )
+    .await;
+}
+
+async fn check_answer(schema: Value) {
+    check_submission(schema, json!({ "answer": "seven" }), json!({ "answer": 7 })).await;
+}
+
+async fn check_submission(schema: Value, invalid: Value, valid: Value) {
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
-    profile.owes = vec![ProfileOwed::Result {
-        schema: json!({
-            "type": "object",
-            "properties": { "answer": { "type": "integer" } },
-            "required": ["answer"],
-        }),
-    }];
+    profile.owes = vec![ProfileOwed::Result { schema }];
     let world = World::new(profile, vec![]);
     world.script.push([
-        calls(&[("submit_result", json!({ "result": { "answer": "seven" } }))]),
-        calls(&[("submit_result", json!({ "result": { "answer": 7 } }))]),
+        calls(&[("submit_result", json!({ "result": invalid }))]),
+        calls(&[("submit_result", json!({ "result": valid }))]),
         says("done"),
     ]);
     let session = world.open("one").await;
@@ -440,7 +497,7 @@ async fn agent_16_submit_result_supplies_a_result_checked_against_the_profiles_s
     assert_eq!(
         report.outcome,
         RunOutcome::Completed {
-            result: Some(json!({ "answer": 7 })),
+            result: Some(valid),
             message: Some("done".into()),
             ending: Ending::Completed,
         }
@@ -2063,6 +2120,25 @@ async fn refused_at_open(
         .expect_err("the session opened");
     assert!(world.store.sessions().unwrap().is_empty());
     failure
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_refuses_uncheckable_definitions_at_open() {
+    for definition in [
+        json!({"$ref": "https://example.com/schema"}),
+        json!({"$ref": "#/$defs/missing"}),
+        json!({"$ref": "#/$defs/answer", "unknown": true}),
+        json!({"$ref": "#/properties/result"}),
+    ] {
+        let mut profile = profile();
+        profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
+        profile.owes = vec![ProfileOwed::Result {
+            schema: json!({"$defs": {"answer": definition}, "$ref": "#/$defs/answer"}),
+        }];
+        let failure = refused_at_open(profile, None, |_| {}).await;
+        assert_eq!(failure.class, Class::configuration());
+        assert_eq!(failure.field.as_deref(), Some("owes"));
+    }
 }
 
 #[tokio::test]

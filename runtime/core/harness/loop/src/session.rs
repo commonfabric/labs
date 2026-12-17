@@ -1760,25 +1760,27 @@ impl Gateway for NoGateway {
     }
 }
 
+fn result_schema(profile: &SnapshotProfile) -> Option<&serde_json::Value> {
+    profile.owes.iter().find_map(|owed| match owed {
+        ProfileOwed::Result { schema } => Some(schema),
+        ProfileOwed::Receipt { .. } => None,
+    })
+}
+
 /// The loop's tools that a profile offers (AGENT-16). The input of
 /// `submit_result` takes the schema of the result the profile owes, so the
 /// model is shown the schema and the check of the call's input is the check
 /// of the result.
 fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
-    let result = profile.owes.iter().find_map(|owed| match owed {
-        ProfileOwed::Result { schema } => Some(schema.clone()),
-        ProfileOwed::Receipt { .. } => None,
-    });
     LoopTool::ALL
         .into_iter()
         .filter(|tool| profile.loop_tools.contains(tool))
         .map(move |tool| {
             let mut descriptor = tool.descriptor();
             if tool == LoopTool::SubmitResult
-                && let Some(schema) = &result
-                && let Some(place) = descriptor.input_schema.pointer_mut("/properties/result")
+                && let Some(schema) = result_schema(profile)
             {
-                *place = schema.clone();
+                schema_check::embed_result(&mut descriptor.input_schema, schema);
             }
             Tool {
                 descriptor,
@@ -1942,10 +1944,17 @@ fn tools(profile: &SnapshotProfile, assembled: &Assembled) -> Result<(Vec<Tool>,
                 "A provider of the profile describes a tool with the name of one of the loop's.",
             ));
         }
-        if schema_check::unsupported(&tool.descriptor.input_schema).is_some() {
+        // A dangling reference in the result could name a field of the
+        // wrapper. Check it in its own document as well as the offered tool.
+        let unsupported_result = matches!(tool.source, Source::Loop(LoopTool::SubmitResult))
+            && result_schema(profile)
+                .and_then(schema_check::unsupported)
+                .is_some();
+        if unsupported_result || schema_check::unsupported(&tool.descriptor.input_schema).is_some()
+        {
             return Err(configuration_at(
                 "owes",
-                "The schema of the result the profile owes holds a keyword the loop cannot check.",
+                "The loop cannot check the schema of the result the profile owes.",
             ));
         }
         tools.push(tool);

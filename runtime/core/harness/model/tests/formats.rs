@@ -486,6 +486,59 @@ fn sse(events: &[Value]) -> Respond {
 }
 
 #[tokio::test]
+async fn codex_reads_and_records_events_without_a_content_type_and_honors_explicit_json() {
+    let events = [
+        json!({ "type": "response.created", "response": { "status": "in_progress" } }),
+        json!({ "type": "response.output_item.added", "output_index": 0,
+            "item": { "type": "message", "role": "assistant", "content": [] } }),
+        json!({ "type": "response.output_text.delta", "output_index": 0, "delta": "Reading." }),
+        json!({ "type": "response.output_item.done", "output_index": 1, "item": {
+            "type": "function_call", "id": "fc_1", "call_id": "call_1",
+            "name": "read_file", "arguments": r#"{"path":"notes.txt"}"# } }),
+        json!({ "type": "response.completed", "response": { "status": "completed", "output": [],
+            "usage": { "input_tokens": 9, "output_tokens": 4 } } }),
+    ];
+    let mut body = String::new();
+    for event in events {
+        let kind = event["type"].as_str().unwrap();
+        body.push_str(&format!("event: {kind}\ndata: {event}\n\n"));
+    }
+    let server = Server::start(move |number, _| match number {
+        0 => whole(200, &[], &body),
+        _ => json_response(
+            200,
+            &json!({ "status": "completed", "output": [{
+                "type": "message", "role": "assistant",
+                "content": [{ "type": "output_text", "text": "Done." }]
+            }] }),
+        ),
+    });
+    let home = tempfile::tempdir().unwrap();
+    let tokens = Server::start(|_, _| json_response(200, &tokens("made-up-account", "1", 3600)));
+    let entry = codex_entry(&server.url(), &tokens.url(), json!({}));
+    let kept = Arc::new(Kept::default());
+    let gateways = gateways_in(home.path(), entry, keyed()).with_tap(kept.clone());
+    sign_in(&gateways, "alice").await;
+    let gateway = gateways.gateway(&model(), None).unwrap();
+    let ask = Ask::default();
+    let response = ask.send(&*gateway).await.unwrap();
+    assert_eq!(ask.heard.parts(), ["Reading."]);
+    assert_eq!(response.text.as_deref(), Some("Reading."));
+    assert_eq!(response.calls.len(), 1);
+    assert_eq!(response.calls[0].tool, "read_file");
+    assert_eq!(response.calls[0].input, json!({ "path": "notes.txt" }));
+    let usage = response.usage.unwrap().tokens;
+    assert_eq!((usage.input, usage.output), (Some(9), Some(4)));
+    let recorded =
+        harness_model::recording::RecordedResponse::of(&kept.0.lock().unwrap()[0]).unwrap();
+    assert!(!recorded.headers.contains_key("content-type"));
+    assert_eq!(recorded.events.unwrap().len(), 5);
+
+    let whole = ask.send(&*gateway).await.unwrap();
+    assert_eq!(whole.text.as_deref(), Some("Done."));
+}
+
+#[tokio::test]
 async fn a_tool_call_that_arrives_in_pieces_is_put_together() {
     // The Responses formats send a call's arguments as deltas of one output
     // item. Here the stream sends no `output_item.done` for the call and an
@@ -1137,6 +1190,109 @@ async fn two_sessions_of_one_process_each_send_their_own_attribution() {
             assert_eq!(body["prompt_cache_key"], "session-bob");
         }
     }
+}
+
+#[tokio::test]
+async fn responses_share_the_selected_cache_key_across_sessions_and_codex_headers() {
+    for (controls, expected) in [
+        (json!({}), "session-1"),
+        (json!({ "cache_affinity_key": "shared" }), "shared"),
+        (json!({ "prompt_cache_key": "alias" }), "alias"),
+        (
+            json!({ "cache_affinity_key": "first", "prompt_cache_key": "second" }),
+            "first",
+        ),
+        (
+            json!({ "cache_affinity_key": "x".repeat(80) }),
+            "xxxxxxxxxxxxxxxxxxxxxxx-d929cdeea7e6a0f46b59448d36a6fd491df8647c",
+        ),
+    ] {
+        for format in [WireFormat::Responses, WireFormat::CodexResponses] {
+            let mut ask = Ask::default();
+            ask.model.controls = controls.as_object().unwrap().clone();
+            let way = Way {
+                format,
+                stream: true,
+            };
+            let pair = pair_for(
+                way,
+                vec![message("one"), message("two")],
+                json!({}),
+                &ask.model,
+            )
+            .await;
+            ask.send(&*pair.gateway).await.unwrap();
+            ask.session = "session-2".into();
+            ask.send(&*pair.gateway).await.unwrap();
+            let requests = pair.kit.recorded();
+            assert_eq!(requests.len(), 2);
+            for (index, request) in requests.iter().enumerate() {
+                let key = if index == 1 && ask.model.controls.is_empty() {
+                    "session-2"
+                } else {
+                    expected
+                };
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                assert_eq!(body["prompt_cache_key"], key);
+                assert!(body.get("cache_affinity_key").is_none());
+                let header = request
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case("session-id"));
+                assert_eq!(
+                    header.map(|(_, value)| value.as_str()),
+                    (format == WireFormat::CodexResponses).then_some(key)
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_invalid_cache_key_is_refused_at_selection_and_before_sending() {
+    let kit = kit(WireFormat::CodexResponses, vec![]);
+    let home = tempfile::tempdir().unwrap();
+    let tokens = Server::start(|_, _| json_response(200, &tokens("made-up-account", "1", 3600)));
+    let entry = codex_entry(&kit.url(), &tokens.url(), json!({}));
+    let gateways = gateways_in(home.path(), entry, keyed());
+    sign_in(&gateways, "alice").await;
+    let gateway = gateways.gateway(&model(), None).unwrap();
+    for name in ["cache_affinity_key", "prompt_cache_key"] {
+        assert!(gateway.support().controls.iter().any(|known| known == name));
+        for value in [
+            json!(""),
+            json!(" shared"),
+            json!("café"),
+            json!("shared "),
+            json!("   "),
+            json!("\tshared"),
+            json!("shared\t"),
+            json!(42),
+            json!(null),
+            json!("a\rb"),
+            json!("a\nb"),
+            json!("a\tb"),
+            json!("a\0b"),
+            json!("a\x7fb"),
+            json!(format!("{}\r", "x".repeat(80))),
+        ] {
+            let mut ask = Ask::default();
+            ask.model
+                .controls
+                .insert("cache_affinity_key".into(), "shared".into());
+            ask.model.controls.insert(name.into(), value);
+            let fault = gateways
+                .gateway(&ask.model, None)
+                .err()
+                .expect("invalid control");
+            assert_eq!(fault.class, Class::configuration());
+            assert!(fault.detail.unwrap().contains(name));
+            let failure = ask.send(&*gateway).await.unwrap_err();
+            assert_eq!(failure.retry_after_ms, None);
+            assert!(failure.message.contains(name));
+        }
+    }
+    assert!(kit.recorded().is_empty());
 }
 
 #[tokio::test]
