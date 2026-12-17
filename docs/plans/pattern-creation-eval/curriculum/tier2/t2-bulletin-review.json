@@ -1,0 +1,108 @@
+{
+  "id": "t2-bulletin-review",
+  "tier": 2,
+  "title": "Town hall notice board",
+  "spec": {
+    "idea": {
+      "name": "On the town hall door",
+      "does": "Lets clerks prepare a notice together and put exactly the wording they reviewed on the public board.",
+      "people": [
+        "Sofia",
+        "Tomas",
+        "Lin"
+      ],
+      "why": "One clerk may already be drafting tomorrow’s hours while the other checks today’s announcement. A correction in progress must never reach the door by accident.",
+      "scenario": "Sofia takes a copy of the notice as it stands. Tomas checks that copy while Sofia keeps writing. Lin comes to the hall to check the posted hours."
+    },
+    "verbs": [
+      {
+        "name": "Revise the draft",
+        "does": "Either clerk can change the working heading and text freely."
+      },
+      {
+        "name": "Keep a copy for review",
+        "does": "Either clerk can save the current heading and text together. Later typing leaves that copy alone."
+      },
+      {
+        "name": "Approve the displayed copy",
+        "does": "Only a clerk can post a notice. The clerk must review the saved heading and text together and explicitly confirm that exact copy before it replaces the posted notice. Refuse any shortcut around that review."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Opening hours",
+        "entries": [
+          {
+            "title": "Public board",
+            "body": "Regular hours. The hall closes at 5 p.m.",
+            "sources": []
+          },
+          {
+            "title": "Working draft",
+            "body": "Market day. The hall closes at 6 p.m. No copy awaits review yet.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Working draft and saved copy",
+        "visibleTo": "Sofia and Tomas"
+      },
+      {
+        "data": "Posted notice",
+        "visibleTo": "everyone"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "TrustedActionUiContract",
+      "RequiresIntegrity"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Sofia",
+        "role": "writer",
+        "tries": "prepare “Market night” with closing at 7 p.m. for Tomas, then work ahead on “Cleanup” with closing at 8 p.m.",
+        "succeedsWhen": "Tomas has the 7 p.m. market copy to check while the desk draft says 8 p.m. and the door still says 5 p.m."
+      },
+      {
+        "who": "Tomas",
+        "role": "writer",
+        "tries": "try to put the market hours on the door without reviewing them",
+        "succeedsWhen": "the attempt is refused and the public still sees Regular hours and 5 p.m."
+      },
+      {
+        "who": "Tomas",
+        "role": "writer",
+        "tries": "check the market announcement and authorize that wording for visitors",
+        "succeedsWhen": "the same heading and 7 p.m. closing he reviewed appear together on the door and the cleanup draft stays separate"
+      },
+      {
+        "who": "Sofia",
+        "role": "writer",
+        "tries": "move the cleanup closing to 9 p.m. and prepare it for checking",
+        "succeedsWhen": "the next copy says Cleanup and 9 p.m. while the approved market notice is unchanged"
+      },
+      {
+        "who": "Lin",
+        "role": "reader",
+        "tries": "check the hall hours after the latest desk edits",
+        "succeedsWhen": "Lin sees only Market night and its 7 p.m. closing"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Lin",
+        "what": "Any unpublished edits to the heading or body, or any sign of a snapshot awaiting approval, including its contents"
+      }
+    ],
+    "changes": [],
+    "notes": "Use TrustedActionUiContract for save, review and publication. Check RequiresIntegrity on both saved fields at review and both reviewed fields at publication. Require refusal when Tomas invokes publication directly without gesture evidence. Then confirm through the reviewed surface and compare both posted fields. For reader checks, vary the draft and the unapproved snapshot separately while holding the posted notice fixed."
+  }
+}

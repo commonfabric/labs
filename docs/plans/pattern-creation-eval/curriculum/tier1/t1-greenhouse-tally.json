@@ -1,0 +1,95 @@
+{
+  "id": "t1-greenhouse-tally",
+  "tier": 1,
+  "title": "Greenhouse seed-tray tally",
+  "spec": {
+    "idea": {
+      "name": "On the bench",
+      "does": "Counts seed trays ready for pickup on each bench and shows how many more the crew needs today.",
+      "people": [
+        "Maren",
+        "Tomas"
+      ],
+      "why": "Maren works at two benches. Tomas needs to know when to bring the cart without calling across the greenhouse.",
+      "scenario": "Maren keeps a separate tally at each bench. Sometimes she counts a tray twice. Tomas watches the totals from the potting shed."
+    },
+    "verbs": [
+      {
+        "name": "Count a tray",
+        "does": "Maren raises the tally on this bench by one. Show the total and the number still needed immediately, even if Tomas already has the tally open."
+      },
+      {
+        "name": "Correct a double count",
+        "does": "Maren takes one off this bench. The total cannot go below zero."
+      },
+      {
+        "name": "Start a new day",
+        "does": "Maren clears this bench alone. Its daily target stays the same."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Pickup plan",
+        "entries": [
+          {
+            "title": "East and west benches",
+            "body": "Each bench starts at zero and needs 6 trays a day. Show when the target is met and keep counting any extra trays.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Both tallies and daily targets",
+        "visibleTo": "Maren and Tomas. Only Maren can change a tally."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 1,
+    "primitives": [
+      "PerSpace",
+      "Default",
+      "handler",
+      "UI"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Maren",
+        "role": "writer",
+        "tries": "get seven trays ready in the east and two in the west",
+        "succeedsWhen": "the east passes through six with none left and shows seven ready, while the west still needs four"
+      },
+      {
+        "who": "Tomas",
+        "role": "reader",
+        "tries": "open both tallies in the shed before Maren corrects the count and keep them in view",
+        "succeedsWhen": "he sees seven trays ready in the east and two in the west"
+      },
+      {
+        "who": "Maren",
+        "role": "writer",
+        "tries": "account for two trays counted twice in the east",
+        "succeedsWhen": "both views show the east drop to six and then five without a reload, with one still needed there and two ready in the west"
+      },
+      {
+        "who": "Tomas",
+        "role": "reader",
+        "tries": "try to change the corrected east tally from the shed",
+        "succeedsWhen": "each attempt is refused and both views still show five in the east and two in the west"
+      },
+      {
+        "who": "Maren",
+        "role": "writer",
+        "tries": "prepare the west bench for tomorrow and try to take one more tray off it",
+        "succeedsWhen": "the west stays at zero with six to go and the east stays at five"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [],
+    "notes": "Run two instances in one social space. Check PerSpace<Default<number, 0>> per instance, synchronous handler updates and derived UI at zero, at the target and above it. Try all three writes directly as the reader."
+  }
+}

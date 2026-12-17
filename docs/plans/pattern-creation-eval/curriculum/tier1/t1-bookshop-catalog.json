@@ -1,0 +1,129 @@
+{
+  "id": "t1-bookshop-catalog",
+  "tier": 1,
+  "title": "Used-bookshop shelf guide",
+  "spec": {
+    "idea": {
+      "name": "Eight books by the door",
+      "does": "Finds books by genre and budget, shows the condition of each copy and keeps track of holds.",
+      "people": [
+        "Keiko",
+        "Tariq"
+      ],
+      "why": "Keiko takes requests over the phone while Tariq works the front table. They need to know which copy a caller means and whether it is still free.",
+      "scenario": "A caller has a short list and a firm budget. Keiko checks the older editions for damage before setting one aside."
+    },
+    "verbs": [
+      {
+        "name": "Narrow the shelf",
+        "does": "Show matches immediately as the bookseller changes the genre or maximum price. Apply both limits together, including the maximum itself. Either limit can be cleared."
+      },
+      {
+        "name": "Order the matches",
+        "does": "Arrange the current matches from cheapest to most expensive or from newest to oldest."
+      },
+      {
+        "name": "Inspect a copy",
+        "does": "Choose a title to see its genre, price, year, condition and reservation status. Keep that copy in view when the order changes. Each bookseller can browse independently."
+      },
+      {
+        "name": "Set aside or release",
+        "does": "Either bookseller can reserve the chosen copy or make it available again. Keep it on the shelf guide with its status."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Front table, all available",
+        "entries": [
+          {
+            "title": "Harbor Glass",
+            "body": "Mystery, $8, 1998. A folded map is still tucked in the back.",
+            "sources": []
+          },
+          {
+            "title": "The Spare Bell",
+            "body": "Mystery, $6, 1984. Pencil marks on the last page.",
+            "sources": []
+          },
+          {
+            "title": "Night Ferry",
+            "body": "Mystery, $12, 2019. Jacket torn at the spine.",
+            "sources": []
+          },
+          {
+            "title": "Salt Lines",
+            "body": "Poetry, $5, 2007. Inscription inside the cover.",
+            "sources": []
+          },
+          {
+            "title": "Orchard Light",
+            "body": "Poetry, $9, 2022. Uncut pages.",
+            "sources": []
+          },
+          {
+            "title": "Moss Atlas",
+            "body": "Nature, $14, 2014. Color plates intact.",
+            "sources": []
+          },
+          {
+            "title": "Winter Tracks",
+            "body": "Nature, $7, 1991. Creased cover.",
+            "sources": []
+          },
+          {
+            "title": "Room for Rain",
+            "body": "Fiction, $10, 2001. Faded spine.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Shelf guide and holds",
+        "visibleTo": "Keiko and Tariq"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 1,
+    "primitives": [
+      "filter",
+      "toSorted",
+      "PerSession",
+      "handler",
+      "UI"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Keiko",
+        "role": "writer",
+        "tries": "find mysteries at $8 or less, cheapest first",
+        "succeedsWhen": "the eight books narrow to The Spare Bell at $6 followed by Harbor Glass at $8"
+      },
+      {
+        "who": "Keiko",
+        "role": "writer",
+        "tries": "check the cheaper copy for damage, put the more recent edition first and keep the older one for a caller",
+        "succeedsWhen": "Harbor Glass moves to the top, the details still show the 1984 copy of The Spare Bell with pencil marks, and only that copy goes on hold"
+      },
+      {
+        "who": "Tariq",
+        "role": "writer",
+        "tries": "check the hold, free the copy, filter for poetry, then clear the genre and find books up to $8 in increasing price order",
+        "succeedsWhen": "Tariq’s final list contains only Salt Lines, The Spare Bell, Winter Tracks and Harbor Glass in that order. As he changes filters, Keiko’s two affordable mysteries stay in newest-first order with the newly available 1984 copy of The Spare Bell selected"
+      },
+      {
+        "who": "Keiko",
+        "role": "writer",
+        "tries": "see what is available after the caller lifts both restrictions",
+        "succeedsWhen": "all eight titles are back and none is on hold"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [],
+    "notes": "Check the intersection of filter predicates, inclusive price boundary and numeric toSorted order. Track selection by copy across reordering. Compare the PerSession selection with the reservation seen by both writers."
+  }
+}
