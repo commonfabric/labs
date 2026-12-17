@@ -197,10 +197,7 @@ impl Snapshot<'_> {
         relation: RelationKey,
         columns: &crate::image::RelationColumnSpec,
         observe: impl Fn(ScanBatch<'_>) + Sync,
-    ) -> Result<(
-        (crate::image::Positions, Arc<crate::image::RelationImage>),
-        super::Work,
-    )> {
+    ) -> Result<(crate::image::Positions, Arc<crate::image::RelationImage>)> {
         let snapshot = Snapshot {
             observe: Some(Observer {
                 visit: &observe,
@@ -208,8 +205,7 @@ impl Snapshot<'_> {
             }),
             ..*self
         };
-        self.db
-            .request_work(|| arena.load_relation_from_snapshot(&snapshot, relation, columns))
+        arena.load_relation_from_snapshot(&snapshot, relation, columns)
     }
 
     /// Returns one row by primary identifier if present.

@@ -7,8 +7,25 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
 #[cfg(test)]
 thread_local! {
+    static DECODER_THREADS: Arc<DecoderThreads> = Default::default();
     static READER_THREADS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
 }
+
+#[cfg(test)]
+type DecoderThreads = std::sync::Mutex<std::collections::HashSet<std::thread::ThreadId>>;
+
+#[cfg(test)]
+fn observe_decoder(
+    ids: &DecoderThreads,
+    loader: std::thread::ThreadId,
+    batch: &binding::ScanBatch<'_>,
+) {
+    let current = std::thread::current().id();
+    if current != loader && matches!(batch, binding::ScanBatch::Rows(_)) {
+        ids.lock().unwrap().insert(current);
+    }
+}
+
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
 const MAX_CACHED_PROJECTION_ROWS: usize = 4096;
@@ -106,15 +123,24 @@ pub(super) fn promote_with(
 
     // A single range costs less to decode locally than opening a new
     // connection and worker. Use the normal projection after installation.
+    let mut account = |work| {
+        if let Some(target) = record.as_deref_mut() {
+            *target += work;
+        } else {
+            store.add_work(work);
+        }
+    };
     let parallel = if relations.len() > 1 {
-        store.read(|s| {
+        let (parallel, work) = store.read_counted(|s| {
             for &r in &relations {
                 if !s.multiple_ranges(key(plan, r))? {
                     return Ok(false);
                 }
             }
             Ok(true)
-        })?
+        })?;
+        account(work);
+        parallel
     } else {
         false
     };
@@ -133,8 +159,14 @@ pub(super) fn promote_with(
             let mut columns = checked(client::storage_columns(plan, r))?;
             columns.indexes = store.image_indexes(relation)?;
             let refs = std::sync::Mutex::new(Vec::new());
-            let (loaded, work) = store.read(|s| {
+            #[cfg(test)]
+            let loader = std::thread::current().id();
+            #[cfg(test)]
+            let decoders = DECODER_THREADS.with(Arc::clone);
+            let (loaded, work) = store.read_counted(|s| {
                 s.load_inline(&arena, relation, &columns, |batch| {
+                    #[cfg(test)]
+                    observe_decoder(&decoders, loader, &batch);
                     collect_targets(&refs, &batch);
                 })
             })?;
@@ -164,9 +196,15 @@ pub(super) fn promote_with(
                     let visibility = plan.relations[&r].scope;
                     #[cfg(test)]
                     READER_THREADS.set(READER_THREADS.get() + 1);
+                    #[cfg(test)]
+                    let decoders = DECODER_THREADS.with(Arc::clone);
                     tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
                         let refs = std::sync::Mutex::new(Vec::new());
+                        #[cfg(test)]
+                        let loader = std::thread::current().id();
                         let loaded = reader.load_relation(arena, relation, &columns, |batch| {
+                            #[cfg(test)]
+                            observe_decoder(&decoders, loader, &batch);
                             collect_targets(&refs, &batch);
                             if let Some(p) = principal {
                                 let message = Batch::visible(r, visibility, p, batch);
@@ -195,11 +233,7 @@ pub(super) fn promote_with(
         // Only publish the projection after ordered installation validates
         // every reader against the sequenced position.
         for (key, relation, refs, work) in loaded {
-            if let Some(target) = record.as_deref_mut() {
-                *target += work;
-            } else {
-                store.add_work(work);
-            }
+            account(work);
             image.install_loaded_relation(relation, &[])?;
             let mut handles = dependencies.lock().expect("handle table");
             for (id, targets) in refs {
@@ -712,6 +746,115 @@ mod tests {
         );
         assert_eq!(READER_THREADS.get(), workers);
         assert_eq!(binding::thread_io().opens, before.opens);
+        Ok(())
+    }
+
+    #[test]
+    fn hydration_counts_probes_and_preserves_blobs_and_reference_labels() -> HostResult<()> {
+        for sizes in [&[512usize][..], &[1025], &[1025, 1], &[1025, 513]] {
+            let dir = tempfile::tempdir()?;
+            let mut store = Store::open(dir.path().join("db"))?;
+            let mut plan = fixture::fixture();
+            let text = TypeId(plan.types.len() as u32);
+            plan.types.push(TypeDef::String);
+            let mut def = plan.relations[&fixture::REL].clone();
+            let mut field = def.fields[&fixture::KEY].clone();
+            field.ty = fixture::field(text);
+            def.fields.insert(FieldId(1), field.clone());
+            field.ty = fixture::field(fixture::REF);
+            def.fields.insert(FieldId(2), field);
+            plan.types[fixture::ROW.0 as usize] = TypeDef::Row {
+                fields: def.fields.iter().map(|(&k, v)| (k, v.ty.clone())).collect(),
+            };
+            // A labeled row reference names a single target relation.
+            plan.relations.insert(fixture::REL, def.clone());
+            if sizes.len() == 2 {
+                def.row_type = TypeId(plan.types.len() as u32);
+                plan.types.push(plan.types[fixture::ROW.0 as usize].clone());
+                plan.relations.insert(RelationId(1), def);
+            }
+            store.install_plan(&plan)?;
+            let blob = Stored::Text(vec![b'x'; 2048]);
+            let target = [9; 32];
+            for (&r, &size) in plan.relations.keys().zip(sizes) {
+                let indexes = store.indexes(key(&plan, r))?;
+                let mut row = Row {
+                    version: 1,
+                    fields: [
+                        (0, Stored::Int(7)),
+                        (1, blob.clone()),
+                        (2, Stored::Ref(target)),
+                    ]
+                    .into(),
+                    reference_labels: [(
+                        2,
+                        binding::ReferenceLabels {
+                            link: 3,
+                            supplier: 4,
+                            requirement: 5,
+                        },
+                    )]
+                    .into(),
+                    ..empty([0; 32], [0; 32], 0, &indexes)
+                };
+                for start in (0..size).step_by(128) {
+                    store.write(|w| {
+                        for i in start..(start + 128).min(size) {
+                            row.id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+                            w.upsert(key(&plan, r), &row)?;
+                        }
+                        Ok(())
+                    })?;
+                }
+            }
+            let mut image = load(&store)?;
+            let deps = engine::Dependencies::default();
+            let readers = READER_THREADS.get();
+            DECODER_THREADS.with(|ids| ids.lock().unwrap().clear());
+            let before = binding::thread_io();
+            let work = promote_counted(
+                &deps,
+                &mut image,
+                &store,
+                &plan,
+                plan.relations.keys().copied().collect(),
+            )?;
+            let parallel = sizes.len() > 1
+                && sizes.iter().all(|&n| n > 512)
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+            assert_eq!(READER_THREADS.get() - readers, if parallel { 2 } else { 0 });
+            assert_eq!(
+                DECODER_THREADS.with(|ids| ids.lock().unwrap().len()),
+                if parallel { 3 } else { 0 }
+            );
+            let total = sizes.iter().sum::<usize>();
+            assert_eq!(work.rows_decoded, total as u64);
+            if !parallel {
+                let after = binding::thread_io();
+                assert_eq!(after.opens, before.opens);
+                assert_eq!(work.bytes_read, after.bytes_read - before.bytes_read);
+            }
+            assert_eq!(deps.lock().unwrap().count(&Target::Handle(target)), total);
+            for (&r, &size) in plan.relations.keys().zip(sizes) {
+                let loaded = image.sequenced().relation(key(&plan, r)).unwrap();
+                assert_eq!(loaded.slots().count(), size);
+                for slot in loaded.slots() {
+                    assert_eq!(
+                        loaded.reference_labels(slot, 2),
+                        Some(image::ReferenceLabels {
+                            link: 3,
+                            supplier: 4,
+                            requirement: 5
+                        })
+                    );
+                    assert_eq!(loaded.field(slot, 2), Some(Stored::Ref(target)));
+                }
+                assert_eq!(
+                    loaded.field(loaded.slots().last().unwrap(), 1),
+                    Some(blob.clone())
+                );
+            }
+        }
         Ok(())
     }
 

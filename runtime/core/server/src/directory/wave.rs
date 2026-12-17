@@ -320,7 +320,10 @@ pub(super) fn parallel<I: Sync, T: Send>(
     f: impl Fn(&I) -> HostResult<T> + Sync,
 ) -> HostResult<Vec<T>> {
     if items.len() <= 1 {
-        return items.iter().map(f).collect();
+        return std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            items.iter().map(f).collect()
+        }))
+        .map_err(|_| "Space worker panicked")?;
     }
     let workers = thread::available_parallelism()
         .map_or(2, usize::from)
@@ -332,8 +335,14 @@ pub(super) fn parallel<I: Sync, T: Send>(
                 .iter()
                 .map(|item| scope.spawn(|| f(item)))
                 .collect::<Vec<_>>();
-            for handle in handles {
-                results.push(handle.join().map_err(|_| "Space worker panicked")??);
+            // Join every worker even after an error. A second unjoined
+            // panic would otherwise unwind the enclosing scope.
+            let joined = handles
+                .into_iter()
+                .map(|handle| handle.join())
+                .collect::<Vec<_>>();
+            for value in joined {
+                results.push(value.map_err(|_| "Space worker panicked")??);
             }
             Ok(())
         })?;

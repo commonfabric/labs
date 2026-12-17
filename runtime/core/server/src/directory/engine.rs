@@ -1765,12 +1765,119 @@ mod recovery {
 
     #[test]
     fn write_io_budget_note_edits_reuse_the_open_writer() -> HostResult<()> {
-        exercise(Case::NoteIo)
+        isolated_budget(Case::NoteIo)
     }
 
     #[test]
     fn write_io_budget_engine_edits_reuse_the_open_writer() -> HostResult<()> {
-        exercise(Case::EngineIo)
+        isolated_budget(Case::EngineIo)
+    }
+
+    // The process counters include every worker and the default SQLite VFS
+    // used by the catalog. Only this request may be active during a sample.
+    fn isolated_budget(case: Case) -> HostResult<()> {
+        const CHILD: &str = "CF_TEST_ISOLATED_WRITE_BUDGET";
+        if std::env::var_os(CHILD).is_some() {
+            commonfabric_core_store::binding::observe_process_io()?;
+            return exercise(case);
+        }
+        let name = std::thread::current().name().unwrap().to_owned();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", &name, "--nocapture"])
+            .env_remove("CF_WORK_LOG")
+            .env(CHILD, "1")
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(())
+    }
+
+    async fn expire_during_maintenance(
+        directory: &super::super::Directory,
+        pool: &crate::http::LookupPool,
+        lease: &crate::lifecycle::Lease,
+        key: &SigningKey,
+        instance: [u8; 32],
+    ) -> HostResult<()> {
+        use crate::lifecycle::{
+            burst::Bursts,
+            interaction::{Invocation, Sequences},
+        };
+        use commonfabric_core_client::burst::Setter;
+        let actor = PrincipalId(key.did().digest());
+        let mut session = lease.interaction.clone();
+        session.welcome.as_mut().unwrap().seal_deadline_ms = 1;
+        let mut setter = Setter::new(
+            session.clone(),
+            key.public_key(),
+            commonfabric_core_protocol::interaction::Target {
+                instance,
+                handler: 1,
+                owning_row: None,
+            },
+            [3; 32],
+        )?;
+        let bytes = setter.edit(key, 1, [7; 16], 0, 1, vec![1])?;
+        let verified = Sequences::default()
+            .event(lease, directory, &bytes[0])
+            .unwrap();
+        let Invocation::Event(event, _) = verified.message else {
+            unreachable!()
+        };
+        setter.settled([7; 16]);
+        let micro = setter.edit(key, 2, [8; 16], 0, 2, vec![2])?;
+        let reader = directory
+            .shared
+            .available(actor.0)
+            .unwrap()
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .reader()?;
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let (paused, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let maintenance = std::thread::spawn(move || {
+            reader.pause_reads_for_test(
+                move || {
+                    let _ = blocked.send(());
+                },
+                || {
+                    paused.send(()).unwrap();
+                    wait.recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap();
+                },
+            )
+        });
+        ready.await?;
+        let check = || directory.predecessor_settled(pool, actor, &event, &event.client_event_id);
+        let checks = async { tokio::join!(check(), check()) };
+        tokio::pin!(checks);
+        tokio::select! {
+            biased;
+            _ = &mut checks => panic!("readers crossed the maintenance barrier"),
+            signal = waiting => signal?,
+        }
+        let mut bursts = Bursts::default();
+        bursts
+            .micro(&session, &micro[0], tokio::time::Instant::now(), |_, _| {
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(bursts.expired().await[0].burst_id, [8; 16]);
+        resume.send(())?;
+        let (first, retry) = checks.await;
+        assert!(!first? && !retry?);
+        maintenance.join().unwrap()?;
+        Ok(())
     }
 
     enum Case {
@@ -2220,37 +2327,43 @@ mod recovery {
         }
         if budget {
             use super::super::restore::AUXILIARY_IO;
-            use commonfabric_core_store::binding::thread_io;
+            use commonfabric_core_store::binding::process_io;
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()?;
+            let pool = runtime.block_on(async { crate::http::lookup_pool() })?;
+            if matches!(case, Case::EngineIo) {
+                runtime.block_on(expire_during_maintenance(
+                    &directory,
+                    &pool,
+                    &_a,
+                    &key,
+                    *root.id.as_bytes(),
+                ))?;
+            }
             // First admission durably reserves a block and claims an epoch.
             for n in 1..=4 {
                 let take = || {
                     let turn = shared.available(id).unwrap();
                     let live = turn.slot.live.as_ref().unwrap();
                     assert_eq!(live.engine.is_some(), matches!(case, Case::EngineIo));
-                    let mut io = thread_io();
                     let mut auxiliary = AUXILIARY_IO.get();
                     if let Some(engine) = &live.engine {
-                        let (worker, extra) = engine
-                            .worlds
-                            .run(|_| Ok((thread_io(), AUXILIARY_IO.get())))
-                            .unwrap();
-                        io.opens += worker.opens;
-                        io.syncs += worker.syncs;
-                        io.bytes_read += worker.bytes_read;
-                        auxiliary += extra;
+                        auxiliary += engine.worlds.run(|_| Ok(AUXILIARY_IO.get())).unwrap();
                     }
-                    (live.core.store().take_work(), io, auxiliary)
+                    (live.core.store().take_work(), process_io(), auxiliary)
                 };
                 let (_, before, prior) = take();
                 let message = event(n);
                 let ClientMessage::Event(ref request) = message else {
                     unreachable!()
                 };
-                assert!(!directory.predecessor_settled(
+                assert!(!runtime.block_on(directory.predecessor_settled(
+                    &pool,
                     principal,
                     request,
                     &request.client_event_id
-                )?);
+                ))?);
                 dispatch(&writer, message)?;
                 let (work, after, auxiliary) = take();
                 let reply = ServerMessage::decode(&first.try_recv()?.0)?;
@@ -2264,12 +2377,14 @@ mod recovery {
                 if n > 1 {
                     assert_eq!(auxiliary, prior);
                     assert_eq!(after.opens, before.opens);
-                    assert!(after.syncs - before.syncs <= 1);
+                    assert_eq!(after.syncs - before.syncs, 1);
                     assert!(
                         after.bytes_read - before.bytes_read <= 256 * 1024,
                         "{before:?} {after:?}"
                     );
                     assert_eq!(work.syncs, 1, "{work:?}");
+                    assert_eq!(work.full_syncs, 1, "{work:?}");
+                    assert_eq!(work.transactions, 1, "{work:?}");
                     assert!(work.bytes_read <= 128 * 1024, "{work:?}");
                 }
             }

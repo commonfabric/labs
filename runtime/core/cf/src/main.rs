@@ -329,7 +329,11 @@ fn main() -> ExitCode {
     }
     if matches!(cli.command, Command::Serve(_) | Command::Dev(_)) {
         #[cfg(all(target_os = "linux", target_env = "gnu"))]
-        commonfabric_core_store::allocator::configure();
+        #[allow(unsafe_code)]
+        // SAFETY: main is still single-threaded, before the Tokio runtime starts.
+        unsafe {
+            commonfabric_core_store::allocator::configure()
+        };
         return tokio::runtime::Runtime::new()
             .expect("server runtime")
             .block_on(finish(cli));

@@ -59,6 +59,26 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
         .unwrap()
         .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
         .unwrap();
+    {
+        // A historical backup can contain more scan pages than one
+        // secure-delete transaction is allowed to dirty on first wake.
+        let legacy = rusqlite::Connection::open(&backup).unwrap();
+        let pages = || {
+            legacy
+                .query_row("PRAGMA page_count", [], |r| r.get::<_, i32>(0))
+                .unwrap()
+        };
+        let before = pages();
+        legacy
+            .execute_batch(
+                "CREATE TABLE issue_scans(principal BLOB, instance BLOB, source INTEGER,
+              PRIMARY KEY(principal, instance, source));
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<30000)
+             INSERT INTO issue_scans SELECT zeroblob(32),zeroblob(32),i FROM ids;",
+            )
+            .unwrap();
+        assert!(pages() - before > commonfabric_core_store::binding::WAL_BATCH_FRAMES);
+    }
     let grant = event(
         target,
         2,
@@ -130,6 +150,16 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
     let mut owner = server.connect(1).await;
     let mut reader = server.connect(2).await;
     subscribe(&mut reader, target, 2).await;
+    assert!(
+        !rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='issue_scans')",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap()
+    );
     let result = Settled::decode(&exchange(&mut owner, query.encode().unwrap()).await).unwrap();
     assert!(
         matches!(result.state,SettledState::Found(ref receipt) if receipt.generation==generation),

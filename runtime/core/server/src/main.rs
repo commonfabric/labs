@@ -65,7 +65,11 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> commonfabric_core_server::HostResult<()> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    commonfabric_core_store::allocator::configure();
+    #[allow(unsafe_code)]
+    // SAFETY: main is still single-threaded, before the Tokio runtime starts.
+    unsafe {
+        commonfabric_core_store::allocator::configure()
+    };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

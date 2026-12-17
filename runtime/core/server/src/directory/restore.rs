@@ -951,8 +951,9 @@ impl super::Directory {
 
     /// A refused predecessor also satisfies CLIENT-116 ordering. The query
     /// is scoped to this acting principal and this exact invocation site.
-    pub(crate) fn predecessor_settled(
+    pub(crate) async fn predecessor_settled(
         &self,
+        pool: &crate::http::LookupPool,
         actor: commonfabric_core_exec::space_instance::PrincipalId,
         event: &crate::protocol::EventMessage,
         prior: &[u8],
@@ -967,20 +968,31 @@ impl super::Directory {
                 .map(TryInto::try_into)
                 .transpose()?,
         };
-        if let Some(readers) = self.shared.readers(space)
-            && let Some(lane) = readers.lock().unwrap().as_mut()
-        {
-            return Ok(lane
-                .reader
-                .read(|s| s.predecessor_settled(actor, target, prior))?);
-        }
-        let file =
-            super::layout::locate(&self.shared.root.join("data"), space)?.join("space.sqlite");
-        if !file.try_exists()? {
-            return Ok(false);
-        }
-        Ok(reader(&file)?.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE principal=? AND target=? AND retry_key=? AND outcome IS NOT NULL)",
-          params![actor.0,target.encode(),prior],|r|r.get(0))?)
+        // Both the live lane and the parked fallback can block. In
+        // particular, WAL maintenance pauses admission to new snapshots.
+        let shared = self.shared.clone();
+        let prior = prior.to_vec();
+        pool.lookup(move || -> HostResult<bool> {
+            if let Some(readers) = shared.readers(space)
+                && let Some(lane) = readers.lock().unwrap().as_mut()
+            {
+                return Ok(lane
+                    .reader
+                    .read(|s| s.predecessor_settled(actor, target, &prior))?);
+            }
+            let file =
+                super::layout::locate(&shared.root.join("data"), space)?.join("space.sqlite");
+            if !file.try_exists()? {
+                return Ok(false);
+            }
+            Ok(reader(&file)?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM events WHERE principal=? AND target=?
+                 AND retry_key=? AND outcome IS NOT NULL)",
+                params![actor.0, target.encode(), prior],
+                |r| r.get(0),
+            )?)
+        })
+        .await?
     }
 
     /// Restores an offline directory space from a consistent SQLite backup.

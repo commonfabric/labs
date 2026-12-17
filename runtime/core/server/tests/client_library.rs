@@ -4,21 +4,13 @@
 #![forbid(unsafe_code)]
 
 use commonfabric_core_client::{
-    Address, Client, ClientConfig, ClientError, Condition, Credentials, Entity, Journal, Read,
-    Save, SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
+    Address, Client, ClientConfig, ClientError, Condition, Entity, Journal, Read, Save,
+    SourceBundle, TypedDelivery, TypedEdit, TypedRow, TypedValue, at, parse_lenient, space,
 };
-use commonfabric_core_identity::SigningKey;
 use commonfabric_core_ir::bundle::content_hash;
-use commonfabric_core_server::{
-    HostResult,
-    auth::Auth,
-    compile::{CompileConfig, CompileMode},
-    directory::CreationPolicy,
-    http::serve_directory,
-};
 use serde_json::{Value as Json, json};
-use std::{fs, net::SocketAddr, path::Path, sync::Arc, time::Duration};
-use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use std::{fs, path::Path, time::Duration};
+use tokio::{net::TcpListener, time::timeout};
 
 const SOURCE: &str = r#"
 import { BlobRef, Default, PerSpace, handler, pattern, PatternState } from "@commonfabric/pattern-language";
@@ -35,74 +27,9 @@ export const List = pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-fn key(n: u8) -> SigningKey {
-    SigningKey::from_seed(&[n; 32])
-}
-
-struct Server {
-    addr: SocketAddr,
-    stop: oneshot::Sender<()>,
-    task: JoinHandle<HostResult<()>>,
-}
-
-impl Server {
-    async fn start(dir: &Path, addr: Option<SocketAddr>, deployment: u8) -> Self {
-        let public = dir.join("public");
-        fs::create_dir_all(&public).unwrap();
-        let listener = TcpListener::bind(addr.unwrap_or(([127, 0, 0, 1], 0).into()))
-            .await
-            .unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (stop, done) = oneshot::channel();
-        let task = tokio::spawn(serve_directory(
-            listener,
-            public,
-            Auth::new(key(deployment), Default::default()).unwrap(),
-            dir.join("spaces"),
-            CreationPolicy {
-                creators: [(key(1).did().to_string(), 2)].into(),
-                max_file_bytes: 300_000,
-                max_pending_file_bytes: 500_000,
-                upload_lifetime_ms: 60_000,
-                ..Default::default()
-            },
-            CompileConfig {
-                mode: CompileMode::InProcess,
-                ..Default::default()
-            },
-            async {
-                let _ = done.await;
-            },
-        ));
-        Self { addr, stop, task }
-    }
-
-    async fn stop(self) {
-        self.stop.send(()).unwrap();
-        self.task.await.unwrap().unwrap();
-    }
-
-    async fn connect(&self, journal: Journal, signer: u8) -> Client {
-        Client::connect_with_config(
-            &format!("ws://{}", self.addr),
-            credentials(signer),
-            journal,
-            None,
-            ClientConfig::default(),
-        )
-        .await
-        .unwrap()
-    }
-}
-
-fn credentials(signer: u8) -> Arc<Credentials> {
-    Arc::new(Credentials {
-        signer: key(signer),
-        chain: vec![],
-        scope: None,
-        deployment: Some(key(99).did().clone()),
-    })
-}
+#[path = "support/client_server.rs"]
+mod client_server;
+use client_server::{Server, credentials, key};
 
 fn export(app: &Address, name: &str) -> Address {
     at(app, app.entity().unwrap().clone(), vec![name.to_string()]).unwrap()

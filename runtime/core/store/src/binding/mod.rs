@@ -10,6 +10,8 @@ pub(crate) use origins::EFFECT_ORIGINS;
 pub use origins::EngineIntent;
 mod parked;
 mod probe;
+#[cfg(feature = "test-support")]
+pub use probe::{ProcessIo, observe_process_io, process_io};
 pub use probe::{ThreadIo, thread_io};
 
 /// Configures SQLite before the directory catalog can start the library.
@@ -1172,6 +1174,15 @@ impl Store {
     /// Runs a fresh read transaction on a connection local to this store.
     /// A nested read opens its own snapshot. Only one idle connection survives.
     pub fn read<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        Ok(self.read_counted(query)?.0)
+    }
+
+    /// Measures the complete snapshot, including opening a cold connection,
+    /// validating its catalog and releasing its mapping.
+    pub fn read_counted<T>(
+        &self,
+        query: impl FnOnce(&Snapshot<'_>) -> Result<T>,
+    ) -> Result<(T, Work)> {
         let mut reader = match self.idle_reader.take() {
             Some(reader) => reader,
             None => self.reader()?,
@@ -1185,8 +1196,9 @@ impl Store {
                 Ok(())
             })?;
         }
+        let work = reader.take_work();
         self.idle_reader.replace(Some(reader));
-        Ok(value)
+        Ok((value, work))
     }
 
     /// Opens a separate read-only connection to the same space.
@@ -1753,6 +1765,19 @@ impl Reader {
         let result = f();
         reader.borrow().db.batch("ROLLBACK")?;
         Ok(result)
+    }
+
+    /// Holds the same admission barrier as WAL maintenance for a server test.
+    #[cfg(feature = "test-support")]
+    pub fn pause_reads_for_test(
+        &self,
+        blocked: impl FnOnce() + Send + 'static,
+        paused: impl FnOnce(),
+    ) -> Result<()> {
+        let _pause = self.gate.pause()?;
+        self.gate.notify_waiter(blocked);
+        paused();
+        Ok(())
     }
 
     /// The time used for expiry throughout the current request.

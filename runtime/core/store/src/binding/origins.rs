@@ -29,6 +29,33 @@ impl Store {
         if installed == [true] {
             return Ok(());
         }
+        // Only the obsolete scan cache can be discarded before the schema
+        // transition. A restart sees the same table with fewer rows. The
+        // primary key can scatter deletes across many secure-delete pages.
+        if self.db.query(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='issue_scans')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? == [true]
+        {
+            let mut limit = 256;
+            loop {
+                match self.transact(|db, _| {
+                    db.execute(
+                        "DELETE FROM issue_scans WHERE rowid IN
+                     (SELECT rowid FROM issue_scans ORDER BY rowid LIMIT ?)",
+                        [limit],
+                    )
+                }) {
+                    Err(super::Error::WalBudgetExceeded) if limit > 1 => limit /= 4,
+                    Ok(n) if n == limit => continue,
+                    result => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+        }
         self.transact(|db, _| {
             db.batch(ORIGINS)?;
             if !db
@@ -135,6 +162,52 @@ fn write_io_budget_first_epoch_binds_effects_before_the_next_wake() -> Result<()
         "SELECT name FROM sqlite_schema WHERE type='trigger' AND tbl_name='outbox' AND name='remember_effect_origins'",
         [], |r| r.get::<_, String>(0)
     )?, ["remember_effect_origins"]);
+    Ok(())
+}
+
+#[test]
+fn interrupted_secure_scan_cleanup_resumes_before_schema_transition() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("space.sqlite");
+    let mut store = Store::open(&file)?;
+    store.db.batch(
+        "CREATE TABLE issue_scans(principal BLOB, instance BLOB, source INTEGER,
+           PRIMARY KEY(principal, instance, source));
+         WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<30000)
+         INSERT INTO issue_scans SELECT zeroblob(32),zeroblob(32),i FROM ids;
+         CREATE TRIGGER interrupt_cleanup BEFORE DELETE ON issue_scans WHEN OLD.source=1000
+         BEGIN SELECT RAISE(ABORT, 'interrupt'); END;",
+    )?;
+    assert!(store.install_origins().is_err());
+    let left = store
+        .db
+        .query("SELECT count(*) FROM issue_scans", [], |r| {
+            r.get::<_, usize>(0)
+        })?[0];
+    assert!((29001..30000).contains(&left));
+    store.db.batch("DROP TRIGGER interrupt_cleanup")?;
+    store.park()?;
+    let mut store = Store::open(file)?;
+    assert_eq!(super::WAL_BATCH_FRAMES, 512);
+    assert_eq!(
+        store
+            .db
+            .query("PRAGMA secure_delete", [], |r| r.get::<_, i32>(0))?,
+        [1]
+    );
+    store.install_origins()?;
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert_eq!(
+        store.db.query(
+            "SELECT count(*) FROM sqlite_schema WHERE name='issue_scans'",
+            [],
+            |r| r.get::<_, i32>(0)
+        )?,
+        [0]
+    );
+    store.take_work();
+    store.install_origins()?;
+    assert_eq!(store.take_work().transactions, 0);
     Ok(())
 }
 

@@ -427,7 +427,16 @@ impl Routing {
                 let directory = &self.state.directory;
                 let recorded = match options.branch {
                     Some(branch) => directory.branch_recorded(&self.peer, branch, &event).await,
-                    None => directory.predecessor_settled(actor, &event, &event.client_event_id),
+                    None => {
+                        directory
+                            .predecessor_settled(
+                                &self.state.lookups,
+                                actor,
+                                &event,
+                                &event.client_event_id,
+                            )
+                            .await
+                    }
                 }
                 .map_err(|_| Closing::Restart)?;
                 let auth = &self.peer.verified;
@@ -471,7 +480,8 @@ impl Routing {
                     && !self
                         .state
                         .directory
-                        .predecessor_settled(actor, &event, &after)
+                        .predecessor_settled(&self.state.lookups, actor, &event, &after)
+                        .await
                         .map_err(|_| Closing::Restart)?
                 {
                     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
@@ -914,17 +924,18 @@ impl Edits {
                 {
                     return Err(BurstError::Invalid);
                 }
-                if let Some(prior) = open.after_burst_id
-                    && !state
-                        .directory
-                        .predecessor_settled(actor, &event, &prior)
-                        .map_err(|_| BurstError::Invalid)?
-                {
-                    return Err(BurstError::Busy);
-                }
                 Ok(())
             },
         )?;
+        if let Some(prior) = burst.after_burst_id
+            && !state
+                .directory
+                .predecessor_settled(&state.lookups, actor, &event, &prior)
+                .await
+                .map_err(|_| BurstError::Invalid)?
+        {
+            return Err(BurstError::Busy);
+        }
         *auth.invocation.lock().unwrap() = Some(crate::lifecycle::interaction::Evidence::Event(
             Box::new(event.clone()),
             crate::lifecycle::interaction::InvocationProof {
@@ -945,7 +956,8 @@ impl Edits {
         result.map_err(|_| BurstError::Protocol)?;
         if state
             .directory
-            .predecessor_settled(actor, &event, &burst.burst_id)
+            .predecessor_settled(&state.lookups, actor, &event, &burst.burst_id)
+            .await
             .map_err(|_| BurstError::Protocol)?
         {
             self.chains.committed(slot);

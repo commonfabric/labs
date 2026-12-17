@@ -6,6 +6,7 @@ publish = false
 
 [features]
 default = ["server"]
+test-support = ["server"]
 client = ["dep:serde"]
 server = [
     "dep:arc-swap",
