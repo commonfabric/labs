@@ -39,9 +39,9 @@ The other ten specs omit both fields.
 ## How to run a spec
 
 These files are runner-agnostic curriculum inputs for Pipeline 2. Any harness
-that executes them reads `tier1/` and `tier2/`, copies only `spec` (plus `id`
-and `title`) into an isolated builder workspace and holds back `evaluation`.
-Locally, the compiled-row toolchain in this repository provides the gates:
+that executes them reads `tier1/` and `tier2/`, copies only `spec` into an
+isolated builder workspace and holds back `evaluation`. Locally, the
+compiled-row toolchain in this repository provides the gates:
 
 ```sh
 # 1. Authoring typecheck and native compilation with lockfile initialization
