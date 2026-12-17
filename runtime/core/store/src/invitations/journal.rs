@@ -14,7 +14,7 @@ fn unnamed(names: &Names) -> bool {
     names.0.is_none() && names.1.is_none()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) enum Event {
     Issue {
         space: SpaceId,

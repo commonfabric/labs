@@ -30,6 +30,26 @@ impl LinkWindow {
         image: &mut views::Image,
         targets: &mut BTreeSet<Target>,
     ) {
+        self.release_checked(
+            plan,
+            actor,
+            resolver.is_some().then_some((
+                |handle| resolver?.inside(actor, handle),
+                |url: &str| resolver.is_some_and(|r| r.outside(url)),
+            )),
+            image,
+            targets,
+        );
+    }
+
+    pub(super) fn release_checked(
+        &mut self,
+        plan: &ExecutablePlan,
+        actor: ActingSession,
+        resolver: Option<(impl Fn([u8; 32]) -> Option<String>, impl Fn(&str) -> bool)>,
+        image: &mut views::Image,
+        targets: &mut BTreeSet<Target>,
+    ) {
         let mut previous = std::mem::take(&mut self.rows);
         if self.recipient.replace(actor) != Some(actor) || resolver.is_none() {
             previous.clear();
@@ -75,8 +95,8 @@ impl LinkWindow {
                 views::release_links(
                     plan,
                     &mut delta,
-                    |handle| resolver?.inside(actor, handle),
-                    |url| resolver.is_some_and(|r| r.outside(url)),
+                    |handle| (resolver.as_ref()?.0)(handle),
+                    |url| resolver.as_ref().is_some_and(|r| (r.1)(url)),
                 );
                 *row = delta.remove(&slot).unwrap().rows.pop().unwrap();
                 next.insert(row.id, (raw, row.clone()));

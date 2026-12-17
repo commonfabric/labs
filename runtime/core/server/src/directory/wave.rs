@@ -127,13 +127,64 @@ impl WaveCoordinator {
     }
 
     fn rank_graph(&mut self) -> bool {
+        let Some(ranks) = Self::ranks(self.mounts.iter().map(|(&(to, _), m)| (m.source, to)))
+        else {
+            return false;
+        };
+        self.ranks = ranks;
+        true
+    }
+
+    /// Orders a snapshot of the live leases without holding the watcher
+    /// lock while a consumer waits for its writer.
+    pub(super) fn delivery_ranks(
+        source: SpaceId,
+        mut downstream: impl FnMut(SpaceId) -> BTreeSet<SpaceId>,
+    ) -> Vec<BTreeMap<SpaceId, BTreeSet<SpaceId>>> {
+        let mut pending = BTreeSet::from([source]);
+        let mut visited = BTreeSet::new();
+        let mut inputs = BTreeMap::<_, BTreeSet<_>>::new();
+        while let Some(from) = pending.pop_first() {
+            if visited.insert(from) {
+                for to in downstream(from) {
+                    if to != source {
+                        inputs.entry(to).or_default().insert(from);
+                        pending.insert(to);
+                    }
+                }
+            }
+        }
+        let ranks = Self::ranks(
+            inputs
+                .iter()
+                .flat_map(|(&to, from)| from.iter().map(move |&id| (id, to))),
+        );
+        let mut groups = BTreeMap::<usize, BTreeMap<_, _>>::new();
+        for (to, sources) in inputs {
+            // A cyclic graph can still invalidate its direct consumers.
+            // The evaluator refuses the cyclic input under its own authority.
+            if let Some(rank) = ranks.as_ref().and_then(|r| r.get(&to)) {
+                groups.entry(*rank).or_default().insert(to, sources);
+            } else if sources.contains(&source) {
+                groups
+                    .entry(1)
+                    .or_default()
+                    .insert(to, BTreeSet::from([source]));
+            }
+        }
+        groups.into_values().collect()
+    }
+
+    fn ranks(
+        edges: impl Iterator<Item = (SpaceId, SpaceId)> + Clone,
+    ) -> Option<BTreeMap<SpaceId, usize>> {
         let mut ranks = BTreeMap::new();
         for _ in 0..=MAX_DERIVATION_HOPS {
             let mut changed = false;
-            for (&(to, _), m) in &self.mounts {
-                let depth = ranks.get(&m.source).copied().unwrap_or(0) + 1;
+            for (source, to) in edges.clone() {
+                let depth = ranks.get(&source).copied().unwrap_or(0) + 1;
                 if depth > MAX_DERIVATION_HOPS {
-                    return false;
+                    return None;
                 }
                 let rank = ranks.entry(to).or_default();
                 if depth > *rank {
@@ -142,11 +193,10 @@ impl WaveCoordinator {
                 }
             }
             if !changed {
-                self.ranks = ranks;
-                return true;
+                return Some(ranks);
             }
         }
-        false
+        None
     }
 
     /// The returned order is also the order for releasing peer mirrors.

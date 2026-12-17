@@ -29,7 +29,7 @@ const EXTERNAL_PREFIX_LEN: usize = 1 + BLOB_THRESHOLD + 1;
 const EXTERNAL_KEY_LEN: usize = EXTERNAL_PREFIX_LEN + 32;
 
 /// Labels that apply to a row as a whole.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct RowLabels {
     pub declared: LabelClassId,
     pub derived: LabelClassId,
@@ -39,7 +39,7 @@ pub struct RowLabels {
 }
 
 /// Overrides for a reference's own label and integrity.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReferenceLabels {
     pub link: LabelClassId,
     pub supplier: LabelClassId,
@@ -48,7 +48,7 @@ pub struct ReferenceLabels {
 
 /// A materialized row keyed by permanent field IDs for the trusted executor.
 /// A nested field with its own identifier occupies a separate slot from its root.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct Row {
     pub id: [u8; 32],
     pub partition: u32,
@@ -741,6 +741,13 @@ impl Writer<'_> {
 
     /// Inserts or replaces a row and clears its prior exact deadline bindings.
     pub fn upsert(&self, relation: RelationKey, row: &Row) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Row(
+                relation.lineage.0,
+                relation.relation.0,
+                Box::new(row.clone()),
+            )
+        });
         self.write_row(relation, row, None)
     }
 

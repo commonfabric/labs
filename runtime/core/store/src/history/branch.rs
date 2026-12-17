@@ -59,6 +59,15 @@ enum Entry {
     },
 }
 
+pub(crate) fn branch_ingress(bytes: &[u8]) -> binding::Result<u64> {
+    match rmp_serde::from_slice(bytes)
+        .map_err(|_| binding::Error::Format("Invalid branch entry"))?
+    {
+        Entry::Event { event, .. } => Ok(event.ingress),
+        _ => Ok(0),
+    }
+}
+
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
 pub struct Branch {
     identity: DatabaseIdentity,
@@ -82,7 +91,10 @@ impl Branch {
     pub fn fork(store: &mut Store, actor: PrincipalId, id: u64, base_batch: u64) -> Result<Self> {
         authorize(store, actor, Role::Writer)?;
         let mut branch = Self::base(store, id, base_batch)?;
-        store.write(|writer| writer.fork_branch(id, base_batch))?;
+        store.write(|writer| {
+            writer.fork_branch(id, base_batch)?;
+            binding::steps::Step::Fork(id, base_batch).record(writer.db())
+        })?;
         branch.next = 1;
         Ok(branch)
     }
@@ -167,17 +179,36 @@ impl Branch {
         make: impl FnOnce(&binding::Writer<'_>) -> binding::Result<Entry>,
     ) -> Result<()> {
         self.current(store)?;
-        let entry = store.write(|writer| {
+        let entry = store.write_batch(|writer| {
             let entry = make(writer)?;
             let bytes = rmp_serde::to_vec(&entry)
                 .map_err(|_| binding::Error::Format("Cannot encode branch record"))?;
-            writer.write_op(|db| {
-                db.execute(
-                    "INSERT INTO meta VALUES (?,?)",
-                    params![key(self.id, self.next), bytes],
-                )?;
-                Ok(())
-            })?;
+            let mut blobs = Vec::new();
+            if let Entry::Event { event, changes, .. } = &entry {
+                binding::steps::advance_ingress(writer.db(), event.ingress)?;
+                for change in changes {
+                    if let log::PriorRowState::Existed(prior) = &change.prior {
+                        for field in prior.changed_fields.values() {
+                            if let log::PriorFieldValue::BlobHash { hash, .. } = field {
+                                blobs.push(
+                                    binding::fetch_blob(writer.db(), hash)?
+                                        .ok_or(binding::Error::Format("Missing branch blob"))?
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            writer.append_branch(self.id, self.next, &bytes)?;
+            binding::steps::Step::ReservedBranch(
+                self.id,
+                self.next,
+                bytes,
+                blobs,
+                log::meta(writer.db(), "ingress_bound")?,
+            )
+            .record(writer.db())?;
             Ok(entry)
         })?;
         self.apply(store, entry)
@@ -462,9 +493,25 @@ pub fn merge_branch(
 }
 
 impl binding::Writer<'_> {
+    pub(crate) fn append_branch(
+        &self,
+        id: u64,
+        sequence: u64,
+        entry: &[u8],
+    ) -> binding::Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO meta VALUES (?,?)",
+                params![key(id, sequence), entry],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Writes a branch base inside the creating event's transaction. The
     /// host pins the base and opens the branch after commit.
     pub fn fork_branch(&self, id: u64, base_batch: u64) -> binding::Result<()> {
+        self.record_space_change(|| crate::space::replay::Mutation::Fork(id, base_batch));
         self.write_op(|db| {
             if !(log::meta(db, "history_floor")?..=log::head_batch(db)?).contains(&base_batch) {
                 return Err(binding::Error::Format(
@@ -500,6 +547,9 @@ impl binding::Writer<'_> {
         step: u64,
         outcome: &EventOutcome,
     ) -> binding::Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Merge(id, step, outcome.clone())
+        });
         self.write_op(|db| {
             if db.execute(
                 "INSERT INTO merge_replay SELECT ?,?,? FROM meta WHERE k=?",
@@ -515,6 +565,7 @@ impl binding::Writer<'_> {
     /// Closes the branch in a discard or final merge transaction. Retires
     /// the branch's private blob references while keeping replay receipts.
     pub fn discard_branch(&self, id: u64) -> binding::Result<()> {
+        self.record_space_change(|| crate::space::replay::Mutation::Discard(id));
         self.write_op(|db| {
             // A stale handle or replay receipt must never refer to a new fork.
             db.execute(

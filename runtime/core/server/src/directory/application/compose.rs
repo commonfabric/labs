@@ -157,6 +157,12 @@ impl ProviderRow {
 }
 
 impl Foreign {
+    pub(in crate::directory) fn upstream(&self) -> impl Iterator<Item = Space> + '_ {
+        self.exports
+            .iter()
+            .flat_map(|e| e.sources.keys().chain(e.homes.keys()).copied())
+    }
+
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
         head.is_some_and(|head| self.head.ptr_eq(&Arc::downgrade(head)))
             && self.expiry.0.is_none_or(|end| end >= (now() / 1000) as i64)
@@ -295,7 +301,11 @@ impl Live {
         Some(head)
     }
 
-    fn record_head(&self, space: Space, head: &Arc<PublishedSpaceHead>) -> Option<()> {
+    pub(in crate::directory) fn record_head(
+        &self,
+        space: Space,
+        head: &Arc<PublishedSpaceHead>,
+    ) -> Option<()> {
         let positions = head.root.positions();
         self.application.record_observation(
             space,
@@ -1003,6 +1013,7 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub refused_writer: Option<commonfabric_core_store::space::Provenance>,
     /// Only the durable request binding may name this private response row.
     pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(
@@ -1012,6 +1023,7 @@ pub(super) struct Effects {
     pub issue_failure: Option<commonfabric_core_store::schema::outcome::ReasonClass>,
     pub external: BTreeMap<Id, commonfabric_core_store::instances::ExternalInstance>,
     pub basis: Vec<commonfabric_core_store::log::RemoteBasisEntry>,
+    pub membership: Vec<super::super::federation::Fence>,
     pub removed_owners: Vec<Id>,
     pub file_labels: Vec<commonfabric_core_kernel::FactoredLabel>,
     pub session_columns: SessionColumns,
@@ -1657,6 +1669,7 @@ async fn triangle_refresh_uses_the_reserved_leaf_through_the_first_provider() ->
 
 #[cfg(test)]
 enum Check {
+    Wave,
     Windows,
     Clock,
     Freshness,
@@ -1664,6 +1677,11 @@ enum Check {
     Transitive,
     Diamond,
     Triangle,
+}
+
+#[tokio::test]
+async fn live_diamond_releases_both_updated_titles_in_one_frame() -> HostResult<()> {
+    foreign_windows(SHELF, Check::Wave).await
 }
 
 #[cfg(test)]
@@ -1717,7 +1735,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     let directory = Directory::open(
         root.path(),
         CreationPolicy {
-            default: Some(4),
+            default: Some(5),
             ..Default::default()
         },
     )?;
@@ -1758,7 +1776,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
         let mut turn = shared.turn(space(&note)?).await;
         configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id)?;
     }
-    let diamond = matches!(check, Check::Diamond);
+    let diamond = matches!(check, Check::Diamond | Check::Wave);
     let triangle = matches!(check, Check::Triangle);
     let mut replacement = install(
         &mut client,
@@ -1798,7 +1816,10 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
     if diamond {
         providers.push(install(&mut client, 17, provider).await?);
     }
-    if matches!(check, Check::Transitive | Check::Diamond | Check::Triangle) {
+    if matches!(
+        check,
+        Check::Transitive | Check::Diamond | Check::Wave | Check::Triangle
+    ) {
         for (i, shelf) in providers.iter().enumerate() {
             let append = parse_lenient(&format!("{shelf}/append"), None)?;
             let args = json!({"piece":replacement.to_string()});
@@ -1941,6 +1962,144 @@ export const Book = pattern((s:PatternState<State>)=>({
             .collect()
     }
 
+    if matches!(check, Check::Wave) {
+        let passive = install(&mut client, 61, SHELF).await?;
+        let parked = space(&passive)?;
+        let append = parse_lenient(&format!("{passive}/append"), None)?;
+        let reply = client
+            .call(
+                &append,
+                json!({"piece":replacement.to_string()}),
+                [64; 32],
+                &mut |_| Ok(false),
+            )
+            .await?;
+        assert_eq!(reply["status"], "committed");
+        let Some(Entity::Row(target)) = passive.entity() else {
+            panic!()
+        };
+        let slot = client
+            .describe_labeled(&passive)
+            .await?
+            .exports
+            .into_iter()
+            .find(|e| e.name == "title")
+            .unwrap()
+            .id;
+        let request = SubscribeMessage {
+            sub_id: 5,
+            request_id: 50,
+            space: parked.to_vec(),
+            instance: target.to_vec(),
+            view: slot,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let mut branches = Vec::new();
+        for shelf in &providers {
+            let Some(Entity::Row(instance)) = shelf.entity() else {
+                panic!()
+            };
+            let mut branch = socket::open_kind(format!("{endpoint}/ws"), 1, ClientKind::Row)
+                .await
+                .0;
+            let mut mount = request.clone();
+            mount.space = space(shelf)?.to_vec();
+            mount.instance = instance.to_vec();
+            mount.view = client
+                .describe_labeled(shelf)
+                .await?
+                .exports
+                .into_iter()
+                .find(|e| e.name == "title")
+                .unwrap()
+                .id;
+            assert_eq!(
+                titles(exchange(&mut branch, ClientMessage::Subscribe(mount).encode()?).await),
+                ["Before"]
+            );
+            branches.push(branch);
+        }
+        assert_eq!(
+            titles(exchange(&mut socket, ClientMessage::Subscribe(request).encode()?).await),
+            ["Before"]
+        );
+        socket
+            .send(Message::Binary(
+                ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage { sub_id: 5 })
+                    .encode()?
+                    .into(),
+            ))
+            .await?;
+        let first = exchange(&mut socket, subscribe("headings", false, 1)).await;
+        assert_eq!(titles(first), ["Before", "Before"]);
+        let leaf = space(&replacement)?;
+        let join = space(&book)?;
+        assert!(
+            shared.watchers.lock().unwrap()[&leaf]
+                .keys()
+                .any(|(id, _)| *id == join)
+        );
+        for shelf in &providers {
+            let id = space(shelf)?;
+            let watches = shared.watchers.lock().unwrap();
+            assert!(watches[&leaf].keys().any(|(space, _)| *space == id));
+            assert!(watches[&id].keys().any(|(space, _)| *space == join));
+        }
+        let mut inactive = shared.turn(parked).await;
+        assert!(inactive.slot.park_idle(
+            std::time::Duration::ZERO,
+            &shared.catalog,
+            &shared.homes,
+            parked
+        )?);
+        drop(inactive);
+        assert!(!shared.catalog.parked_wakes(leaf)?.contains(&parked));
+        let rename = parse_lenient(&format!("{replacement}/rename"), None)?;
+        let reply = client
+            .call(&rename, json!({}), [57; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+        let ServerMessage::Frame(update) = socket::receive(&mut socket).await else {
+            panic!("Expected joined update")
+        };
+        assert_eq!(update.deltas.len(), 1);
+        let edits =
+            commonfabric_core_protocol::payload::decode_projection(&update.deltas[0].delta, true)
+                .unwrap();
+        let shown = edits
+            .values()
+            .flatten()
+            .filter_map(|e| match e {
+                commonfabric_core_protocol::payload::Edit::Update { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .flat_map(|f| f.values().flatten())
+            .filter(|v| {
+                v.value
+                    == Some(commonfabric_core_store::schema::Value::text(
+                        &"After".into(),
+                    ))
+            })
+            .count();
+        assert_eq!(shown, 2);
+        for branch in &mut branches {
+            let ServerMessage::Frame(frame) = socket::receive(branch).await else {
+                panic!("Missing intermediate update")
+            };
+            assert_eq!(frame.deltas.len(), 1);
+        }
+        assert!(shared.turn(parked).await.slot.live.is_none());
+        stop.cancel();
+        server.await??;
+        return Ok(());
+    }
     if triangle {
         let shelf = space(&note)?;
         let leaf = space(&replacement)?;
@@ -1959,7 +2118,7 @@ export const Book = pattern((s:PatternState<State>)=>({
         consumer.slot.update(|mut live| {
             live.application.foreign.get_mut().clear();
             *live.application.sources.get_mut() = turns;
-            let mut live = live.refresh_home(shelf, &shared.policy)?;
+            let mut live = live.refresh_home([shelf].into(), &shared.policy)?;
             assert!(live.application.busy_sources.get_mut().is_empty());
             assert_eq!(live.application.observed.get_mut().len(), 2);
             assert!(live.application.sources.get_mut().contains_key(&leaf));

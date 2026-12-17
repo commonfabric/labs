@@ -43,6 +43,7 @@ pub struct RelationKey {
 }
 
 /// An ordered access path. Expiry has a separate engine-only entry point.
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum Index {
     Declared(u32),

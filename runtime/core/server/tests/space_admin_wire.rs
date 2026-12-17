@@ -1881,7 +1881,7 @@ import {handler, pattern, type PatternState, type Default, UI} from '@commonfabr
 type State = {query:Default<string,"orchid">; url:Default<string,"">};
 const search = handler<{},State>((_,s) => {s.url="https://search.test/?q="+s.query;});
 export const Page = pattern((s: PatternState<State>) => ({
-    search:search(s),
+    search:search(s), length:s.url.length,
     [UI]:<div><a href="tel:+15550123">Call</a><a href={s.url}>Search ({s.url.length})</a></div>
 }));
 "#;
@@ -1926,6 +1926,20 @@ export const Page = pattern((s: PatternState<State>) => ({
         assert!(contains(b"tel:+15550123"));
         let url = "https://search.test/?q=orchid";
         assert_value(&first.rows, Value::Number((url.len() as f64).to_bits()));
+        let plain = ClientMessage::decode(&subscription(
+            app.0,
+            app.1,
+            lock.views.active["entry#Page.length"],
+        ))
+        .unwrap();
+        let mut other = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+        let plain = exchange(&mut other, plain.encode_scoped(scope).unwrap()).await;
+        assert!(matches!(
+            ServerMessage::decode(&plain),
+            Ok(ServerMessage::First(_))
+        ));
+        let contains =
+            |needle: &[u8]| contains(needle) || plain.windows(needle.len()).any(|w| w == needle);
         assert!(!contains(url.as_bytes()));
         assert!(!contains(
             &url.encode_utf16()

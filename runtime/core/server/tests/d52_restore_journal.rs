@@ -181,6 +181,43 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
     assert!(later > gap);
     let server = Server::start(temp.path(), 99).await;
     let mut owner = server.connect(1).await;
+    let first = SubscribeMessage {
+        space: target.0.to_vec(),
+        instance: target.1.to_vec(),
+        sub_id: 18,
+        request_id: 42,
+        view: 1,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    }
+    .encode_read(&ReadOptions {
+        once: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let (_, standard) =
+        ServerMessage::decode_restore(&exchange(&mut owner, first.clone()).await).unwrap();
+    assert_eq!(standard.journal_gap_gen, None);
+    let (mut owner, _) = open_features(
+        server.addr,
+        1,
+        vec![],
+        None,
+        vec![],
+        vec!["base".into(), "restore-gap".into()],
+    )
+    .await;
+    let (_, restore) = ServerMessage::decode_restore(&exchange(&mut owner, first).await).unwrap();
+    assert_eq!(
+        (restore.generation, restore.journal_gap_gen),
+        (later, Some(gap))
+    );
     let missing = OutcomeQuery {
         client_event_id: [4; 32],
         ..query

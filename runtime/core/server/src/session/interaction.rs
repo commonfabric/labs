@@ -12,6 +12,84 @@ use std::collections::BTreeMap;
 
 use super::Lease;
 
+/// A socket dispatches one invocation at a time. Preserve the authenticated
+/// envelope separately from the optional evidence for a reviewed action.
+pub(crate) enum Evidence {
+    Event(Box<EventMessage>, InvocationProof),
+    Save(Vec<u8>, Vec<u8>),
+}
+
+pub(crate) struct InvocationProof {
+    pub envelope: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub seal: bool,
+    pub render_deadline: Option<u64>,
+}
+
+impl super::chain::Verified {
+    pub(crate) fn invocation_signer(
+        &self,
+        event: &EventMessage,
+    ) -> Option<commonfabric_core_identity::PublicKey> {
+        self.signed(event, |_| *self.public_key)
+    }
+
+    pub(crate) fn sealing(&self, id: &[u8]) -> bool {
+        let guard = self.invocation.lock().expect("socket invocation");
+        matches!(guard.as_ref(),Some(Evidence::Event(event,proof)) if event.client_event_id==id && proof.seal)
+    }
+
+    pub(crate) fn render_deadline(&self, event: &EventMessage) -> Option<u64> {
+        self.signed(event, |proof| proof.render_deadline).flatten()
+    }
+
+    pub(crate) fn signed_bytes(&self, event: &EventMessage) -> Option<Vec<u8>> {
+        self.signed(event, |proof| proof.envelope.clone())
+    }
+
+    pub(crate) fn invocation_proof(
+        &self,
+        event: &EventMessage,
+    ) -> Option<commonfabric_core_store::signers::SignedBy> {
+        self.signed(event, |proof| self.proof(proof.signature.clone()))
+    }
+
+    fn proof(&self, signature: Vec<u8>) -> commonfabric_core_store::signers::SignedBy {
+        commonfabric_core_store::signers::SignedBy {
+            key: *self.public_key,
+            signature,
+        }
+    }
+
+    pub(crate) fn save_signer(
+        &self,
+        id: &[u8],
+    ) -> Option<commonfabric_core_store::signers::SignedBy> {
+        let guard = self.invocation.lock().expect("socket invocation");
+        let Evidence::Save(key, signature) = guard.as_ref()? else {
+            return None;
+        };
+        (key == id).then(|| self.proof(signature.clone()))
+    }
+
+    fn signed<T>(
+        &self,
+        event: &EventMessage,
+        select: impl FnOnce(&InvocationProof) -> T,
+    ) -> Option<T> {
+        let guard = self.invocation.lock().expect("socket invocation");
+        let Evidence::Event(original, bytes) = guard.as_ref()? else {
+            return None;
+        };
+        (original.space == event.space
+            && original.instance == event.instance
+            && original.client_event_id == event.client_event_id
+            && original.owning_row == event.owning_row
+            && original.created_at_ms == event.created_at_ms)
+            .then(|| select(bytes))
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Sequences {
     pending: BTreeMap<ReplyKey, Ticket>,
@@ -39,6 +117,7 @@ pub(crate) enum Invocation {
     Save(SourceMessage),
 }
 pub(crate) struct VerifiedEvent {
+    pub signature: Vec<u8>,
     pub review: Option<Box<commonfabric_core_kernel::trusted::interaction::Review>>,
     pub request_id: u32,
     pub message: Invocation,
@@ -123,6 +202,7 @@ impl Sequences {
             options.branch = i.branch;
             options.client_event_id = Some(i.client_event_id.clone());
             return Some(VerifiedEvent {
+                signature: signed.signature,
                 request_id: signed.request_id,
                 review: None,
                 message: Invocation::Save(msg),
@@ -143,6 +223,7 @@ impl Sequences {
             return None;
         }
         Some(VerifiedEvent {
+            signature: signed.signature,
             request_id: signed.request_id,
             review: match &event.authority {
                 Authority::Reviewed(r) => Some(r.clone()),
@@ -293,14 +374,14 @@ pub(crate) struct Render {
 }
 
 impl Renders {
-    pub(crate) fn request(&mut self, request: &ClientMessage) {
+    pub(crate) fn request(&mut self, request: &ClientMessage, main: bool) {
         let id = match request {
             ClientMessage::Subscribe(m) => {
-                if self.subscriptions.len() >= 65536 {
-                    return;
+                self.subscriptions.remove(&m.sub_id);
+                if main && self.subscriptions.len() < 65536 {
+                    self.subscriptions
+                        .insert(m.sub_id, (m.space.clone(), m.instance.clone(), m.view));
                 }
-                self.subscriptions
-                    .insert(m.sub_id, (m.space.clone(), m.instance.clone(), m.view));
                 m.sub_id
             }
             ClientMessage::Unsubscribe(m) => {
@@ -359,7 +440,9 @@ impl Renders {
         if let Some(user) = render.positions.user {
             pos.extend(user.to_le_bytes());
         }
-        (*space == event.space
+        (validity != 0
+            && r.render_seq != 0
+            && *space == event.space
             && *instance == event.instance
             && *instance == r.instance_handle
             && r.row_handle == event.owning_row.as_ref().unwrap_or(instance).as_slice()

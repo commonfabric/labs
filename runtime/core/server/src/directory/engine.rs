@@ -14,7 +14,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, Scope, SinkClass, TemplateNode};
+use commonfabric_core_ir::plan::{ExecutablePlan, Scope, TemplateNode};
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
@@ -209,13 +209,16 @@ impl Drop for EngineWorlds {
 
 pub(super) struct Engine {
     id: SpaceId,
+    journal_gap_gen: u64,
     root: commonfabric_core_store::instances::Instance,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
+    link_reads: Arc<std::sync::Mutex<LinkReads>>,
     core: std::cell::RefCell<ExecSpaceCore>,
     worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
     paused: Option<Paused>,
+    publication: Option<super::routing::EnginePublication>,
 }
 
 impl Engine {
@@ -244,6 +247,16 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    pub(super) fn delivered_file(
+        &self,
+        peer: &Peer,
+        at: &super::files::Location,
+    ) -> Option<super::files::Delivery> {
+        self.core
+            .borrow()
+            .delivered_file(self.clients.get(&peer.id)?.session.acting.id, at)
+    }
+
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
         use crate::queue::SpaceCore;
         self.clients.get(&peer.id).is_some_and(|client| {
@@ -313,35 +326,221 @@ fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
     })
 }
 
-// The directory resolves link targets and checks URL provenance before
-// the browser can receive a destination, including in linked templates.
-fn needs_link_projection(live: &Live, installed: &super::views::InstancePlan) -> bool {
-    fn needs(plan: &ExecutablePlan) -> bool {
-        !plan.interface.opened_handlers.is_empty()
-            || plan
-                .templates
-                .values()
-                .flat_map(|template| template.holes.values())
-                .any(|hole| {
-                    matches!(
-                        hole.sink,
-                        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
-                    )
-                })
+#[derive(Default)]
+struct LinkReads {
+    reserved: BTreeMap<SpaceId, super::create::Turn>,
+    observed: BTreeMap<SpaceId, Arc<crate::exec_core::PublishedSpaceHead>>,
+    busy: std::collections::BTreeSet<SpaceId>,
+}
+
+impl LinkReads {
+    fn target(&mut self, directory: &Shared, space: SpaceId) -> Option<super::create::Turn> {
+        let Some(mut turn) = self
+            .reserved
+            .remove(&space)
+            .or_else(|| directory.available(space))
+        else {
+            self.busy.insert(space);
+            return None;
+        };
+        turn.slot.wake(directory, space).ok()?;
+        if let Some(head) = directory.heads.get(space)
+            && let Some(prior) = self.observed.insert(space, head.clone())
+            && !Arc::ptr_eq(&head, &prior)
+        {
+            self.busy.insert(space);
+        }
+        Some(turn)
     }
-    if needs(&installed.plan) {
-        return true;
+}
+
+#[tokio::test]
+async fn a_busy_external_destination_is_observed_on_retry() -> HostResult<()> {
+    use commonfabric_core_identity::SigningKey;
+    let root = tempfile::tempdir()?;
+    let directory = super::Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        },
+    )?;
+    let key = SigningKey::from_seed(&[9; 32]);
+    let space = key.did().digest();
+    let mut genesis = commonfabric_core_abi::space::Genesis {
+        space_id: space,
+        first_owner: space,
+        created_at_ms: 0,
+        root: None,
+        signature: vec![],
+    };
+    genesis.signature = key.try_sign(&genesis.signing_bytes())?.to_vec();
+    directory.create(PrincipalId(space), &genesis)?;
+    let host = &directory.shared;
+    let mut first = LinkReads::default();
+    let held = host.turn(space).await;
+    assert!(first.target(host, space).is_none());
+    assert!(first.busy.contains(&space));
+    drop(held);
+    let mut retry = LinkReads::default();
+    assert!(retry.target(host, space).is_some());
+    assert!(Arc::ptr_eq(
+        &retry.observed[&space],
+        &host.heads.get(space).unwrap()
+    ));
+    Ok(())
+}
+
+impl Live {
+    pub(super) fn finish_links(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let reads = std::mem::take(&mut *engine.link_reads.lock().unwrap());
+        for (space, head) in reads.observed {
+            self.record_head(space, &head);
+        }
+        self.application
+            .remote_dependencies
+            .get_mut()
+            .extend(&reads.busy);
+        self.application.busy_sources.get_mut().extend(reads.busy);
     }
+}
+
+/// Resolves a link under the receiving session and the writer's current cut.
+struct Destinations {
+    reads: Arc<std::sync::Mutex<LinkReads>>,
+    space: SpaceId,
+    directory: Weak<Shared>,
+    peer: Weak<Peer>,
+}
+
+impl crate::exec_core::DirectoryLinks for Destinations {
+    fn busy(&self) -> bool {
+        !self.reads.lock().unwrap().busy.is_empty()
+    }
+    fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
+        use commonfabric_core_address::{Address, Entity};
+        use commonfabric_core_ir::identity::Id;
+        let peer = self.peer.upgrade()?;
+        if !peer.active() || !peer.verified.covers(&self.space) {
+            return None;
+        }
+        peer.verified.live(crate::lifecycle::now()).ok()?;
+        if let Some(target) = store
+            .read(|s| s.external_instance(Id::from_bytes(handle)))
+            .ok()?
+        {
+            if target.space == self.space || !peer.verified.covers(&target.space) {
+                return None;
+            }
+            let directory = self.directory.upgrade()?;
+            let turn = self
+                .reads
+                .lock()
+                .unwrap()
+                .target(&directory, target.space)?;
+            let live = turn.slot.live.as_ref()?;
+            let role = peer.access(live).filter(|r| r.can_read())?;
+            let address = Address::new(
+                peer.authority.clone(),
+                Some(crate::auth::did(&target.space)),
+                Some(Entity::Row(*target.instance.as_bytes())),
+                vec![],
+            )
+            .ok()?;
+            return match live.resolve(role, &address, &peer, None)? {
+                commonfabric_core_abi::resolve::Resolved::Found { canonical, .. } => {
+                    Some(canonical)
+                }
+                _ => None,
+            };
+        }
+        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+        let resolver = crate::resolve::Resolver {
+            verified: Some(&peer.verified),
+            authority: &peer.authority,
+            space: self.space,
+            actor: peer.session.principal,
+            roles: &roles,
+        };
+        if !resolver.access(store)?.can_read() {
+            return None;
+        }
+        let address = Address::new(
+            peer.authority.clone(),
+            Some(crate::auth::did(&self.space)),
+            Some(Entity::Row(handle)),
+            vec![],
+        )
+        .ok()?;
+        match resolver.resolve(store, &address.to_string()) {
+            commonfabric_core_abi::resolve::Resolved::Found { canonical, .. } => Some(canonical),
+            _ => None,
+        }
+    }
+
+    fn outside(&self, url: &str) -> bool {
+        super::application::outside_url(url)
+    }
+}
+
+// Nested templates have their own hole and field namespaces. Only the
+// directory's composed mount currently resolves their destinations.
+fn linked_child(live: &Live, installed: &super::views::InstancePlan) -> bool {
+    use commonfabric_core_ir::plan::SinkClass;
     if installed.plan.sub_plans.is_empty() {
         return false;
     }
     let Ok(assets) = live.application.assets(live.core.store(), installed.hash) else {
         return true;
     };
-    assets
-        .entries
+    assets.entries.iter().any(|(hash, entry)| {
+        let child = entry.installed.verified();
+        *hash != installed.hash
+            && (!child.interface.opened_handlers.is_empty()
+                || child
+                    .templates
+                    .values()
+                    .flat_map(|t| t.holes.values())
+                    .any(|h| {
+                        matches!(
+                            h.sink,
+                            SinkClass::InsideLink
+                                | SinkClass::OutsideLink
+                                | SinkClass::BlobSource
+                                | SinkClass::Title
+                        )
+                    }))
+    })
+}
+
+// Upload receipts are consumed by the directory at argument admission.
+fn accepts_files(plan: &ExecutablePlan) -> bool {
+    use commonfabric_core_ir::plan::TypeDef;
+    let mut todo: Vec<_> = plan
+        .handlers
         .values()
-        .any(|entry| needs(&entry.installed.verified()))
+        .map(|h| h.argument_row_type)
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match &plan.types[id.0 as usize] {
+            TypeDef::Blob => return true,
+            TypeDef::Row { fields } => todo.extend(fields.values().map(|f| f.ty)),
+            TypeDef::Record { fields } => todo.extend(fields.values().map(|f| f.ty)),
+            TypeDef::Optional { value }
+            | TypeDef::Available { value }
+            | TypeDef::Array { element: value }
+            | TypeDef::Set { element: value } => todo.push(*value),
+            TypeDef::Map { key, value } => todo.extend([*key, *value]),
+            TypeDef::Union { cases } => todo.extend(cases.values().copied()),
+            _ => {}
+        }
+    }
+    false
 }
 
 pub(super) fn handles(
@@ -373,9 +572,16 @@ pub(super) fn handles(
         // A reviewed write needs the directory mount from the subscription,
         // including when the instance is the configured root.
         && (!plan.plan.interface.reviewed_writers.is_empty()
+        || !plan.plan.interface.opened_handlers.is_empty()
+        || accepts_files(&plan.plan)
+        || linked_child(live,&plan)
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
-        || needs_link_projection(live,&plan)
-        || plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
+        // An indexed page of plain scalar rows carries confirmed storage
+        // keys for prediction and the directory's scan-limit disclosure.
+        || (plan.plan.relations.len() == 1
+            && plan.plan.relations.values().all(|r| !r.indexes.is_empty())
+            && plan.plan.templates.values().flat_map(|t|t.holes.values()).all(|h| !matches!(h.sink, commonfabric_core_ir::plan::SinkClass::InsideLink | commonfabric_core_ir::plan::SinkClass::BlobSource))
+            && !super::application::projected_windows(&plan.plan).is_empty())
         // A room must be evaluated against the browser's live session image.
         // For that combination the engine carries the reader's members there.
         || (plan.plan.reads_membership()
@@ -547,7 +753,7 @@ impl Live {
                 .directory
                 .upgrade()
                 .ok_or("Directory stopped")?;
-            let (engine, writer) = Engine::open(
+            let (mut engine, writer) = Engine::open(
                 store,
                 &directory,
                 root,
@@ -556,6 +762,7 @@ impl Live {
                 self.generation,
                 self.application.space.get_mut().take(),
             )?;
+            engine.journal_gap_gen = self.journal_gap_gen;
             store = writer;
             self.engine = Some(engine);
         }
@@ -583,6 +790,11 @@ impl Live {
                     .get_mut()
                     .authorities()
                     .remove(&c.session.acting.id);
+                engine
+                    .core
+                    .get_mut()
+                    .directory_links()
+                    .remove(&c.session.acting.id);
                 queue.disconnect(&c.session);
             }
             live
@@ -608,6 +820,15 @@ impl Live {
                 .get_mut()
                 .authorities()
                 .insert(session.acting.id, peer.verified.clone());
+            engine.core.get_mut().directory_links().insert(
+                session.acting.id,
+                Box::new(Destinations {
+                    reads: engine.link_reads.clone(),
+                    peer: Arc::downgrade(peer),
+                    space: id,
+                    directory: self.application.directory.clone(),
+                }),
+            );
             slot.insert(Client {
                 peer: Arc::downgrade(peer),
                 session,
@@ -631,6 +852,14 @@ impl Live {
             engine.clients[&peer.id].session.expect_reply();
         }
         queue.request(engine.clients[&peer.id].session.clone(), message, size)?;
+        if writing {
+            let directory = self
+                .application
+                .directory
+                .upgrade()
+                .ok_or("Directory stopped")?;
+            engine.publication = directory.stage_engine_rules(&store, id, peer)?;
+        }
         self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         if writing {
             self.publish_response(*root.id.as_bytes())?;
@@ -640,22 +869,44 @@ impl Live {
 
     pub(super) fn refresh_home(
         mut self,
-        home: SpaceId,
+        homes: std::collections::BTreeSet<SpaceId>,
         policy: &CreationPolicy,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
             for c in engine.clients.values() {
-                if c.peer
-                    .upgrade()
-                    .is_some_and(|p| p.active() && p.uses_home(home))
-                {
+                if c.peer.upgrade().is_some_and(|p| {
+                    p.active()
+                        && (homes.iter().any(|&home| p.uses_home(home))
+                            || engine
+                                .core
+                                .borrow()
+                                .session_targets(c.session.acting.id)
+                                .any(|t| {
+                                    self.application
+                                        .leases
+                                        .get(t)
+                                        .is_some_and(|s| homes.contains(s))
+                                }))
+                }) {
                     engine.queue.source_changed(c.session.acting.id);
                 }
             }
             let store = self.core.into_store()?;
+            engine.link_reads.lock().unwrap().reserved =
+                std::mem::take(self.application.sources.get_mut());
             self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+            *self.application.sources.get_mut() = std::mem::take(
+                &mut self
+                    .engine
+                    .as_ref()
+                    .unwrap()
+                    .link_reads
+                    .lock()
+                    .unwrap()
+                    .reserved,
+            );
         }
-        self.publish_home(home)?;
+        self.publish_home(homes)?;
         Ok(self)
     }
 
@@ -746,6 +997,7 @@ impl Engine {
         }
         Ok((
             Engine {
+                journal_gap_gen: 0,
                 id,
                 root,
                 queue,
@@ -753,7 +1005,9 @@ impl Engine {
                 worlds: directory.worlds.attach(id)?,
                 members,
                 paused: Some(paused),
+                publication: None,
                 clients: BTreeMap::new(),
+                link_reads: Default::default(),
             },
             writer,
         ))
@@ -911,6 +1165,11 @@ impl Engine {
                 }
                 *interrupted = None;
             }
+            // Every client observes the commit only after its rule causes
+            // are durable and the dependent turns have been reserved.
+            if let Some(publication) = self.publication.take() {
+                publication.publish(running.store(), self.id)?;
+            }
             let mut resync = false;
             for client in self.clients.values_mut() {
                 let Some(peer) = client.peer.upgrade() else {
@@ -948,13 +1207,26 @@ impl Engine {
                         {
                             peer.send(bytes);
                         } else {
-                            let delta = match message {
+                            let delta = match &message {
                                 Ok(ServerMessage::Frame(frame)) => !frame.deltas.is_empty(),
                                 Err(_) => crate::protocol::FrameMessage::decode_batch(&bytes)
                                     .is_ok_and(|(frame, _)| !frame.deltas.is_empty()),
                                 _ => false,
                             };
-                            peer.enqueue(with_generation(bytes, generation)?, delta);
+                            let bytes = if matches!(message, Ok(ServerMessage::First(_))) {
+                                crate::protocol::with_restore(
+                                    bytes,
+                                    generation,
+                                    if peer.verified.restore_gap {
+                                        self.journal_gap_gen
+                                    } else {
+                                        0
+                                    },
+                                )?
+                            } else {
+                                with_generation(bytes, generation)?
+                            };
+                            peer.enqueue(bytes, delta);
                         }
                     }
                 }
@@ -985,8 +1257,9 @@ impl EnginePanic {
         };
         let directory = directory.upgrade().ok_or("Directory stopped")?;
         loop {
-            slot.wake(&directory, id)?;
-            let live = slot.live.as_ref().ok_or("Missing space")?;
+            // Keep the original writer and targets staged across all retries.
+            // Waking transfers the intent and must wait for the final cut.
+            let live = slot.reopen(&directory, id)?.ok_or("Missing space")?;
             // A panic during publication can follow a successful commit.
             // The space turn excludes other writers between these two heads.
             let head = live.core.store().read(|s| s.image_positions())?.batch;
@@ -996,12 +1269,15 @@ impl EnginePanic {
                 _ => return Err("Unexpected batch during panic recovery".into()),
             };
             let start = match interrupted.retry {
-                None if committed => return Ok(()),
+                None if committed => {
+                    drop(live);
+                    return slot.wake(&directory, id);
+                }
                 None => 0,
                 Some(index) => index + 1,
             };
             let generation = live.generation;
-            let mut store = slot.live.take().unwrap().core.into_store()?;
+            let mut store = live.core.into_store()?;
             if !committed && let Some(index) = interrupted.retry {
                 crate::exec_core::record_fault(
                     &mut store,
@@ -1132,6 +1408,11 @@ impl Live {
                 .core
                 .get_mut()
                 .authorities()
+                .remove(&client.session.acting.id);
+            engine
+                .core
+                .get_mut()
+                .directory_links()
                 .remove(&client.session.acting.id);
             engine.queue.disconnect(&client.session);
             self.core = Self::pump(
@@ -1375,6 +1656,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
     let mut engine = Engine {
+        journal_gap_gen: 0,
         id: [1; 32],
         root: Instance {
             id,
@@ -1384,10 +1666,12 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         },
         queue: queue.clone(),
         clients: Default::default(),
+        link_reads: Default::default(),
         core: core.into(),
         worlds: pool.attach([1; 32])?,
         members: None,
         paused: Some(paused),
+        publication: None,
     };
     let (session, _output) = queue.connect(principal, principal).unwrap();
     for sub_id in [1, 2] {
@@ -1472,7 +1756,19 @@ mod recovery {
         exercise(Case::TwoBatches)
     }
 
+    #[test]
+    fn link_and_blob_mount_stays_on_the_engine_for_peer_edits() -> HostResult<()> {
+        exercise(Case::Links)
+    }
+
+    #[test]
+    fn links_and_title_use_the_engine_for_peer_edits() -> HostResult<()> {
+        exercise(Case::LinkList)
+    }
+
     enum Case {
+        LinkList,
+        Links,
         TwoBatches,
         Harness,
         Automatic,
@@ -1482,11 +1778,37 @@ mod recovery {
         Publication,
     }
 
-    fn note() -> ExecutablePlan {
+    fn note(case: &Case) -> ExecutablePlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        let source = r#"
+        let source = if matches!(case, Case::LinkList) {
+            r#"
+            import {pattern, handler, UI, TITLE, type Default, type PatternState} from "@commonfabric/pattern-language";
+            type State = { entries: Default<{name: string}[], []> };
+            const add = handler<void, State>((_,s)=>{s.entries.push({name:"Added"});});
+            export const LinkList=pattern((s: PatternState<State>)=>({
+                [TITLE]:"LinkList", [UI]:<div><a href="https://example.com">Outside</a>
+                  <button onClick={add(s)}>Add</button>
+                  {s.entries.map(item=><a href={item}>{item.name}</a>)}
+                </div>
+            }));
+            "#
+        } else if matches!(case, Case::Links) {
+            r#"
+            import {pattern, handler, UI, TITLE, type BlobRef, type Default, type PatternState} from "@commonfabric/pattern-language";
+            type State = { entries: Default<{name: string}[], []>, files: Default<{file:BlobRef}[],[]> };
+            const add = handler<void, State>((_,s)=>{s.entries.push({name:"Added"});});
+            export const Feed=pattern((s: PatternState<State>)=>({
+                [TITLE]:"Feed", [UI]:<div><a href="https://example.com">Outside</a>
+                  <button onClick={add(s)}>Add</button>
+                  {s.entries.map(item=><a href={item}>{item.name}</a>)}
+                  {s.files.map(item=><img src={item.file} alt="file"/>)}
+                </div>
+            }));
+        "#
+        } else {
+            r#"
             import {type Text, type Default, type PatternState, handler, pattern, UI} from "@commonfabric/pattern-language";
             interface Note { body: Default<Text,"abc"> }
             const stamp = handler<void, Note>((_, s) => {
@@ -1495,7 +1817,8 @@ mod recovery {
             export default pattern((s: PatternState<Note>) => ({
                 body:s.body, stamp:stamp(s), [UI]:<cf-code-editor $value={s.body}/>
             }));
-        "#;
+        "#
+        };
         let response = compile_in_process(&CompileRequest {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
@@ -1609,8 +1932,9 @@ mod recovery {
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
         let principal = PrincipalId(id);
-        let plan = if matches!(case, Case::Edits) {
-            note()
+        let links = matches!(case, Case::Links | Case::LinkList);
+        let plan = if links || matches!(case, Case::Edits) {
+            note(&case)
         } else {
             let mut plan = fixture();
             scan_template(&mut plan, REL, ROW);
@@ -1765,7 +2089,11 @@ mod recovery {
                 request_id: 1,
                 space: id.to_vec(),
                 instance: root.id.as_bytes().to_vec(),
-                view: editor.map_or(VIEW.0, |e| e.view),
+                view: if links {
+                    crate::http::root_view(&plan).unwrap().0
+                } else {
+                    editor.map_or(VIEW.0, |e| e.view)
+                },
                 parameters: vec![],
                 window: ViewWindow {
                     cursor: vec![],
@@ -1784,7 +2112,7 @@ mod recovery {
                     space: id.to_vec(),
                     instance: root.id.as_bytes().to_vec(),
                     plan: hash,
-                    handler: if editor.is_some() {
+                    handler: if links || editor.is_some() {
                         *plan.handlers.keys().next().unwrap()
                     } else {
                         HANDLER
@@ -1794,7 +2122,7 @@ mod recovery {
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
-                    arguments: if editor.is_some() {
+                    arguments: if links || editor.is_some() {
                         Default::default()
                     } else {
                         [(
@@ -1853,6 +2181,48 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if links {
+            use commonfabric_core_ir::plan::{SinkClass, TypeDef};
+            let mut sinks = vec![
+                SinkClass::InsideLink,
+                SinkClass::OutsideLink,
+                SinkClass::Title,
+            ];
+            if matches!(case, Case::Links) {
+                assert!(plan.types.iter().any(|t| matches!(t, TypeDef::Blob)));
+                sinks.push(SinkClass::BlobSource);
+            }
+            for sink in sinks {
+                assert!(
+                    plan.templates
+                        .values()
+                        .flat_map(|t| t.holes.values())
+                        .any(|h| h.sink == sink),
+                    "Missing {sink:?}"
+                );
+            }
+            let queue = {
+                let turn = shared.available(id).unwrap();
+                let live = turn.slot.live.as_ref().unwrap();
+                assert!(handles(live, &writer, &subscribe(), &shared.policy));
+                assert!(handles(live, &writer, &event(1), &shared.policy));
+                assert!(live.subscribers.is_empty());
+                live.engine.as_ref().unwrap().queue.clone()
+            };
+            for n in 1..=2 {
+                dispatch(&writer, event(n))?;
+                let ServerMessage::Frame(frame) = ServerMessage::decode(&second.try_recv()?.0)?
+                else {
+                    panic!("Expected incremental reader frame")
+                };
+                assert_eq!(frame.deltas.len(), 1);
+                let turn = shared.available(id).unwrap();
+                let live = turn.slot.live.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&queue, &live.engine.as_ref().unwrap().queue));
+                assert!(live.subscribers.is_empty());
+            }
+            return Ok(());
         }
         if matches!(case, Case::Harness | Case::TwoBatches) {
             let mut turn = shared.available(id).unwrap();

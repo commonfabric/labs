@@ -178,7 +178,11 @@ impl Site {
     }
 
     fn locations(&self, rows: &[u8]) -> Vec<Json> {
-        let changes = commonfabric_core_abi::decode_projection(rows, false).unwrap();
+        self.file_locations(rows, false)
+    }
+
+    fn file_locations(&self, rows: &[u8], delta: bool) -> Vec<Json> {
+        let changes = commonfabric_core_abi::decode_projection(rows, delta).unwrap();
         let mut locations = Vec::new();
         for ((view, _), edits) in changes {
             for edit in edits {
@@ -580,6 +584,158 @@ async fn observe_upload(site: &mut Site) -> (Json, Vec<u8>) {
         .await;
     assert_eq!(status, 200);
     (reply, body)
+}
+
+#[tokio::test]
+async fn engine_client_uploads_and_fetches_through_the_same_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let mut site = Site::start(root.path()).await;
+    let (_, body) = observe_upload(&mut site).await;
+    assert_eq!(body, b"picture");
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn read_only_engine_file_requires_a_delivered_column() {
+    check_gallery(false).await;
+}
+
+#[tokio::test]
+async fn engine_fetch_tracks_only_the_delivering_sessions_filter() {
+    check_gallery(true).await;
+}
+
+async fn check_gallery(filtered: bool) {
+    use commonfabric_core_exec::{Datum, Value as Input, client};
+    use commonfabric_core_ir::plan::{FieldId, RelationId};
+    use commonfabric_core_store::{binding::Row, schema::RelationKey};
+    let root = tempfile::tempdir().unwrap();
+    let source = r#"
+import { BlobRef, Default, PerSpace, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+type State={ files:PerSpace<Default<{file:BlobRef}[],[]>> };
+export const Files=pattern((s:PatternState<State>)=>({
+ shared:s.files.map(f=>({file:f.file})), [UI]:<div>{s.files.map(f=><img src={f.file} alt="picture"/>)}</div>
+}));
+"#;
+    let filtered_source = source
+        .replace("Default, PerSpace", "Default, PerSession, PerSpace")
+        .replace(
+            "type State={",
+            r#"type State={ filter:PerSession<Default<string,"">>;"#,
+        )
+        .replace(
+            "{s.files.map(f=><img",
+            r#"{s.filter}{s.files.filter(f=>s.filter==="show").map(f=><img"#,
+        );
+    let compiled = gesture::compile(if filtered { &filtered_source } else { source });
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let site = Site::install(root.path(), 60000, &compiled).await;
+    let (writer, token, _) = site.connect(1).await;
+    assert_eq!(site.post(token, "upload", b"picture", "").await.0, 200);
+    drop(writer);
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+    let (&relation, fields) = compiled
+        .updated_lock
+        .fields
+        .iter()
+        .find(|(_, f)| f.active.contains_key("file"))
+        .unwrap();
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: RelationId(relation),
+    };
+    let mut store = Store::open(installed::path(root.path(), 7)).unwrap();
+    let file = Value::Blob(Box::new(BlobRef {
+        space: installed::id(7),
+        hash: commonfabric_core_ir::bundle::content_hash(b"picture"),
+        size: 7,
+        media_type: "image/png".into(),
+        upload: None,
+    }));
+    let row = Row {
+        id: [44; 32],
+        partition: 0,
+        owner: installed::id(1),
+        issuer: None,
+        labels: Default::default(),
+        expiry: None,
+        version: 0,
+        occurrence: Some(1u64.to_be_bytes().to_vec()),
+        fields: [(fields.active["file"], file)].into(),
+        field_labels: Default::default(),
+        reference_labels: Default::default(),
+        visibility: store
+            .indexes(key)
+            .unwrap()
+            .into_iter()
+            .map(|i| (i, 0))
+            .collect(),
+    };
+    store.write(|w| w.upsert(key, &row)).unwrap();
+    store.park().unwrap();
+    let site = Site::install(root.path(), 60000, &compiled).await;
+    let (mut reader, token, rows) = site.connect(3).await;
+    let filter = async |socket: &mut Socket, value: &str, n: u8| {
+        let mut edit = socket::browser_event(socket, 7, site.hash, &[n; 32]);
+        edit.handler = client::views::REFRESH;
+        edit.target = Some(client::Target::Refresh);
+        edit.arguments.clear();
+        let lock = &compiled.updated_lock;
+        let relation = lock.relations.active["entry#Files/PerSession"];
+        let partition = u32::from_le_bytes(installed::id(3)[..4].try_into().unwrap()).max(1);
+        edit.session_values.insert(
+            (
+                client::session_key(socket.instance, RelationId(relation), partition),
+                FieldId(lock.fields[&relation].active["filter"]),
+            ),
+            Datum::new(
+                Input::Text(value.into()),
+                commonfabric_core_kernel::LabelDictionary::new().public(),
+            ),
+        );
+        socket
+            .send(Message::Binary(
+                commonfabric_core_abi::Core::encode_event(&edit)
+                    .unwrap()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        let ServerMessage::Frame(frame) = socket::receive(socket).await else {
+            panic!()
+        };
+        assert_eq!(frame.deltas.len(), 1, "{frame:?}");
+        site.file_locations(&frame.deltas[0].delta, true)
+    };
+    let mut location = if filtered {
+        assert!(site.locations(&rows).is_empty());
+        filter(&mut reader, "show", 1).await.pop().unwrap()
+    } else {
+        site.locations(&rows).pop().unwrap()
+    };
+    let (status, _, data) = site
+        .post(token, "fetch", location.to_string().as_bytes(), "")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(data, b"picture");
+    if filtered {
+        let (_other, other_token, _) = site.connect(3).await;
+        refused(&site, other_token, &location).await;
+        assert!(filter(&mut reader, "", 2).await.is_empty());
+        refused(&site, token, &location).await;
+    }
+    location["column"] = json!(u32::MAX);
+    assert_ne!(
+        site.post(token, "fetch", location.to_string().as_bytes(), "")
+            .await
+            .0,
+        200
+    );
+    drop(reader);
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
 }
 
 #[tokio::test]

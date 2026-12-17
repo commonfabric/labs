@@ -775,3 +775,520 @@ fn automatic_refusal_is_local_to_one_follow_and_release_across_restart() {
     assert_eq!(r.difference, Some(vec![2]));
     assert!(store.list_upgrade_records(id).unwrap().is_empty());
 }
+
+#[test]
+fn sequencer_restores_the_complete_space_including_private_projections_and_delivery() -> Result<()>
+{
+    use commonfabric_core_ir::plan::{
+        FieldDef, FieldId, FieldType, RelationDef, RelationId, RelationSource, RowKind, Scope,
+        StorageClass, TypeDef,
+    };
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::{
+        binding::{Row, RowLabels, SourceFiles, SourceInstall, SourcePlan},
+        kept::{Definition, Element},
+        schema::{Index, RelationKey},
+        sequencer::{OutboxEntry, RuleFiring},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("live.sqlite");
+    let copy = dir.path().join("copy.sqlite");
+    let mut store = Store::open(&source)?;
+    owner(&mut store);
+    store.prepare_instances()?;
+    let publisher = SigningKey::from_seed(&[20; 32]);
+    store.set_member(
+        Subject::Principal(PrincipalId(publisher.did().digest())),
+        Some(Role::Owner),
+    )?;
+    let invite = fresh(&mut store, OWNER, 5, 1);
+    let evidence = review(&mut store, &invite, 8);
+    store.park()?;
+    fs::copy(&source, &copy).unwrap();
+    let mut store = Store::open(&source)?;
+    let mut previous = None;
+    let mut checkpoint = |store: &Store, batch| -> Result<_> {
+        let mut dest = Store::open(&copy)?;
+        if !matches!(previous, Some((last, _)) if last == batch) {
+            previous = Some((
+                batch,
+                commonfabric_core_store::sequencer::SequencerState::open(
+                    &mut dest,
+                    Default::default(),
+                )?,
+            ));
+        }
+        let state = &mut previous.as_mut().unwrap().1;
+        assert!(state.holds(&dest)?);
+        let report = store.read(|s| {
+            Sequencer::resume(&mut dest, state).replay_batch(
+                s,
+                0,
+                batch,
+                &mut |_, _, _| panic!("unexpected handler"),
+                Default::default(),
+            )
+        })?;
+        dest.park()?;
+        equivalent(&source, &copy)?;
+        Ok(report)
+    };
+
+    let mut executable = plan(LINEAGE, 1, 2);
+    let key = RelationKey {
+        lineage: LineageId(LINEAGE),
+        relation: RelationId(1),
+    };
+    let ty = FieldType {
+        ty: TypeId(1),
+        optional: false,
+        requires_integrity: None,
+    };
+    executable.types = vec![
+        TypeDef::Row {
+            fields: [(FieldId(1), ty.clone())].into(),
+        },
+        TypeDef::Int,
+    ];
+    executable.relations.insert(
+        key.relation,
+        RelationDef {
+            row_type: TypeId(0),
+            kind: RowKind::Record,
+            scope: Scope::PerSpace,
+            fields: [(
+                FieldId(1),
+                FieldDef {
+                    ty,
+                    nested_path: None,
+                    storage: StorageClass::Column,
+                    default: None,
+                    floor: None,
+                    write_ceiling: None,
+                },
+            )]
+            .into(),
+            owner_column: None,
+            policies: Default::default(),
+            allow_skip: false,
+            indexes: Default::default(),
+            source: RelationSource::Stored,
+        },
+    );
+    let hash = executable_hash(&executable)?;
+    let files = SourceFiles {
+        entry: "main.ts".into(),
+        modules: [("main.ts".into(), b"export const Entry = 1;".to_vec())].into(),
+        lock: b"lock".to_vec(),
+    };
+    let plans = [SourcePlan {
+        plan: &executable,
+        entry: &files.entry,
+        export: "Entry",
+        debug: None,
+    }];
+    let record = files.record("build-17")?;
+    let config = AdmissionConfig::default();
+    let block = IngressReservations::open(&mut store, config.block_size, 0, |_| Ok(()))?
+        .take_block(&mut store)?;
+    let Admission::New(save) = ReadAdmission::open(&store, config, block)?
+        .admit(OWNER, target(0), None, 100, 100)?
+        .unwrap()
+    else {
+        panic!()
+    };
+    let receipt = commonfabric_core_store::kept::SaveReceipt::new(&Element {
+        id: Id::from_bytes(content_hash(&1u64.to_le_bytes())),
+        position: 1,
+        existence: 0,
+        fields: [
+            (1, Value::Bytes(record.bundle_hash.to_vec())),
+            (2, Value::Bytes(files.lock.clone())),
+        ]
+        .into(),
+        field_labels: Default::default(),
+        text: Default::default(),
+    })?;
+    let install = SourceInstall::with_receipt(save, 100, &plans, &record, &files, Some(receipt))?;
+    Sequencer::open(&mut store, Default::default())?.save_source(install, None)?;
+
+    checkpoint(&store, 1)?;
+    let class = LabelStore::open(&store)
+        .unwrap()
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(publisher.did().to_string())]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert_ne!(class, 0);
+    let id = Id::from_bytes([22; 32]);
+    let create = fresh(&mut store, OWNER, 9, 3);
+    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+    overlay.rule_firings.push(RuleFiring {
+        source_ingress: create.ingress(),
+        rule: 8,
+        ingress: create.ingress() + 1,
+        principal: OWNER.0,
+        target: target(12).encode(),
+    });
+    overlay.outbox.push(OutboxEntry {
+        idempotency_key: [31; 32],
+        sink: b"post".to_vec(),
+        payload: b"queued".to_vec(),
+        label: class,
+        principal: OWNER.0,
+        expires_at_ms: 500,
+    });
+    let live = Sequencer::open(&mut store, Default::default())?.submit_space(
+        &event(&create),
+        overlay,
+        Default::default(),
+        |tx| {
+            let w = tx.writer;
+            w.create_instance(
+                Instance {
+                    id,
+                    plan: hash,
+                    lineage: key.lineage,
+                    owner: None,
+                },
+                &Default::default(),
+            )?;
+            w.label_instance(id, class)?;
+            w.insert_installation(key.lineage, b"installed")?;
+            for n in [33, 34] {
+                w.upsert(
+                    key,
+                    &Row {
+                        id: [n; 32],
+                        partition: 0,
+                        owner: *id.as_bytes(),
+                        issuer: None,
+                        expiry: None,
+                        version: 1,
+                        occurrence: None,
+                        labels: RowLabels {
+                            existence: class,
+                            ..Default::default()
+                        },
+                        fields: [(1, Value::Int(42))].into(),
+                        field_labels: [(1, class)].into(),
+                        reference_labels: Default::default(),
+                        visibility: [(Index::Owner, class)].into(),
+                    },
+                )?;
+            }
+            w.initialize_root(Some(OWNER))?;
+            w.set_root(Some(id))?;
+            assert!(w.root_event(OWNER, &[42; 32], Some(id))?);
+            tx.record_admin(AdminChange::Instantiate {
+                id: *id.as_bytes(),
+                lineage: LINEAGE,
+                root: true,
+                delegate: None,
+            })?;
+            Ok(Value::Bytes(id.as_bytes().to_vec()).into())
+        },
+    )?;
+    let report = checkpoint(&store, 2)?;
+    assert_eq!(report.rule_firings, live.rule_firings);
+    assert_eq!(report.outbox, live.outbox);
+    let project = |tx: &SpaceTransaction<'_, '_>, relation, bytes: Vec<u8>| {
+        tx.writer.publish_projection(
+            &Definition {
+                key: RelationKey {
+                    lineage: LineageId(*b"commonfabric-space-instance-v001"),
+                    relation: RelationId(relation),
+                },
+                indexes: Default::default(),
+            },
+            &[Element {
+                id: Id::from_bytes(content_hash(&bytes)),
+                position: tx.positions.batch,
+                existence: class,
+                fields: [(1, Value::Bytes(bytes))].into(),
+                field_labels: [(1, class)].into(),
+                text: Default::default(),
+            }],
+        )
+    };
+    let branch = fresh(&mut store, OWNER, 13, 4);
+    submit(&mut store, &event(&branch), |tx| {
+        tx.writer.fork_branch(100, 2)?;
+        project(tx, 2, b"branch image".to_vec())?;
+        tx.record_admin(AdminChange::Branch { id: 100, base: 2 })?;
+        Ok(Value::Unit.into())
+    })?;
+    // Stop replay immediately after the head commit, before its private steps.
+    checkpoint(&store, 3)?;
+    let branch_ingress = fresh(&mut store, OWNER, 10, 99).ingress();
+    let bound = commonfabric_core_store::events::reserved_bound(&store)?;
+    assert!(bound > branch_ingress);
+    let mut private = Branch::open(&store, OWNER, 100).unwrap();
+    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+    let mut row = store.read(|s| s.get(key, &[33; 32]))?.unwrap();
+    row.fields.insert(1, Value::Int(85));
+    overlay.upserts.push((key, row));
+    overlay.outbox.push(OutboxEntry {
+        idempotency_key: [32; 32],
+        sink: b"private".to_vec(),
+        payload: b"branch".to_vec(),
+        label: class,
+        principal: OWNER.0,
+        expires_at_ms: 500,
+    });
+    private
+        .record(
+            &mut store,
+            commonfabric_core_store::sequencer::QueuedEvent {
+                ingress: branch_ingress,
+                principal: OWNER.0,
+                target: target(10).encode(),
+                retry_key: None,
+                plan_hash: hash.0,
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 100,
+                random_seed: [0; 32],
+            },
+            overlay,
+        )
+        .unwrap();
+    assert_eq!(checkpoint(&store, 3)?.events_processed, 0);
+    assert_eq!(checkpoint(&store, 3)?.events_processed, 0);
+    let probe = dir.path().join("reservation.sqlite");
+    fs::copy(&copy, &probe).unwrap();
+    let mut reopened = Store::open(&probe)?;
+    assert_eq!(
+        Branch::open(&reopened, OWNER, 100).unwrap().events(),
+        private.events()
+    );
+    assert!(fresh(&mut reopened, OWNER, 10, 100).ingress() > bound);
+    let digest = invitations::digest(SPACE, INV, SECRET);
+    let mut call = event(&invite);
+    call.review = Some(evidence);
+    call.arguments_digest = digest;
+    submit(&mut store, &call, |tx| {
+        let review = Review {
+            role: Role::Writer,
+            addressee: None,
+            max_uses: 2,
+            expires_at_ms: 200,
+            shows_member_access: true,
+            space_name: None,
+            inviter_name: None,
+        };
+        tx.invite(
+            Issue {
+                issuer: OWNER,
+                acts_for: false,
+                id: INV,
+                role: review.role,
+                addressee: None,
+                max_uses: 2,
+                expires_at_ms: 200,
+                note: "Join us".into(),
+                space_name: None,
+                inviter_name: None,
+                reviewed: Some(review),
+            },
+            Some(digest),
+            Settings {
+                invitation_by_secret: true,
+                max_lifetime_ms: 200,
+            },
+        )?;
+        project(tx, 3, INV.to_vec())?;
+        Ok(Value::Unit.into())
+    })?;
+    checkpoint(&store, 4)?;
+    let join = fresh(&mut store, USER, 8, 5);
+    submit(&mut store, &event(&join), |tx| {
+        tx.redeem(INV, PresentedDigest::new(SPACE, INV, SECRET))?;
+        project(tx, 5, INV.to_vec())?;
+        Ok(Value::Unit.into())
+    })?;
+    checkpoint(&store, 5)?;
+    let signed = statement(
+        &publisher,
+        1,
+        None,
+        Action::Release {
+            plan: hash.0,
+            subplans: vec![],
+            lock: content_hash(&files.lock),
+            bundle: Some(record.bundle_hash),
+            revision: 1,
+            base: 0,
+            issued_at_ms: 5,
+        },
+    );
+    publish(
+        &mut store,
+        6,
+        &publisher,
+        true,
+        &signed,
+        Material::Release {
+            running: &[hash],
+            lock: &files.lock,
+        },
+    )?;
+
+    let server = SigningKey::from_seed(&[91; 32]);
+    let mut next = executable.clone();
+    next.header.execution_profile = ProfileHash([2; 32]);
+    let mut migration = commonfabric_core_store::binding::ReleaseMigration::begin(
+        &mut store,
+        &next,
+        [(key.relation, [key.relation].into())].into(),
+    )?;
+    checkpoint(&store, 6)?;
+    let mut labels = LabelStore::open(&store).unwrap();
+    let other = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(server.did().to_string())]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let joined = labels
+        .class_shape(class)
+        .unwrap()
+        .join(labels.class_shape(other).unwrap());
+    let joined_id = labels.next_class(0).unwrap();
+    assert_eq!(joined.confidentiality().len(), 2);
+    assert!(
+        !migration.turn_with_labels(&mut store, 1, |_, mut inputs, _, additions| {
+            let mut row = inputs.remove(&key.relation).unwrap();
+            additions.push((joined_id, joined.clone()));
+            row.field_labels.insert(1, joined_id);
+            row.fields.insert(1, Value::Int(84));
+            Ok(row)
+        })?
+    );
+    checkpoint(&store, 6)?;
+    {
+        let partial = Store::open(&copy)?;
+        assert_eq!(
+            LabelStore::open(&partial).unwrap().class_shape(joined_id),
+            Some(&joined)
+        );
+    }
+    let follow_id = follow(&mut store);
+    // A writer between pages allocates the only new class. The page
+    // reuses it without interning anything in the migration transaction.
+    let mut labels = LabelStore::open(&store).unwrap();
+    let interleaved = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(
+                    SigningKey::from_seed(&[92; 32]).did().to_string(),
+                )]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(interleaved > joined_id);
+    assert!(migration.turn(&mut store, 2, |_, mut inputs, _| {
+        let mut row = inputs.remove(&key.relation).unwrap();
+        assert_eq!(row.id, [34; 32]);
+        row.field_labels.insert(1, interleaved);
+        row.fields.insert(1, Value::Int(86));
+        Ok(row)
+    })?);
+    checkpoint(&store, 7)?;
+    assert_eq!(
+        LabelStore::open(&Store::open(&copy)?)
+            .unwrap()
+            .class_shape(interleaved),
+        labels.class_shape(interleaved)
+    );
+    let cutover = fresh(&mut store, OWNER, 11, 7);
+    submit(&mut store, &event(&cutover), |tx| {
+        let Statement::Upgrade(mut record) = upgrade(&server, follow_id, 1).statement else {
+            unreachable!()
+        };
+        record.prior_plan = hash.0;
+        record.new_plan = executable_hash(&next)?.0;
+        record.position = tx.positions.space_position;
+        let signed = Statement::Upgrade(record).sign(&server).unwrap();
+        tx.writer
+            .advance_follow_installed(server.did(), &signed, observation(None))?;
+        tx.install_release(
+            &next,
+            commonfabric_core_store::space::follow::ReleaseInstall {
+                number: 1,
+                prior: hash.0,
+                digest: signed.digest().unwrap(),
+                restored_position: None,
+                migration: Some(&migration),
+                evidence: None,
+            },
+        )?;
+        Ok(Value::Unit.into())
+    })?;
+    checkpoint(&store, 8)?;
+    let dest = Store::open(&copy)?;
+    let replayed = Branch::open(&dest, OWNER, 100).unwrap();
+    assert_eq!(replayed.events(), private.events());
+    assert_eq!(replayed.effects(), private.effects());
+    assert_eq!(replayed.effects().len(), 1);
+    assert_eq!(
+        dest.read(|s| s.get(key, &[33; 32]))?.unwrap().fields[&1],
+        Value::Int(84)
+    );
+    assert_eq!(
+        dest.read(|s| s.get(key, &[34; 32]))?.unwrap().fields[&1],
+        Value::Int(86)
+    );
+    assert_eq!(dest.read(|s| s.instance_label(id))?, Some(class));
+    assert_eq!(dest.installation(key.lineage)?, Some(b"installed".to_vec()));
+    assert_eq!(dest.read(|s| s.root_instance())?.unwrap().id, id);
+    assert_eq!(dest.list_publications()?.len(), 1);
+    assert_eq!(invitations::redemptions(&dest, OWNER).unwrap().len(), 1);
+    Ok(())
+}
+
+fn equivalent(source: &Path, copy: &Path) -> Result<()> {
+    let db = Connection::open(source)?;
+    db.execute("ATTACH DATABASE ? AS replay", [copy.to_str().unwrap()])?;
+    let tables = |schema: &str| -> rusqlite::Result<Vec<String>> {
+        db.prepare(&format!(
+            "SELECT name FROM {schema}.sqlite_schema WHERE type='table' ORDER BY name"
+        ))?
+        .query_map([], |r| r.get(0))?
+        .collect()
+    };
+    let names = tables("main")?;
+    assert_eq!(names, tables("replay")?);
+    for name in names {
+        let table = format!("\"{}\"", name.replace('"', "\"\""));
+        let columns = |schema: &str| -> rusqlite::Result<Vec<String>> {
+            Ok(db
+                .prepare(&format!("SELECT * FROM {schema}.{table}"))?
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect())
+        };
+        let names = columns("main")?;
+        assert_eq!(names, columns("replay")?, "{table}");
+        let columns = names.len();
+        let order = (1..=columns)
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows = |schema: &str| -> rusqlite::Result<Vec<Vec<rusqlite::types::Value>>> {
+            db.prepare(&format!("SELECT * FROM {schema}.{table} ORDER BY {order}"))?
+                .query_map([], |r| (0..columns).map(|i| r.get(i)).collect())?
+                .collect()
+        };
+        assert_eq!(rows("main")?, rows("replay")?, "{table}");
+    }
+    Ok(())
+}

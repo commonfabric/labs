@@ -185,6 +185,16 @@ fn authenticate(
         }
         lease.signed = true;
     }
+    if let Control::Welcome { offers, .. } = &mut welcome {
+        for (enabled, name) in [
+            (lease.live_edits, "live-edits"),
+            (lease.restore_gap, "restore-gap"),
+        ] {
+            if enabled && !offers.iter().any(|s| s == name) {
+                offers.push(name.into());
+            }
+        }
+    }
     if lease.signed
         && let Control::Welcome { offers, .. } = &mut welcome
         && !offers.iter().any(|s| s == "d52")
@@ -369,12 +379,13 @@ impl Routing {
     async fn signed_request(
         &self,
         verified: crate::lifecycle::interaction::VerifiedEvent,
+        envelope: &[u8],
         sequences: &mut crate::lifecycle::interaction::Sequences,
         number: u32,
         seq: &mut u64,
         outgoing: &mpsc::Sender<Packet>,
     ) -> Result<Option<(Request, Options)>, End> {
-        use crate::lifecycle::interaction::Invocation;
+        use crate::lifecycle::interaction::{Evidence, Invocation, InvocationProof};
         let options = verified.options;
         Ok(match verified.message {
             Invocation::Save(save) => {
@@ -400,6 +411,15 @@ impl Routing {
                 if !recorded && !sequences.reserve(verified.ticket, None, request_id) {
                     return Err(End::Protocol);
                 }
+                *self
+                    .peer
+                    .verified
+                    .invocation
+                    .lock()
+                    .map_err(|_| Closing::Restart)? = Some(Evidence::Save(
+                    options.client_event_id.clone().ok_or(End::Protocol)?,
+                    verified.signature,
+                ));
                 Some((Request::Source(save), options))
             }
             Invocation::Event(event, after) => {
@@ -412,18 +432,18 @@ impl Routing {
                 .map_err(|_| Closing::Restart)?;
                 let auth = &self.peer.verified;
                 let now = crate::lifecycle::now();
+                let render = verified.review.as_ref().and_then(|r| {
+                    auth.renders
+                        .lock()
+                        .ok()?
+                        .resolve(&event, r, now, auth.validity)
+                });
                 if !recorded
                     && event.evidence.is_some()
                     && (now
                         .checked_sub(event.created_at_ms as u64)
                         .is_none_or(|age| age > auth.validity)
-                        || verified.review.as_ref().is_some_and(|r| {
-                            auth.renders
-                                .lock()
-                                .ok()
-                                .and_then(|history| history.resolve(&event, r, now, auth.validity))
-                                .is_none()
-                        }))
+                        || verified.review.is_some() && render.is_none())
                 {
                     use commonfabric_core_protocol::interaction::{Failure, Reason};
                     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
@@ -474,6 +494,15 @@ impl Routing {
                 {
                     return Err(End::Protocol);
                 }
+                *auth.invocation.lock().map_err(|_| Closing::Restart)? = Some(Evidence::Event(
+                    Box::new(event.clone()),
+                    InvocationProof {
+                        envelope: envelope.to_vec(),
+                        signature: verified.signature,
+                        seal: false,
+                        render_deadline: render.map(|r| r.at.saturating_add(auth.validity)),
+                    },
+                ));
                 Some((
                     Request::View(ClientMessage::Event(event), ReadOptions::default()),
                     options,
@@ -664,6 +693,8 @@ fn register(
     session: SpaceSession,
     mut verified: Verified,
 ) -> Option<Routing> {
+    verified.live_edits = lease.live_edits;
+    verified.restore_gap = lease.restore_gap;
     verified.validity = lease.interaction.welcome.as_ref()?.render_validity_ms;
     verified.interaction = Some((
         lease.interaction.session_slot,
@@ -739,6 +770,194 @@ fn branch_burst(bytes: &[u8], slots: &mut BTreeMap<u16, [u8; 16]>) -> Option<Vec
     }
 }
 
+use crate::lifecycle::burst::{Bursts, Error as BurstError};
+use crate::protocol::EventMessage;
+use commonfabric_core_protocol::interaction::{Body, Failure, Micro, Opening, Reason, Signed};
+
+#[derive(Default)]
+struct Edits {
+    chains: Bursts,
+    events: BTreeMap<u16, EventMessage>,
+}
+
+impl Edits {
+    async fn step(
+        &mut self,
+        routing: &Routing,
+        lease: &Lease,
+        bytes: Bytes,
+    ) -> Result<Option<Vec<u8>>, End> {
+        let session = &lease.interaction;
+        let limits = session.welcome.as_ref().ok_or(End::Protocol)?;
+        let frame = Micro::verified(&bytes, session.session_slot, &limits.micro_mac_key)
+            .map_err(|_| End::Protocol)?;
+        let slot = frame.burst_slot;
+        let opening = frame
+            .opening
+            .as_ref()
+            .or_else(|| self.chains.opening(slot))
+            .ok_or(End::Protocol)?;
+        let digest = opening.space_digest;
+        let id = opening.burst_id;
+        let state = routing.state.clone();
+        let space = if let Some(event) = self.events.get(&slot) {
+            event.space.as_slice().try_into().ok()
+        } else {
+            let mounted = routing.peer.mounted_spaces();
+            let host = state.clone();
+            state
+                .lookup(move || {
+                    mounted.into_iter().find(|&s| {
+                        host.directory
+                            .public_key(s)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|key| {
+                                commonfabric_core_identity::space_digest(&key) == digest
+                            })
+                    })
+                })
+                .await
+                .map_err(|_| Closing::Restart)?
+        };
+        let Some(space) = space else {
+            return Ok(Some(id.to_vec()));
+        };
+        let directory = state.directory.shared.clone();
+        let turn = directory.turn(space).await;
+        let peer = routing.peer.clone();
+        let binding = session.clone();
+        let mut chains = std::mem::take(&mut self.chains);
+        let (chains, outcome, event) = state
+            .lookup(move || {
+                let mut event = None;
+                let result = chains.micro(
+                    &binding,
+                    &bytes,
+                    tokio::time::Instant::now(),
+                    |open, step| {
+                        event = directory.micro(turn, &peer, open, step);
+                        event.as_ref().map(|_| ()).ok_or(BurstError::Invalid)
+                    },
+                );
+                (chains, result, event)
+            })
+            .await
+            .map_err(|_| Closing::Restart)?;
+        self.chains = chains;
+        match outcome {
+            Ok(_) => {
+                if let Some(event) = event {
+                    self.events.insert(slot, event);
+                }
+                Ok(None)
+            }
+            Err(BurstError::Protocol) => Err(End::Protocol),
+            Err(_) => Ok(Some(id.to_vec())),
+        }
+    }
+
+    async fn clear(routing: &Routing, event: &EventMessage) {
+        if let (Ok(space), Ok(burst)) = (
+            event.space.as_slice().try_into(),
+            event.client_event_id.as_slice().try_into(),
+        ) {
+            routing
+                .state
+                .directory
+                .shared
+                .clear_micro(space, &routing.peer, burst)
+                .await;
+        }
+    }
+
+    async fn expired(&mut self) -> Vec<(Opening, EventMessage)> {
+        let due = self.chains.expired().await;
+        due.into_iter()
+            .filter_map(|o| {
+                let slot = *self
+                    .events
+                    .iter()
+                    .find(|(slot, event)| {
+                        self.chains.opening(**slot).is_none()
+                            && event.client_event_id == o.burst_id
+                            && event.instance == o.target.instance
+                    })?
+                    .0;
+                Some((o, self.events.remove(&slot)?))
+            })
+            .collect()
+    }
+
+    async fn seal(
+        &mut self,
+        routing: &Routing,
+        lease: &Lease,
+        seal: &Signed,
+        bytes: &[u8],
+    ) -> Result<(), BurstError> {
+        let Body::Seal { burst, .. } = &seal.body else {
+            return Err(BurstError::Invalid);
+        };
+        let slot = burst.burst_slot;
+        let event = self.events.get(&slot).ok_or(BurstError::Expired)?.clone();
+        let actor = routing.peer.session.principal;
+        let state = &routing.state;
+        let auth = &routing.peer.verified;
+        self.chains.check_seal(
+            &lease.interaction,
+            &auth.public_key,
+            seal,
+            tokio::time::Instant::now(),
+            |open, steps| {
+                if steps.last() != Some(&event.arguments)
+                    || open.burst_id != event.client_event_id.as_slice()
+                {
+                    return Err(BurstError::Invalid);
+                }
+                if let Some(prior) = open.after_burst_id
+                    && !state
+                        .directory
+                        .predecessor_settled(actor, &event, &prior)
+                        .map_err(|_| BurstError::Invalid)?
+                {
+                    return Err(BurstError::Busy);
+                }
+                Ok(())
+            },
+        )?;
+        *auth.invocation.lock().unwrap() = Some(crate::lifecycle::interaction::Evidence::Event(
+            Box::new(event.clone()),
+            crate::lifecycle::interaction::InvocationProof {
+                envelope: bytes.to_vec(),
+                signature: seal.signature.clone(),
+                seal: true,
+                render_deadline: None,
+            },
+        ));
+        let result = routing
+            .dispatch(
+                state,
+                lease,
+                Request::View(ClientMessage::Event(event.clone()), Default::default()),
+                Default::default(),
+            )
+            .await;
+        auth.invocation.lock().unwrap().take();
+        result.map_err(|_| BurstError::Protocol)?;
+        if state
+            .directory
+            .predecessor_settled(actor, &event, &burst.burst_id)
+            .map_err(|_| BurstError::Protocol)?
+        {
+            self.chains.committed(slot);
+            self.events.remove(&slot);
+            Self::clear(routing, &event).await;
+        }
+        Ok(())
+    }
+}
+
 async fn run(
     state: Arc<HttpState>,
     number: u32,
@@ -752,6 +971,7 @@ async fn run(
     let mut descriptions = BTreeMap::new();
     let mut resolutions = BTreeMap::<u32, (_, Option<[u8; 32]>)>::new();
     let mut burst_slots = BTreeMap::new();
+    let mut edits = Edits::default();
     let mut signed_session = lease.signed;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
@@ -812,6 +1032,15 @@ async fn run(
                     }
                     bytes
                 }
+                expired=edits.expired()=> {
+                    for (open,event) in expired {
+                        Edits::clear(&routing,&event).await;
+                        seq=seq.checked_add(1).ok_or(Closing::Restart)?;
+                        let bytes=Failure{session:number,seq,request_id:0,client_event_id:event.client_event_id,reason:Reason::ExpiredBurst(open.burst_id)}.encode().map_err(|_|End::Protocol)?;
+                        outgoing.send(Packet{number,bytes,closing:false}).await.map_err(|_|Closing::Restart)?;
+                    }
+                    continue;
+                }
                 msg=incoming.recv()=> {
                     let Some(bytes) = msg else {return Ok(())};
                     if bytes[5] == commonfabric_core_protocol::presence::PRESENT {
@@ -822,9 +1051,8 @@ async fn run(
                         continue;
                     }
                     if matches!(bytes[5],39|40) {
-                        use commonfabric_core_protocol::interaction::{Micro,Signed,Body,Failure,Reason};
+                        if !lease.live_edits {return Err(End::Protocol)}
                         lease.live()?;
-                        let binding=&lease.interaction;
                         // A MAC authenticates a step, but only a checked coalescing
                         // handler can release a projection. Never echo caller rows.
                         signed_session=true;
@@ -834,20 +1062,27 @@ async fn run(
                             reply[10..18].copy_from_slice(&seq.to_le_bytes());
                             reply
                         }else if bytes[5]==39 {
-                            let limits=binding.welcome.as_ref().ok_or(End::Protocol)?;
-                            let frame=Micro::verified(&bytes,binding.session_slot,&limits.micro_mac_key).map_err(|_|End::Protocol)?;
-                            let Some(open)=frame.opening else {continue};
-                            burst_slots.insert(frame.burst_slot,open.burst_id);
-                            let mut reply=event_reply(&open.burst_id,crate::queue::rejected(ReasonClass::Invalid)).encode().map_err(|_|End::Protocol)?;
+                            let Some(id)=edits.step(&routing,&lease,bytes).await? else {continue};
+                            let mut reply=event_reply(&id,crate::queue::rejected(ReasonClass::Invalid)).encode().map_err(|_|End::Protocol)?;
                             seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                             reply[10..18].copy_from_slice(&seq.to_le_bytes());
                             reply
                         } else {
                             let seal=Signed::decode(&bytes).map_err(|_|End::Protocol)?;
-                            let Body::Seal{burst,..}=seal.body else {return Err(End::Protocol)};
+                            let Body::Seal{burst,..}=&seal.body else {return Err(End::Protocol)};
+                            let result=edits.seal(&routing,&lease,&seal,&bytes).await;
+                            if result.is_ok() {continue}
                             seq=seq.checked_add(1).ok_or(Closing::Restart)?;
-                            Failure{session:number,seq,request_id:seal.request_id,client_event_id:burst.burst_id.to_vec(),reason:Reason::ExpiredBurst(burst.burst_id)}
-                                .encode().map_err(|_|End::Protocol)?
+                            if result==Err(BurstError::Expired) {
+                                Failure{session:number,seq,request_id:seal.request_id,client_event_id:burst.burst_id.to_vec(),reason:Reason::ExpiredBurst(burst.burst_id)}
+                                    .encode().map_err(|_|End::Protocol)?
+                            } else if result==Err(BurstError::Protocol) {return Err(End::Protocol)}
+                            else {
+                                let kind=if result==Err(BurstError::Busy){Outcome::Busy{retry_after_ms:50}}else{crate::queue::rejected(ReasonClass::Invalid)};
+                                let mut reply=event_reply(&burst.burst_id,kind).encode().map_err(|_|End::Protocol)?;
+                                reply[10..18].copy_from_slice(&seq.to_le_bytes());
+                                reply
+                            }
                         }
 
                     } else if bytes[5] == 17 {
@@ -859,7 +1094,7 @@ async fn run(
                             signed_session=true;
                             lease.live()?;
                             let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
-                            routing.signed_request(verified, &mut sequences, number, &mut seq, &outgoing).await?
+                            routing.signed_request(verified,&bytes, &mut sequences, number, &mut seq, &outgoing).await?
                         } else {
                             let decoded=request(&bytes,&lease.authority)?;
                             if signed_session && matches!(&decoded,
@@ -880,10 +1115,9 @@ async fn run(
                             }
                             lease.live()?;
                             if let Request::View(m,_) = &request {
-                                routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m);
+                                routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m, extensions.branch.is_none());
                             }
-                            let genesis=match &request{
-                                Request::Create(m)=>Some(m.genesis.clone()),
+                            match &request{
                                 Request::Resolve(m,Some(address)) if signed_session && address.tokens().is_empty() && Resolve::requests_coordinates(&bytes) => {
                                     if resolutions.len() >= 1024 { return Err(End::Protocol) }
                                     if let Some(space)=address.space().and_then(crate::auth::parse_did) {
@@ -893,17 +1127,16 @@ async fn run(
                                         };
                                         resolutions.insert(m.request_id,(space.digest(),instance));
                                     }
-                                    None
                                 }
                                 Request::Describe(m) if signed_session => {
                                     if descriptions.len() >= 1024 { return Err(End::Protocol) }
                                     descriptions.insert(m.request_id, m.space);
-                                    None
                                 }
-                                _=>None
+                                _=>()
                             };
                             routing.dispatch(&state, &lease, request, extensions).await?;
-                            if let Some(g)=genesis{state.directory.remember_genesis(&g).map_err(|_|Closing::Restart)?;}
+                            routing.peer.verified.invocation.lock().map_err(|_|Closing::Restart)?.take();
+
                             waiting = None;
                         }
                         continue;
@@ -930,7 +1163,11 @@ async fn run(
                 .map_err(|_| Closing::Restart)?;
         }
     };
-    let reason = match exchange.await {
+    let result = exchange.await;
+    for event in edits.events.values() {
+        Edits::clear(&routing, event).await
+    }
+    let reason = match result {
         Ok(()) => return Some(()),
         Err(reason) => reason,
     };

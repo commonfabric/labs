@@ -1,5 +1,4 @@
-//! Mutually pinned server links carry only publication snapshots and
-//! hash-addressed material. The source authorizes each read independently.
+//! Mutually pinned server links. The source authorizes each read independently.
 
 use super::*;
 use crate::{
@@ -7,7 +6,6 @@ use crate::{
     peers::{Peer, Reply, Request},
 };
 use commonfabric_core_abi::material::{MaterialRequest, MaterialResponse};
-use commonfabric_core_exec::remote::Failure::Refusal;
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use serde::Deserialize;
 use std::net::{SocketAddr, TcpStream};
@@ -122,11 +120,14 @@ impl Config {
                         if socket.set_nonblocking(false).is_err() {
                             return;
                         }
-                        let Ok((_link, calls)) =
+                        let Ok((link, calls)) =
                             Peer::open_tracked(socket, key, remote, &secret, TIMEOUT, Some(reader))
                         else {
                             return;
                         };
+                        if let Some(dir) = directory.upgrade() {
+                            dir.retry_revocations(link.clone());
+                        }
                         while !stop.is_cancelled()
                             && let Ok(call) = calls.recv_timeout(TIMEOUT)
                         {
@@ -137,7 +138,16 @@ impl Config {
                                 break;
                             };
                             if call
-                                .handle(|peer, request| serve(&dir, peer, request).ok_or(Refusal))
+                                .handle_chained(|peer, request| match request {
+                                    Request::Control(crate::peers::Control::PathUpdate(path)) => {
+                                        dir.federation.path(peer, path, true)
+                                    }
+                                    Request::Control(crate::peers::Control::PathRelease(path)) => {
+                                        dir.federation.path(peer, path, false)
+                                    }
+                                    other => serve(&dir, peer, other)
+                                        .ok_or(crate::peers::PeerError::Refusal),
+                                })
                                 .is_err()
                             {
                                 break;
@@ -188,7 +198,58 @@ pub(super) fn source_address(text: &str, source: Hash) -> bool {
 }
 
 fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
+    use crate::peers::Control;
     match request {
+        Request::Release {
+            space,
+            generation,
+            lease,
+        } => dir.federation.release(peer, space, generation, lease),
+        Request::Notice(notice @ crate::peers::Notice::Revoke { .. }) => {
+            dir.federation.notice(peer, &notice);
+            Some(Reply::Ack)
+        }
+        Request::Control(Control::RoleCheck(check)) => {
+            let source = check.point().space;
+            let mut turn = local_turn(dir, source, None)?;
+            turn.slot.wake(dir, source).ok()?;
+            let core = &turn.slot.live.as_ref()?.core;
+            check
+                .issue(
+                    peer,
+                    core.space_id(),
+                    core.store(),
+                    crate::lifecycle::now(),
+                    TIMEOUT.as_millis() as u64,
+                )
+                .ok()
+                .map(Reply::RoleLease)
+        }
+        Request::Control(Control::RuleWake(wake)) => dir.accept_wake(peer, wake).ok(),
+        Request::Control(Control::RuleEndAck(w)) => {
+            dir.catalog
+                .confirm_revocation(peer.remote().digest(), &w)
+                .ok()?;
+            Some(Reply::Ack)
+        }
+        Request::Control(Control::RuleWatch(w)) => {
+            // Only an existing source-side registration can authorize a
+            // renewal. The peer cannot select a new stream or rewind it.
+            let remote = peer.remote().digest();
+            if dir.catalog.pending_revocation(remote, &w).ok()? {
+                return Some(Reply::RuleWake(w.revocation()));
+            }
+            dir.catalog.registered_watch(remote, &w).ok()??;
+            let mut turn = local_turn(dir, w.source_space, None)?;
+            turn.slot.wake(dir, w.source_space).ok()?;
+            let core = &turn.slot.live.as_ref()?.core;
+            let wake = dir.rule_wake(remote, &w, core.store()).ok()?;
+            if !wake.revoked {
+                dir.catalog.acknowledge_watch(remote, &w).ok()?;
+                dir.track_watch(peer);
+            }
+            Some(Reply::RuleWake(wake))
+        }
         Request::Releases {
             source,
             lineage,
@@ -423,7 +484,7 @@ impl<'a> Source<'a> {
             })?;
             socket.set_nonblocking(false).ok()?;
             let done = interrupt_on_stop(&socket, &dir.tasks, dir.stop.clone(), &rt.handle)?;
-            let (peer, _) = Peer::open_tracked(
+            let (peer, calls) = Peer::open_tracked(
                 socket,
                 rt.key.clone(),
                 parse_did(&link.server)?,
@@ -432,6 +493,29 @@ impl<'a> Source<'a> {
                 Some((dir.tasks.token(), done)),
             )
             .ok()?;
+            // The authenticated link is bidirectional even when this end
+            // opened it for a short-lived release fetch.
+            let host = rt.host.clone();
+            let _runtime = rt.handle.enter();
+            host.upgrade()?.retry_revocations(peer.clone());
+            dir.tasks.spawn_blocking(move || {
+                while let Ok(call) = calls.recv() {
+                    let Some(dir) = host.upgrade() else { break };
+                    if dir.stop.is_cancelled()
+                        || call
+                            .handle_chained(|peer, request| match request {
+                                Request::Control(crate::peers::Control::RuleWake(wake)) => dir
+                                    .accept_wake(peer, wake)
+                                    .map_err(|_| crate::peers::PeerError::Refusal),
+                                _ => Err(crate::peers::PeerError::Refusal),
+                            })
+                            .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            drop(_runtime);
             expires = now().checked_add(5000)?;
             let mut bytes = peer.releases(key.source, key.lineage, &[]).ok()?;
             // An authenticated empty snapshot requests proof. Transport failures
@@ -501,6 +585,93 @@ impl<'a> Source<'a> {
             .1
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offline_rule_consumer_receives_pending_revocation_on_reconnect() -> HostResult<()> {
+    use crate::{directory::Directory, peers::watch::RuleWatch};
+    let root = tempfile::tempdir()?;
+    let client = tempfile::tempdir()?;
+    let keys = SigningKey::from_seed(&[1; 32]);
+    let remote = SigningKey::from_seed(&[2; 32]);
+    let server = keys.did().clone();
+    let peer = remote.did().digest();
+    let watch = RuleWatch {
+        source_space: [3; 32],
+        consumer: [4; 32],
+        watch: [5; 32],
+        source_gen: 0,
+        acked_by_gen: [(0, Default::default())].into(),
+        latest_state: false,
+    };
+    let consumer = Directory::open(client.path(), Default::default())?;
+    consumer
+        .dependency_catalog()
+        .save_watch(server.digest(), &watch)?;
+    {
+        let source = Directory::open(root.path(), Default::default())?;
+        source
+            .dependency_catalog()
+            .register_consumer(peer, &watch)?;
+        let store = commonfabric_core_store::binding::Store::open_in_memory()?;
+        assert!(source.shared.rule_wake(peer, &watch, &store)?.revoked);
+    }
+    let config = serde_json::json!({"peers": [{
+        "listen":"127.0.0.1:0", "server":remote.did().as_str(), "secret":"ab".repeat(32)
+    }]});
+    std::fs::write(root.path().join("follow.json"), config.to_string())?;
+    let directory = Directory::open(root.path(), Default::default())?;
+    let shared = &directory.shared;
+    shared.following.start(shared, Arc::new(keys))?;
+    let address = shared.following.runtime().config.peers[0].listen.unwrap();
+    let remote = Arc::new(remote);
+    let connect = || {
+        Peer::open(
+            TcpStream::connect(address).unwrap(),
+            remote.clone(),
+            server.clone(),
+            &[0xab; 32],
+            TIMEOUT,
+        )
+        .unwrap()
+    };
+    let (link, calls) = connect();
+    let first = calls.recv_timeout(TIMEOUT)?;
+    // Simulate losing the acknowledgment after the cancellation commits.
+    let wake = link.rule_watch(&watch).unwrap();
+    assert!(wake.revoked);
+    assert!(matches!(
+        consumer.shared.accept_wake(&link, wake)?,
+        Reply::RuleAck(_)
+    ));
+    drop((first, link, calls, consumer));
+    assert!(shared.catalog.pending_revocation(peer, &watch)?);
+    let consumer = Directory::open(client.path(), Default::default())?;
+    assert!(
+        consumer
+            .dependency_catalog()
+            .watches(server.digest())?
+            .is_empty()
+    );
+    let (link, calls) = connect();
+    let retry = calls.recv_timeout(TIMEOUT)?;
+    assert!(shared.catalog.pending_revocation(peer, &watch)?);
+    retry.handle_chained(|peer, request| {
+        assert!(matches!(&request, Request::Control(crate::peers::Control::RuleWake(w)) if w.revoked && w.cursor == watch));
+        serve(&consumer.shared, peer, request).ok_or(crate::peers::PeerError::Refusal)
+    }).unwrap();
+    // Sending the reply and persisting it on the other end are distinct.
+    tokio::time::timeout(TIMEOUT, async {
+        while shared.catalog.pending_revocation(peer, &watch).unwrap() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(link.rule_watch(&watch).is_err());
+    drop((link, calls));
+    directory.shutdown().await;
+    assert!(!shared.catalog.pending_revocation(peer, &watch)?);
+    Ok(())
 }
 
 #[tokio::test]

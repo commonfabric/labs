@@ -76,7 +76,7 @@ impl Element {
         })
     }
 
-    fn decode(id: Id, bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode(id: Id, bytes: &[u8]) -> Result<Self> {
         let payload: Payload<_, _, _> = decode(bytes)?;
         Ok(Self {
             id,
@@ -263,7 +263,66 @@ impl Store {
     }
 }
 
+/// The reserved save index records one receipt per batch. Both source
+/// installations and guard refusals carry this entry in their own log.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SaveReceipt {
+    id: [u8; 32],
+    #[serde(with = "serde_bytes")]
+    payload: Vec<u8>,
+}
+
+impl SaveReceipt {
+    pub fn new(row: &Element) -> Result<Self> {
+        Ok(Self {
+            id: *row.id.as_bytes(),
+            payload: row.payload()?,
+        })
+    }
+
+    pub fn append(&self, writer: &Writer<'_>) -> Result<()> {
+        let definition = Definition {
+            key: RelationKey {
+                lineage: commonfabric_core_ir::plan::LineageId(
+                    *b"commonfabric-space-instance-v001",
+                ),
+                relation: commonfabric_core_ir::plan::RelationId(1),
+            },
+            indexes: Default::default(),
+        };
+        let row = Element::decode(Id::from_bytes(self.id), &self.payload)?;
+        writer.record_space_change(|| crate::space::replay::Mutation::Save(self.clone()));
+        if writer.db().run(|db| definition.metadata(db))?.is_none() {
+            writer.begin_kept_rebuild(&definition)?;
+            writer.finish_kept_rebuild(&definition)?;
+        }
+        apply(writer, &definition, [(None, Some(&row))], true)
+    }
+}
+
 impl Writer<'_> {
+    /// Replaces a reserved projection in one settlement, including its
+    /// complete labeled image for later batch replay.
+    pub fn publish_projection(&self, definition: &Definition, rows: &[Element]) -> Result<()> {
+        if self.space_changes.borrow().is_some() {
+            let image = rows
+                .iter()
+                .map(|row| Ok((*row.id.as_bytes(), row.payload()?)))
+                .collect::<Result<Vec<_>>>()?;
+            self.record_space_change(|| {
+                crate::space::replay::Mutation::Projection(
+                    definition.key.lineage.0,
+                    definition.key.relation.0,
+                    definition.indexes.clone(),
+                    image,
+                )
+            });
+        }
+        self.begin_kept_rebuild(definition)?;
+        self.backfill_kept(definition, rows)?;
+        self.finish_kept_rebuild(definition)
+    }
+
     /// Starts an offline rebuild. Readers use recomputation until publication.
     pub fn begin_kept_rebuild(&self, definition: &Definition) -> Result<()> {
         let previous = self.write_op(|db| db.run(|db| {

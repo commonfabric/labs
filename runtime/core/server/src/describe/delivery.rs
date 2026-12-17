@@ -5,6 +5,7 @@ use crate::protocol::{Dictionaries, Positions, ReadOptions, SubscribeMessage};
 use commonfabric_core_abi::describe::project_rows;
 use std::collections::BTreeSet;
 
+#[derive(Clone)]
 pub(crate) struct Delivery {
     pub hash: PlanHash,
     pub instance: [u8; 32],

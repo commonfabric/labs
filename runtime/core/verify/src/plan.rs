@@ -366,6 +366,47 @@ impl<'a> VerifiedPlan<'a> {
             .filter(|h| h.bound || h.exported_verb.is_some())
     }
 
+    /// LABEL-111 replacement setters read only the event argument and
+    /// write one statically bound state field. A later step replaces the
+    /// entire effect of the preceding step, independently of stored values.
+    pub fn speculative_setter(&self, id: HandlerId) -> bool {
+        let Some(definition) = self.session_handler(id) else {
+            return false;
+        };
+        if self.plan.interface.reviewed_writers.contains(&id)
+            || self.plan.interface.opened_handlers.contains(&id)
+        {
+            return false;
+        }
+        let function = &self.plan.functions[definition.function.0 as usize];
+        let mut writes = 0;
+        for inst in &function.body.instructions {
+            match inst.operation {
+                Operation::RowSet { row, .. }
+                    if definition.state.contains_key(&ParameterId(row.0)) =>
+                {
+                    writes += 1
+                }
+                Operation::FieldSet { reference, .. }
+                    if definition.state.contains_key(&ParameterId(reference.0)) =>
+                {
+                    writes += 1
+                }
+                // Parameter zero is the immutable event argument.
+                Operation::RowGet {
+                    row: ValueId(0), ..
+                }
+                | Operation::Constant { .. }
+                | Operation::RecordGet { .. }
+                | Operation::RecordNew { .. }
+                | Operation::OptionalSome { .. }
+                | Operation::OptionalNone => (),
+                _ => return false,
+            }
+        }
+        writes == 1
+    }
+
     /// Returns whether every binding supplies this field from a text control.
     /// Exported and indirect calls cannot establish that origin.
     pub fn person_input(&self, id: HandlerId, field: FieldId) -> bool {

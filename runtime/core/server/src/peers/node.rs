@@ -404,6 +404,7 @@ impl Request {
             | Kind::TopologyUpdate
             | Kind::RuleWatch
             | Kind::RuleWake
+            | Kind::RuleEndAck
             | Kind::RoleCheck => Self::Control(Control::parse(kind, data)?),
             Kind::Hello | Kind::Proof => return Err(Refusal),
             Kind::Releases => {
@@ -600,7 +601,7 @@ impl Reply {
             (Kind::RuleWatch, Self::RuleWake(w)) => encode(&w),
             (Kind::RoleCheck, Self::RoleLease(l)) => encode(&l),
             (Kind::RuleWake, Self::RuleAck(cursor)) => encode(&cursor),
-            (Kind::PathRelease | Kind::TopologyUpdate, Self::Ack) => Ok(vec![]),
+            (Kind::PathRelease | Kind::TopologyUpdate | Kind::RuleEndAck, Self::Ack) => Ok(vec![]),
             (Kind::Releases, Self::Releases(bytes)) => Ok(bytes),
             (Kind::Material, Self::Material(response)) => response.encode().ok_or(Refusal),
             (Kind::Stage, Self::Rows(image)) => image.encode(),

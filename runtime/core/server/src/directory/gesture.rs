@@ -254,6 +254,15 @@ fn rendered(
     let Action::Event(event) = i.action else {
         return None;
     };
+    if i.branch.is_some()
+        || i.client_event_id != message.client_event_id
+        || event.target.instance.as_slice() != message.instance
+        || event.target.handler != message.handler
+        || Some(event.plan_hash) != message.plan
+        || event.target.owning_row.as_ref().map(|r| r.as_slice()) != message.owning_row.as_deref()
+    {
+        return None;
+    }
     let Authority::Reviewed(review) = event.authority else {
         return None;
     };

@@ -97,6 +97,7 @@ async fn authenticate(
     challenge: &[u8],
     slot: u16,
     signer: u8,
+    live: bool,
 ) -> wire::Session {
     let Control::Challenge {
         nonce, identity, ..
@@ -110,7 +111,11 @@ async fn authenticate(
             formats: vec![1],
             profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
         }),
-        understands: vec!["base".into(), "d52".into()],
+        understands: if live {
+            vec!["base".into(), "d52".into(), "live-edits".into()]
+        } else {
+            vec!["base".into(), "d52".into()]
+        },
         requires: vec![],
         client_nonce,
         signing_key: key(signer).did().to_string(),
@@ -141,7 +146,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     let server = Server::start(temp.path(), 99).await;
     let (mut s, a) = signed_socket(&server).await;
     let challenge = exchange(&mut s, Further.encode()).await;
-    let b = authenticate(&mut s, &server, &challenge, 1, 1).await;
+    let b = authenticate(&mut s, &server, &challenge, 1, 1, false).await;
     assert_ne!(a.session_anchor, b.session_anchor);
     assert_ne!(
         a.welcome.as_ref().unwrap().micro_mac_key,
@@ -810,6 +815,23 @@ async fn installing_saves_require_a_signed_invocation() {
             SourceMessage::decode(&bytes)
         );
     }
+    let path = commonfabric_core_server::directory::sharded_path(
+        &temp.path().join("directory/data"),
+        id(10),
+    )
+    .join("space.sqlite");
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM signers WHERE public_key=?1",
+            [key(1).public_key().as_slice()],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        1
+    );
     assert_eq!(exchange(&mut s, raw).await[5], 19);
     drop(s);
     server.stop().await;
@@ -820,6 +842,9 @@ async fn signed_socket(server: &Server) -> (Socket, wire::Session) {
 }
 
 async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session) {
+    socket_features(server, signer, true).await
+}
+async fn socket_features(server: &Server, signer: u8, live: bool) -> (Socket, wire::Session) {
     let mut request = format!("ws://{}/ws", server.addr)
         .into_client_request()
         .unwrap();
@@ -832,7 +857,7 @@ async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session
         instance: [0; 32],
     };
     let challenge = receive(&mut s).await;
-    let a = authenticate(&mut s, server, &challenge, 0, signer).await;
+    let a = authenticate(&mut s, server, &challenge, 0, signer, live).await;
     (s, a)
 }
 
@@ -1084,6 +1109,247 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
         );
     }
     drop((reader, other_reader, socket, installer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+        space::arguments,
+    };
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    use commonfabric_core_ir::plan::decode_executable;
+    let dir = tempfile::tempdir().unwrap();
+    const REVIEWED: &str = r#"
+import { pattern, handler, type PatternState, type Default } from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
+"#;
+    let entry = "main.tsx".to_owned();
+    let modules = std::collections::BTreeMap::from([(entry.clone(), REVIEWED.to_owned())]);
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: entry.clone(),
+        modules: modules.clone(),
+        lock: None,
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    else {
+        panic!("Expected an executable")
+    };
+    let hash = compiled.plan_hash;
+    // Pin the lineage before startup so the saved plan has the configured hash.
+    let bundle = SourceBundle {
+        entry,
+        modules,
+        lock: Some(compiled.updated_lock.to_json().unwrap().into_bytes()),
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let handler = plan.interface.verbs.first_key_value().unwrap().0.0;
+    let view = plan.interface.outputs.first_key_value().unwrap().0.0;
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let instance: [u8; 32] = {
+        let save = SourceMessage::SavePattern {
+            request_id: 4,
+            space: target.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Check,
+            bundle,
+        };
+        let options = Options {
+            condition: Some(Condition::First),
+            client_event_id: Some(vec![1; 32]),
+            ..Default::default()
+        };
+        let reply = exchange(&mut owner, save.encode_with(&options).unwrap()).await;
+        let (response, _) = SourceMessage::decode_with(&reply).unwrap();
+        let SourceMessage::SavePatternResult {
+            result: SaveResult::Accepted {
+                lock, plan_hash, ..
+            },
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        assert_eq!(plan_hash, hash);
+        instantiate(&mut owner, target, &lock).await
+    };
+
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) =
+        socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let (standard, _) = socket_features(&server, 1, false).await;
+    let (mut standard, _) =
+        socket::subscription(standard, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let (second, other_session) = signed_socket(&server).await;
+    let (mut second, _) =
+        socket::subscription(second, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let mut setter = Setter::new(
+        session,
+        key(10).public_key(),
+        wire::Target {
+            instance,
+            handler,
+            owning_row: None,
+        },
+        hash,
+    )
+    .unwrap();
+    let signer = key(1);
+    let args = |text: &str| arguments(&[(0, call::Value::text(&text.into()))].into()).unwrap();
+    let t = now();
+    setter
+        .edit(&signer, t, [10; 16], 2, 1, args("Initial"))
+        .unwrap();
+    setter.settled([10; 16]);
+    let micro = setter
+        .edit(&signer, t + 1, [11; 16], 2, 2, args("Preview"))
+        .unwrap();
+    let preview = exchange(&mut browser, micro[0].clone()).await;
+    let (frame, _) = FrameMessage::decode_batch(&preview).unwrap();
+    assert!(frame.replies.is_empty(), "{frame:?}");
+    assert!(frame.deltas.is_empty());
+    let (_, pending) = FrameMessage::decode_live(&preview).unwrap();
+    assert_eq!(pending[0].kind, LiveKind::Provisional);
+    assert!(!pending[0].delta.is_empty());
+    let (_, peer_pending) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
+    assert_eq!(peer_pending[0].kind, LiveKind::Provisional);
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("directory/data"),
+        target.0,
+    )
+    .join("space.sqlite");
+    let db =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    let recorded = |id: u8| {
+        db.query_row(
+            "SELECT count(*) FROM events WHERE retry_key=?1",
+            [[id; 16]],
+            |r| r.get::<_, u64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(recorded(11), 0);
+    let sealed = exchange(&mut browser, setter.seal(&signer, now()).unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&sealed).unwrap();
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+    assert!(reply.deltas.is_empty(), "{reply:?}");
+    let (_, marks) = FrameMessage::decode_live(&sealed).unwrap();
+    assert_eq!(marks[0].kind, LiveKind::Sealed);
+    assert_eq!(marks[0].revision, pending[0].revision);
+    assert!(reply.seq > first.seq);
+    let (_, peer_marks) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
+    assert_eq!(peer_marks[0].kind, LiveKind::Sealed);
+    assert_eq!(recorded(11), 1);
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM signers WHERE public_key=?1",
+            [signer.public_key().as_slice()],
+            |r| r.get::<_, u64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    let ordinary = receive(&mut standard).await;
+    assert_eq!(
+        FrameMessage::decode_batch(&ordinary)
+            .unwrap()
+            .0
+            .deltas
+            .len(),
+        1
+    );
+    assert!(FrameMessage::decode_live(&ordinary).unwrap().1.is_empty());
+    setter.settled([11; 16]);
+    let micro = setter
+        .edit(&signer, t + 2, [12; 16], 3, 3, args("Temporary"))
+        .unwrap();
+    let (_, pending) =
+        FrameMessage::decode_live(&exchange(&mut browser, micro[0].clone()).await).unwrap();
+    assert_eq!(pending[0].kind, LiveKind::Provisional);
+    let (_, pending) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
+    assert_eq!(pending[0].kind, LiveKind::Provisional);
+    let (_, rollback) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
+    assert_eq!(rollback[0].kind, LiveKind::Reverted);
+    let packets = [receive(&mut browser).await, receive(&mut browser).await];
+    assert!(packets.iter().any(|b| {
+        wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([12; 16]))
+    }));
+    assert_eq!(recorded(12), 0);
+    // The newer writer remains visible when the older burst commits.
+    let mut other = Setter::new(
+        other_session,
+        key(10).public_key(),
+        wire::Target {
+            instance,
+            handler,
+            owning_row: None,
+        },
+        hash,
+    )
+    .unwrap();
+    let t = now();
+    other
+        .edit(&signer, t, [15; 16], 5, 1, args("Initial"))
+        .unwrap();
+    other.settled([15; 16]);
+    setter.disconnect();
+    setter.settled([12; 16]);
+    setter
+        .edit(&signer, t, [16; 16], 6, 4, args("Initial"))
+        .unwrap();
+    setter.settled([16; 16]);
+    let a = setter
+        .edit(&signer, t + 1, [13; 16], 7, 5, args("Older"))
+        .unwrap();
+    let b = other
+        .edit(&signer, t + 2, [14; 16], 8, 2, args("Newer"))
+        .unwrap();
+    let _ = exchange(&mut browser, a[0].clone()).await;
+    let _ = receive(&mut second).await;
+    let _ = exchange(&mut second, b[0].clone()).await;
+    let latest = FrameMessage::decode_live(&receive(&mut browser).await)
+        .unwrap()
+        .1;
+    assert_eq!(latest[0].kind, LiveKind::Provisional);
+    let commit = exchange(&mut browser, setter.seal(&signer, now()).unwrap()).await;
+    assert_eq!(
+        FrameMessage::decode_batch(&commit).unwrap().0.deltas.len(),
+        1
+    );
+    let rebased = FrameMessage::decode_live(&receive(&mut browser).await)
+        .unwrap()
+        .1;
+    assert_eq!(rebased[0].kind, LiveKind::Provisional);
+    assert!(rebased[0].revision > latest[0].revision);
+    let _ = receive(&mut second).await;
+    let _ = receive(&mut second).await;
+    let final_frame = exchange(&mut second, other.seal(&signer, now()).unwrap()).await;
+    let marks = FrameMessage::decode_live(&final_frame).unwrap().1;
+    assert_eq!(marks[0].kind, LiveKind::Sealed);
+    assert_eq!(marks[0].revision, rebased[0].revision);
+    assert_eq!((recorded(13), recorded(14)), (1, 1));
+    for _ in 0..2 {
+        let frame = receive(&mut standard).await;
+        assert_eq!(
+            FrameMessage::decode_batch(&frame).unwrap().0.deltas.len(),
+            1
+        );
+        assert!(FrameMessage::decode_live(&frame).unwrap().1.is_empty());
+    }
     server.stop().await;
 }
 

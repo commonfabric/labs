@@ -111,7 +111,15 @@ fn decode_with_generation<T>(
     bytes: &[u8],
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
 ) -> std::result::Result<(T, Option<u64>), DecodeError> {
-    decode_extended(bytes, read, &mut Vec::new(), &mut None).map(|(m, o)| (m, o.generation))
+    decode_extended(
+        bytes,
+        read,
+        &mut Vec::new(),
+        &mut None,
+        &mut None,
+        &mut Vec::new(),
+    )
+    .map(|(m, o)| (m, o.generation))
 }
 
 fn decode_extended<T>(
@@ -119,6 +127,8 @@ fn decode_extended<T>(
     read: impl FnOnce(&mut Reader<'_>, u8) -> Result<T>,
     ended: &mut Vec<(u32, u32)>,
     branch: &mut Option<u64>,
+    gap: &mut Option<u64>,
+    live: &mut Vec<LiveChange>,
 ) -> std::result::Result<(T, ReadOptions), DecodeError> {
     let mut r = Reader::new(bytes)?;
     let kind = r.u8()?;
@@ -145,6 +155,47 @@ fn decode_extended<T>(
                         .try_into()
                         .map_err(|_| CodecError("Invalid generation"))?,
                 ));
+            } else if kind == 5 && tag == 8 {
+                if !live.is_empty() {
+                    return Err(CodecError("Duplicate live changes").into());
+                }
+                let mut r = Reader::payload(&value);
+                *live = r.list(|r| {
+                    let sub_id = r.u32()?;
+                    let kind = match r.u8()? {
+                        0 => LiveKind::Provisional,
+                        1 => LiveKind::Sealed,
+                        2 => LiveKind::Reverted,
+                        _ => return Err(CodecError("Unknown live change")),
+                    };
+                    let revision = positive(r.u64()?)?;
+                    let positions = read_positions(r)?;
+                    let delta = r.blob()?;
+                    if (kind == LiveKind::Provisional) == delta.is_empty() {
+                        return Err(CodecError("Invalid live delta"));
+                    }
+                    Ok(LiveChange {
+                        sub_id,
+                        kind,
+                        revision,
+                        positions,
+                        delta,
+                    })
+                })?;
+                r.end()?;
+                if live.is_empty() {
+                    return Err(CodecError("Empty live changes").into());
+                }
+                distinct(live.iter().map(|c| c.sub_id))?;
+            } else if kind == 4 && tag == 7 {
+                if gap.is_some() {
+                    return Err(CodecError("Duplicate restore gap").into());
+                }
+                *gap = Some(positive(u64::from_le_bytes(
+                    value
+                        .try_into()
+                        .map_err(|_| CodecError("Invalid restore gap"))?,
+                ))?);
             } else if kind == 5 && tag == 5 {
                 if !ended.is_empty()
                     || value.is_empty()
@@ -182,6 +233,9 @@ fn decode_extended<T>(
             }
         }
     }
+    if gap.is_some_and(|g| g > options.generation.unwrap_or_default()) {
+        return Err(CodecError("Restore gap exceeds generation").into());
+    }
     options.once = once.unwrap_or(false);
     r.end()?;
     Ok((message, options))
@@ -189,10 +243,21 @@ fn decode_extended<T>(
 
 /// Adds the generation to a locally encoded subscribe, first or frame.
 pub fn with_generation(bytes: Vec<u8>, generation: u64) -> Result<Vec<u8>> {
-    with_extensions(bytes, generation, &[])
+    with_extensions(bytes, generation, &[], 0, &[])
 }
 
-fn with_extensions(mut bytes: Vec<u8>, generation: u64, ended: &[(u32, u32)]) -> Result<Vec<u8>> {
+/// Carries the last forced restore across subsequent complete restores.
+pub fn with_restore(bytes: Vec<u8>, generation: u64, gap: u64) -> Result<Vec<u8>> {
+    with_extensions(bytes, generation, &[], gap, &[])
+}
+
+fn with_extensions(
+    mut bytes: Vec<u8>,
+    generation: u64,
+    ended: &[(u32, u32)],
+    gap: u64,
+    live: &[LiveChange],
+) -> Result<Vec<u8>> {
     if bytes.len() < BODY_START + 4
         || bytes.len() > MAX_FRAME_BYTES - 13
         || !matches!(bytes[5], 0 | 4 | 5)
@@ -201,10 +266,21 @@ fn with_extensions(mut bytes: Vec<u8>, generation: u64, ended: &[(u32, u32)]) ->
         return Err(CodecError("Expected unextended position message"));
     }
     let end = bytes.len() - 4;
-    bytes[end..].copy_from_slice(&(1 + u32::from(!ended.is_empty())).to_le_bytes());
+    bytes[end..].copy_from_slice(
+        &(1 + u32::from(!ended.is_empty()) + u32::from(gap != 0) + u32::from(!live.is_empty()))
+            .to_le_bytes(),
+    );
     bytes.push(2);
     bytes.extend_from_slice(&8u32.to_le_bytes());
     bytes.extend_from_slice(&generation.to_le_bytes());
+    if gap != 0 {
+        if bytes[5] != 4 || gap > generation || bytes.len() > MAX_FRAME_BYTES - 13 {
+            return Err(CodecError("Invalid first restore gap"));
+        }
+        bytes.push(7);
+        bytes.extend(8u32.to_le_bytes());
+        bytes.extend(gap.to_le_bytes());
+    }
     if !ended.is_empty() {
         if ended.len() > 65536 || bytes.len() + 5 + 8 * ended.len() > MAX_FRAME_BYTES {
             return Err(CodecError("Too many subscription refusals"));
@@ -215,6 +291,26 @@ fn with_extensions(mut bytes: Vec<u8>, generation: u64, ended: &[(u32, u32)]) ->
             bytes.extend(sub.to_le_bytes());
             bytes.extend(positive(request)?.to_le_bytes());
         }
+    }
+    if !live.is_empty() {
+        let mut w = Writer::payload();
+        w.list(live, |w, c| {
+            w.u32(c.sub_id)?;
+            w.u8(c.kind as u8)?;
+            w.u64(positive(c.revision)?)?;
+            write_positions(w, c.positions)?;
+            if (c.kind == LiveKind::Provisional) == c.delta.is_empty() {
+                return Err(CodecError("Invalid live delta"));
+            }
+            w.blob(&c.delta)
+        })?;
+        let body = w.finish();
+        if bytes.len() + 5 + body.len() > MAX_FRAME_BYTES {
+            return Err(CodecError("Oversized live frame"));
+        }
+        bytes.push(8);
+        bytes.extend((body.len() as u32).to_le_bytes());
+        bytes.extend(body);
     }
     let len = (bytes.len() - BODY_START) as u32;
     bytes[BODY_START - 4..BODY_START].copy_from_slice(&len.to_le_bytes());
@@ -381,6 +477,23 @@ pub struct FirstMessage {
 pub struct SubscriptionDelta {
     pub sub_id: u32,
     pub request_id: Option<u32>,
+    pub positions: Positions,
+    pub delta: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum LiveKind {
+    Provisional,
+    Sealed,
+    Reverted,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveChange {
+    pub sub_id: u32,
+    pub kind: LiveKind,
+    pub revision: u64,
     pub positions: Positions,
     pub delta: Vec<u8>,
 }
@@ -618,6 +731,8 @@ impl ClientMessage {
             |r, k| read_client_scoped(r, k, &mut event_branch),
             &mut Vec::new(),
             &mut branch,
+            &mut None,
+            &mut Vec::new(),
         )?;
         if options.generation.is_some()
             && matches!(
@@ -658,15 +773,58 @@ impl FrameMessage {
         }
     }
 
-    /// Tag five ends demand at the same delivery ordinal as the batch.
-    pub fn encode_batch(self, generation: u64, ended: &[(u32, u32)]) -> Result<Vec<u8>> {
+    /// VIEW-93 changes travel separately from confirmed deltas so a reader
+    /// without live-root support cannot apply an unsealed row as durable.
+    pub fn encode_live(
+        self,
+        generation: u64,
+        ended: &[(u32, u32)],
+        changes: &[LiveChange],
+    ) -> Result<Vec<u8>> {
         distinct(
             self.deltas
                 .iter()
                 .map(|d| d.sub_id)
-                .chain(ended.iter().map(|p| p.0)),
+                .chain(ended.iter().map(|p| p.0))
+                .chain(changes.iter().map(|c| c.sub_id)),
         )?;
-        with_extensions(ServerMessage::Frame(self).encode()?, generation, ended)
+        with_extensions(
+            ServerMessage::Frame(self).encode()?,
+            generation,
+            ended,
+            0,
+            changes,
+        )
+    }
+
+    /// Tag five ends demand at the same delivery ordinal as the batch.
+    pub fn encode_batch(self, generation: u64, ended: &[(u32, u32)]) -> Result<Vec<u8>> {
+        self.encode_live(generation, ended, &[])
+    }
+
+    pub fn decode_live(bytes: &[u8]) -> std::result::Result<(Self, Vec<LiveChange>), DecodeError> {
+        let mut live = Vec::new();
+        let mut ended = Vec::new();
+        let (ServerMessage::Frame(frame), _) = decode_extended(
+            bytes,
+            read_server,
+            &mut ended,
+            &mut None,
+            &mut None,
+            &mut live,
+        )?
+        else {
+            return Err(CodecError("Expected live frame").into());
+        };
+        distinct(
+            frame
+                .deltas
+                .iter()
+                .map(|d| d.sub_id)
+                .chain(ended.iter().map(|p| p.0))
+                .chain(live.iter().map(|c| c.sub_id)),
+        )?;
+        Ok((frame, live))
     }
 
     /// Decodes subscription refusals alongside the surviving deltas.
@@ -674,8 +832,14 @@ impl FrameMessage {
         bytes: &[u8],
     ) -> std::result::Result<(Self, Vec<RefusalMessage>), DecodeError> {
         let mut ended = Vec::new();
-        let (ServerMessage::Frame(frame), _) =
-            decode_extended(bytes, read_server, &mut ended, &mut None)?
+        let (ServerMessage::Frame(frame), _) = decode_extended(
+            bytes,
+            read_server,
+            &mut ended,
+            &mut None,
+            &mut None,
+            &mut Vec::new(),
+        )?
         else {
             return Err(CodecError("Expected a frame").into());
         };
@@ -767,6 +931,32 @@ impl ServerMessage {
         bytes: &[u8],
     ) -> std::result::Result<(Self, Option<u64>), DecodeError> {
         decode_with_generation(bytes, read_server)
+    }
+
+    /// Reads the durable generation and forced gap from a first response.
+    pub fn decode_restore(
+        bytes: &[u8],
+    ) -> std::result::Result<(Self, crate::outcome_query::RestoreGeneration), DecodeError> {
+        let mut journal_gap_gen = None;
+        let (message, options) = decode_extended(
+            bytes,
+            read_server,
+            &mut Vec::new(),
+            &mut None,
+            &mut journal_gap_gen,
+            &mut Vec::new(),
+        )?;
+        if !matches!(message, Self::First(_)) {
+            return Err(CodecError("Expected first").into());
+        }
+        let generation = options.generation.ok_or(CodecError("Missing generation"))?;
+        Ok((
+            message,
+            crate::outcome_query::RestoreGeneration {
+                generation,
+                journal_gap_gen,
+            },
+        ))
     }
 
     /// Decodes one server message or signals an opaque kind to skip.

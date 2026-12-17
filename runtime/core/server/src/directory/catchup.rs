@@ -22,6 +22,22 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod mounted;
+pub(super) use mounted::Mounted;
+
+pub(super) fn projection_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+#[derive(Default)]
+struct Execution<'a> {
+    turns: Option<&'a Turns>,
+    live: Option<(SpaceId, &'a mut binding::Store)>,
+    reservation: Option<mounted::Reservation>,
+}
+
 pub type Export = (SpaceId, ExportKey);
 pub type Rows = BTreeMap<[u8; 32], Option<Row>>;
 
@@ -81,6 +97,7 @@ impl Invalidation {
     }
 }
 
+#[derive(Clone)]
 pub struct BoundRange {
     pub relation: RelationKey,
     pub index: Index,
@@ -90,6 +107,7 @@ pub struct BoundRange {
     pub upper: Vec<Option<Value>>,
 }
 
+#[derive(Clone)]
 pub struct Input {
     pub source: Export,
     pub ranges: Vec<BoundRange>,
@@ -350,6 +368,7 @@ fn source_batch(
     Ok(start)
 }
 
+#[derive(Clone)]
 pub struct Node {
     pub id: SpaceId,
     pub path: PathBuf,
@@ -447,25 +466,38 @@ impl CatchupStep<'_> {
         deadline: Instant,
         idle: impl Fn() -> bool,
     ) -> HostResult<Option<CatchupWork>> {
-        let deadline = deadline.min(Instant::now() + IDLE_BUDGET);
-        if !idle() || Instant::now() >= deadline {
-            return Ok(None);
+        resume(
+            &self.permit,
+            &self.result,
+            &mut self.running,
+            deadline,
+            idle,
+        )
+    }
+}
+
+fn resume(
+    permit: &mpsc::Sender<Instant>,
+    result: &mpsc::Receiver<HostResult<Option<CatchupWork>>>,
+    running: &mut bool,
+    deadline: Instant,
+    idle: impl Fn() -> bool,
+) -> HostResult<Option<CatchupWork>> {
+    let deadline = deadline.min(Instant::now() + IDLE_BUDGET);
+    if !idle() || Instant::now() >= deadline {
+        return Ok(None);
+    }
+    if !*running {
+        permit.send(deadline)?;
+        *running = true;
+    }
+    match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => {
+            *running = false;
+            result
         }
-        if !self.running {
-            self.permit.send(deadline)?;
-            self.running = true;
-        }
-        match self
-            .result
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(result) => {
-                self.running = false;
-                result
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("Catch-up worker stopped".into()),
-        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("Catch-up worker stopped".into()),
     }
 }
 
@@ -513,7 +545,7 @@ impl ColdCatchup {
         now: u64,
         engine: &mut impl ColdEngine,
     ) -> HostResult<BTreeMap<SpaceId, Work>> {
-        self.execute(nodes, demand, now, engine, None)
+        self.execute(nodes, demand, now, engine, Execution::default())
     }
 
     /// Start on an idle worker. Dropping the continuation stops the worker at
@@ -530,7 +562,16 @@ impl ColdCatchup {
         let turns = Turns { permits, results };
         let worker = thread::Builder::new().spawn_scoped(scope, move || {
             if turns.wait().is_ok() {
-                let work = self.execute(nodes, Demand::Sustained, now, engine, Some(&turns));
+                let work = self.execute(
+                    nodes,
+                    Demand::Sustained,
+                    now,
+                    engine,
+                    Execution {
+                        turns: Some(&turns),
+                        ..Default::default()
+                    },
+                );
                 let _ = turns.results.send(work.map(Some));
             }
         })?;
@@ -548,7 +589,11 @@ impl ColdCatchup {
         demand: Demand,
         now: u64,
         engine: &mut impl ColdEngine,
-        turns: Option<&Turns>,
+        Execution {
+            turns,
+            mut live,
+            reservation,
+        }: Execution<'_>,
     ) -> HostResult<CatchupWork> {
         let mut depth = BTreeMap::new();
         for n in nodes {
@@ -697,7 +742,13 @@ impl ColdCatchup {
                         let total = work.entry(node.id).or_default();
                         if let Some(turns) = turns {
                             let (next, complete) = persist_background(
-                                node, engine, read, updates, outputs, turns, total,
+                                node,
+                                engine,
+                                read,
+                                (updates, outputs),
+                                turns,
+                                reservation.as_ref(),
+                                total,
                             )?;
                             reads.insert(node.id, next);
                             if !complete {
@@ -715,8 +766,11 @@ impl ColdCatchup {
                                 continue 'nodes;
                             }
                         } else {
+                            // A later wave can reserve this ancestor without taking
+                            // its writer. Serialize the final check and commit.
+                            let _waves = reservation.as_ref().map(|r| r.validate()).transpose()?;
                             *total += read.take_work();
-                            *total += read.catch_up(|writer| {
+                            let persist = |writer: &Writer<'_>| {
                                 engine.persist(node.id, writer, &updates)?;
                                 writer.trim_export_changes()?;
                                 for u in &updates {
@@ -726,7 +780,14 @@ impl ColdCatchup {
                                     publish(writer, key, delta)?;
                                 }
                                 Ok(())
-                            })?;
+                            };
+                            if let Some((_, store)) = live.as_mut().filter(|(id, _)| *id == node.id)
+                            {
+                                drop(read);
+                                store.write(persist)?;
+                            } else {
+                                *total += read.catch_up(persist)?;
+                            }
                             reads.insert(node.id, ParkedRead::open(&node.path)?);
                         }
                     }
@@ -744,15 +805,23 @@ impl ColdCatchup {
             let total = work.entry(id).or_default();
             *total += read.take_work();
             if engine.owes_skip_audit(id) {
+                let _waves = reservation.as_ref().map(|r| r.validate()).transpose()?;
                 use commonfabric_core_store::sequencer::Sequencer;
-                let (mut store, mut state) = read.promote(Default::default())?;
-                let mut writer = Sequencer::resume(&mut store, &mut state);
+                let (mut parked, mut state);
+                let mut writer =
+                    if let Some((_, store)) = live.as_mut().filter(|(space, _)| *space == id) {
+                        drop(read);
+                        Sequencer::open(store, Default::default())?
+                    } else {
+                        (parked, state) = read.promote(Default::default())?;
+                        Sequencer::resume(&mut parked, &mut state)
+                    };
                 let batch = writer.durable().batch;
                 engine.commit_skip_audit(id, &mut writer)?;
                 if writer.durable().batch == batch {
                     return Err("Skip audit did not commit".into());
                 }
-                *total += store.take_work();
+                *total += writer.store().take_work();
             }
         }
         Ok(work)
@@ -782,9 +851,9 @@ fn persist_background(
     node: &Node,
     engine: &impl ColdEngine,
     read: ParkedRead,
-    updates: Vec<Refresh>,
-    outputs: BTreeMap<ExportKey, TransientExportDelta>,
+    (updates, outputs): (Vec<Refresh>, BTreeMap<ExportKey, TransientExportDelta>),
     turns: &Turns,
+    reservation: Option<&mounted::Reservation>,
     total: &mut Work,
 ) -> HostResult<(ParkedRead, bool)> {
     let head = read.head().clone();
@@ -830,6 +899,9 @@ fn persist_background(
         return Ok((read, false));
     }
     *total += read.take_work();
+    // Serialize validation and commit, releasing the wave mutex before
+    // yielding to the next idle permit.
+    let waves = reservation.map(|r| r.validate()).transpose()?;
     *total += read.catch_up(|writer| {
         for (mut update, pages) in staged {
             for rows in pages {
@@ -852,6 +924,7 @@ fn persist_background(
         writer.trim_export_changes()?;
         Ok(())
     })?;
+    drop(waves);
     checkpoint(Some(turns))?;
     let read = ParkedRead::open(&node.path)?;
     let complete = read.head() == &head && read.writer_version()? == (file, epoch + 1);
@@ -950,10 +1023,13 @@ mod tests {
         params_digest: [0; 32],
     };
 
+    #[derive(Clone)]
     struct Projection {
         relation: RelationKey,
         live: Option<[PathBuf; 2]>,
         interrupt: bool,
+        reserve: Option<std::sync::Weak<crate::directory::create::Shared>>,
+        publishes: bool,
     }
 
     impl Projection {
@@ -981,6 +1057,13 @@ mod tests {
             _: &Snapshot<'_>,
             inputs: &[Refresh],
         ) -> HostResult<BTreeMap<ExportKey, TransientExportDelta>> {
+            if let Some(host) = self.reserve.take() {
+                let host = host.upgrade().unwrap();
+                let mut waves = host.waves.lock().unwrap();
+                waves.reserve(&[HUB].into(), &Default::default());
+                // Even a reservation released before persist invalidates the read.
+                waves.reserved.remove(&HUB);
+            }
             if let Some([source, hub]) = self.live.take() {
                 let mut mark = inputs[0].watermark.clone();
                 let row = self.row(0, 2);
@@ -997,6 +1080,16 @@ mod tests {
                     w.absorb(KEY, &mark)
                 })?;
             }
+            if self.publishes {
+                return Ok([(
+                    KEY,
+                    TransientExportDelta {
+                        full: true,
+                        rows: Default::default(),
+                    },
+                )]
+                .into());
+            }
             Ok(BTreeMap::new())
         }
 
@@ -1008,6 +1101,20 @@ mod tests {
                 w.upsert(self.relation, row)?;
             }
             Ok(())
+        }
+    }
+
+    impl crate::directory::Directory {
+        pub(in crate::directory) fn bind_test_input(&self, id: SpaceId) -> HostResult<SpaceId> {
+            let temp = tempfile::tempdir()?;
+            let ([source, hub], engine) = setup(temp.path());
+            let path = crate::directory::sharded_path(&self.shared.root.join("data"), SOURCE);
+            std::fs::create_dir_all(&path)?;
+            std::fs::rename(source.path, path.join("space.sqlite"))?;
+            let mut inputs = hub.inputs;
+            inputs[0].ranges.clear();
+            self.bind_cold_projection(id, inputs, engine)?;
+            Ok(SOURCE)
         }
     }
 
@@ -1028,6 +1135,8 @@ mod tests {
             relation,
             live: None,
             interrupt: false,
+            reserve: None,
+            publishes: false,
         };
         let mut nodes = ids.map(|id| {
             let path = root.join(id[0].to_string());
@@ -1074,6 +1183,280 @@ mod tests {
             while job.resume(Instant::now() + IDLE_BUDGET, || true)?.is_none() {}
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_wave_during_budgeted_reevaluation_defers_the_background_commit() -> HostResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let host = &directory.shared;
+        let ([source, hub], mut engine) = setup(root.path());
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        for node in [&source, &hub] {
+            std::fs::create_dir_all(path(node.id).parent().unwrap())?;
+            std::fs::rename(&node.path, path(node.id))?;
+        }
+        engine.reserve = Some(std::sync::Arc::downgrade(host));
+        directory.bind_cold_projection(HUB, hub.inputs, engine.clone())?;
+        let mut cold = host.cold.lock().unwrap();
+        cold.sweep.mode = BackgroundCatchup::Budgeted;
+        cold.sweep.advanced(
+            HUB,
+            &mut ExportMetrics {
+                parked: 2,
+                wakes: 1,
+                ..Default::default()
+            },
+            1,
+        );
+        let mut drain = || -> HostResult<()> {
+            while !cold.sweep.queue.is_empty() {
+                cold.idle(host)?;
+            }
+            Ok(())
+        };
+        assert!(projection_busy(&*drain().unwrap_err()));
+        let read = ParkedRead::open(path(HUB))?;
+        assert!(read.snapshot().watermark(SOURCE, KEY)?.is_none());
+        assert!(read.snapshot().get(engine.relation, &[0; 32])?.is_none());
+        drop(read);
+        drain()?;
+        let read = ParkedRead::open(path(HUB))?;
+        assert!(read.snapshot().watermark(SOURCE, KEY)?.is_some());
+        assert_eq!(
+            read.snapshot().get(engine.relation, &[0; 32])?,
+            Some(engine.row(0, 1))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_wave_reserving_an_ancestor_during_reevaluation_aborts_the_refresh() -> HostResult<()> {
+        const END: SpaceId = [4; 32];
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let ([source, hub, mut end], engine) = setup_nodes(root.path(), [SOURCE, HUB, END]);
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        for node in [&source, &hub, &end] {
+            std::fs::create_dir_all(path(node.id).parent().unwrap())?;
+            std::fs::rename(&node.path, path(node.id))?;
+        }
+        let first = end.inputs.remove(0);
+        directory.bind_cold_projection(END, end.inputs, engine.clone())?;
+        directory.bind_cold_projection(
+            HUB,
+            vec![first],
+            Projection {
+                reserve: Some(std::sync::Arc::downgrade(&directory.shared)),
+                ..engine.clone()
+            },
+        )?;
+        let error = directory.shared.catch_up(END).unwrap_err();
+        assert!(projection_busy(&*error));
+        let read = ParkedRead::open(path(HUB))?;
+        assert!(read.snapshot().watermark(SOURCE, KEY)?.is_none());
+        assert!(read.snapshot().get(engine.relation, &[0; 32])?.is_none());
+        drop(read);
+        directory.shared.catch_up(END)?;
+        assert!(
+            ParkedRead::open(path(HUB))?
+                .snapshot()
+                .watermark(SOURCE, KEY)?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parked_chain_refreshes_the_intermediate_export_before_the_leaf_reads() -> HostResult<()> {
+        const END: SpaceId = [4; 32];
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let ([source, hub, mut end], engine) = setup_nodes(root.path(), [SOURCE, HUB, END]);
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        for node in [&source, &hub, &end] {
+            std::fs::create_dir_all(path(node.id).parent().unwrap())?;
+            std::fs::rename(&node.path, path(node.id))?;
+        }
+        let first = end.inputs.remove(0);
+        directory.bind_cold_projection(END, end.inputs, engine.clone())?;
+        directory.bind_cold_projection(
+            HUB,
+            vec![first],
+            Projection {
+                publishes: true,
+                ..engine.clone()
+            },
+        )?;
+        directory.shared.catch_up(END)?;
+        assert_eq!(
+            ParkedRead::open(path(END))?
+                .snapshot()
+                .get(engine.relation, &[0; 32])?,
+            Some(engine.row(0, 1))
+        );
+        ParkedRead::open(path(SOURCE))?.catch_up(|w| {
+            w.upsert(engine.relation, &engine.row(0, 2))?;
+            w.advance_export(KEY)?;
+            Ok(())
+        })?;
+        directory.shared.catch_up(END)?;
+        assert_eq!(
+            ParkedRead::open(path(END))?
+                .snapshot()
+                .get(engine.relation, &[0; 32])?,
+            Some(engine.row(0, 2))
+        );
+        assert_eq!(directory.open_spaces(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn cold_leaf_reads_updated_rows_through_an_open_hub() -> HostResult<()> {
+        use commonfabric_core_identity::SigningKey;
+        use commonfabric_core_store::events::PrincipalId;
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(
+            root.path(),
+            crate::directory::CreationPolicy {
+                default: Some(3),
+                ..Default::default()
+            },
+        )?;
+        let create = |n| -> HostResult<SpaceId> {
+            let key = SigningKey::from_seed(&[n; 32]);
+            let id = key.did().digest();
+            let mut g = commonfabric_core_abi::space::Genesis {
+                space_id: id,
+                first_owner: id,
+                root: None,
+                created_at_ms: 0,
+                signature: vec![],
+            };
+            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            directory.create(PrincipalId(id), &g)?;
+            Ok(id)
+        };
+        let (source, hub, leaf) = (create(1)?, create(2)?, create(3)?);
+        directory.park_idle(Duration::ZERO)?;
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        let plan = fixture::fixture();
+        let engine = Projection {
+            relation: RelationKey {
+                lineage: plan.header.lineage,
+                relation: fixture::REL,
+            },
+            live: None,
+            interrupt: false,
+            reserve: None,
+            publishes: true,
+        };
+        for id in [source, hub, leaf] {
+            let mut store = Store::open(path(id))?;
+            store.install_plan(&plan)?;
+            store.park()?;
+        }
+        for (input, output) in [(source, hub), (hub, leaf)] {
+            directory.bind_cold_projection(
+                output,
+                vec![Input {
+                    source: (input, KEY),
+                    bucket_ms: None,
+                    ranges: vec![BoundRange {
+                        relation: engine.relation,
+                        index: Index::Owner,
+                        visibility: 0,
+                        prefix: vec![],
+                        lower: vec![],
+                        upper: vec![],
+                    }],
+                }],
+                engine.clone(),
+            )?;
+        }
+        let write = |value| {
+            ParkedRead::open(path(source))?.catch_up(|w| {
+                w.upsert(engine.relation, &engine.row(0, value))?;
+                w.advance_export(KEY)?;
+                Ok(())
+            })
+        };
+        let open = |id| -> HostResult<Row> {
+            let mut turn = directory.shared.available(id).unwrap();
+            turn.slot.wake(&directory.shared, id)?;
+            let live = turn.slot.live.as_ref().unwrap();
+            Ok(live
+                .core
+                .store()
+                .read(|s| s.get(engine.relation, &[0; 32]))?
+                .unwrap())
+        };
+        write(1)?;
+        assert_eq!(open(hub)?, engine.row(0, 1));
+        assert_eq!(directory.open_spaces(), 1);
+        write(2)?;
+        let stale = directory.shared.discover_chain(leaf)?;
+        directory.bind_cold_projection(
+            hub,
+            vec![Input {
+                source: (source, KEY),
+                bucket_ms: None,
+                ranges: vec![BoundRange {
+                    relation: engine.relation,
+                    index: Index::Owner,
+                    visibility: 0,
+                    prefix: vec![],
+                    lower: vec![],
+                    upper: vec![],
+                }],
+            }],
+            engine.clone(),
+        )?;
+        assert!(directory.shared.refresh_chain(leaf, stale).is_err());
+        assert_eq!(open(hub)?, engine.row(0, 1));
+        assert_eq!(open(leaf)?, engine.row(0, 2));
+        assert_eq!(open(hub)?, engine.row(0, 2));
+        assert_eq!(directory.open_spaces(), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn directory_catches_up_a_bound_export_before_opening_its_writer() -> HostResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let ([source, hub], engine) = setup(root.path());
+        for node in [&source, &hub] {
+            let dir = crate::directory::sharded_path(&root.path().join("data"), node.id);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::rename(&node.path, dir.join("space.sqlite"))?;
+        }
+        directory.bind_cold_projection(HUB, hub.inputs, engine)?;
+        let db =
+            crate::directory::sharded_path(&root.path().join("data"), HUB).join("space.sqlite");
+        assert!(
+            ParkedRead::open(&db)?
+                .snapshot()
+                .watermark(SOURCE, KEY)?
+                .is_none()
+        );
+        assert!(
+            directory
+                .dependency_catalog()
+                .parked_wakes(SOURCE)?
+                .is_empty()
+        );
+        directory.shared.catch_up(HUB)?;
+        let read = ParkedRead::open(db)?;
+        assert_eq!(
+            read.snapshot().watermark(SOURCE, KEY)?.unwrap().export_rev,
+            1
+        );
+        assert_eq!(directory.open_spaces(), 0);
+        Ok(())
     }
 
     #[test]

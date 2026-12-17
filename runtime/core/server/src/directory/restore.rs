@@ -436,8 +436,12 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     }
     for record in &state.authority {
         if !log.query_row(
-            "SELECT EXISTS(SELECT 1 FROM history WHERE position=? AND record=?)",
-            params![record.position, rmp_serde::to_vec_named(record)?],
+            "SELECT EXISTS(SELECT 1 FROM history WHERE position=? AND record IN (?,?))",
+            params![
+                record.position,
+                rmp_serde::to_vec_named(record)?,
+                rmp_serde::to_vec(record)?
+            ],
             |r| r.get::<_, bool>(0),
         )? {
             return Ok(false);
@@ -455,12 +459,14 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     for attempt in &state.attempts {
         if !log.query_row(
             "SELECT EXISTS(SELECT 1 FROM dispatch
-                WHERE id=? AND attempt=? AND terminal=? AND record=?)",
+                WHERE id IN (?,?) AND attempt=? AND terminal=? AND record IN (?,?))",
             params![
                 rmp_serde::to_vec_named(&attempt.reservation.idempotency_key)?,
+                rmp_serde::to_vec(&attempt.reservation.idempotency_key)?,
                 attempt.number,
                 attempt.egress.is_some(),
-                rmp_serde::to_vec_named(attempt)?
+                rmp_serde::to_vec_named(attempt)?,
+                rmp_serde::to_vec(attempt)?
             ],
             |row| row.get::<_, bool>(0),
         )? {
@@ -569,10 +575,13 @@ pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
 // A rule firing changes the pending event's batch when it settles. Preserve
 // its source before that update, then bind the retries to the outbox request
 // in the same transaction as the effect. Ordinary batches never open the log.
-fn install_origins(database: &Path) -> HostResult<()> {
+pub(super) fn install_origins(database: &Path) -> HostResult<()> {
     let mut connection = space_writer(database)?;
     let db = connection.transaction()?;
     db.execute_batch("
+      CREATE TABLE IF NOT EXISTS engine_intent(
+        slot INTEGER PRIMARY KEY CHECK(slot=1),generation INTEGER,position INTEGER,
+        writer BLOB NOT NULL, targets BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS rule_sources(batch INTEGER,source INTEGER,PRIMARY KEY(batch,source));
       CREATE TABLE IF NOT EXISTS rule_origins(
         source INTEGER,ingress INTEGER,principal BLOB,target BLOB,retry_key BLOB,
@@ -597,6 +606,18 @@ fn install_origins(database: &Path) -> HostResult<()> {
       DROP TRIGGER IF EXISTS remember_deferred_issue_source;
       DROP TRIGGER IF EXISTS remember_issue_source;
       DROP TABLE IF EXISTS issue_scans;
+      CREATE TABLE IF NOT EXISTS deferred_issue_scans(ingress INTEGER PRIMARY KEY, scan BLOB NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS finish_deferred_scan AFTER UPDATE OF outcome ON events
+      WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL AND OLD.retry_key IS NULL
+      BEGIN DELETE FROM deferred_issue_scans WHERE ingress=NEW.ingress; END;
+      CREATE TABLE IF NOT EXISTS issue_writers(target BLOB PRIMARY KEY,writer BLOB NOT NULL);
+      DROP TRIGGER IF EXISTS consume_issue_writer;
+      CREATE TABLE IF NOT EXISTS queued_issues(
+        target BLOB PRIMARY KEY, cause INTEGER NOT NULL, instance BLOB, handler INTEGER, marker BLOB);
+      CREATE INDEX IF NOT EXISTS issue_cause ON queued_issues(cause);
+      CREATE TRIGGER IF NOT EXISTS consume_queued_issue AFTER INSERT ON events
+      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
+      BEGIN DELETE FROM queued_issues WHERE target=NEW.target; END;
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
@@ -631,24 +652,192 @@ fn install_origins(database: &Path) -> HostResult<()> {
     Ok(())
 }
 
-/// Pins the first scan of each unmarked candidate before the scan can settle.
-/// The marker includes the user for per-user rules. A per-space marker can
-/// fire under another writer after the original scan has been trimmed.
-pub(super) fn remember_issue_sources(
+// One engine write owns the space turn. Record its starting cut before
+// execution so a crash on either side of the commit is distinguishable.
+pub(super) fn stage_engine_intent(
+    store: &binding::Store,
+    writer: &super::routing::RuleWriter,
+    targets: &std::collections::BTreeSet<super::SpaceId>,
+) -> HostResult<()> {
+    let head = store.read(|s| s.image_positions())?;
+    space_writer(store.path())?.execute(
+        "INSERT INTO engine_intent VALUES(1,?,?,?,?)",
+        params![
+            head.generation,
+            head.space_position,
+            rmp_serde::to_vec(writer)?,
+            rmp_serde::to_vec(targets)?
+        ],
+    )?;
+    Ok(())
+}
+
+// The catalog deduplicates the cut if recovery repeats the handoff.
+pub(super) fn transfer_engine_intent(
+    store: &binding::Store,
+    source: super::SpaceId,
+    catalog: &super::catalog::Catalog,
+) -> HostResult<Option<super::catalog::RuleCut>> {
+    let Some((generation, before, writer, targets)) = reader(store.path())?
+        .query_row(
+            "SELECT generation,position,writer,targets FROM engine_intent WHERE slot=1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let head = store.read(|s| s.image_positions())?;
+    let position = head.space_position;
+    let mut cut = None;
+    if generation == head.generation && position > before {
+        catalog.queue_rules(
+            source,
+            (generation, position),
+            &rmp_serde::from_slice(&writer)?,
+            &rmp_serde::from_slice(&targets)?,
+        )?;
+        cut = Some(super::catalog::RuleCut {
+            source,
+            generation,
+            position,
+        });
+    }
+    space_writer(store.path())?.execute("DELETE FROM engine_intent", [])?;
+    Ok(cut)
+}
+
+// The internal event retains the original batch and plan. Its ingress
+// identifies the exact candidates still eligible on a later projection.
+#[derive(Serialize, Deserialize)]
+pub(super) struct DeferredScan {
+    pub writer: super::routing::RuleWriter,
+    pub deadline: u64,
+    pub targets: std::collections::BTreeSet<Vec<u8>>,
+}
+
+// Only a still-pending local source identifies a withdrawn candidate.
+// Refused events consume the source and retain their writer pin.
+pub(super) fn settle_withdrawn(
     database: &Path,
     batch: u64,
-    targets: impl Iterator<Item = EventTarget>,
+    withdrawn: &std::collections::BTreeSet<Vec<u8>>,
 ) -> HostResult<()> {
-    let mut connection = space_writer(database)?;
-    let tx = connection.transaction()?;
-    {
-        let mut remember =
-            tx.prepare("INSERT OR IGNORE INTO issue_sources(target,source) VALUES(?,?)")?;
-        for target in targets {
-            remember.execute(params![target.encode(), batch])?;
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for key in withdrawn {
+        if tx.execute(
+            "DELETE FROM issue_sources WHERE target=? AND source=?",
+            params![key, batch],
+        )? == 1
+        {
+            tx.execute("DELETE FROM issue_writers WHERE target=?", [key])?;
         }
     }
     tx.commit()?;
+    Ok(())
+}
+
+pub(super) fn defer_scan(database: &Path, ingress: u64, scan: &DeferredScan) -> HostResult<()> {
+    space_writer(database)?.execute(
+        "INSERT OR REPLACE INTO deferred_issue_scans VALUES(?,?)",
+        params![ingress, rmp_serde::to_vec(scan)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn deferred_scan(database: &Path, ingress: u64) -> HostResult<Option<DeferredScan>> {
+    use rusqlite::OptionalExtension;
+    let bytes: Option<Vec<u8>> = reader(database)?
+        .query_row(
+            "SELECT scan FROM deferred_issue_scans WHERE ingress=?",
+            [ingress],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(bytes.map(|b| rmp_serde::from_slice(&b)).transpose()?)
+}
+
+/// Pin a marker before checking the interval budget. Later scans may
+/// observe the same key but cannot substitute their own authority.
+pub(super) fn issue_writers(
+    database: &Path,
+    batch: Option<u64>,
+    cause: Option<i64>,
+    writer: &super::routing::RuleWriter,
+    targets: impl Iterator<Item = EventTarget>,
+) -> HostResult<Vec<(super::routing::RuleWriter, bool)>> {
+    let mut connection = space_writer(database)?;
+    let tx = connection.transaction()?;
+    let mut writers = Vec::new();
+    let bytes = rmp_serde::to_vec(writer)?;
+    for target in targets {
+        let key = target.encode();
+        if tx.execute(
+            "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
+            params![key, bytes],
+        )? == 1
+        {
+            if let Some(batch) = batch {
+                tx.execute(
+                    "INSERT OR IGNORE INTO issue_sources VALUES(?,?)",
+                    params![key, batch],
+                )?;
+            }
+            if let Some(id) = cause {
+                tx.execute(
+                    "INSERT INTO queued_issues VALUES(?,?,?,?,?)",
+                    params![key, id, target.instance, target.handler, target.owning_row],
+                )?;
+            }
+        }
+        // Even the same principal can have several cuts in flight. A
+        // response scan cannot take ownership of an earlier rule cause.
+        let (stored, owns): (Vec<u8>, bool) = tx.query_row(
+            "SELECT writer,
+                NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
+                AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
+             FROM issue_writers WHERE target=?1",
+            params![key, batch, cause],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        writers.push((rmp_serde::from_slice(&stored)?, owns));
+    }
+    tx.commit()?;
+    Ok(writers)
+}
+
+pub(super) fn queued_issues(database: &Path, cause: i64) -> HostResult<Vec<EventTarget>> {
+    let db = reader(database)?;
+    let mut stmt = db.prepare(
+        "SELECT instance,handler,marker FROM queued_issues WHERE cause=? ORDER BY target",
+    )?;
+    Ok(stmt
+        .query_map([cause], |row| {
+            Ok(EventTarget {
+                instance: row.get(0)?,
+                handler: row.get(1)?,
+                owning_row: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// A refused commit has no materialized marker. Keep the writer pin so
+// another scan cannot retry the same key under a different principal.
+pub(super) fn materialized_issue(database: &Path, target: EventTarget) -> HostResult<()> {
+    space_writer(database)?.execute(
+        "DELETE FROM issue_writers WHERE target=?",
+        [target.encode()],
+    )?;
     Ok(())
 }
 
@@ -834,28 +1023,25 @@ fn install(
     Ok(())
 }
 
+pub(super) fn remember_genesis(
+    root: &Path,
+    genesis: &commonfabric_core_abi::space::Genesis,
+) -> HostResult<()> {
+    let Some(public) = genesis.signature.first_chunk::<1952>() else {
+        return Ok(());
+    };
+    if commonfabric_core_identity::did_from_public_key(public).digest() != genesis.space_id {
+        return Ok(());
+    }
+    let path =
+        super::layout::locate(&root.join("restore"), genesis.space_id)?.with_extension("pub");
+    if path.with_extension("").is_file() && !path.try_exists()? {
+        replace(&path, public)?;
+    }
+    Ok(())
+}
+
 impl super::Directory {
-    fn key_path(&self, id: super::SpaceId) -> HostResult<PathBuf> {
-        Ok(super::layout::locate(&self.shared.root.join("restore"), id)?.with_extension("pub"))
-    }
-
-    pub(crate) fn remember_genesis(
-        &self,
-        genesis: &commonfabric_core_abi::space::Genesis,
-    ) -> HostResult<()> {
-        let Some(public) = genesis.signature.first_chunk::<1952>() else {
-            return Ok(());
-        };
-        if commonfabric_core_identity::did_from_public_key(public).digest() != genesis.space_id {
-            return Ok(());
-        }
-        let path = self.key_path(genesis.space_id)?;
-        if path.with_extension("").is_file() && !path.try_exists()? {
-            replace(&path, public)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn public_key(&self, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
         public_key(&self.shared.root, id)
     }
@@ -1132,7 +1318,25 @@ mod tests {
                 "INSERT INTO events(ingress,principal,target,batch) VALUES(?,?,?,?)",
                 params![batch + 1, actor, scan.encode(), batch],
             )?;
-            remember_issue_sources(&path, batch, markers.into_iter().map(target))?;
+            let writer = super::super::routing::RuleWriter::new(
+                commonfabric_core_store::events::PrincipalId([batch as u8; 32]),
+                None,
+            );
+            let writers = issue_writers(
+                &path,
+                Some(batch),
+                None,
+                &writer,
+                markers.into_iter().map(target),
+            )?;
+            assert_eq!(writers[0].0.actor.0, [10; 32]);
+            assert_eq!(writers[0].1, batch == 10);
+            assert!(
+                writers
+                    .iter()
+                    .skip(1)
+                    .all(|(w, owns)| *owns && w == &writer)
+            );
             db.execute(
                 "UPDATE events SET outcome=? WHERE ingress=?",
                 params![b"delivered", batch + 1],
@@ -1171,4 +1375,24 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    let record: AuthorityRecord = serde_json::from_value(
+        serde_json::json!({"origin": vec![0u8;32], "position":1, "change":null, "invitation":null}),
+    )?;
+    let state = Restore {
+        authority: vec![record.clone()],
+        ..Default::default()
+    };
+    assert!(!covers(&log, &state)?);
+    log.execute(
+        "INSERT INTO history VALUES(?,?)",
+        params![record.position, rmp_serde::to_vec(&record)?],
+    )?;
+    assert!(covers(&log, &state)?);
+    Ok(())
 }

@@ -418,6 +418,9 @@ impl Writer<'_> {
         change: Option<Change>,
         event: Option<Event>,
     ) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Authority(position, change, event.clone().map(Box::new))
+        });
         log(db, position, change)?;
         if let Some(c) = change {
             let key = c.subject.key();

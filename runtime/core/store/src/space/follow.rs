@@ -5,7 +5,7 @@ mod history;
 mod publication;
 pub mod succession;
 
-use history::Change;
+pub(crate) use history::Change;
 pub use history::FollowHistory;
 pub use publication::{Audience, Material, Publication, RecordedStatement};
 
@@ -275,8 +275,13 @@ impl SpaceTransaction<'_, '_> {
                 return Err(invalid);
             }
             if let Some(edge) = evidence {
-                succession::record(db, digest, u, edge)?;
+                succession::record(self.writer, digest, u, edge)?;
             }
+            let bytes = commonfabric_core_ir::plan::encode_executable(plan)?;
+            let image = migration.map(|m| m.image(self.writer)).transpose()?;
+            self.writer.record_space_change(|| {
+                super::replay::Mutation::Release(bytes, restored_position.map(|_| digest), image)
+            });
             self.writer.install_release_schema(plan, migration)
         })
     }
@@ -321,6 +326,11 @@ impl SpaceTransaction<'_, '_> {
 }
 
 impl Writer<'_> {
+    pub(super) fn append_follow(&self, db: &Database, change: Change) -> Result<()> {
+        self.record_space_change(|| super::replay::Mutation::Follow(Box::new(change.clone())));
+        history::append(db, change)
+    }
+
     pub fn is_lineage_followed(&self, lineage: LineageId) -> Result<bool> {
         followed(&self.db().read_only(), lineage)
     }
@@ -344,9 +354,8 @@ impl Writer<'_> {
                 },
             )
             .as_bytes();
-            history::apply(
+            self.append_follow(
                 db,
-                sequence,
                 Change::Follow {
                     id,
                     origin,
@@ -359,7 +368,7 @@ impl Writer<'_> {
     }
 
     pub fn unfollow_lineage(&self, lineage: LineageId) -> Result<()> {
-        self.write_op(|db| history::append(db, Change::Withdraw(lineage)))
+        self.write_op(|db| self.append_follow(db, Change::Withdraw(lineage)))
     }
 
     pub fn record_standing_follow(
@@ -370,7 +379,7 @@ impl Writer<'_> {
         existing: &[Target],
     ) -> Result<()> {
         self.write_op(|db| {
-            history::append(
+            self.append_follow(
                 db,
                 Change::Standing {
                     origin,
@@ -419,12 +428,12 @@ impl Writer<'_> {
     }
 
     pub fn unfollow_standing(&self) -> Result<()> {
-        self.write_op(|db| history::append(db, Change::WithdrawStanding))
+        self.write_op(|db| self.append_follow(db, Change::WithdrawStanding))
     }
 
     /// Marks a replacement only in the transaction that installs its successor.
     pub fn mark_replacement_applied(&self, id: Hash) -> Result<()> {
-        self.write_op(|db| history::append(db, Change::Replacement(id)))
+        self.write_op(|db| self.append_follow(db, Change::Replacement(id)))
     }
 
     /// Advances only alongside a signed audit record. The observed digest
@@ -471,7 +480,7 @@ impl Writer<'_> {
             let bytes = record
                 .encode()
                 .map_err(|_| Error::Format("Invalid upgrade encoding"))?;
-            history::append(db, Change::Upgrade(bytes))?;
+            self.append_follow(db, Change::Upgrade(bytes))?;
             self.release.set(Some(
                 record
                     .digest()

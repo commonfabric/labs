@@ -69,6 +69,26 @@ impl Drop for Link {
 #[derive(Clone)]
 pub struct Peer(Arc<Link>);
 
+pub(crate) struct WeakPeer(Weak<Link>);
+
+impl Peer {
+    pub(crate) fn downgrade(&self) -> WeakPeer {
+        WeakPeer(Arc::downgrade(&self.0))
+    }
+}
+
+impl WeakPeer {
+    pub(crate) fn upgrade(&self) -> Option<Peer> {
+        let link = self.0.upgrade()?;
+        let open = link.waiters.lock().ok()?.is_some();
+        open.then_some(Peer(link))
+    }
+
+    pub(crate) fn same_link(&self, peer: &Peer) -> bool {
+        self.0.ptr_eq(&Arc::downgrade(&peer.0))
+    }
+}
+
 /// An in-flight call. Dropping the handle abandons delivery of the result.
 pub struct Pending {
     peer: Peer,

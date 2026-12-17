@@ -13,11 +13,12 @@ mod member;
 pub(super) use member::Members;
 mod read;
 mod reads;
+pub(super) use reads::projected_windows;
 mod ui;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
 
-pub(super) use ui::Ui;
+pub(super) use ui::{Ui, outside_url};
 
 use super::{CreationPolicy, Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;
@@ -46,8 +47,12 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
-pub(super) use read::{Fanout, Read, Released};
+pub(super) use event::Prefix;
+pub(super) use read::Read;
+pub(crate) use read::delivered_file;
+pub(super) use read::{Fanout, Released};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
+pub(crate) use ui::Controls;
 
 /// Occurrence flags are scoped to a single authenticated connection.
 pub(super) type SessionColumns = BTreeMap<
@@ -59,6 +64,11 @@ pub(super) struct Worker {
     // The queue takes ownership of this core when its first session joins.
     pub space: RefCell<Option<ExecSpaceCore>>,
     page: RefCell<Option<reads::SharedPage>>,
+    pub(super) writer: std::sync::Weak<Peer>,
+    #[cfg(test)]
+    pub(super) issue_time: Option<u64>,
+    pub(super) issue_deadlines: BTreeMap<u64, u64>,
+    pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
@@ -70,6 +80,7 @@ pub(super) struct Worker {
     pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
+    pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
@@ -235,6 +246,11 @@ impl Worker {
         reservations(store)?;
         Ok(Self {
             space: RefCell::new(Some(core)),
+            response_writer: None,
+            writer: Default::default(),
+            issue_deadlines: Default::default(),
+            #[cfg(test)]
+            issue_time: None,
             changed: None,
             page: Default::default(),
             assets: Default::default(),
@@ -246,6 +262,7 @@ impl Worker {
             observed: Default::default(),
             foreign: Default::default(),
             leases: Default::default(),
+            catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
@@ -583,7 +600,9 @@ impl Execution<'_> {
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
                 })?;
-            snapshot.add_work(work);
+            // The relation loader populates the shared writer image. Account
+            // its auxiliary reads alongside other engine promotions.
+            live.core.store().add_work(work);
             let source =
                 root.relation(key)
                     .ok_or(commonfabric_core_store::binding::Error::Format(

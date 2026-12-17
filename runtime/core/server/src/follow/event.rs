@@ -154,13 +154,16 @@ impl Shared {
             now_ms: now() as i64,
             permitted: true,
         };
-        live.core.set_call(Some(Call {
-            instance: live.instance,
-            key: key.clone(),
-            digest: content_hash(&m.arguments),
-            created: m.created_at_ms as i64,
-            provenance: peer.provenance(),
-        }));
+        live.core.set_authenticated_call(
+            Call {
+                instance: live.instance,
+                key: key.clone(),
+                digest: content_hash(&m.arguments),
+                created: m.created_at_ms as i64,
+                provenance: peer.provenance(),
+            },
+            peer.verified.invocation_proof(m),
+        );
         let result = (|| -> HostResult<_> {
             Ok(match command {
                 Command::Publication(bytes, audience) => {

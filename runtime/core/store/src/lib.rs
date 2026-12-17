@@ -96,3 +96,9 @@ fn signed_deadlines_expire_at_the_exact_millisecond() {
     assert!(!TimestampSecs(i64::MAX).expired_at_ms(i64::MAX));
     assert!(TimestampSecs(i64::MIN).expired_at_ms(i64::MIN));
 }
+
+/// The glibc arena controls used by native server entry points.
+#[cfg(all(feature = "server", target_os = "linux", target_env = "gnu"))]
+pub mod allocator {
+    pub use libc::{M_ARENA_MAX, mallopt};
+}

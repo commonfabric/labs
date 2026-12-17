@@ -84,6 +84,24 @@ impl Window {
         )
     }
 
+    /// A delta is relative to the new confirmed image. An unrelated commit
+    /// cannot promote a preview even if its encoded bytes happen to match.
+    pub(crate) fn rebase(
+        &mut self,
+        positions: Positions,
+        remaining: Option<Projection>,
+    ) -> Option<Change> {
+        self.positions = positions;
+        let previous = self.live.take();
+        if let Some(next) = remaining {
+            return self.apply_provisional(Some(next));
+        }
+        previous.map(|_| {
+            self.update(self.durable.clone());
+            self.reverted()
+        })
+    }
+
     /// A confirmed release supplies the rebased projection of any other writers.
     pub fn seal(
         &mut self,

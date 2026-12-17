@@ -114,6 +114,9 @@ async fn open_at(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec<u8>>)-
     open_requiring(addr,n,chain,scope,vec![]).await
 }
 async fn open_requiring(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec<u8>>,requires:Vec<String>)->(Socket,Control) {
+    open_features(addr,n,chain,scope,requires,vec!["base".into()]).await
+}
+async fn open_features(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec<u8>>,requires:Vec<String>,understands:Vec<String>)->(Socket,Control) {
         let mut request = format!("ws://{addr}/ws")
             .into_client_request()
             .unwrap();
@@ -134,7 +137,7 @@ async fn open_requiring(addr:SocketAddr,n:u8,chain:Vec<Vec<u8>>,scope:Option<Vec
         assert!(requires.iter().all(|name|offers.contains(name)));
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: vec!["base".into()],
+            understands,
             requires,
             client_nonce: [8; 16],
             signing_key: did(&id(n)),

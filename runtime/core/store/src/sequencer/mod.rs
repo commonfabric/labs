@@ -111,12 +111,13 @@ impl QueuedEvent {
             random_seed: self.random_seed,
             outcome,
             signer_id: None,
+            signature: None,
         }
     }
 }
 
 /// A durable effect request. Its key is minted by the handler (EFFECT-10).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct OutboxEntry {
     pub idempotency_key: [u8; 32],
     pub sink: Vec<u8>,
@@ -128,7 +129,7 @@ pub struct OutboxEntry {
 
 /// An already admitted internal event, ready to queue after this batch syncs.
 /// Ingress identifiers follow the firings' source-event and rule order.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct RuleFiring {
     pub source_ingress: u64,
     pub rule: u32,
@@ -263,6 +264,10 @@ struct Submission {
 /// Additional inputs and hooks for a single submission.
 #[derive(Default)]
 pub struct BatchOptions<'a> {
+    /// Detached signatures for calls whose sanitized log omits the wire envelope.
+    pub signatures: BTreeMap<u64, Vec<u8>>,
+    /// Verified invocation keys indexed by this submission's ingress IDs.
+    pub signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
     pub coarse_time_ms: i64,
     pub remote_basis: Vec<RemoteBasisEntry>,
     /// Owners of new user partitions when the acting principal is different.
@@ -501,9 +506,10 @@ impl<'a> Sequencer<'a> {
         )
     }
 
-    /// Replays a retained batch into a destination at the preceding state.
+    /// Replays a retained batch or resumes its trailing steps at the same head.
     /// The caller supplies the destination schema for the batch. The handler
-    /// reruns accepted events with the persisted executable and evidence.
+    /// reruns accepted pattern events with the persisted executable and evidence.
+    /// Space verbs restore the changes recorded by their settlement.
     /// The destination retains each executable used by replay.
     /// Recorded refusals and plane changes are authoritative, and consumed
     /// claims are retained in the log without another application.
@@ -517,10 +523,59 @@ impl<'a> Sequencer<'a> {
             &QueuedEvent,
             &mut OverlayView<'_>,
         ) -> Result<EventOverlay>,
+        options: BatchOptions<'_>,
+    ) -> Result<BatchReport> {
+        if !self.state.holds(self.store)? {
+            return Err(Error::Format("Stale replay writer"));
+        }
+        if self.durable().generation == generation && self.durable().batch == batch {
+            let expected = read_batch(source, generation, batch)?
+                .ok_or(Error::Format("Replay batch is missing from the source log"))?;
+            if self
+                .store
+                .read(|s| read_batch(s, generation, batch))?
+                .as_ref()
+                != Some(&expected)
+            {
+                return Err(Error::Format("Conflicting replay head"));
+            }
+            crate::binding::steps::replay(self.store, source, generation, batch)?;
+            // The durable batch already released its effects and acknowledgments.
+            return Ok(BatchReport {
+                durable: self.durable().clone(),
+                ..Default::default()
+            });
+        }
+        if self.durable().generation != generation
+            || self.durable().batch.checked_add(1) != Some(batch)
+        {
+            return Err(Error::Format(
+                "Replay destination is not at the preceding batch",
+            ));
+        }
+        crate::binding::steps::replay(self.store, source, generation, batch - 1)?;
+        let report = self.replay_record(source, generation, batch, handler, options)?;
+        crate::binding::steps::replay(self.store, source, generation, batch)?;
+        Ok(report)
+    }
+
+    fn replay_record(
+        &mut self,
+        source: &Snapshot<'_>,
+        generation: u64,
+        batch: u64,
+        handler: &mut impl FnMut(
+            &ExecutablePlan,
+            &QueuedEvent,
+            &mut OverlayView<'_>,
+        ) -> Result<EventOverlay>,
         mut options: BatchOptions<'_>,
     ) -> Result<BatchReport> {
         let record = read_batch(source, generation, batch)?
             .ok_or(Error::Format("Replay batch is missing from the source log"))?;
+        if record.is_source_install() {
+            return self.replay_source_batch(source, generation, batch);
+        }
         if record.events.is_empty() {
             return Err(Error::Format("Replay batch has no logged events"));
         }
@@ -532,6 +587,7 @@ impl<'a> Sequencer<'a> {
         options.coarse_time_ms = record.header.coarse_time_ms;
         options.remote_basis.clone_from(&record.remote_basis);
         options.check = None;
+        let space = crate::space::replay::load(source, self.store, &record)?;
         let mut plans = BTreeMap::new();
         let mut signer_keys = BTreeMap::new();
         for event in &record.events {
@@ -539,23 +595,50 @@ impl<'a> Sequencer<'a> {
                 let key = crate::signers::by_id(source, id)?
                     .ok_or(Error::Format("Missing replay signer"))?;
                 signer_keys.insert(event.ingress, Box::new(key));
+                if let Some(signature) = &event.signature {
+                    options.signatures.insert(event.ingress, signature.clone());
+                }
             }
             if event.outcome.applied()
+                && space.is_none()
                 && let Entry::Vacant(entry) = plans.entry(event.plan_hash)
             {
                 entry.insert(ReplayPlan::load(source.db(), &event.plan_hash)?);
             }
         }
         let mut logged_events = record.events.iter();
+        let mut events: Vec<_> = record.events.iter().map(QueuedEvent::from_logged).collect();
+        let mut recorded = None;
+        let mut settlement = None;
+        if let Some(replay) = space {
+            events[0].retry_key = Some(replay.key);
+            recorded = Some(replay.overlay);
+            settlement = Some(replay.settle);
+            if replay.provenance.is_some() {
+                crate::space::attach_provenance(&mut options, events[0].ingress, replay.provenance);
+            }
+            options.derive = None;
+        }
         self.submit_batch(
             Submission {
-                events: record.events.iter().map(QueuedEvent::from_logged).collect(),
+                events,
                 signer_keys,
             },
             &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
                 let logged = logged_events
                     .next()
                     .expect("one log entry per replay event");
+                if let Some(mut overlay) = recorded.take() {
+                    for op in &record.plane_records {
+                        if let PlaneRecord::Text { record } = op {
+                            overlay.text.push(
+                                rmp_serde::from_slice(record)
+                                    .map_err(|_| Error::Format("Invalid space text operation"))?,
+                            );
+                        }
+                    }
+                    return Ok(overlay);
+                }
                 if !logged.outcome.applied() {
                     return Ok(EventOverlay::new(logged.outcome.clone()));
                 }
@@ -569,7 +652,7 @@ impl<'a> Sequencer<'a> {
             options,
             BatchMode::Replay(&record, &plans),
             None,
-            None,
+            settlement,
         )
     }
 
@@ -611,6 +694,18 @@ impl<'a> Sequencer<'a> {
         if self.state.needs_reopen {
             return Err(Error::Format("Reopen the store after a failed batch write"));
         }
+        let signer_keys = if options.signer_keys.is_empty() {
+            signer_keys
+        } else if signer_keys.is_empty() && matches!(mode, BatchMode::Live) {
+            std::mem::take(&mut options.signer_keys)
+        } else {
+            return Err(Error::Format("Conflicting signer sources"));
+        };
+        if options.signatures.iter().any(|(id, s)| {
+            !signer_keys.contains_key(id) || s.len() != commonfabric_core_identity::SIGNATURE_LEN
+        }) {
+            return Err(Error::Format("Invalid event signature"));
+        }
         self.validate_inputs(&mut events, &mut options)?;
         if signer_keys
             .keys()
@@ -633,6 +728,7 @@ impl<'a> Sequencer<'a> {
         if let BatchMode::Replay(record, _) = mode {
             for ((event, _), source) in prepared.events.iter_mut().zip(&record.events) {
                 event.signer_id = source.signer_id;
+                event.signature.clone_from(&source.signature);
             }
             if !prepared
                 .events
@@ -668,9 +764,24 @@ impl<'a> Sequencer<'a> {
                 }
             }
             prepared.plane_records = plane;
+            if settlement.is_some() {
+                prepared.space_record = prepared.plane_records.pop();
+            }
         }
         if settlement.is_some() && prepared.events[0].0.outcome.applied() {
             prepared.positions.space_position = next_version(&self.state.durable, 0)? as u64;
+        }
+        if let BatchMode::Replay(record, _) = mode
+            && settlement.is_some()
+        {
+            let mut positions = prepared.positions.partition_positions.clone();
+            positions.insert(0, prepared.positions.space_position);
+            if record.header.space_position != prepared.positions.space_position
+                || record.header.partition_positions != positions
+                || record.header.generation != prepared.positions.generation
+            {
+                return Err(Error::Format("Invalid replay space positions"));
+            }
         }
         let has_plane = options.write_plane.is_some();
         loop {
@@ -731,6 +842,7 @@ impl<'a> Sequencer<'a> {
                             return Err(Error::Format("Replay signer identifier mismatch"));
                         }
                         event.signer_id = Some(id);
+                        event.signature = options.signatures.get(&event.ingress).cloned();
                     }
                 }
                 if let Some(through) = through {
@@ -738,6 +850,12 @@ impl<'a> Sequencer<'a> {
                 }
                 if let Some(settle) = settlement.take() {
                     settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
+                    if writer.space_changes.borrow().is_some() {
+                        let bound = crate::log::meta(writer.db(), "ingress_bound")?;
+                        writer.record_space_change(|| {
+                            crate::space::replay::Mutation::Admission(bound, through)
+                        });
+                    }
                 }
                 prepared.commit(writer, self.state.epoch, plane)
             });
@@ -845,7 +963,9 @@ impl<'a> Sequencer<'a> {
     ) -> Result<()> {
         if events.len() > self.state.limits.max_events
             || events.iter().fold(0_usize, |bytes, event| {
-                bytes.saturating_add(event.byte_len())
+                bytes
+                    .saturating_add(event.byte_len())
+                    .saturating_add(options.signatures.get(&event.ingress).map_or(0, Vec::len))
             }) > self.state.limits.max_bytes
         {
             return Err(Error::Format(
@@ -964,11 +1084,9 @@ impl<'a> Sequencer<'a> {
                 if overlay
                     .plane_records
                     .iter()
-                    .any(|op| matches!(op, PlaneRecord::Text { .. }))
+                    .any(|op| matches!(op, PlaneRecord::Text { .. } | PlaneRecord::Space { .. }))
                 {
-                    return Err(Error::Format(
-                        "Text operations require an admitted row write",
-                    ));
+                    return Err(Error::Format("Reserved plane record in event overlay"));
                 }
                 for mut op in overlay.text {
                     op.attribute(event.principal);

@@ -237,6 +237,80 @@ fn record(store: &Store, generation: u64, batch: u64) -> BatchRecord {
         .unwrap()
 }
 
+#[test]
+fn space_replay_restores_each_committed_row_version() -> Result<()> {
+    use commonfabric_core_store::{
+        events::{
+            Admission, AdmissionConfig, EventTarget, IngressReservations, PrincipalId,
+            ReadAdmission,
+        },
+        space::SpaceEvent,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = installed(&dir.path().join("source"));
+    let mut dest = installed(&dir.path().join("copy"));
+    let mut snapshots = vec![];
+    for value in [7, 8, 9] {
+        let config = AdmissionConfig::default();
+        let block = IngressReservations::open(&mut source, config.block_size, 0, |_| Ok(()))?
+            .take_block(&mut source)?;
+        let target = EventTarget {
+            instance: [4; 32],
+            handler: 16,
+            owning_row: None,
+        };
+        let Admission::New(admission) = ReadAdmission::open(&source, config, block)?
+            .admit(
+                PrincipalId(SPACE_PRINCIPAL),
+                target,
+                Some(vec![value]),
+                100,
+                100,
+            )?
+            .unwrap()
+        else {
+            panic!("expected new event")
+        };
+        let event = SpaceEvent {
+            admission: &admission,
+            space: SPACE_PRINCIPAL,
+            signer: None,
+            review: None,
+            provenance: None,
+            arguments_digest: [value; 32],
+            now_ms: 100,
+        };
+        let mut overlay = accepted();
+        if value == 9 {
+            overlay.deletes.push((RELATION, id(1)));
+        } else {
+            overlay = put(row(1, 0, i64::from(value)));
+        }
+        Sequencer::open(&mut source, BatchLimits::default())?.submit_space(
+            &event,
+            overlay,
+            BatchOptions::default(),
+            |_| Ok(Value::Unit.into()),
+        )?;
+        snapshots.push(rows(&source));
+    }
+    for (index, expected) in snapshots.into_iter().enumerate() {
+        let batch = index as u64 + 1;
+        source.read(|snapshot| {
+            Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
+                snapshot,
+                0,
+                batch,
+                &mut |_, _, _| panic!("unexpected plan"),
+                BatchOptions::default(),
+            )
+        })?;
+        assert_eq!(rows(&dest), expected);
+        assert_eq!(record(&dest, 0, batch), record(&source, 0, batch));
+    }
+    Ok(())
+}
+
 fn count(db: &Connection, table: &str) -> usize {
     db.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
         row.get(0)
@@ -2292,6 +2366,7 @@ fn save_source_fixture(
     store: Store,
     root: &ExecutablePlan,
     text: &str,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
 ) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
@@ -2324,7 +2399,15 @@ fn save_source_fixture(
     }];
     let record = files.record("build-17").unwrap();
     let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
-    let result = sequencer.save_source(install, None);
+    let result = sequencer.save_source(
+        install.with_signer(signer.map(|key| {
+            Box::new(commonfabric_core_store::signers::SignedBy {
+                key: *key,
+                signature: vec![7; commonfabric_core_identity::SIGNATURE_LEN],
+            })
+        })),
+        None,
+    );
     (store, result)
 }
 
@@ -2403,7 +2486,8 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
             .unwrap();
         store
     };
-    let (store, result) = save_source_fixture(seed(&path), &root, "indexed");
+    let key = [9; 1952];
+    let (store, result) = save_source_fixture(seed(&path), &root, "indexed", Some(Box::new(key)));
     let pos = result.unwrap().durable;
     let mut copy = seed(&replica);
     store
@@ -2416,6 +2500,19 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
             Ok(())
         })
         .unwrap();
+    for db in [&store, &copy] {
+        let batch = record(db, pos.generation, pos.batch);
+        let id = batch.events[0].signer_id.unwrap();
+        assert_eq!(
+            batch.events[0].signature,
+            Some(vec![7; commonfabric_core_identity::SIGNATURE_LEN])
+        );
+        assert_eq!(
+            db.read(|snapshot| commonfabric_core_store::signers::by_id(snapshot, id))
+                .unwrap(),
+            Some(key)
+        );
+    }
     drop(store);
     drop(copy);
     for path in [&path, &replica] {
@@ -2473,7 +2570,7 @@ fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
     let open = || Store::open(&path).unwrap();
     let root = plan();
     let hash = executable_hash(&root).unwrap();
-    let save = |store, text: &str| save_source_fixture(store, &root, text);
+    let save = |store, text: &str| save_source_fixture(store, &root, text, None);
     let store = open();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER fail_log BEFORE INSERT ON batch_log BEGIN SELECT RAISE(ABORT, 'fail log'); END;").unwrap();

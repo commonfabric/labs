@@ -90,7 +90,7 @@ struct Requirements {
 impl Requirements {
     fn check(&self, features: &Features) -> Result<(), Box<Control>> {
         let mut unsupported = missing(&self.requires, &features.offers);
-        unsupported.retain(|name| name != "d52");
+        unsupported.retain(|name| !matches!(name.as_str(), "d52" | "live-edits" | "restore-gap"));
         if !unsupported.is_empty() {
             return Err(Box::new(refuse(Refused::Features, unsupported)));
         }
@@ -351,6 +351,9 @@ impl Deployment {
         let acting = verified.principal().to_string();
 
         let signed = m.understands.iter().chain(&m.requires).any(|f| f == "d52");
+        let supports = |name: &str| m.understands.iter().chain(&m.requires).any(|f| f == name);
+        let live_edits = supports("live-edits");
+        let restore_gap = supports("restore-gap");
         let requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -444,6 +447,8 @@ impl Deployment {
         Ok((
             Lease {
                 signed,
+                live_edits,
+                restore_gap,
                 interaction,
                 presence,
                 authority: authority.to_owned(),
@@ -464,6 +469,8 @@ impl Deployment {
 
 pub(crate) struct Lease {
     pub signed: bool,
+    pub live_edits: bool,
+    pub restore_gap: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

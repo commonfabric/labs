@@ -334,6 +334,7 @@ pub mod wave;
 pub use catalog::Follow;
 pub use layout::sharded_path;
 mod engine;
+mod federation;
 mod gesture;
 mod receipts;
 mod review;

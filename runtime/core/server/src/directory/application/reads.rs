@@ -251,7 +251,9 @@ fn mounted(
 /// filtering has the same row dependencies as a unary map. Ask the core
 /// to prove the lookup on that shape once at installation. The evaluator
 /// always receives the original verified plan.
-pub(super) fn projected_windows(plan: &ExecutablePlan) -> BTreeMap<QueryId, SortedWindow> {
+pub(in crate::directory) fn projected_windows(
+    plan: &ExecutablePlan,
+) -> BTreeMap<QueryId, SortedWindow> {
     let mut shape = None;
     let mut windows = BTreeMap::new();
     for (&id, query) in &plan.queries {

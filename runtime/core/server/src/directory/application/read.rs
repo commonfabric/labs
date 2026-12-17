@@ -43,6 +43,8 @@ impl Pending {
 }
 
 pub(crate) struct Read {
+    preview: super::Prefix,
+    pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) lease: crate::exec_core::WindowLease,
     // Hold the worker's verification cache entry for this subscription.
     _plan: std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
@@ -53,12 +55,13 @@ pub(crate) struct Read {
     delivery: Option<Delivery>,
     pub(super) browser: Option<super::ui::Browser>,
     instance: [u8; 32],
-    hash: commonfabric_core_ir::plan::PlanHash,
+    pub(super) hash: commonfabric_core_ir::plan::PlanHash,
     pub(super) slot: ViewId,
     recipient: Recipient,
     pub positions: Positions,
     pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) deferred: bool,
+    pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// The bound the last refused release reached, where this session may
     /// be told it.
@@ -112,6 +115,15 @@ fn occurrence<'a>(
 }
 
 impl Read {
+    pub(in crate::directory) fn change_trigger(&self) -> bool {
+        self._plan.views.get(&self.slot).is_some_and(|v| {
+            self._plan.rules.iter().any(|(&id, r)| {
+                matches!(r.trigger, commonfabric_core_ir::plan::RuleTrigger::Change)
+                    && (r.query == v.query || self._plan.queries[&v.query].issues(&self._plan, id))
+            })
+        })
+    }
+
     /// The browser can echo controls used by a nested view it received
     /// under this exact mount, including conditional list controllers.
     pub(super) fn controllers(
@@ -146,62 +158,74 @@ impl Read {
         {
             return None;
         }
-        let image = self.recipient.views(sub)?;
-        let root = image.iter().find_map(|((id, _), output)| {
-            if id.0 != at.view && !(self.delivery.is_some() && self.slot == *id) {
-                return None;
-            }
-            let row = output.rows.iter().find(|r| {
-                r.id.as_bytes() == &at.row
-                    || (at.row == [0; 32] && output.rows.len() == 1 && self.slot == *id)
-            })?;
-            row.fields.get(&at.column)
-        });
-        // EFFECT-59 checks only delivered columns, both here and on the
-        // fresh release at fetch time. Support rows cannot supply a file.
-        let mounts = self.recipient.mounts(sub);
-        let owner = image
-            .get(&(self.slot, 0))
-            .and_then(|output| match output.rows.as_slice() {
-                [row] => Some(row.id),
-                _ => None,
-            });
-        let children = mounts.iter().filter_map(|mount| {
-            if mount.view.0 != at.view || occurrence(mount, mounts, owner)?.as_bytes() != &at.row {
-                return None;
-            }
-            singleton(mount)?.1.get(&at.column)?.as_ref()
-        });
-        let items = mounts
-            .iter()
-            .flat_map(|mount| &mount.changes)
-            .filter(|((view, window), _)| view.0 == at.view && *window != 0)
-            .flat_map(|(_, edits)| edits)
-            .filter_map(delivered_row)
-            .filter(|(id, _)| id.as_bytes() == &at.row)
-            .filter_map(|(_, fields)| fields.get(&at.column)?.as_ref());
-        let mut fields = root.into_iter().chain(children).chain(items);
-        let field = fields.next()?;
-        if fields.any(|other| other.value != field.value) {
+        delivered_file(&self.recipient, sub, at, self.slot, self.delivery.is_some())
+    }
+}
+
+pub(crate) fn delivered_file<'a>(
+    recipient: &'a Recipient,
+    sub: u32,
+    at: &crate::directory::files::Location,
+    slot: ViewId,
+    alias: bool,
+) -> Option<&'a commonfabric_core_store::schema::BlobRef> {
+    let image = recipient.views(sub)?;
+    let root = image.iter().find_map(|((id, _), output)| {
+        if id.0 != at.view && !(alias && slot == *id) {
             return None;
         }
-        let mut value = field.value.as_ref()?;
-        use commonfabric_core_store::schema::Value;
-        for index in &at.path {
-            value = match value {
-                Value::Record(record) => record.get(index)?,
-                Value::Array(items) => items.get(*index as usize)?.as_ref()?,
-                Value::Union(tag, Some(item)) if tag == index => item,
-                _ => return None,
-            };
+        let row = output.rows.iter().find(|r| {
+            r.id.as_bytes() == &at.row
+                || (at.row == [0; 32] && output.rows.len() == 1 && slot == *id)
+        })?;
+        row.fields.get(&at.column)
+    });
+    // EFFECT-59 checks only delivered columns, both here and on the
+    // fresh release at fetch time. Support rows cannot supply a file.
+    let mounts = recipient.mounts(sub);
+    let owner = image
+        .get(&(slot, 0))
+        .and_then(|output| match output.rows.as_slice() {
+            [row] => Some(row.id),
+            _ => None,
+        });
+    let children = mounts.iter().filter_map(|mount| {
+        if mount.view.0 != at.view || occurrence(mount, mounts, owner)?.as_bytes() != &at.row {
+            return None;
         }
-        if let Value::Blob(file) = value {
-            Some(file.as_ref())
-        } else {
-            None
-        }
+        singleton(mount)?.1.get(&at.column)?.as_ref()
+    });
+    let items = mounts
+        .iter()
+        .flat_map(|mount| &mount.changes)
+        .filter(|((view, window), _)| view.0 == at.view && *window != 0)
+        .flat_map(|(_, edits)| edits)
+        .filter_map(delivered_row)
+        .filter(|(id, _)| id.as_bytes() == &at.row)
+        .filter_map(|(_, fields)| fields.get(&at.column)?.as_ref());
+    let mut fields = root.into_iter().chain(children).chain(items);
+    let field = fields.next()?;
+    if fields.any(|other| other.value != field.value) {
+        return None;
     }
+    let mut value = field.value.as_ref()?;
+    use commonfabric_core_store::schema::Value;
+    for index in &at.path {
+        value = match value {
+            Value::Record(record) => record.get(index)?,
+            Value::Array(items) => items.get(*index as usize)?.as_ref()?,
+            Value::Union(tag, Some(item)) if tag == index => item,
+            _ => return None,
+        };
+    }
+    if let Value::Blob(file) = value {
+        Some(file.as_ref())
+    } else {
+        None
+    }
+}
 
+impl Read {
     pub fn new(
         peer: &Peer,
         plan: InstancePlan,
@@ -247,6 +271,8 @@ impl Read {
             return None;
         }
         Some(Self {
+            preview: Default::default(),
+            overlay: None,
             lease: Default::default(),
             instance,
             hash: plan.hash,
@@ -265,6 +291,7 @@ impl Read {
             positions: Positions::default(),
             unchanged: false,
             deferred: false,
+            upstream: Default::default(),
             dependencies: Default::default(),
             limit: None,
         })
@@ -298,6 +325,46 @@ impl Read {
             self.dependencies.extend(dependencies);
         }
         self.deferred
+    }
+
+    /// Run the same delivery and clearance checks against a private recipient.
+    /// The next confirmed delta must still compare against the durable image.
+    pub(in crate::directory) fn preview(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        rows: super::Prefix,
+    ) -> Option<Vec<u8>> {
+        if self.browser.is_some() || demand.branch.is_some() || !self.dependencies.is_empty() {
+            return None;
+        }
+        let mut shadow = Self {
+            preview: rows,
+            overlay: None,
+            lease: Default::default(),
+            instance: self.instance,
+            hash: self.hash,
+            _plan: self._plan.clone(),
+            session_independent: self.session_independent,
+            destinations: Default::default(),
+            grouped: Default::default(),
+            initial: None,
+            slot: self.slot,
+            browser: None,
+            delivery: self.delivery.clone(),
+            recipient: self.recipient.clone(),
+            positions: self.positions,
+            unchanged: false,
+            deferred: false,
+            upstream: Default::default(),
+            dependencies: Default::default(),
+            limit: None,
+        };
+        let bytes = shadow.release(live, peer, demand, sub, &mut Dictionaries::default(), true)?;
+        (shadow.positions == self.positions && !shadow.unchanged && shadow.dependencies.is_empty())
+            .then_some(bytes)
     }
 
     pub fn release(
@@ -426,6 +493,30 @@ impl Read {
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 let mut projection =
                     live.projection_of(peer, self.instance, &installed, skip, named, &windows)?;
+                if !self.preview.is_empty() {
+                    if !projection.seeks.is_empty()
+                        || !projection.borrowed.is_empty()
+                        || !projection.external_fields.is_empty()
+                    {
+                        return None;
+                    }
+                    client::update_rows(
+                        &mut projection.world,
+                        &projection.policy,
+                        plan,
+                        self.preview
+                            .iter()
+                            .map(|((key, _), row)| client::ConfirmedRow {
+                                relation: key.relation,
+                                row: row.clone().into(),
+                            })
+                            .collect(),
+                        &Default::default(),
+                        &projection.labels.public(),
+                        &Default::default(),
+                    )
+                    .ok()?;
+                }
                 if scan.is_some() {
                     projection.search = scan.take();
                 }
@@ -609,6 +700,18 @@ impl Read {
             }
         });
         let rendered = rendered?;
+        // A provider may have no subscribers of its own. Keep its upstream
+        // cuts on this demand so a leaf commit reaches the final reader.
+        self.upstream.clear();
+        for (&(recipient, space, instance, ..), provider) in
+            live.application.foreign.borrow().iter()
+        {
+            let handle =
+                commonfabric_core_store::instances::ExternalInstance { space, instance }.handle();
+            if recipient == peer.id && dependencies.contains(handle.as_bytes()) {
+                self.upstream.extend(provider.upstream());
+            }
+        }
         use crate::exec_core::Target;
         let mut targets = BTreeSet::new();
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {

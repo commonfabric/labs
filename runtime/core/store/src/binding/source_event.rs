@@ -28,6 +28,26 @@ struct Installation {
     #[serde(with = "serde_bytes")]
     bundle: Vec<u8>,
     plans: Vec<Declaration>,
+    #[serde(default)]
+    receipt: Option<crate::kept::SaveReceipt>,
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
+    ingress_bound: Option<[u8; 8]>,
+}
+
+impl Installation {
+    fn canonical(&self, evidence: &[u8]) -> Result<bool> {
+        if to_bytes(self)? == evidence {
+            return Ok(true);
+        }
+        // A three-element CFPS record omits both trailing fields.
+        Ok(self.ingress_bound.is_none()
+            && self.receipt.is_none()
+            && to_bytes(&(
+                &self.compiler_version,
+                serde_bytes::Bytes::new(&self.bundle),
+                &self.plans,
+            ))? == evidence)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +69,9 @@ impl BatchRecord {
 
 /// A checked save whose exact log input can be bounded before submission.
 pub struct SourceInstall<'a> {
+    receipt: Option<crate::kept::SaveReceipt>,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    signature: Option<Vec<u8>>,
     event: QueuedEvent,
     plans: &'a [SourcePlan<'a>],
     checked: source::CheckedBundle<'a>,
@@ -62,6 +85,18 @@ impl<'a> SourceInstall<'a> {
         plans: &'a [SourcePlan<'a>],
         record: &'a SourceBundleRecord,
         files: &'a SourceFiles,
+    ) -> Result<Self> {
+        Self::with_receipt(admission, time, plans, record, files, None)
+    }
+
+    /// Includes the caller's private retry entry in the installation batch.
+    pub fn with_receipt(
+        admission: AdmittedEvent,
+        time: i64,
+        plans: &'a [SourcePlan<'a>],
+        record: &'a SourceBundleRecord,
+        files: &'a SourceFiles,
+        receipt: Option<crate::kept::SaveReceipt>,
     ) -> Result<Self> {
         let root = plans.last().ok_or(Error::Format("Missing save root"))?;
         let bundle = SourceBundle {
@@ -81,6 +116,8 @@ impl<'a> SourceInstall<'a> {
             debug_hash: None,
         };
         let evidence = to_bytes(&Installation {
+            receipt: receipt.clone(),
+            ingress_bound: Some([0; 8]),
             compiler_version: record.compiler_version.clone(),
             bundle: bundle.encode()?,
             plans: plans
@@ -104,14 +141,27 @@ impl<'a> SourceInstall<'a> {
         );
         event.target = TARGET.to_vec();
         Ok(Self {
+            receipt,
+            signer: None,
+            signature: None,
             event,
             plans,
             checked: record.validate(plans, Some(files))?,
         })
     }
 
+    pub fn with_signer(mut self, signer: Option<Box<crate::signers::SignedBy>>) -> Self {
+        if let Some(proof) = signer {
+            self.signer = Some(Box::new(proof.key));
+            self.signature = Some(proof.signature);
+        }
+        self
+    }
+
     pub fn byte_len(&self) -> usize {
-        self.event.byte_len()
+        self.event
+            .byte_len()
+            .saturating_add(self.signature.as_ref().map_or(0, Vec::len))
     }
 }
 
@@ -149,7 +199,10 @@ impl Sequencer<'_> {
             return Err(invalid());
         }
         let saved: Installation = from_bytes(evidence)?;
-        if to_bytes(&saved)? != evidence {
+        let bound = saved
+            .ingress_bound
+            .map_or(event.ingress, u64::from_le_bytes);
+        if bound < event.ingress || !saved.canonical(evidence)? {
             return Err(invalid());
         }
         let bundle = SourceBundle::decode(&saved.bundle)?;
@@ -161,6 +214,12 @@ impl Sequencer<'_> {
                 .map(commonfabric_core_ir::bundle::file_bytes)
                 .collect::<std::result::Result<_, _>>()?,
             lock: bundle.lock.ok_or_else(invalid)?,
+        };
+        let signer = match event.signer_id {
+            Some(id) => Some(Box::new(
+                crate::signers::by_id(source, id)?.ok_or_else(invalid)?,
+            )),
+            None => None,
         };
         let source = files.record(saved.compiler_version)?;
         let decoded = saved
@@ -183,6 +242,9 @@ impl Sequencer<'_> {
             .collect::<Vec<_>>();
         self.commit_source(
             SourceInstall {
+                receipt: saved.receipt,
+                signer,
+                signature: event.signature.clone(),
                 event: QueuedEvent {
                     ingress: event.ingress,
                     principal: event.principal,
@@ -198,6 +260,7 @@ impl Sequencer<'_> {
                 checked: source.validate(&plans, Some(&files))?,
             },
             None,
+            bound,
         )
     }
 
@@ -214,7 +277,13 @@ impl Sequencer<'_> {
         {
             return Err(Error::Format("Cannot save a followed lineage"));
         }
-        self.commit_source(install, image)
+        let mut install = install;
+        let bound = crate::events::reserved_bound(self.store())?.max(install.event.ingress);
+        let evidence = install.event.evidence.as_mut().expect("save payload");
+        let mut saved: Installation = from_bytes(evidence)?;
+        saved.ingress_bound = Some(bound.to_le_bytes());
+        *evidence = to_bytes(&saved)?;
+        self.commit_source(install, image, bound)
     }
 
     // Replay uses the original admission decision even when the restored
@@ -223,8 +292,12 @@ impl Sequencer<'_> {
         &mut self,
         install: SourceInstall<'_>,
         image: Option<&mut MemoryImage>,
+        bound: u64,
     ) -> Result<BatchReport> {
         let SourceInstall {
+            receipt,
+            signer,
+            signature,
             event,
             plans,
             checked,
@@ -234,19 +307,24 @@ impl Sequencer<'_> {
             .ok_or(Error::Format("Missing save root"))?;
         let ingress = event.ingress;
         let options = BatchOptions {
+            signatures: signature.into_iter().map(|s| (ingress, s)).collect(),
+            signer_keys: signer.into_iter().map(|key| (ingress, key)).collect(),
             coarse_time_ms: event.admitted_at_ms,
             write_plane: Some(Box::new(|writer, _| {
                 // A replay destination can begin without any reservations.
                 // Its next admission must start beyond the copied event.
                 writer.write_op(|db| {
-                    if meta(db, "ingress_bound")? < ingress {
+                    if meta(db, "ingress_bound")? < bound {
                         db.execute(
                             "INSERT OR REPLACE INTO meta VALUES ('ingress_bound', ?)",
-                            [ingress.to_le_bytes()],
+                            [bound.to_le_bytes()],
                         )?;
                     }
                     Ok(())
                 })?;
+                if let Some(row) = receipt {
+                    row.append(writer)?;
+                }
                 writer.install(
                     imports,
                     std::slice::from_ref(root),
@@ -267,4 +345,20 @@ impl Sequencer<'_> {
             None => self.submit(vec![event], &mut accept, options),
         }
     }
+}
+
+#[test]
+fn source_evidence_accepts_both_legacy_record_lengths() -> Result<()> {
+    let bundle = serde_bytes::Bytes::new(b"bundle");
+    let plans: Vec<Declaration> = vec![];
+    for evidence in [
+        to_bytes(&("compiler", bundle, &plans))?,
+        to_bytes(&("compiler", bundle, &plans, None::<crate::kept::SaveReceipt>))?,
+    ] {
+        let saved: Installation = from_bytes(&evidence)?;
+        assert!(saved.canonical(&evidence)?);
+        assert!(saved.ingress_bound.is_none());
+        assert!(saved.receipt.is_none());
+    }
+    Ok(())
 }

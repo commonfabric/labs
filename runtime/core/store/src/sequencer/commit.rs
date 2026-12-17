@@ -31,6 +31,7 @@ pub(super) struct PreparedBatch {
     pub(super) coarse_time_ms: i64,
     pub(super) remote_basis: Vec<RemoteBasisEntry>,
     pub(super) partition_principals: BTreeMap<u32, [u8; 32]>,
+    pub(super) space_record: Option<PlaneRecord>,
     pub(super) plane_records: Vec<PlaneRecord>,
     pub(super) outbox: Vec<OutboxEntry>,
     pub(super) rule_firings: Vec<RuleFiring>,
@@ -74,7 +75,7 @@ impl PreparedBatch {
                     .filter(|record| !matches!(record, PlaneRecord::ConsumedClaim { .. }))
                     .cloned()
                     .collect();
-                if records.is_empty() {
+                if records.is_empty() && !(writer.is_some() && self.space_record.is_some()) {
                     Ok(PlaneApplication::None)
                 } else {
                     Ok(PlaneApplication::Replay(
@@ -93,6 +94,9 @@ impl PreparedBatch {
         epoch: u64,
         plane: PlaneApplication<'_, '_>,
     ) -> Result<BatchReport> {
+        // Only the settlement's direct writes need a second journal. The
+        // sequencer already captures the row overlay and its prior images.
+        let settlement = writer.space_changes.take();
         let batch = sql_position(self.positions.batch)?;
         // New pages alone can prove that a batch cannot fit. Check before
         // consuming a one-shot plane hook that the accepted prefix needs.
@@ -175,6 +179,7 @@ impl PreparedBatch {
         {
             return Err(Error::WalBudgetExceeded);
         }
+        writer.space_changes.replace(settlement);
         match plane {
             PlaneApplication::None => {}
             PlaneApplication::All(slot) => {
@@ -199,6 +204,13 @@ impl PreparedBatch {
             prior_rows,
             plane_records: std::mem::take(&mut self.plane_records),
         };
+        if let Some(changes) = writer.space_changes.take() {
+            changes.seal(writer, &mut record, &self.rule_firings, &self.outbox)?;
+        }
+        if let Some(space) = self.space_record.take() {
+            record.plane_records.push(space);
+            crate::space::replay::verify(&record)?;
+        }
         let bytes = writer.write_op(|db| crate::log::arguments::store(db, &mut record))?;
         writer.write_op(|db| {
             db.execute("INSERT INTO batch_log VALUES (?, ?)", params![batch, bytes])?;

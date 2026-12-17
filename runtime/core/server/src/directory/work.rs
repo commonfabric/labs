@@ -42,7 +42,7 @@ pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
     let line = format!(
         concat!(
             "{{\"request\":\"{}\",\"micros\":{},\"rows_read\":{},\"rows_decoded\":{},\"pages_read\":{},",
-            "\"writer\":{{\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
+            "\"writer\":{{\"rows_decoded\":{},\"rows_read\":{},\"pages_read\":{},\"bytes_read\":{},",
             "\"bytes_written\":{},\"syncs\":{},\"transactions\":{}}}}}\n"
         ),
         kind,
@@ -50,6 +50,7 @@ pub(super) fn record(kind: &str, elapsed: Duration, work: Work, writer: Work) {
         work.rows_read,
         work.rows_decoded,
         work.pages_read,
+        writer.rows_decoded,
         writer.rows_read,
         writer.pages_read,
         writer.bytes_read,

@@ -5,6 +5,7 @@ use super::*;
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
     pub request_id: u32,
+    pub parameters: Vec<u8>,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
@@ -16,6 +17,7 @@ pub(super) struct Demand {
     pub slots: BTreeSet<views::Slot>,
     pub session_editors: BTreeMap<ViewId, BTreeMap<FieldId, FieldUse>>,
     pub text_properties: BTreeMap<ViewId, BTreeMap<FieldId, SinkClass>>,
+    pub projected_only: bool,
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub position: commonfabric_core_kernel::MemoPosition,
@@ -200,23 +202,25 @@ impl Demand {
             })
             .collect();
         remote.extend(text_properties.keys());
-        remote.extend(
-            plan.templates
-                .values()
-                .filter(|t| {
-                    mounted.contains(&t.view)
-                        && t.holes.values().any(|h| {
-                            matches!(
-                                h.sink,
-                                SinkClass::InsideLink
-                                    | SinkClass::OutsideLink
-                                    | SinkClass::Title
-                                    | SinkClass::BlobSource
-                            )
-                        })
-                })
-                .map(|t| t.view),
-        );
+        let projected_only = plan
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .any(|h| {
+                matches!(
+                    h.sink,
+                    SinkClass::InsideLink
+                        | SinkClass::OutsideLink
+                        | SinkClass::Title
+                        | SinkClass::BlobSource
+                )
+            });
+        if projected_only {
+            // A local singleton can contain the source of a withheld URL.
+            // Deliver only the checked outputs for every view of this plan.
+            remote.extend(&mounted);
+            targets.clear();
+        }
         if mounted
             .iter()
             .any(|v| plan.interface.text_editors.contains_key(v))
@@ -255,6 +259,7 @@ impl Demand {
             session_editors,
             text_properties,
             remote,
+            projected_only,
             controls: Default::default(),
             position: policy.position,
             viewer_role: policy.viewer_role,
@@ -266,7 +271,12 @@ impl Demand {
             caller_digest: None,
             subscription,
             request_id: 0,
-            relations,
+            parameters: Vec::new(),
+            relations: if projected_only {
+                Default::default()
+            } else {
+                relations
+            },
         })
     }
 }

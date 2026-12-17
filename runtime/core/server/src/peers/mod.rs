@@ -10,6 +10,7 @@ pub use federation::Control;
 mod node;
 mod wire;
 
+pub(crate) use client::WeakPeer;
 pub use client::{Peer, Pending, RemoteMirror};
 pub use node::{
     Access, Incoming, Notice, Publication, Query, Reply, Request, RevocationLease,

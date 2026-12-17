@@ -81,6 +81,7 @@ fn grant_child() {
         panic!("Expected fresh admission");
     };
     let event = SpaceEvent {
+        signer: None,
         admission: &admission,
         space: NONCE.space,
         arguments_digest: [6; 32],

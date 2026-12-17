@@ -57,6 +57,14 @@ impl Writer<'_> {
                 params![name, id.as_bytes(), actor.0],
             )?;
             Ok(if inserted == 1 {
+                self.record_space_change(|| {
+                    crate::space::replay::Mutation::Name(
+                        actor,
+                        role,
+                        name.into(),
+                        Some(*id.as_bytes()),
+                    )
+                });
                 Change::Applied
             } else {
                 Change::Guard
@@ -86,6 +94,14 @@ impl Writer<'_> {
                 )?,
             };
             Ok(if changed == 1 {
+                self.record_space_change(|| {
+                    crate::space::replay::Mutation::PrivateName(
+                        actor,
+                        name.into(),
+                        target.map(|id| *id.as_bytes()),
+                        class,
+                    )
+                });
                 Change::Applied
             } else {
                 Change::Guard
@@ -105,6 +121,9 @@ impl Writer<'_> {
                 params![name, actor.0, role.is_owner()],
             )?;
             Ok(if deleted == 1 {
+                self.record_space_change(|| {
+                    crate::space::replay::Mutation::Name(actor, role, name.into(), None)
+                });
                 Change::Applied
             } else {
                 Change::Denied

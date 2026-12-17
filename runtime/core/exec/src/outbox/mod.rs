@@ -262,6 +262,8 @@ impl OutboxCheck<'_> {
                     Ok(())
                 })),
                 coarse_time_ms: options.coarse_time_ms,
+                signer_keys: options.signer_keys,
+                signatures: options.signatures,
                 remote_basis: options.remote_basis,
                 partition_principals: options.partition_principals,
                 derive: options.derive.as_mut().map(|hook| {

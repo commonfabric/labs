@@ -67,6 +67,7 @@ pub struct Settings {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg_attr(feature = "server", derive(Serialize, Deserialize))]
 pub enum Audience {
     Everyone,
     Members,

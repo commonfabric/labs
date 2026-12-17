@@ -10,6 +10,7 @@ mod probe;
 pub use parked::ParkedRead;
 mod read_gate;
 mod release;
+pub(crate) use release::MigrationImage;
 pub use release::ReleaseMigration;
 pub mod groups;
 mod retention;
@@ -18,6 +19,7 @@ pub(crate) mod sender;
 pub use sender::SenderLimits;
 mod source;
 mod source_event;
+pub(crate) mod steps;
 
 #[cfg(test)]
 mod event_crash_tests;
@@ -1086,6 +1088,7 @@ impl Store {
                 text_appends: RefCell::default(),
                 text_merges: RefCell::default(),
                 text_resets: RefCell::default(),
+                space_changes: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
                 release: Cell::new(None),
@@ -1487,6 +1490,7 @@ pub struct Writer<'a> {
     text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
     pub(crate) text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
+    pub(crate) space_changes: RefCell<Option<crate::space::replay::Changes>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
     pub(crate) release: Cell<Option<[u8; 32]>>,
@@ -1502,6 +1506,10 @@ impl Writer<'_> {
     /// Adds storage for a verified linked plan on first instantiation. A linked
     /// declaration cannot migrate an existing relation or become the lineage root.
     pub fn install_child(&self, plan: &ExecutablePlan) -> Result<()> {
+        if self.space_changes.borrow().is_some() {
+            let bytes = commonfabric_core_ir::plan::encode_executable(plan)?;
+            self.record_space_change(|| crate::space::replay::Mutation::Child(bytes));
+        }
         self.write_op(|db| {
             let mut catalog = self.catalog.clone();
             catalog.install(db, plan, false, &mut |_, _, _| {
@@ -1523,6 +1531,9 @@ impl Writer<'_> {
 
     /// Couples a fresh installation descriptor to the creating transaction.
     pub fn insert_installation(&self, lineage: LineageId, descriptor: &[u8]) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Installation(lineage.0, descriptor.to_vec())
+        });
         self.write_op(|db| {
             db.execute(
                 "INSERT INTO meta VALUES (?, ?)",

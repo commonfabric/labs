@@ -644,7 +644,7 @@ impl Live {
             return Ok((reply.diagnostic("PLAN-7", error.to_string()), false));
         }
         let result = with_plan_imports(&mut installed, || {
-            self.core.save(
+            self.core.save_authenticated(
                 peer.session,
                 SaveRequest {
                     client_event_id: event,
@@ -654,6 +654,7 @@ impl Live {
                     now_ms: now() as i64,
                     expected_plan_hash: expected_plan_hash.map(PlanHash),
                 },
+                peer.verified.save_signer(event),
                 || {
                     Ok(CompiledSave {
                         plans: &plans,

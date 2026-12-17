@@ -31,7 +31,25 @@ pub struct Follow {
     pub publisher: SpaceId,
 }
 
-pub struct Catalog(Mutex<Connection>);
+type Stream = (SpaceId, SpaceId, SpaceId, SpaceId);
+type Drains = std::collections::BTreeMap<Stream, std::sync::Weak<Mutex<()>>>;
+
+pub struct Catalog(Mutex<Connection>, Mutex<Drains>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RuleCut {
+    pub source: SpaceId,
+    pub generation: u64,
+    pub position: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingRule {
+    pub id: i64,
+    pub consumer: SpaceId,
+    pub cut: RuleCut,
+    pub writer: super::routing::RuleWriter,
+}
 
 pub struct Active {
     pub id: SpaceId,
@@ -70,7 +88,17 @@ impl Catalog {
             tx.commit()?;
             fs::File::open(root)?.sync_all()?;
         }
-        db.execute_batch("
+        let migrate = !db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mounted_sources'")?
+            .exists([])?;
+        let tx = db.transaction()?;
+        tx.execute_batch("
+            CREATE TABLE IF NOT EXISTS view_sources (
+                consumer BLOB, source_space BLOB, kind INTEGER,
+                PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS mounted_sources (
+                consumer BLOB, source_space BLOB, kind INTEGER,
+                PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS dep_edges (
                 consumer BLOB, source_space BLOB, kind INTEGER, rule_backed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
@@ -80,12 +108,30 @@ impl Catalog {
                 source_space BLOB,export_key BLOB,consumer BLOB,
                 PRIMARY KEY(source_space,export_key,consumer)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS mounted_exports ON export_consumers(consumer);
+            CREATE TABLE IF NOT EXISTS rule_intents(
+                consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
+                position INTEGER NOT NULL, writer BLOB NOT NULL,
+                UNIQUE(consumer,source,generation,position));
+            CREATE TABLE IF NOT EXISTS rule_queue(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
+                generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
+                UNIQUE(consumer,source,generation,position));
+            CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
             CREATE TABLE IF NOT EXISTS rule_watches (
                 peer BLOB,source_space BLOB,consumer BLOB,watch BLOB,registration BLOB NOT NULL,upstream INTEGER NOT NULL,
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS watched_sources ON rule_watches(source_space);
         ")?;
-        Ok(Self(Mutex::new(db)))
+        if migrate {
+            tx.execute_batch(
+                "INSERT INTO mounted_sources SELECT consumer,source_space,kind FROM dep_edges;
+                INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
+                SELECT space_id,source_space,0 FROM follows;",
+            )?;
+            mark_backed(&tx)?;
+        }
+        tx.commit()?;
+        Ok(Self(Mutex::new(db), Mutex::default()))
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -164,9 +210,25 @@ impl Catalog {
             [id],
         )?;
         tx.execute("DELETE FROM active WHERE space_id=?", [id])?;
+        tx.execute(
+            "DELETE FROM rule_queue WHERE consumer=?1 OR source=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM rule_intents WHERE consumer=?1 OR source=?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM export_consumers WHERE consumer=?1 OR source_space=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM view_sources WHERE consumer=?1 OR source_space=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM mounted_sources WHERE consumer=?1 OR source_space=?1",
             [id],
         )?;
         tx.execute("DELETE FROM next_due WHERE space_id=?", [id])?;
@@ -175,7 +237,7 @@ impl Catalog {
             [id],
         )?;
         tx.execute(
-            "DELETE FROM rule_watches WHERE consumer=?1 OR source_space=?1",
+            "DELETE FROM rule_watches WHERE (consumer=?1 OR source_space=?1) AND upstream IN (0,1)",
             [id],
         )?;
         mark_backed(&tx)?;
@@ -261,6 +323,7 @@ impl Catalog {
                 [id, f.source_space, f.lineage.0, f.publisher],
             )?;
         }
+        rebuild_edges(&tx, id)?;
         tx.commit()?;
         Ok(())
     }
@@ -456,7 +519,41 @@ fn mark_backed(db: &Connection) -> HostResult<()> {
     Ok(())
 }
 
+// Keep subscriptions and release follows independent. Removing a follow
+// cannot remove a projection of the same source or turn it into a rule.
+fn rebuild_edges(db: &Connection, id: SpaceId) -> HostResult<()> {
+    db.execute("DELETE FROM dep_edges WHERE consumer=?", [id])?;
+    db.execute(
+        "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
+        SELECT consumer,source_space,kind FROM mounted_sources WHERE consumer=?1
+        UNION ALL SELECT consumer,source_space,kind FROM view_sources WHERE consumer=?1
+        UNION ALL SELECT consumer,source_space,0 FROM export_consumers WHERE consumer=?1
+        UNION ALL SELECT space_id,source_space,0 FROM follows WHERE space_id=?1",
+        [id],
+    )?;
+    mark_backed(db)
+}
+
 impl Catalog {
+    pub(super) fn replace_views(
+        &self,
+        consumer: SpaceId,
+        edges: &std::collections::BTreeMap<SpaceId, EdgeKind>,
+    ) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM view_sources WHERE consumer=?", [consumer])?;
+        for (&source, &kind) in edges {
+            tx.execute(
+                "INSERT INTO view_sources VALUES(?,?,?)",
+                params![consumer, source, kind as u8],
+            )?;
+        }
+        rebuild_edges(&tx, consumer)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn replace_edges(
         &self,
         consumer: SpaceId,
@@ -474,6 +571,25 @@ impl Catalog {
         )?)
     }
 
+    pub(super) fn mounted_exports(
+        &self,
+        consumer: SpaceId,
+    ) -> HostResult<BTreeSet<(SpaceId, ExportKey)>> {
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT source_space,export_key FROM export_consumers WHERE consumer=?",
+        )?;
+        let mut rows = stmt.query([consumer])?;
+        let mut exports = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            exports.insert((
+                row.get(0)?,
+                rmp_serde::from_slice(&row.get::<_, Vec<u8>>(1)?)?,
+            ));
+        }
+        Ok(exports)
+    }
+
     pub fn replace_dependencies(
         &self,
         consumer: SpaceId,
@@ -482,39 +598,158 @@ impl Catalog {
     ) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM dep_edges WHERE consumer=?", [consumer])?;
+        tx.execute("DELETE FROM mounted_sources WHERE consumer=?", [consumer])?;
         tx.execute("DELETE FROM export_consumers WHERE consumer=?", [consumer])?;
         for &(source, key) in exports {
             tx.execute(
                 "INSERT OR IGNORE INTO export_consumers VALUES(?,?,?)",
                 params![source, rmp_serde::to_vec(&key)?, consumer],
             )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind) VALUES(?,?,0)",
-                [consumer, source],
-            )?;
         }
         for &(source, kind) in edges {
             tx.execute(
-                "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind) VALUES(?,?,?)",
+                "INSERT OR IGNORE INTO mounted_sources(consumer,source_space,kind) VALUES(?,?,?)",
                 params![consumer, source, kind as u8],
             )?;
         }
-        mark_backed(&tx)?;
+        rebuild_edges(&tx, consumer)?;
         tx.commit()?;
         Ok(())
     }
 
+    pub(super) fn parked_downstream(&self, source: SpaceId) -> HostResult<usize> {
+        Ok(self.db().query_row("SELECT count(DISTINCT consumer) FROM dep_edges WHERE source_space=? AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)",[source],|r|r.get(0))?)
+    }
+
+    pub(super) fn queue_rules(
+        &self,
+        source: SpaceId,
+        cut: (u64, u64),
+        writer: &super::routing::RuleWriter,
+        targets: &BTreeSet<SpaceId>,
+    ) -> HostResult<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let bytes = rmp_serde::to_vec(writer)?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for target in targets {
+            tx.execute("INSERT INTO rule_intents(consumer,source,generation,position,writer) VALUES(?,?,?,?,?)
+                ON CONFLICT(consumer,source,generation,position) DO NOTHING",params![target,source,cut.0,cut.1,bytes])?;
+        }
+        // The intent survives a failed queue insertion. Keep the first
+        // writer even if another notification retries the same cut.
+        tx.commit()?;
+        Self::enqueue_intents(&mut db, Some(source))
+    }
+
+    pub(super) fn recover_intents(&self) -> HostResult<()> {
+        Self::enqueue_intents(&mut self.db(), None)
+    }
+
+    fn enqueue_intents(db: &mut Connection, source: Option<SpaceId>) -> HostResult<()> {
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO rule_queue(consumer,source,generation,position,writer)
+             SELECT consumer,source,generation,position,writer FROM rule_intents
+             WHERE ?1 IS NULL OR source=?1 ORDER BY rowid
+             ON CONFLICT(consumer,source,generation,position) DO NOTHING",
+            [source],
+        )?;
+        tx.execute(
+            "DELETE FROM rule_intents WHERE ?1 IS NULL OR source=?1",
+            [source],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn pending_rules(&self, cut: Option<RuleCut>) -> HostResult<Vec<PendingRule>> {
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT id,consumer,source,generation,position,writer FROM rule_queue
+             WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
+        )?;
+        let mut rows = stmt.query(params![
+            cut.map(|c| c.source),
+            cut.map(|c| c.generation),
+            cut.map(|c| c.position)
+        ])?;
+        let mut causes = Vec::new();
+        while let Some(row) = rows.next()? {
+            causes.push(PendingRule {
+                id: row.get(0)?,
+                consumer: row.get(1)?,
+                cut: RuleCut {
+                    source: row.get(2)?,
+                    generation: row.get(3)?,
+                    position: row.get(4)?,
+                },
+                writer: rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?,
+            });
+        }
+        Ok(causes)
+    }
+
+    pub(super) fn finish_rules(&self, ids: &[i64]) -> HostResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM rule_queue WHERE id=?", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn triggers_rule(&self, source: SpaceId, consumer: SpaceId) -> HostResult<bool> {
+        Ok(self
+            .db()
+            .prepare_cached(
+                "SELECT 1 FROM dep_edges WHERE source_space=? AND consumer=? AND kind=1",
+            )?
+            .exists(params![source, consumer])?)
+    }
+
     pub fn parked_wakes(&self, source: SpaceId) -> HostResult<Vec<SpaceId>> {
+        self.rule_wakes(source, false)
+    }
+
+    // A space can remain open between waves without a subscriber. Include
+    // those rule targets in delivery, but exclude them from parked counts.
+    pub(super) fn rule_wakes(
+        &self,
+        source: SpaceId,
+        include_open: bool,
+    ) -> HostResult<Vec<SpaceId>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
             "SELECT DISTINCT consumer FROM dep_edges INDEXED BY parked_rules
           WHERE source_space=? AND (kind=1 OR rule_backed=1)
-          AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer) ORDER BY consumer",
+          AND (? OR rule_backed=1 OR NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)) ORDER BY consumer",
         )?;
         Ok(stmt
-            .query_map([source], |r| r.get(0))?
+            .query_map(params![source, include_open], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn drain_lock(&self, peer: SpaceId, watch: &RuleWatch) -> Arc<Mutex<()>> {
+        let key = (peer, watch.source_space, watch.consumer, watch.watch);
+        let mut drains = self.1.lock().unwrap();
+        if let Some(lock) = drains.get(&key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        drains.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::default();
+        drains.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) fn pending_ends(&self, peer: SpaceId) -> HostResult<Vec<RuleWatch>> {
+        self.peer_watches(peer, 2)
     }
 
     pub fn save_watch(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
@@ -539,6 +774,12 @@ impl Catalog {
     ) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
+        // A canceled consumer (-1) and a pending source revocation (2)
+        // reserve the stream identity even across a directory restart.
+        if tx.prepare("SELECT 1 FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?")?
+            .exists(params![peer, w.source_space, w.consumer, w.watch, if upstream {2} else {-1}])? {
+            return Err("RuleWatch canceled".into());
+        }
         let prior = tx
             .query_row(
                 "SELECT registration FROM rule_watches
@@ -547,8 +788,15 @@ impl Catalog {
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .optional()?;
+        let mut merged;
+        let mut w = w;
         if let Some(bytes) = prior {
             let old: RuleWatch = rmp_serde::from_slice(&bytes)?;
+            if require_existing && old.same_watch(w) {
+                merged = w.clone();
+                merged.advance_from(&old);
+                w = &merged;
+            }
             if old.latest_state != w.latest_state
                 || old.source_gen > w.source_gen
                 || old.acked_by_gen.iter().any(|(g, a)| {
@@ -600,18 +848,50 @@ impl Catalog {
     pub fn cancel_watch(&self, peer: SpaceId, w: &RuleWatch, upstream: bool) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
-            params![peer,w.source_space,w.consumer,w.watch,upstream])?;
+        if upstream {
+            tx.execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
+                params![peer,w.source_space,w.consumer,w.watch])?;
+        } else {
+            tx.execute("UPDATE rule_watches SET upstream=-1 WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=0",
+                params![peer,w.source_space,w.consumer,w.watch])?;
+        }
         mark_backed(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
+    pub(crate) fn defer_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("UPDATE rule_watches SET upstream=2 WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
+            params![peer,w.source_space,w.consumer,w.watch])?;
+        mark_backed(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn pending_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<bool> {
+        Ok(self.watch_in_state(peer, w, 2)?.is_some())
+    }
+
+    pub(crate) fn confirm_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
+        let Some(pending) = self.watch_in_state(peer, w, 2)? else {
+            return Ok(());
+        };
+        self.db().execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=2 AND registration=?",
+            params![peer,w.source_space,w.consumer,w.watch, rmp_serde::to_vec(&pending)?])?;
+        Ok(())
+    }
+
     pub fn watches(&self, peer: SpaceId) -> HostResult<Vec<RuleWatch>> {
+        self.peer_watches(peer, 0)
+    }
+
+    fn peer_watches(&self, peer: SpaceId, state: i32) -> HostResult<Vec<RuleWatch>> {
         let db = self.db();
         let mut stmt =
-            db.prepare("SELECT registration FROM rule_watches WHERE peer=? AND upstream=0")?;
-        stmt.query_map([peer], |r| r.get::<_, Vec<u8>>(0))?
+            db.prepare("SELECT registration FROM rule_watches WHERE peer=? AND upstream=?")?;
+        stmt.query_map(params![peer, state], |r| r.get::<_, Vec<u8>>(0))?
             .map(|bytes| Ok(rmp_serde::from_slice(&bytes?)?))
             .collect()
     }
@@ -624,10 +904,40 @@ impl super::Directory {
 }
 
 impl Catalog {
+    // Registration identity is stable while acknowledgments advance.
+    pub(super) fn registered_watch(
+        &self,
+        peer: SpaceId,
+        watch: &RuleWatch,
+    ) -> HostResult<Option<RuleWatch>> {
+        self.watch_in_state(peer, watch, 1)
+    }
+
+    pub(crate) fn watch_in_state(
+        &self,
+        peer: SpaceId,
+        watch: &RuleWatch,
+        state: i32,
+    ) -> HostResult<Option<RuleWatch>> {
+        let bytes = self
+            .db()
+            .query_row(
+                "SELECT registration FROM rule_watches
+             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
+                params![peer, watch.source_space, watch.consumer, watch.watch, state],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        Ok(bytes
+            .map(|b| rmp_serde::from_slice::<RuleWatch>(&b))
+            .transpose()?
+            .filter(|current| current.same_watch(watch)))
+    }
+
     pub fn source_watches(&self, source: SpaceId) -> HostResult<Vec<(SpaceId, RuleWatch)>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT peer,registration FROM rule_watches WHERE source_space=? AND upstream=1",
+            "SELECT peer,registration FROM rule_watches WHERE source_space=? AND upstream IN (1,2)",
         )?;
         stmt.query_map([source], |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)))?
             .map(|row| {

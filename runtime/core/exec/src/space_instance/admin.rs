@@ -46,6 +46,7 @@ use commonfabric_core_store::space::AdminChange;
 
 type Hash = [u8; 32];
 const SAVE_HANDLER: u32 = 0;
+const DESIGNATE_ROOT_HANDLER: u32 = u32::MAX;
 const INVALID: Error = Error::Format("Inconsistent space administration journal");
 const REHEARSAL: &[u8] = b"CF/branch/save/1";
 
@@ -530,14 +531,11 @@ impl SpaceInstance {
             .read(|s| s.image_positions()?.batch.checked_add(1).ok_or(INVALID))
     }
 
-    // A source installation has its own sequencer format. Index the reserved
-    // ingress before submission and require a matching committed batch on wake.
-    fn stage_save(
-        &mut self,
+    fn save_entry(
         p: Pending,
         lock: &[u8],
         imports: &[SourcePlan],
-    ) -> binding::Result<()> {
+    ) -> binding::Result<commonfabric_core_store::kept::SaveReceipt> {
         let (lineage, hash, bundle, key) = match p.change {
             Change::Install(l, h, Some(b), Some(k)) => (l, h.0, b, k),
             Change::Guard(l, k) => (l, [0; 32], [0; 32], k),
@@ -546,7 +544,6 @@ impl SpaceInstance {
         let mut bytes = [p.actor.0, lineage.0, key, hash, bundle].concat();
         bytes.extend(p.ingress.to_le_bytes());
         let id = content_hash(&p.batch.to_le_bytes());
-        let mut rows = projection::load(&self.store, projection::SAVES)?;
         let mut row = projection::row(id, p.batch, Value::Bytes(bytes));
         row.fields.insert(2, Value::Bytes(lock.to_vec()));
         let mut hashes = Vec::new();
@@ -554,9 +551,7 @@ impl SpaceInstance {
             hashes.extend(executable_hash(import.plan)?.0)
         }
         row.fields.insert(3, Value::Bytes(hashes));
-        rows.insert(id, row);
-        self.store
-            .write(|w| projection::publish(w, projection::SAVES, rows))
+        commonfabric_core_store::kept::SaveReceipt::new(&row)
     }
 
     /// A later edit can reuse the executable hash with different source.
@@ -767,7 +762,7 @@ impl SpaceInstance {
         request: SaveRequest<'_>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
-        self.save_as(session.principal, request, compile)
+        self.save_as(session.principal, request, None, compile)
     }
 
     /// Drains a queue turn under one exclusive borrow. The store requires
@@ -786,10 +781,22 @@ impl SpaceInstance {
             .collect()
     }
 
+    /// The socket has verified the signature over this installation request.
+    pub fn save_authenticated<'a>(
+        &mut self,
+        session: Session,
+        request: SaveRequest<'_>,
+        signer: Option<commonfabric_core_store::signers::SignedBy>,
+        compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
+    ) -> Result<SaveResult> {
+        self.save_as(session.principal, request, signer.map(Box::new), compile)
+    }
+
     fn save_as<'a>(
         &mut self,
         actor: PrincipalId,
         request: SaveRequest<'_>,
+        signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
         self.owner(actor)?;
@@ -985,19 +992,25 @@ impl SpaceInstance {
         }
         if let Some(reason) = refusal {
             if !matches && branch.is_none() {
-                let call =
+                let mut call =
                     self.handler_invocation(actor, SAVE_HANDLER, None, key, request.now_ms)?;
+                call.signer = signer;
                 let p = Pending {
                     actor,
                     batch: self.next_batch()?,
                     ingress: call.entry.ingress(),
                     change: Change::Guard(lineage, key),
                 };
-                self.stage_save(p, &[], &[])?;
-                call.submit(
-                    &mut self.store,
-                    None,
-                    Some(ReasonClass::Guard),
+                let receipt = Self::save_entry(p, &[], &[])?;
+                Sequencer::open(&mut self.store, Default::default())?.submit_space(
+                    &call.event(None),
+                    EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                        ReasonClass::Guard,
+                    ))),
+                    commonfabric_core_store::sequencer::BatchOptions {
+                        write_plane: Some(Box::new(move |writer, _| receipt.append(writer))),
+                        ..Default::default()
+                    },
                     |_| unreachable!(),
                 )?;
                 self.admin.apply(p)?;
@@ -1064,13 +1077,19 @@ impl SpaceInstance {
             ingress: admission.ingress(),
             change: Change::Install(lineage, plan_hash, Some(source.bundle_hash), Some(key)),
         };
-        self.stage_save(pending, &compiled.files.lock, imports)?;
+        let receipt = Self::save_entry(pending, &compiled.files.lock, imports)?;
         {
             let mut sequencer = Sequencer::open(&mut self.store, BatchLimits::default())?;
             let time = request.now_ms.max(sequencer.coarse_time_ms());
-            let install =
-                SourceInstall::new(admission, time, compiled.plans, &source, compiled.files)?;
-            sequencer.save_source(install, None)?;
+            let install = SourceInstall::with_receipt(
+                admission,
+                time,
+                compiled.plans,
+                &source,
+                compiled.files,
+                Some(receipt),
+            )?;
+            sequencer.save_source(install.with_signer(signer), None)?;
         }
         self.admin.apply(pending)?;
         Ok(SaveResult::Saved(
@@ -1467,7 +1486,7 @@ impl SpaceInstance {
         if self.owner(actor).is_err() || event.len() != 32 {
             return Ok(false);
         }
-        let Some(instance) = self.admin.instances.get_mut(&id) else {
+        let Some(instance) = self.admin.instances.get(&id) else {
             return Ok(false);
         };
         if instance.owning_row.is_some()
@@ -1476,13 +1495,30 @@ impl SpaceInstance {
         {
             return Ok(false);
         }
+        if let Some(matches) = self
+            .store
+            .read(|s| s.root_event_matches(actor, event, id))?
+        {
+            return Ok(matches);
+        }
         let founder = self.founder;
-        let accepted = self.store.write(|writer| {
-            writer.initialize_root(Some(founder))?;
-            writer.root_event(actor, event, Some(id))
+        let call = self.handler_invocation(
+            actor,
+            DESIGNATE_ROOT_HANDLER,
+            Some(event),
+            content_hash(id.as_bytes()),
+            0,
+        )?;
+        let outcome = call.submit(&mut self.store, None, None, |tx| {
+            tx.writer.initialize_root(Some(founder))?;
+            if !tx.writer.root_event(actor, event, Some(id))? {
+                return Err(INVALID);
+            }
+            Ok(Value::Unit)
         })?;
+        let accepted = matches!(outcome.disposition, Disposition::Committed { .. });
         if accepted {
-            instance.is_root = true;
+            self.admin.instances.get_mut(&id).unwrap().is_root = true;
             self.admin.root_made = true;
         }
         Ok(accepted)
@@ -2207,7 +2243,7 @@ impl ReplaySave<'_> {
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<EventOutcome> {
         let hash = self.bundle.hash().map_err(Error::from)?.0;
-        let result = self.space.save_as(self.actor, self.request, || {
+        let result = self.space.save_as(self.actor, self.request, None, || {
             let compiled = compile()?;
             if compiled
                 .files

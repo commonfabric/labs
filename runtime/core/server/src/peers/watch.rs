@@ -34,6 +34,15 @@ pub struct RuleWake {
 }
 
 impl RuleWatch {
+    pub(crate) fn revocation(&self) -> RuleWake {
+        RuleWake {
+            cursor: self.clone(),
+            events: vec![],
+            through: Default::default(),
+            revoked: true,
+        }
+    }
+
     pub fn renew(&self, s: &Snapshot<'_>) -> HostResult<RuleWake> {
         let head = s.image_positions()?;
         self.reconcile(
@@ -107,6 +116,13 @@ impl RuleWatch {
         if !self.same_watch(&wake.cursor) {
             return Err("Mismatched rule wake".into());
         }
+        // A network round trip can overlap another connection's entire
+        // drain. Choose the suffix only after taking the stream lock.
+        let lock = db.drain_lock(peer, self);
+        let _guard = lock.lock().unwrap();
+        if let Some(current) = db.watch_in_state(peer, self, 0)? {
+            *self = current;
+        }
         if wake.revoked {
             db.cancel_watch(peer, self, false)?;
             return Ok(self.clone());
@@ -176,7 +192,21 @@ impl RuleWatch {
         Ok(self.clone())
     }
 
-    fn same_watch(&self, other: &Self) -> bool {
+    /// A queued wake can outlive an acknowledgment on another connection.
+    /// Preserve progress on each branch before reading the retained suffix.
+    pub(crate) fn advance_from(&mut self, prior: &Self) {
+        debug_assert!(self.same_watch(prior));
+        self.source_gen = self.source_gen.max(prior.source_gen);
+        for (&generation, previous) in &prior.acked_by_gen {
+            let ack = self.acked_by_gen.entry(generation).or_default();
+            ack.last = ack.last.max(previous.last);
+            ack.verified_through_batch = ack
+                .verified_through_batch
+                .max(previous.verified_through_batch);
+        }
+    }
+
+    pub(crate) fn same_watch(&self, other: &Self) -> bool {
         self.source_space == other.source_space
             && self.consumer == other.consumer
             && self.watch == other.watch
@@ -229,7 +259,9 @@ impl Peer {
             let completed = w.drain(db, peer, wake, |events, label| {
                 commit(&registered, events, label)
             })?;
-            if !revoked && completed != registered {
+            if revoked {
+                self.confirm_revocation(&completed)?;
+            } else if completed != registered {
                 // Register the durable cursor before the source trims. Any
                 // concurrent arrivals remain pending until their own drain.
                 let next = self.rule_watch(&completed).map_err(watch_error)?;
@@ -237,7 +269,8 @@ impl Peer {
                     return Err("Mismatched rule wake".into());
                 }
                 if next.revoked {
-                    db.cancel_watch(peer, &completed, false)?;
+                    w.drain(db, peer, next, |_, _| unreachable!())?;
+                    self.confirm_revocation(&completed)?;
                 }
             }
         }
@@ -258,15 +291,13 @@ impl Peer {
             if peer != self.remote().digest() {
                 continue;
             }
-            let wake = if authorized(&w) {
+            let wake = if db.pending_revocation(peer, &w)? {
+                w.revocation()
+            } else if authorized(&w) {
                 w.renew(s)?
             } else {
-                RuleWake {
-                    cursor: w.clone(),
-                    events: vec![],
-                    through: BTreeMap::new(),
-                    revoked: true,
-                }
+                db.defer_revocation(peer, &w)?;
+                w.revocation()
             };
             if before_trim || wake.revoked || !wake.events.is_empty() {
                 self.push_watch(db, &wake)?;
@@ -283,7 +314,10 @@ impl Peer {
         let mut ack = self.rule_wake(wake).map_err(watch_error)?;
         let mut expected = wake.cursor.clone();
         if wake.revoked {
-            return db.cancel_watch(peer, &expected, true);
+            if !ack.same_watch(&expected) {
+                return Err("Mismatched revocation acknowledgment".into());
+            }
+            return db.confirm_revocation(peer, &expected);
         }
         for e in &wake.events {
             let a = expected
@@ -355,9 +389,31 @@ fn replay_verifies_quiet_batches_before_a_failed_firing() {
             .unwrap()
             .unwrap()
     };
+    db.register_consumer(peer, &watch).unwrap();
     let replay = wake(&watch, 5, 0);
     let first = wake(&watch, 1, 0);
-    watch.drain(&db, peer, first, |_, _| Ok(())).unwrap();
+    let stream = watch.clone();
+    watch
+        .drain(&db, peer, first, |_, _| {
+            assert!(db.drain_lock(peer, &stream).try_lock().is_err());
+            Ok(())
+        })
+        .unwrap();
+    let early = watch.clone();
+    db.acknowledge_watch(peer, &early).unwrap();
+    let current = db
+        .source_watches(watch.source_space)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    assert_ne!(current, replay.cursor);
+    assert!(current.same_watch(&replay.cursor));
+    let mut queued = replay.cursor.clone();
+    queued.advance_from(&current);
+    let pending = wake(&queued, 5, 0);
+    assert_eq!(pending.events.len(), 1);
+    assert_eq!(pending.events[0].batch, 5);
     let error = watch
         .drain(&db, peer, replay, |events, _| {
             assert_eq!(events[0].batch, 5);
@@ -373,4 +429,10 @@ fn replay_verifies_quiet_batches_before_a_failed_firing() {
     assert_eq!(retry.events[0].batch, 5);
     saved.drain(&db, peer, retry, |_, _| Ok(())).unwrap();
     assert_eq!(saved.acked_by_gen[&0].verified_through_batch, 5);
+    db.acknowledge_watch(peer, &saved).unwrap();
+    db.acknowledge_watch(peer, &early).unwrap();
+    assert_eq!(
+        db.source_watches(watch.source_space).unwrap(),
+        [(peer, saved)]
+    );
 }

@@ -27,13 +27,7 @@ impl SpaceTransaction<'_, '_> {
         let bytes = link
             .encode()
             .map_err(|_| Error::Format("Invalid delegation encoding"))?;
-        self.writer.write_op(|db| {
-            db.execute(
-                "INSERT INTO delegations VALUES (?,?,?)",
-                params![issuer, link.id, bytes],
-            )?;
-            Ok(())
-        })
+        self.writer.store_delegation(issuer, link.id, bytes)
     }
 
     /// Permanently revokes an identifier or delegate key, even for unlisted links.
@@ -59,11 +53,39 @@ impl SpaceTransaction<'_, '_> {
             Target::Id(id) => id.to_vec(),
             Target::Delegate(key) => key.digest().to_vec(),
         };
-        self.writer.write_op(|db| {
+        self.writer.store_revocation(issuer, target, bytes)
+    }
+}
+
+impl super::Writer<'_> {
+    pub(super) fn store_delegation(
+        &self,
+        issuer: [u8; 32],
+        id: super::DelegationId,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO delegations VALUES (?,?,?)",
+                params![issuer, id, bytes],
+            )?;
+            self.record_space_change(|| super::replay::Mutation::Delegation(id, bytes));
+            Ok(())
+        })
+    }
+
+    pub(super) fn store_revocation(
+        &self,
+        issuer: [u8; 32],
+        target: Vec<u8>,
+        bytes: Vec<u8>,
+    ) -> Result<()> {
+        self.write_op(|db| {
             db.execute(
                 "INSERT INTO revocations VALUES (?,?,?) ON CONFLICT DO NOTHING",
                 params![issuer, target, bytes],
             )?;
+            self.record_space_change(|| super::replay::Mutation::Revocation(target, bytes));
             Ok(())
         })
     }
