@@ -260,9 +260,25 @@ pub struct Outbox {
 impl Outbox {
     /// Installs the dispatch tables under the space writer lock.
     pub fn open(mut admission: EventAdmission<'static>) -> Result<Self> {
-        admission
-            .store_mut()
-            .write(|w| w.write_op(install_outbox))?;
+        let installed = admission.store().read(|s| {
+            s.db().query(
+                "SELECT 1 WHERE
+            (SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN
+                ('outbox','outbox_attempts','outbox_egress','outbox_responses')) = 4
+            AND EXISTS (SELECT 1 FROM sqlite_schema WHERE type='index'
+                AND name='outbox_ready' AND tbl_name='outbox')
+            AND (SELECT count(*) FROM pragma_table_xinfo('outbox') WHERE name IN
+                ('request_id','sink_id','payload_bytes','request_label','enqueued_at_ms',
+                 'repeatable','canceled','binding','attempt')) = 9",
+                [],
+                |_| Ok(()),
+            )
+        })?;
+        if installed.is_empty() {
+            admission
+                .store_mut()
+                .write(|w| w.write_op(install_outbox))?;
+        }
         Ok(Self {
             admission,
             needs_reopen: false,
@@ -624,4 +640,16 @@ impl Outbox {
             enqueue_internal(w, &event, Some(request.batch))
         })
     }
+}
+
+#[test]
+fn reopening_an_installed_outbox_needs_no_writer_transaction() -> Result<()> {
+    let open = |store| EventAdmission::open(store, Default::default(), 0, |_| Ok(()));
+    let first = Outbox::open(open(Store::open_in_memory()?)?)?;
+    let admission = open(first.into_store())?;
+    admission.store().take_work();
+    let second = Outbox::open(admission)?;
+    let work = second.store().take_work();
+    assert_eq!((work.transactions, work.syncs), (0, 0));
+    Ok(())
 }

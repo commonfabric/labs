@@ -108,7 +108,14 @@ impl Catalog {
     }
 
     pub fn mark_open(&self, id: SpaceId, owner: SpaceId) -> HostResult<()> {
-        self.db().execute(
+        let db = self.db();
+        if db
+            .prepare_cached("SELECT 1 FROM active WHERE space_id=? AND creating=0")?
+            .exists([id])?
+        {
+            return Ok(());
+        }
+        db.execute(
             "INSERT INTO active(space_id,owner) VALUES(?,?)
             ON CONFLICT(space_id) DO UPDATE SET creating=0",
             [id, owner],

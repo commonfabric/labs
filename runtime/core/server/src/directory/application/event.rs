@@ -55,7 +55,296 @@ pub(super) enum Input<'a> {
     Response(&'a ResponseEvent),
 }
 
+type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
+
 impl Live {
+    /// Batch plain local row verbs. A retry, a guard, a derived read or
+    /// another plane ends the prefix before the ordinary path handles it.
+    pub(in crate::directory) fn application_group(
+        mut self,
+        calls: &[(&Peer, &EventMessage)],
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, Vec<Outcome>, bool)> {
+        let (first, head) = calls[0];
+        if self.engine.is_some()
+            || head.instance == self.instance
+            || first.engine
+            || !first.direct()
+            || !first.verified.covers(&self.core.space_id())
+        {
+            return Ok((self, vec![], false));
+        }
+        let Some((instance, installed, _, _)) = self.authorize(first, head, None) else {
+            return Ok((self, vec![], false));
+        };
+        let plan = &installed.plan;
+        if installed.ui.is_some()
+            || !plan.policies.is_empty()
+            || !plan.rules.is_empty()
+            || !plan.effects.is_empty()
+            || !plan.sub_plans.is_empty()
+            || plan
+                .queries
+                .values()
+                .any(|q| commonfabric_core_exec::eval::postings::Site::new(plan, q, 0).is_some())
+            || !plan.interface.requires.is_empty()
+            || plan.inputs.values().any(|i| i.wish.is_some())
+            || plan.relations.values().any(|r| r.scope != Scope::PerSpace)
+            || plan
+                .interface
+                .field_scopes
+                .values()
+                .any(|scope| *scope != Scope::PerSpace)
+            || crate::directory::system::standalone(installed.hash)
+            || installed.hash == crate::directory::system::REQUESTS.hash()
+            || installed.hash == crate::directory::system::PROPOSALS.hash()
+            || self.application.effects.harness_target(instance).is_some()
+            || self.application.needs_ingress(self.core.store())?
+        {
+            return Ok((self, vec![], false));
+        }
+        self.core
+            .retain_outcomes(now() as i64, settings.clock_lead_ms.unwrap_or(60_000))?;
+        // A first write by a new principal may need to install private
+        // label classes before it can join this space's ordinary batches.
+        let classes = LabelStore::open(self.core.store())?;
+        let mut ready = std::collections::BTreeSet::new();
+        let mut entries = Vec::new();
+        let mut events = Vec::new();
+        let mut overlays = Vec::new();
+        let mut prefix = Prefix::new();
+        let mut bytes = 0;
+        let time = (now() / 1000 * 1000) as i64;
+        for &(peer, m) in calls {
+            let actor = peer.session.principal;
+            let stamp = now();
+            if peer.engine
+                || !peer.direct()
+                || peer.provenance().is_some()
+                || !peer.verified.covers(&self.core.space_id())
+                || m.instance != instance
+                || m.evidence.is_some()
+                || m.owning_row.is_some()
+                || !m.dependencies.is_empty()
+                || m.client_event_id.len() != 32
+                || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
+                || m.plan.is_some_and(|h| h != installed.hash.0)
+                || !m.created_at_ms.is_finite()
+                || m.created_at_ms
+                    < stamp as f64
+                        - commonfabric_core_store::events::AdmissionConfig::default()
+                            .retry_window_ms as f64
+                || m.created_at_ms > stamp as f64 + settings.clock_lead_ms.unwrap_or(60_000) as f64
+                || settings
+                    .reviewed_actions
+                    .iter()
+                    .any(|s| s.matches(installed.hash, m.handler))
+                || !peer.ids.lock().unwrap().permits(m)
+            {
+                break;
+            }
+            let Some((_, _, handler, role)) = self.authorize(peer, m, None) else {
+                break;
+            };
+            if peer
+                .access(&self)
+                .is_none_or(|r| !r.can_write() || r < role)
+                || !self.core.admits_verb(actor, Some(role))
+                || plan.interface.reviewed_writers.contains(&handler)
+            {
+                break;
+            }
+            if ready.insert(actor.0)
+                && crate::exec_core::principal_labels(actor)
+                    .into_iter()
+                    .any(|label| {
+                        label
+                            .try_into()
+                            .ok()
+                            .and_then(|shape| classes.find_class(&shape))
+                            .is_none()
+                    })
+            {
+                break;
+            }
+            let Ok(message) = self.resolve_arguments(peer, m, &installed, handler) else {
+                break;
+            };
+            let target = EventTarget {
+                instance,
+                handler: m.handler,
+                owning_row: None,
+            };
+            let retry_key = Some(m.client_event_id.clone());
+            let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+                actor,
+                target,
+                retry_key.clone(),
+                m.created_at_ms as i64,
+                time,
+            )?
+            else {
+                break;
+            };
+            let mut random_seed = [0; 32];
+            getrandom::fill(&mut random_seed)?;
+            let queued = QueuedEvent {
+                ingress: entry.ingress(),
+                principal: actor.0,
+                target: target.encode(),
+                retry_key,
+                plan_hash: installed.hash.0,
+                arguments: vec![LoggedArgument {
+                    value: message.arguments.clone(),
+                    label: self.application.public,
+                }],
+                evidence: None,
+                admitted_at_ms: time,
+                random_seed,
+            };
+            bytes += queued.byte_len();
+            let prepared =
+                binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
+                    self.execution().prepare(
+                        Input::Verb(peer, &message, role, Some(settings)),
+                        &installed,
+                        instance,
+                        handler,
+                        &queued,
+                        &self.application.effects,
+                        true,
+                        Some(&prefix),
+                    )
+                })?;
+            let Ok((overlay, requests, effects)) = prepared else {
+                self.application.reserved()?.release(&entry);
+                break;
+            };
+            if bytes > BatchLimits::default().max_bytes
+                || !requests.is_empty()
+                || !effects.same_changes(&Effects::default())
+                || !effects.external.is_empty()
+                || !effects.basis.is_empty()
+                || !effects.positions.is_empty()
+                || !overlay.version_guards.is_empty()
+                || !overlay.deletes.is_empty()
+                || !overlay.plane_records.is_empty()
+                || !overlay.commit_decision.applied()
+                || !overlay.outbox.is_empty()
+                || !overlay.rule_firings.is_empty()
+                || effects.progress.is_some()
+                || effects.issue_failure.is_some()
+                || effects.issue_result.is_some()
+                || !self.application.busy_sources.borrow().is_empty()
+                || overlay.upserts.iter().any(|(key, row)| {
+                    row.occurrence.is_some()
+                        || row.partition != 0
+                        || row.expiry.is_some()
+                        || row.issuer.is_some()
+                        || row.owner != instance
+                        || !row.reference_labels.is_empty()
+                        || row
+                            .visibility
+                            .values()
+                            .any(|&id| id != self.application.public)
+                        || [
+                            row.labels.existence,
+                            row.labels.link,
+                            row.labels.integrity,
+                            row.labels.derived,
+                            row.labels.declared,
+                        ]
+                        .into_iter()
+                        .any(|id| id != self.application.public)
+                        || row
+                            .field_labels
+                            .values()
+                            .any(|&id| id != self.application.public)
+                        || row.id != *client::session_key(instance, key.relation, 0).id.as_bytes()
+                })
+            {
+                self.application.reserved()?.release(&entry);
+                break;
+            }
+            for (key, row) in &overlay.upserts {
+                prefix.insert((*key, row.id), row.clone());
+            }
+            entries.push(entry);
+            events.push(queued);
+            overlays.push(overlay);
+        }
+        let mut changed = false;
+        let mut replies = Vec::new();
+        if events.len() < 2 {
+            for entry in entries {
+                self.application.reserved()?.release(&entry);
+            }
+            return Ok((self, replies, false));
+        }
+        let mut store = self.core.into_store()?;
+        let sequencing = &mut self.application.sequencing;
+        let state = match sequencing.state.take() {
+            Some(state) if state.holds(&store)? => state,
+            _ => SequencerState::open(&mut store, BatchLimits::default())?,
+        };
+        sequencing.positions.clear();
+        let mut seq = Sequencer::resume(&mut store, sequencing.state.insert(state));
+        let coarse_time_ms = time.max(seq.coarse_time_ms());
+        if calls[..events.len()]
+            .iter()
+            .any(|(p, _)| !p.active() || p.verified.live(now().max(coarse_time_ms as u64)).is_err())
+        {
+            for entry in entries {
+                self.application.reserved()?.release(&entry);
+            }
+        } else {
+            let mut overlays = overlays.into_iter();
+            let check = OutboxCheck {
+                sinks: self.application.effects.specs(),
+                subject: did,
+            };
+            let report = check.submit(
+                &mut seq,
+                events,
+                BatchOptions {
+                    coarse_time_ms,
+                    ..Default::default()
+                },
+                |_, _| Ok((overlays.next().expect("prepared event"), vec![])),
+            );
+            match report {
+                Err(binding::Error::WalBudgetExceeded) => {
+                    for entry in entries {
+                        self.application.reserved()?.release(&entry);
+                    }
+                }
+                report => {
+                    let report = report?;
+                    changed = !report.changed.is_empty();
+                    if report.outcomes.len() != entries.len() {
+                        return Err("Missing group receipt".into());
+                    }
+                    for ((id, outcome), entry) in report.outcomes.into_iter().zip(entries) {
+                        let EventOutcome::Invocation { receipt, .. } = outcome else {
+                            return Err("Missing invocation".into());
+                        };
+                        if id != entry.ingress() {
+                            return Err("Mismatched invocation".into());
+                        }
+                        replies.push(Outcome::Receipt(receipt));
+                    }
+                }
+            }
+        }
+        self.application.replenish(&mut store)?;
+        self.core = SpaceInstance::open(store, settings.sender_role)?;
+        settings.configure(&mut self.core);
+        for ((peer, message), reply) in calls.iter().zip(&mut replies) {
+            self.filter_receipt(peer, message, reply)?;
+        }
+        Ok((self, replies, changed))
+    }
+
     pub(in crate::directory) fn application_event(
         mut self,
         peer: &Peer,
@@ -166,7 +455,7 @@ impl Live {
         if peer.verified.live(now()).is_err() || !peer.active() {
             return Ok((self, rejected(ReasonClass::Policy), false));
         }
-        // Intern the plan's public certification shapes. The executor alone
+        // Intern public and actor-private certification shapes. The executor alone
         // attaches witnesses after checking the actual writer and review.
         let mut certificates = installed
             .plan
@@ -201,11 +490,27 @@ impl Live {
         // actor can supply both authorship and principal evidence.
         if branch.is_none() {
             let labels = LabelStore::open(self.core.store())?;
-            for label in crate::exec_core::principal_labels(actor) {
+            let principal = crate::exec_core::principal_labels(actor);
+            let private = principal[0].confidentiality.clone();
+            let mut missing = Vec::new();
+            for label in certificates
+                .into_iter()
+                .flat_map(|label| {
+                    [
+                        commonfabric_core_kernel::Label {
+                            confidentiality: private.clone(),
+                            integrity: label.integrity.clone(),
+                        },
+                        label,
+                    ]
+                })
+                .chain(principal)
+            {
                 if labels.find_class(&label.clone().try_into()?).is_none() {
-                    certificates.push(label);
+                    missing.push(label);
                 }
             }
+            certificates = missing;
         }
         let home = installed.plan.inputs.values().any(|i| {
             i.wish
@@ -238,24 +543,24 @@ impl Live {
                     &mut store,
                 )?;
             }
-            if direct_prompt || !certificates.is_empty() || bound.is_some() {
-                LabelStore::open(&store)?.write(&mut store, |tx| {
-                    if let Some(floor) = &bound {
-                        argument_class = tx.intern_class(floor.clone())?;
-                        if ui.is_some() {
-                            let mut capture = authored(actor);
-                            capture.confidentiality = floor.confidentiality.clone();
-                            capture_class = Some(tx.intern_class(capture)?);
-                        }
-                    }
-                    if direct_prompt {
-                        argument_class = tx.intern_class(authored(actor))?;
-                    }
-                    for label in certificates {
-                        tx.intern_class(label)?;
-                    }
-                    Ok(())
-                })?;
+            let mut labels = LabelStore::open(&store)?;
+            if let Some(floor) = &bound {
+                certificates.push(floor.clone());
+                if ui.is_some() {
+                    let mut capture = authored(actor);
+                    capture.confidentiality = floor.confidentiality.clone();
+                    certificates.push(capture);
+                }
+            }
+            if direct_prompt {
+                certificates.push(authored(actor));
+            }
+            let mut ids = labels.intern_labels(&mut store, &certificates)?;
+            if bound.is_some() && ui.is_some() {
+                capture_class = ids.pop();
+            }
+            if bound.is_some() || direct_prompt {
+                argument_class = ids.pop().ok_or("Missing argument label")?;
             }
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
@@ -652,29 +957,7 @@ impl Live {
             return Err(ReasonClass::Invalid);
         };
         // Store permanent row IDs even if the caller used a mutable name.
-        let event = client::Event {
-            subscription: 0,
-            id: m.client_event_id.clone(),
-            space: m.space.clone(),
-            instance: m.instance.clone(),
-            plan: p.hash,
-            handler,
-            target: None,
-            causes: Default::default(),
-            session_values: Default::default(),
-            created_at: m.created_at_ms,
-            owning_row: None,
-            arguments: fields.clone(),
-            dependencies: vec![],
-        };
-        let encoded =
-            commonfabric_core_abi::Core::encode_event(&event).ok_or(ReasonClass::Invalid)?;
-        let Ok(crate::protocol::ClientMessage::Event(encoded)) =
-            crate::protocol::ClientMessage::decode(&encoded)
-        else {
-            return Err(ReasonClass::Invalid);
-        };
-        message.arguments = encoded.arguments;
+        message.arguments = encode_resolved(fields).map_err(|_| ReasonClass::Invalid)?;
         message.handler = m.handler;
         Ok(message)
     }
@@ -748,6 +1031,178 @@ impl Live {
     }
 }
 
+/// Writes the typed input record after name resolution. Projection values
+/// use different tags for principals, references and optional values.
+fn encode_resolved(fields: &BTreeMap<u32, Datum>) -> commonfabric_core_protocol::Result<Vec<u8>> {
+    use commonfabric_core_exec::{Reference, RowKey};
+    use commonfabric_core_protocol::{
+        Error, Result,
+        payload::{blob_out, count, write_file},
+        wire::Writer,
+    };
+    fn row(w: &mut Writer, r: &RowKey) -> Result<()> {
+        w.byte(10)?;
+        w.u32(r.relation.0)?;
+        w.bytes(r.id.as_bytes())
+    }
+    fn record(w: &mut Writer, fields: &BTreeMap<u32, Datum>, depth: usize) -> Result<()> {
+        count(w, fields.len())?;
+        for (id, v) in fields {
+            w.u32(*id)?;
+            value(w, &v.value, depth)?;
+        }
+        Ok(())
+    }
+    fn value(w: &mut Writer, v: &Value, depth: usize) -> Result<()> {
+        if depth >= 32 {
+            return Err(Error::Limit);
+        }
+        let child = |w: &mut Writer, d: &Datum| value(w, &d.value, depth + 1);
+        match v {
+            Value::Undefined => w.byte(0),
+            Value::Bool(b) => w.bytes(&[1, u8::from(*b)]),
+            Value::Int(i) | Value::Time(i) | Value::Date(i) => {
+                w.byte(match v {
+                    Value::Int(_) => 2,
+                    Value::Time(_) => 14,
+                    _ => 15,
+                })?;
+                w.bytes(&i.to_le_bytes())
+            }
+            Value::Number(n) => {
+                w.byte(3)?;
+                w.u64(n.bits())
+            }
+            Value::Text(t) | Value::Principal(t) => {
+                w.byte(if matches!(v, Value::Text(_)) { 4 } else { 23 })?;
+                w.text(&t.to_utf16())
+            }
+            Value::Bytes(b) | Value::Opaque(b) => {
+                w.byte(if matches!(v, Value::Bytes(_)) { 5 } else { 24 })?;
+                blob_out(w, &b.0)
+            }
+            Value::Null => w.byte(6),
+            Value::Enum(n) => {
+                w.byte(7)?;
+                w.u32(*n)
+            }
+            Value::Array(items) | Value::Set(items) => {
+                w.byte(if matches!(v, Value::Array(_)) { 8 } else { 25 })?;
+                count(w, items.len())?;
+                for item in items {
+                    child(w, item)?;
+                }
+                Ok(())
+            }
+            Value::Record(fields) => {
+                w.byte(9)?;
+                record(w, fields, depth + 1)
+            }
+            Value::Reference(Reference::Row(r)) => row(w, r),
+            Value::Reference(Reference::Field {
+                row: r,
+                field,
+                writable,
+            }) => {
+                w.byte(21)?;
+                row(w, r)?;
+                w.u32(field.0)?;
+                w.byte(u8::from(*writable))
+            }
+            Value::Reference(Reference::Handle(id)) => {
+                w.byte(22)?;
+                w.bytes(id.as_bytes())
+            }
+            Value::Reference(Reference::ExternalInstance(t)) => {
+                w.byte(29)?;
+                w.bytes(&t.0)?;
+                w.bytes(t.1.as_bytes())
+            }
+            Value::Union { tag, payload } => {
+                w.byte(12)?;
+                w.u32(*tag)?;
+                child(w, payload)
+            }
+            Value::Decimal { coefficient, scale } => {
+                w.byte(13)?;
+                w.bytes(&coefficient.to_le_bytes())?;
+                w.u32(*scale)
+            }
+            Value::Map(items) => {
+                w.byte(16)?;
+                count(w, items.len())?;
+                for (k, v) in items {
+                    child(w, k)?;
+                    child(w, v)?;
+                }
+                Ok(())
+            }
+            Value::Some(d) => {
+                w.byte(26)?;
+                child(w, d)
+            }
+            Value::Upload(input) => {
+                w.byte(28)?;
+                write_file(w, &input.0)?;
+                blob_out(w, &input.1)
+            }
+            _ => Err(Error::Arguments),
+        }
+    }
+    let mut w = Writer::payload();
+    record(&mut w, fields, 0)?;
+    Ok(w.finish())
+}
+
+#[test]
+fn resolved_input_bytes_match_the_browser_record() {
+    let label = commonfabric_core_kernel::LabelDictionary::new().public();
+    let datum = |v| Datum::new(v, label.clone());
+    let event = client::Event {
+        subscription: 0,
+        id: vec![3; 32],
+        space: vec![1; 32],
+        instance: vec![2; 32],
+        plan: PlanHash([1; 32]),
+        handler: HandlerId(1),
+        target: None,
+        causes: Default::default(),
+        session_values: Default::default(),
+        created_at: 1.,
+        owning_row: None,
+        dependencies: vec![],
+        arguments: [
+            (
+                0,
+                datum(Value::Record(
+                    [(1, datum(Value::Text("title".into())))].into(),
+                )),
+            ),
+            (
+                1,
+                datum(Value::Reference(commonfabric_core_exec::Reference::Row(
+                    commonfabric_core_exec::RowKey {
+                        relation: RelationId(3),
+                        id: commonfabric_core_ir::identity::Id::from_bytes([8; 32]),
+                    },
+                ))),
+            ),
+            (2, datum(Value::Set(vec![datum(Value::Int(7))]))),
+        ]
+        .into(),
+    };
+    let wire = commonfabric_core_abi::Core::encode_event(&event).unwrap();
+    let crate::protocol::ClientMessage::Event(decoded) =
+        crate::protocol::ClientMessage::decode(&wire).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        encode_resolved(&event.arguments).unwrap(),
+        decoded.arguments
+    );
+}
+
 fn verb_access(
     peer: &Peer,
     handler: u32,
@@ -778,8 +1233,11 @@ impl Execution<'_> {
     ) -> Result<Prepared, ReasonClass> {
         let time = event.admitted_at_ms.max(0) as u64 / 1000;
         binding::Reader::with_snapshot(self.reader, time, || {
-            let prepare =
-                |full| self.prepare(input, installed, instance, handler, event, registry, full);
+            let prepare = |full| {
+                self.prepare(
+                    input, installed, instance, handler, event, registry, full, None,
+                )
+            };
             if !super::read::check_loads() {
                 return prepare(false);
             }
@@ -828,6 +1286,7 @@ impl Execution<'_> {
         event: &QueuedEvent,
         registry: &Registry,
         full: bool,
+        prefix: Option<&Prefix>,
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
         let assets;
@@ -952,6 +1411,25 @@ impl Execution<'_> {
             mut contextual,
             ..
         } = projection;
+        if let Some(rows) = prefix {
+            if !seeks.is_empty() || !borrowed.is_empty() || !external_fields.is_empty() {
+                return Err(ReasonClass::Invalid);
+            }
+            client::update_rows(
+                &mut world,
+                &policy,
+                plan,
+                rows.iter()
+                    .map(|((key, _), row)| client::ConfirmedRow {
+                        relation: key.relation,
+                        row: row.clone().into(),
+                    })
+                    .collect(),
+                &Default::default(),
+                &labels.public(),
+                &Default::default(),
+            )?;
+        }
         if let Some(request) = &self.request {
             request
                 .bind(&mut world, &mut labels)
@@ -1437,7 +1915,9 @@ impl Execution<'_> {
         // Dense renumbering needs the omitted prefix. Retry before preparing
         // any effects, with fresh allocation counters and the same ingress.
         if !full && !world.append_fits(&run.changes) {
-            return self.prepare(input, installed, instance, handler, event, registry, true);
+            return self.prepare(
+                input, installed, instance, handler, event, registry, true, prefix,
+            );
         }
         if let Some(request) = &self.request
             && run
@@ -1943,7 +2423,9 @@ impl Execution<'_> {
             } else {
                 owner(instance, actor.0, def.scope)
             };
-            let previous = if let Some(rows) = &mut branch_rows {
+            let previous = if let Some(row) = prefix.and_then(|rows| rows.get(&(relation, id))) {
+                Some(row.clone())
+            } else if let Some(rows) = &mut branch_rows {
                 rows.remove(&(relation, id))
             } else {
                 self.reader

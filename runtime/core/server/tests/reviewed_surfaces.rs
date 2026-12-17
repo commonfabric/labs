@@ -479,3 +479,113 @@ async fn newly_saved_template_requires_one_matching_signed_gesture_per_write() {
     action.assert_commit(&mut browser, &server).await;
     server.stop().await;
 }
+
+#[tokio::test]
+async fn confidential_owner_review_is_bound_to_the_signers_partition() {
+    use commonfabric_core_exec::{cfc::ReviewTarget, client::session_key};
+    let source = r#"
+import {pattern, handler, type Default, type PatternState, type PerUser, type TrustedActionUiContract, type Confidential, type CurrentPrincipal, type RequiresOwner} from "@commonfabric/pattern-language";
+type Private<T> = Confidential<T, readonly [{type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal}]>;
+type State = {
+  request: PerUser<TrustedActionUiContract<Private<{title: string} | undefined>, "RenameEvent", "CalendarEdit">>;
+  receipts: PerUser<Private<Default<{title: string}[], []>>>;
+};
+const rename = handler<RequiresOwner<void>, State>((_, s) => {
+  s.request = {title:"renamed"};
+  s.receipts.push({title:"accepted"});
+});
+export default pattern((s: PatternState<State>) => ({rename: rename(s), request: s.request, receipts: s.receipts}));
+"#;
+    let entry = "main.tsx".to_owned();
+    let modules = std::collections::BTreeMap::from([(entry.clone(), source.to_owned())]);
+    let response = compile_in_process(&CompileRequest {
+        entry: entry.clone(),
+        modules: modules.clone(),
+        lock: None,
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    });
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = response
+    else {
+        panic!("{}", serde_json::to_string(&response).unwrap())
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let (&verb, export) = plan.interface.verbs.first_key_value().unwrap();
+    let (relation, contract) = plan
+        .relations
+        .iter()
+        .find_map(|(&id, relation)| {
+            relation.fields.values().find_map(|field| {
+                Some((
+                    id,
+                    plan.policies[&field.write_ceiling?]
+                        .condition(commonfabric_core_ir::plan::atom_kind::UI_ACTION)?
+                        .ui_contract()?,
+                ))
+            })
+        })
+        .unwrap();
+    let template = ReviewTarget::template_hash(export.handler, &contract);
+    let hash = compiled.plan_hash;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("creation.json"),json!({"creators":{did(&id(1)):2},"reviewed_actions":[{
+      "plan":hex::encode(hash),"verb":verb.0,"template":template,"action":"RenameEvent","purpose":"calendar edit","inputs":{}
+    }]}).to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let instance = install(
+        &mut owner,
+        target,
+        SourceBundle {
+            entry,
+            modules,
+            lock: Some(compiled.updated_lock.to_json().unwrap().into_bytes()),
+        },
+        hash,
+        false,
+    )
+    .await;
+    let review = Review {
+        space_id: target.0,
+        request_id: 5,
+        verb_id: verb.0,
+    }
+    .encode_pattern(instance)
+    .unwrap();
+    let nonce = Nonce::decode(&exchange(&mut owner, review).await).unwrap();
+    let row = |n| {
+        session_key(
+            instance,
+            relation,
+            u32::from_le_bytes(id(n)[..4].try_into().unwrap()).max(1),
+        )
+    };
+    for (n, signer, partition) in [(2, 1, 1), (3, 2, 1), (4, 1, 2), (5, 1, 1), (6, 1, 1)] {
+        let payload = json!({"plan_hash":hex::encode(hash),"template_hash":template,"action_node":"RenameEvent",
+        "instance":hex::encode(instance),"owning_row":hex::encode(row(partition).id.as_bytes()),
+        "positions":{"space":if n==2 {2} else {1}},"disclosed_digest":hex::encode(content_hash(b"[]")),"user_inputs":{},"nonce":hex::encode(nonce.nonce),"gesture_time":now()});
+        let mut m = event(
+            (target.0, instance),
+            n,
+            SpaceVerbId::Leave,
+            vec![0; 4],
+            Some(sign(&payload, signer)),
+        );
+        m.handler = verb.0;
+        m.plan = Some(hash);
+        let reply = invoke(&mut owner, m).await;
+        if n == 5 {
+            assert!(
+                matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+                "{reply:?}"
+            );
+        } else {
+            refused(&reply);
+        }
+    }
+    server.stop().await;
+}

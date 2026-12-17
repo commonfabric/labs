@@ -1147,6 +1147,14 @@ impl Store {
             None => self.reader()?,
         };
         let value = reader.read(query)?;
+        // A vector scan can enable mapping on this connection. Release the
+        // mapping after the snapshot closes, before caching the reader.
+        if self.lock.is_some() {
+            reader.db.run(|db| {
+                db.pragma_update(None, "mmap_size", 0)?;
+                Ok(())
+            })?;
+        }
         self.idle_reader.replace(Some(reader));
         Ok(value)
     }
@@ -2579,11 +2587,23 @@ mod tests {
         write_position(&mut store, 1).unwrap();
         store
             .read(|outer| {
+                outer.db().run(|db| {
+                    db.pragma_update(None, "mmap_size", 256 * 1024 * 1024)?;
+                    Ok(())
+                })?;
                 assert_eq!(read_position(outer)?, store.read(read_position)?);
                 Ok(())
             })
             .unwrap();
-        assert!(store.idle_reader.borrow().is_some());
+        let mapping = store
+            .idle_reader
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .db
+            .query("PRAGMA mmap_size", [], |row| row.get::<_, u64>(0))
+            .unwrap();
+        assert_eq!(mapping, [0]);
         write_position(&mut store, 2).unwrap();
         assert_eq!(store.read(read_position).unwrap(), [2_u64.to_le_bytes()]);
         let failed: Result<()> = store.read(|_| Err(Error::Format("Failed read")));

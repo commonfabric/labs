@@ -526,6 +526,39 @@ impl LabelStore {
         self.position
     }
 
+    /// Returns the requested classes in input order. Known shapes require
+    /// only a head check against the exclusive writer's current dictionary.
+    pub fn intern_labels(
+        &mut self,
+        store: &mut Store,
+        labels: &[Label],
+    ) -> Result<Vec<LabelClassId>> {
+        let shapes = labels
+            .iter()
+            .cloned()
+            .map(|label| single_deadline(label, vec![]))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(ids) = shapes
+            .iter()
+            .map(|shape| self.find_class(shape))
+            .collect::<Option<Vec<_>>>()
+        {
+            if self.path.as_deref() != Some(store.path()) {
+                return Err(Error::Write(
+                    "label state belongs to a different store or read snapshot",
+                ));
+            }
+            let mut rejected = None;
+            store
+                .read(|snapshot| binding_result(self.check_head(snapshot.db()), &mut rejected))
+                .map_err(|error| restore_error(error, rejected))?;
+            return Ok(ids);
+        }
+        self.write(store, |tx| {
+            labels.iter().cloned().map(|l| tx.intern_class(l)).collect()
+        })
+    }
+
     /// Stages label metadata and rows through one writer and publishes the
     /// metadata in memory only after SQLite confirms the commit.
     pub fn write<T>(
@@ -724,21 +757,7 @@ impl LabelWriteTx<'_, '_> {
         label: Label,
         exchanges: Vec<Exchange>,
     ) -> Result<LabelClassId> {
-        let label = self.mutate(|_, _, _| {
-            let label = class::factored(label, exchanges)?;
-            let independent = {
-                let mut deadlines = class::deadlines(&label);
-                deadlines
-                    .next()
-                    .is_some_and(|first| deadlines.any(|deadline| deadline != first))
-            };
-            if independent {
-                return Err(Error::Write(
-                    "independent deadlines require exact row bindings",
-                ));
-            }
-            Ok(label)
-        })?;
+        let label = self.mutate(|_, _, _| single_deadline(label, exchanges))?;
         self.intern_class_shape(&label)
     }
 
@@ -908,6 +927,22 @@ pub(crate) fn row_label_positions(
     )
 }
 
+fn single_deadline(label: Label, exchanges: Vec<Exchange>) -> Result<FactoredLabel> {
+    let label = class::factored(label, exchanges)?;
+    let independent = {
+        let mut deadlines = class::deadlines(&label);
+        deadlines
+            .next()
+            .is_some_and(|first| deadlines.any(|deadline| deadline != first))
+    };
+    if independent {
+        return Err(Error::Write(
+            "independent deadlines require exact row bindings",
+        ));
+    }
+    Ok(label)
+}
+
 fn next_class_id(committed: usize, staged: usize) -> Result<u32> {
     u32::try_from(committed + staged).map_err(|_| Error::Write("label IDs exhausted"))
 }
@@ -977,4 +1012,17 @@ fn restore_error(error: binding::Error, rejected: Option<Error>) -> Error {
         binding::Error::Format("Label operation rejected") => rejected.unwrap_or(error.into()),
         error => error.into(),
     }
+}
+
+#[test]
+fn already_interned_labels_need_no_writer_transaction() -> Result<()> {
+    let mut store = Store::open_in_memory()?;
+    let mut classes = LabelStore::open(&store)?;
+    let requested = [Label::default(), Label::default()];
+    let ids = classes.intern_labels(&mut store, &requested)?;
+    store.take_work();
+    assert_eq!(classes.intern_labels(&mut store, &requested)?, ids);
+    let work = store.take_work();
+    assert_eq!((work.transactions, work.syncs), (0, 0));
+    Ok(())
 }

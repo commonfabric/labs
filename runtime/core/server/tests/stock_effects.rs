@@ -845,6 +845,46 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
 }
 
 #[tokio::test]
+async fn directory_writer_commits_before_the_http_response_arrives() {
+    timeout(LIMIT, async {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut sink = Sink::new().await;
+        let hash = directory_config(root, &sink);
+        let (child, addr) = binary(root).await;
+        let (space, entity) = create_root(addr, 10).await;
+        drop(child);
+        let data = sharded_path(&root.join("spaces/data"), space);
+        let mut store = Store::open(data.join("space.sqlite")).unwrap();
+        install_grant(&mut store, true);
+        store.park().unwrap();
+        let (_child, addr) = binary(root).await;
+        let mut owner = directory_event(addr, space, entity, hash, true).await;
+        let first = sink.accept().await;
+        let mut event = browser_event(&owner, 1, hash, &[8; 32]);
+        event.space = space.to_vec();
+        let reply = exchange(
+            &mut owner,
+            commonfabric_core_abi::Core::encode_event(&event).unwrap(),
+        )
+        .await;
+        let ServerMessage::Frame(frame) = ServerMessage::decode(&reply).unwrap() else {
+            panic!()
+        };
+        assert_eq!(frame.outcomes[0].client_event_id, event.id);
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+        Sink::reply(first).await;
+        Sink::reply(sink.accept().await).await;
+        settled(&mut owner).await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn directory_publishes_a_live_reply_and_parks_before_the_next_read() {
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();

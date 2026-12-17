@@ -16,12 +16,23 @@ use super::{Identifier, Resolver, Target};
 use crate::protocol::{EventMessage, ReasonClass};
 
 #[derive(Default)]
-pub struct SessionIds(BTreeSet<(Identifier, Identifier)>);
+pub struct SessionIds {
+    known: BTreeSet<(Identifier, Identifier)>,
+    order: std::collections::VecDeque<(Identifier, Identifier)>,
+}
 
 impl SessionIds {
     /// Records a released identifier only on the session that received it.
     pub fn sent(&mut self, space: Identifier, id: Identifier) {
-        self.0.insert((space, id));
+        // Eviction fails closed. A fresh delivery restores the identifier.
+        const MAX_IDENTIFIERS: usize = 65_536;
+        let key = (space, id);
+        if self.known.insert(key) {
+            self.order.push_back(key);
+            if self.order.len() > MAX_IDENTIFIERS {
+                self.known.remove(&self.order.pop_front().unwrap());
+            }
+        }
     }
 
     pub fn resolved(&mut self, result: &Resolved) {
@@ -40,7 +51,7 @@ impl SessionIds {
     }
 
     pub fn contains(&self, space: Identifier, id: Identifier) -> bool {
-        self.0.contains(&(space, id))
+        self.known.contains(&(space, id))
     }
 
     /// Provisional owners are validated against predecessor receipts by the

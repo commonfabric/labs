@@ -3428,7 +3428,11 @@ impl Binary {
         settings["sender_role"] = true.into();
         settings["invitation_lifetime_ms"] = 60000.into();
         fs::write(data.join("creation.json"), settings.to_string()).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_commonfabric-row-server"));
+        if data.join("work.jsonl").exists() {
+            command.env("CF_WORK_LOG", data.join("work.jsonl"));
+        }
+        let mut child = command
             .args(["--compile-mode", "in-process"])
             .arg(file)
             .env("CF_SIGNING_SEED_FILE", seed)
@@ -4953,4 +4957,99 @@ export const Inbox=pattern((s:PatternState<State>,{viewer})=>{
         "{second:?}"
     );
     app.assert_items(&mut owner, None, &["marked"]).await;
+}
+
+#[tokio::test]
+async fn concurrent_socket_writers_share_syncs_and_receive_their_own_counter_outcomes() {
+    const COUNTER: &str = r#"
+import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type State = {value:Default<number,0>};
+const increment=handler<void,State>((_,s)=>{s.value=s.value+1;return s.value;});
+export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),value:s.value}));
+"#;
+    const N: u8 = 12;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("work.jsonl"), "").unwrap();
+    let server = Binary::launch(dir.path(), serde_json::json!({}));
+    let mut owner = server.socket(1).await;
+    let target = (id(10), create(&mut owner, &genesis(10, 1, 7)).await);
+    let (saved, _) = save(
+        &mut owner,
+        target,
+        COUNTER,
+        None,
+        options(1, Condition::First),
+    )
+    .await;
+    let SaveResult::Accepted {
+        lock, plan_hash, ..
+    } = saved
+    else {
+        panic!("{saved:?}")
+    };
+    let lock =
+        commonfabric_core_compiler::PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
+    let created = invoke(&mut owner, instantiate(target, &lock, Default::default())).await;
+    let Value::Bytes(instance) = result(&created) else {
+        panic!()
+    };
+    let app: Space = (target.0, instance.as_slice().try_into().unwrap());
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 1,
+    }
+    .encode()
+    .unwrap();
+    let mut senders = Vec::new();
+    for n in 0..=N {
+        let mut socket = server.socket(1).await;
+        let desc = Described::decode(&exchange(&mut socket, describe.clone()).await).unwrap();
+        let mut m = event(app, 10 + n, SpaceVerbId::Leave, vec![0; 4], None);
+        m.handler = desc
+            .exports
+            .iter()
+            .find(|e| e.name == "increment")
+            .unwrap()
+            .id;
+        m.plan = Some(plan_hash);
+        senders.push((socket, m));
+    }
+    let (mut warm, m) = senders.pop().unwrap();
+    assert_eq!(
+        result(&invoke(&mut warm, m).await),
+        &Value::Number(1f64.to_bits())
+    );
+    let path = dir.path().join("work.jsonl");
+    fs::write(&path, "").unwrap();
+    let retry = senders[0].1.clone();
+    let mut values =
+        futures_util::future::join_all(senders.into_iter().map(|(mut socket, m)| async move {
+            let reply = invoke(&mut socket, m.clone()).await;
+            assert_eq!(reply.replies.len(), 1);
+            assert_eq!(reply.replies[0].client_event_id, m.client_event_id);
+            let Value::Number(bits) = result(&reply) else {
+                panic!("{reply:?}")
+            };
+            f64::from_bits(*bits) as u8
+        }))
+        .await;
+    let expected = values[0];
+    values.sort();
+    assert_eq!(values, (2..=N + 1).collect::<Vec<_>>());
+    let work = fs::read_to_string(path).unwrap();
+    let syncs = work
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<serde_json::Value>(l).unwrap()["writer"]["syncs"]
+                .as_u64()
+                .unwrap()
+        })
+        .sum::<u64>();
+    eprintln!("{N} concurrent calls used {syncs} writer syncs");
+    assert!(syncs > 0 && syncs < u64::from(N), "{work}");
+    assert_eq!(
+        result(&invoke(&mut warm, retry).await),
+        &Value::Number(f64::from(expected).to_bits())
+    );
 }

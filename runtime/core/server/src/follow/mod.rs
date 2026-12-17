@@ -56,8 +56,38 @@ impl From<&Follow> for Key {
 pub(crate) struct Service {
     runtime: OnceLock<Runtime>,
     mirrors: Mutex<BTreeMap<Key, Weak<Mirror>>>,
-    proofs: Mutex<BTreeMap<Key, Vec<u8>>>,
-    plans: Mutex<BTreeMap<Hash, Arc<InstalledPlan>>>,
+    proofs: Mutex<Cache<Key, Vec<u8>, 4096>>,
+    plans: Mutex<Cache<Hash, Arc<InstalledPlan>, 128>>,
+}
+
+/// The cache holds only reusable proofs and plans. Active consumers keep
+/// their own references across eviction.
+struct Cache<K, V, const LIMIT: usize> {
+    entries: BTreeMap<K, V>,
+    order: std::collections::VecDeque<K>,
+}
+
+impl<K, V, const LIMIT: usize> Default for Cache<K, V, LIMIT> {
+    fn default() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: Default::default(),
+        }
+    }
+}
+
+impl<K: Ord + Copy, V, const LIMIT: usize> Cache<K, V, LIMIT> {
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+    fn insert(&mut self, key: K, value: V) {
+        if self.entries.insert(key, value).is_none() {
+            self.order.push_back(key);
+            if self.order.len() > LIMIT {
+                self.entries.remove(&self.order.pop_front().unwrap());
+            }
+        }
+    }
 }
 
 struct Runtime {
