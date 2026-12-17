@@ -223,14 +223,17 @@ pub fn paired_worlds(
         equal(PAIRED_WORLDS, after_later.view.winner, Some(TACOS))?;
         // An asynchronous passive WAL checkpoint can finish between commits on
         // one world, causing SQLite's walRestartLog to sync both the restarted
-        // header and the commit frame (2 syncs vs 1). Normalize 2 -> 1 for a
-        // single committed transaction without disturbing SkipProbe (syncs == 0).
+        // header and the commit frame (2 syncs vs 1). Verify durable syncing
+        // when a transaction ran, then normalize 2 -> 1 so OS checkpoint timing
+        // does not flake T-LABEL-1, without disturbing SkipProbe (0 tx / 0 syncs).
         let mut trial = trial;
         let mut later = later;
-        if trial.transactions == 1 && trial.syncs == 2 {
+        if trial.transactions == 1 {
+            equal(PAIRED_WORLDS, (1..=2).contains(&trial.syncs), true)?;
             trial.syncs = 1;
         }
-        if later.transactions == 1 && later.syncs == 2 {
+        if later.transactions == 1 {
+            equal(PAIRED_WORLDS, (1..=2).contains(&later.syncs), true)?;
             later.syncs = 1;
         }
         Ok(Trace {
