@@ -7,30 +7,30 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, Default)]
 pub(super) struct Allocations {
     pub ids: Set<usize>,
-    // A write to an element affects its container. The reverse need not hold.
-    pub nested: Set<usize>,
     pub all_local: bool,
 }
 
 impl Allocations {
-    // Each site is paired with whether it is nested inside this value.
-    pub(super) fn sites(&self) -> impl Iterator<Item = (usize, bool)> {
-        self.ids
-            .iter()
-            .map(|&id| (id, false))
-            .chain(self.nested.iter().map(|&id| (id, true)))
+    // An absent value contributes no nonlocal receiver to a join.
+    pub(super) fn empty() -> Self {
+        Self {
+            all_local: true,
+            ..Default::default()
+        }
     }
 
-    pub(super) fn contain(&mut self, other: &Self) {
-        self.nested.extend(&other.ids);
-        self.nested.extend(&other.nested);
-    }
-
-    pub(super) fn merge(&mut self, other: &Self) {
-        self.nested.extend(&other.nested);
+    pub(super) fn merge(&mut self, other: &Self) -> bool {
+        let before = (self.ids.len(), self.all_local);
         self.ids.extend(&other.ids);
         self.all_local &= other.all_local;
+        before != (self.ids.len(), self.all_local)
     }
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+pub(super) enum Projection {
+    Field(u32),
+    Element,
 }
 
 #[derive(Clone)]
@@ -85,11 +85,10 @@ pub(super) struct Frame {
     pub inline_callback: bool,
     pub in_loop: bool,
     // Sibling blocks reuse value slots, so collection identities span the function.
-    next_allocation: Rc<Cell<usize>>,
-    pub assigned: Set<LocalId>,
-    // A write of a constant has an empty trace. It can still reveal which
-    // collection a previous iteration selected.
-    pub loop_writes: Map<usize, Option<Trace>>,
+    pub(super) next_allocation: Rc<Cell<usize>>,
+    // A field has its own identity. An array index or map key can select
+    // any of the values stored in the collection.
+    contents: Map<usize, Map<Projection, Allocations>>,
     pub ready: Set<InputId>,
 }
 
@@ -111,8 +110,7 @@ impl Frame {
             in_loop: false,
             ready: Set::new(),
             next_allocation: Rc::default(),
-            assigned: Set::new(),
-            loop_writes: Map::new(),
+            contents: Map::new(),
             env: Map::new(),
             slots: Map::new(),
             snapshots: Map::new(),
@@ -138,7 +136,7 @@ impl Frame {
         }
     }
 
-    pub(super) fn fresh_allocation(&self) -> usize {
+    fn fresh_allocation(&self) -> usize {
         let site = self.next_allocation.get();
         self.next_allocation.set(site + 1);
         site
@@ -148,7 +146,8 @@ impl Frame {
         let id = ValueId(self.types.len() as u32);
         self.types.push(ty);
         let allocations = match operation {
-            Operation::ArrayNew { .. }
+            Operation::RecordNew { .. }
+            | Operation::ArrayNew { .. }
             | Operation::ArrayConcat { .. }
             | Operation::ArraySlice { .. }
             | Operation::SetValues { .. }
@@ -157,13 +156,8 @@ impl Frame {
             | Operation::MapNew { .. } => Allocations {
                 ids: Set::from([self.fresh_allocation()]),
                 all_local: true,
-                ..Default::default()
             },
-            // An absent arm contributes no nonlocal array to a join.
-            Operation::OptionalNone => Allocations {
-                all_local: true,
-                ..Default::default()
-            },
+            Operation::OptionalNone => Allocations::empty(),
             _ => Allocations::default(),
         };
         self.block.instructions.push(Instruction {
@@ -178,30 +172,98 @@ impl Frame {
         }
     }
 
-    // Branches and loops pass captured slots in order. Merge influences
-    // from writes to those slots without leaking child-local value IDs.
-    pub(super) fn merge_bindings(&mut self, inner: &Frame) {
-        self.assigned.extend(inner.assigned.iter().copied());
-        for (id, writes) in &mut self.loop_writes {
-            if let Some(Some(trace)) = inner.loop_writes.get(id) {
-                writes.get_or_insert_default().extend(trace.iter().cloned());
+    pub(super) fn store(&mut self, container: &Allocations, at: Projection, value: &Allocations) {
+        for &id in &container.ids {
+            self.contents
+                .entry(id)
+                .or_default()
+                .entry(at)
+                .or_insert_with(Allocations::empty)
+                .merge(value);
+        }
+    }
+
+    pub(super) fn project(&self, container: &Allocations, at: Projection) -> Allocations {
+        let mut result = Allocations {
+            ids: Set::new(),
+            all_local: container.all_local,
+        };
+        for id in &container.ids {
+            if let Some(value) = self.contents.get(id).and_then(|fields| fields.get(&at)) {
+                result.merge(value);
+            }
+        }
+        result
+    }
+
+    // Only the receiver and its transitive containers observe the write.
+    // Following incoming edges keeps sibling fields independent.
+    pub(super) fn collection_write(&mut self, collection: &mut Value) {
+        collection.trace.extend(self.branch.iter().cloned());
+        let local = match self.definition(collection.id) {
+            Some(Operation::LocalGet { local }) => Some(*local),
+            _ => None,
+        };
+        let mut parents = Map::<usize, Vec<usize>>::new();
+        for (&id, fields) in &self.contents {
+            for &child in fields.values().flat_map(|v| &v.ids) {
+                parents.entry(child).or_default().push(id);
+            }
+        }
+        let mut affected = collection.allocations.ids.clone();
+        let mut pending = Vec::from_iter(affected.iter().copied());
+        while let Some(id) = pending.pop() {
+            if let Some(containers) = parents.get(&id) {
+                pending.extend(containers.iter().copied().filter(|&id| affected.insert(id)));
+            }
+        }
+        for binding in self.env.values_mut() {
+            // Parameters can have a local slot without a known allocation.
+            let value = match binding {
+                Binding::Local(value) if value.id == collection.id => value,
+                Binding::Mutable(id, value) if Some(*id) == local => value,
+                Binding::Local(value) | Binding::Mutable(_, value)
+                    if !value.allocations.ids.is_disjoint(&affected) =>
+                {
+                    value
+                }
+                _ => continue,
+            };
+            value.trace.extend(collection.trace.iter().cloned());
+        }
+    }
+
+    // Join captured bindings without exporting child-local value slots.
+    // Loops repeat the transfer while the entry facts grow.
+    pub(super) fn merge_bindings(&mut self, inner: &Frame) -> bool {
+        let mut changed = false;
+        for (&id, fields) in &inner.contents {
+            let target = self.contents.entry(id).or_default();
+            for (&at, value) in fields {
+                changed |= target
+                    .entry(at)
+                    .or_insert_with(Allocations::empty)
+                    .merge(value);
             }
         }
         for (key, binding) in &mut self.env {
-            match (binding, inner.env.get(key)) {
+            let (target, value) = match (binding, inner.env.get(key)) {
                 (Binding::Mutable(id, target), Some(Binding::Mutable(other, value)))
                     if id == other =>
                 {
-                    target.allocations.merge(&value.allocations);
-                    target.trace.extend(value.trace.iter().cloned())
+                    (target, value)
                 }
                 (Binding::Local(target), Some(Binding::Local(value))) if target.id == value.id => {
-                    target.allocations.nested.extend(&value.allocations.nested);
-                    target.trace.extend(value.trace.iter().cloned())
+                    (target, value)
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            changed |= target.allocations.merge(&value.allocations);
+            let before = target.trace.len();
+            target.trace.extend(value.trace.iter().cloned());
+            changed |= before != target.trace.len();
         }
+        changed
     }
 
     /// Effect-only instructions do not consume SSA IDs.
@@ -1550,8 +1612,7 @@ impl<'a> Lower<'a, '_> {
             in_loop: f.in_loop,
             ready: f.ready.clone(),
             next_allocation: f.next_allocation.clone(),
-            loop_writes: f.loop_writes.keys().map(|&id| (id, None)).collect(),
-            assigned: Set::new(),
+            contents: f.contents.clone(),
         };
         inner
             .path
@@ -2554,7 +2615,6 @@ impl<'a> Lower<'a, '_> {
             self.binary(f, lhs, op, rhs)?
         };
         v.trace.extend(f.branch.iter().cloned());
-        f.assigned.insert(local);
         f.effect(Operation::LocalSet { local, value: v.id });
         f.env.insert(key, Binding::Mutable(local, v));
         Ok(())

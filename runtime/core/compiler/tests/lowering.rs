@@ -6409,6 +6409,148 @@ fn collection_flow_map_write_follows_multiple_loop_assignments() {
 }
 
 #[test]
+fn collection_flow_loop_set_observation_reaches_scalar() {
+    check_collection_write(
+        &["mode"],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  let modes = left;
+  let active: boolean = false;
+  for (const n of [1, 2]) {
+    modes.add(draft.mode);
+    active = right.has("open");
+    modes = right;
+  }
+  s.found.push({ active });"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_map_observation_reaches_scalar() {
+    check_collection_write(
+        &["mode"],
+        r#"const left = new Map<string, string>();
+  const right = new Map<string, string>();
+  let modes = left;
+  let active: boolean = false;
+  for (const n of [1, 2]) {
+    modes.set("key", draft.mode);
+    active = right.get("key") === "open";
+    modes = right;
+  }
+  s.found.push({ active });"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_sink_reads_previous_write() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  let modes = left;
+  let next = left;
+  for (const n of [1, 2, 3, 4]) {
+    s.found.push({ active: right.has("open") });
+    modes.add(draft.mode);
+    modes = next;
+    next = pick ? left : right;
+  }"#,
+    );
+}
+
+#[test]
+fn collection_flow_projected_field_retains_its_own_array() {
+    for (name, inputs) in [("titles", &["mode"][..]), ("other", &[][..])] {
+        check_found_write(
+            inputs,
+            "{ titles: string[] }",
+            &r#"let titles: string[] = [];
+  let other: string[] = [];
+  const holder = { titles, other };
+  const row = { titles: holder.FIELD };
+  titles.push(draft.mode);
+  s.found.push(row);"#
+                .replace("FIELD", name),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_projected_map_value_retains_its_array() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const lookup = new Map<string, string[]>();
+  lookup.set("key", titles);
+  const row = { titles: lookup.get("key") ?? ["fallback"] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_projected_spread_element_retains_its_array() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const groups = [titles];
+  const copy = [...groups];
+  const row = { titles: copy.at(0) ?? ["fallback"] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_projected_slice_retains_element_arrays() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  const groups = [{ titles }];
+  const row = { groups: groups.slice() };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_shallow_copies_exclude_later_appends_to_the_source() {
+    for copy in ["groups.slice()", "[...groups]"] {
+        check_found_write(
+            &[],
+            "{ groups: { titles: string[] }[] }",
+            &r#"let groups: { titles: string[] }[] = [];
+  const row = { groups: COPY };
+  groups.push({ titles: [draft.mode] });
+  s.found.push(row);"#
+                .replace("COPY", copy),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_map_projection_follows_loop_carried_values() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  let selected: string[] = [];
+  const lookup = new Map<string, string[]>();
+  for (const n of [1, 2]) {
+    lookup.set("key", selected);
+    selected = titles;
+  }
+  const row = { titles: lookup.get("key") ?? ["fallback"] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
 fn collection_flow_record_push_reads_current_array_contents() {
     check_found_write(
         &["mode"],
@@ -6504,6 +6646,14 @@ const add = handler<{}, State>((_, s) => {
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     for body in [
+        r#"let a: string[] = []; for (const n of [1, 2]) { a.push("x"); a = s.titles; }"#,
+        r#"let a: string[] = [];
+  let b: string[] = [];
+  for (const n of [1, 2, 3]) { a.push("x"); a = b; b = s.titles; }"#,
+        r#"const holder = { titles: s.titles }; const a = holder.titles; a.push("x");"#,
+        r#"const lookup = new Map<string, string[]>();
+  lookup.set("key", s.titles);
+  const a = lookup.get("key") ?? ["local"]; a.push("x");"#,
         r#"s.titles.push("x");"#,
         r#"const titles = s.titles; titles.push("x");"#,
         r#"const length = s.titles.push("x");"#,

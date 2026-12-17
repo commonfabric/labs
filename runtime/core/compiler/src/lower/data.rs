@@ -1,6 +1,7 @@
 //! Lowers typed projections and constructors. A record keeps its field names
 //! until all accesses have been translated to positional slots.
 use super::*;
+use function::{Allocations, Projection};
 
 impl<'a> Lower<'a, '_> {
     /// Records readiness only on the edge proved by the input's own guard.
@@ -455,7 +456,8 @@ impl<'a> Lower<'a, '_> {
                         field,
                     },
                     trace,
-                ))
+                )
+                .with_allocations(f.project(&v.allocations, Projection::Field(field))))
             }
             TypeDef::Reference {
                 kind: RefKind::Instance { interface },
@@ -770,7 +772,7 @@ impl<'a> Lower<'a, '_> {
                 let fields = fields.clone();
                 let mut entries = vec![];
                 let mut trace = Trace::new();
-                let mut allocations = function::Allocations::default();
+                let mut children = vec![];
                 for p in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
                         return Err(f.fail("use named record fields"));
@@ -789,13 +791,15 @@ impl<'a> Lower<'a, '_> {
                     let field = index as u32;
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
-                    allocations.contain(&v.allocations);
+                    children.push((field, v.allocations));
                     trace.extend(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
-                return Ok(f
-                    .push(ty, Operation::RecordNew { fields: entries }, trace)
-                    .with_allocations(allocations));
+                let record = f.push(ty, Operation::RecordNew { fields: entries }, trace);
+                for (field, value) in children {
+                    f.store(&record.allocations, Projection::Field(field), &value);
+                }
+                return Ok(record);
             }
         }
         if let Expression::ArrayExpression(a) = e
@@ -822,7 +826,7 @@ impl<'a> Lower<'a, '_> {
             let mut elements = vec![];
             let mut trace = Trace::new();
             let mut arrays = vec![];
-            let mut nested = Set::new();
+            let mut children = Allocations::empty();
             for el in &a.elements {
                 if let ArrayExpressionElement::SpreadElement(spread) = el {
                     if !elements.is_empty() {
@@ -847,7 +851,7 @@ impl<'a> Lower<'a, '_> {
                         self.expected(f, &spread.argument, ty)?
                     };
                     trace.extend(v.trace);
-                    nested.extend(v.allocations.nested);
+                    children.merge(&f.project(&v.allocations, Projection::Element));
                     arrays.push(v.id);
                     continue;
                 }
@@ -858,11 +862,10 @@ impl<'a> Lower<'a, '_> {
                     element,
                 )?;
                 elements.push(v.id);
-                nested.extend(v.allocations.ids);
-                nested.extend(v.allocations.nested);
+                children.merge(&v.allocations);
                 trace.extend(v.trace);
             }
-            let mut result = if !arrays.is_empty() {
+            let result = if !arrays.is_empty() {
                 arrays.push(
                     f.push(ty, Operation::ArrayNew { elements }, trace.clone())
                         .id,
@@ -871,7 +874,7 @@ impl<'a> Lower<'a, '_> {
             } else {
                 f.push(ty, Operation::ArrayNew { elements }, trace)
             };
-            result.allocations.nested = nested;
+            f.store(&result.allocations, Projection::Element, &children);
             return Ok(result);
         }
         let v = self.expr(f, e)?;

@@ -2,152 +2,9 @@
 //! the accumulated result, including the empty input case.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
-
-impl Frame {
-    fn collection_write(&mut self, collection: &mut Value) {
-        collection.trace.extend(self.branch.iter().cloned());
-        let local = match self.definition(collection.id) {
-            Some(Operation::LocalGet { local }) => Some(*local),
-            _ => None,
-        };
-        self.propagate_write(
-            &collection.allocations,
-            &collection.trace,
-            Some(collection.id),
-            local,
-        );
-    }
-
-    fn propagate_write(
-        &mut self,
-        allocations: &function::Allocations,
-        trace: &Trace,
-        slot: Option<ValueId>,
-        local: Option<LocalId>,
-    ) {
-        let ids = &allocations.ids;
-        for id in ids {
-            if let Some(writes) = self.loop_writes.get_mut(id) {
-                writes.get_or_insert_default().extend(trace.iter().cloned());
-            }
-        }
-        for binding in self.env.values_mut() {
-            let value = match binding {
-                Binding::Local(value) if Some(value.id) == slot => value,
-                Binding::Mutable(id, value) if Some(*id) == local => value,
-                Binding::Local(value) | Binding::Mutable(_, value)
-                    if !value.allocations.ids.is_disjoint(ids)
-                        || !value.allocations.nested.is_disjoint(ids) =>
-                {
-                    value
-                }
-                _ => continue,
-            };
-            value.trace.extend(trace.iter().cloned());
-            value.allocations.nested.extend(&allocations.nested);
-        }
-    }
-}
+use function::Projection::Element;
 
 impl<'a> Lower<'a, '_> {
-    // A marker identifies the value a local has at the start of an iteration.
-    // Two locals can start on the same allocation and diverge on the back edge.
-    fn loop_inputs(&self, outer: &Frame, inner: &mut Frame) -> Map<usize, Key> {
-        let mut inputs = Map::new();
-        for (key, binding) in &mut inner.env {
-            let Binding::Mutable(_, value) = binding else {
-                continue;
-            };
-            let ty = match self.plan.types[value.ty.0 as usize] {
-                TypeDef::Optional { value } => value,
-                _ => value.ty,
-            };
-            if matches!(
-                self.plan.types[ty.0 as usize],
-                TypeDef::Array { .. } | TypeDef::Set { .. } | TypeDef::Map { .. }
-            ) {
-                let marker = outer.fresh_allocation();
-                value.allocations.ids.insert(marker);
-                inner.loop_writes.insert(marker, None);
-                inputs.insert(marker, key.clone());
-            }
-        }
-        inputs
-    }
-
-    fn close_loop_aliases(
-        &mut self,
-        f: &mut Frame,
-        inner: &Frame,
-        inputs: Map<usize, Key>,
-    ) -> Result<()> {
-        if inputs.is_empty() {
-            return Ok(());
-        }
-        // Follow each assignment back to the loop inputs it copied. Visit each
-        // marker once, even when assignments form a cycle.
-        for binding in f.env.values_mut() {
-            let (Binding::Local(value) | Binding::Mutable(_, value)) = binding else {
-                continue;
-            };
-            let mut pending = Vec::from_iter(value.allocations.sites());
-            while let Some((id, nested)) = pending.pop() {
-                let Some(key) = inputs.get(&id) else { continue };
-                let Some(Binding::Mutable(local, source)) = inner.env.get(key) else {
-                    return Err(inner.fail("missing loop input"));
-                };
-                if !inner.assigned.contains(local) {
-                    continue;
-                }
-                let allocations = &source.allocations;
-                self.graph.budget.charge(
-                    &f.file,
-                    64 * (1
-                        + source.trace.len()
-                        + allocations.ids.len()
-                        + allocations.nested.len()),
-                )?;
-                value.trace.extend(source.trace.iter().cloned());
-                if !nested {
-                    value.allocations.all_local &= allocations.all_local;
-                }
-                for (site, child) in allocations.sites() {
-                    let contained = nested || child;
-                    let sites = if contained {
-                        &mut value.allocations.nested
-                    } else {
-                        &mut value.allocations.ids
-                    };
-                    if sites.insert(site) {
-                        pending.push((site, contained));
-                    }
-                }
-            }
-            value.allocations.ids.retain(|id| !inputs.contains_key(id));
-            value
-                .allocations
-                .nested
-                .retain(|id| !inputs.contains_key(id));
-        }
-        // A write through the entry value can precede the assignment that
-        // supplies its receiver on a later iteration.
-        for (id, key) in inputs {
-            if let Some(writes) = &inner.loop_writes[&id]
-                && let Binding::Mutable(local, value) = &f.env[&key]
-                && inner.assigned.contains(local)
-            {
-                let allocations = value.allocations.clone();
-                let mut trace = value.trace.clone();
-                trace.extend(writes.iter().cloned());
-                self.graph
-                    .budget
-                    .charge(&f.file, 64 * (1 + trace.len()) * f.env.len())?;
-                f.propagate_write(&allocations, &trace, None, None);
-            }
-        }
-        Ok(())
-    }
-
     pub(super) fn iterate(
         &mut self,
         f: &mut Frame,
@@ -282,40 +139,53 @@ impl<'a> Lower<'a, '_> {
             },
             array.trace.clone(),
         );
+        // Reuse allocation and function IDs on every pass. The body emits
+        // the same instructions, but a later iteration can read a different
+        // receiver, scalar or nested value before the next assignment.
+        let site = inner.next_allocation.get();
+        let captures = inner.env.values().any(|binding| match binding {
+            Binding::Mutable(..) => true,
+            Binding::Local(value) => !value.allocations.ids.is_empty(),
+            _ => false,
+        });
+        let plan = captures.then(|| self.plan.clone());
+        let sinks = self.sinks.len();
+        let notices = self.notices.len();
+        let (mut inner, reads, update) = loop {
+            let mut body = inner.clone();
+            let mut item = item.clone();
+            item.allocations = body.project(&array.allocations, Element);
+            let (reads, update) = step(self, &mut body, item, index, carried.as_ref())?;
+            if body.inline_callback && !matches!(body.block.exit, Exit::Yield { .. }) {
+                return Err(body.fail("use a conditional expression inside the loop"));
+            }
+            let Some(entry) = &plan else {
+                break (body, reads, update);
+            };
+            if !inner.merge_bindings(&body) {
+                break (body, reads, update);
+            }
+            self.graph
+                .budget
+                .charge(&f.file, 64 * (1 + body.env.len() + body.types.len()))?;
+            // A body can emit rules and handlers that refer to new
+            // functions. Restore them together. Interned types keep their
+            // IDs because the name and variant tables also refer to them.
+            inner.next_allocation.set(site);
+            let types = std::mem::take(&mut self.plan.types);
+            self.plan = entry.clone();
+            self.plan.types = types;
+            self.operations
+                .retain(|id, _| (id.0 as usize) < entry.functions.len());
+            self.sinks.truncate(sinks);
+            self.notices.truncate(notices);
+        };
         let mut trace = array.trace;
-        let inputs = self.loop_inputs(f, &mut inner);
-        let (reads, update) = step(self, &mut inner, item, index, carried.as_ref())?;
-        if inner.inline_callback && !matches!(inner.block.exit, Exit::Yield { .. }) {
-            return Err(inner.fail("use a conditional expression inside the loop"));
-        }
         trace.extend(reads);
         if let Some(v) = &initial {
             trace.extend(v.trace.iter().cloned());
         }
         f.merge_bindings(&inner);
-        self.close_loop_aliases(f, &inner, inputs)?;
-        // Another iteration can read a local before its next assignment.
-        // Conservatively close the influences of the modified accumulators.
-        if inner.inline_callback && inner.assigned.len() > 1 {
-            let mut carried = Trace::new();
-            for binding in f.env.values() {
-                if let Binding::Mutable(local, value) = binding
-                    && inner.assigned.contains(local)
-                {
-                    carried.extend(value.trace.iter().cloned());
-                }
-            }
-            self.graph
-                .budget
-                .charge(&f.file, 64 * inner.assigned.len() * carried.len())?;
-            for binding in f.env.values_mut() {
-                if let Binding::Mutable(local, value) = binding
-                    && inner.assigned.contains(local)
-                {
-                    value.trace.extend(carried.iter().cloned());
-                }
-            }
-        }
         if !f.pure {
             f.branch.extend(inner.branch.clone());
             f.branch.extend(trace.clone())
@@ -1182,7 +1052,6 @@ impl<'a> Lower<'a, '_> {
                 .map(|arg| self.expected(f, arg, element))
                 .collect::<Result<Vec<_>>>()?;
             for value in values {
-                array.allocations.contain(&value.allocations);
                 let trace = self.append(f, &array, value);
                 array.trace.extend(trace);
             }
@@ -1221,6 +1090,7 @@ impl<'a> Lower<'a, '_> {
                 }
                 TypeDef::Map { value, .. } if name == "set" => {
                     let v = self.expected(f, args[1], value)?;
+                    f.store(&array.allocations, Element, &v.allocations);
                     array.trace.extend(v.trace);
                     f.collection_write(&mut array);
                     (
@@ -1237,6 +1107,8 @@ impl<'a> Lower<'a, '_> {
             let mut result = f.push(ty, op, array.trace);
             if matches!(name, "set" | "add") {
                 result.allocations = array.allocations;
+            } else if name == "get" {
+                result.allocations = f.project(&array.allocations, Element);
             }
             return Ok(result);
         }
@@ -1309,10 +1181,12 @@ impl<'a> Lower<'a, '_> {
         }
         if name == "concat" && !scalar {
             let mut arrays = vec![array.id];
+            let mut elements = f.project(&array.allocations, Element);
             let mut trace = array.trace;
             for arg in args {
                 let item = self.expr(f, arg)?;
                 let part = if item.ty == element {
+                    elements.merge(&item.allocations);
                     f.push(
                         array.ty,
                         Operation::ArrayNew {
@@ -1321,12 +1195,16 @@ impl<'a> Lower<'a, '_> {
                         item.trace,
                     )
                 } else {
-                    self.cast_value(f, item, array.ty, arg.span())?
+                    let part = self.cast_value(f, item, array.ty, arg.span())?;
+                    elements.merge(&f.project(&part.allocations, Element));
+                    part
                 };
                 arrays.push(part.id);
                 trace.extend(part.trace);
             }
-            return Ok(f.push(array.ty, Operation::ArrayConcat { arrays }, trace));
+            let copy = f.push(array.ty, Operation::ArrayConcat { arrays }, trace);
+            f.store(&copy.allocations, Element, &elements);
+            return Ok(copy);
         }
         if name == "join" && !scalar {
             let Ty::Array(item, _) = receiver.as_ref() else {
@@ -1421,15 +1299,17 @@ impl<'a> Lower<'a, '_> {
                 index.trace,
             );
             array.trace.extend(index.trace);
-            return Ok(f.push(
-                self.optional(element),
-                Operation::ArrayGet {
-                    array: array.id,
-                    index: index.id,
-                    out_of_range: OutOfRange::Absent,
-                },
-                array.trace,
-            ));
+            return Ok(f
+                .push(
+                    self.optional(element),
+                    Operation::ArrayGet {
+                        array: array.id,
+                        index: index.id,
+                        out_of_range: OutOfRange::Absent,
+                    },
+                    array.trace,
+                )
+                .with_allocations(f.project(&array.allocations, Element)));
         }
         if matches!(name, "slice" | "values" | "toSorted" | "toReversed") {
             let mut bounds = vec![];
@@ -1444,6 +1324,7 @@ impl<'a> Lower<'a, '_> {
                 .first()
                 .copied()
                 .unwrap_or_else(|| self.literal(f, TypeDef::Int, Literal::Int { value: 0 }).id);
+            let elements = f.project(&array.allocations, Element);
             array = f.push(
                 array.ty,
                 Operation::ArraySlice {
@@ -1453,6 +1334,7 @@ impl<'a> Lower<'a, '_> {
                 },
                 array.trace,
             );
+            f.store(&array.allocations, Element, &elements);
             if matches!(name, "slice" | "values") {
                 return Ok(array);
             }
@@ -1488,21 +1370,25 @@ impl<'a> Lower<'a, '_> {
                 }
                 let (compare, trace) = self.comparator(&f.file, comparator, element, None)?;
                 array.trace.extend(trace);
-                return Ok(f.push(
-                    array.ty,
-                    Operation::ArraySort {
-                        array: array.id,
-                        compare,
-                        captures: vec![],
-                    },
-                    array.trace,
-                ));
+                return Ok(f
+                    .push(
+                        array.ty,
+                        Operation::ArraySort {
+                            array: array.id,
+                            compare,
+                            captures: vec![],
+                        },
+                        array.trace,
+                    )
+                    .with_allocations(array.allocations));
             }
-            array = f.push(
-                array.ty,
-                Operation::ArrayReverse { array: array.id },
-                array.trace,
-            );
+            array = f
+                .push(
+                    array.ty,
+                    Operation::ArrayReverse { array: array.id },
+                    array.trace,
+                )
+                .with_allocations(array.allocations);
             if name == "toReversed" {
                 return Ok(array);
             }
@@ -1735,6 +1621,7 @@ impl<'a> Lower<'a, '_> {
                     let mut yes = this.branch_frame(inner, 0)?;
                     let mut no = this.branch_frame(inner, 1)?;
                     if name == "filter" {
+                        inner.store(&init.allocations, Element, &item.allocations);
                         yes.push(
                             int,
                             Operation::ArrayPush {
@@ -1769,7 +1656,11 @@ impl<'a> Lower<'a, '_> {
                 Ok((test.trace, None))
             },
         )?;
-        Ok(result.unwrap_or(init))
+        let mut result = result.unwrap_or(init);
+        if matches!(name, "find" | "findLast") {
+            result.allocations = f.project(&source.allocations, Element);
+        }
+        Ok(result)
     }
 
     // Nested arrays and entry pairs use commas regardless of the outer
@@ -1810,6 +1701,7 @@ impl<'a> Lower<'a, '_> {
     }
 
     fn append(&mut self, f: &mut Frame, out: &Value, value: Value) -> Trace {
+        f.store(&out.allocations, Element, &value.allocations);
         f.push(
             self.ty(TypeDef::Int),
             Operation::ArrayPush {
