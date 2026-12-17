@@ -3189,6 +3189,11 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             .map(AdmittedRequest::queued)
             .collect();
         let mut options = BatchOptions {
+            signatures: events
+                .iter()
+                .filter(|e| !rejected.contains_key(&e.ingress()))
+                .filter_map(|e| Some((e.ingress(), e.signature.clone()?)))
+                .collect(),
             signer_keys: events
                 .iter()
                 .filter(|e| !rejected.contains_key(&e.ingress()))

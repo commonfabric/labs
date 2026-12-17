@@ -379,7 +379,7 @@ impl Routing {
     async fn signed_request(
         &self,
         verified: crate::lifecycle::interaction::VerifiedEvent,
-        envelope: &[u8],
+        _envelope: &[u8],
         sequences: &mut crate::lifecycle::interaction::Sequences,
         number: u32,
         seq: &mut u64,
@@ -497,7 +497,6 @@ impl Routing {
                 *auth.invocation.lock().map_err(|_| Closing::Restart)? = Some(Evidence::Event(
                     Box::new(event.clone()),
                     InvocationProof {
-                        envelope: envelope.to_vec(),
                         signature: verified.signature,
                         seal: false,
                         render_deadline: render.map(|r| r.at.saturating_add(auth.validity)),
@@ -894,7 +893,7 @@ impl Edits {
         routing: &Routing,
         lease: &Lease,
         seal: &Signed,
-        bytes: &[u8],
+        _bytes: &[u8],
     ) -> Result<(), BurstError> {
         let Body::Seal { burst, .. } = &seal.body else {
             return Err(BurstError::Invalid);
@@ -929,7 +928,6 @@ impl Edits {
         *auth.invocation.lock().unwrap() = Some(crate::lifecycle::interaction::Evidence::Event(
             Box::new(event.clone()),
             crate::lifecycle::interaction::InvocationProof {
-                envelope: bytes.to_vec(),
                 signature: seal.signature.clone(),
                 seal: true,
                 render_deadline: None,

@@ -20,20 +20,12 @@ pub(crate) enum Evidence {
 }
 
 pub(crate) struct InvocationProof {
-    pub envelope: Vec<u8>,
     pub signature: Vec<u8>,
     pub seal: bool,
     pub render_deadline: Option<u64>,
 }
 
 impl super::chain::Verified {
-    pub(crate) fn invocation_signer(
-        &self,
-        event: &EventMessage,
-    ) -> Option<commonfabric_core_identity::PublicKey> {
-        self.signed(event, |_| *self.public_key)
-    }
-
     pub(crate) fn sealing(&self, id: &[u8]) -> bool {
         let guard = self.invocation.lock().expect("socket invocation");
         matches!(guard.as_ref(),Some(Evidence::Event(event,proof)) if event.client_event_id==id && proof.seal)
@@ -41,10 +33,6 @@ impl super::chain::Verified {
 
     pub(crate) fn render_deadline(&self, event: &EventMessage) -> Option<u64> {
         self.signed(event, |proof| proof.render_deadline).flatten()
-    }
-
-    pub(crate) fn signed_bytes(&self, event: &EventMessage) -> Option<Vec<u8>> {
-        self.signed(event, |proof| proof.envelope.clone())
     }
 
     pub(crate) fn invocation_proof(

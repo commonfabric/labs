@@ -296,6 +296,7 @@ impl Live {
         let mut entries = Vec::new();
         let mut events = Vec::new();
         let mut signer_keys = BTreeMap::new();
+        let mut signatures = BTreeMap::new();
         let mut overlays = Vec::new();
         let mut prefix = Prefix::new();
         let mut bytes = 0;
@@ -383,7 +384,7 @@ impl Live {
                     value: message.arguments.clone(),
                     label: self.application.public,
                 }],
-                evidence: peer.verified.signed_bytes(m),
+                evidence: None,
                 admitted_at_ms: time,
                 random_seed,
             };
@@ -415,8 +416,9 @@ impl Live {
                 prefix.insert((*key, row.id), row.clone());
             }
             entries.push(entry);
-            if queued.evidence.is_some() {
-                signer_keys.insert(queued.ingress, Box::new(*peer.verified.public_key));
+            if let Some(proof) = peer.verified.invocation_proof(m) {
+                signer_keys.insert(queued.ingress, Box::new(proof.key));
+                signatures.insert(queued.ingress, proof.signature);
             }
             events.push(queued);
             overlays.push(overlay);
@@ -455,6 +457,7 @@ impl Live {
                 &mut seq,
                 events,
                 BatchOptions {
+                    signatures,
                     signer_keys,
                     coarse_time_ms,
                     ..Default::default()
@@ -827,11 +830,7 @@ impl Live {
                 // batch bound cannot settle. It is rejected before it runs,
                 // and its identifier stays unused.
                 let limits = BatchLimits::default();
-                let evidence = peer
-                    .verified
-                    .signed_bytes(message)
-                    .or_else(|| message.evidence.clone());
-                if entry.queued_len(&arguments, evidence.as_deref()) > limits.max_bytes {
+                if entry.queued_len(&arguments, message.evidence.as_deref()) > limits.max_bytes {
                     self.application.reserved()?.release(&entry);
                     let reason = call::Reason::detailed(call::Detail::Limit {
                         limit: call::Limit::EventBytes,
@@ -839,7 +838,13 @@ impl Live {
                     });
                     return Ok((self, Outcome::Rejected { reason }, None));
                 }
-                let queued = entry.queue(installed.hash.0, arguments, evidence, time, seed);
+                let queued = entry.queue(
+                    installed.hash.0,
+                    arguments,
+                    message.evidence.clone(),
+                    time,
+                    seed,
+                );
                 let limits = BatchLimits::default();
                 let missing_evidence = message.evidence.is_none()
                     && (installed.plan.interface.reviewed_writers.contains(&handler)
@@ -3529,18 +3534,19 @@ fn commit(
     let proof = caller
         .and_then(|(peer, _, _)| peer.provenance())
         .or_else(|| effects.refused_writer.clone());
+    let signed = caller.and_then(|(peer, message, _)| peer.verified.invocation_proof(message?));
     let mut prepare = text.prepare();
     let report = check.submit(
         &mut sequencer,
         vec![queued],
         BatchOptions {
-            signer_keys: caller
-                .and_then(|(peer, message, _)| {
-                    Some((
-                        ingress,
-                        Box::new(peer.verified.invocation_signer(message?)?),
-                    ))
-                })
+            signatures: signed
+                .as_ref()
+                .map(|proof| (ingress, proof.signature.clone()))
+                .into_iter()
+                .collect(),
+            signer_keys: signed
+                .map(|proof| (ingress, Box::new(proof.key)))
                 .into_iter()
                 .collect(),
             remote_basis: effects.basis.clone(),

@@ -41,6 +41,7 @@ pub struct AdmittedRequest {
     pub(super) entry: AdmittedEvent,
     pub(super) queued: QueuedEvent,
     pub(crate) signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    pub(crate) signature: Option<Vec<u8>>,
     pub(super) byte_len: usize,
     fuel: NonZeroU64,
 }
@@ -70,6 +71,7 @@ impl AdmittedRequest {
         Ok(Self {
             rule: None,
             signer: None,
+            signature: None,
             session,
             message,
             target,
