@@ -383,8 +383,8 @@ struct TextMerges {
 }
 
 impl TextMerges {
-    /// Recovers work left beyond the last maintenance pass from the durable
-    /// FTS5 directories. Unfinished builds and incompatible formats wait for reset.
+    /// Recovers work from FTS5 directories and retired entry-number cursors.
+    /// Unfinished builds and incompatible formats wait for reset.
     fn recover(db: &Database) -> Result<Self> {
         let mut merges = Self::default();
         if !has_search_formats(db)? {

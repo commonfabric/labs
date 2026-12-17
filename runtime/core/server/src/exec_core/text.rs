@@ -1281,6 +1281,38 @@ mod tests {
     }
 
     #[test]
+    fn retired_text_dense_any_keeps_rare_hits_and_the_newest_common_matches() {
+        let mut plan = search_plan();
+        plan.constants[0] = Constant::Value {
+            ty: TypeId(1),
+            value: Literal::String {
+                value: "a b c d e f g h i j k l m n o p q r s t".into(),
+            },
+        };
+        let Operator::TextSearch { mode, prefix, .. } =
+            &mut plan.queries.get_mut(&QUERY).unwrap().nodes[1].operator
+        else {
+            unreachable!()
+        };
+        *mode = TextMatch::Any;
+        *prefix = false;
+        // The newest rare hit leaves room for entry 39,999. Entry 39,998
+        // would outrank it if the common-only cutoff were per term.
+        check_retired_search(
+            plan,
+            50_000,
+            |n| match n {
+                0 | 49_999 => "a c",
+                39_998 => "a a a b",
+                39_999 => "a a",
+                1..=20_000 => "a b",
+                _ => "a",
+            },
+            Ok(1000),
+        );
+    }
+
+    #[test]
     fn retired_text_window_selects_recent_entries_before_occurrence_ties() {
         retired_search_parity(true);
     }

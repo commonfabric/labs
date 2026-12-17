@@ -4,6 +4,61 @@ use super::*;
 use commonfabric_core_oplib::search::{self as ranking, SEARCH_RESULT_LIMIT, SEARCH_SCORE_LIMIT};
 use std::collections::BinaryHeap;
 
+struct Candidate<'a> {
+    key: &'a RowKey,
+    counts: Box<[(usize, Vec<usize>)]>,
+    lengths: Vec<usize>,
+    spans: Vec<ranking::Span>,
+}
+
+impl Candidate<'_> {
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + size_of_val(&*self.counts)
+            + size_of_val(self.lengths.as_slice()) * (1 + self.counts.len())
+            + self.spans.capacity() * size_of::<ranking::Span>()
+    }
+}
+
+// SEARCH-46 gives each rare term up to 10,000 matches and all common
+// terms together one more window. Each row belongs to exactly one group.
+#[derive(Default)]
+struct Candidates<'a> {
+    rare: BTreeMap<usize, Vec<Candidate<'a>>>,
+    recent: BTreeMap<(u64, &'a RowKey), Candidate<'a>>,
+    bytes: usize,
+}
+
+impl<'a> Candidates<'a> {
+    fn place(
+        &mut self,
+        source: &Postings,
+        row: Candidate<'a>,
+        documents: &[usize],
+        start: usize,
+    ) -> Result<(), Refusal> {
+        if let Some(&(term, _)) = row.counts[start..]
+            .iter()
+            .find(|(term, _)| documents[*term] <= SEARCH_SCORE_LIMIT)
+        {
+            self.rare.entry(term).or_default().push(row);
+        } else {
+            // A partial backfill assigns the remaining numbers in ID order.
+            let number = source
+                .snapshot
+                .text_number(row.key.relation.0, row.key.id.as_bytes())
+                .map_err(|_| Refusal::Missing)?
+                .unwrap_or(u64::MAX);
+            self.recent.insert((number, row.key), row);
+            if self.recent.len() > SEARCH_SCORE_LIMIT {
+                let (_, evicted) = self.recent.pop_first().unwrap();
+                self.bytes -= evicted.bytes();
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Read<'_, '_> {
     /// A strict scan observes every contributor, including nonmatches.
     /// Only matching rows retain frequencies for scoring once totals are known.
@@ -20,8 +75,7 @@ impl Read<'_, '_> {
             .rows
             .range(RowKey::start(site.relation)..)
             .take_while(|(key, _)| key.relation == site.relation);
-        let mut matches = Vec::new();
-        let mut retained = 0usize;
+        let mut candidates = Candidates::default();
         let mut totals = vec![0usize; site.fields.len()];
         let mut documents = vec![0usize; terms.len()];
         let mut population = 0usize;
@@ -40,25 +94,40 @@ impl Read<'_, '_> {
             for (total, length) in totals.iter_mut().zip(&doc.lengths) {
                 *total += length;
             }
-            let mut matched = 0;
-            for (df, counts) in documents.iter_mut().zip(&doc.counts) {
-                if counts.iter().any(|&n| n > 0) {
-                    *df += 1;
-                    matched += 1;
+            let counts = doc
+                .counts
+                .into_iter()
+                .enumerate()
+                .filter(|(_, counts)| counts.iter().any(|&n| n > 0))
+                .collect::<Box<[_]>>();
+            for &(term, _) in &counts {
+                documents[term] += 1;
+                // A term can become common only once. Move its rows to
+                // their next rare term or the shared recency window.
+                if documents[term] == SEARCH_SCORE_LIMIT + 1
+                    && let Some(rows) = candidates.rare.remove(&term)
+                {
+                    for row in rows {
+                        let start = row.counts.partition_point(|&(i, _)| i <= term);
+                        candidates.place(source, row, &documents, start)?;
+                    }
                 }
             }
-            if matched == 0 || (!options.any && matched != terms.len()) {
+            if counts.is_empty() || (!options.any && counts.len() != terms.len()) {
                 continue;
             }
-            retained += size_of::<(&RowKey, ranking::Frequencies)>()
-                + size_of_val(doc.lengths.as_slice())
-                + size_of_val(doc.counts.as_slice())
-                + terms.len() * site.fields.len() * size_of::<usize>()
-                + doc.spans.capacity() * size_of::<ranking::Span>();
-            if retained > MAX_VALUE_BYTES {
+            let row = Candidate {
+                key,
+                counts,
+                lengths: doc.lengths,
+                spans: doc.spans,
+            };
+            candidates.bytes += row.bytes();
+            let start = if options.any { 0 } else { row.counts.len() };
+            candidates.place(source, row, &documents, start)?;
+            if candidates.bytes > MAX_VALUE_BYTES {
                 return Err(self.bound(Limit::ValueBytes, MAX_VALUE_BYTES as u64));
             }
-            matches.push((key, doc));
         }
         let mut results = fts::Results {
             hits: vec![],
@@ -72,6 +141,12 @@ impl Read<'_, '_> {
         options
             .validate_weights(site.fields.len())
             .map_err(search::fault)?;
+        let mut matches: Vec<_> = candidates
+            .rare
+            .into_values()
+            .flatten()
+            .chain(candidates.recent.into_values())
+            .collect();
         if matches.is_empty() {
             return Ok(results);
         }
@@ -85,22 +160,28 @@ impl Read<'_, '_> {
         let defaults = vec![1.; site.fields.len()];
         let weights = options.weights.as_deref().unwrap_or(&defaults);
         let mut winners = BinaryHeap::new();
-        let mut score = |index: usize, fuel: &mut Fuel| -> Result<(), Refusal> {
-            let (key, doc) = &matches[index];
+        let zeros = vec![0; site.fields.len()];
+        let mut frequencies = vec![zeros.as_slice(); terms.len()];
+        for (index, doc) in matches.iter().enumerate() {
+            let key = doc.key;
+            frequencies.fill(&zeros);
+            for (term, counts) in &doc.counts {
+                frequencies[*term] = counts;
+            }
             let score = ranking::bm25(
-                &doc.counts,
+                &frequencies,
                 &doc.lengths,
                 &averages,
                 weights,
                 &inverse,
-                fuel,
+                &mut self.fuel,
             )
             .map_err(search::fault)?;
             winners.push((
                 fts::RankedCursor(fts::Cursor {
                     score,
                     source: 0,
-                    position: world.row_order.get(*key).map_or(u64::MAX, |p| p.0),
+                    position: world.row_order.get(key).map_or(u64::MAX, |p| p.0),
                     row: fts::RowKey {
                         relation: site.relation.0,
                         id: key.id.as_bytes().to_vec(),
@@ -111,40 +192,11 @@ impl Read<'_, '_> {
             if winners.len() > SEARCH_RESULT_LIMIT {
                 winners.pop();
             }
-            Ok(())
-        };
-        // SEARCH-46 scores rare-word matches independently of the newest
-        // common-only matches. Retain no document text in either heap.
-        let mut recent = BTreeMap::new();
-        for (index, (key, doc)) in matches.iter().enumerate() {
-            if options.any
-                && doc
-                    .counts
-                    .iter()
-                    .zip(&documents)
-                    .any(|(tf, &df)| df <= SEARCH_SCORE_LIMIT && tf.iter().any(|&n| n > 0))
-            {
-                score(index, &mut self.fuel)?;
-                continue;
-            }
-            // A partial backfill assigns the remaining numbers in ID order.
-            let number = source
-                .snapshot
-                .text_number(site.relation.0, key.id.as_bytes())
-                .map_err(|_| Refusal::Missing)?
-                .unwrap_or(u64::MAX);
-            recent.insert((number, key.id), index);
-            if recent.len() > SEARCH_SCORE_LIMIT {
-                recent.pop_first();
-            }
-        }
-        for index in recent.into_values() {
-            score(index, &mut self.fuel)?;
         }
         for (fts::RankedCursor(cursor), index) in winners.into_sorted_vec() {
             results.hits.push(fts::Hit {
                 cursor,
-                spans: std::mem::take(&mut matches[index].1.spans),
+                spans: std::mem::take(&mut matches[index].spans),
             });
         }
         Ok(results)

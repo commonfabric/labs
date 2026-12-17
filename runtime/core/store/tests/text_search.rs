@@ -2071,6 +2071,58 @@ fn retired_text_cleanup_releases_only_orphaned_entry_numbers() {
 }
 
 #[test]
+fn retired_text_recovers_numbers_after_table_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    store.write(|w| w.unpublish_text_site(FIRST)).unwrap();
+    store.park().unwrap();
+
+    // A retired database can have entry numbers left over from a purge
+    // that dropped the table without recording a reconciliation cursor.
+    let note = Note::new(1, "alpha", "");
+    let db = Connection::open(&path).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT ready=-1 AND NOT EXISTS (
+                SELECT 1 FROM sqlite_schema WHERE name='search_00000001')
+             FROM search_formats WHERE idx=1",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    db.execute("DELETE FROM meta WHERE k='text_cleanup/1'", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO search_rows(relation,id) VALUES (?,?)",
+        rusqlite::params![note.key.relation, note.key.id],
+    )
+    .unwrap();
+    let before = db.last_insert_rowid() as u64;
+    drop(db);
+
+    let number = |store: &Store| {
+        store
+            .read(|s| {
+                s.text_number(
+                    note.key.relation,
+                    note.key.id.as_slice().try_into().unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(number(&store), Some(before));
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(number(&store), None);
+    seed(&mut store, FIRST, std::slice::from_ref(&note));
+    assert!(number(&store).unwrap() > before);
+}
+
+#[test]
 fn retired_text_cleanup_erases_deleted_tokens_across_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.sqlite");

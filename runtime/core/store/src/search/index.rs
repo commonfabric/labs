@@ -68,6 +68,7 @@ impl Store {
         self.write(|w| {
             w.write_op(|db| {
                 db.execute("DELETE FROM search_formats WHERE idx=? AND ready=-1", [id])?;
+                db.execute("DELETE FROM meta WHERE k=?", [index.cleanup_key()])?;
                 Ok(())
             })
         })
@@ -83,7 +84,24 @@ impl Index {
         )?)
     }
 
-    /// Erases one batch, leaving the table itself as the durable work marker.
+    fn cleanup_key(self) -> String {
+        format!("text_cleanup/{}", self.id)
+    }
+
+    // Entry numbers are positive. Zero records a completed walk even
+    // after DROP, while a missing cursor starts at the newest entry.
+    fn cleanup_cursor(self, db: &Connection) -> Result<i64> {
+        Ok(db
+            .query_row(
+                "SELECT v FROM meta WHERE k=?",
+                [self.cleanup_key()],
+                |row| row.get::<_, [u8; 8]>(0),
+            )
+            .optional()?
+            .map_or(i64::MAX, i64::from_le_bytes))
+    }
+
+    /// Erases one batch of postings or reconciles orphaned entry numbers.
     /// Keep the FTS5 configuration and structure records until DROP can
     /// reopen the contentless table even after a crash during teardown.
     pub(crate) fn purge(
@@ -92,10 +110,13 @@ impl Index {
         mut limit: usize,
         schemas: &BTreeMap<RelationKey, Schema>,
     ) -> Result<bool> {
-        if !self.has_storage(db)? {
-            return Ok(true);
-        }
         db.pragma_update(None, "secure_delete", true)?;
+        if !self.has_storage(db)? {
+            if self.format(db)? != Some(State::Retired) {
+                return Ok(true);
+            }
+            return self.reconcile_numbers(db, limit, schemas);
+        }
         let table = self.table();
         for (name, keys, predicate) in [
             (format!("{table}_data"), "id", "id > 10"),
@@ -154,13 +175,10 @@ impl Index {
         limit: usize,
         schemas: &BTreeMap<RelationKey, Schema>,
     ) -> Result<bool> {
-        let key = format!("text_cleanup/{}", self.id);
-        let through = db
-            .query_row("SELECT v FROM meta WHERE k=?", [&key], |row| {
-                row.get::<_, [u8; 8]>(0)
-            })
-            .optional()?
-            .map_or(i64::MAX, i64::from_le_bytes);
+        let through = self.cleanup_cursor(db)?;
+        if through == 0 {
+            return Ok(true);
+        }
         let mut select = db.prepare_cached(
             "SELECT n, relation, id, EXISTS (
                 SELECT 1 FROM search_members m WHERE m.n=search_rows.n AND
@@ -198,15 +216,16 @@ impl Index {
             db.prepare_cached("DELETE FROM search_rows WHERE n=?")?
                 .execute([n])?;
         }
-        if rows.len() == limit {
-            db.execute(
-                "INSERT OR REPLACE INTO meta(k,v) VALUES (?,?)",
-                params![key, (rows[limit - 1].0 - 1).to_le_bytes()],
-            )?;
-            return Ok(false);
-        }
-        db.execute("DELETE FROM meta WHERE k=?", [key])?;
-        Ok(true)
+        let next = if rows.len() == limit {
+            rows[limit - 1].0 - 1
+        } else {
+            0
+        };
+        db.execute(
+            "INSERT OR REPLACE INTO meta(k,v) VALUES (?,?)",
+            params![self.cleanup_key(), next.to_le_bytes()],
+        )?;
+        Ok(next == 0)
     }
 }
 
@@ -383,7 +402,7 @@ impl Index {
         match self.format(db)? {
             None => return Ok(TextMaintenance::Idle),
             Some(State::Retired) => {
-                return Ok(if self.has_storage(db)? {
+                return Ok(if self.has_storage(db)? || self.cleanup_cursor(db)? != 0 {
                     TextMaintenance::Cleanup
                 } else {
                     TextMaintenance::Idle
@@ -470,10 +489,7 @@ impl Index {
     fn clear(self, db: &Connection) -> Result<()> {
         db.pragma_update(None, "secure_delete", true)?;
         db.execute_batch(&format!("DROP TABLE IF EXISTS {};", self.table()))?;
-        db.execute(
-            "DELETE FROM meta WHERE k=?",
-            [format!("text_cleanup/{}", self.id)],
-        )?;
+        db.execute("DELETE FROM meta WHERE k=?", [self.cleanup_key()])?;
         // Entry order is durable even while the last site is being rebuilt.
         db.execute(
             "DELETE FROM search_term_stats WHERE part IN (SELECT part FROM search_parts WHERE idx = ?)",
