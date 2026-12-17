@@ -1058,9 +1058,9 @@ impl Lower<'_, '_> {
             Ty::Blob => TypeDef::Blob,
             _ => {
                 return Err(Error::error(
-                    &self.graph.request.entry,
+                    "",
                     "PLAN-14",
-                    format!("unsupported value type {t:?}"),
+                    format!("Unsupported value type `{}`.", t.shape()),
                 ));
             }
         };

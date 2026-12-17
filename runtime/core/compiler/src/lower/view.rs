@@ -993,7 +993,7 @@ impl<'a> Lower<'a, '_> {
                 ) {
                     p.deferred.insert(*field, v.ty);
                     let ty = self.optional(v.ty);
-                    *v = self.cast_value(&mut inner, v.clone(), ty)?;
+                    *v = self.cast_value(&mut inner, v.clone(), ty, test.span())?;
                 }
                 let literal = self.inactive_value(f, v.ty)?;
                 let constant = self.constant(v.ty, literal);

@@ -5796,3 +5796,111 @@ export const Parent=pattern((s:PatternState<{name:string}>)=>{
             .any(|output| output.kind() == commonfabric_core_ir::plan::OutputKind::Title)
     );
 }
+
+#[test]
+fn diagnostic_locates_in_place_array_calls_inside_a_view() {
+    for (method, args, hint) in [
+        ("sort", "", ".toSorted()"),
+        ("reverse", "", ".toReversed()"),
+        ("splice", "0, 1", ".toSpliced()"),
+        ("push", "4", "[...items, value]"),
+    ] {
+        let src = format!(
+            r#"import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{{}}>) => ({{
+  [UI]: <div>{{[1, 2].map(i => {{
+    [i, 3]
+      .{method}({args});
+    return <span>{{i}}</span>;
+  }})}}</div>
+}}));"#
+        );
+        let d = refused(&request(&src), "EFFECT-21");
+        assert_eq!((d.line, d.column), (5, 7));
+        assert!(d.message.contains(&format!(".{method}()")));
+        assert!(d.message.contains(hint));
+        assert!(d.message.contains("derived expressions"));
+        assert!(d.message.contains("handler"));
+    }
+}
+
+#[test]
+fn diagnostic_locates_a_keyed_query_over_literal_items() {
+    for source in ["items", "[1, 2]"] {
+        let src = format!(
+            r#"import {{pattern, type PatternState, UI}} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{{}}>) => {{
+  const items = [1, 2];
+  return {{[UI]: <div>{{
+    {source}.filter(i => i > 0).map(i => <span>{{i}}</span>)
+  }}</div>}};
+}});"#
+        );
+        let d = refused(&request(&src), "PLAN-61");
+        assert_eq!((d.line, d.column), (5, 5));
+        assert!(d.message.contains("row identity"));
+        assert!(d.message.contains("stored collection"));
+        assert!(!d.message.contains("spread"));
+        accepted(&request(&src.replace(".filter(i => i > 0)", "")));
+    }
+}
+
+#[test]
+fn diagnostic_names_incompatible_array_types_at_the_argument() {
+    let src = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{}>) => {
+  const items = [{id: "1"}];
+  const more = [{id: "2", title: "two"}];
+  const combined = items.concat(
+    more
+  );
+  return {count: combined.length};
+});"#;
+    let d = refused(&request(src), "PLAN-61");
+    assert_eq!((d.line, d.column), (6, 5));
+    assert!(d.message.contains("{ id: string, title: string }[]"));
+    assert!(d.message.contains("{ id: string }[]"));
+    assert!(!d.message.contains("TypeId("));
+    assert!(!d.message.contains("Array { element:"));
+}
+
+#[test]
+fn diagnostic_locates_a_stored_collection_mutator_in_a_chain() {
+    let src = r#"import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+type Item = {id: string};
+export const App = pattern((s: PatternState<{items: Item[]}>) => ({
+  [UI]: <div>{s.items
+    .reverse()
+    .map(item => <span>{item.id}</span>)}</div>
+}));"#;
+    let d = refused(&request(src), "EFFECT-21");
+    assert_eq!((d.line, d.column), (5, 5));
+    assert!(d.message.contains(".reverse()") && d.message.contains(".toReversed()"));
+}
+
+#[test]
+fn diagnostic_names_a_mutating_fetch_in_a_derived_value() {
+    let src = r#"import {pattern, type PatternState, fetch} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{}>) => {
+  fetch({url: "https://example.com/", method: "POST"});
+  return {done: true};
+});"#;
+    let d = refused(&request(src), "EFFECT-21");
+    assert_eq!((d.line, d.column), (3, 3));
+    assert!(d.message.contains("fetch()") && d.message.contains("handler"));
+}
+
+#[test]
+fn diagnostic_locates_an_array_conversion_in_a_declaration() {
+    let src = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{}>) => {
+  const items = [1, 2];
+  let values: readonly (number | string)[] =
+    items;
+  return {count: values.length};
+});"#;
+    let d = refused(&request(src), "PLAN-61");
+    assert_eq!((d.line, d.column), (5, 5), "{d:?}");
+    assert!(d.message.contains("number[]"), "{d:?}");
+    assert!(d.message.contains("(number | string)[]"), "{d:?}");
+}

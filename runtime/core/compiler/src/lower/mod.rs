@@ -564,6 +564,22 @@ fn build(
 }
 
 impl Lower<'_, '_> {
+    fn plan_error(&self, file: &str, span: Span, message: impl Into<String>) -> Error {
+        self.graph.error(file, span, "PLAN-61", message)
+    }
+
+    /// Attaches the innermost source location to failures from plan-only helpers.
+    fn locate(&self, file: &str, span: Span, error: Error) -> Error {
+        if (error.line, error.column) == (1, 1)
+            && matches!(error.rule.as_str(), "PLAN-61" | "PLAN-14")
+            && (error.file.is_empty() || error.file == file)
+        {
+            self.graph.error(file, span, &error.rule, error.message)
+        } else {
+            error
+        }
+    }
+
     fn ty(&mut self, t: TypeDef) -> TypeId {
         if let Some(i) = self.plan.types.iter().position(|x| *x == t) {
             return TypeId(i as u32);

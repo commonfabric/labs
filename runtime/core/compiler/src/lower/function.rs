@@ -815,7 +815,7 @@ impl<'a> Lower<'a, '_> {
         let def = rel.fields[&slot.field.ok_or_else(|| f.fail("use a singleton field"))?].clone();
         let policies = rel.policies.clone();
         let ty = self.read_type(&def.ty);
-        let value = self.cast_value(f, value, ty)?;
+        let value = self.cast_value(f, value, ty, span)?;
         self.sink(f, span, name, value.trace, &policies, Some(&def));
         f.effect(Operation::FieldSet {
             reference,
@@ -831,6 +831,11 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn expr(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
+        self.expression(f, e)
+            .map_err(|error| self.locate(&f.file, e.span(), error))
+    }
+
+    fn expression(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
         self.graph.budget.charge(&f.file, 32)?;
         let e = e.get_inner_expression();
         let s = e.span();
@@ -1508,7 +1513,7 @@ impl<'a> Lower<'a, '_> {
             };
             let value = if missing {
                 let ty = self.optional(value.ty);
-                self.cast_value(&mut inner, value, ty)?
+                self.cast_value(&mut inner, value, ty, branch.span())?
             } else {
                 value
             };
@@ -1523,7 +1528,11 @@ impl<'a> Lower<'a, '_> {
                     &f.file,
                     span,
                     "PLAN-61",
-                    "use the same scalar type in both branches",
+                    format!(
+                        "Use the same type in both branches. Found `{}` and `{}`.",
+                        self.type_name(a.ty),
+                        self.type_name(b.ty)
+                    ),
                 ));
             }
             // An enum and a string literal can share a string result. Mixed
@@ -1535,8 +1544,8 @@ impl<'a> Lower<'a, '_> {
                 b = self.stringify(&mut no, b)?;
             } else {
                 let ty = self.scalar(&checked.clone())?;
-                a = self.cast_value(&mut yes, a, ty)?;
-                b = self.cast_value(&mut no, b, ty)?;
+                a = self.cast_value(&mut yes, a, ty, branches[0].span())?;
+                b = self.cast_value(&mut no, b, ty, branches[1].span())?;
             }
         }
         let mut trace = condition.trace;
@@ -1595,7 +1604,7 @@ impl<'a> Lower<'a, '_> {
             let result = if matches!(self.plan.types[target.0 as usize], TypeDef::String) {
                 self.stringify(&mut arm, payload)?
             } else {
-                self.cast_value(&mut arm, payload, target)?
+                self.convert_value(&mut arm, payload, target)?
             };
             arms.insert(tag, arm.arm(target, Some(result.id)));
         }
@@ -2102,6 +2111,11 @@ impl<'a> Lower<'a, '_> {
     }
 
     pub(super) fn statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
+        self.lower_statement(f, st)
+            .map_err(|error| self.locate(&f.file, st.span(), error))
+    }
+
+    fn lower_statement(&mut self, f: &mut Frame, st: &'a Statement<'a>) -> Result<()> {
         match st {
             Statement::FunctionDeclaration(_) => Ok(()),
             Statement::SwitchStatement(sw) => self.dispatch(f, sw, None).map(|_| ()),

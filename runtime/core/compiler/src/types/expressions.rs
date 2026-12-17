@@ -21,8 +21,8 @@ impl<'a> Checker<'a, '_> {
         names.reverse();
         Some((self.symbol(id)?, names))
     }
-    pub(super) fn write(&mut self) {
-        self.flow.writes = true;
+    pub(super) fn write(&mut self, span: Span) {
+        self.flow.first_write.get_or_insert(span);
         self.flow.facts.retain(|(_, path), _| path.is_empty());
     }
     pub(super) fn refine(&mut self, e: &'a Expression<'a>, v: &Ty, equal: bool) -> Result<()> {
@@ -223,7 +223,7 @@ impl<'a> Checker<'a, '_> {
                     return Ok(T::Number);
                 }
                 if op.writes && matches!(obj, T::Array(_, Mode::Readonly | Mode::Collection)) {
-                    return Err(c.error(s, "array mutation is unavailable here"));
+                    return Err(c.mutation_error(s, &obj, name));
                 }
             } else if !c
                 .table
@@ -558,9 +558,9 @@ impl<'a> Checker<'a, '_> {
             }
             ArrowFunctionExpression(f) => {
                 if let Some(T::Function(ps, r, _)) = expected {
-                    c.arrow(f, ps, Some((**r).clone()))?
+                    c.arrow(f, ps, Some((**r).clone()))?.0
                 } else {
-                    c.arrow(f, &[], None)?
+                    c.arrow(f, &[], None)?.0
                 }
             }
             FunctionExpression(f) => c.function(f)?,
@@ -681,7 +681,7 @@ impl<'a> Checker<'a, '_> {
                     .as_simple_assignment_target()
                     .is_some_and(|t| c.local_accumulator(t))
                 {
-                    c.write();
+                    c.write(s);
                 }
                 v
             }
@@ -691,7 +691,7 @@ impl<'a> Checker<'a, '_> {
                     return Err(c.error(s, "expected a numeric target"));
                 }
                 if !c.local_accumulator(&u.argument) {
-                    c.write();
+                    c.write(s);
                 }
                 t
             }

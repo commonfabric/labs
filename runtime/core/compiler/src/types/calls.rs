@@ -267,7 +267,7 @@ impl<'a> Checker<'a, '_> {
                     self.checked(x, p)?;
                 }
                 if writes {
-                    self.write()
+                    self.write(s)
                 }
                 Ok((*r).clone())
             }
@@ -283,7 +283,7 @@ impl<'a> Checker<'a, '_> {
                     return Ok(T::Verb(t));
                 }
                 self.facts.writes.insert((self.file.clone(), s.start));
-                self.write();
+                self.write(s);
                 Ok(T::Void)
             }
             (T::Handler(event, state), [x]) => {
@@ -377,11 +377,11 @@ impl<'a> Checker<'a, '_> {
         e: &'a Expression<'a>,
         params: &[Ty],
         result: Option<Ty>,
-    ) -> Result<(Ty, bool)> {
-        let ty = if let Expression::ArrowFunctionExpression(f) = e {
+    ) -> Result<(Ty, Option<Span>)> {
+        let (ty, write) = if let Expression::ArrowFunctionExpression(f) = e {
             self.arrow(f, params, result.clone())?
         } else {
-            self.expr(e, None)?
+            (self.expr(e, None)?, None)
         };
         let T::Function(ps, r, w) = ty else {
             return Err(self.error(e.span(), "expected a callback"));
@@ -395,16 +395,98 @@ impl<'a> Checker<'a, '_> {
         if let Some(t) = result {
             self.require(&r, &t, e.span())?
         }
-        Ok(((*r).clone(), w))
+        Ok(((*r).clone(), w.then(|| write.unwrap_or(e.span()))))
     }
-    fn non_repeatable(&self, span: Span) -> Diagnostic {
+    fn effect_error(&self, span: Span, message: impl Into<String>) -> Diagnostic {
         Diagnostic::at(
             &self.file,
             self.source().program.source_text,
             span.start as usize,
             "EFFECT-21",
-            "D14 requires a repeatable sink that permits demand. Issue mutating effects from a handler.",
+            message,
         )
+    }
+
+    fn non_repeatable(&self, span: Span, name: &str) -> Diagnostic {
+        self.effect_error(
+            span,
+            format!(
+                "A derived `{name}()` request requires both `repeatable` and `allow_demand` \
+             to be true (D14). Issue mutating requests from a handler."
+            ),
+        )
+    }
+
+    fn invalid_fetch_method(&self, span: Span) -> Diagnostic {
+        self.effect_error(span, "Use a literal `fetch()` method. Use GET in a derived expression or POST, PUT, DELETE, or PATCH in a handler.")
+    }
+
+    pub(super) fn mutation_error(&self, member: Span, obj: &Ty, name: &str) -> Diagnostic {
+        let hint = match name {
+            "sort" => " Use `.toSorted()` for a sorted copy.",
+            "reverse" => " Use `.toReversed()` for a reversed copy.",
+            "splice" => " Use `.toSpliced()` for an edited copy.",
+            _ if matches!(obj, T::Array(..)) => {
+                " Build a new array with `[...items, value]` or `.slice()`."
+            }
+            _ => "",
+        };
+        // A chained call can start several lines before its method.
+        let source = self.source().program.source_text;
+        let prefix = &source[member.start as usize..member.end as usize];
+        let mut span = member;
+        if let Some(before) = prefix.strip_suffix(name) {
+            span.start += (before.len() - usize::from(before.ends_with('.'))) as u32;
+        }
+        let reason = match obj {
+            T::Array(_, Mode::Readonly) => {
+                "This array is read-only. Only mutate writable arrays from a handler."
+            }
+            T::Array(_, Mode::Collection)
+                if !self.table.members["Collection"].contains_key(name) =>
+            {
+                "Views and derived expressions cannot mutate values. Use collection operations in a handler to change stored rows."
+            }
+            _ => {
+                "Views and derived expressions cannot mutate values. Move the mutation to a handler."
+            }
+        };
+        self.effect_error(
+            span,
+            format!("`.{name}()` mutates in place. {reason}{hint}"),
+        )
+    }
+
+    fn derived_write(&self, site: Span) -> Diagnostic {
+        let Some((call, target, _)) =
+            self.facts
+                .calls
+                .get(&(self.file.clone(), site.start, site.end))
+        else {
+            return self.error(
+                site,
+                "A view or derived value cannot write state. Move the write to a handler.",
+            );
+        };
+        match target {
+            T::Method(obj, name) => {
+                self.mutation_error(call.callee.get_inner_expression().span(), obj, name)
+            }
+            T::Author(n) if n == "fetch" => self.effect_error(
+                site,
+                "A view or derived expression can only use `fetch()` with GET. \
+                 Issue mutating requests from a handler.",
+            ),
+            T::Verb(_) => self.effect_error(
+                site,
+                "A view or derived expression cannot invoke a verb. Call it from a handler.",
+            ),
+            _ => self.error(
+                site,
+                "A view or derived value cannot call a function that writes state. \
+                 Move the call to a handler.",
+            ),
+        }
     }
 
     fn author(&mut self, n: &str, ts: &[Ty], args: &Args<'a>, s: Span) -> Result<Ty> {
@@ -492,21 +574,9 @@ impl<'a> Checker<'a, '_> {
                             .ok_or_else(|| self.error(s, "expected pattern output record"))
                     })
                     .transpose()?;
-                let (out, writes) = self.callback(cb, &[state, ctx], expected)?;
-                if writes {
-                    let span = cb.span();
-                    let calls = self.facts.calls.range(
-                        (self.file.clone(), span.start, 0)..(self.file.clone(), span.end, 0),
-                    );
-                    for ((module, start, _), (call, target, _)) in calls {
-                        if (matches!(target, T::Verb(_))
-                            || matches!(target,T::Author(n) if n=="fetch"))
-                            && self.facts.writes.contains(&(module.clone(), *start))
-                        {
-                            return Err(self.non_repeatable(call.span));
-                        }
-                    }
-                    return Err(self.error(s, "write in a derived value"));
+                let (out, write) = self.callback(cb, &[state, ctx], expected)?;
+                if let Some(site) = write {
+                    return Err(self.derived_write(site));
                 }
                 if out.fields().is_none() {
                     return Err(self.error(s, "expected pattern output record"));
@@ -699,7 +769,7 @@ impl<'a> Checker<'a, '_> {
                         Some("method") if n == "fetch" => {
                             let Expression::StringLiteral(m) = p.value.get_inner_expression()
                             else {
-                                return Err(self.non_repeatable(s));
+                                return Err(self.invalid_fetch_method(s));
                             };
                             method = m.value.as_str();
                         }
@@ -749,13 +819,13 @@ impl<'a> Checker<'a, '_> {
                 }
                 if method != "GET" {
                     if !matches!(method, "POST" | "PUT" | "DELETE" | "PATCH") {
-                        return Err(self.non_repeatable(s));
+                        return Err(self.invalid_fetch_method(s));
                     }
-                    self.write();
+                    self.write(s);
                     return Ok(T::Void);
                 }
                 if !demand {
-                    return Err(self.non_repeatable(s));
+                    return Err(self.non_repeatable(s, n));
                 }
                 let data = ts.first().cloned().unwrap_or(T::String);
                 self.stored(&data, s, "model response")?;
@@ -783,7 +853,7 @@ impl<'a> Checker<'a, '_> {
                             )
                             && !matches!(p.value.get_inner_expression(), Expression::BooleanLiteral(b) if b.value)
                         {
-                            return Err(self.non_repeatable(s));
+                            return Err(self.non_repeatable(s, n));
                         }
                     }
                 }
@@ -935,7 +1005,7 @@ impl<'a> Checker<'a, '_> {
             _ => self.standard(obj, n, args, s, expected)?,
         };
         if writes {
-            self.write()
+            self.write(s)
         }
         Ok(result)
     }
@@ -1088,18 +1158,18 @@ impl<'a> Checker<'a, '_> {
                         {
                             self.for_each = Some(a.body.span);
                         }
-                        let (t, w) = self.callback(x, &ps, target)?;
+                        let (t, write) = self.callback(x, &ps, target)?;
                         self.for_each = prior;
                         if n == "forEach" {
                             self.flow.facts.retain(|(key, _), _| {
                                 self.sources[key.0.as_str()].stable.contains(&key.1)
                             });
                         }
-                        if w {
+                        if let Some(site) = write {
                             self.facts
                                 .writes
                                 .insert((self.file.clone(), x.span().start));
-                            self.write()
+                            self.write(site)
                         }
                         mapped = Some(t);
                     }
@@ -1217,7 +1287,7 @@ impl<'a> Checker<'a, '_> {
                             c.params = prior;
                             ps
                         })?;
-                        self.arrow(cb, &context, None)?
+                        self.arrow(cb, &context, None)?.0
                     } else {
                         self.expr(x, None)?.wide()
                     };

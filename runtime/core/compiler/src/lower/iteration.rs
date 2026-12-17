@@ -330,17 +330,21 @@ impl<'a> Lower<'a, '_> {
         let (module, body) = match cb.get_inner_expression() {
             Expression::ArrowFunctionExpression(a) => (file.to_owned(), Body::arrow(a)),
             Expression::Identifier(id) => {
-                let key = self
-                    .graph
-                    .target(file, id)
-                    .ok_or_else(|| Error::error(file, "PLAN-4", "unknown comparator"))?;
-                let body = self
-                    .graph
-                    .helper(&key)
-                    .ok_or_else(|| Error::error(file, "PLAN-4", "expected comparator"))?;
+                let key = self.graph.target(file, id).ok_or_else(|| {
+                    self.graph
+                        .error(file, cb.span(), "PLAN-4", "unknown comparator")
+                })?;
+                let body = self.graph.helper(&key).ok_or_else(|| {
+                    self.graph
+                        .error(file, cb.span(), "PLAN-4", "expected comparator")
+                })?;
                 (key.0, body)
             }
-            _ => return Err(Error::error(file, "PLAN-4", "expected a comparator")),
+            _ => {
+                return Err(self
+                    .graph
+                    .error(file, cb.span(), "PLAN-4", "expected a comparator"));
+            }
         };
         let mut f = self.frame(&module, true);
         let number = self.ty(TypeDef::Number);
@@ -1019,7 +1023,7 @@ impl<'a> Lower<'a, '_> {
             let key = self.expr(f, args[0])?;
             let key = match self.plan.types[array.ty.0 as usize] {
                 TypeDef::Map { key: ty, .. } | TypeDef::Set { element: ty } => {
-                    self.cast_value(f, key, ty)?
+                    self.cast_value(f, key, ty, args[0].span())?
                 }
                 _ => key,
             };
@@ -1061,7 +1065,15 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(ty, op, array.trace));
         }
         let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize] else {
-            return Err(f.fail(&format!("unsupported method {name} on {receiver:?}")));
+            return Err(self.graph.error(
+                &f.file,
+                c.span,
+                "PLAN-61",
+                format!(
+                    "Unsupported method `.{name}()` on `{}`.",
+                    self.type_name(array.ty)
+                ),
+            ));
         };
         let scalar = matches!(
             self.plan.types[element.0 as usize],
@@ -1133,7 +1145,7 @@ impl<'a> Lower<'a, '_> {
                         item.trace,
                     )
                 } else {
-                    self.cast_value(f, item, array.ty)?
+                    self.cast_value(f, item, array.ty, arg.span())?
                 };
                 arrays.push(part.id);
                 trace.extend(part.trace);
@@ -1532,7 +1544,7 @@ impl<'a> Lower<'a, '_> {
                     }
                 };
                 if reduce {
-                    let value = this.cast_value(inner, test, init.ty)?;
+                    let value = this.cast_value(inner, test, init.ty, args[0].span())?;
                     return Ok((value.trace, Some(value.id)));
                 }
                 if name == "flatMap"
@@ -1559,7 +1571,7 @@ impl<'a> Lower<'a, '_> {
                         let matched = if index_search {
                             position.unwrap()
                         } else if name.starts_with("find") {
-                            this.cast_value(arm, item, init.ty)?
+                            this.cast_value(arm, item, init.ty, c.span)?
                         } else {
                             test.clone()
                         };

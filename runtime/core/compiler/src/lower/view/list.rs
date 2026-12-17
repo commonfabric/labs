@@ -771,7 +771,7 @@ impl<'a> Lower<'a, '_> {
         let mut edge = if let Some(guard) = guard {
             self.guarded_source(pipe, source, guard, path)?
         } else {
-            self.list_source(pipe, source, 0)?
+            self.list_source(pipe, source, source.span(), 0)?
         };
         // Use the same named record layout for a bare row and a mapped record.
         edge = self.materialize_record(pipe, &f.file, edge, source.span())?;
@@ -1148,7 +1148,7 @@ impl<'a> Lower<'a, '_> {
         } else {
             None
         };
-        let from = self.list_source(pipe, source, 0)?;
+        let from = self.list_source(pipe, source, source.span(), 0)?;
         let projected = self.project(pipe, from.clone(), projection, None)?;
         let Some(QueryNode {
             operator: Operator::Map { function: key, .. },
@@ -1319,12 +1319,12 @@ impl<'a> Lower<'a, '_> {
         {
             // A bare union exports one value per row just like an identity map.
             mapped = !count;
-            self.list_source(&mut pipe, window, 0)?
+            self.list_source(&mut pipe, window, window.span(), 0)?
         } else if collection.is_some() {
             // A bare sort or filter exports the stored columns (PLAN-102).
             // A map that returns a reference still exports that one value.
             mapped = !count;
-            let edge = self.list_source(&mut pipe, window, 0)?;
+            let edge = self.list_source(&mut pipe, window, window.span(), 0)?;
             if map.is_none()
                 && let TypeDef::Reference {
                     kind: RefKind::RowRef { row_type },
@@ -1611,7 +1611,9 @@ impl<'a> Lower<'a, '_> {
         ) {
             return Ok(edge);
         }
-        let relation = self.relation(edge.row_type)?;
+        let relation = self
+            .relation(edge.row_type)
+            .map_err(|error| self.locate(file, span, error))?;
         let names: Vec<_> = self.lock.fields[&relation.0]
             .active
             .keys()
@@ -1662,17 +1664,13 @@ impl<'a> Lower<'a, '_> {
             }
         }
         let Some(first) = edges.first() else {
-            return Err(Error::error(file, "PLAN-61", "expected a list source"));
+            return Err(self.plan_error(file, span, "expected a list source"));
         };
         let ty = first.row_type;
         let mut sources = vec![];
         for edge in edges {
             if edge.row_type != ty {
-                return Err(Error::error(
-                    file,
-                    "PLAN-61",
-                    "use lists with the same row type",
-                ));
+                return Err(self.plan_error(file, span, "use lists with the same row type"));
             }
             if Some(edge.node) != pipe.skip
                 && let Operator::Union { sources: nested } =
@@ -1687,10 +1685,13 @@ impl<'a> Lower<'a, '_> {
         Ok(pipe.add(ty, Operator::Union { sources }))
     }
 
+    // Keep the query site through aliases. A constant can be declared far
+    // from the map that needs row identity.
     fn list_source(
         &mut self,
         pipe: &mut Pipeline,
         e: &'a Expression<'a>,
+        site: Span,
         depth: usize,
     ) -> Result<QueryEdge> {
         self.graph
@@ -1700,15 +1701,19 @@ impl<'a> Lower<'a, '_> {
             return Ok(edge);
         }
         let (base, _) = self.projection.as_ref().unwrap();
-        if depth > 64 {
-            return Err(base.fail("list pipeline too deep"));
-        }
         let file = base.file.clone();
+        if depth > 64 {
+            return Err(self.plan_error(&file, site, "list pipeline too deep"));
+        }
         if let Some(Binding::Field(name)) = self.binding(base, e) {
             let slot = &self.state[&name];
             if self.plan.inputs[&slot.input].wish.is_some() {
                 if !pipe.ready.contains(&slot.input) {
-                    return Err(base.fail("handle refusal before reading a wished collection"));
+                    return Err(self.plan_error(
+                        &file,
+                        site,
+                        "handle refusal before reading a wished collection",
+                    ));
                 }
                 pipe.wishes.insert(name.clone());
             }
@@ -1723,7 +1728,7 @@ impl<'a> Lower<'a, '_> {
             }
             let TypeDef::Array { element } = self.plan.types[base.slots[&name].ty.0 as usize]
             else {
-                return Err(base.fail("expected collection"));
+                return Err(self.plan_error(&file, site, "expected collection"));
             };
             let rel = &self.plan.relations[&slot.relation];
             pipe.trace.insert(self.influence(
@@ -1750,37 +1755,39 @@ impl<'a> Lower<'a, '_> {
             && let Some(key) = self.graph.symbol(&file, id)
             && let Some(init) = self.graph.initializer(&key)
         {
-            return self.list_source(pipe, init, depth + 1);
+            return self.list_source(pipe, init, site, depth + 1);
         }
         if let Expression::ArrayExpression(a) = e.get_inner_expression() {
             let mut sources = Vec::new();
             for item in &a.elements {
                 let ArrayExpressionElement::SpreadElement(spread) = item else {
-                    return Err(Error::error(
+                    return Err(self.plan_error(
                         &file,
-                        "PLAN-61",
-                        "spread each keyed list input",
+                        site,
+                        "A keyed JSX list needs row identity. Array literal elements have none. \
+                         Map a stored collection or a query over one, or map a fixed literal \
+                         directly without filtering or sorting it.",
                     ));
                 };
-                sources.push(self.list_source(pipe, &spread.argument, depth + 1)?);
+                sources.push(self.list_source(pipe, &spread.argument, site, depth + 1)?);
             }
             return self.union(pipe, &file, sources, e.span());
         }
         let Expression::CallExpression(c) = e.get_inner_expression() else {
-            return Err(base.fail("expected a list pipeline"));
+            return Err(self.plan_error(&file, site, "expected a list pipeline"));
         };
         let args = c
             .arguments
             .iter()
             .map(|a| {
                 a.as_expression()
-                    .ok_or_else(|| base.fail("expected arguments"))
+                    .ok_or_else(|| self.plan_error(&file, site, "expected arguments"))
             })
             .collect::<Result<Vec<_>>>()?;
         match self.graph.operation(&file, c)?.clone() {
             Ty::Method(_, name) => {
                 if name == "from" {
-                    let from = self.list_source(pipe, args[0], depth + 1)?;
+                    let from = self.list_source(pipe, args[0], site, depth + 1)?;
                     return if args.len() == 1 {
                         Ok(from)
                     } else {
@@ -1790,21 +1797,21 @@ impl<'a> Lower<'a, '_> {
                 let source = c
                     .callee
                     .as_member_expression()
-                    .ok_or_else(|| base.fail("expected array method"))?
+                    .ok_or_else(|| self.plan_error(&file, site, "expected array method"))?
                     .object();
-                let from = self.list_source(pipe, source, depth + 1)?;
+                let from = self.list_source(pipe, source, site, depth + 1)?;
                 match name.as_str() {
                     "concat" => {
                         let mut sources = vec![from];
                         for arg in args {
-                            sources.push(self.list_source(pipe, arg, depth + 1)?);
+                            sources.push(self.list_source(pipe, arg, site, depth + 1)?);
                         }
                         self.union(pipe, &file, sources, e.span())
                     }
                     "values" => Ok(from),
-                    "entries" => Err(Error::error(
+                    "entries" => Err(self.plan_error(
                         &file,
-                        "PLAN-61",
+                        site,
                         "a keyed list has no index; use entries on an array snapshot outside JSX",
                     )),
                     "flat"
@@ -1815,9 +1822,9 @@ impl<'a> Lower<'a, '_> {
                     {
                         Ok(from)
                     }
-                    "flatMap" | "flat" => Err(Error::error(
+                    "flatMap" | "flat" => Err(self.plan_error(
                         &file,
-                        "PLAN-61",
+                        site,
                         "use a one-to-one map for a keyed list; flatten values outside JSX",
                     )),
                     "filter" | "map" => self.project(pipe, from, c, None),
@@ -1836,9 +1843,9 @@ impl<'a> Lower<'a, '_> {
                     }
                     "toSorted" => {
                         let [comparator] = args.as_slice() else {
-                            return Err(Error::error(
+                            return Err(self.plan_error(
                                 &file,
-                                "PLAN-61",
+                                site,
                                 "provide a sorting comparator",
                             ));
                         };
@@ -1847,7 +1854,7 @@ impl<'a> Lower<'a, '_> {
                         pipe.trace.extend(trace);
                         Ok(pipe.add(from.row_type, Operator::Sort { from, compare }))
                     }
-                    _ => Err(Error::error(&file, "PLAN-61", "unsupported list stage")),
+                    _ => Err(self.plan_error(&file, site, "unsupported list stage")),
                 }
             }
             Ty::Author(name) if name == "present" => {
@@ -1866,7 +1873,12 @@ impl<'a> Lower<'a, '_> {
                 let reference = if let Some(e) = args.first() {
                     let arg = self.list_argument(pipe, e)?;
                     let QueryArgument::Parameter { id } = arg else {
-                        return Err(Error::error(&file, "LANG-129", "expected a reference"));
+                        return Err(self.graph.error(
+                            &file,
+                            site,
+                            "LANG-129",
+                            "expected a reference",
+                        ));
                     };
                     let ty = pipe.parameters.iter().find(|p| p.id == id).unwrap().ty;
                     Some((arg, ty))
@@ -1878,18 +1890,14 @@ impl<'a> Lower<'a, '_> {
                 Ok(pipe.add(element, operator))
             }
             Ty::Author(name) if name == "listWithSkip" => {
-                let edge = self.list_source(pipe, args[0], depth + 1)?;
+                let edge = self.list_source(pipe, args[0], site, depth + 1)?;
                 if pipe.skip.replace(edge.node).is_some() {
-                    return Err(Error::error(
-                        &file,
-                        "PLAN-61",
-                        "request skip once per listing",
-                    ));
+                    return Err(self.plan_error(&file, site, "request skip once per listing"));
                 }
                 Ok(edge)
             }
             Ty::Author(name) if name == "searchText" => {
-                let from = self.list_source(pipe, args[0], depth + 1)?;
+                let from = self.list_source(pipe, args[0], site, depth + 1)?;
                 let target = self.list_argument(pipe, args[1])?;
                 let mut f = self.frame(&file, true);
                 let rows = f.param(self.ty(TypeDef::Array {
@@ -1903,10 +1911,10 @@ impl<'a> Lower<'a, '_> {
                 };
                 let function = self.finish(f, ranks.ty, false)?;
                 if let Some(path) = self.sites.get(&(file.clone(), c.span.start)) {
-                    let site = self
-                        .lock
-                        .site_id(path)
-                        .map_err(|_| Error::error(&file, "PLAN-12", "missing text search site"))?;
+                    let site = self.lock.site_id(path).map_err(|_| {
+                        self.graph
+                            .error(&file, site, "PLAN-12", "missing text search site")
+                    })?;
                     let relations = match pipe.nodes[from.node.0 as usize].operator {
                         Operator::Scan { relation } => [relation].into(),
                         _ => pipe.scans.keys().map(|(r, _)| *r).collect::<PlanKeys<_>>(),
@@ -1980,7 +1988,7 @@ impl<'a> Lower<'a, '_> {
                     },
                 ))
             }
-            _ => Err(base.fail("unsupported list source")),
+            _ => Err(self.plan_error(&file, site, "unsupported list source")),
         }
     }
 
@@ -2211,7 +2219,7 @@ impl<'a> Lower<'a, '_> {
             ready: f.ready.clone(),
             ..Default::default()
         };
-        let from = self.list_source(&mut pipe, source, 0)?;
+        let from = self.list_source(&mut pipe, source, c.span, 0)?;
         let output = self.project(&mut pipe, from, c, Some((view, template)))?;
         let query = QueryId(view.0);
         if let Some(source) = pipe.skip {

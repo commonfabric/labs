@@ -381,7 +381,7 @@ impl<'a> Lower<'a, '_> {
             let mut active = f.clone();
             let mut inactive = self.branch_frame(parent, 1 - index)?;
             let ty = self.optional(payload.ty);
-            let some = self.cast_value(&mut active, payload, ty)?;
+            let some = self.cast_value(&mut active, payload, ty, c.span)?;
             let none = inactive.push(ty, Operation::OptionalNone, Trace::new());
             let mut yes = Box::new(active.arm(ty, Some(some.id)));
             let mut no = Box::new(inactive.arm(ty, Some(none.id)));

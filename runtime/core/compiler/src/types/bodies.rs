@@ -238,7 +238,7 @@ impl<'a> Checker<'a, '_> {
         if let Some(k) = &key {
             self.functions.push((k.clone(), result.is_some()));
         }
-        let ty = self.body(body, args, result, false)?;
+        let (ty, _) = self.body(body, args, result, false)?;
         if key.is_some() {
             self.functions.pop();
         }
@@ -254,7 +254,7 @@ impl<'a> Checker<'a, '_> {
         f: &'a ArrowFunctionExpression<'a>,
         ctx: &[Ty],
         result: Option<Ty>,
-    ) -> Result<Ty> {
+    ) -> Result<(Ty, Option<Span>)> {
         if f.r#async || f.type_parameters.is_some() {
             return Err(self.bad(f.span, "write a synchronous arrow with concrete parameters"));
         }
@@ -267,11 +267,11 @@ impl<'a> Checker<'a, '_> {
         } else {
             result.clone()
         };
-        let t = self.body(&f.body, args, expected, f.expression)?;
+        let (t, write) = self.body(&f.body, args, expected, f.expression)?;
         if let (Some(want), T::Function(_, actual, _)) = (result, &t) {
             self.require(actual, &want, f.span)?
         }
-        Ok(t)
+        Ok((t, write))
     }
     fn body(
         &mut self,
@@ -279,7 +279,7 @@ impl<'a> Checker<'a, '_> {
         args: Vec<Ty>,
         expected: Option<Ty>,
         expression: bool,
-    ) -> Result<Ty> {
+    ) -> Result<(Ty, Option<Span>)> {
         self.bodies.push(body.span);
         let prior = std::mem::take(&mut self.flow);
         for ((key, path), ty) in &prior.facts {
@@ -297,7 +297,7 @@ impl<'a> Checker<'a, '_> {
             self.block(&body.statements, expected.as_ref(), &mut results)?
         };
         self.bodies.pop();
-        let writes = std::mem::replace(&mut self.flow, prior).writes;
+        let write = std::mem::replace(&mut self.flow, prior).first_write;
         if !ends {
             results.push(T::Undefined)
         }
@@ -317,7 +317,10 @@ impl<'a> Checker<'a, '_> {
         if matches!(result, T::Set(_) | T::Map(..)) {
             return Err(self.error(body.span, "Map and Set must stay in the function"));
         }
-        Ok(T::Function(args.into(), result.into(), writes))
+        Ok((
+            T::Function(args.into(), result.into(), write.is_some()),
+            write,
+        ))
     }
     fn block(
         &mut self,
