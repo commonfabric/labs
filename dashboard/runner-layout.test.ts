@@ -50,7 +50,7 @@ const box = (fields: Partial<Box> & { id: string }): Box => ({
   jobs: [],
   idle: [],
   booting: [],
-  held: [],
+  other: [],
   requested: 0,
   ...fields,
 });
@@ -163,8 +163,9 @@ describe("runner-layout", () => {
       expect(summary({}, [], [], 0, [])).toBe(" · 0 idle · 0 booting · 0 finishing · 0 requested");
     });
 
-    it("returns how many VMs are held, after those finishing, only while any are", () => {
-      expect(summary({}, [], [], 0, ["finishing", "held", "held"])).toBe(" · 0 idle · 0 booting · 1 finishing · 2 held · 0 requested");
+    it("returns how many VMs are unknown, after those finishing, only while any are", () => {
+      expect(summary({}, [], [], 0, ["finishing", "unknown", "unknown"]))
+        .toBe(" · 0 idle · 0 booting · 1 finishing · 2 unknown · 0 requested");
     });
 
     it("leaves out the VMs requested when the controller does not say how many", () => {
@@ -465,7 +466,6 @@ describe("runner-layout", () => {
             id: "cf-spot",
             idle: ["a", "b"],
             booting: ["c"],
-            held: ["d"],
             requested: 4,
             slots: [slot("d", null, { place: true, occupant: "finishing" })],
           })],

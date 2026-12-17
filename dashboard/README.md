@@ -1006,30 +1006,33 @@ report for the dashboard to count as connected, so for up to five minutes of
 failed passes, or eleven for a controller that only observes, and holds a place
 for each VM it had asked for that the cloud provider had not yet made. A machine
 running a job is busy, whatever the pass said of it. A VM the pass named as
-neither idle nor booting that runs no job the page knows of, less one for each
-job running on a machine the page cannot name, still counts against the fleet's
-ceiling, and its place is not free, until a later pass deletes it, which frees
-the place for another VM. Such a VM is finishing if the page showed it running a
-job: its job has ended, and the controller has yet to delete it. Otherwise it is
-held: the page does not know what it is doing, as for a VM whose job the page
-has not yet heard of, or one whose job ended before the page opened. A VM
-booting is outlined in dashes around a dot, less strongly than an idle runner; a
-VM finishing or held is outlined as strongly as one booting, but solid, the
-first around a cross; and a place held for a VM requested is outlined in dashes
-as faintly as an empty place. A machine missing from the controller's latest
-report is gone, and leaves its place empty, when the controller names all its
-VMs. With a controller that names only those idle and booting, a machine missing
-from its latest report, as one it counts busy before the page learns of its job
-is, keeps its place while the place stays empty, for a minute of the
-controller's passes. The places of VMs requested never move: there are more of
-them only in empty places, and otherwise fewer only by the last of them
-emptying; while the dashboard is not connected to the controller, they are kept,
-empty. The pool's heading ends with how many of its runners are idle, and how
-many of its VMs are booting, finishing, and requested, as `· 2 idle · 6 booting
-· 3 finishing · 4 requested`, with how many are held after those finishing while
-any are. For a controller that does not name its VMs, the box shows the idle
-runners GitHub lists, and no VMs booting, finishing, held, or requested; for one
-that names only those idle and booting, it shows no VMs finishing or held.
+neither idle nor booting that runs no job the page knows of still counts against
+the fleet's ceiling, and its place is not free, until a later pass deletes it,
+which frees the place for another VM. Such a VM is finishing if the page showed
+it running a job: its job has ended, and the controller has yet to delete it.
+The page remembers that while the controller names the VM, and while it shows
+the box without a report. Otherwise the VM is unknown: the page does not know
+what it is doing, as for a VM whose job the page has not yet heard of, or one
+whose job ended before the page opened. A job running on a machine the page
+cannot name runs on one of these VMs, unknown ones first, and stands for it: the
+job has a place of its own, and that VM has none. A VM booting is outlined in
+dashes around a dot, less strongly than an idle runner; a VM finishing or
+unknown is outlined as strongly as one booting, but solid, around a cross or a
+level dash; and a place held for a VM requested is outlined in dashes as faintly
+as an empty place. A machine missing from the controller's latest report is
+gone, and leaves its place empty, when the controller names all its VMs. With a
+controller that names only those idle and booting, a machine missing from its
+latest report, as one it counts busy before the page learns of its job is, keeps
+its place while the place stays empty, for a minute of the controller's passes.
+The places of VMs requested never move: there are more of them only in empty
+places, and otherwise fewer only by the last of them emptying; while the
+dashboard is not connected to the controller, they are kept, empty. The pool's
+heading ends with how many of its runners are idle, and how many of its VMs are
+booting, finishing, and requested, as `· 2 idle · 6 booting · 3 finishing · 4
+requested`, with how many are unknown after those finishing while any are. For a
+controller that does not name its VMs, the box shows the idle runners GitHub
+lists, and no VMs booting, finishing, unknown, or requested; for one that names
+only those idle and booting, it shows no VMs finishing or unknown.
 
 Every configured runner is on the board, whether it runs a job or not: each
 machine's box while GitHub lists the machine's runners, each larger runner

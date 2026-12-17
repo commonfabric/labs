@@ -101,7 +101,7 @@ export function boxCount(box: Box): string {
  * finishing, and how many VMs the controller has asked for that the cloud
  * provider has not yet made, as `· 2 idle · 6 booting · 3 finishing · 4
  * requested`, the finishing and the requested each left out when the
- * controller does not say, and with how many VMs are held after those
+ * controller does not say, and with how many VMs are unknown after those
  * finishing, while any are. Returns nothing for a pool with no controller the
  * dashboard is connected to, or whose controller does not name its VMs.
  */
@@ -110,10 +110,10 @@ export function fleetSummary({ fleet, boxes }: Pool): string {
   const sum = (count: (box: Box) => number) => boxes.reduce((total, box) => total + count(box), 0);
   const occupied = (occupant: Slot["occupant"]) =>
     sum((box) => (box.slots ?? []).filter((slot) => slot.occupant === occupant).length);
-  const held = occupied("held");
+  const unknown = occupied("unknown");
   return ` · ${sum((box) => box.idle.length)} idle · ${sum((box) => box.booting.length)} booting` +
     (fleet.otherVms === null ? "" : ` · ${occupied("finishing")} finishing`) +
-    (held === 0 ? "" : ` · ${held} held`) +
+    (unknown === 0 ? "" : ` · ${unknown} unknown`) +
     (fleet.requested === null ? "" : ` · ${sum((box) => box.requested ?? 0)} requested`);
 }
 
