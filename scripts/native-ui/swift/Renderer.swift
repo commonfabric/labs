@@ -134,6 +134,17 @@ struct Render: View {
         case "swift-text": label
         case "swift-divider": Divider()
         case "swift-spacer": Spacer()
+        case "trusted-swift-button":
+            VStack(alignment: .leading, spacing: 9) {
+                Label("Fabric · verified", systemImage: "checkmark.shield.fill").font(.caption.bold())
+                Text(node.style).fixedSize(horizontal: false, vertical: true)
+                if !node.action.isEmpty {
+                    Button(node.text) { send(Event(node)) }.buttonStyle(.borderedProminent)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
+            .background(Color.teal.opacity(0.11), in: RoundedRectangle(cornerRadius: 14))
+            .fixedSize(horizontal: false, vertical: true)
         case "swift-button":
             Button(node.text) { send(Event(node)) }.foregroundStyle(accent).disabled(node.action.isEmpty)
         case "swift-field": Input(node: node, snapshot: snapshot, send: send).id(node.action).disabled(node.action.isEmpty)
@@ -229,7 +240,7 @@ struct Desktop: App {
               let png = NSBitmapImageRep(cgImage: cg).representation(using: .png, properties: [:])
         else { throw CocoaError(.fileWriteUnknown) }
         try png.write(to: URL(fileURLWithPath: path))
-        func text(_ node: Node) -> [String] { [node.text] + node.children.flatMap(text) }
+        func text(_ node: Node) -> [String] { (node.kind == "trusted-swift-button" ? [node.style, node.text] : [node.text]) + node.children.flatMap(text) }
         try FileHandle.standardOutput.write(contentsOf: JSONEncoder().encode(text(screen.root)) + Data([10]))
     }
 }

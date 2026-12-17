@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "slot": "webPanel",
+  "kind": "web-button",
+  "verb": "lock",
+  "action": "Lock",
+  "field": "level",
+  "title": "Studio light",
+  "text": "Keep {level}% until restart",
+  "label": "Lock this light",
+  "key": "",
+  "disabledBy": "locked",
+  "completed": "Locked at {level}%",
+  "minimum": 0,
+  "maximum": 100
+}

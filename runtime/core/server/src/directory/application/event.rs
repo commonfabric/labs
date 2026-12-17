@@ -2097,7 +2097,16 @@ impl Execution<'_> {
                 )
             });
             if surface.is_some() || target.is_some() || message.evidence.is_some() {
-                let approval = crate::directory::gesture::verify_gesture(
+                let mounted =
+                    if template.is_none() && target.is_some() && message.evidence.is_some() {
+                        crate::directory::gesture::mounted(peer, message, |review| {
+                            super::native::disclosure(self.live?, peer, review)
+                        })
+                    } else {
+                        None
+                    };
+                let id = crate::directory::gesture::verify_gesture(
+                    mounted,
                     &mut self.reader.borrow_mut(),
                     peer,
                     message,

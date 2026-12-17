@@ -25,6 +25,18 @@ async fn request(mut client: Client, id: u64, message: Value) -> Result<()> {
     };
     let reply = match field("op")? {
         "outcome" => client.outcome(fixed(field("event")?)?).await?,
+        "gesture" if std::env::var_os("CF_NATIVE_SHELL").is_some() => {
+            let file = std::env::var_os("CF_NATIVE_SHELL").ok_or("Missing host pins")?;
+            let pin: Value = serde_json::from_slice(&std::fs::read(file)?)?;
+            client
+                .mounted_gesture(
+                    &address(field("address")?)?,
+                    fixed(field("event")?)?,
+                    &message["review"],
+                    &pin,
+                )
+                .await?
+        }
         "call" => {
             let target = address(field("address")?)?;
             let event = fixed(field("event")?)?;

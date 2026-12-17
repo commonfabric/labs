@@ -17,33 +17,40 @@ def create(lineage, bindings):
 
 
 adapters = {app: save(app) for app in ["presentation", "control"]}
+lamp = save("lamp")
 providers = {
     "topics": target["board"],
-    "studio": create(save("lamp"), {"level": 20, "presenter": adapters["control"]}),
+    "studio": create(lamp, {"level": 20, "presenter": adapters["control"]}),
 }
 catalog = {
     "sources": providers,
     "trusted": {},
     "external": {},
-    "names": {"terminal": "Noor", "swiftUI": "Eli"},
+    "names": {"terminal": "Noor", "swiftUI": "Eli", "web": "Ada"},
 }
-for alias, app in [("topics", "presentation"), ("studio", "control")]:
+apps = [("topics", "presentation"), ("studio", "control")]
+if "--verify" in sys.argv:
+    for alias in ("desk", "office"):
+        providers[alias] = create(lamp, {"level": 20, "presenter": adapters["control"]})
+        apps.append((alias, "control"))
+for alias, app in apps:
     source = providers[alias]
     lineage = adapters[app]
     address = create(lineage, {"page": {"instance": source}})
     desc = call("describe", address)
     print(alias, [x["name"] for x in desc["exports"]], flush=True)
     assert desc["lineage"] == lineage, (desc["lineage"], lineage)
-    catalog["trusted"][lineage] = {
+    grant = {
         "address": address,
         "source": source,
         "plan": desc["plan_hash"],
         "providerPlan": call("describe", source)["plan_hash"],
-        "verbs": ["comment"] if alias == "topics" else ["setLevel"],
+        "verbs": ["comment"] if alias == "topics" else ["setLevel", "lock"],
     }
+    catalog["trusted"].setdefault(lineage, grant)
     if alias == "topics":
         catalog["external"][source] = {key: lineage for key in ["terminal", "swiftUI"]}
     (D / "catalog.json").write_text(json.dumps(catalog))
     from link import register
 
-    register(catalog["trusted"][lineage], alias, catalog)
+    register(grant, alias, catalog)

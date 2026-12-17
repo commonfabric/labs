@@ -1,8 +1,9 @@
-// Syntax experiment. Only transform the two named target properties.
+// Syntax experiment. Only transform the named target properties.
 // The row compiler retains the target keys and the mounted provider reference.
 import ts from "typescript";
 
 const targets: Record<string, [string, string[]]> = {
+  webPanel: ["webPanel", ["web-stack", "web-text", "web-button"]],
   "[UIterminal]": ["[UIterminal]", [
     "tui-stack",
     "tui-split",
@@ -31,10 +32,34 @@ const file = ts.createSourceFile(
   true,
   ts.ScriptKind.TSX,
 );
+const mounts: Record<string, string> = {};
+let active = "";
+let root: ts.Node;
 function emit(n: ts.Node, tags?: string[]): string {
   if (tags && (ts.isJsxElement(n) || ts.isJsxSelfClosingElement(n))) {
     const tag = ts.isJsxElement(n) ? n.openingElement : n;
     const kind = tag.tagName.getText(file);
+    if (kind === "TrustedLock") {
+      if (
+        !ts.isJsxSelfClosingElement(n) || tag.attributes.properties.length ||
+        n.parent !== root || mounts[active] || actions.review
+      ) throw Error("Expected one direct, unmodified trusted mount");
+      const platform = active === "[UIterminal]"
+        ? "terminal"
+        : active === "[UIswift]"
+        ? "swiftUI"
+        : "web";
+      const raw = Deno.readTextFileSync("trusted/" + platform + ".json");
+      const spec = JSON.parse(raw);
+      if (
+        spec.slot !== active ||
+        methods.get(spec.verb)?.getText() !== "Verb<void>" ||
+        methods.get(spec.field)?.getText() !== "number" ||
+        methods.get(spec.disabledBy)?.getText() !== "boolean"
+      ) throw Error("Incompatible trusted action");
+      mounts[active] = raw;
+      return '({kind:"trusted-slot",action:view.bind_review,key:"",children:false,size:3,style:"",text:"",value:0})';
+    }
     if (!tags.includes(kind)) throw Error("Unsupported tag " + kind);
     const attrs: Record<string, string> = {
       action: '""',
@@ -264,6 +289,10 @@ for (const stmt of main.body.statements) {
       if (!Object.hasOwn(targets, key)) {
         throw Error("Only target overrides are supported");
       }
+      active = key;
+      root = ts.isParenthesizedExpression(p.initializer)
+        ? p.initializer.expression
+        : p.initializer;
       outputs.push(
         key + ": (view: View) => " +
           emit(p.initializer, targets[key][1]),
@@ -272,7 +301,12 @@ for (const stmt of main.body.statements) {
   } else throw Error("Unsupported statement");
 }
 const view = declarations.get("View");
+const mounted = Object.keys(mounts).length > 0;
+if (mounted && Object.keys(mounts).length !== outputs.length) {
+  throw Error("Missing trusted template");
+}
 const plan = {
+  ...(mounted ? { mounts } : {}),
   version: 1,
   forward: true,
   lets,
@@ -282,7 +316,11 @@ const plan = {
 const rawTypes = [...declarations.values()].filter((d) =>
   d.name.text !== "Provider" && !d.getText().includes("RowRef")
 ).map((d) => d.getText()).join("\n");
-const bindings = [...Object.keys(actions), ...(view ? ["select"] : [])].map((
+const bindings = [
+  ...Object.keys(actions),
+  ...(mounted ? ["review"] : []),
+  ...(view ? ["select"] : []),
+].map((
   name,
 ) => "bind_" + name + ":string;")
   .join(" ");

@@ -129,9 +129,25 @@ fn draw(f: &mut Frame, area: Rect, n: &Value, draft: &Draft, scroll: u16) {
                 draw(f, *r, child, draft, scroll)
             }
         }
+        "trusted-tui-button" => {
+            let body = format!("{}     {}", string(n, "style"), string(n, "text"));
+            let panel = Block::bordered().title(" Fabric · verified ").cyan();
+            f.render_widget(
+                Paragraph::new(if area.width >= 78 && area.height >= 3 {
+                    body
+                } else {
+                    "Enlarge to review".into()
+                })
+                .block(panel),
+                area,
+            );
+        }
         "tui-pane" => {
             let mut rows = vec![];
             for c in items {
+                if c["kind"] == "tui-button" && string(c, "action").is_empty() {
+                    continue;
+                }
                 rows.extend(line(c));
                 rows.push(Line::default());
             }
@@ -285,6 +301,13 @@ fn main() -> io::Result<()> {
                 K::PageUp => scroll = scroll.saturating_sub(5),
                 K::Char(ch) => {
                     if let Some(n) = binding(root, &ch.to_string()) {
+                        if n["kind"] == "trusted-tui-button"
+                            && (t.size()?.width < 78
+                                || t.size()?.height < 12
+                                || k.kind != KeyEventKind::Press)
+                        {
+                            continue;
+                        }
                         if n["kind"] == "tui-input" {
                             draft = Some((ch.to_string(), String::new()));
                         } else {

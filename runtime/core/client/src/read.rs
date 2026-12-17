@@ -559,7 +559,7 @@ impl FollowHandle {
 
     async fn labeled(&mut self) -> Result<Delivery> {
         let packet = self.packet().await?;
-        delivery(
+        let mut result = delivery(
             &self.address,
             self.id,
             &packet.rows,
@@ -567,7 +567,9 @@ impl FollowHandle {
             packet.positions,
             packet.generation,
             &packet.dictionaries,
-        )
+        )?;
+        result.json["render_seq"] = json!(packet.seq);
+        Ok(result)
     }
 
     async fn packet(&mut self) -> Result<Packet> {
@@ -586,6 +588,7 @@ impl FollowHandle {
                         self.id,
                     )
                     .map_err(|_| "Invalid row binding")?,
+                    seq: m.seq,
                     rows: m.rows,
                     delta: false,
                     positions: m.positions,
@@ -607,6 +610,7 @@ impl FollowHandle {
                     .ok_or("Missing subscription delta")?;
                 Ok(Packet {
                     binding,
+                    seq: m.seq,
                     rows: d.delta,
                     delta: true,
                     positions: d.positions,
@@ -621,6 +625,7 @@ impl FollowHandle {
 
 pub(crate) struct Packet {
     binding: Option<RowBinding>,
+    seq: u64,
     pub rows: Vec<u8>,
     pub delta: bool,
     pub positions: commonfabric_core_protocol::protocol::Positions,

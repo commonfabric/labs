@@ -11,6 +11,8 @@ import {
 
 interface Provider {
   level: number;
+  locked: boolean;
+  lock: Verb<void>;
   setLevel: Verb<{ level: number }>;
 }
 
@@ -31,6 +33,7 @@ export default pattern(
             <tui-button action={set} key="l" value={20} text="[l] Low" />
             <tui-button action={set} key="h" value={90} text="[h] High" />
           </tui-pane>
+          <TrustedLock />
         </tui-stack>
       ),
       [UIswift]: (
@@ -45,7 +48,16 @@ export default pattern(
             <swift-spacer />
             <swift-button action={set} value={90} text="High" />
           </swift-hstack>
+          <TrustedLock />
         </swift-vstack>
+      ),
+      webPanel: (
+        <web-stack>
+          <web-text text={"Studio light · " + String(page.level) + "%"} />
+          <web-button action={set} value={20} text="Low" />
+          <web-button action={set} value={90} text="High" />
+          <TrustedLock />
+        </web-stack>
       ),
     };
   },

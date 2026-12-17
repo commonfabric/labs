@@ -16,10 +16,19 @@ if not all(
 
 def launch(name):
     print("Opening both clients. Press q in Ratatui to close this pair.", flush=True)
+    browser = None
+    if name == "studio":
+        browser = sp.Popen([sys.executable, "web.py", name], stdout=sp.PIPE, text=True)
+        url = browser.stdout.readline().strip()
+        if url.startswith("http://127.0.0.1:"):
+            sp.run(["open", url], check=True)
     ui = sp.Popen([swift, name], start_new_session=True)
     try:
         sp.run([term, name], check=True)
     finally:
+        if browser:
+            browser.terminate()
+            browser.wait(timeout=10)
         if ui.poll() is None:
             ui.terminate()
             ui.wait(timeout=10)
@@ -40,9 +49,10 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
     (fresh / "snapshot").symlink_to(root)
     work = fresh / "experiment"
     work.mkdir()
+    shutil.copy(base / "web.html", work)
     for script in base.glob("*.py"):
         shutil.copy(script, work / script.name)
-    for folder in ["lamp", "presentation", "control"]:
+    for folder in ["lamp", "presentation", "control", "trusted"]:
         shutil.copytree(base / folder, work / folder)
     os.chdir(work)
     print("Installing a disposable board and light on loopback…", flush=True)
@@ -56,7 +66,11 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
                     raise RuntimeError("Server did not start")
                 time.sleep(0.1)
             for script in ["lab.py", "install.py"]:
-                sp.run([sys.executable, script], check=True, stdout=sp.DEVNULL)
+                sp.run(
+                    [sys.executable, script, *sys.argv[1:]],
+                    check=True,
+                    stdout=sp.DEVNULL,
+                )
             if "--verify" in sys.argv:
                 sp.run([sys.executable, "exercise.py"], check=True)
             elif "--test" in sys.argv:
@@ -70,7 +84,7 @@ with tempfile.TemporaryDirectory(prefix="fabric-native-") as tmp:
                 print("Captured both providers in both clients")
             else:
                 print(
-                    "Fictional data only. Use an 86 × 22 or larger terminal.\nSelect 1–3, c to reply. For the light use h or l."
+                    "Fictional data only. Use an 86 × 22 or larger terminal.\nSelect 1–3, c to reply. For the light use h or l. Press k to lock the displayed level."
                 )
                 choose()
         finally:

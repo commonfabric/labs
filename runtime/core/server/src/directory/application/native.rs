@@ -197,6 +197,51 @@ pub(super) fn arguments(
     p: &mut Projection,
     deps: &mut BTreeSet<[u8; 32]>,
 ) -> Option<Option<Vec<Datum>>> {
+    compose(live, peer, req, installed, p, deps, &mut None)
+}
+
+pub(super) fn disclosure(
+    live: &Live,
+    peer: &Peer,
+    review: &commonfabric_core_kernel::trusted::interaction::Review,
+) -> Option<J> {
+    let instance = review.instance_handle.as_slice().try_into().ok()?;
+    let installed = live.instance_plan(peer, instance, None)?;
+    let mut p = live.projection(peer, instance, &installed, true)?;
+    let req = client::BrowserSubscription {
+        id: u32::from_le_bytes(review.path.get(..4)?.try_into().ok()?),
+        space: live.core.space_id().to_vec(),
+        instance: review.instance_handle.clone(),
+        plan: installed.hash,
+        view: ViewId(u32::from_le_bytes(review.path.get(4..8)?.try_into().ok()?)),
+        params: vec![],
+        window: commonfabric_core_exec::subs::ViewWindow {
+            after: None,
+            count: Some(1),
+        },
+    };
+    let mut shown = None;
+    compose(
+        live,
+        peer,
+        &req,
+        &installed,
+        &mut p,
+        &mut Default::default(),
+        &mut shown,
+    )??;
+    shown
+}
+
+fn compose(
+    live: &Live,
+    peer: &Peer,
+    req: &client::BrowserSubscription,
+    installed: &InstancePlan,
+    p: &mut Projection,
+    deps: &mut BTreeSet<[u8; 32]>,
+    capture: &mut Option<J>,
+) -> Option<Option<Vec<Datum>>> {
     let Some(dir) = std::env::var_os("CF_NATIVE") else {
         return Some(None);
     };
@@ -204,10 +249,10 @@ pub(super) fn arguments(
         return Some(None);
     };
     let name = String::from_utf16(&output.name.current.to_utf16()).ok()?;
-    if !matches!(name.as_str(), "[UIterminal]" | "[UIswift]") {
+    if !matches!(name.as_str(), "[UIterminal]" | "[UIswift]" | "webPanel") {
         return Some(None);
     }
-    let file = std::path::PathBuf::from(dir).join(hex(&p.policy.instance));
+    let file = std::path::PathBuf::from(&dir).join(hex(&p.policy.instance));
     let cfg: J = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
     let g = &cfg["graph"];
     let source = cfg["source"].as_str()?;
@@ -375,6 +420,96 @@ pub(super) fn arguments(
         .confidentiality()
         .is_empty()
         && p.labels.resolve(&edge).ok()?.confidentiality().is_empty();
+    let mut adjustable = true;
+    if let Some(raw) = g["mounts"][&name].as_str() {
+        use commonfabric_core_exec::cfc::ReviewTarget;
+        use commonfabric_core_identity::sha256;
+        // Both reads belong to the provider. Never take the displayed level or
+        // the identity of the write from presenter text or event arguments.
+        let file = std::path::PathBuf::from(dir).join(format!("approved-{}", hex(&addr)));
+        let approval: J = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+        let digest = hex(&sha256(raw.as_bytes()));
+        if approval["templates"][&name] != digest
+            || approval["source"] != source
+            || approval["providerPlan"] != cfg["providerPlan"]
+            || cursor.is_some()
+            || !g["lets"].as_array()?.is_empty()
+        {
+            return None;
+        }
+        let spec: J = serde_json::from_str(raw).ok()?;
+        let verb_name = Text::from(spec["verb"].as_str()?);
+        let (verb, export) = pd
+            .plan
+            .interface
+            .verbs
+            .iter()
+            .find(|(_, v)| v.name.current == verb_name)?;
+        let (relation, contract) = ReviewTarget::resolve(&pd.plan, export.handler, |id| {
+            nested.policy.inputs.get(&id).cloned()
+        })
+        .ok()??;
+        if pd.plan.relations[&relation].scope != commonfabric_core_ir::plan::Scope::PerSpace
+            || spec["action"] != contract.action
+            || spec["slot"] != name
+        {
+            return None;
+        }
+        let mut scalar = |key: &str| -> Option<Datum> {
+            let v = pd.output(key).ok()?;
+            let result = eval
+                .read_display(v, &display, &[], scope.labels, 16_777_216, &mut counts)
+                .ok()?;
+            let [row] = result.rows.as_slice() else {
+                return None;
+            };
+            scope.see(&result.existence)?;
+            scope.see(&row.record.label)?;
+            if pd.plan.interface.outputs[&v].fields.len() != 1 {
+                return None;
+            }
+            let d = row
+                .field(pd.plan.interface.outputs[&v].fields.values().next()?.field)
+                .ok()?;
+            scope.see(&d.label)?;
+            Some(d.clone())
+        };
+        let Value::Number(level) = *scalar(spec["field"].as_str()?)?.value else {
+            return None;
+        };
+        let Value::Bool(locked) = *scalar(spec["disabledBy"].as_str()?)?.value else {
+            return None;
+        };
+        let level = f64::from_bits(level.bits());
+        if !public
+            || !scope
+                .labels
+                .resolve(&scope.mark)
+                .ok()?
+                .confidentiality()
+                .is_empty()
+            || !(spec["minimum"].as_f64()?..=spec["maximum"].as_f64()?).contains(&level)
+        {
+            return None;
+        }
+        adjustable = !locked;
+        let shown = json!({"template":digest,"slot":name,"level":level.to_string(),
+          "presenter":hex(&p.policy.instance),"wrapper":cfg["plan"],"view":req.view.0.to_string(),
+          "provider":hex(&addr),"plan":cfg["providerPlan"],"verb":verb.0.to_string(),
+          "owner":hex(client::session_key(addr,relation,0).id.as_bytes()),
+          "contract":ReviewTarget::template_hash(export.handler,&contract),"action":contract.action});
+        if adjustable {
+            *capture = Some(shown.clone());
+        }
+        let descriptor = json!({"manifest":raw,"shown":shown,"locked":locked}).to_string();
+        view.insert(
+            "bind_review".into(),
+            Datum::new(
+                Value::Text(Text::from(descriptor.as_str())),
+                scope.mark.clone(),
+            ),
+        );
+    }
     if !g["view"].is_null() {
         view.insert(
             "bind_select".into(),
@@ -385,7 +520,7 @@ pub(super) fn arguments(
         );
     }
     for (key, b) in g["actions"].as_object()? {
-        let descriptor = if public {
+        let descriptor = if public && adjustable {
             json!({"action":key,"verb":b["verb"],"args":event(&vars,&b["payload"],b,base)?})
                 .to_string()
         } else {

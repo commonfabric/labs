@@ -1,6 +1,7 @@
 """Check the compiler graph against installed exports once, at install time."""
 
 from wire import *
+import hashlib
 
 
 def require(condition, reason):
@@ -42,7 +43,10 @@ def register(grant, alias, catalog):
     require(one(read(local["owner"]["address"])) == grant["source"], "Invalid owner")
     require(one(read(local["[UI]"]["address"])) == grant["source"], "Changed web mount")
     composed = {name: item["address"] for name, item in original.items()}
-    for key in ("[UIterminal]", "[UIswift]"):
+    routes = [("terminal", "[UIterminal]"), ("swiftUI", "[UIswift]")]
+    if "webPanel" in local:
+        routes.append(("web", "webPanel"))
+    for _, key in routes:
         require(key not in composed, "Would shadow provider export")
         composed[key] = local[key]["address"]
     (D / f"{alias}-routes.json").write_text(json.dumps(composed))
@@ -70,19 +74,12 @@ def register(grant, alias, catalog):
         name = binding["verb"]
         require(name in grant["verbs"], "Unapproved verb")
         signature(binding["event"], original[name]["event"])
-    folder = D / "native"
-    folder.mkdir(exist_ok=True, mode=0o700)
-    (folder / grant["address"].split("cfrow1:")[-1]).write_text(
-        json.dumps(dict(grant, graph=graph))
-    )
     advertised = (
         one(read(original["presentations"]["address"]))
         if "presentations" in original
         else None
     )
-    for i, (target, slot) in enumerate(
-        [("terminal", "[UIterminal]"), ("swiftUI", "[UIswift]")]
-    ):
+    for i, (target, slot) in enumerate(routes):
         if not advertised:
             require(
                 catalog["external"][grant["source"]][target]
@@ -94,9 +91,43 @@ def register(grant, alias, catalog):
                 advertised[str(i)] == call("describe", grant["address"])["lineage"],
                 "Untrusted announcement",
             )
+    folder = D / "native"
+    folder.mkdir(exist_ok=True, mode=0o700)
+    if "lock" in grant["verbs"]:
+        pins = json.loads((E / "trusted/endorsements.json").read_text())
+        for _, slot in routes:
+            raw = graph["mounts"][slot]
+            require(
+                hashlib.sha256(raw.encode()).hexdigest() == pins[slot],
+                "Template requires endorsement",
+            )
+            spec = json.loads(raw)
+            require(
+                spec["slot"] == slot
+                and spec["verb"] == "lock"
+                and spec["version"] == 1,
+                "Invalid trusted mount",
+            )
+            require(
+                all(b["verb"] != spec["verb"] for b in graph["actions"].values()),
+                "Reviewed verb in ordinary control",
+            )
+        approval = dict(
+            templates=pins, source=grant["source"], providerPlan=grant["providerPlan"]
+        )
+        (folder / ("approved-" + grant["source"].split("cfrow1:")[-1])).write_text(
+            json.dumps(approval)
+        )
+    (folder / grant["address"].split("cfrow1:")[-1]).write_text(
+        json.dumps(dict(grant, graph=graph))
+    )
+    for target, slot in routes:
         (D / f"{alias}-{target}.json").write_text(
             json.dumps(
                 dict(
+                    slot=slot,
+                    grant=grant,
+                    template=pins[slot] if "lock" in grant["verbs"] else None,
                     follow=local[slot]["address"],
                     web=original["[UI]"]["address"],
                     verbs={v: original[v]["address"] for v in grant["verbs"]},

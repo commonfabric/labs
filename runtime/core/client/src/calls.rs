@@ -330,6 +330,156 @@ impl Client {
         .await
     }
 
+    /// Experimental trusted shell entry point. The local host supplies the
+    /// exact reviewed descriptor and receipt after activation in its own UI.
+    pub async fn mounted_gesture(
+        &mut self,
+        address: &Address,
+        id: Id,
+        msg: &Json,
+        pin: &Json,
+    ) -> Result<Json> {
+        use commonfabric_core_identity::sha256;
+        use commonfabric_core_kernel::trusted::{
+            SignedGesture,
+            interaction::{Binding, Review, discloses_digest, snapshot_digest},
+        };
+        use commonfabric_core_protocol::interaction::{
+            Action, Authority, Body, Event, Invocation, Signed, Target,
+        };
+        let t = self.target(address, true).await?;
+        let raw = msg["manifest"].as_str().ok_or("Missing template")?;
+        let spec: Json = serde_json::from_str(raw)?;
+        let hash = sha256(raw.as_bytes());
+        let shown = &msg["shown"];
+        let grant = &pin["grant"];
+        let provider = hex::encode(t.instance);
+        let plan = t.description.plan_hash.0;
+        let presenter = shown["presenter"].as_str().ok_or("Missing presenter")?;
+        if self.branch.is_some()
+            || msg["locked"] != false
+            || pin["template"] != hex::encode(hash)
+            || shown["template"] != pin["template"]
+            || shown["slot"] != pin["slot"]
+            || spec["slot"] != pin["slot"]
+            || spec["action"] != shown["action"]
+            || spec["verb"] != t.export.name
+            || pin["verbs"][&t.export.name] != address.to_string()
+            || shown["verb"] != t.export.id.to_string()
+            || shown["provider"] != provider
+            || shown["plan"] != hex::encode(plan)
+            || grant["providerPlan"] != shown["plan"]
+            || grant["plan"] != shown["wrapper"]
+            || grant["address"]
+                .as_str()
+                .and_then(|s| s.rsplit_once("cfrow1:"))
+                .map(|p| p.1)
+                != Some(presenter)
+            || msg["user_position"] != Json::Null
+        {
+            return Err("Unapproved mounted action".into());
+        }
+        let (mut m, instances) = values::event(
+            self,
+            address,
+            t.instance,
+            t.description.plan_hash,
+            &t.export,
+            id,
+            &json!({}),
+        )
+        .await?;
+        let position = msg["position"].as_u64().ok_or("Missing position")?;
+        let sub: u32 = serde_json::from_value(msg["sub_id"].clone())?;
+        let view: u32 = shown["view"].as_str().ok_or("Missing slot")?.parse()?;
+        let values: std::collections::BTreeMap<String, String> =
+            serde_json::from_value(shown.clone())?;
+        let digest = hex::encode(sha256(&serde_json::to_vec(
+            &values.iter().collect::<Vec<_>>(),
+        )?));
+        let payload=json!({"plan_hash":shown["plan"],"template_hash":shown["contract"],"action_node":shown["action"],
+            "instance":provider,"owning_row":shown["owner"],"positions":{"space":position},"disclosed_digest":digest,
+            "user_inputs":{},"nonce":hex::encode(id),"gesture_time":m.created_at_ms as u64}).to_string();
+        let signature = self
+            .credentials
+            .signer
+            .try_sign(format!("cf-gesture\n{payload}").as_bytes())?
+            .to_vec();
+        let mut path = sub.to_le_bytes().to_vec();
+        path.extend(view.to_le_bytes());
+        path.extend(SignedGesture { payload, signature }.encode_evidence());
+        let instance = hex::decode(presenter)?;
+        let holes = values
+            .iter()
+            .map(|(k, v)| Binding {
+                name: k.as_bytes(),
+                value: v.as_bytes(),
+                label: &[],
+                provenance: &instance,
+                threshold: &plan,
+            })
+            .collect::<Vec<_>>();
+        let review = Review {
+            template_hash: hash,
+            action_node: 0,
+            path,
+            snapshot_digest: snapshot_digest(&holes, sha256).ok_or("Invalid snapshot")?,
+            discloses_digest: discloses_digest(&holes, sha256).ok_or("Invalid disclosure")?,
+            inputs_digest: discloses_digest(&[], sha256).ok_or("Invalid inputs")?,
+            instance_handle: instance,
+            row_handle: t.instance.to_vec(),
+            rendered_positions: position.to_le_bytes().to_vec(),
+            render_seq: msg["render_seq"].as_u64().ok_or("Missing delivery")?,
+        };
+        let binding = self.interaction.as_ref().ok_or("Missing signing session")?;
+        let request_id = self.request_id()?;
+        let mut signed = Signed {
+            request_id,
+            session_slot: binding.session_slot,
+            space: self
+                .space_key(&space(address)?)?
+                .ok_or("Missing space key")?,
+            body: Body::Invoke(Invocation {
+                branch: None,
+                client_event_id: id.to_vec(),
+                created_at_ms: m.created_at_ms as u64,
+                event_seq: request_id.into(),
+                action: Action::Event(Box::new(Event {
+                    target: Target {
+                        instance: t.instance,
+                        handler: t.export.id,
+                        owning_row: None,
+                    },
+                    plan_hash: plan,
+                    arguments: m.arguments.clone(),
+                    authority: Authority::Reviewed(Box::new(review)),
+                    session_scope_values: m.session_values.clone(),
+                    dependencies: vec![],
+                    after_burst_id: None,
+                    sealed_burst: None,
+                })),
+            }),
+            signature: vec![],
+        };
+        let payload = signed
+            .payload(binding.session_anchor, None, sha256)
+            .map_err(|_| "Invalid review")?;
+        signed.signature = self.credentials.signer.try_sign(&payload)?[1952..].to_vec();
+        m.evidence = Some(signed.encode().map_err(|_| "Invalid proof")?);
+        let bytes = ClientMessage::Event(m).encode_scoped(None)?;
+        Ok(self
+            .submit_labeled(
+                id,
+                &t.address,
+                &t.export.name,
+                (json!({}), instances),
+                bytes,
+                false,
+            )
+            .await?
+            .json)
+    }
+
     async fn review(
         &mut self,
         t: &Target,

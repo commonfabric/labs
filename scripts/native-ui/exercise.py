@@ -1,6 +1,7 @@
 """Two long-lived native hosts. Only their incoming UI frames advance the test."""
 
 from guards import *
+from review_test import guards, web_test, config
 import contextlib, hashlib, tempfile
 
 term = D / "build/debug/fabric-tui"
@@ -148,12 +149,36 @@ with contextlib.closing(Pair("topics")) as pair:
         and "Eli >" in (out / "3.txt").read_text()
     )
     assert "rev 3" in (out / "other1.txt").read_text()
+guards()
 with contextlib.closing(Pair("studio")) as pair:
     pair.frame("low", "20%")
     write(pair.t, "h")
     pair.frame("high", "90%")
     write(pair.s, "Low")
     pair.frame("reset", "20%")
+    write(pair.t, "k")
+    pair.frame("terminal-lock", "Locked at 20%")
+with contextlib.closing(Pair("desk")) as pair:
+    pair.frame("desk-low", "Keep 20%")
+    write(pair.t, "h")
+    pair.frame("desk-high", "Keep 90%")
+    write(pair.s, "Lock brightness")
+    pair.frame("swift-lock", "Locked at 90%")
+web_test("office")
+for app, level in [("studio", 20), ("desk", 90), ("office", 20)]:
+    cfg = json.loads(config(app, "terminal").read_text())
+    source = cfg["grant"]["source"]
+    assert one(read(source + "/locked")) is True
+    denied = response(
+        cfg["verbs"]["setLevel"],
+        env,
+        op="call",
+        event=secrets.token_hex(32),
+        args={"0": 45},
+    )
+    assert denied["class"] == "handler", denied
+    assert one(read(source + "/level")) == level
+print("All three locks persisted and rejected subsequent writes")
 assert initial == hashes()
 print("Ratatui and SwiftUI SHA-256", *initial)
 revoke()
