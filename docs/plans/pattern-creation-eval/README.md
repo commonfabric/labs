@@ -31,6 +31,9 @@ The spec is the output of phase 1 and the input to phase 2. It holds:
 - `idea`: `name`, `does`, `people`, `why`, `scenario`, `look`, and `agent`
 - `verbs`: the actions people and agents perform
 - `sections`: researched domain data and initial content to arrive with
+- `visibility`: per-person access rules carried forward verbatim from
+  `brief.data[].visibleTo`, so the builder always receives the exact secrecy
+  boundaries even when `evaluation` stays hidden
 
 A spec describes what people see, hear, do together, and ask an `agent()` for —
 never iframe, DOM, SVG, or framework mechanics. Keeping implementation choices
@@ -123,10 +126,11 @@ them are invented.
 | `evaluation.great` | What separates a great answer from a correct one, for the judge |
 
 **Only `brief` goes into spec generation.** The builder gets the resulting spec
-with the same visibility rules. Keep `evaluation` out of both phases. A
-harness that mounts this repository for either phase leaves this directory out.
-Keep the hidden situations outside the repository, since an agent proposing a
-change could read anything kept here.
+— including its `visibility` rules copied from `brief.data[].visibleTo` — and
+nothing from `evaluation`. Keep `evaluation` out of both phases. A harness that
+mounts this repository for either phase leaves this directory out. Keep the
+hidden situations outside the repository, since an agent proposing a change
+could read anything kept here.
 
 A goal states an outcome and names no verb or control, because every pattern
 has its own. A change comes from a person or is an outside event, and `expect`
