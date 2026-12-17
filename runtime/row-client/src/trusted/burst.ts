@@ -26,6 +26,7 @@ interface Active {
 /** A session owns the counters so concurrent handlers never share a slot. */
 export interface Sender {
   binding: Session;
+  generation?: bigint;
   key: SigningKey;
   nextSlot(): number;
   nextSequence(): bigint;
@@ -78,6 +79,7 @@ export class Setter {
     if (!active) {
       const replay: ReplayBurst = {
         kind: "replay",
+        sentGeneration: this.#sender.generation,
         burstId: crypto.getRandomValues(new Uint8Array(16)),
         afterBurstId: previous,
         createdAtMs: BigInt(now),
@@ -95,9 +97,9 @@ export class Setter {
           replay,
           this.#sender.nextSequence(),
         );
-        this.#sender.send(
-          encodeSigned(sign(event, binding.sessionAnchor, key)),
-        );
+        const bytes = encodeSigned(sign(event, binding.sessionAnchor, key));
+        this.#pending.push(replay);
+        this.#sender.send(bytes);
         this.#last = now;
         return;
       }

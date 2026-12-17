@@ -19,6 +19,17 @@ use std::sync::{
 pub(crate) enum Key {
     Request(u32),
     Event(Id),
+    Burst([u8; 16]),
+}
+
+impl Key {
+    fn event(id: &[u8]) -> Option<Self> {
+        match id.len() {
+            16 => Some(Self::Burst(id.try_into().ok()?)),
+            32 => Some(Self::Event(id.try_into().ok()?)),
+            _ => None,
+        }
+    }
 }
 
 type Packet = Result<Bytes>;
@@ -87,9 +98,9 @@ impl Routes {
             43 => {
                 let failure = commonfabric_core_protocol::interaction::Failure::decode(&bytes)
                     .map_err(|_| "Invalid interaction failure")?;
-                if let Ok(id) = failure.client_event_id.try_into() {
+                if let Some(key) = Key::event(&failure.client_event_id) {
                     self.deliver(
-                        Key::Event(id),
+                        key,
                         Err(crate::ClientError::Protocol(format!("{:?}", failure.reason)).into()),
                     );
                 }
@@ -98,8 +109,8 @@ impl Routes {
             5 => {
                 let (frame, ended) = FrameMessage::decode_batch(&bytes)?;
                 for item in frame.replies {
-                    if let Ok(id) = item.client_event_id.try_into() {
-                        self.deliver(Key::Event(id), Ok(bytes.clone()));
+                    if let Some(key) = Key::event(&item.client_event_id) {
+                        self.deliver(key, Ok(bytes.clone()));
                     }
                 }
                 for delta in frame.deltas {
@@ -273,4 +284,45 @@ impl Routes {
             .insert(Key::Request(1), tx);
         rx
     }
+}
+
+#[test]
+fn routes_burst_failures_and_receipts_without_padding() {
+    use commonfabric_core_protocol::interaction::{Failure, Reason};
+    let routes = Routes::default();
+    let mut sequence = 0;
+    let id = [9; 16];
+    let (tx, mut rx) = mpsc::channel(2);
+    routes
+        .state
+        .lock()
+        .unwrap()
+        .pending
+        .insert(Key::event(&id).unwrap(), tx);
+    let expired = Failure {
+        session: 0,
+        seq: 1,
+        request_id: 1,
+        client_event_id: id.to_vec(),
+        reason: Reason::ExpiredBurst(id),
+    };
+    routes
+        .dispatch(expired.encode().unwrap().into(), &mut sequence)
+        .unwrap();
+    let frame = FrameMessage {
+        seq: 2,
+        outcomes: vec![commonfabric_core_protocol::protocol::EventOutcome {
+            client_event_id: id.to_vec(),
+            kind: commonfabric_core_protocol::protocol::Outcome::Busy { retry_after_ms: 1 },
+        }],
+        ..Default::default()
+    };
+    routes
+        .dispatch(
+            ServerMessage::Frame(frame).encode().unwrap().into(),
+            &mut sequence,
+        )
+        .unwrap();
+    assert!(rx.try_recv().unwrap().is_err());
+    assert!(rx.try_recv().unwrap().is_ok());
 }

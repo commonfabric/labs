@@ -6,7 +6,11 @@ import {
   type PresentMessage,
 } from "../protocol/presence.ts";
 import { discontinuity, sessionSocket } from "../host/transport.ts";
-import { signInvocation } from "../trusted/interaction.ts";
+import {
+  saveOutcomeQuery,
+  signInvocation,
+  signSave,
+} from "../trusted/interaction.ts";
 import {
   didFromDigest,
   didFromPublicKey,
@@ -39,8 +43,6 @@ import {
   type SourceBundle,
   spacePosition,
   type SpaceRequest,
-  spaceReviewEvidence,
-  spaceReviewSigningBytes,
   spaceVerbs,
   type SubscribeMessage,
   type TextEdit,
@@ -419,31 +421,17 @@ export class RowDriver {
 
   /** Signs a fresh shell review only after confirmation of the target. */
   async recover(position: bigint, confirm: ConfirmRecovery) {
-    const requestId = ++this.#request;
-    const space = this.#space, verbId = spaceVerbs.recover;
-    const args = spacePosition(position);
-    const review = await this.#exchange({
-      kind: "review",
-      space,
-      verbId,
-      requestId,
-    }, (m) => m.kind === "nonce" && m.requestId === requestId ? m : undefined);
-    if (!await confirm(space, position)) return false;
-    const gestureTimeMs = BigInt(Date.now());
-    if (gestureTimeMs >= review.expiresAtMs) throw new Error("Review expired");
-    const signed = spaceReviewSigningBytes({
-      space,
-      verbId,
-      arguments: args,
-      nonce: review.nonce,
-      gestureTimeMs,
-      surface: "shell",
-    });
-    await this.#admin(
-      verbId,
-      args,
-      spaceReviewEvidence(signed, this.#key.sign(signed)),
+    const instance = this.#reserved ?? await this.spaceInstance();
+    const { planHash } = await this.describe(instance);
+    const result = await this.reviewSpace(
+      { instance, planHash, handler: spaceVerbs.recover },
+      spacePosition(position),
+      (space) => Promise.resolve(confirm(space, position)),
     );
+    if (!result) return false;
+    if (result.kind !== "committed") {
+      throw new Error("Space recovery " + result.kind);
+    }
     return true;
   }
 
@@ -567,9 +555,10 @@ export class RowDriver {
 
   /** SPACE-25. The trusted shell confirms the exact terms before signing. */
   async reviewSpace(
-    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 },
+    target: { instance: string; planHash: string; handler: 1 | 2 | 4 | 5 | 6 },
     args: Bytes,
     confirm: (space: string, handler: number, terms: Bytes) => Promise<boolean>,
+    clientEventId?: string,
   ) {
     const { instance, planHash, handler } = target;
     const terms = args.slice();
@@ -580,7 +569,10 @@ export class RowDriver {
       throw new Error("Missing signed space session");
     }
     if (!await confirm(this.#space, handler, terms.slice())) return;
-    const event = this.event(handler, terms, undefined, { instance, planHash });
+    const event = this.event(handler, terms, clientEventId, {
+      instance,
+      planHash,
+    });
     return this.#exchange(
       event,
       (message) =>
@@ -594,7 +586,13 @@ export class RowDriver {
   }
 
   /** Looks up a main invocation on any session of its principal. */
-  async queryOutcome(event: EventMessage) {
+  async queryOutcome(
+    event:
+      | EventMessage
+      | Pick<SavePattern, "kind" | "branch" | "space"> & {
+        clientEventId: string;
+      },
+  ) {
     // The lookup envelope has no branch scope. The same ID can exist on main.
     if (event.branch !== undefined) {
       throw new Error(
@@ -602,7 +600,9 @@ export class RowDriver {
       );
     }
     const requestId = ++this.#request;
-    const query = await outcomeQuery(requestId, event);
+    const query = event.kind === "save"
+      ? saveOutcomeQuery(requestId, event.space, event.clientEventId)
+      : await outcomeQuery(requestId, event);
     return this.#exchange(
       query,
       (message) => {
@@ -647,6 +647,7 @@ export class RowDriver {
     return this.#exchange(
       {
         kind: "save",
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
         requestId,
         space: this.#space,
         bundle,
@@ -733,8 +734,10 @@ export class RowDriver {
 
   /** Requires an acknowledged space operation before changing local state. */
   async #admin(handler: number, args: Bytes, evidence?: Bytes) {
+    const instance = this.#reserved ?? await this.spaceInstance();
     const outcome = await this.call(handler, args, {
-      instance: this.#reserved ?? await this.spaceInstance(),
+      instance,
+      planHash: (await this.describe(instance)).planHash,
       evidence,
     });
     if (outcome.kind !== "committed") {
@@ -760,11 +763,23 @@ export class RowDriver {
   #send(request: Request, reviewedSpace = false) {
     if (this.#failure) throw this.#failure;
     const binding = this.#connection.interaction(this.session);
-    if (
-      binding && this.#spaceKey && request.kind === "event" &&
-      request.space === this.#space && request.planHash &&
-      !request.evidence
-    ) {
+    if (request.kind === "event" || request.kind === "save" && !request.check) {
+      if (!binding || !this.#spaceKey || request.space !== this.#space) {
+        throw new Error("Missing signing session or space key");
+      }
+      if (request.kind === "save") {
+        this.#connection.send(
+          signSave(
+            request,
+            this.#spaceKey,
+            binding,
+            this.#key,
+            ++this.#sequence,
+          ),
+          this.#welcome,
+        );
+        return;
+      }
       const bytes = signInvocation(
         request,
         this.#spaceKey,
@@ -827,6 +842,13 @@ export class RowDriver {
       ) {
         if (message.reason === "busy") throw new Error("Directory busy");
         throw new RowUnavailable("Request refused");
+      }
+      if (
+        message.kind === "interaction-failure" &&
+        (request.kind === "event" || request.kind === "save") &&
+        message.clientEventId.toHex() === request.clientEventId
+      ) {
+        throw new RowUnavailable(message.reason);
       }
       const match = select(message);
       if (match !== undefined) return match;

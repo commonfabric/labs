@@ -237,8 +237,109 @@ struct Lookup<'a> {
     nonce: std::borrow::Cow<'a, str>,
 }
 
-/// Resolves the row and action exclusively from the outstanding challenge.
+// Only signed invocations admitted by the socket can carry this evidence.
+// Resolve the delivery again at commit, after any time in the writer queue.
+fn rendered(
+    peer: &Peer,
+    message: &EventMessage,
+) -> Option<(
+    Box<trusted::interaction::Review>,
+    crate::lifecycle::interaction::Render,
+)> {
+    use commonfabric_core_protocol::interaction::{Action, Authority, Body, Signed};
+    let envelope = Signed::decode(message.evidence.as_deref()?).ok()?;
+    let Body::Invoke(i) = envelope.body else {
+        return None;
+    };
+    let Action::Event(event) = i.action else {
+        return None;
+    };
+    let Authority::Reviewed(review) = event.authority else {
+        return None;
+    };
+    let auth = &peer.verified;
+    let render = auth
+        .renders
+        .lock()
+        .ok()?
+        .resolve(message, &review, now(), auth.validity)?;
+    Some((review, render))
+}
+
+fn confirmation(
+    peer: &Peer,
+    message: &EventMessage,
+    current: &super::application::TemplateAction,
+) -> Option<(SignedGesture, NonceRecord)> {
+    use commonfabric_core_identity::sha256;
+    use trusted::interaction::{Binding, discloses_digest, snapshot_digest};
+    let (review, render) = rendered(peer, message)?;
+    let proof = SignedGesture::decode_evidence(review.path.get(8..)?)?;
+    let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
+    if evidence.gesture_time as f64 != message.created_at_ms || evidence.nonce.len() != 64 {
+        return None;
+    }
+    let mut positions =
+        std::collections::BTreeMap::from([("space".into(), render.positions.space)]);
+    if let Some(user) = render.positions.user {
+        positions.insert("user".into(), user);
+    }
+    // The mounted action exposes displayed strings. Bind them to the exact
+    // confirmed projection and its label dictionary. Without historical
+    // per-hole labels, require a fresh view on any intervening position change.
+    if !current.disclosed.is_empty() && current.positions != render.positions {
+        return None;
+    }
+    let plan = message.plan?;
+    macro_rules! bindings {
+        ($values:expr) => {
+            $values
+                .iter()
+                .map(|(name, value)| Binding {
+                    name: name.as_bytes(),
+                    value: value.as_bytes(),
+                    label: &render.labels,
+                    provenance: &render.projection,
+                    threshold: &plan,
+                })
+                .collect::<Vec<_>>()
+        };
+    }
+    let disclosed = bindings!(current.disclosed);
+    if snapshot_digest(&disclosed, sha256)? != review.snapshot_digest
+        || discloses_digest(&disclosed, sha256)? != review.discloses_digest
+        || discloses_digest(&bindings!(evidence.user_inputs), sha256)? != review.inputs_digest
+    {
+        return None;
+    }
+    let record = NonceRecord {
+        session: hex(&peer.id),
+        principal_key: peer.session.session_signing_key,
+        claim_class: message.handler,
+        nonce: evidence.nonce,
+        issued_at: render.at,
+        expires_at: render.at.checked_add(peer.verified.validity)?,
+        instance: hex(&review.instance_handle),
+        owning_row: hex(&review.row_handle),
+        plan_hash: hex(&plan),
+        template_hash: hex(&review.template_hash),
+        action_node: review.action_node.to_string(),
+        positions,
+        disclosed_bindings: current.disclosed.clone(),
+    };
+    Some((proof, record))
+}
+
+/// Resolves signed delivery handles or a legacy challenge.
 pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateReview> {
+    if let Some((r, render)) = rendered(peer, message) {
+        return Some(TemplateReview {
+            owning_row: r.row_handle.as_slice().try_into().ok()?,
+            template_hash: r.template_hash,
+            action_node: r.action_node,
+            positions: render.positions,
+        });
+    }
     let payload = SignedGesture::evidence_payload(message.evidence.as_deref()?)?;
     let lookup: Lookup<'_> = serde_json::from_slice(&payload).ok()?;
     let records = peer.reviews.lock().ok()?;
@@ -284,26 +385,36 @@ pub(super) fn verify_gesture(
     if peer.session.acts_for || (template.is_none() && m.owning_row.is_some()) {
         return Err(Refusal::Session);
     }
-    let signed = m
+    let (signed, direct) = if let Some(signed) = m
         .evidence
         .as_deref()
         .and_then(SignedGesture::decode_evidence)
-        .ok_or(Refusal::Missing)?;
+    {
+        (signed, None)
+    } else {
+        let (signed, record) =
+            confirmation(peer, m, template.ok_or(Refusal::Missing)?.0).ok_or(Refusal::Binding)?;
+        (signed, Some(record))
+    };
     let lookup: Lookup<'_> = serde_json::from_str(&signed.payload).map_err(|_| Refusal::Missing)?;
-    let owning_row = peer
-        .reviews
-        .lock()
-        .map_err(|_| Refusal::Commit)?
-        .get(lookup.nonce.as_ref())
-        .ok_or(Refusal::Session)?
-        .owning_row
-        .clone();
+    let owning_row = match &direct {
+        Some(r) => r.owning_row.clone(),
+        None => peer
+            .reviews
+            .lock()
+            .map_err(|_| Refusal::Commit)?
+            .get(lookup.nonce.as_ref())
+            .ok_or(Refusal::Session)?
+            .owning_row
+            .clone(),
+    };
     let reviewer = hex(&peer.id);
     let instance = hex(&m.instance);
     let position = reader
         .read(|s| Ok(s.image_positions()?.space_position))
         .map_err(|_| Refusal::Commit)?;
     let mut tx = Approval {
+        direct,
         peer,
         surface,
         endorsement,
@@ -334,6 +445,7 @@ pub(super) fn verify_gesture(
 }
 
 struct Approval<'a> {
+    direct: Option<NonceRecord>,
     peer: &'a Peer,
     surface: &'a Surface,
     endorsement: &'a str,
@@ -344,6 +456,10 @@ struct Approval<'a> {
 
 impl Transaction for Approval<'_> {
     fn review(&self, nonce: &str) -> Option<NonceRecord> {
+        if let Some(record) = &self.direct {
+            return (record.nonce == nonce && record.claim_class == self.surface.verb)
+                .then(|| record.clone());
+        }
         self.peer
             .reviews
             .lock()
@@ -472,11 +588,12 @@ impl Live {
         &mut self,
         peer: &'a Peer,
         message: &EventMessage,
-        verb: commonfabric_core_exec::space_instance::SpaceVerb<'_>,
+        verb: commonfabric_core_exec::space_instance::SpaceVerbId,
+        args_digest: [u8; 32],
         time: i64,
     ) -> Result<SpaceProof<'a>, commonfabric_core_exec::space_instance::AdminError> {
         use crate::protocol::ReasonClass;
-        use commonfabric_core_exec::space_instance::{Review, ReviewError, ReviewSurface};
+        use commonfabric_core_exec::space_instance::{Review, ReviewSurface};
         use commonfabric_core_identity::{did_from_public_key, space_digest};
         use commonfabric_core_protocol::interaction::{Action, Authority, Body, Signed};
         let invalid = ReasonClass::Evidence;
@@ -496,12 +613,17 @@ impl Live {
         };
         let space_id = self.core.space_id();
         if peer.session.acts_for
+            || !self
+                .core
+                .role(peer.session.principal)
+                .is_some_and(|role| role.is_owner())
             || i.client_event_id != message.client_event_id
             || i.created_at_ms as f64 != message.created_at_ms
-            || e.target.handler != verb.id() as u32
+            || e.target.handler != verb as u32
             || e.target.instance != self.instance
             || e.arguments != message.arguments
-            || verb.arguments() != message.arguments
+            || message.handler != e.target.handler
+            || peer.session.principal != peer.verified.access_principal()
             || did_from_public_key(envelope.space.as_slice().try_into().map_err(|_| invalid)?)
                 .digest()
                 != space_id
@@ -523,26 +645,34 @@ impl Live {
                 None,
             )
             .map_err(|_| invalid)?;
-        let nonce = self
-            .core
-            .reviews()
-            .issue_nonce(
+        let gesture_time_ms = i.created_at_ms as i64;
+        let expires = gesture_time_ms
+            .checked_add(peer.verified.validity as i64)
+            .ok_or(invalid)?;
+        if !(gesture_time_ms..=expires).contains(&time) {
+            return Err(invalid.into());
+        }
+        // The executor consumes this claim in the space transaction. Its key
+        // carries the signed timestamp and a digest of this exact transcript.
+        let payload = envelope
+            .payload(anchor, None, commonfabric_core_identity::sha256)
+            .map_err(|_| invalid)?;
+        let mut nonce = commonfabric_core_identity::sha256(&payload);
+        nonce[..8].copy_from_slice(&gesture_time_ms.to_le_bytes());
+        let db = super::restore::space_writer(self.core.store().path())
+            .map_err(commonfabric_core_store::binding::Error::Sqlite)?;
+        db.execute(
+            "INSERT OR IGNORE INTO review_nonces(nonce,space,principal,verb,expires)
+             VALUES(?,?,?,?,?)",
+            rusqlite::params![
+                nonce,
                 space_id,
-                verb.id(),
-                peer.session.principal,
-                false,
-                time,
-                60_000,
-            )
-            .map_err(|err| match err {
-                ReviewError::Store(e) => {
-                    commonfabric_core_exec::space_instance::AdminError::Store(e)
-                }
-                ReviewError::Refused(r) => {
-                    commonfabric_core_exec::space_instance::AdminError::Refused(r.class())
-                }
-            })?
-            .nonce;
+                peer.session.principal.0,
+                verb as u32,
+                expires
+            ],
+        )
+        .map_err(commonfabric_core_store::binding::Error::Sqlite)?;
         Ok(SpaceProof {
             envelope,
             peer,
@@ -550,10 +680,10 @@ impl Live {
             instance: self.instance,
             review: Review {
                 space_id,
-                verb_id: verb.id(),
-                args_digest: verb.args_digest(),
+                verb_id: verb,
+                args_digest,
                 nonce,
-                gesture_time_ms: time,
+                gesture_time_ms,
                 surface,
             },
         })

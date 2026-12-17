@@ -15,7 +15,16 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
-import type { EventMessage } from "../protocol/messages.ts";
+import {
+  lockModes,
+  writeAdministration,
+  writeBundle,
+} from "../protocol/source.ts";
+import type {
+  EventMessage,
+  OutcomeQuery,
+  SavePattern,
+} from "../protocol/messages.ts";
 import { decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
@@ -146,6 +155,15 @@ export function decodeSession(bytes: Bytes): Session {
 export function attachSession(control: Bytes, session: Session) {
   const { kind, body } = readEnvelope(control);
   check(kind === (session.welcome ? 15 : 14));
+  const decoded = decodeControl(control);
+  if (decoded.kind === "welcome" && decoded.interaction) {
+    const bound = decodeSession(control);
+    check(
+      same(bound.sessionAnchor, session.sessionAnchor) &&
+        bound.sessionSlot === session.sessionSlot,
+    );
+    return control;
+  }
   const r = new FrameReader(body, "payload");
   const w = new FrameWriter();
   w.u8(kind);
@@ -339,6 +357,7 @@ export interface LiveBurst extends Burst {
   chainHead: Bytes;
 }
 export interface ReplayBurst extends Burst {
+  sentGeneration?: bigint;
   kind: "replay";
   target: Target;
   coalescedArgument: Bytes;
@@ -854,6 +873,53 @@ export function checkedWelcome(bytes: Bytes, slot: number, anchor: Bytes) {
   return binding;
 }
 
+/** Binds a shell confirmation to the confirmed delivery that supplied the action. */
+export function templateEvidence(
+  render: { seq: bigint; labels: Bytes; projection: Bytes },
+  sub: { subId: number; view: number },
+  positions: { space: bigint; user?: bigint },
+  plan: string,
+  disclosed: Record<string, string>,
+  proof: Bytes,
+  json: string,
+) {
+  const e = JSON.parse(json);
+  const bindings = (values: Record<string, string>) =>
+    Object.entries(values).map(([k, v]) => ({
+      name: text.encode(k),
+      value: text.encode(v),
+      label: render.labels,
+      provenance: render.projection,
+      threshold: Uint8Array.fromHex(plan),
+    }));
+  const evidence: Review = {
+    kind: "review",
+    templateHash: Uint8Array.fromHex(e.template_hash),
+    actionNode: Number(e.action_node),
+    path: payload((w) => {
+      w.u32(sub.subId);
+      w.u32(sub.view);
+      w.bytes(proof);
+    }),
+    instanceHandle: Uint8Array.fromHex(e.instance),
+    rowHandle: Uint8Array.fromHex(e.owning_row),
+    renderedPositions: payload((w) => {
+      w.u64(positions.space);
+      if (positions.user !== undefined) w.u64(positions.user);
+    }),
+    renderSeq: render.seq,
+    snapshotDigest: snapshotDigest(bindings(disclosed)),
+    disclosesDigest: disclosesDigest(bindings(disclosed)),
+    inputsDigest: disclosesDigest(bindings(e.user_inputs)),
+  };
+  return payload((w) => {
+    w.u8(2);
+    w.u64(BigInt(e.gesture_time));
+    w.u8(1);
+    w.bytes(review(evidence, false));
+  });
+}
+
 /** Signs the logical invocation at send time, including after session replacement. */
 export function signInvocation(
   request: EventMessage,
@@ -865,10 +931,22 @@ export function signInvocation(
   reviewedSpace = false,
 ) {
   if (
-    !request.planHash || request.evidence ||
+    !request.planHash || (reviewedSpace && !!request.evidence) ||
     didFromPublicKey(spaceId) !==
       didFromDigest(Uint8Array.fromHex(request.space))
   ) throw new Error("Invalid signed event target");
+  let authority: Event["authority"] = reviewedSpace
+    ? { kind: "space", surface: 1 }
+    : { kind: "ordinary" };
+  let createdAtMs = BigInt(request.createdAtMs);
+  if (request.evidence) {
+    const r = new FrameReader(request.evidence, "payload");
+    check(r.u8() === 2);
+    createdAtMs = r.u64();
+    authority = readAuthority(r);
+    check(authority.kind === "review");
+    r.end();
+  }
   return encodeSigned(sign(
     {
       kind: "event",
@@ -876,7 +954,7 @@ export function signInvocation(
       sessionSlot: binding.sessionSlot,
       requestId,
       eventSeq,
-      createdAtMs: BigInt(request.createdAtMs),
+      createdAtMs,
       clientEventId: Uint8Array.fromHex(request.clientEventId),
       branch: request.branch,
       planHash: Uint8Array.fromHex(request.planHash),
@@ -888,9 +966,65 @@ export function signInvocation(
       arguments: request.arguments,
       sessionScopeValues: request.sessionValues,
       dependencies: dependencyBytes(request.dependencies),
-      authority: reviewedSpace
-        ? { kind: "space", surface: 1 }
-        : { kind: "ordinary" },
+      authority,
+    },
+    binding.sessionAnchor,
+    key,
+  ));
+}
+
+/** Addresses the installation receipt independently of the source request ID. */
+export function saveOutcomeQuery(
+  requestId: number,
+  space: string,
+  clientEventId: string,
+): OutcomeQuery {
+  return {
+    kind: "outcome",
+    requestId,
+    space,
+    clientEventId,
+    target: sha256(text.encode("cf-save-v2\0")).toHex(),
+  };
+}
+
+/** Signs the same source ABI fields consumed by the installation writer. */
+export function signSave(
+  request: SavePattern,
+  spaceId: Bytes,
+  binding: Session,
+  key: SigningKey,
+  eventSeq: bigint,
+  createdAtMs = BigInt(Date.now()),
+) {
+  if (
+    request.check || !request.clientEventId ||
+    didFromPublicKey(spaceId) !==
+      didFromDigest(Uint8Array.fromHex(request.space))
+  ) throw new Error("Invalid signed save target");
+  const fields: [number, Bytes][] = [];
+  writeAdministration(request, fields);
+  const field = (tag: number) =>
+    fields.find(([id]) => id === tag)?.[1] ?? new Uint8Array();
+  return encodeSigned(sign(
+    {
+      kind: "save",
+      requestId: request.requestId,
+      sessionSlot: binding.sessionSlot,
+      spaceId,
+      eventSeq,
+      createdAtMs,
+      clientEventId: Uint8Array.fromHex(request.clientEventId),
+      branch: request.branch,
+      bundle: payload((w) => writeBundle(w, request.bundle)),
+      compileOptions: cat(
+        Uint8Array.of(lockModes.indexOf(request.lockMode)),
+        field(14),
+      ),
+      expectedPlanHash: request.expectedPlanHash
+        ? Uint8Array.fromHex(request.expectedPlanHash)
+        : undefined,
+      condition: field(7),
     },
     binding.sessionAnchor,
     key,

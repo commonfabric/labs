@@ -1,5 +1,5 @@
 //! First-immediate sender for one pure value-replacement handler.
-use crate::Result;
+use crate::{Address, Client, Json, Result, session::Key};
 use commonfabric_core_identity::{SigningKey, sha256, space_digest};
 use commonfabric_core_protocol::interaction::{
     Body, Id, LiveBurst, Micro, Opening, ReplayBurst, Session, Signed, Target, step_head,
@@ -9,17 +9,50 @@ struct Active {
     descriptor: LiveBurst,
     bytes: usize,
     argument: Vec<u8>,
+    generation: Option<u64>,
+}
+
+/// Recovery metadata is local and never changes the signed argument.
+pub struct PendingEdit {
+    pub invocation: ReplayBurst,
+    pub sent_generation: Option<u64>,
+}
+
+impl std::ops::Deref for PendingEdit {
+    type Target = ReplayBurst;
+    fn deref(&self) -> &ReplayBurst {
+        &self.invocation
+    }
+}
+
+#[derive(PartialEq)]
+struct Owner {
+    deployment: crate::Id,
+    principal: crate::Id,
+    signer: crate::Id,
+}
+
+impl From<&Client> for Owner {
+    fn from(client: &Client) -> Self {
+        Self {
+            deployment: client.deployment.digest(),
+            principal: client.principal.digest(),
+            signer: client.credentials.signer.did().digest(),
+        }
+    }
 }
 
 /// Keeps each rotated invocation until a durable response settles its retry key.
 pub struct Setter {
     binding: Session,
+    owner: Option<Owner>,
     space: Vec<u8>,
     target: Target,
     plan_hash: [u8; 32],
     last: Option<u64>,
     current: Option<Active>,
-    pending: Vec<ReplayBurst>,
+    pending: Vec<PendingEdit>,
+    generation: Option<u64>,
 }
 
 impl Setter {
@@ -34,13 +67,122 @@ impl Setter {
         }
         Ok(Self {
             binding,
+            owner: None,
             space: space.to_vec(),
             target,
             plan_hash,
             last: None,
             current: None,
             pending: vec![],
+            generation: None,
         })
+    }
+
+    /// Bind reconnects to the deployment, principal and signing key of this lease.
+    pub fn for_client(
+        client: &Client,
+        address: &Address,
+        target: Target,
+        plan_hash: [u8; 32],
+    ) -> Result<Self> {
+        client.check_authority(address)?;
+        if client.branch.is_some() {
+            return Err("Bursts require a main-space session".into());
+        }
+        let id = crate::space(address)?;
+        let space = client.space_key(&id)?.ok_or("Missing space public key")?;
+        let mut setter = Self::new(
+            client
+                .interaction
+                .clone()
+                .ok_or("Missing signing session")?,
+            space.as_slice().try_into()?,
+            target,
+            plan_hash,
+        )?;
+        setter.owner = Some(Owner::from(client));
+        setter.generation = client.generations.lock().unwrap().get(&id).copied();
+        Ok(setter)
+    }
+
+    /// Query the oldest edit first. Only an unambiguous miss permits a new signature.
+    pub async fn recover_on(
+        &mut self,
+        client: &mut Client,
+        address: &Address,
+    ) -> Result<Option<Json>> {
+        use commonfabric_core_protocol::protocol::{EventMessage, FrameMessage, Outcome};
+        let Some(edit) = self.pending.first() else {
+            return Ok(None);
+        };
+        if client.branch.is_some()
+            || self.owner != Some(Owner::from(&*client))
+            || crate::space(address)?
+                != commonfabric_core_identity::did_from_public_key(
+                    self.space.as_slice().try_into()?,
+                )
+                .digest()
+        {
+            return Err("Burst belongs to a different session scope".into());
+        }
+        client.check_authority(address)?;
+        let binding = client
+            .interaction
+            .as_ref()
+            .ok_or("Missing signing session")?;
+        if binding.session_anchor != self.binding.session_anchor {
+            if self.current.is_some() {
+                return Err("Disconnect the active burst before recovery".into());
+            }
+            self.binding = binding.clone();
+            self.last = None;
+        }
+        let id = edit.burst_id;
+        // CALL-18 separates short retry IDs from literal 32-byte IDs by hashing both fields.
+        let target = EventMessage::target_for(
+            self.target.instance,
+            self.target.handler,
+            self.target.owning_row,
+        );
+        let mut result = client.query(address, sha256(&target), sha256(&id)).await?;
+        if result["status"] != "not-recorded" {
+            if result["status"] != "admitted" {
+                self.settled(id);
+            }
+            return Ok(Some(result));
+        }
+        if crate::journal::uncertain_miss(&result, edit.sent_generation, edit.created_at_ms as f64)?
+            || crate::now().saturating_sub(edit.created_at_ms) >= client.retry_window_ms
+        {
+            result["status"] = "unknowable".into();
+            return Ok(Some(result));
+        }
+        let instance = crate::at(address, crate::Entity::Row(self.target.instance), vec![])?;
+        client.lookup(&instance).await?;
+        let bytes = self
+            .replay(
+                &self.binding,
+                &client.credentials.signer,
+                client.request_id()?.into(),
+            )?
+            .ok_or("Missing pending edit")?;
+        let reply = client.exchange(Key::Burst(id), bytes).await?;
+        let (frame, _) = FrameMessage::decode_batch(&reply)?;
+        let item = frame
+            .replies
+            .iter()
+            .find(|m| m.client_event_id == id)
+            .ok_or("Missing burst reply")?;
+        let result = crate::values::outcome(&item.kind, address)?;
+        if matches!(item.kind, Outcome::Receipt(_)) {
+            self.settled(id);
+        }
+        Ok(Some(result))
+    }
+
+    /// Sets the generation of the baseline used for subsequent edits.
+    pub fn set_generation(&mut self, generation: u64) {
+        self.generation = Some(generation);
     }
 
     /// Earliest idle or rotation trigger, in the same clock as the input.
@@ -64,6 +206,13 @@ impl Setter {
         sequence: u64,
         argument: Vec<u8>,
     ) -> Result<Vec<Vec<u8>>> {
+        if self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| owner.signer != key.did().digest())
+        {
+            return Err("Unexpected setter signer".into());
+        }
         let mut output = vec![];
         let limits = self.binding.welcome.clone().ok_or("Missing burst limits")?;
         let max = limits.max_unsealed_bytes as usize;
@@ -91,7 +240,11 @@ impl Setter {
                 created_at_ms: now,
                 coalesced_argument: argument,
             };
-            output.push(self.sign(key, Body::Invoke(event.recover(sequence)))?);
+            output.push(self.sign(key, Body::Invoke(event.clone().recover(sequence)))?);
+            self.pending.push(PendingEdit {
+                invocation: event,
+                sent_generation: self.generation,
+            });
             self.last = Some(now);
             return Ok(output);
         }
@@ -142,6 +295,10 @@ impl Setter {
             descriptor,
             bytes,
             argument: frame.step_bytes,
+            generation: self
+                .current
+                .as_ref()
+                .map_or(self.generation, |c| c.generation),
         });
         self.last = Some(now);
         if rotate {
@@ -175,13 +332,16 @@ impl Setter {
             return;
         };
         let b = active.descriptor;
-        self.pending.push(ReplayBurst {
-            burst_id: b.burst_id,
-            after_burst_id: b.after_burst_id,
-            target: self.target.clone(),
-            plan_hash: b.plan_hash,
-            created_at_ms: b.created_at_ms,
-            coalesced_argument: active.argument,
+        self.pending.push(PendingEdit {
+            sent_generation: active.generation,
+            invocation: ReplayBurst {
+                burst_id: b.burst_id,
+                after_burst_id: b.after_burst_id,
+                target: self.target.clone(),
+                plan_hash: b.plan_hash,
+                created_at_ms: b.created_at_ms,
+                coalesced_argument: active.argument,
+            },
         });
     }
 
@@ -196,11 +356,15 @@ impl Setter {
         let Some(burst) = self.pending.first() else {
             return Ok(None);
         };
-        self.sign_for(binding, key, Body::Invoke(burst.clone().recover(sequence)))
-            .map(Some)
+        self.sign_for(
+            binding,
+            key,
+            Body::Invoke(burst.invocation.clone().recover(sequence)),
+        )
+        .map(Some)
     }
 
-    pub fn pending(&self) -> &[ReplayBurst] {
+    pub fn pending(&self) -> &[PendingEdit] {
         &self.pending
     }
 

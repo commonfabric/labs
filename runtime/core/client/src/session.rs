@@ -109,6 +109,8 @@ struct Destination {
 /// A lease on a shared socket. Clones share request routing and interface metadata.
 #[derive(Clone)]
 pub struct Client {
+    pub(crate) space_keys: Arc<std::sync::Mutex<BTreeMap<Id, Vec<u8>>>>,
+    pub(crate) busy: Arc<std::sync::Mutex<std::collections::BTreeSet<Id>>>,
     pub(crate) generations: Arc<std::sync::Mutex<BTreeMap<Id, u64>>>,
     pub(crate) interaction: Option<commonfabric_core_protocol::interaction::Session>,
     commands: mpsc::Sender<Command>,
@@ -551,7 +553,9 @@ impl Client {
             reads_for,
             session: ready.session,
             interaction: ready.interaction,
+            space_keys: Default::default(),
             generations: Default::default(),
+            busy: Default::default(),
             routes: ready.routes,
             principal: ready.principal,
             token: ready.token,
@@ -722,7 +726,12 @@ impl Opening {
         let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: vec!["base".into(), WRITE_BOUND.into(), LOCK_EDITS.into()],
+            understands: vec![
+                "base".into(),
+                "d52".into(),
+                WRITE_BOUND.into(),
+                LOCK_EDITS.into(),
+            ],
             requires: if requires_write_bound {
                 vec!["base".into(), WRITE_BOUND.into()]
             } else {

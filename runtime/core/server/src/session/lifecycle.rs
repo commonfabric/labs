@@ -89,7 +89,8 @@ struct Requirements {
 
 impl Requirements {
     fn check(&self, features: &Features) -> Result<(), Box<Control>> {
-        let unsupported = missing(&self.requires, &features.offers);
+        let mut unsupported = missing(&self.requires, &features.offers);
+        unsupported.retain(|name| name != "d52");
         if !unsupported.is_empty() {
             return Err(Box::new(refuse(Refused::Features, unsupported)));
         }
@@ -349,6 +350,7 @@ impl Deployment {
         let principal = verified.principal().digest();
         let acting = verified.principal().to_string();
 
+        let signed = m.understands.iter().chain(&m.requires).any(|f| f == "d52");
         let requirements = Requirements {
             understands: m.understands,
             requires: m.requires,
@@ -441,6 +443,7 @@ impl Deployment {
         }
         Ok((
             Lease {
+                signed,
                 interaction,
                 presence,
                 authority: authority.to_owned(),
@@ -460,6 +463,7 @@ impl Deployment {
 }
 
 pub(crate) struct Lease {
+    pub signed: bool,
     pub interaction: commonfabric_core_protocol::interaction::Session,
     pub presence: Option<PresenceLimits>,
     pub authority: String,

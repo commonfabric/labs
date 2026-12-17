@@ -18,6 +18,31 @@ use commonfabric_core_exec::space_instance::{
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
 use commonfabric_core_store::{events::EventTarget, log::EventOutcome, schema::Value};
 
+impl super::Directory {
+    /// A duplicate install has no sequence cost, even after the window moves.
+    pub(crate) async fn save_recorded(
+        &self,
+        peer: &Peer,
+        space: [u8; 32],
+        event: &[u8],
+    ) -> HostResult<bool> {
+        if !peer.verified.covers(&space)
+            || peer.verified.bounded()
+            || !peer.verified.permits(super::views::LINEAGE.0, "save")
+        {
+            return Ok(false);
+        }
+        let mut turn = self.shared.turn(space).await;
+        turn.slot.wake(&self.shared, space)?;
+        Ok(turn.slot.live.as_ref().is_some_and(|live| {
+            matches!(
+                live.core.saved_receipt(peer.session.principal, event),
+                Ok(Some(_)) | Err(AdminError::Save(_))
+            )
+        }))
+    }
+}
+
 impl Live {
     fn target(&self, handler: u32) -> EventTarget {
         EventTarget {
@@ -64,6 +89,37 @@ impl Live {
     }
 
     pub(super) fn lookup(&mut self, key: Retry, peer: &Peer) -> HostResult<SettledState> {
+        if key.target == content_hash(b"cf-save-v2\0")
+            && !peer.verified.bounded()
+            && peer.verified.permits(super::views::LINEAGE.0, "save")
+        {
+            let disposition = match self.core.saved_receipt(peer.session.principal, &key.event) {
+                Ok(Some(saved)) => Some(call::Disposition::Committed {
+                    positions: call::Positions {
+                        space: saved.position,
+                        user: None,
+                    },
+                    result: call::Shown::Value(call::Value::Bytes(saved.plan_hash.0.to_vec())),
+                    minted: vec![],
+                }),
+                Err(AdminError::Save(reason)) => Some(call::Disposition::Refused {
+                    reason: call::Reason::new(reason.class()),
+                }),
+                _ => None,
+            };
+            if let Some(disposition) = disposition {
+                let mut receipt = call::Outcome {
+                    observation: None,
+                    event: Some(key.event.to_vec()),
+                    request: None,
+                    generation: self.generation,
+                    disposition,
+                };
+                peer.verified
+                    .bind_observation(&mut receipt, Default::default());
+                return Ok(SettledState::Found(receipt));
+            }
+        }
         for handler in SPACE_VERBS.into_iter().map(|(_, v)| v as u32).chain(
             commonfabric_core_exec::space_instance::following::VERBS
                 .iter()
@@ -78,6 +134,7 @@ impl Live {
                 )?
             {
                 let mut receipt = receipt;
+                receipt.generation = self.generation;
                 if !peer.verified.owner_metadata() {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
@@ -85,10 +142,13 @@ impl Live {
                 return Ok(SettledState::Found(receipt));
             }
         }
-        let state = self
-            .application
-            .receipts
-            .query_in(self.core.store(), key, &peer.verified)?;
+        let mut state =
+            self.application
+                .receipts
+                .query_in(self.core.store(), key, &peer.verified)?;
+        if let SettledState::Found(r) = &mut state {
+            r.generation = self.generation;
+        }
         if let SettledState::NotRecorded { trimmed_before_ms } = state
             && let Some(path) = super::restore::location(self.core.store().path())?
         {
@@ -235,7 +295,7 @@ impl Live {
             }
         };
         if branch.is_none()
-            && matches!(m.handler, 1..=5 | 7 | 8 | 19 | 20)
+            && matches!(m.handler, 1..=8 | 19 | 20)
             && matches!(receipt.disposition, call::Disposition::Committed { .. })
         {
             super::restore::capture(self.core.store(), self.instance)?;
@@ -281,7 +341,7 @@ impl Live {
                         commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()
                     })
                 {
-                    let proof = self.signed_space(peer, m, verb, time)?;
+                    let proof = self.signed_space(peer, m, verb.id(), verb.args_digest(), time)?;
                     return Ok(self.core.invoke(
                         &proof,
                         session,
@@ -294,6 +354,33 @@ impl Live {
                 Ok(self
                     .core
                     .invoke(&ReviewCrypto, session, key, verb, evidence.as_ref(), time)?)
+            }
+            6 if m.evidence.as_deref().is_some_and(|b| {
+                commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()
+            }) =>
+            {
+                let args = read_arguments(&m.arguments).ok_or(invalid)?;
+                let Some(Value::Bytes(bytes)) = args.get(&1).filter(|_| args.len() == 1) else {
+                    return Err(invalid.into());
+                };
+                let position =
+                    u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| invalid)?);
+                let proof = self.signed_space(
+                    peer,
+                    m,
+                    SpaceVerbId::Recover,
+                    content_hash(&m.arguments),
+                    time,
+                )?;
+                self.core
+                    .recover(&proof, session, position, Some(&proof.evidence()), time)?;
+                self.core
+                    .store()
+                    .space_receipt(actor, self.target(m.handler), key)?
+                    .ok_or_else(|| {
+                        commonfabric_core_store::binding::Error::Format("Missing recovery receipt")
+                            .into()
+                    })
             }
             19 | 20 => {
                 use commonfabric_core_identity::{Delegation, Revocation};

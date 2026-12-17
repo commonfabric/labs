@@ -52,23 +52,46 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("directory");
     let server = Server::start(temp.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
+    let (owner, target) = setup(&server).await;
     let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
     let backup = temp.path().join("backup");
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
         .unwrap();
-    let grant = signed(
-        &mut owner,
+    let grant = event(
         target,
         2,
-        SpaceVerb::Grant(person(2), Role::Reader),
-        1,
+        SpaceVerbId::Grant,
+        SpaceVerb::Grant(person(2), Role::Reader).arguments(),
+        None,
+    );
+    let mut client = signed_client(&server, temp.path()).await;
+    let address = commonfabric_core_client::parse_lenient(
+        &format!("cf://{}/{}/~space/grant", server.addr, did(&target.0)),
+        None,
     )
-    .await;
-    let frame = invoke(&mut owner, grant.clone()).await;
-    assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    .unwrap();
+    let result = client
+        .call_reviewed(
+            &address,
+            serde_json::json!({"subject":hex::encode(id(2)),"role":Role::Reader as u8}),
+            [2; 32],
+            ReviewSurface::Native,
+            &mut |_| {
+                let count: i64 = rusqlite::Connection::open(&db)?.query_row(
+                    "SELECT count(*) FROM review_nonces",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(count, 0);
+                Ok(true)
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.json["status"], "committed");
+    drop(client);
     let query = OutcomeQuery {
         request_id: 5,
         space_id: target.0,
@@ -197,4 +220,340 @@ async fn t_conn_6_stale_journal_requires_explicit_gap() {
     fs::write(journal, old).unwrap();
     assert!(Directory::restore_backup(&root, target.0, &backup, false).is_err());
     Directory::restore_backup(&root, target.0, &backup, true).unwrap();
+}
+
+#[tokio::test]
+async fn stale_entries_with_current_checkpoint_requires_gap() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    let backup = temp.path().join("backup");
+    let journal = sharded_path(&root.join("restore"), target.0);
+    let sidecar = journal.with_extension("entries");
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    let old = fs::read(&sidecar).unwrap();
+    commit(
+        &mut owner,
+        target,
+        2,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    drop(owner);
+    server.stop().await;
+    fs::write(sidecar, old).unwrap();
+    assert!(Directory::restore_backup(&root, target.0, &backup, false).is_err());
+    let generation = Directory::restore_backup(&root, target.0, &backup, true).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(journal).unwrap()).unwrap();
+    assert_eq!(json["journal_gap_gen"], generation);
+}
+
+#[tokio::test]
+async fn effect_dispatch_retains_direct_and_prior_rule_origins() {
+    use commonfabric_core_server::connectors::OutboxDispatcher;
+    use commonfabric_core_store::{
+        binding::Store,
+        events::{Admission, EventAdmission, EventTarget},
+        outbox::{Binding, Outbox},
+    };
+    use rusqlite::{Connection, params};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    drop(owner);
+    server.stop().await;
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    let journal = sharded_path(&root.join("restore"), target.0);
+    let sidecar = journal.with_extension("entries");
+    let backup = temp.path().join("backup");
+    let open = || OutboxDispatcher::open(Store::open(&db).unwrap(), Default::default()).unwrap();
+    drop(open());
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    let before = (fs::read(&journal).unwrap(), fs::read(&sidecar).unwrap());
+    let site = EventTarget {
+        instance: [22; 32],
+        handler: 9,
+        owning_row: None,
+    };
+    let actor = id(1);
+    let request = [8u8; 32];
+    let marker = [6u8; 32];
+    // Model sequencer rows at the durable boundary. The triggering session
+    // invocation and the rule's later effect are in distinct batches.
+    for (ingress, batch) in [(101, 41), (102, 42)] {
+        let receipt = call::Outcome {
+            event: Some(vec![ingress; 32]),
+            request: None,
+            generation: 0,
+            observation: None,
+            disposition: call::Disposition::Committed {
+                positions: call::Positions {
+                    space: batch,
+                    user: None,
+                },
+                result: call::Shown::Withheld,
+                minted: vec![],
+            },
+        };
+        let outcome = commonfabric_core_store::log::EventOutcome::Invocation {
+            applied: true,
+            receipt: Box::new(receipt),
+        }
+        .encode()
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events VALUES(?,?,?,?,?,?)",
+            params![ingress, actor, site.encode(), [ingress; 32], batch, outcome],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        before,
+        (fs::read(&journal).unwrap(), fs::read(&sidecar).unwrap())
+    );
+    let rule = EventTarget {
+        owning_row: Some(marker),
+        ..site
+    };
+    conn.execute(
+        "INSERT INTO events(ingress,principal,target,batch) VALUES(103,?,?,41)",
+        params![actor, rule.encode()],
+    )
+    .unwrap();
+    // Retention can trim the source before the rule runs.
+    conn.execute("DELETE FROM events WHERE ingress=101", [])
+        .unwrap();
+    conn.execute("UPDATE events SET batch=42,outcome=(SELECT outcome FROM events WHERE ingress=102) WHERE ingress=103",[]).unwrap();
+    let binding = Binding {
+        grant: [3; 32],
+        idempotent: false,
+        response_label: Default::default(),
+        instance: site.instance,
+        handler: 9,
+        owning_row: None,
+    };
+    conn.execute("INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,expires_at_ms,enqueued_at_ms,repeatable,binding) VALUES(?,42,?,?,?,?,?,?,1,0,?)",params![request,[3u8;32],vec![1u8],commonfabric_core_identity::sha256(&[1]),0,actor,999999,rmp_serde::to_vec_named(&binding).unwrap()]).unwrap();
+    // The dispatcher has only the request's captured origins at reservation.
+    conn.execute("DELETE FROM events WHERE ingress=102", [])
+        .unwrap();
+    drop(conn);
+    let mut outbox = Outbox::open(
+        EventAdmission::open(Store::open(&db).unwrap(), Default::default(), 0, |_| Ok(())).unwrap(),
+    )
+    .unwrap();
+    outbox
+        .reserve(&outbox.request(request).unwrap().unwrap(), 1)
+        .unwrap();
+    drop(outbox);
+    drop(open());
+    Directory::restore_backup(&root, target.0, &backup, false).unwrap();
+    let dispatcher = open();
+    assert!(dispatcher.outbox().ready().unwrap().is_empty());
+    let mut admission =
+        EventAdmission::open(dispatcher.into_store(), Default::default(), 0, |_| Ok(())).unwrap();
+    for ingress in [102u8, 101] {
+        let decision = admission
+            .admit(PrincipalId(actor), site, Some(vec![ingress; 32]), 1, 1)
+            .unwrap();
+        assert!(
+            matches!(decision,Admission::Redelivery{ingress:n,..} if n==u64::from(ingress)),
+            "{ingress}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn save_recovery_returns_the_install_and_ordinary_batches_leave_the_journal_unchanged() {
+    use commonfabric_core_client::{Condition, Save, SourceBundle, parse_lenient};
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let address = parse_lenient(&format!("cf://{}/{}", server.addr, did(&target.0)), None).unwrap();
+    let mut client = signed_client(&server, temp.path()).await;
+    client.remember_space_key(key(10).public_key()).unwrap();
+    let path = sharded_path(&temp.path().join("directory/restore"), target.0);
+    let snapshot = || {
+        (
+            fs::read(&path).unwrap(),
+            fs::read(path.with_extension("entries")).unwrap(),
+        )
+    };
+
+    let source = r#"
+import {pattern, handler, type PatternState, type Default} from '@commonfabric/pattern-language';
+type State = {value: Default<number, 0>};
+const increment = handler<void, State>((_, s) => {
+  s.value = s.value + 1;
+  return s.value;
+});
+export const Counter = pattern((s: PatternState<State>) => ({increment: increment(s), value: s.value}));
+"#;
+    let result = client
+        .send_save(
+            &address,
+            Save {
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source.into())].into(),
+                    lock: None,
+                },
+                condition: Condition::First,
+                check: false,
+                update_lock: false,
+                edits: vec![],
+                event_id: [8; 32],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["status"], "committed", "{result}");
+    let mut next = signed_client(&server, temp.path()).await;
+    let found = next.replay([8; 32]).await.unwrap();
+    assert_eq!(found["status"], "committed", "{found}");
+    assert_eq!(found["result"], result["plan_hash"]);
+    use call::Value;
+    use commonfabric_core_abi::space::arguments;
+    let lineage = hex::decode(result["lineage"].as_str().unwrap()).unwrap();
+    let args = arguments(
+        &[
+            (1, Value::Bytes(lineage)),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        &mut owner,
+        event(target, 10, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    let Outcome::Receipt(receipt) = &created.replies[0].kind else {
+        panic!("{created:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(instance),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("{receipt:?}")
+    };
+    use commonfabric_core_abi::describe::{Describe, Described};
+    let Value::Bytes(instance) = instance else {
+        panic!("{instance:?}")
+    };
+    let app = (target.0, instance.as_slice().try_into().unwrap());
+    let describe = Describe {
+        space: app.0,
+        instance: app.1,
+        request_id: 12,
+    };
+    let desc = Described::decode(&exchange(&mut owner, describe.encode().unwrap()).await).unwrap();
+    let handler = desc
+        .exports
+        .iter()
+        .find(|e| e.name == "increment")
+        .unwrap()
+        .id;
+    let increment = |id| {
+        let mut m = event(app, id, SpaceVerbId::Leave, vec![0; 4], None);
+        m.handler = handler;
+        m.plan = Some(desc.plan_hash.0);
+        m
+    };
+    // The first application event reserves an ingress block. The second
+    // changes rows within that block and has no directory work to do.
+    let first = invoke(&mut owner, increment(11)).await;
+    assert!(
+        matches!(first.outcomes[0].kind, Outcome::Committed { .. }),
+        "{first:?}"
+    );
+    let before = snapshot();
+    let second = invoke(&mut owner, increment(12)).await;
+    assert!(
+        matches!(second.outcomes[0].kind, Outcome::Committed { .. }),
+        "{second:?}"
+    );
+    assert!(snapshot() == before);
+    // Lose the immediate send. A reconnect looks up the short retry key,
+    // then routes the receipt of the replay to this setter.
+    let created = commonfabric_core_client::now();
+    let pending = || {
+        let mut setter = commonfabric_core_client::burst::Setter::for_client(
+            &client,
+            &address,
+            commonfabric_core_protocol::interaction::Target {
+                instance: app.1,
+                handler,
+                owning_row: None,
+            },
+            desc.plan_hash.0,
+        )
+        .unwrap();
+        setter
+            .edit(&key(1), created, [55; 16], 1, 1, vec![0; 4])
+            .unwrap();
+        setter.disconnect();
+        setter
+    };
+    let mut setter = pending();
+    let result = setter
+        .recover_on(&mut next, &address)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result["status"], "committed", "{result}");
+    assert!(setter.pending().is_empty());
+    // An identical pending edit with a lost acknowledgement finds that receipt.
+    let mut lost_ack = pending();
+    let found = lost_ack
+        .recover_on(&mut next, &address)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(found["status"], "committed", "{found}");
+    assert_eq!(found["position"], result["position"]);
+    assert!(found["outcome_target"].is_string());
+    assert!(lost_ack.pending().is_empty());
+    drop((client, next, owner));
+    server.stop().await;
+}
+
+async fn signed_client(server: &Server, path: &Path) -> commonfabric_core_client::Client {
+    use commonfabric_core_client::{Client, Credentials, Journal};
+    Client::connect(
+        &format!("ws://{}", server.addr),
+        Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(path.join("client")),
+        None,
+    )
+    .await
+    .unwrap()
 }

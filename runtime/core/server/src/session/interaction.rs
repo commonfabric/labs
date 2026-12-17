@@ -2,8 +2,11 @@
 use commonfabric_core_identity::{did_from_public_key, sha256, space_digest};
 use commonfabric_core_kernel::trusted::interaction::Verifier;
 use commonfabric_core_protocol::{
-    interaction::{Action, Authority, Body, Signed},
+    administration::Options,
+    interaction::{Action, Authority, Body, Save, Signed},
     protocol::EventMessage,
+    source::{SaveResult, SourceMessage},
+    wire::Writer,
 };
 use std::collections::BTreeMap;
 
@@ -11,7 +14,7 @@ use super::Lease;
 
 #[derive(Default)]
 pub(crate) struct Sequences {
-    // The digest allows a byte-identical busy retry without retaining arguments.
+    pending: BTreeMap<ReplyKey, Ticket>,
     spaces: BTreeMap<[u8; 32], Window>,
 }
 
@@ -21,10 +24,26 @@ struct Window {
     seen: BTreeMap<u64, [u8; 32]>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum ReplyKey {
+    Event(Vec<u8>),
+    Save(u32),
+}
+pub(crate) struct Ticket {
+    space: [u8; 32],
+    seq: u64,
+    digest: [u8; 32],
+}
+pub(crate) enum Invocation {
+    Event(EventMessage, Option<[u8; 16]>),
+    Save(SourceMessage),
+}
 pub(crate) struct VerifiedEvent {
-    pub message: EventMessage,
-    pub branch: Option<u64>,
-    pub after: Option<[u8; 16]>,
+    pub review: Option<Box<commonfabric_core_kernel::trusted::interaction::Review>>,
+    pub request_id: u32,
+    pub message: Invocation,
+    pub options: Options,
+    pub ticket: Ticket,
 }
 
 fn dependencies(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -69,14 +88,7 @@ impl Sequences {
         let Body::Invoke(i) = &signed.body else {
             return None;
         };
-        let Action::Event(event) = &i.action else {
-            return None;
-        };
-        if !matches!(event.authority, Authority::Ordinary | Authority::Space(_))
-            || event
-                .after_burst_id
-                .is_some_and(|id| id == i.client_event_id.as_slice())
-            || event.sealed_burst.is_some()
+        if i.client_event_id.len() > commonfabric_core_protocol::MAX_IDENTIFIER_BYTES
             || i.created_at_ms > (1 << 53) - 1
             || i.event_seq == 0
         {
@@ -101,48 +113,270 @@ impl Sequences {
             return None;
         }
         let space = did_from_public_key(signed.space.as_slice().try_into().ok()?).digest();
+        let ticket = Ticket {
+            space,
+            seq: i.event_seq,
+            digest: sha256(&payload),
+        };
+        if let Action::Save(save) = &i.action {
+            let (msg, mut options) = decode_save(save, signed.request_id, space)?;
+            options.branch = i.branch;
+            options.client_event_id = Some(i.client_event_id.clone());
+            return Some(VerifiedEvent {
+                request_id: signed.request_id,
+                review: None,
+                message: Invocation::Save(msg),
+                options,
+                ticket,
+            });
+        }
+        let Action::Event(event) = &i.action else {
+            return None;
+        };
+        if matches!(event.authority, Authority::Guest(_)) || event.sealed_burst.is_some() {
+            return None;
+        }
         if matches!(event.authority, Authority::Space(_))
-            && (!matches!(event.target.handler, 1..=5 | 7)
+            && (commonfabric_core_protocol::space::reviewed_verb(event.target.handler).is_none()
                 || !directory.reserved_target(space, event.target.instance, event.plan_hash))
         {
             return None;
         }
-        if self.spaces.len() >= 1024 && !self.spaces.contains_key(&space) {
-            return None;
-        }
-        let window = self.spaces.entry(space).or_default();
-        let digest = sha256(&payload);
-        let seq = i.event_seq;
-        if seq <= window.high.saturating_sub(256)
-            || window.seen.get(&seq).is_some_and(|known| *known != digest)
-        {
-            return None;
-        }
-        window.high = window.high.max(seq);
-        window.seen.insert(seq, digest);
-        while window
-            .seen
-            .first_key_value()
-            .is_some_and(|(n, _)| *n <= window.high.saturating_sub(256))
-        {
-            window.seen.pop_first();
-        }
         Some(VerifiedEvent {
-            message: EventMessage {
-                client_event_id: i.client_event_id.clone(),
-                space: space.to_vec(),
-                instance: event.target.instance.to_vec(),
-                plan: Some(event.plan_hash),
-                handler: event.target.handler,
-                created_at_ms: i.created_at_ms as f64,
-                owning_row: event.target.owning_row.map(|r| r.to_vec()),
-                arguments: event.arguments.clone(),
-                session_values: event.session_scope_values.clone(),
-                evidence: matches!(event.authority, Authority::Space(_)).then(|| bytes.to_vec()),
-                dependencies: dependencies(&event.dependencies)?,
+            request_id: signed.request_id,
+            review: match &event.authority {
+                Authority::Reviewed(r) => Some(r.clone()),
+                _ => None,
             },
-            branch: i.branch,
-            after: event.after_burst_id,
+            message: Invocation::Event(
+                EventMessage {
+                    client_event_id: i.client_event_id.clone(),
+                    space: space.to_vec(),
+                    instance: event.target.instance.to_vec(),
+                    plan: Some(event.plan_hash),
+                    handler: event.target.handler,
+                    created_at_ms: i.created_at_ms as f64,
+                    owning_row: event.target.owning_row.map(|r| r.to_vec()),
+                    arguments: event.arguments.clone(),
+                    session_values: event.session_scope_values.clone(),
+                    evidence: (!matches!(event.authority, Authority::Ordinary))
+                        .then(|| bytes.to_vec()),
+                    dependencies: dependencies(&event.dependencies)?,
+                },
+                event.after_burst_id,
+            ),
+            options: Options {
+                branch: i.branch,
+                ..Default::default()
+            },
+            ticket,
         })
+    }
+}
+
+fn decode_save(save: &Save, request_id: u32, space: [u8; 32]) -> Option<(SourceMessage, Options)> {
+    // Reuse the source decoder for the ABI bundle, lock edits and condition.
+    let (&mode, edits) = save.compile_options.split_first()?;
+    let mut w = Writer::message(8);
+    w.u32(request_id).ok()?;
+    w.u32(32).ok()?;
+    w.bytes(&space).ok()?;
+    w.bytes(&save.bundle).ok()?;
+    w.byte(mode).ok()?;
+    w.byte(save.expected_plan_hash.is_some().into()).ok()?;
+    if let Some(hash) = save.expected_plan_hash {
+        w.bytes(&hash).ok()?;
+    }
+    w.u32(u32::from(!edits.is_empty()) + u32::from(!save.condition.is_empty()))
+        .ok()?;
+    for (tag, value) in [(7, save.condition.as_slice()), (14, edits)] {
+        if !value.is_empty() {
+            w.byte(tag).ok()?;
+            w.u32(value.len().try_into().ok()?).ok()?;
+            w.bytes(value).ok()?;
+        }
+    }
+    let raw = w.finish_fields();
+    let (message, options) = SourceMessage::decode_with(&raw)?;
+    if message.encode_with(&options)? != raw {
+        return None;
+    }
+    Some((message, options))
+}
+
+impl Sequences {
+    pub(crate) fn reserve(&mut self, ticket: Ticket, event: Option<&[u8]>, request: u32) -> bool {
+        let key = event.map_or(ReplyKey::Save(request), |id| ReplyKey::Event(id.to_vec()));
+        if let Some(p) = self.pending.get(&key) {
+            return p.digest == ticket.digest;
+        }
+        if self.pending.len() >= 65536
+            || self.spaces.len() >= 1024 && !self.spaces.contains_key(&ticket.space)
+        {
+            return false;
+        }
+        let w = self.spaces.entry(ticket.space).or_default();
+        if ticket.seq <= w.high.saturating_sub(256)
+            || w.seen
+                .get(&ticket.seq)
+                .is_some_and(|digest| *digest != ticket.digest)
+            || self
+                .pending
+                .values()
+                .any(|p| p.space == ticket.space && p.seq == ticket.seq)
+        {
+            return false;
+        }
+        if !w.seen.contains_key(&ticket.seq) {
+            self.pending.insert(key, ticket);
+        }
+        true
+    }
+
+    // Only a durable decision advances the window. Reservations prevent two
+    // concurrent, distinct invocations from claiming the same sequence.
+    fn finish(&mut self, key: ReplyKey, admitted: bool) {
+        let Some(t) = self.pending.remove(&key) else {
+            return;
+        };
+        if !admitted {
+            return;
+        }
+        let w = self.spaces.entry(t.space).or_default();
+        w.high = w.high.max(t.seq);
+        w.seen.insert(t.seq, t.digest);
+        w.seen.retain(|seq, _| *seq > w.high.saturating_sub(256));
+    }
+    pub(crate) fn delivered(&mut self, bytes: &[u8]) {
+        use crate::protocol::{FrameMessage, Outcome};
+        if self.pending.is_empty() {
+            return;
+        }
+        if bytes[5] == 5
+            && let Ok((frame, _)) = FrameMessage::decode_batch(bytes)
+        {
+            for r in frame.replies {
+                self.finish(
+                    ReplyKey::Event(r.client_event_id),
+                    matches!(
+                        r.kind,
+                        Outcome::Receipt(_) | Outcome::Committed { .. } | Outcome::Refused { .. }
+                    ),
+                );
+            }
+        } else if bytes[5] == 10
+            && let Some(SourceMessage::SavePatternResult {
+                request_id, result, ..
+            }) = SourceMessage::decode(bytes)
+        {
+            self.finish(
+                ReplyKey::Save(request_id),
+                matches!(result, SaveResult::Accepted { .. } | SaveResult::Refused),
+            );
+        }
+    }
+}
+
+use crate::protocol::{ClientMessage, FrameMessage, Positions, ServerMessage};
+use commonfabric_core_kernel::trusted::interaction::Review;
+
+#[derive(Default)]
+pub(crate) struct Renders {
+    subscriptions: BTreeMap<u32, (Vec<u8>, Vec<u8>, u32)>,
+    history: BTreeMap<(u64, u32), Render>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Render {
+    pub positions: Positions,
+    pub at: u64,
+    pub labels: [u8; 32],
+    pub projection: [u8; 32],
+}
+
+impl Renders {
+    pub(crate) fn request(&mut self, request: &ClientMessage) {
+        let id = match request {
+            ClientMessage::Subscribe(m) => {
+                if self.subscriptions.len() >= 65536 {
+                    return;
+                }
+                self.subscriptions
+                    .insert(m.sub_id, (m.space.clone(), m.instance.clone(), m.view));
+                m.sub_id
+            }
+            ClientMessage::Unsubscribe(m) => {
+                self.subscriptions.remove(&m.sub_id);
+                m.sub_id
+            }
+            _ => return,
+        };
+        self.history.retain(|(_, sub), _| *sub != id);
+    }
+
+    pub(crate) fn delivered(&mut self, bytes: &[u8], seq: u64, at: u64, validity: u64) {
+        if self.subscriptions.is_empty() || !matches!(bytes[5], 4 | 5) {
+            return;
+        }
+        while self
+            .history
+            .first_key_value()
+            .is_some_and(|(_, r)| at.saturating_sub(r.at) > validity)
+        {
+            self.history.pop_first();
+        }
+        let mut add = |sub, positions, labels: &[u8], projection: &[u8]| {
+            if !self.subscriptions.contains_key(&sub) {
+                return;
+            }
+            if self.history.len() >= 65536 {
+                self.history.pop_first();
+            }
+            self.history.insert(
+                (seq, sub),
+                Render {
+                    positions,
+                    at,
+                    labels: sha256(labels),
+                    projection: sha256(projection),
+                },
+            );
+        };
+        if bytes[5] == 4
+            && let Ok(ServerMessage::First(m)) = ServerMessage::decode(bytes)
+        {
+            add(m.sub_id, m.positions, &m.dictionaries.labels, &m.rows);
+        } else if bytes[5] == 5
+            && let Ok((frame, _)) = FrameMessage::decode_batch(bytes)
+        {
+            for d in frame.deltas {
+                add(d.sub_id, d.positions, &frame.dictionaries.labels, &d.delta);
+            }
+        }
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        event: &EventMessage,
+        r: &Review,
+        now: u64,
+        validity: u64,
+    ) -> Option<Render> {
+        let sub = u32::from_le_bytes(r.path.get(..4)?.try_into().ok()?);
+        let (space, instance, view) = self.subscriptions.get(&sub)?;
+        let render = self.history.get(&(r.render_seq, sub))?;
+        let mut pos = render.positions.space.to_le_bytes().to_vec();
+        if let Some(user) = render.positions.user {
+            pos.extend(user.to_le_bytes());
+        }
+        (*space == event.space
+            && *instance == event.instance
+            && *instance == r.instance_handle
+            && r.row_handle == event.owning_row.as_ref().unwrap_or(instance).as_slice()
+            && r.path.get(4..8)? == view.to_le_bytes()
+            && pos == r.rendered_positions
+            && (render.at..=now).contains(&(event.created_at_ms as u64))
+            && now.checked_sub(render.at)? <= validity)
+            .then(|| render.clone())
     }
 }

@@ -431,6 +431,19 @@ fn query_target(event: &EventMessage, branch: Option<u64>) -> Result<Id> {
     }))
 }
 
+pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f64) -> Result<bool> {
+    let trimmed = result["trimmed_before_ms"]
+        .as_i64()
+        .ok_or("Missing retry floor")?;
+    Ok(
+        generation.is_some_and(|sent| sent > result["generation"].as_u64().unwrap_or_default())
+            || result["journal_gap_gen"]
+                .as_u64()
+                .is_some_and(|gap| generation.is_none_or(|sent| sent < gap))
+            || created < trimmed as f64,
+    )
+}
+
 impl Client {
     pub(crate) async fn submit_labeled(
         &mut self,
@@ -460,6 +473,11 @@ impl Client {
             branch: self.branch,
             request: bytes,
         };
+        let space_id = space(address)?;
+        let public = self.space_keys.lock().unwrap().get(&space_id).cloned();
+        if let Some(bytes) = public {
+            self.remember_space_key(bytes.as_slice().try_into()?)?;
+        }
         let journal = self.journal.clone();
         let entry = tokio::task::spawn_blocking(move || -> Result<_> {
             journal.publish_entry(&entry)?;
@@ -543,7 +561,9 @@ impl Client {
         if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
             return Err(usage("Retry window elapsed").into());
         }
-        if let Some(result) = self.recover_call(&entry).await? {
+        if !self.busy.lock().unwrap().remove(&id)
+            && let Some(result) = self.recover_call(&entry).await?
+        {
             return self.record(entry, result).await;
         }
         self.resolve_instances(&entry).await?;
@@ -552,21 +572,18 @@ impl Client {
 
     // CALL-10. A missing receipt only licenses replay within retained history.
     async fn recover_call(&mut self, entry: &Entry) -> Result<Option<LabeledOutcome>> {
-        let Ok((ClientMessage::Event(event), _, _)) = ClientMessage::decode_scoped(&entry.request)
-        else {
-            return Ok(None);
+        let (created, reviewed) = match ClientMessage::decode_scoped(&entry.request) {
+            Ok((ClientMessage::Event(event), _, _)) => {
+                (event.created_at_ms, event.evidence.is_some())
+            }
+            _ if entry.verb == "save" => (entry.timestamp as f64, false),
+            _ => return Ok(None),
         };
         let mut result = self.query_entry(entry, entry.client_event_id).await?;
         if result.json["status"] == "not-recorded" {
-            let trimmed = result.json["trimmed_before_ms"]
-                .as_i64()
-                .ok_or("Missing retry floor")?;
-            let gap = result.json["journal_gap_gen"].as_u64();
-            let uncertain = gap.is_some_and(|g| entry.sent_generation.is_none_or(|sent| sent < g))
-                || event.created_at_ms < trimmed as f64;
-            if uncertain {
+            if uncertain_miss(&result.json, entry.sent_generation, created)? {
                 result.json["status"] = json!("unknowable");
-            } else if event.evidence.is_some() {
+            } else if reviewed {
                 result.json["status"] = json!("fresh-gesture-required");
             } else {
                 return Ok(None);
@@ -613,16 +630,12 @@ impl Client {
     }
 
     /// Looks up a verb once without recording a receipt or replaying it.
-    /// Saves have no outcome query, so only their local receipt is available.
     pub async fn probe_labeled(&mut self, id: Id) -> Result<Option<LabeledOutcome>> {
         let entry = self.entry(id)?;
         if entry.verb == "save"
-            && matches!(
-                SourceMessage::decode_with(&entry.request),
-                Some((SourceMessage::SavePattern { .. }, _))
-            )
+            && let Some(json) = self.local_receipt(&entry)?
         {
-            return Ok(self.local_receipt(&entry)?.map(|json| LabeledOutcome {
+            return Ok(Some(LabeledOutcome {
                 json,
                 ..Default::default()
             }));
@@ -633,13 +646,26 @@ impl Client {
     }
 
     async fn query_entry(&mut self, entry: &Entry, id: Id) -> Result<LabeledOutcome> {
+        if let Some((SourceMessage::SavePattern { .. }, options)) =
+            SourceMessage::decode_with(&entry.request)
+        {
+            if options.check || options.branch.is_some() {
+                return Err(
+                    usage("Cannot establish a main save outcome for a branch or preview").into(),
+                );
+            }
+            return self
+                .query_labeled(
+                    &parse_lenient(&entry.target, None)?,
+                    content_hash(b"cf-save-v2\0"),
+                    id,
+                )
+                .await;
+        }
         let Ok((ClientMessage::Event(event), _, branch)) =
             ClientMessage::decode_scoped(&entry.request)
         else {
-            return Err(usage(
-                "Only verb calls support outcome. Use replay for save, create or set-root.",
-            )
-            .into());
+            return Err(usage("Use replay for create or set-root.").into());
         };
         let address = parse_lenient(&entry.target, None)?;
         self.query_labeled(&address, query_target(&event, branch)?, id)
@@ -821,6 +847,9 @@ impl Client {
         if id == signer.did().digest() {
             return Ok(Some(signer.public_key().to_vec()));
         }
+        if let Some(key) = self.space_keys.lock().unwrap().get(id) {
+            return Ok(Some(key.clone()));
+        }
         let file = self.journal.0.join(format!("{}.space", hex::encode(id)));
         if !file.try_exists()? {
             return Ok(None);
@@ -832,27 +861,104 @@ impl Client {
         Ok(Some(key))
     }
 
+    fn sign_save(&self, entry: &Entry, bytes: &[u8]) -> Result<Vec<u8>> {
+        use commonfabric_core_protocol::{
+            administration::Options,
+            interaction::{Action, Body, Invocation, Save, Signed},
+        };
+        let session = self.interaction.as_ref().ok_or("Missing signing session")?;
+        let (message, options) = SourceMessage::decode_with(bytes).ok_or("Invalid save")?;
+        let SourceMessage::SavePattern {
+            request_id,
+            ref space,
+            expected_plan_hash,
+            ..
+        } = message
+        else {
+            return Err("Expected save".into());
+        };
+        let space = self.space_key(space)?.ok_or("Missing space public key")?;
+        // Split the canonical source ABI at the lock mode and tagged options.
+        let bare = message.encode().ok_or("Invalid save")?;
+        let mode = bare.len() - 6 - if expected_plan_hash.is_some() { 32 } else { 0 };
+        let field = |opts: Options| -> Result<Vec<u8>> {
+            let frame = message.encode_with(&opts).ok_or("Invalid save option")?;
+            Ok(frame.get(bare.len() + 5..).unwrap_or_default().to_vec())
+        };
+        let mut compile_options = vec![bare[mode]];
+        compile_options.extend(field(Options {
+            edits: options.edits,
+            ..Default::default()
+        })?);
+        let condition = field(Options {
+            condition: options.condition,
+            ..Default::default()
+        })?;
+        let mut signed = Signed {
+            session_slot: session.session_slot,
+            request_id,
+            space,
+            body: Body::Invoke(Invocation {
+                branch: entry.branch,
+                client_event_id: entry.client_event_id.to_vec(),
+                created_at_ms: entry.timestamp,
+                event_seq: self.request_id()?.into(),
+                action: Action::Save(Save {
+                    bundle: bare[50..mode].to_vec(),
+                    compile_options,
+                    expected_plan_hash,
+                    condition,
+                }),
+            }),
+            signature: vec![],
+        };
+        let payload = signed
+            .payload(
+                session.session_anchor,
+                None,
+                commonfabric_core_identity::sha256,
+            )
+            .map_err(|_| "Invalid save payload")?;
+        signed.signature = self.credentials.signer.try_sign(&payload)?[1952..].to_vec();
+        signed.encode().map_err(|_| "Invalid signed save".into())
+    }
+
     fn sign_event(
         &self,
         event: Option<&EventMessage>,
-        branch: Option<u64>,
+        entry: &Entry,
         original: Vec<u8>,
     ) -> Result<Vec<u8>> {
         use commonfabric_core_identity::sha256;
         use commonfabric_core_protocol::interaction::{
             Action, Authority, Body, Event, Invocation, Signed, Target,
         };
-        let (Some(session), Some(m)) = (&self.interaction, event) else {
-            return Ok(original);
-        };
-        let Some(plan_hash) = m.plan else {
-            return Ok(original);
-        };
-        if let Some(proof) = &m.evidence {
-            if Signed::decode(proof).is_ok() {
-                return Ok(proof.clone());
+        let branch = entry.branch;
+        let Some(m) = event else {
+            if matches!(
+                SourceMessage::decode(&original),
+                Some(SourceMessage::SavePattern { .. })
+            ) {
+                return self.sign_save(entry, &original);
             }
             return Ok(original);
+        };
+        let session = self.interaction.as_ref().ok_or("Missing signing session")?;
+        let plan_hash = m.plan.ok_or("Missing signing plan")?;
+        if let Some(proof) = &m.evidence {
+            let signed = Signed::decode(proof).map_err(|_| "Expected signed review evidence")?;
+            let payload = signed
+                .payload(session.session_anchor, None, sha256)
+                .map_err(|_| "Invalid review")?;
+            commonfabric_core_identity::verify_indexed(
+                self.credentials.signer.public_key(),
+                session.session_slot,
+                signed.session_slot,
+                &payload,
+                &signed.signature,
+            )
+            .map_err(|_| "Review belongs to another session")?;
+            return Ok(proof.clone());
         }
         let mut dependencies = Vec::new();
         if !m.dependencies.is_empty() {
@@ -863,9 +969,9 @@ impl Client {
             }
         }
         let signer = &self.credentials.signer;
-        let Some(space) = self.space_key(&m.space)? else {
-            return Ok(original);
-        };
+        let space = self
+            .space_key(&m.space)?
+            .ok_or("Missing space public key")?;
         let request_id = self.request_id()?;
         let mut signed = Signed {
             request_id,
@@ -974,7 +1080,7 @@ impl Client {
         } else {
             (key, bytes)
         };
-        let bytes = self.sign_event(event.as_ref(), entry.branch, bytes)?;
+        let bytes = self.sign_event(event.as_ref(), &entry, bytes)?;
         let reply = match self.exchange(key, bytes).await {
             Ok(reply) => reply,
             Err(e)
@@ -1000,7 +1106,7 @@ impl Client {
                 }
                 next.resolve_instances(&entry).await?;
                 let (key, bytes) = next.reissue(key, entry.request.clone())?;
-                let bytes = next.sign_event(event.as_ref(), entry.branch, bytes)?;
+                let bytes = next.sign_event(event.as_ref(), &entry, bytes)?;
                 let reply = next.exchange(key, bytes).await?;
                 *self = next;
                 reply
@@ -1049,6 +1155,9 @@ impl Client {
                 ..Default::default()
             }
         };
+        if result.json["status"] == "busy" {
+            self.busy.lock().unwrap().insert(id);
+        }
         if matches!(
             result.json["status"].as_str(),
             Some("plan-changed" | "refused" | "undisclosed")

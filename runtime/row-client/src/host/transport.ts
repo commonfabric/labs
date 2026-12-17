@@ -8,9 +8,11 @@ import {
 } from "../identity/mod.ts";
 import {
   checkedWelcome,
+  decodeFailure,
   type Session,
   sessionAnchor,
   signInvocation,
+  signSave,
 } from "../trusted/interaction.ts";
 import { baselineMode } from "../protocol/binary.ts";
 import {
@@ -19,17 +21,37 @@ import {
   decodeClientMessage,
   decodeControl,
   decodeServerMessage,
+  decodeSettled,
   decodeSpaceMessage,
   encodeControl,
   encodeMessage,
   type EndSession,
   type Positions,
+  SETTLED,
   type SubscribeMessage,
   type Welcome,
 } from "../protocol/mod.ts";
 
 /** A nonce advances the same delivery sequence as subscribed frames. */
 export function decodeRowDelivery(bytes: Bytes) {
+  if (bytes[5] === 43) {
+    const failure = decodeFailure(bytes);
+    if (failure.reason !== "stale-render") throw new Error(failure.reason);
+    return {
+      kind: "frame" as const,
+      seq: failure.seq,
+      plans: new Uint8Array(),
+      identifiers: new Uint8Array(),
+      labels: new Uint8Array(),
+      deltas: [],
+      outcomes: [{
+        clientEventId: failure.clientEventId.toHex(),
+        kind: "rejected" as const,
+        reason: { class: "stale-render" as const },
+      }],
+    };
+  }
+  if (bytes[5] === SETTLED) return decodeSettled(bytes);
   const message = decodeServerMessage(bytes);
   if (message.kind !== "unknown" || message.tag !== 29) return message;
   const reply = decodeSpaceMessage(bytes);
@@ -53,7 +75,10 @@ export interface SessionOptions {
   onEnd?: (message: EndSession) => void;
 }
 
-const signers = new WeakMap<WebSocket, (bytes: Bytes) => Bytes>();
+const signers = new WeakMap<
+  WebSocket,
+  (bytes: Bytes, createdAtMs?: bigint) => Bytes
+>();
 const bindings = new WeakMap<WebSocket, Session>();
 
 /** Returns the signing context for this socket until the lease ends. */
@@ -179,7 +204,12 @@ export function authenticateSocket(
           clientNonce: nonce,
           signingKey: key.did,
           signature,
-          understands: options.understands ?? ["base", "presence"],
+          understands: [
+            ...new Set([
+              ...(options.understands ?? ["base", "presence"]),
+              "d52",
+            ]),
+          ],
           requires: options.requires ?? ["base"],
           scope: options.scope,
           chain: options.chain ? [...options.chain] : [],
@@ -210,18 +240,18 @@ export function authenticateSocket(
             spaces.set(didFromPublicKey(publicKey), publicKey.slice());
           }
           let seq = 0n;
-          signers.set(socket, (bytes) => {
+          signers.set(socket, (bytes, createdAtMs) => {
             const event = decodeClientMessage(bytes);
-            if (
-              event.kind !== "event" || event.evidence || !event.planHash ||
-              event.space.length !== 64
-            ) return bytes;
+            if (event.kind !== "event" && event.kind !== "save") {
+              throw new Error("Expected invocation");
+            }
             const space = spaces.get(
               didFromDigest(Uint8Array.fromHex(event.space)),
             );
-            return space
+            if (!space) throw new Error("Missing space public key");
+            return event.kind === "event"
               ? signInvocation(event, space, binding, key, ++seq, 0)
-              : bytes;
+              : signSave(event, space, binding, key, ++seq, createdAtMs);
           });
         }
         active = true;
@@ -279,11 +309,14 @@ export interface RowTransport {
   /** Authenticated limits for this connection. */
   readonly welcome?: Welcome;
 
+  /** Maps a host sequence back to the signed session delivery. */
+  deliverySequence?(seq: bigint): bigint;
+
   /** Registers the listener and reports the initial connection state inline. */
   listen(listener: RowTransportListener): () => void;
 
   /** Sends one message if connected and returns whether it was accepted. */
-  send(bytes: Bytes): boolean;
+  send(bytes: Bytes, createdAtMs?: bigint): boolean;
 
   /** Releases the connection permanently. */
   close(): void;
@@ -403,6 +436,11 @@ export class WebSocketRowTransport implements RowTransport {
     return welcome;
   }
 
+  /** @inheritDoc */
+  deliverySequence(seq: bigint) {
+    return seq + this.#offset;
+  }
+
   /** Attaches the socket for the next connection. */
   connect(socket: WebSocket): void {
     if (this.#closed) throw new Error("Row transport is closed");
@@ -455,7 +493,7 @@ export class WebSocketRowTransport implements RowTransport {
   }
 
   /** @inheritDoc */
-  send(bytes: Bytes): boolean {
+  send(bytes: Bytes, createdAtMs?: bigint): boolean {
     const socket = this.#socket;
     if (socket?.readyState !== WebSocket.OPEN) return false;
     if (bytes[5] === 37 && socket.bufferedAmount > 0) return false;
@@ -490,7 +528,17 @@ export class WebSocketRowTransport implements RowTransport {
         this.#reset.delete(request.subId);
       }
     }
-    if (bytes[5] === 3) bytes = signers.get(socket)?.(bytes) ?? bytes;
+    if (bytes[5] === 3 || bytes[5] === 8) {
+      const invocation = decodeClientMessage(bytes);
+      if (
+        invocation.kind === "event" ||
+        invocation.kind === "save" && !invocation.check
+      ) {
+        const sign = signers.get(socket);
+        if (!sign) throw new Error("Missing signing session");
+        bytes = sign(bytes, createdAtMs);
+      }
+    }
     socket.send(bytes);
     return true;
   }

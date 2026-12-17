@@ -129,7 +129,7 @@ class Opening {
       clientNonce: this.nonce,
       signingKey: this.key.did,
       signature,
-      understands: ["base", "presence"],
+      understands: ["base", "presence", "d52"],
       requires: ["base"],
       chain: chain.map(encodeDelegation),
       scope: scope && encodeScope(scope),

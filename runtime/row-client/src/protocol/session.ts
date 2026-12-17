@@ -241,7 +241,7 @@ export function decodeControl(bytes: Bytes): Control {
   if (lastTag === undefined) throw new TypeError("Unknown session control");
   const fields = new Map<number, Bytes>();
   const route = new FrameReader(body, "payload").endMessage((tag, b) => {
-    if (tag < 1 || tag > lastTag) return;
+    if (tag < 1 || (tag > lastTag && !(kind === 15 && tag === 14))) return;
     if (fields.has(tag)) throw new TypeError("Duplicate session field");
     fields.set(tag, b);
   });

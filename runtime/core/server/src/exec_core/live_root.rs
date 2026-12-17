@@ -114,8 +114,8 @@ impl Window {
     }
 
     pub fn revert(&mut self, remaining: Option<Projection>) -> Option<Change> {
-        let before = self.live.as_ref()?;
-        if Some(&before.projection) == remaining.as_ref() {
+        let before = self.live.as_ref().map(|overlay| &overlay.projection);
+        if before == remaining.as_ref() {
             return None;
         }
         self.update(remaining.unwrap_or_else(|| self.durable.clone()));
