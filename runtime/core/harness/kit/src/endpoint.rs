@@ -979,6 +979,7 @@ mod tests {
         let endpoint = start();
         let before = clock::now();
         ask(&endpoint, "POST", "/calls", &call("c1", "confirm_order"));
+        assert!(endpoint.settle_writes());
         let Address::Loopback(address) = endpoint.address() else {
             unreachable!("the endpoint listens on a loopback address");
         };
