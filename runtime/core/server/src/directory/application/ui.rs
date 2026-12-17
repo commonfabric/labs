@@ -1350,25 +1350,42 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
     Some(())
 }
 
-/// Combines checked projections for one author without sharing mount
-/// lifetimes across the subscriptions in the frame.
-pub(in crate::directory) fn include_engine(
+/// Keeps the row bindings together and the mount ranges aligned with
+/// their browser deltas when one commit reaches both kinds of subscription.
+pub(in crate::directory) fn combine_deliveries(
     batch: &mut crate::protocol::FrameMessage,
-    delivery: crate::queue::FrameDelivery,
+    engine: Option<crate::queue::FrameDelivery>,
+    mut rows: crate::queue::FrameDelivery,
     policies: &mut Vec<std::ops::Range<usize>>,
 ) -> Option<()> {
+    let mut engine_policies = None;
+    if let Some(delivery) = engine {
+        if batch.deltas.is_empty() {
+            batch.dictionaries = delivery.dictionaries;
+        } else {
+            merge_classes(&mut batch.dictionaries, &delivery.dictionaries)?;
+            engine_policies = Some(delivery.dictionaries.identifiers);
+        }
+        batch.deltas.extend(delivery.deltas);
+    }
+    let bindings = rows.dictionaries.identifiers;
     if batch.deltas.is_empty() {
-        batch.dictionaries = delivery.dictionaries;
-    } else {
-        let (identifiers, ranges) = commonfabric_core_abi::join_frame_policies(
-            &batch.dictionaries.identifiers,
-            &delivery.dictionaries.identifiers,
-        )?;
-        merge_classes(&mut batch.dictionaries, &delivery.dictionaries)?;
+        batch.dictionaries.identifiers = bindings;
+    } else if engine_policies.is_some() || !bindings.is_empty() {
+        let directory = batch.dictionaries.identifiers.as_slice();
+        let tables = match engine_policies.as_deref() {
+            Some(engine) => &[directory, engine][..],
+            None => &[directory][..],
+        };
+        let (identifiers, ranges) =
+            commonfabric_core_abi::join_frame_identifiers(tables, &bindings)?;
         batch.dictionaries.identifiers = identifiers;
         *policies = ranges;
     }
-    batch.deltas.extend(delivery.deltas);
+    if !rows.deltas.is_empty() {
+        batch.deltas.append(&mut rows.deltas);
+        policies.resize(batch.deltas.len(), 0..0);
+    }
     Some(())
 }
 

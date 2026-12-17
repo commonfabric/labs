@@ -352,16 +352,37 @@ pub fn join_frame_policies(
     first: &[u8],
     second: &[u8],
 ) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
-    let mut entries = super::policy_entries(first).ok()?;
-    entries.extend(super::policy_entries(second).ok()?);
+    join_frame_identifiers(&[first, second], &[])
+}
+
+/// Combines browser dictionaries and preserves each fixed-width row binding.
+/// Returned byte ranges cover only the base policies, in browser delta order.
+#[cfg(feature = "tooling")]
+pub fn join_frame_identifiers(
+    tables: &[&[u8]],
+    bindings: &[u8],
+) -> Option<(Vec<u8>, Vec<std::ops::Range<usize>>)> {
+    let mut entries = Vec::new();
+    for table in tables {
+        entries.extend(super::policy_entries(table).ok()?);
+    }
     let policies = entries
         .iter()
         .map(|(id, p)| Some((*id, p.as_ref()?)))
         .collect::<Option<Vec<_>>>()?;
     let mut table = Writer::payload();
+    let mut start = 4;
+    if !bindings.is_empty() {
+        if !bindings.len().is_multiple_of(super::ROW_BINDING_BYTES) {
+            return None;
+        }
+        table.bytes(&super::MIXED_FRAME).ok()?;
+        count(&mut table, bindings.len() / super::ROW_BINDING_BYTES).ok()?;
+        table.bytes(bindings).ok()?;
+        start += 8 + bindings.len();
+    }
     count(&mut table, policies.len()).ok()?;
     let mut ranges = Vec::with_capacity(policies.len());
-    let mut start = 4;
     let mut seen = BTreeSet::new();
     for &(id, p) in &policies {
         if !seen.insert(id) {

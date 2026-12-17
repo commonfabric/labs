@@ -32,7 +32,10 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
-    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
+    protocol::{
+        ClientMessage, FirstMessage, FrameMessage, Outcome, ReasonClass, ServerMessage,
+        SubscribeMessage, ViewWindow,
+    },
 };
 use commonfabric_core_store::{
     binding::{SourceFiles, SourcePlan, Store},
@@ -95,7 +98,7 @@ async fn expect_subscription_update(
     subscriptions: &[u32],
     author: Option<u8>,
     text: &str,
-) {
+) -> FrameMessage {
     let message = socket::receive(tab).await;
     let ServerMessage::Frame(frame) = message else {
         panic!("{message:?}")
@@ -125,6 +128,7 @@ async fn expect_subscription_update(
         written.delta.windows(expected.len()).any(|w| w == expected),
         "{frame:?}"
     );
+    frame
 }
 
 fn compile_board(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
@@ -270,26 +274,30 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     task.await.unwrap().unwrap();
 }
 
-#[tokio::test]
-async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() {
-    let (dir, root_hash, root_lock, _) = seed_board();
+/// The optional space wish makes Inbox depend on the Topics root.
+fn install_inbox(dir: &std::path::Path) -> (PlanHash, PlanLock, [u8; 32]) {
     let source = r#"
 import {
   handler, pattern, UI, type Default, type PatternState, type Wish,
 } from "@commonfabric/pattern-language";
-type Board = { title: Default<string, "">; topic?: Wish<string, "space", "topic"> };
+type Board = {
+  title: Default<string, "">;
+  entries: Default<{ name: string }[], []>;
+  topic?: Wish<string, "space", "topic">;
+};
 const file = handler<void, Pick<Board, "title">>((_, s) => {
   s.title = "Filed";
 });
 export const Inbox = pattern((s: PatternState<Board>) => ({
   file: file(s),
+  listing: s.entries.slice(0, 10),
   [UI]: <span>{s.topic ?? s.title}</span>
 }));
 "#;
     let compiled = compile_board(source);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
-    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let mut store = Store::open(installed::path(dir, 7)).unwrap();
     let files = SourceFiles {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
@@ -326,22 +334,15 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
         .instance_id;
     core.into_store().unwrap().park().unwrap();
 
-    let (addr, stop, task) = installed::serve(dir.path()).await;
-    let view = lock.views.active["entry#Inbox.[UI]"];
-    let (mut browser, _) = socket::connect_view(
-        addr,
-        7,
-        root_hash,
-        1,
-        false,
-        root_lock.views.active["entry#Topics.[UI]"],
-    )
-    .await;
+    (hash, lock, *other.as_bytes())
+}
+
+async fn subscribe_inbox(browser: &mut socket::Socket, other: [u8; 32], view: u32) -> FirstMessage {
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 2,
         request_id: 43,
         space: installed::id(7).to_vec(),
-        instance: other.as_bytes().to_vec(),
+        instance: other.to_vec(),
         view,
         parameters: vec![],
         window: ViewWindow {
@@ -356,15 +357,34 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
         .send(Message::Binary(request.encode().unwrap().into()))
         .await
         .unwrap();
-    let first = socket::receive(&mut browser).await;
-    assert!(
-        matches!(&first, ServerMessage::First(f) if f.sub_id == 2),
-        "{first:?}"
-    );
+    let first = socket::receive(browser).await;
+    let ServerMessage::First(first) = first else {
+        panic!("{first:?}")
+    };
+    assert_eq!(first.sub_id, 2);
+    first
+}
+
+#[tokio::test]
+async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() {
+    let (dir, root_hash, root_lock, _) = seed_board();
+    let (hash, lock, other) = install_inbox(dir.path());
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Inbox.[UI]"];
+    let (mut browser, _) = socket::connect_view(
+        addr,
+        7,
+        root_hash,
+        1,
+        false,
+        root_lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    subscribe_inbox(&mut browser, other, view).await;
 
     let mut event = socket::browser_event(&browser, 7, hash, &[8; 32]);
     event.subscription = 2;
-    event.instance = other.as_bytes().to_vec();
+    event.instance = other.to_vec();
     event.arguments.clear();
     event.handler = HandlerId(lock.exports.active["verb:entry#Inbox.file"]);
     send(&mut browser, &event).await;
@@ -384,6 +404,55 @@ export const Inbox = pattern((s: PatternState<Board>) => ({
         receipt(&mut browser, &event).await,
         Outcome::Committed { .. }
     ));
+    drop(browser);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn engine_ui_and_exported_view_advance_with_one_retryable_receipt() {
+    let (dir, root_hash, root_lock, _) = seed_board();
+    let (hash, lock, other) = install_inbox(dir.path());
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let (mut browser, ui) = socket::connect_view(
+        addr,
+        7,
+        root_hash,
+        1,
+        false,
+        root_lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let export = lock.views.active["entry#Inbox.listing"];
+    let first = subscribe_inbox(&mut browser, other, export).await;
+    let binding = &first.dictionaries.identifiers;
+    assert_eq!(binding.len(), 73);
+    assert_eq!(&binding[36..68], &hash.0);
+    assert_eq!(&binding[68..72], &export.to_le_bytes());
+
+    let mut root = socket::browser_event(&browser, 7, root_hash, &[9; 32]);
+    root.arguments.clear();
+    root.handler = HandlerId(root_lock.exports.active["verb:entry#Topics.file"]);
+    send(&mut browser, &root).await;
+    let frame = expect_subscription_update(&mut browser, &[1, 2], Some(9), "Filed").await;
+    let engine = frame.deltas.iter().find(|d| d.sub_id == 1).unwrap();
+    assert!(engine.positions.space > ui.positions.space);
+    let row = frame.deltas.iter().find(|d| d.sub_id == 2).unwrap();
+    assert!(row.positions.space > first.positions.space, "{row:?}");
+    assert_eq!(&frame.dictionaries.identifiers[8..81], binding);
+
+    // The browser consumes only the UI baseline and the mixed frame.
+    // Give those two deliveries consecutive browser ordinals.
+    let mut core = Core::default();
+    let mut mixed = frame.clone();
+    mixed.seq = ui.seq + 1;
+    for message in [ServerMessage::First(ui), ServerMessage::Frame(mixed)] {
+        let result = core.deliver(&message.encode().unwrap());
+        assert!(result.starts_with(b"CRAB\x01\x00"), "{result:?}");
+    }
+
+    send(&mut browser, &root).await;
+    assert_eq!(receipt(&mut browser, &root).await, frame.outcomes[0].kind);
     drop(browser);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();

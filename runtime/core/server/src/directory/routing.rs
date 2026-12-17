@@ -3359,6 +3359,7 @@ impl Live {
                 };
 
                 let mut batch = frame();
+                let mut rows = FrameDelivery::default();
                 let mut ended = Vec::new();
                 let mut policies = Vec::new();
                 // Preserve atomic multi-demand frames and enqueue each author
@@ -3436,7 +3437,17 @@ impl Live {
                         }
                         _ => {}
                     }
-                    let tables = &mut batch.dictionaries;
+                    // Row bindings are fixed-width records. Only browser
+                    // subscriptions contribute to the counted policy table.
+                    let browser = demand
+                        .application
+                        .as_ref()
+                        .is_some_and(|read| read.is_browser());
+                    let tables = if browser {
+                        &mut batch.dictionaries
+                    } else {
+                        &mut rows.dictionaries
+                    };
                     let before = (
                         tables.plans.len(),
                         tables.identifiers.len(),
@@ -3476,10 +3487,13 @@ impl Live {
                             tables.labels.truncate(before.2);
                             return true;
                         }
-                        // The wire combines policies from several subscriptions.
-                        // Keep the boundaries for per-subscription mount lifetimes.
-                        policies.push(before.1..tables.identifiers.len());
-                        batch.deltas.push(SubscriptionDelta {
+                        let deltas = if browser {
+                            policies.push(before.1..tables.identifiers.len());
+                            &mut batch.deltas
+                        } else {
+                            &mut rows.deltas
+                        };
+                        deltas.push(SubscriptionDelta {
                             sub_id: sub,
                             request_id: None,
                             positions: demand.positions(self.positions_for(&peer, demand.branch)),
@@ -3494,9 +3508,8 @@ impl Live {
                     }
                 });
                 batch.replies.extend(outcome);
-                if let Some(delivery) = delivery
-                    && super::application::include_engine(&mut batch, delivery, &mut policies)
-                        .is_none()
+                if super::application::combine_deliveries(&mut batch, delivery, rows, &mut policies)
+                    .is_none()
                 {
                     peer.closed.cancel();
                     return false;
