@@ -36,6 +36,11 @@ impl super::chain::Verified {
         self.signed(event, |proof| proof.render_deadline).flatten()
     }
 
+    pub(crate) fn signature_len(&self, event: &EventMessage) -> usize {
+        self.signed(event, |proof| proof.signature.len())
+            .unwrap_or_default()
+    }
+
     pub(crate) fn invocation_proof(
         &self,
         event: &EventMessage,

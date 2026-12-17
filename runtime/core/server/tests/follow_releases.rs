@@ -418,3 +418,88 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
         );
     }
 }
+
+#[test]
+fn merge_installs_the_rehearsed_release_with_its_apply_signature() {
+    use commonfabric_core_store::{history::Branch, log::read_batch, signers};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    fs::write(root.join("main.tsx"), ROOT).unwrap();
+    let s = Server::start(root, &cli);
+    let publisher = s.call(1, &["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let saved = s.call(1, &["save", source, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+    let consumer = s.call(1, &["create"]);
+    let space = consumer["address"].as_str().unwrap();
+    let follow = s.call(
+        1,
+        &[
+            "follow",
+            space,
+            lineage,
+            "--source",
+            source,
+            "--publisher",
+            &did(1),
+            "--mode",
+            "review",
+            "--hold-ms",
+            "0",
+        ],
+    );
+    let branch = s.call(1, &["branch", space, &follow["position"].to_string()]);
+    let id = branch["branch"].as_u64().unwrap();
+    s.call(
+        1,
+        &["apply", space, lineage, "1", "--branch", &id.to_string()],
+    );
+    drop(s);
+    let path = database(root, space);
+    let owner = SigningKey::from_seed(&[1; 32]);
+    let original = {
+        let store = Store::open(&path).unwrap();
+        let branch = Branch::open(&store, PrincipalId(owner.did().digest()), id).unwrap();
+        let [apply] = branch.events() else {
+            panic!("Expected one rehearsal")
+        };
+        assert_eq!(
+            apply.signature.as_ref().unwrap().len(),
+            commonfabric_core_identity::SIGNATURE_LEN
+        );
+        assert_eq!(
+            store
+                .read(|s| signers::by_id(s, apply.signer_id.unwrap()))
+                .unwrap()
+                .as_ref(),
+            Some(owner.public_key())
+        );
+        apply.clone()
+    };
+    let s = Server::start(root, &cli);
+    let space = s.address(space);
+    let merge = s.call(1, &["merge", &space, &id.to_string()]);
+    assert!(
+        s.call(1, &["lineages", &space])
+            .to_string()
+            .contains(saved["plan_hash"].as_str().unwrap()),
+        "{merge}"
+    );
+    drop(s);
+    Store::open(path)
+        .unwrap()
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [apply] = batch.events.as_slice() else {
+                panic!("Expected a replayed release")
+            };
+            assert!(apply.outcome.applied());
+            assert_eq!(apply.signer_id, original.signer_id);
+            assert_eq!(apply.signature, original.signature);
+            Ok(())
+        })
+        .unwrap();
+}

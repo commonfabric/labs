@@ -1040,17 +1040,31 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
             Some(proof.clone()),
         )
         .unwrap();
-    source
-        .read(|snapshot| {
-            Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
-                snapshot,
-                0,
-                1,
-                &mut |_, _, _| Ok(writes(vec![], &[])),
-                BatchOptions::default(),
-            )
-        })
-        .unwrap();
+    let drain = |store: &mut Store, keep_from| {
+        let policy = commonfabric_core_store::binding::Retention {
+            keep_from,
+            now_ms: 10_000,
+            retry_window_ms: 0,
+            vacuum_pages: 64,
+        };
+        while store.retain_and_reclaim(policy).unwrap().cleanup_pending {}
+    };
+    // The snapshot only has the step left to supply its large value.
+    source.write(|w| w.discard_branch(7)).unwrap();
+    drain(&mut source, 1);
+    for _ in 0..2 {
+        source
+            .read(|snapshot| {
+                Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    1,
+                    &mut |_, _, _| Ok(writes(vec![], &[])),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+    }
     let restored = Branch::open(&dest, WRITER, 7).unwrap();
     assert_eq!(restored.events(), branch.events());
     let event = &restored.events()[0];
@@ -1060,4 +1074,90 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
             .unwrap(),
         Some(proof.key)
     );
+
+    dest.write(|w| w.discard_branch(7)).unwrap();
+    for (store, name) in [(&mut dest, "dest"), (&mut source, "source")] {
+        drain(store, 1);
+        let db = rusqlite::Connection::open(dir.path().join(name)).unwrap();
+        let refs = || {
+            db.query_row("SELECT coalesce(sum(refs),0) FROM blobs", [], |r| {
+                r.get::<_, u64>(0)
+            })
+            .unwrap()
+        };
+        assert_eq!(refs(), 1);
+        submit(store, 3, writes(vec![], &[]));
+        submit(store, 4, writes(vec![], &[]));
+        drain(store, 3);
+        assert_eq!(refs(), 0);
+    }
+}
+
+#[test]
+fn embedded_branch_steps_recover_without_a_source_blob() {
+    use serde_bytes::ByteBuf;
+
+    #[derive(serde::Serialize)]
+    enum LegacyStep {
+        Branch(u64, u64, ByteBuf, Vec<ByteBuf>),
+        ReservedBranch(u64, u64, ByteBuf, Vec<ByteBuf>, u64),
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source");
+    let mut source = setup(&path);
+    submit(&mut source, 1, writes(vec![], &[]));
+    let mut branch = Branch::fork(&mut source, WRITER, 7, 1).unwrap();
+    let mut input = event(2);
+    let body = vec![7; 8192];
+    input.arguments[0].value = body.clone();
+    branch
+        .record(&mut source, input, writes(vec![], &[]))
+        .unwrap();
+    drop(source);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let entry: Vec<u8> = db
+        .query_row(
+            "SELECT v FROM meta WHERE k LIKE 'branch/%' ORDER BY k DESC LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    db.execute("DELETE FROM meta WHERE k LIKE 'branch/%'", [])
+        .unwrap();
+    db.execute("DELETE FROM blobs", []).unwrap();
+    for (name, step) in [
+        (
+            "original",
+            LegacyStep::Branch(7, 1, entry.clone().into(), vec![body.clone().into()]),
+        ),
+        (
+            "reserved",
+            LegacyStep::ReservedBranch(7, 1, entry.into(), vec![body.into()], 2),
+        ),
+    ] {
+        db.execute(
+            "UPDATE meta SET v=? WHERE k=(SELECT max(k) FROM meta WHERE k LIKE 'step/%')",
+            [rmp_serde::to_vec(&step).unwrap()],
+        )
+        .unwrap();
+        let mut dest = setup(&dir.path().join(name));
+        Store::open(&path)
+            .unwrap()
+            .read(|snapshot| {
+                Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
+                    snapshot,
+                    0,
+                    1,
+                    &mut |_, _, _| Ok(writes(vec![], &[])),
+                    BatchOptions::default(),
+                )
+            })
+            .unwrap();
+        assert_eq!(
+            Branch::open(&dest, WRITER, 7).unwrap().events(),
+            branch.events()
+        );
+    }
 }

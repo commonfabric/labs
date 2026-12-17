@@ -41,6 +41,12 @@ type Prepared = (EventOverlay, Vec<OutboxRequest>, Effects);
 mod issues;
 
 #[derive(Clone, Copy)]
+pub(super) enum Origin<'a> {
+    Live(&'a CreationPolicy),
+    Replay([u8; 32]),
+}
+
+#[derive(Clone, Copy)]
 pub(super) enum Input<'a> {
     Issue(
         Option<&'a Peer>,
@@ -52,7 +58,7 @@ pub(super) enum Input<'a> {
     Notice(&'a BTreeMap<u32, String>),
     Member(RuleId, commonfabric_core_ir::identity::Id),
     Demand(&'a Peer, &'a super::demand::Activation),
-    Verb(&'a Peer, &'a EventMessage, Role, Option<&'a CreationPolicy>),
+    Verb(&'a Peer, &'a EventMessage, Role, Origin<'a>),
     Response(&'a ResponseEvent),
 }
 
@@ -191,7 +197,7 @@ impl Live {
         let (mut overlay, requests, effects) =
             binding::Reader::with_snapshot(&self.reader, time / 1000, || {
                 self.execution().prepare(
-                    Input::Verb(peer, &message, role, Some(settings)),
+                    Input::Verb(peer, &message, role, Origin::Live(settings)),
                     &installed,
                     instance,
                     handler,
@@ -398,7 +404,7 @@ impl Live {
             let prepared =
                 binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
                     self.execution().prepare(
-                        Input::Verb(peer, &message, role, Some(settings)),
+                        Input::Verb(peer, &message, role, Origin::Live(settings)),
                         &installed,
                         instance,
                         handler,
@@ -866,7 +872,7 @@ impl Live {
                     Err(ReasonClass::Evidence)
                 } else {
                     execution.run(
-                        Input::Verb(peer, message, required, Some(settings)),
+                        Input::Verb(peer, message, required, Origin::Live(settings)),
                         &installed,
                         instance,
                         handler,
@@ -994,6 +1000,7 @@ impl Live {
                             message: Some(message),
                             generation: self.generation,
                             signed: signed.as_ref(),
+                            replay: false,
                         });
                         let plan = Some(&*installed.plan);
                         // How much a handler wrote depends on what it read
@@ -1656,9 +1663,13 @@ impl Execution<'_> {
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
         }
         let mut claim = None;
-        if let Input::Verb(peer, message, _, settings) = input {
+        if let Input::Verb(peer, message, _, origin) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
-            caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
+            let (key, settings) = match origin {
+                Origin::Live(settings) => (peer.session.session_signing_key, Some(settings)),
+                Origin::Replay(key) => (key, None),
+            };
+            caller.bind_session_key(did(&key).as_str().into());
             let target = if plan
                 .policies
                 .values()
@@ -3475,6 +3486,7 @@ struct Caller<'a> {
     message: Option<&'a EventMessage>,
     generation: u64,
     signed: Option<&'a SignedBy>,
+    replay: bool,
 }
 
 /// Admission and evaluation run under the directory lock. The authority
@@ -3515,10 +3527,12 @@ fn commit(
         )),
         _ => return Err(binding::Error::Format("Invalid application claims")),
     };
+    let actor = PrincipalId(queued.principal);
+    let origin = caller.filter(|c| !c.replay).map(|c| c.peer);
     if let Some(child) = &effects.child
-        && let Some(Caller { peer, .. }) = caller
+        && caller.is_some()
     {
-        child.prepare(store, peer.session.principal)?;
+        child.prepare(store, actor)?;
     }
     let text = ExecSpaceCore::directory_text(
         store,
@@ -3559,8 +3573,8 @@ fn commit(
     // A new device grant can start within this coarse execution tick.
     // Check its actual validity at commit, including any durable clock floor.
     let ingress = queued.ingress;
-    let proof = caller
-        .and_then(|caller| caller.peer.provenance())
+    let proof = origin
+        .and_then(Peer::provenance)
         .or_else(|| effects.refused_writer.clone());
     let signed = caller.and_then(|caller| caller.signed);
     let mut prepare = text.prepare();
@@ -3602,12 +3616,12 @@ fn commit(
                 if let Some(proof) = proof {
                     writer.record_provenance(ingress, &proof)?;
                 }
-                if let Some(Caller { peer, .. }) = caller {
+                if caller.is_some() {
                     effects.commit(
                         writer,
                         ingress,
-                        peer.session.principal,
-                        peer.creator_delegate(),
+                        actor,
+                        origin.and_then(Peer::creator_delegate),
                     )?;
                 }
                 text.write(writer)
@@ -3714,16 +3728,10 @@ impl super::Worker {
         if matches!(receipt.disposition, Disposition::PlanChanged) {
             return Ok(event.outcome.clone());
         }
-        let signed = match (event.signer_id, &event.signature) {
-            (Some(id), Some(signature)) => Some(SignedBy {
-                key: store
-                    .read(|s| commonfabric_core_store::signers::by_id(s, id))?
-                    .ok_or(binding::Error::Format("Missing branch signer"))?,
-                signature: signature.clone(),
-            }),
-            (None, None) => None,
-            _ => return Err(invalid.into()),
-        };
+        let signed = store.read(|s| commonfabric_core_store::signers::for_event(s, event))?;
+        let signing_key = signed.as_ref().map_or(event.principal, |proof| {
+            commonfabric_core_identity::did_from_public_key(&proof.key).digest()
+        });
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
@@ -3763,11 +3771,7 @@ impl super::Worker {
             return Err(ReasonClass::Policy.into());
         }
         let time = (now() / 1000 * 1000) as i64;
-        let mut key = b"cf-space/merge/".to_vec();
-        key.extend(branch.to_le_bytes());
-        key.extend(event.ingress.to_le_bytes());
-        key.extend(event.random_seed);
-        let key = commonfabric_core_ir::bundle::content_hash(&key).to_vec();
+        let key = crate::directory::branch::merge_key(branch, event);
         let target = EventTarget {
             instance,
             handler: verb,
@@ -3823,7 +3827,7 @@ impl super::Worker {
         };
         let prepared = execution
             .run(
-                Input::Verb(peer, &message, required, None),
+                Input::Verb(peer, &message, required, Origin::Replay(signing_key)),
                 &installed,
                 instance,
                 handler,
@@ -3856,6 +3860,7 @@ impl super::Worker {
                 message: Some(&message),
                 generation,
                 signed: signed.as_ref(),
+                replay: true,
             }),
         )?;
         self.pending |= !report.outbox.is_empty();

@@ -28,6 +28,8 @@ pub(crate) enum Step {
         Vec<serde_bytes::ByteBuf>,
         u64,
     ),
+    // The encoded entry contains the hashes for both arguments and rows.
+    ReferencedBranch(u64, u64, #[serde(with = "serde_bytes")] Vec<u8>, u64),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -169,9 +171,14 @@ impl Step {
                 release::reclaim_page(w, LineageId(*lineage), *limit)?;
             }
             Self::Fork(id, base) => w.fork_branch(*id, *base)?,
+            Self::ReferencedBranch(id, sequence, entry, bound) => {
+                crate::history::replay_branch_inputs(w, source, entry, None)?;
+                advance_ingress(w.db(), *bound)?;
+                w.append_branch(*id, *sequence, entry)?;
+            }
             Self::Branch(id, sequence, entry, blobs)
             | Self::ReservedBranch(id, sequence, entry, blobs, _) => {
-                let ingress = crate::history::replay_branch_inputs(w, source, entry, blobs)?;
+                let ingress = crate::history::replay_branch_inputs(w, source, entry, Some(blobs))?;
                 let bound = if let Self::ReservedBranch(.., bound) = self {
                     *bound
                 } else {
@@ -189,10 +196,23 @@ impl Step {
 // Retire only one page per maintenance commit, even after a large rewrite.
 pub(super) fn retire(db: &Database, floor: u64) -> Result<bool> {
     let before = prefix(meta(db, "generation")?, floor.saturating_sub(1));
-    Ok(db.execute(
-        "DELETE FROM meta WHERE k=(SELECT k FROM meta WHERE k>='step/' AND k<? ORDER BY k LIMIT 1)",
-        [before],
-    )? != 0)
+    let Some((key, bytes)) = db
+        .query(
+            "SELECT k,v FROM meta WHERE k>='step/' AND k<? ORDER BY k LIMIT 1",
+            [before],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?
+        .pop()
+    else {
+        return Ok(false);
+    };
+    if let Step::ReferencedBranch(_, _, entry, _) = from_bytes(&bytes)? {
+        for hash in crate::history::step_blobs(&entry)? {
+            retire_blob(db, &hash)?;
+        }
+    }
+    db.execute("DELETE FROM meta WHERE k=?", [key])?;
+    Ok(true)
 }
 
 pub(crate) fn replay(

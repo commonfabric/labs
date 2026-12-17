@@ -91,16 +91,25 @@ impl Entry {
     }
 }
 
+/// A recovery step holds one reference per distinct address in its entry.
+/// Discard may retire the branch while a snapshot still needs the step.
+pub(crate) fn step_blobs(bytes: &[u8]) -> binding::Result<BTreeSet<[u8; 32]>> {
+    let mut entry: Entry =
+        rmp_serde::from_slice(bytes).map_err(|_| binding::Error::Format("Invalid branch entry"))?;
+    Ok(entry.blob_hashes()?.into_iter().collect())
+}
+
 /// Restores the branch's private references before publishing its entry.
 pub(crate) fn replay_branch_inputs(
     writer: &binding::Writer<'_>,
     source: &binding::Snapshot<'_>,
     bytes: &[u8],
-    blobs: &[serde_bytes::ByteBuf],
+    embedded: Option<&[serde_bytes::ByteBuf]>,
 ) -> binding::Result<u64> {
     let mut entry: Entry =
         rmp_serde::from_slice(bytes).map_err(|_| binding::Error::Format("Invalid branch entry"))?;
-    let blobs = blobs
+    let blobs = embedded
+        .unwrap_or_default()
         .iter()
         .map(|bytes| {
             let hash = binding::external_hash(bytes)
@@ -108,11 +117,18 @@ pub(crate) fn replay_branch_inputs(
             Ok((hash, bytes))
         })
         .collect::<binding::Result<BTreeMap<_, _>>>()?;
+    let mut restored = BTreeSet::new();
     for hash in entry.blob_hashes()? {
-        let data = blobs
-            .get(&hash)
-            .ok_or(binding::Error::Format("Missing branch blob"))?;
-        binding::retain_blob(writer.db(), &hash, data)?;
+        let missing = binding::Error::Format("Missing branch blob");
+        if embedded.is_some() {
+            binding::retain_blob(writer.db(), &hash, blobs.get(&hash).ok_or(missing)?)?;
+        } else if restored.insert(hash) {
+            let data = binding::fetch_blob(source.db(), &hash)?.ok_or(missing)?;
+            binding::retain_blob(writer.db(), &hash, &data)?;
+            retain_existing(writer.db(), &hash)?;
+        } else {
+            retain_existing(writer.db(), &hash)?;
+        }
     }
     let Entry::Event { event, .. } = entry else {
         return Ok(0);
@@ -125,6 +141,20 @@ pub(crate) fn replay_branch_inputs(
         }
     }
     Ok(event.ingress)
+}
+
+/// Acquires another reference without copying a known blob into the journal.
+fn retain_existing(db: &binding::Database, hash: &[u8; 32]) -> binding::Result<()> {
+    if db.execute(
+        "UPDATE blobs SET refs = refs + 1 WHERE hash = ? AND refs < 9223372036854775807",
+        [hash],
+    )? != 1
+    {
+        return Err(binding::Error::Format(
+            "Missing branch blob or reference count overflow",
+        ));
+    }
+    Ok(())
 }
 
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
@@ -245,20 +275,14 @@ impl Branch {
             if let Entry::Event { event, .. } = &entry {
                 binding::steps::advance_ingress(writer.db(), event.ingress)?;
             }
-            let mut blobs = Vec::new();
             for hash in entry.blob_hashes()?.into_iter().collect::<BTreeSet<_>>() {
-                blobs.push(
-                    binding::fetch_blob(writer.db(), &hash)?
-                        .ok_or(binding::Error::Format("Missing branch blob"))?
-                        .into(),
-                );
+                retain_existing(writer.db(), &hash)?;
             }
             writer.append_branch(self.id, self.next, &bytes)?;
-            binding::steps::Step::ReservedBranch(
+            binding::steps::Step::ReferencedBranch(
                 self.id,
                 self.next,
                 bytes,
-                blobs,
                 log::meta(writer.db(), "ingress_bound")?,
             )
             .record(writer.db())?;

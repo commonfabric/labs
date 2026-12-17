@@ -429,6 +429,12 @@ impl Live {
                     time,
                     |report| merge_value(&report.outcomes),
                     |input| match input {
+                        Replay::Apply(core, event) => self
+                            .application
+                            .directory
+                            .upgrade()
+                            .ok_or(ReasonClass::Guard)?
+                            .replay_apply(core, peer, event, self.instance, id),
                         Replay::Save(save) => {
                             super::source::replay(save, compiled, peer, &mut previous)
                         }

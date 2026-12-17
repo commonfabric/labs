@@ -228,7 +228,7 @@ pub(super) fn restore(dir: &Shared, live: &mut Live, key: Key) -> HostResult<()>
                 .transpose()?
                 .map(|h| h.0),
         };
-        let old = prior(live, lineage)?;
+        let old = prior(&live.core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
         let revision = live.core.running(lineage).map_or(0, |v| v.revision);
         let at = Occasion {

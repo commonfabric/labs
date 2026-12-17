@@ -70,3 +70,22 @@ pub fn by_id(snapshot: &Snapshot<'_>, id: u64) -> Result<Option<PublicKey>> {
         )?
         .pop())
 }
+
+/// Resolves a logged invocation proof, including the original signing key.
+pub fn for_event(
+    snapshot: &Snapshot<'_>,
+    event: &crate::log::LoggedEvent,
+) -> Result<Option<SignedBy>> {
+    match (event.signer_id, &event.signature) {
+        (Some(id), Some(signature))
+            if signature.len() == commonfabric_core_identity::SIGNATURE_LEN =>
+        {
+            Ok(Some(SignedBy {
+                key: by_id(snapshot, id)?.ok_or(Error::Format("Missing event signer"))?,
+                signature: signature.clone(),
+            }))
+        }
+        (None, None) => Ok(None),
+        _ => Err(Error::Format("Invalid invocation proof")),
+    }
+}

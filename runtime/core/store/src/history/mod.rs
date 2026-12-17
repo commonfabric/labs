@@ -5,7 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod branch;
-pub(crate) use branch::replay_branch_inputs;
+pub(crate) use branch::{replay_branch_inputs, step_blobs};
 mod policy;
 mod recovery;
 mod undo;

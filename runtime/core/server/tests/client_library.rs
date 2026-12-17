@@ -614,7 +614,18 @@ async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob(
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), None, 99).await;
     let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
-    let (app, _) = setup(&mut client).await;
+    let source = r#"
+import { Default, PerSpace, Principal, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Item { title: string; issuer: Principal; sessionKey: Principal }
+type State = { items: PerSpace<Default<Item[],[]>> };
+const append = handler<{title:string},State>(({title},s,{issuer,sessionKey})=>{
+    s.items.push({title,issuer,sessionKey});
+});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), issuers:s.items.map(i=>i.issuer), keys:s.items.map(i=>i.sessionKey)
+}));
+"#;
+    let (app, _) = setup_source(&mut client, source).await;
     let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
     let grant = client
         .call(
@@ -681,17 +692,29 @@ async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob(
         assert_eq!(signer.as_ref(), Some(key(1).public_key()));
         event.clone()
     };
-    {
+    let assert_one_body = || {
         let db = rusqlite::Connection::open(&path).unwrap();
         let largest: usize = db
             .query_row(
-                "SELECT max(length(v)) FROM meta WHERE k LIKE 'branch/%'",
+                "SELECT max(size) FROM (
+                    SELECT length(v) AS size FROM meta WHERE k LIKE 'branch/%' OR k LIKE 'step/%'
+                    UNION ALL SELECT length(record) FROM batch_log
+                )",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert!(largest < body.len(), "{largest}");
-    }
+        let blobs: usize = db
+            .query_row(
+                "SELECT count(*) FROM blobs WHERE length(bytes) >= ?",
+                [body.len()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blobs, 1);
+    };
+    assert_one_body();
     let server = Server::start(dir.path(), Some(addr), 99).await;
     let mut client = server.connect(Journal(dir.path().join("merge")), 2).await;
     let merge = client
@@ -704,6 +727,19 @@ async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob(
         .await
         .unwrap();
     assert_eq!(merge["status"], "committed", "{merge}");
+    for field in ["issuers", "keys"] {
+        let delivery = client
+            .read_typed(&export(&app, field), Read::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            update(&delivery).fields[0].value,
+            Some(TypedValue::Opaque(
+                key(1).did().as_str().as_bytes().to_vec()
+            )),
+            "{field}"
+        );
+    }
     server.stop().await;
     let store = Store::open(&path).unwrap();
     store
@@ -722,19 +758,125 @@ async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob(
             Ok(())
         })
         .unwrap();
-    let db = rusqlite::Connection::open(path).unwrap();
-    let largest: usize = db
-        .query_row("SELECT max(length(record)) FROM batch_log", [], |r| {
-            r.get(0)
+    assert_one_body();
+}
+
+#[tokio::test]
+async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
+    use commonfabric_core_store::{
+        binding::Store, events::PrincipalId, history::Branch, log::read_batch, signers,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, lock) = setup(&mut client).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let fork = client
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [8; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        credentials(1),
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    let base = Address::new(
+        app.authority().clone(),
+        app.space().map(str::to_owned),
+        None,
+        vec![],
+    )
+    .unwrap();
+    install(&mut writer, &base, Some(lock), SOURCE).await;
+    let Some(Entity::Row(instance)) = app.entity() else {
+        panic!("Expected an instance")
+    };
+    let removal = writer
+        .call(
+            &admin("remove"),
+            json!({"instance":hex::encode(instance)}),
+            [9; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removal["status"], "committed", "{removal}");
+    let addr = server.addr;
+    drop((writer, client));
+    server.stop().await;
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("spaces/data"),
+        space(&app).unwrap(),
+    )
+    .join("space.sqlite");
+    let (original, removal) = {
+        let store = Store::open(&path).unwrap();
+        let branch = Branch::open(&store, PrincipalId(key(1).did().digest()), id).unwrap();
+        let [save, remove] = branch.events() else {
+            panic!("Expected a branch save and removal")
+        };
+        assert_eq!(
+            save.signature.as_ref().unwrap().len(),
+            commonfabric_core_identity::SIGNATURE_LEN
+        );
+        assert_eq!(
+            store
+                .read(|s| signers::by_id(s, save.signer_id.unwrap()))
+                .unwrap()
+                .as_ref(),
+            Some(key(1).public_key())
+        );
+        assert_eq!(remove.target, b"cf-space/remove");
+        assert_eq!(remove.signer_id, save.signer_id);
+        assert_eq!(
+            remove.signature.as_ref().unwrap().len(),
+            commonfabric_core_identity::SIGNATURE_LEN
+        );
+        assert_ne!(save.signature, remove.signature);
+        (save.clone(), remove.clone())
+    };
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    let mut client = server.connect(Journal(dir.path().join("merge")), 1).await;
+    let merge = client
+        .call(
+            &admin("merge"),
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+            [6; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge["status"], "committed", "{merge}");
+    server.stop().await;
+    Store::open(&path)
+        .unwrap()
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [remove] = batch.events.as_slice() else {
+                panic!("Expected a replayed removal")
+            };
+            assert!(remove.outcome.applied());
+            assert_eq!(remove.signer_id, removal.signer_id);
+            assert_eq!(remove.signature, removal.signature);
+            let batch = read_batch(s, head.generation, head.batch - 2)?.unwrap();
+            let [save] = batch.events.as_slice() else {
+                panic!("Expected a replayed save")
+            };
+            assert!(save.outcome.applied());
+            assert_eq!(save.plan_hash, original.plan_hash);
+            assert_eq!(save.signer_id, original.signer_id);
+            assert_eq!(save.signature, original.signature);
+            Ok(())
         })
         .unwrap();
-    assert!(largest < body.len(), "{largest}");
-    let blobs: usize = db
-        .query_row(
-            "SELECT count(*) FROM blobs WHERE length(bytes) >= ?",
-            [body.len()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(blobs, 1);
 }

@@ -5,8 +5,9 @@ use super::*;
 use crate::directory::create::Turn;
 use commonfabric_core_store::binding::ReleaseMigration;
 
-pub(super) enum Destination<'a> {
+pub(in crate::directory::follow) enum Destination<'a> {
     Held(&'a mut Live),
+    Replay(&'a mut SpaceInstance),
     Automatic(Option<Turn>),
 }
 
@@ -14,6 +15,7 @@ impl Destination<'_> {
     pub(super) fn live(&mut self) -> HostResult<&mut Live> {
         match self {
             Self::Held(live) => Ok(live),
+            Self::Replay(_) => Err("Merge owns the space writer".into()),
             Self::Automatic(turn) => turn
                 .as_mut()
                 .and_then(|t| t.slot.live.as_deref_mut())
@@ -21,9 +23,17 @@ impl Destination<'_> {
         }
     }
 
+    pub(super) fn core(&mut self) -> HostResult<&mut SpaceInstance> {
+        match self {
+            Self::Replay(core) => Ok(core),
+            _ => Ok(&mut self.live()?.core),
+        }
+    }
+
     fn held(&self) -> Option<SpaceId> {
         match self {
             Self::Held(live) => Some(live.core.space_id()),
+            Self::Replay(core) => Some(core.space_id()),
             Self::Automatic(_) => None,
         }
     }
@@ -73,10 +83,13 @@ impl Destination<'_> {
         input: &UpgradeCheckInput<'_>,
         source: Option<&Source<'_>>,
     ) -> HostResult<Option<ReleaseMigration>> {
-        let generation = self.live()?.generation;
+        let generation = if matches!(self, Self::Automatic(_)) {
+            self.live()?.generation
+        } else {
+            0
+        };
         let Some(mut migration) = self
-            .live()?
-            .core
+            .core()?
             .begin_release(input)
             .map_err(|e| format!("guard: {e:?}"))?
         else {
@@ -86,8 +99,7 @@ impl Destination<'_> {
             self.interleave(dir, || ())?;
             self.validate(f, revision, generation)?;
             if self
-                .live()?
-                .core
+                .core()?
                 .migrate_release(&mut migration)
                 .map_err(|e| format!("guard: {e:?}"))?
             {
@@ -102,8 +114,7 @@ impl Destination<'_> {
                     }
                     self.validate(f, revision, generation)?;
                     if !self
-                        .live()?
-                        .core
+                        .core()?
                         .migrate_release(&mut migration)
                         .map_err(|e| format!("guard: {e:?}"))?
                     {
