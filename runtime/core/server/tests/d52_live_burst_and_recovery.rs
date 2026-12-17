@@ -1112,21 +1112,27 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
     server.stop().await;
 }
 
-#[tokio::test]
-async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
+struct LiveSetter {
+    target: Space,
+    instance: [u8; 32],
+    hash: [u8; 32],
+    handler: u32,
+    view: u32,
+    ui: u32,
+}
+
+async fn install_live_setter(server: &Server) -> LiveSetter {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
-        space::arguments,
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::decode_executable;
-    let dir = tempfile::tempdir().unwrap();
     const REVIEWED: &str = r#"
-import { pattern, handler, type PatternState, type Default } from "@commonfabric/pattern-language";
+import { pattern, handler, UI, type PatternState, type Default } from "@commonfabric/pattern-language";
 type State = {title: Default<string, "Room">};
 const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
-export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
+export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title,[UI]:<div>{s.title}</div>}));
 "#;
     let entry = "main.tsx".to_owned();
     let modules = std::collections::BTreeMap::from([(entry.clone(), REVIEWED.to_owned())]);
@@ -1153,9 +1159,9 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     };
     let plan = decode_executable(&compiled.plan_bytes).unwrap();
     let handler = plan.interface.verbs.first_key_value().unwrap().0.0;
-    let view = plan.interface.outputs.first_key_value().unwrap().0.0;
-    let server = Server::start(dir.path(), 99).await;
-    let (mut owner, target) = setup(&server).await;
+    let view = compiled.updated_lock.views.active[&format!("{}.title", compiled.root)];
+    let ui = compiled.updated_lock.views.active[&format!("{}.[UI]", compiled.root)];
+    let (mut owner, target) = setup(server).await;
     let instance: [u8; 32] = {
         let save = SourceMessage::SavePattern {
             request_id: 4,
@@ -1184,6 +1190,121 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         instantiate(&mut owner, target, &lock).await
     };
 
+    LiveSetter {
+        target,
+        instance,
+        hash,
+        handler,
+        view,
+        ui,
+    }
+}
+
+#[tokio::test]
+async fn mixed_live_frame_keeps_the_binding_only_for_the_confirmed_export() {
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_protocol::describe::row_binding;
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let fixture = install_live_setter(&server).await;
+    let space = fixture.target.0;
+    let instance = fixture.instance;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, _) = socket::subscription(
+        browser,
+        space.to_vec(),
+        instance.to_vec(),
+        false,
+        fixture.ui,
+    )
+    .await;
+    let export = |sub_id| {
+        ClientMessage::Subscribe(SubscribeMessage {
+            sub_id,
+            request_id: 42 + sub_id,
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            view: fixture.view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        })
+        .encode()
+        .unwrap()
+    };
+    let first = exchange(&mut browser, export(2)).await;
+    assert!(matches!(
+        ServerMessage::decode(&first).unwrap(),
+        ServerMessage::First(_)
+    ));
+
+    let mut setter = Setter::new(
+        session,
+        key(10).public_key(),
+        wire::Target {
+            instance,
+            handler: fixture.handler,
+            owning_row: None,
+        },
+        fixture.hash,
+    )
+    .unwrap();
+    let signer = key(1);
+    let args = |text: &str| arguments(&[(0, call::Value::text(&text.into()))].into()).unwrap();
+    let t = now();
+    setter
+        .edit(&signer, t, [10; 16], 2, 1, args("Initial"))
+        .unwrap();
+    setter.settled([10; 16]);
+    let micro = setter
+        .edit(&signer, t + 1, [11; 16], 2, 2, args("Preview"))
+        .unwrap();
+    let preview = exchange(&mut browser, micro[0].clone()).await;
+    let (_, pending) = FrameMessage::decode_live(&preview).unwrap();
+    assert_eq!(pending[0].sub_id, 2);
+    assert_eq!(pending[0].kind, LiveKind::Provisional);
+
+    // A sibling that joined after the preview still needs the durable delta.
+    let first = exchange(&mut browser, export(3)).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&first).unwrap() else {
+        panic!("Expected the sibling's baseline")
+    };
+    let expected = row_binding(&first.dictionaries.identifiers, [3].into_iter(), 3)
+        .unwrap()
+        .unwrap();
+    let sealed = exchange(&mut browser, setter.seal(&signer, now()).unwrap()).await;
+    let (frame, marks) = FrameMessage::decode_live(&sealed).unwrap();
+    assert_eq!(marks.len(), 1);
+    assert_eq!(marks[0].sub_id, 2);
+    assert_eq!(marks[0].kind, LiveKind::Sealed);
+    let subs = frame.deltas.iter().map(|d| d.sub_id);
+    assert_eq!(subs.clone().collect::<Vec<_>>(), [1, 3]);
+    assert_eq!(
+        row_binding(&frame.dictionaries.identifiers, subs, 3).unwrap(),
+        Some(expected)
+    );
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn live_setter_releases_a_checked_preview_then_promotes_on_seal() {
+    use commonfabric_core_abi::space::arguments;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let LiveSetter {
+        target,
+        instance,
+        hash,
+        handler,
+        view,
+        ..
+    } = install_live_setter(&server).await;
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) =
         socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
@@ -1247,6 +1368,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         "{reply:?}"
     );
     assert!(reply.deltas.is_empty(), "{reply:?}");
+    assert!(reply.dictionaries.identifiers.is_empty());
     let (_, marks) = FrameMessage::decode_live(&sealed).unwrap();
     assert_eq!(marks[0].kind, LiveKind::Sealed);
     assert_eq!(marks[0].revision, pending[0].revision);

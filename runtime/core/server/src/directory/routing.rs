@@ -3639,9 +3639,9 @@ impl Live {
             let ServerMessage::Frame(mut confirmed) = message.clone() else {
                 unreachable!()
             };
-            confirmed
-                .deltas
-                .retain(|d| !changes.iter().any(|c| c.sub_id == d.sub_id));
+            let sealed: BTreeSet<_> = changes.iter().map(|c| c.sub_id).collect();
+            commonfabric_core_protocol::describe::remove_sealed_rows(&mut confirmed, &sealed)
+                .map_err(|_| "Invalid row bindings in live frame")?;
             confirmed.encode_live(self.generation, ended, &changes)?
         } else if ended.is_empty() {
             with_generation(message.encode()?, self.generation)?
