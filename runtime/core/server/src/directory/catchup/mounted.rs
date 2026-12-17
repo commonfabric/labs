@@ -9,11 +9,34 @@ use crate::directory::{
 };
 use std::sync::{Arc, Mutex};
 
+fn busy() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::WouldBlock, "Projection writer busy")
+}
+
+pub(super) struct Reservation<'a> {
+    host: &'a Shared,
+    space: SpaceId,
+    epoch: u64,
+}
+
+impl Reservation<'_> {
+    pub(super) fn validate(
+        &self,
+    ) -> HostResult<std::sync::MutexGuard<'_, crate::directory::routing::Waves>> {
+        let waves = self.host.waves.lock().unwrap();
+        if waves.epoch != self.epoch || waves.reserved.contains_key(&self.space) {
+            return Err(busy().into());
+        }
+        Ok(waves)
+    }
+}
+
 trait Bound: Send {
     fn refresh(
         &mut self,
         live: Option<(SpaceId, &mut binding::Store)>,
         inputs: Option<&BTreeSet<SpaceId>>,
+        reservation: Option<Reservation<'_>>,
     ) -> HostResult<()>;
     fn start(&mut self) -> HostResult<Pending>;
 }
@@ -28,6 +51,7 @@ impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
         &mut self,
         live: Option<(SpaceId, &mut binding::Store)>,
         inputs: Option<&BTreeSet<SpaceId>>,
+        reservation: Option<Reservation<'_>>,
     ) -> HostResult<()> {
         let mut state = self.state.lock().unwrap();
         let (cold, engine) = &mut *state;
@@ -49,8 +73,11 @@ impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
             Demand::Sustained,
             crate::lifecycle::now(),
             engine,
-            None,
-            live,
+            Execution {
+                live,
+                reservation,
+                turns: None,
+            },
         )?;
         Ok(())
     }
@@ -72,8 +99,10 @@ impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
                         Demand::Sustained,
                         crate::lifecycle::now(),
                         engine,
-                        Some(&turns),
-                        None,
+                        Execution {
+                            turns: Some(&turns),
+                            ..Default::default()
+                        },
                     );
                     let _ = turns.results.send(work.map(Some));
                 }
@@ -143,7 +172,7 @@ impl Mounted {
             let Some(hub) = self.hubs.get(&id) else {
                 return Ok(true);
             };
-            if host.waves.lock().unwrap().contains_key(&id) {
+            if host.waves.lock().unwrap().reserved.contains_key(&id) {
                 return Ok(false);
             }
             let Some(turn) = host.available(id) else {
@@ -207,8 +236,8 @@ impl Shared {
                 }
                 // Check the whole chain before refreshing any ancestor,
                 // including inputs whose engine has yet to reattach.
-                if space != id && waves.contains_key(&space) {
-                    return Err("Projection writer busy".into());
+                if space != id && waves.reserved.contains_key(&space) {
+                    return Err(busy().into());
                 }
                 let Some(hub) = cold.hubs.get(&space) else {
                     continue;
@@ -230,7 +259,7 @@ impl Shared {
             // The caller owns the leaf turn. Reserve each ancestor before
             // deciding which writer owns its projection.
             let mut ancestor = (space != id)
-                .then(|| self.available(space).ok_or("Projection writer busy"))
+                .then(|| self.available(space).ok_or_else(busy))
                 .transpose()?;
             if !self
                 .cold
@@ -240,11 +269,11 @@ impl Shared {
                 .get(&space)
                 .is_some_and(|current| Arc::ptr_eq(current, &hub))
             {
-                return Err("Projection rebound during catch-up".into());
-            }
-            // A wave can reserve the turn between discovery and acquisition.
-            if self.waves.lock().unwrap().contains_key(&space) {
-                return Err("Projection writer busy".into());
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "Projection rebound during catch-up",
+                )
+                .into());
             }
             self.refresh_bound(
                 space,
@@ -274,6 +303,19 @@ impl Shared {
             let Some(mark) = open(id)?.snapshot().watermark(source, key)? else {
                 return Ok(false);
             };
+            for &(space, generation, policy, grant) in &mark.authority_deps {
+                let Ok(authority) = open(space) else {
+                    return Ok(false);
+                };
+                if authority.head().generation != generation
+                    || !authority
+                        .snapshot()
+                        .authority_positions()
+                        .is_ok_and(|p| p == (policy, grant))
+                {
+                    return Ok(false);
+                }
+            }
             let read = open(source)?;
             let head = read.head();
             if mark.source_gen != head.generation
@@ -334,14 +376,37 @@ impl Shared {
         inputs: Option<&BTreeSet<SpaceId>>,
     ) -> HostResult<()> {
         let mut hub = hub.lock().unwrap();
+        let reservation = if inputs.is_none() {
+            let waves = self.waves.lock().unwrap();
+            if waves.reserved.contains_key(&space) {
+                return Err(busy().into());
+            }
+            Some(Reservation {
+                host: self,
+                space,
+                epoch: waves.epoch,
+            })
+        } else {
+            None
+        };
         // Dropping the permit interrupts a paused worker. The state
         // mutex serializes the foreground read behind any in-flight unit.
         hub.pending = None;
         hub.metrics.wakes += 1;
         if let Some(slot) = slot.filter(|slot| slot.live.is_some()) {
+            let mut conflict = None;
             slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
-                hub.bound.refresh(Some((space, &mut store)), inputs)?;
+                if let Err(error) =
+                    hub.bound
+                        .refresh(Some((space, &mut store)), inputs, reservation)
+                {
+                    if !super::projection_busy(&*error) {
+                        return Err(error);
+                    }
+                    // A lost reservation leaves the live writer intact.
+                    conflict = Some(error);
+                }
                 live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
                     store,
                     self.policy.sender_role,
@@ -351,8 +416,11 @@ impl Shared {
                 live.with_space_engine(|engine| engine.open_directory(live.core.store(), space))?;
                 Ok(live)
             })?;
+            if let Some(error) = conflict {
+                return Err(error);
+            }
         } else {
-            hub.bound.refresh(None, inputs)?;
+            hub.bound.refresh(None, inputs, reservation)?;
         }
         Ok(())
     }
@@ -367,7 +435,7 @@ impl Directory {
         inputs: Vec<Input>,
         engine: impl ColdEngine + Send + 'static,
     ) -> HostResult<()> {
-        let turn = self.shared.available(id).ok_or("Projection writer busy")?;
+        let turn = self.shared.available(id).ok_or_else(busy)?;
         let sources = inputs.iter().map(|i| i.source.0).collect::<BTreeSet<_>>();
         if sources.is_empty() || sources.contains(&id) {
             return Err("Invalid cold inputs".into());
@@ -399,8 +467,8 @@ impl Directory {
         // Reattaching the same projection preserves its durable trigger
         // edges. A recovering wave still depends on the recorded exports.
         if self.shared.catalog.mounted_exports(id)? != exports.iter().copied().collect() {
-            if self.shared.waves.lock().unwrap().contains_key(&id) {
-                return Err("Projection writer busy".into());
+            if self.shared.waves.lock().unwrap().reserved.contains_key(&id) {
+                return Err(busy().into());
             }
             self.shared
                 .catalog

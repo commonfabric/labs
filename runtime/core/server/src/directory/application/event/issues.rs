@@ -151,6 +151,14 @@ impl Live {
                     settings,
                 )?;
                 changed |= fired;
+                if let Some(retained) = &scan.retained {
+                    restore::settle_withdrawn(
+                        self.core.store().path(),
+                        batch,
+                        retained,
+                        &scan.deferred,
+                    )?;
+                }
                 if let Some(deadline) = deferred {
                     restore::defer_scan(
                         self.core.store().path(),
@@ -184,6 +192,13 @@ impl Live {
                     continue;
                 }
                 outcome = "delivered";
+            } else if let Some(retained) = &scan.retained {
+                restore::settle_withdrawn(
+                    self.core.store().path(),
+                    batch,
+                    retained,
+                    &scan.deferred,
+                )?;
             }
             self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;

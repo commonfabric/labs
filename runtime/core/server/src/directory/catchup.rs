@@ -25,6 +25,19 @@ use std::{
 mod mounted;
 pub(super) use mounted::Mounted;
 
+pub(super) fn projection_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+#[derive(Default)]
+struct Execution<'a> {
+    turns: Option<&'a Turns>,
+    live: Option<(SpaceId, &'a mut binding::Store)>,
+    reservation: Option<mounted::Reservation<'a>>,
+}
+
 pub type Export = (SpaceId, ExportKey);
 pub type Rows = BTreeMap<[u8; 32], Option<Row>>;
 
@@ -532,7 +545,7 @@ impl ColdCatchup {
         now: u64,
         engine: &mut impl ColdEngine,
     ) -> HostResult<BTreeMap<SpaceId, Work>> {
-        self.execute(nodes, demand, now, engine, None, None)
+        self.execute(nodes, demand, now, engine, Execution::default())
     }
 
     /// Start on an idle worker. Dropping the continuation stops the worker at
@@ -549,7 +562,16 @@ impl ColdCatchup {
         let turns = Turns { permits, results };
         let worker = thread::Builder::new().spawn_scoped(scope, move || {
             if turns.wait().is_ok() {
-                let work = self.execute(nodes, Demand::Sustained, now, engine, Some(&turns), None);
+                let work = self.execute(
+                    nodes,
+                    Demand::Sustained,
+                    now,
+                    engine,
+                    Execution {
+                        turns: Some(&turns),
+                        ..Default::default()
+                    },
+                );
                 let _ = turns.results.send(work.map(Some));
             }
         })?;
@@ -567,8 +589,11 @@ impl ColdCatchup {
         demand: Demand,
         now: u64,
         engine: &mut impl ColdEngine,
-        turns: Option<&Turns>,
-        mut live: Option<(SpaceId, &mut binding::Store)>,
+        Execution {
+            turns,
+            mut live,
+            reservation,
+        }: Execution<'_>,
     ) -> HostResult<CatchupWork> {
         let mut depth = BTreeMap::new();
         for n in nodes {
@@ -735,6 +760,9 @@ impl ColdCatchup {
                                 continue 'nodes;
                             }
                         } else {
+                            // A later wave can reserve this ancestor without taking
+                            // its writer. Serialize the final check and commit.
+                            let _waves = reservation.as_ref().map(|r| r.validate()).transpose()?;
                             *total += read.take_work();
                             let persist = |writer: &Writer<'_>| {
                                 engine.persist(node.id, writer, &updates)?;
@@ -771,6 +799,7 @@ impl ColdCatchup {
             let total = work.entry(id).or_default();
             *total += read.take_work();
             if engine.owes_skip_audit(id) {
+                let _waves = reservation.as_ref().map(|r| r.validate()).transpose()?;
                 use commonfabric_core_store::sequencer::Sequencer;
                 let (mut parked, mut state);
                 let mut writer =
@@ -989,6 +1018,7 @@ mod tests {
         relation: RelationKey,
         live: Option<[PathBuf; 2]>,
         interrupt: bool,
+        reserve: Option<std::sync::Weak<crate::directory::create::Shared>>,
         publishes: bool,
     }
 
@@ -1017,6 +1047,13 @@ mod tests {
             _: &Snapshot<'_>,
             inputs: &[Refresh],
         ) -> HostResult<BTreeMap<ExportKey, TransientExportDelta>> {
+            if let Some(host) = self.reserve.take() {
+                let host = host.upgrade().unwrap();
+                let mut waves = host.waves.lock().unwrap();
+                waves.reserve(&[HUB].into(), &Default::default());
+                // Even a reservation released before persist invalidates the read.
+                waves.reserved.remove(&HUB);
+            }
             if let Some([source, hub]) = self.live.take() {
                 let mut mark = inputs[0].watermark.clone();
                 let row = self.row(0, 2);
@@ -1057,6 +1094,20 @@ mod tests {
         }
     }
 
+    impl crate::directory::Directory {
+        pub(in crate::directory) fn bind_test_input(&self, id: SpaceId) -> HostResult<SpaceId> {
+            let temp = tempfile::tempdir()?;
+            let ([source, hub], engine) = setup(temp.path());
+            let path = crate::directory::sharded_path(&self.shared.root.join("data"), SOURCE);
+            std::fs::create_dir_all(&path)?;
+            std::fs::rename(source.path, path.join("space.sqlite"))?;
+            let mut inputs = hub.inputs;
+            inputs[0].ranges.clear();
+            self.bind_cold_projection(id, inputs, engine)?;
+            Ok(SOURCE)
+        }
+    }
+
     fn setup(root: &std::path::Path) -> ([Node; 2], Projection) {
         setup_nodes(root, [SOURCE, HUB])
     }
@@ -1074,6 +1125,7 @@ mod tests {
             relation,
             live: None,
             interrupt: false,
+            reserve: None,
             publishes: false,
         };
         let mut nodes = ids.map(|id| {
@@ -1121,6 +1173,44 @@ mod tests {
             while job.resume(Instant::now() + IDLE_BUDGET, || true)?.is_none() {}
             Ok(())
         })
+    }
+
+    #[test]
+    fn a_wave_reserving_an_ancestor_during_reevaluation_aborts_the_refresh() -> HostResult<()> {
+        const END: SpaceId = [4; 32];
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let ([source, hub, mut end], engine) = setup_nodes(root.path(), [SOURCE, HUB, END]);
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        for node in [&source, &hub, &end] {
+            std::fs::create_dir_all(path(node.id).parent().unwrap())?;
+            std::fs::rename(&node.path, path(node.id))?;
+        }
+        let first = end.inputs.remove(0);
+        directory.bind_cold_projection(END, end.inputs, engine.clone())?;
+        directory.bind_cold_projection(
+            HUB,
+            vec![first],
+            Projection {
+                reserve: Some(std::sync::Arc::downgrade(&directory.shared)),
+                ..engine.clone()
+            },
+        )?;
+        let error = directory.shared.catch_up(END).unwrap_err();
+        assert!(projection_busy(&*error));
+        let read = ParkedRead::open(path(HUB))?;
+        assert!(read.snapshot().watermark(SOURCE, KEY)?.is_none());
+        assert!(read.snapshot().get(engine.relation, &[0; 32])?.is_none());
+        drop(read);
+        directory.shared.catch_up(END)?;
+        assert!(
+            ParkedRead::open(path(HUB))?
+                .snapshot()
+                .watermark(SOURCE, KEY)?
+                .is_some()
+        );
+        Ok(())
     }
 
     #[test]
@@ -1206,6 +1296,7 @@ mod tests {
             },
             live: None,
             interrupt: false,
+            reserve: None,
             publishes: true,
         };
         for id in [source, hub, leaf] {

@@ -604,7 +604,87 @@ impl RuleCause {
     }
 }
 
+fn retryable_wake(error: &(dyn std::error::Error + 'static)) -> bool {
+    use commonfabric_core_store::binding::Error;
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    let sqlite = match error.downcast_ref::<Error>() {
+        Some(Error::SpaceLocked | Error::CheckpointBusy) => return true,
+        Some(Error::Sqlite(e)) => Some(e),
+        _ => error.downcast_ref::<rusqlite::Error>(),
+    };
+    super::catchup::projection_busy(error)
+        || matches!(
+            sqlite.and_then(rusqlite::Error::sqlite_error_code),
+            Some(DatabaseBusy | DatabaseLocked)
+        )
+}
+
+#[derive(Default)]
+pub(super) struct Waves {
+    pub epoch: u64,
+    pub reserved: BTreeMap<SpaceId, Arc<CancellationToken>>,
+}
+
+impl Waves {
+    pub(super) fn reserve(
+        &mut self,
+        participants: &BTreeSet<SpaceId>,
+        token: &Arc<CancellationToken>,
+    ) -> Vec<Arc<CancellationToken>> {
+        if !participants.is_empty() {
+            self.epoch += 1;
+        }
+        participants
+            .iter()
+            .filter_map(|id| self.reserved.insert(*id, token.clone()))
+            .collect()
+    }
+}
+
 type Ranks = Vec<BTreeMap<SpaceId, BTreeSet<SpaceId>>>;
+
+pub(super) struct EnginePublication {
+    directory: Arc<Shared>,
+    peer: Arc<Peer>,
+    ranks: Ranks,
+    targets: BTreeSet<SpaceId>,
+}
+
+impl EnginePublication {
+    pub(super) fn publish(
+        self,
+        store: &commonfabric_core_store::binding::Store,
+        id: SpaceId,
+    ) -> HostResult<()> {
+        let directory = self.directory;
+        // Queue order and reservation order must agree across overlapping waves.
+        let mut waves = directory.waves.lock().unwrap();
+        if let Some(cut) = super::restore::transfer_engine_intent(store, id, &directory.catalog)? {
+            let pending = directory.catalog.pending_rules(Some(cut))?;
+            directory.start_wave(
+                &mut waves,
+                id,
+                self.ranks,
+                self.targets,
+                pending,
+                Some(self.peer),
+            );
+            directory
+                .published
+                .lock()
+                .unwrap()
+                .insert(id, (cut.generation, cut.position));
+            drop(waves);
+            directory.push_watches(id);
+            directory
+                .cold
+                .lock()
+                .unwrap()
+                .advanced(id, &directory.catalog)?;
+        }
+        Ok(())
+    }
+}
 
 #[derive(Clone)]
 struct RuleTurn {
@@ -1363,7 +1443,7 @@ impl Shared {
                 self.homes.remove(id);
             }
         }
-        if write {
+        if write && (result.is_ok() || slot.live.is_some()) {
             self.invalidate_from(id, Some(RuleCause::session(peer)))?;
         }
         slot.last_activity = std::time::Instant::now();
@@ -1507,6 +1587,48 @@ impl Shared {
         })
     }
 
+    fn rule_consumers(&self, ranks: &Ranks) -> HostResult<BTreeSet<SpaceId>> {
+        let mut targets = BTreeSet::new();
+        for group in ranks {
+            for (&id, inputs) in group {
+                for &input in inputs {
+                    if self.catalog.triggers_rule(input, id)? {
+                        targets.insert(id);
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(targets)
+    }
+
+    pub(super) fn stage_engine_rules(
+        self: &Arc<Self>,
+        store: &commonfabric_core_store::binding::Store,
+        id: SpaceId,
+        peer: &Arc<Peer>,
+    ) -> HostResult<Option<EnginePublication>> {
+        if self.catalog.rule_wakes(id, true)?.is_empty() {
+            return Ok(None);
+        }
+        let (ranks, targets) = self.delivery_graph(id, true)?;
+        let consumers = self.rule_consumers(&ranks)?;
+        if consumers.is_empty() {
+            return Ok(None);
+        }
+        super::restore::stage_engine_intent(
+            store,
+            &RuleWriter::new(peer.session.principal, Some(peer)),
+            &consumers,
+        )?;
+        Ok(Some(EnginePublication {
+            directory: self.clone(),
+            peer: peer.clone(),
+            ranks,
+            targets,
+        }))
+    }
+
     fn invalidate_from(
         self: &Arc<Self>,
         home: SpaceId,
@@ -1514,19 +1636,11 @@ impl Shared {
     ) -> HostResult<()> {
         let cut = self.unpublished_cut(home);
         let (ranks, rule_targets) = self.delivery_graph(home, cut.is_some())?;
-        let mut targets = BTreeSet::new();
-        if writer.is_some() && cut.is_some() {
-            for group in &ranks {
-                for (&id, inputs) in group {
-                    for &input in inputs {
-                        if self.catalog.triggers_rule(input, id)? {
-                            targets.insert(id);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
+        let targets = if writer.is_some() && cut.is_some() {
+            self.rule_consumers(&ranks)?
+        } else {
+            BTreeSet::new()
+        };
         // Publication and admission to overlapping waves follow queue order.
         let mut waves = self.waves.lock().unwrap();
         let mut pending = Vec::new();
@@ -1620,7 +1734,11 @@ impl Shared {
         Ok(())
     }
 
-    fn resume_cut(self: &Arc<Self>, cut: RuleCut, peer: Option<Arc<Peer>>) -> HostResult<()> {
+    pub(super) fn resume_cut(
+        self: &Arc<Self>,
+        cut: RuleCut,
+        peer: Option<Arc<Peer>>,
+    ) -> HostResult<()> {
         let (mut ranks, mut targets) = self.delivery_graph(cut.source, true)?;
         let mut waves = self.waves.lock().unwrap();
         let pending = self.catalog.pending_rules(Some(cut))?;
@@ -1640,7 +1758,7 @@ impl Shared {
 
     fn start_wave(
         self: &Arc<Self>,
-        waves: &mut BTreeMap<SpaceId, Arc<CancellationToken>>,
+        waves: &mut Waves,
         home: SpaceId,
         ranks: Ranks,
         rule_targets: BTreeSet<SpaceId>,
@@ -1655,10 +1773,7 @@ impl Shared {
         // Reserve the whole wave before its first rank. A later overlapping
         // wave inherits the fence and waits without owning a writer turn.
         let token = Arc::new(CancellationToken::new());
-        let prior = participants
-            .iter()
-            .filter_map(|id| waves.insert(*id, token.clone()))
-            .collect::<Vec<_>>();
+        let prior = waves.reserve(&participants, &token);
         let directory = self.clone();
         self.tasks.spawn(async move {
             for predecessor in prior {
@@ -1727,8 +1842,12 @@ impl Shared {
             {
                 let mut waves = directory.waves.lock().unwrap();
                 for id in &participants {
-                    if waves.get(id).is_some_and(|t| Arc::ptr_eq(t, &token)) {
-                        waves.remove(id);
+                    if waves
+                        .reserved
+                        .get(id)
+                        .is_some_and(|t| Arc::ptr_eq(t, &token))
+                    {
+                        waves.reserved.remove(id);
                     }
                 }
                 token.cancel();
@@ -1862,7 +1981,7 @@ impl Shared {
             wait.notify_one();
             return;
         }
-        if self.waves.lock().unwrap().contains_key(&turn.id) {
+        if self.waves.lock().unwrap().reserved.contains_key(&turn.id) {
             let shared = self.clone();
             let id = turn.id;
             drop(turn);
@@ -1973,7 +2092,7 @@ impl Shared {
                         Ok(live)
                     })?;
                     if turn.slot.live.as_ref().unwrap().application.pending
-                        && shared.waves.lock().unwrap().contains_key(&id)
+                        && shared.waves.lock().unwrap().reserved.contains_key(&id)
                     {
                         return Ok(Continue((0, suspended, deadline)));
                     }
@@ -2043,49 +2162,66 @@ impl Shared {
     ) {
         let shared = self.clone();
         self.tasks.spawn(async move {
-            let mut turn = tokio::select! {
-                _ = shared.stop.cancelled() => return,
-                turn = async {
-                    let delay = at.saturating_sub(crate::lifecycle::now());
-                    tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                    shared.turn(id).await
-                } => turn,
-            };
-            let retry = tokio::task::spawn_blocking(move || -> HostResult<()> {
-                turn.slot.wake(&shared, id)?;
-                if turn
-                    .slot
-                    .live
-                    .as_ref()
-                    .is_none_or(|l| l.application.issue_deadlines.get(&ingress) != Some(&at))
-                {
-                    return Ok(());
+            let mut delay = at.saturating_sub(crate::lifecycle::now());
+            loop {
+                let mut turn = tokio::select! {
+                    _ = shared.stop.cancelled() => return,
+                    turn = async {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+                        shared.turn(id).await
+                    } => turn,
+                };
+                let host = shared.clone();
+                let writer = writer.clone();
+                let retry = tokio::task::spawn_blocking(move || -> HostResult<bool> {
+                    if let Err(error) = turn.slot.wake(&host, id) {
+                        if retryable_wake(&*error) {
+                            return Ok(false);
+                        }
+                        return Err(error);
+                    }
+                    if turn
+                        .slot
+                        .live
+                        .as_ref()
+                        .is_none_or(|l| l.application.issue_deadlines.get(&ingress) != Some(&at))
+                    {
+                        return Ok(true);
+                    }
+                    let peer = writer.upgrade();
+                    let _use = host.authority.read().expect("authority turn");
+                    turn.slot.update(|mut live| {
+                        live.application.writer = writer;
+                        let (mut live, _) =
+                            live.drain_issue_scan(Some(ingress), peer.as_deref(), &host.policy)?;
+                        live.application.writer = Weak::new();
+                        host.finish_sources(&mut live)?;
+                        Ok(live)
+                    })?;
+                    if turn
+                        .slot
+                        .live
+                        .as_ref()
+                        .is_some_and(|l| l.application.pending)
+                    {
+                        host.deliver(turn);
+                    }
+                    Ok(true)
+                })
+                .await;
+                match retry {
+                    Ok(Ok(true)) => return,
+                    Ok(Ok(false)) => {
+                        // Keep the original deadline as the scan identity.
+                        delay = 50;
+                        #[cfg(test)]
+                        shared.issue_busy.notify_one();
+                        continue;
+                    }
+                    Ok(Err(error)) => eprintln!("Cannot retry deferred issue: {error}"),
+                    Err(error) => eprintln!("Deferred issue task failed: {error}"),
                 }
-                let peer = writer.upgrade();
-                let _use = shared.authority.read().expect("authority turn");
-                turn.slot.update(|mut live| {
-                    live.application.writer = writer;
-                    let (mut live, _) =
-                        live.drain_issue_scan(Some(ingress), peer.as_deref(), &shared.policy)?;
-                    live.application.writer = Weak::new();
-                    shared.finish_sources(&mut live)?;
-                    Ok(live)
-                })?;
-                if turn
-                    .slot
-                    .live
-                    .as_ref()
-                    .is_some_and(|l| l.application.pending)
-                {
-                    shared.deliver(turn);
-                }
-                Ok(())
-            })
-            .await;
-            match retry {
-                Ok(Ok(())) => (),
-                Ok(Err(error)) => eprintln!("Cannot retry deferred issue: {error}"),
-                Err(error) => eprintln!("Deferred issue task failed: {error}"),
+                return;
             }
         });
     }
@@ -3779,7 +3915,7 @@ mod tests {
                 lease.public_id,
                 commonfabric_core_address::Authority::new("localhost", None).unwrap(),
             ),
-            false,
+            matches!(case, AuthorityCase::EngineWrite(_)),
             Limits::default(),
             session,
             verified,
@@ -4295,15 +4431,40 @@ export const Form=pattern((s:PatternState<State>)=>({
     #[tokio::test]
     async fn local_budget_retries_only_the_causing_writers_keys_at_the_deadline() -> HostResult<()>
     {
-        check_local_retry(false).await
+        check_local_retry(LocalRetry::Live).await
     }
 
     #[tokio::test]
     async fn reopening_restores_local_retry_deadlines_and_writer_pins() -> HostResult<()> {
-        check_local_retry(true).await
+        check_local_retry(LocalRetry::Restart).await
     }
 
-    async fn check_local_retry(restart: bool) -> HostResult<()> {
+    #[tokio::test]
+    async fn a_parked_retry_rearms_while_its_ancestor_is_reserved() -> HostResult<()> {
+        check_local_retry(LocalRetry::Busy).await
+    }
+
+    #[tokio::test]
+    async fn disabled_connectors_recover_pending_scans_without_a_deferred_table() -> HostResult<()>
+    {
+        check_local_retry(LocalRetry::Legacy).await
+    }
+
+    #[tokio::test]
+    async fn a_withdrawn_deferred_key_can_fire_for_the_same_writer_again() -> HostResult<()> {
+        check_local_retry(LocalRetry::Withdraw).await
+    }
+
+    enum LocalRetry {
+        Live,
+        Restart,
+        Busy,
+        Legacy,
+        Withdraw,
+    }
+
+    async fn check_local_retry(case: LocalRetry) -> HostResult<()> {
+        let restart = matches!(case, LocalRetry::Restart | LocalRetry::Legacy);
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
@@ -4367,6 +4528,18 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         compiled.plan_hash = plan::executable_hash(&plan)?.0;
         let hash = compiled.plan_hash;
         let lineage = plan.header.lineage;
+        let tasks = RelationKey {
+            lineage,
+            relation: RelationId(
+                *compiled
+                    .updated_lock
+                    .fields
+                    .iter()
+                    .find(|(_, f)| f.active.contains_key("text"))
+                    .unwrap()
+                    .0,
+            ),
+        };
         let markers = RelationKey {
             lineage,
             relation: RelationId(plan.rules.keys().next().unwrap().0),
@@ -4403,10 +4576,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         // Hold the writer and fix the first interval across all three commits.
         let start = crate::lifecycle::now();
         turn.slot.live.as_mut().unwrap().application.issue_time = Some(start);
-        for (n, (peer, name)) in [(&first, "seed"), (&first, "x"), (&second, "y")]
-            .into_iter()
-            .enumerate()
-        {
+        let submit = |turn: &mut Turn, n: u8, peer: &Arc<Peer>, name: &str| -> HostResult<()> {
             let handler = plan
                 .interface
                 .verbs
@@ -4419,7 +4589,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 space: id.to_vec(),
                 instance: target.to_vec(),
                 handler,
-                client_event_id: vec![n as u8 + 1; 32],
+                client_event_id: vec![n; 32],
                 plan: Some(hash),
                 created_at_ms: start as f64,
                 arguments: commonfabric_core_protocol::argument::encode_arguments(
@@ -4437,8 +4607,58 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                     live.application_event(peer, &message, &shared.policy, &effects, None)?;
                 assert!(publication.is_some(), "{name}: {outcome:?}");
                 Ok(live)
+            })
+        };
+        submit(&mut turn, 1, &first, "seed")?;
+        submit(&mut turn, 2, &first, "x")?;
+        if matches!(case, LocalRetry::Withdraw) {
+            let live = turn.slot.live.as_ref().unwrap();
+            let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
+            let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
+            let key = scan.targets.first().unwrap();
+            turn.slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                let rows = store.read(|s| s.scan_relation(tasks))?;
+                assert_eq!(rows.len(), 2);
+                store.write(|w| {
+                    for row in rows {
+                        w.delete(tasks, &row.id)?;
+                    }
+                    Ok(())
+                })?;
+                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                shared.policy.configure(&mut live.core);
+                live.application.clear_page();
+                Ok(live)
             })?;
+            turn.slot.update(|mut live| {
+                live.application.issue_time = Some(at);
+                Ok(live
+                    .drain_issue_scan(Some(ingress), Some(&first), &shared.policy)?
+                    .0)
+            })?;
+            assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
+            let db = rusqlite::Connection::open(&path)?;
+            for table in ["issue_sources", "issue_writers"] {
+                assert!(
+                    !db.prepare(&format!("SELECT 1 FROM {table} WHERE target=?"))?
+                        .exists([key])?
+                );
+            }
+            submit(&mut turn, 4, &first, "x")?;
+            let live = turn.slot.live.as_ref().unwrap();
+            let row = live
+                .core
+                .store()
+                .read(|s| s.get(markers, key[36..].try_into().unwrap()))?
+                .unwrap();
+            assert_eq!(
+                row.fields[&7],
+                Value::Bytes(first.session.principal.0.to_vec())
+            );
+            return Ok(());
         }
+        submit(&mut turn, 3, &second, "y")?;
         let live = turn.slot.live.as_mut().unwrap();
         live.application.issue_time = None;
         let mut retained = vec![];
@@ -4457,8 +4677,27 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             directory.shutdown().await;
         }
         drop(turn);
+        if matches!(case, LocalRetry::Busy) {
+            assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
+            let ancestor = directory.bind_test_input(id)?;
+            let token = Arc::new(CancellationToken::new());
+            shared
+                .waves
+                .lock()
+                .unwrap()
+                .reserve(&[ancestor].into(), &token);
+            shared.issue_busy.notified().await;
+            shared.waves.lock().unwrap().reserved.remove(&ancestor);
+            token.cancel();
+        }
         let directory = if restart {
             drop(directory);
+            if matches!(case, LocalRetry::Legacy) {
+                let db = super::super::restore::space_writer(&path)?;
+                db.execute_batch(
+                    "DROP TRIGGER finish_deferred_scan; DROP TABLE deferred_issue_scans;",
+                )?;
+            }
             super::super::Directory::open(dir.path(), Default::default())?
         } else {
             directory
@@ -4466,7 +4705,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let shared = &directory.shared;
         shared.tasks.close();
         shared.tasks.wait().await;
-        let turn = shared.turn(id).await;
+        let mut turn = shared.turn(id).await;
+        if matches!(case, LocalRetry::Legacy) {
+            turn.slot.wake(shared, id)?;
+        }
         let live = turn.slot.live.as_ref().unwrap();
         assert!(live.application.issue_deadlines.is_empty());
         for (actor, key) in retained {
@@ -4527,6 +4769,8 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         Deferred,
         Restart,
         QueueFailure,
+        EngineWrite(Option<&'static str>),
+        StaleAuthority,
         FailedRank,
     }
 
@@ -4566,6 +4810,19 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         check_rule_delivery(false, Role::Writer, AuthorityCase::FailedRank).await
     }
 
+    #[tokio::test]
+    async fn engine_output_waits_for_durable_intent_and_recovery_fires_once() -> HostResult<()> {
+        for table in [None, Some("rule_intents"), Some("rule_queue")] {
+            check_rule_delivery(false, Role::Writer, AuthorityCase::EngineWrite(table)).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_transitive_grant_fences_the_outbox_until_reattachment() -> HostResult<()> {
+        check_rule_delivery(true, Role::Writer, AuthorityCase::StaleAuthority).await
+    }
+
     async fn check_rule_delivery(
         open_hub: bool,
         role: Role,
@@ -4591,13 +4848,17 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         };
         enum Stage {
             Fail,
+            Recheck(Authority),
             Double(RelationKey),
             Input(RelationKey, SpaceId, u32, u32),
             Subscriber(u32, Arc<Mutex<Vec<Value>>>),
         }
         impl ColdEngine for Stage {
             fn authority(&self, _: Export) -> HostResult<Vec<Authority>> {
-                Ok(vec![])
+                Ok(match self {
+                    Self::Recheck(dep) => vec![*dep],
+                    _ => vec![],
+                })
             }
             fn next_clock(&self, _: Export) -> HostResult<Option<u64>> {
                 Ok(None)
@@ -4607,8 +4868,12 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 &mut self,
                 _: SpaceId,
                 _: &Snapshot<'_>,
-                _: &[Refresh],
+                inputs: &[Refresh],
             ) -> HostResult<BTreeMap<ExportKey, TransientExportDelta>> {
+                if matches!(self, Self::Recheck(_)) {
+                    assert!(inputs[0].invalidation.auth_changed);
+                    assert!(inputs[0].rows.is_empty());
+                }
                 Ok([(
                     EXPORT,
                     TransientExportDelta {
@@ -4650,7 +4915,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                             output.fields.insert(*stamp, Value::text(&"".into()));
                             w.upsert(*key, &output)?;
                         }
-                        Self::Subscriber(..) | Self::Fail => unreachable!(),
+                        Self::Subscriber(..) | Self::Fail | Self::Recheck(_) => unreachable!(),
                     }
                 }
                 Ok(())
@@ -4713,7 +4978,9 @@ export const Work=pattern((s:PatternState<State>)=>{
         let mut plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
         let deferred = matches!(case, AuthorityCase::Deferred);
         let independent = matches!(case, AuthorityCase::Independent) || deferred;
-        let restart = matches!(case, AuthorityCase::Restart | AuthorityCase::QueueFailure);
+        let engine_write = matches!(case, AuthorityCase::EngineWrite(_));
+        let restart =
+            engine_write || matches!(case, AuthorityCase::Restart | AuthorityCase::QueueFailure);
         if deferred {
             let budget = &mut plan.rules.values_mut().next().unwrap().budget;
             budget.effects = 1;
@@ -4730,6 +4997,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         let calls = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::new(Mutex::new(vec![]));
         struct Sink {
+            recheck: bool,
             calls: Arc<Mutex<Vec<Vec<u8>>>>,
             descendant: Option<Arc<Mutex<Vec<Value>>>>,
             deployment: std::path::PathBuf,
@@ -4746,7 +5014,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             fn send(&mut self, d: Delivery<'_>) -> Reply {
                 if let Some(observed) = &self.descendant {
-                    assert_eq!(*observed.lock().unwrap(), [Value::text(&"42".into())]);
+                    if !self.recheck {
+                        assert_eq!(*observed.lock().unwrap(), [Value::text(&"42".into())]);
+                    }
                     // A separate snapshot sees the watermark only after the
                     // descendant has committed its projection transaction.
                     let consumer = SigningKey::from_seed(&[9; 32]).did().digest();
@@ -4755,12 +5025,27 @@ export const Work=pattern((s:PatternState<State>)=>{
                         super::super::sharded_path(&self.deployment.join("data"), subscriber)
                             .join("space.sqlite");
                     let read = binding::ParkedRead::open(path).unwrap();
-                    assert!(
-                        read.snapshot()
-                            .watermark(consumer, EXPORT)
-                            .unwrap()
-                            .is_some()
-                    );
+                    let mark = read
+                        .snapshot()
+                        .watermark(consumer, EXPORT)
+                        .unwrap()
+                        .unwrap();
+                    if self.recheck {
+                        let [(space, generation, policy, grant)] = mark.authority_deps.as_slice()
+                        else {
+                            panic!("Missing authority dependency")
+                        };
+                        let authority = binding::ParkedRead::open(
+                            super::super::sharded_path(&self.deployment.join("data"), *space)
+                                .join("space.sqlite"),
+                        )
+                        .unwrap();
+                        assert_eq!(authority.head().generation, *generation);
+                        assert_eq!(
+                            authority.snapshot().authority_positions().unwrap(),
+                            (*policy, *grant)
+                        );
+                    }
                 }
                 self.calls.lock().unwrap().push(d.bytes.to_vec());
                 Reply::Immediate(Ok(vec![]))
@@ -4779,6 +5064,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 max_response_bytes: 4096,
             },
             Sink {
+                recheck: matches!(case, AuthorityCase::StaleAuthority),
                 calls: calls.clone(),
                 descendant: (!independent && !restart).then(|| observed.clone()),
                 deployment: dir.path().to_owned(),
@@ -4875,7 +5161,10 @@ export const Work=pattern((s:PatternState<State>)=>{
             })
         })?;
         store.park()?;
-        let fixture_plan = fixture::fixture();
+        let mut fixture_plan = fixture::fixture();
+        if engine_write {
+            fixture::scan_template(&mut fixture_plan, fixture::REL, fixture::ROW);
+        }
         let numbers = RelationKey {
             lineage: fixture_plan.header.lineage,
             relation: fixture::REL,
@@ -4929,7 +5218,9 @@ export const Work=pattern((s:PatternState<State>)=>{
             store.park()?;
             Ok(())
         };
-        write(source, 4, 1, peer.session.principal.0)?;
+        if !engine_write {
+            write(source, 4, 1, peer.session.principal.0)?;
+        }
         let input = |source, relation| Input {
             source: (source, EXPORT),
             bucket_ms: None,
@@ -4969,7 +5260,121 @@ export const Work=pattern((s:PatternState<State>)=>{
                     .map(|(id, _)| (*id, EXPORT))
                     .collect::<Vec<_>>(),
             )?;
-            if restart {
+            if let AuthorityCase::EngineWrite(table) = case {
+                use commonfabric_core_exec::{Datum, client::Event};
+                use commonfabric_core_store::instances::Instance;
+                let mut store = Store::open(path(source))?;
+                let root = Instance {
+                    id: store.configured_instance(numbers.lineage)?,
+                    lineage: numbers.lineage,
+                    plan: commonfabric_core_ir::plan::executable_hash(&fixture_plan)?,
+                    owner: None,
+                };
+                store.write(|w| {
+                    w.initialize_root(Some(PrincipalId(source)))?;
+                    w.install_root_candidate(root)?;
+                    w.set_root(Some(root.id))
+                })?;
+                store.park()?;
+                let dispatch = |message| {
+                    shared.dispatch(
+                        shared.available(source),
+                        Default::default(),
+                        &peer,
+                        Request::View(message, Default::default()),
+                        Default::default(),
+                        Default::default(),
+                    )
+                };
+                dispatch(ClientMessage::Subscribe(SubscribeMessage {
+                    sub_id: 1,
+                    request_id: 1,
+                    space: source.to_vec(),
+                    instance: root.id.as_bytes().to_vec(),
+                    view: fixture::VIEW.0,
+                    parameters: vec![],
+                    window: ViewWindow {
+                        cursor: vec![],
+                        count: 10,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                }))?;
+                assert!(matches!(
+                    ServerMessage::decode(&output.try_recv()?.0)?,
+                    ServerMessage::First(_)
+                ));
+                assert!(
+                    shared
+                        .available(source)
+                        .unwrap()
+                        .slot
+                        .live
+                        .as_ref()
+                        .unwrap()
+                        .engine
+                        .is_some()
+                );
+                let message = commonfabric_core_abi::Core::encode_event(&Event {
+                    subscription: 1,
+                    id: vec![8; 32],
+                    space: source.to_vec(),
+                    instance: root.id.as_bytes().to_vec(),
+                    plan: root.plan,
+                    handler: fixture::HANDLER,
+                    target: None,
+                    causes: Default::default(),
+                    session_values: Default::default(),
+                    created_at: crate::lifecycle::now() as f64,
+                    owning_row: None,
+                    arguments: [(
+                        fixture::KEY.0,
+                        Datum::new(
+                            commonfabric_core_exec::Value::Int(4),
+                            commonfabric_core_kernel::LabelDictionary::new().public(),
+                        ),
+                    )]
+                    .into(),
+                    dependencies: vec![],
+                })
+                .unwrap();
+                let Some(table) = table else {
+                    dispatch(ClientMessage::decode(&message)?)?;
+                    assert!(output.try_recv().is_ok());
+                    assert_eq!(shared.catalog.pending_rules(None)?.len(), 1);
+                    assert!(
+                        shared
+                            .waves
+                            .lock()
+                            .unwrap()
+                            .reserved
+                            .contains_key(&consumer)
+                    );
+                    shared.tasks.close();
+                    shared.tasks.wait().await;
+                    assert!(shared.catalog.pending_rules(None)?.is_empty());
+                    assert_eq!(calls.lock().unwrap().len(), 1);
+                    return Ok(());
+                };
+                let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
+                db.execute_batch(&format!(
+                    "CREATE TRIGGER refuse_intent BEFORE INSERT ON {table}
+                    BEGIN SELECT RAISE(ABORT,'intent failed'); END;"
+                ))?;
+                let error = dispatch(ClientMessage::decode(&message)?).unwrap_err();
+                assert!(error.to_string().contains("intent failed"), "{error}");
+                assert!(output.try_recv().is_err());
+                assert!(shared.catalog.pending_rules(None)?.is_empty());
+                assert_eq!(shared.published.lock().unwrap()[&source], (0, 0));
+                assert_eq!(
+                    binding::ParkedRead::open(path(source))?
+                        .head()
+                        .space_position,
+                    1
+                );
+                db.execute_batch("DROP TRIGGER refuse_intent")?;
+            } else if restart {
                 // Persist the projected input and the cause, then park before evaluation.
                 let mut turn = shared.turn(consumer).await;
                 turn.slot.wake(shared, consumer)?;
@@ -5129,6 +5534,13 @@ export const Work=pattern((s:PatternState<State>)=>{
             }
             let reopened =
                 super::super::Directory::with_effects(dir.path(), Default::default(), effects)?;
+            if engine_write {
+                reopened.bind_cold_projection(
+                    consumer,
+                    vec![input(source, numbers)],
+                    Stage::Input(key, target, incoming, stamp),
+                )?;
+            }
             reopened.shared.tasks.close();
             reopened.shared.tasks.wait().await;
             assert!(reopened.shared.catalog.pending_rules(None)?.is_empty());
@@ -5210,7 +5622,8 @@ export const Work=pattern((s:PatternState<State>)=>{
             &[(hub, EdgeKind::RuleTrigger)],
             &[(hub, EXPORT)],
         )?;
-        let fail = matches!(case, AuthorityCase::FailedRank);
+        let stale = matches!(case, AuthorityCase::StaleAuthority);
+        let fail = stale || matches!(case, AuthorityCase::FailedRank);
         directory.bind_cold_projection(
             subscriber,
             vec![input(consumer, key)],
@@ -5253,24 +5666,71 @@ export const Work=pattern((s:PatternState<State>)=>{
             assert!(calls.lock().unwrap().is_empty());
             directory.shutdown().await;
             drop(directory);
+            let mut stage = Stage::Subscriber(stamp, observed.clone());
+            if stale {
+                // All data positions match. Only the grant on a transitive
+                // authority changes before the pending wave recovers.
+                let read = binding::ParkedRead::open(path(consumer))?;
+                let head = read.head();
+                let mut authority = Store::open(path(source))?;
+                let (policy, grant) = authority.read(|s| s.authority_positions())?;
+                let generation = authority.read(|s| Ok(s.image_positions()?.generation))?;
+                let mark = commonfabric_core_store::watermarks::Watermark {
+                    source_space: consumer,
+                    source_gen: head.generation,
+                    source_batch: head.batch,
+                    source_space_pos: head.space_position,
+                    export_rev: read.snapshot().export_rev(EXPORT)?,
+                    next_clock_ms: None,
+                    authority_deps: vec![(source, generation, policy, grant)],
+                };
+                binding::ParkedRead::open(path(subscriber))?
+                    .catch_up(|w| w.absorb(EXPORT, &mark))?;
+                LabelStore::open(&authority)?.write(&mut authority, |tx| {
+                    tx.record_grant(Grant {
+                        id: [23; 32],
+                        kind: "send".into(),
+                        resource: [7; 32],
+                        grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
+                            &peer.session.principal.0,
+                        )),
+                        deadline: None,
+                    })
+                })?;
+                assert_eq!(
+                    authority.read(|s| Ok(s.image_positions()?.generation))?,
+                    generation
+                );
+                assert_ne!(
+                    authority.read(|s| s.authority_positions())?,
+                    (policy, grant)
+                );
+                let (policy, grant) = authority.read(|s| s.authority_positions())?;
+                stage = Stage::Recheck((source, generation, policy, grant));
+                authority.park()?;
+            }
             let reopened =
                 super::super::Directory::with_effects(dir.path(), Default::default(), effects)?;
             let shared = &reopened.shared;
             shared.awaiting_projection.notified().await;
             assert!(!shared.catalog.pending_rules(None)?.is_empty());
-            assert!(shared.waves.lock().unwrap().contains_key(&consumer));
-            assert!(calls.lock().unwrap().is_empty());
             assert!(
+                shared
+                    .waves
+                    .lock()
+                    .unwrap()
+                    .reserved
+                    .contains_key(&consumer)
+            );
+            assert!(calls.lock().unwrap().is_empty());
+            assert_eq!(
                 binding::ParkedRead::open(path(subscriber))?
                     .snapshot()
                     .watermark(consumer, EXPORT)?
-                    .is_none()
+                    .is_some(),
+                stale
             );
-            reopened.bind_cold_projection(
-                subscriber,
-                vec![input(consumer, key)],
-                Stage::Subscriber(stamp, observed.clone()),
-            )?;
+            reopened.bind_cold_projection(subscriber, vec![input(consumer, key)], stage)?;
             shared.tasks.close();
             shared.tasks.wait().await;
             assert!(shared.catalog.pending_rules(None)?.is_empty());

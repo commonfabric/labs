@@ -575,10 +575,13 @@ pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
 // A rule firing changes the pending event's batch when it settles. Preserve
 // its source before that update, then bind the retries to the outbox request
 // in the same transaction as the effect. Ordinary batches never open the log.
-fn install_origins(database: &Path) -> HostResult<()> {
+pub(super) fn install_origins(database: &Path) -> HostResult<()> {
     let mut connection = space_writer(database)?;
     let db = connection.transaction()?;
     db.execute_batch("
+      CREATE TABLE IF NOT EXISTS engine_intent(
+        slot INTEGER PRIMARY KEY CHECK(slot=1),generation INTEGER,position INTEGER,
+        writer BLOB NOT NULL, targets BLOB NOT NULL);
       CREATE TABLE IF NOT EXISTS rule_sources(batch INTEGER,source INTEGER,PRIMARY KEY(batch,source));
       CREATE TABLE IF NOT EXISTS rule_origins(
         source INTEGER,ingress INTEGER,principal BLOB,target BLOB,retry_key BLOB,
@@ -649,6 +652,69 @@ fn install_origins(database: &Path) -> HostResult<()> {
     Ok(())
 }
 
+// One engine write owns the space turn. Record its starting cut before
+// execution so a crash on either side of the commit is distinguishable.
+pub(super) fn stage_engine_intent(
+    store: &binding::Store,
+    writer: &super::routing::RuleWriter,
+    targets: &std::collections::BTreeSet<super::SpaceId>,
+) -> HostResult<()> {
+    let head = store.read(|s| s.image_positions())?;
+    space_writer(store.path())?.execute(
+        "INSERT INTO engine_intent VALUES(1,?,?,?,?)",
+        params![
+            head.generation,
+            head.space_position,
+            rmp_serde::to_vec(writer)?,
+            rmp_serde::to_vec(targets)?
+        ],
+    )?;
+    Ok(())
+}
+
+// The catalog deduplicates the cut if recovery repeats the handoff.
+pub(super) fn transfer_engine_intent(
+    store: &binding::Store,
+    source: super::SpaceId,
+    catalog: &super::catalog::Catalog,
+) -> HostResult<Option<super::catalog::RuleCut>> {
+    let Some((generation, before, writer, targets)) = reader(store.path())?
+        .query_row(
+            "SELECT generation,position,writer,targets FROM engine_intent WHERE slot=1",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, u64>(0)?,
+                    r.get::<_, u64>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let head = store.read(|s| s.image_positions())?;
+    let position = head.space_position;
+    let mut cut = None;
+    if generation == head.generation && position > before {
+        catalog.queue_rules(
+            source,
+            (generation, position),
+            &rmp_serde::from_slice(&writer)?,
+            &rmp_serde::from_slice(&targets)?,
+        )?;
+        cut = Some(super::catalog::RuleCut {
+            source,
+            generation,
+            position,
+        });
+    }
+    space_writer(store.path())?.execute("DELETE FROM engine_intent", [])?;
+    Ok(cut)
+}
+
 // The internal event retains the original batch and plan. Its ingress
 // identifies the exact candidates still eligible on a later projection.
 #[derive(Serialize, Deserialize)]
@@ -656,6 +722,29 @@ pub(super) struct DeferredScan {
     pub writer: super::routing::RuleWriter,
     pub deadline: u64,
     pub targets: std::collections::BTreeSet<Vec<u8>>,
+}
+
+// Only a still-pending local source identifies a withdrawn candidate.
+// Refused events consume the source and retain their writer pin.
+pub(super) fn settle_withdrawn(
+    database: &Path,
+    batch: u64,
+    retained: &DeferredScan,
+    deferred: &std::collections::BTreeSet<Vec<u8>>,
+) -> HostResult<()> {
+    let mut db = space_writer(database)?;
+    let tx = db.transaction()?;
+    for key in retained.targets.difference(deferred) {
+        if tx.execute(
+            "DELETE FROM issue_sources WHERE target=? AND source=?",
+            params![key, batch],
+        )? == 1
+        {
+            tx.execute("DELETE FROM issue_writers WHERE target=?", [key])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub(super) fn defer_scan(database: &Path, ingress: u64, scan: &DeferredScan) -> HostResult<()> {

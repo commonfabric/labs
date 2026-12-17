@@ -218,6 +218,7 @@ pub(super) struct Engine {
     worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
     paused: Option<Paused>,
+    publication: Option<super::routing::EnginePublication>,
 }
 
 impl Engine {
@@ -851,6 +852,14 @@ impl Live {
             engine.clients[&peer.id].session.expect_reply();
         }
         queue.request(engine.clients[&peer.id].session.clone(), message, size)?;
+        if writing {
+            let directory = self
+                .application
+                .directory
+                .upgrade()
+                .ok_or("Directory stopped")?;
+            engine.publication = directory.stage_engine_rules(&store, id, peer)?;
+        }
         self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         if writing {
             self.publish_response(*root.id.as_bytes())?;
@@ -996,6 +1005,7 @@ impl Engine {
                 worlds: directory.worlds.attach(id)?,
                 members,
                 paused: Some(paused),
+                publication: None,
                 clients: BTreeMap::new(),
                 link_reads: Default::default(),
             },
@@ -1154,6 +1164,11 @@ impl Engine {
                     run()?;
                 }
                 *interrupted = None;
+            }
+            // Every client observes the commit only after its rule causes
+            // are durable and the dependent turns have been reserved.
+            if let Some(publication) = self.publication.take() {
+                publication.publish(running.store(), self.id)?;
             }
             let mut resync = false;
             for client in self.clients.values_mut() {
@@ -1652,6 +1667,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         worlds: pool.attach([1; 32])?,
         members: None,
         paused: Some(paused),
+        publication: None,
     };
     let (session, _output) = queue.connect(principal, principal).unwrap();
     for sub_id in [1, 2] {

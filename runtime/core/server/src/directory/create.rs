@@ -564,8 +564,10 @@ pub(crate) struct Shared {
     pub(super) projection_bound: tokio::sync::Notify,
     #[cfg(test)]
     pub(super) awaiting_projection: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) issue_busy: tokio::sync::Notify,
     pub(super) federation: super::federation::Federation,
-    pub(super) waves: Mutex<BTreeMap<SpaceId, Arc<tokio_util::sync::CancellationToken>>>,
+    pub(super) waves: Mutex<super::routing::Waves>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
@@ -735,6 +737,8 @@ impl Directory {
             projection_bound: Default::default(),
             #[cfg(test)]
             awaiting_projection: Default::default(),
+            #[cfg(test)]
+            issue_busy: Default::default(),
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
@@ -865,6 +869,8 @@ fn reconcile(
         match recovered.record {
             Registration::Active { owner, .. } if owner == active.owner => {
                 if let Some(live) = recovered.open(root, policy, id, effects)? {
+                    super::restore::transfer_engine_intent(live.core.store(), id, catalog)?;
+                    let live = live.drain_issues(None, policy)?.0;
                     if !live.core.store().list_follows()?.is_empty() {
                         catalog.replace_follows(id, &super::follow::index(&live)?)?;
                         checkpoint(root, id, live.core.store())?;
@@ -1019,6 +1025,7 @@ impl SpaceSlot {
         } else if current.len() > records.len() {
             checkpoint(root, id, &store)?;
         }
+        super::restore::install_origins(store.path())?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
         let effects = effects.select(id);
         application.effects = effects.clone();
@@ -1046,7 +1053,7 @@ impl SpaceSlot {
             .store()
             .reader()?
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
-        Ok(Some(live.drain_issues(None, policy)?.0))
+        Ok(Some(live))
     }
 
     fn discover(&mut self, root: &Path, id: SpaceId) -> HostResult<()> {
@@ -1081,7 +1088,18 @@ impl SpaceSlot {
             if let Some(live) =
                 self.open(&directory.root, &directory.policy, id, &directory.effects)?
             {
-                let mut live = live;
+                if let Some(cut) = super::restore::transfer_engine_intent(
+                    live.core.store(),
+                    id,
+                    &directory.catalog,
+                )? {
+                    directory
+                        .weak
+                        .upgrade()
+                        .ok_or("Directory stopped")?
+                        .resume_cut(cut, None)?;
+                }
+                let mut live = live.drain_issues(None, &directory.policy)?.0;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
                 self.live = Some(Box::new(live));
@@ -1133,7 +1151,7 @@ impl Shared {
     pub(crate) async fn turn(&self, id: SpaceId) -> Turn {
         loop {
             let turn = self.projection_turn(id).await;
-            let wave = self.waves.lock().unwrap().get(&id).cloned();
+            let wave = self.waves.lock().unwrap().reserved.get(&id).cloned();
             let Some(wave) = wave else {
                 return turn;
             };
@@ -1385,6 +1403,7 @@ impl Shared {
         let instance = *space_instance(&store)?.as_bytes();
 
         let reader = store.reader()?;
+        super::restore::install_origins(store.path())?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
         application.effects = self.effects.select(id);
         let mut core = SpaceInstance::create(
