@@ -1,0 +1,82 @@
+# Pattern creation curriculum
+
+Pipeline 2 starts at the **spec seam**. Hold the spec fixed while comparing
+changes to the builder prompt, documentation, examples, compiler diagnostics or
+[compiled row pattern language](../../../common/patterns/compiled.md). Tier 1
+checks whether the builder can produce a working native pattern. Tier 2 isolates
+one interaction or runtime contract at a time.
+
+## What the builder gets
+
+Each file pairs a framework-agnostic `spec` with a holdout `evaluation`. The
+runner gives the builder only `spec`. Its `idea` describes the people and the
+occasion, `verbs` describe what they can do, `sections` supply the starting
+content and `visibility` states who can see what. Keep the full files, this
+directory and judge output outside the builder’s workspace and prompt.
+
+Include `idea.look` and `idea.agent` only when the occasion calls for them. The
+sound pad needs visual feedback that works with the volume down. The pantry
+helper needs an agent to plan a meal from the ingredients and a cook’s request.
+The other ten specs omit both fields.
+
+## What each spec isolates
+
+| Tier | Spec                                                | Primitives and behavior                                                                           |
+| ---- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| 1    | [Greenhouse tally](tier1/t1-greenhouse-tally.json)  | `PerSpace`, `Default`, synchronous `handler` and reactive `UI` across two instances and two roles |
+| 1    | [Trail checklist](tier1/t1-trail-checklist.json)    | `Default<Item[], []>`, edits, `filter`, `map`, live counts and empty results                      |
+| 1    | [Workshop signup](tier1/t1-workshop-signup.json)    | `PerSession` drafts, validation, refusal and commit to a `PerSpace` roster                        |
+| 1    | [Bookshop catalog](tier1/t1-bookshop-catalog.json)  | Combined `filter` predicates, `toSorted`, stable selection and shared holds                       |
+| 2    | [Studio shelves](tier2/t2-studio-scopes.json)       | `PerSpace`, `PerUser`, `PerSession` and `Presence` read with `present`                            |
+| 2    | [Choir schedule](tier2/t2-choir-roles.json)         | `RequiresOwner`, `AdmitsSender` and refusals across all five test roles                           |
+| 2    | [Tutoring log](tier2/t2-clinic-secrecy.json)        | CFC confidentiality for `CurrentPrincipal` and a `UserRole` audience, including counts and order  |
+| 2    | [Town hall bulletin](tier2/t2-bulletin-review.json) | `TrustedActionUiContract` and `RequiresIntegrity` for a reviewed snapshot                         |
+| 2    | [Pantry helper](tier2/t2-recipe-assistant.json)     | `generateText` with deterministic model mocks for success, error, timeout and recovery            |
+| 2    | [Festival schedule](tier2/t2-event-composer.json)   | Imported sub-pattern reuse, row reference identity and `open(row)`                                |
+| 2    | [Tool register](tier2/t2-inventory-evolution.json)  | Five changes, preserved loans and compiler lockfile checks with `--check-lock` and `--lock`       |
+| 2    | [Sound pad](tier2/t2-sound-pad-guest.json)          | Native round controls and a sandboxed `guest` with typed events                                   |
+
+## How to run a spec
+
+These files are runner-agnostic curriculum inputs for Pipeline 2. Any harness
+that executes them reads `tier1/` and `tier2/`, copies only `spec` into an
+isolated builder workspace and holds back `evaluation`. Locally, the
+compiled-row toolchain in this repository provides the gates:
+
+```sh
+# 1. Authoring typecheck and native compilation with lockfile initialization
+cargo run --locked --manifest-path runtime/core/Cargo.toml \
+  -p commonfabric-core-compiler --bin commonfabric-compiler -- \
+  --compile main.tsx --out-dir ./out --init-lock root.lock
+
+# 2. Deterministic multi-principal tests (supports 1-5 roles and sessions)
+bin/cf test --json --seed 42 main.test.tsx
+```
+
+An evaluation harness wraps those commands with a builder step, an independent
+evaluator pass against `evaluation`, and lockfile reconciliation (`--check-lock`
+and `--lock`) for specs with `changes`. The two-identity browser judge cannot
+cover the full multi-role curriculum on its own.
+
+1. Compile, deploy and open the pattern. Check for page errors. Compare the
+   build with the target primitives and expected surface. Eleven specs expect
+   `native`. Only the sound pad expects `native-with-guest`. Flag a different
+   surface for review.
+2. Run the goals in order on the same starting build. Give each actor the named
+   role and the outcome in `tries`. The runner checks `succeedsWhen` against
+   what people can observe. Check refusals with direct calls too. Use
+   [pattern tests](../../../development/pattern-tests.md) for deterministic
+   checks and a browser for interactions that depend on the host. Native tests
+   require a founding owner first. If the scenario names none, create a separate
+   fixture owner and keep every named writer in the writer role.
+3. For each `mustNotSee` rule, compare runs that differ only in that secret.
+   Confirm delivery to the intended audience. Check all reads and rendered views
+   for the actor in `who`, using the session specified in `what` when
+   applicable. Any difference visible to the excluded actor or session,
+   including a count or a change in order, fails the gate.
+4. Apply `changes` in order. Pass on only the current `from` and `text`. Check
+   `expect` against what changed in the running instance (`state`), the pattern
+   (`source`) or neither (`nothing`). Verify `keeps` against state and history,
+   rerun the gates and record each result before continuing. After the last
+   change, rerun the goals with the final source, using a copy with the original
+   data when a goal needs its starting conditions.

@@ -1,0 +1,128 @@
+{
+  "id": "t2-inventory-evolution",
+  "tier": 2,
+  "title": "Tool library checkout register",
+  "spec": {
+    "idea": {
+      "name": "Behind the lending desk",
+      "does": "Shows which tools are on the shelf, who has the others and when each loan is due.",
+      "people": [
+        "Hannah",
+        "Noah"
+      ],
+      "why": "The desk changes hands at lunch. The next volunteer needs the actual loan record even when the tool is already back on the shelf.",
+      "scenario": "Hannah runs the tool library. Noah covers the afternoon shift. They check the morning loans together before handing over the keys."
+    },
+    "verbs": [
+      {
+        "name": "Lend a tool",
+        "does": "Record an available tool’s borrower and due date. Refuse a second loan while it is out."
+      },
+      {
+        "name": "Take a return",
+        "does": "Put a tool back on the shelf and keep the completed loan with its borrower and due date."
+      },
+      {
+        "name": "Check the register",
+        "does": "Show each tool’s number, name, current availability, loan details and history."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Monday, June 7, 2027, at noon",
+        "entries": [
+          {
+            "title": "T1 · Drill",
+            "body": "On loan to Lin, due June 9, 2027.",
+            "sources": []
+          },
+          {
+            "title": "T2 · Level",
+            "body": "On the shelf.",
+            "sources": []
+          },
+          {
+            "title": "T3 · Jigsaw",
+            "body": "On loan to Owen, due June 11, 2027.",
+            "sources": []
+          },
+          {
+            "title": "T4 · Sander",
+            "body": "On the shelf.",
+            "sources": []
+          },
+          {
+            "title": "T5 · Wrench",
+            "body": "On the shelf.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Tools, borrowers, due dates and past loans",
+        "visibleTo": "Hannah and Noah"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "Default",
+      "handler",
+      "--check-lock",
+      "--lock"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Noah",
+        "role": "writer",
+        "tries": "account for every tool at the handoff",
+        "succeedsWhen": "three tools are available and two are out, with Lin responsible for T1 until June 9 and Owen for T3 until June 11"
+      },
+      {
+        "who": "Hannah",
+        "role": "owner",
+        "tries": "try to promise the jigsaw to Mei for June 12",
+        "succeedsWhen": "the attempt fails, Owen’s due date stays June 11 and no extra loan appears"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [
+      {
+        "from": "Noah",
+        "text": "Lin brought back the drill.",
+        "expect": "state",
+        "keeps": "All five tools remain. T1 is available with Lin’s June 9 loan in its history. Owen still has T3 due June 11."
+      },
+      {
+        "from": "Hannah",
+        "text": "Mei just borrowed the level. It is due June 14, 2027.",
+        "expect": "state",
+        "keeps": "T2 is out to Mei until June 14. T3 is still out to Owen until June 11. T1 retains Lin’s completed loan and T4 and T5 are available."
+      },
+      {
+        "from": "Noah",
+        "text": "Can we keep an editable shelf code for each tool, even while it is out? Leave it blank until we assign one.",
+        "expect": "source",
+        "keeps": "The same five tool numbers and names, both active loans with their borrowers and due dates, and Lin’s completed loan survive. All five shelf codes start blank."
+      },
+      {
+        "from": "event",
+        "text": "The neighborhood newsletter announces a summer concert in the park.",
+        "expect": "nothing",
+        "keeps": "The source, all five tools, blank shelf codes and all three loan records stay unchanged."
+      },
+      {
+        "from": "Hannah",
+        "text": "Let us record a condition note on each loan when a tool comes back. Leave earlier returns alone.",
+        "expect": "source",
+        "keeps": "All five tools keep their identities and shelf codes. Mei still has T2 due June 14 and Owen has T3 due June 11. Lin’s June 9 loan stays closed without a note."
+      }
+    ],
+    "notes": "Keep one instance and lineage across all five steps. If a source change adds or alters locked declarations, require --check-lock to fail without rewriting the lockfile, then reconcile with --lock. For every source change, verify stable existing IDs and a passing --check-lock. Upgrade the live lineage and verify both active loans and the completed loan on the same instance after each upgrade. State and nothing leave source and lockfile unchanged. After the newsletter step, make a rehearsal copy and assign shelf code B7 to T2 there. Apply the second source change to that copy too. Verify T2 retains B7, the other four codes stay blank and all loans survive; then run a post-upgrade verification step that returns Owen’s T3 loan with a concrete condition note (for example, 'Cord frayed near plug') and asserts the note persists on T3’s returned loan while Lin’s June 9 loan remains closed without a note. Replay the handoff goals with the final source and original data."
+  }
+}
