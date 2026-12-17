@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, BufWriter, ErrorKind, Read, Write},
+    io::{self, BufWriter, ErrorKind, Read, Seek, Write},
     path::PathBuf,
     time::{Duration, SystemTime},
 };
@@ -12,6 +12,7 @@ use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_protocol::outcome::{self, Disposition};
 use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage, Outcome};
 use commonfabric_core_protocol::{
+    MAX_FRAME_BYTES,
     outcome_query::{OutcomeQuery, Settled, SettledState},
     payload::{blob, boolean, optional},
     source::SourceMessage,
@@ -64,6 +65,10 @@ impl LabeledOutcome {
 #[derive(Clone)]
 pub struct Journal(pub PathBuf);
 
+// Allow one full request frame and as much space for arguments and metadata.
+const MAX_JOURNAL_BYTES: usize = 2 * MAX_FRAME_BYTES;
+const MAX_INSTANCES: usize = 1024;
+
 #[derive(Debug, PartialEq)]
 struct Entry {
     client_event_id: Id,
@@ -80,7 +85,14 @@ struct Entry {
 }
 
 impl Entry {
-    const HEADER: &[u8] = b"CFJR\x01";
+    const HEADER: &[u8] = b"CFJR";
+
+    fn check_size(size: u64) -> ClientResult<()> {
+        if size > MAX_JOURNAL_BYTES as u64 {
+            return Err(ClientError::Journal("Journal entry too large".into()));
+        }
+        Ok(())
+    }
 
     fn write(&self, file: &mut impl Write) -> Result<()> {
         fn field(file: &mut impl Write, bytes: &[u8]) -> Result<()> {
@@ -89,6 +101,9 @@ impl Entry {
             Ok(())
         }
 
+        if self.instances.len() > MAX_INSTANCES {
+            return Err(ClientError::Journal("Too many journal instances".into()).into());
+        }
         file.write_all(Self::HEADER)?;
         field(file, &self.request)?;
         file.write_all(&self.client_event_id)?;
@@ -127,7 +142,7 @@ impl Entry {
         let target = text(&mut read)?;
         let verb = text(&mut read)?;
         let mut instances = Vec::new();
-        for _ in 0..read.count(u32::MAX as usize, 4)? {
+        for _ in 0..read.count(MAX_INSTANCES, 4)? {
             instances.push(text(&mut read)?);
         }
         let args = serde_json::from_slice(blob(&mut read)?).map_err(|_| Error::Encoding)?;
@@ -171,7 +186,11 @@ impl Journal {
         {
             return Err(ClientError::JournalAlreadyUsed(name).into());
         }
-        self.publish(&format!("{name}.entry"), false, |file| entry.write(file))
+        self.publish(&format!("{name}.entry"), false, |file| {
+            entry.write(file)?;
+            Entry::check_size(file.stream_position()?)?;
+            Ok(())
+        })
     }
 
     fn publish(
@@ -219,9 +238,13 @@ impl Journal {
         }
     }
 
-    fn read_entry(name: &str, mut file: &File) -> ClientResult<Entry> {
+    fn read_entry(name: &str, file: &File) -> ClientResult<Entry> {
+        Entry::check_size(file.metadata()?.len())?;
         let mut bytes = Vec::new();
-        file.read_to_end(&mut bytes)?;
+        // The file can grow after the metadata check.
+        file.take(MAX_JOURNAL_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        Entry::check_size(bytes.len() as u64)?;
         let entry = Entry::decode(&bytes)
             .map_err(|e| ClientError::Journal(format!("Invalid journal entry: {e:?}")))?;
         if hex::encode(entry.client_event_id) != name {
@@ -359,10 +382,7 @@ impl Journal {
         let mut entries = Vec::new();
         for file in fs::read_dir(&self.0)? {
             let path = file?.path();
-            if path
-                .extension()
-                .is_none_or(|ext| ext != "entry" && ext != "json")
-            {
+            if path.extension().is_none_or(|ext| ext != "entry") {
                 continue;
             }
             let Some(id) = path
@@ -866,8 +886,8 @@ impl Client {
 mod tests {
     use super::*;
 
-    fn settled(journal: &Journal, id: Id) -> Result<()> {
-        let entry = Entry {
+    fn pending(id: Id) -> Entry {
+        Entry {
             client_event_id: id,
             deployment: String::new(),
             principal: String::new(),
@@ -879,9 +899,71 @@ mod tests {
             instances: vec![],
             branch: None,
             request: vec![0],
-        };
+        }
+    }
+
+    fn settled(journal: &Journal, id: Id) -> Result<()> {
+        let entry = pending(id);
         journal.publish_entry(&entry)?;
         Client::settle(journal, &entry, &mut json!({"status":"committed"}))
+    }
+
+    #[test]
+    fn rejects_an_oversized_file_before_reading_it() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        file.set_len(MAX_JOURNAL_BYTES as u64 + 1)?;
+        assert!(matches!(
+            Journal::read_entry(&hex::encode([1; 32]), &file),
+            Err(ClientError::Journal(_))
+        ));
+        assert_eq!(file.stream_position()?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn does_not_publish_an_entry_too_large_to_read() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let mut entry = pending([1; 32]);
+        entry.request.resize(MAX_JOURNAL_BYTES, 0);
+        assert!(journal.publish_entry(&entry).is_err());
+        assert!(journal.list(true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_the_instance_limit_on_write() -> Result<()> {
+        let mut entry = pending([1; 32]);
+        entry.instances = vec![String::new(); MAX_INSTANCES];
+        let mut bytes = Vec::new();
+        entry.write(&mut bytes)?;
+        assert_eq!(Entry::decode(&bytes).unwrap(), entry);
+        entry.instances.push(String::new());
+        assert!(entry.write(&mut io::sink()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_excess_instances_in_an_otherwise_valid_entry() -> Result<()> {
+        let mut bytes = Vec::new();
+        pending([1; 32]).write(&mut bytes)?;
+        // Replace the empty instance list with a count and empty strings.
+        let args = b"\x04\0\0\0null";
+        let prefix = bytes
+            .strip_suffix(args)
+            .unwrap()
+            .strip_suffix(&[0; 4])
+            .unwrap();
+        let mut bytes = prefix.to_vec();
+        let count = MAX_INSTANCES + 1;
+        bytes.extend_from_slice(&(count as u32).to_le_bytes());
+        bytes.resize(bytes.len() + 4 * count, 0);
+        bytes.extend_from_slice(args);
+        assert!(matches!(
+            Entry::decode(&bytes),
+            Err(commonfabric_core_protocol::Error::Limit)
+        ));
+        Ok(())
     }
 
     #[test]
@@ -910,7 +992,7 @@ mod tests {
         journal.publish_entry(&entry)?;
         let path = dir.path().join(format!("{}.entry", hex::encode(id)));
         let mut bytes = fs::read(&path)?;
-        let mut payload = Reader::payload(bytes.strip_prefix(Entry::HEADER).unwrap());
+        let mut payload = Reader::payload(bytes.strip_prefix(b"CFJR").unwrap());
         assert_eq!(blob(&mut payload).unwrap(), entry.request);
         assert_eq!(journal.load(id)?, entry);
         assert!(journal.publish_entry(&entry).is_err());
@@ -921,6 +1003,32 @@ mod tests {
         assert!(Entry::decode(&bytes[..bytes.len() - 1]).is_err());
         bytes.push(0);
         assert!(Entry::decode(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn lists_binary_requests_while_preserving_legacy_reservations() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let id = [7; 32];
+        let legacy = [8; 32];
+        journal.publish_entry(&pending(id))?;
+        fs::write(
+            dir.path().join(format!("{}.json", hex::encode(legacy))),
+            "{}",
+        )?;
+        for pending_only in [true, false] {
+            let entries = journal.list(pending_only)?;
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0]["client_event_id"], hex::encode(id));
+        }
+        assert!(matches!(
+            journal
+                .publish_entry(&pending(legacy))
+                .unwrap_err()
+                .downcast_ref(),
+            Some(ClientError::JournalAlreadyUsed(_))
+        ));
         Ok(())
     }
 
