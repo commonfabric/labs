@@ -18,6 +18,7 @@ pub(in crate::directory) type ForeignReads =
 
 /// The receipt keeps the observed position even after the writer retires
 /// its head. The watcher needs only the identity of that head.
+#[derive(Clone)]
 pub(in crate::directory) struct Observation {
     pub head: Weak<PublishedSpaceHead>,
     pub basis: commonfabric_core_store::log::RemoteBasisEntry,
@@ -30,7 +31,7 @@ pub(in crate::directory) struct Foreign {
     program: Program,
     identity: Arc<SpaceIdentity>,
     audience: Label,
-    expiry: Option<i64>,
+    expiry: ProviderExpiry,
     exports: Option<PreparedExports>,
     rows: Vec<ProviderRow>,
     policy: BrowserPolicy,
@@ -45,10 +46,20 @@ pub(in crate::directory) struct Foreign {
 struct PreparedExports {
     fields: BTreeMap<String, client::views::Field>,
     homes: BTreeMap<Space, Option<Weak<crate::exec_core::roots::Snapshot>>>,
-    sources: BTreeMap<Space, Weak<PublishedSpaceHead>>,
+    sources: BTreeMap<Space, Observation>,
 }
 
 impl PreparedExports {
+    // Preserve the exact cuts used to build the fields, even if a head
+    // advances between validation and commit.
+    fn record_sources(&self, worker: &Worker) {
+        worker.observed.borrow_mut().extend(
+            self.sources
+                .iter()
+                .map(|(&space, observation)| (space, observation.clone())),
+        );
+    }
+
     fn current(&self, worker: &Worker) -> bool {
         self.homes
             .iter()
@@ -62,7 +73,7 @@ impl PreparedExports {
                     .directory
                     .upgrade()
                     .and_then(|directory| directory.heads.get(id))
-                    .is_some_and(|current| old.ptr_eq(&Arc::downgrade(&current)))
+                    .is_some_and(|current| old.head.ptr_eq(&Arc::downgrade(&current)))
             })
     }
 }
@@ -106,7 +117,7 @@ impl ProviderRow {
 impl Foreign {
     pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
         head.is_some_and(|head| self.head.ptr_eq(&Arc::downgrade(head)))
-            && self.expiry.is_none_or(|end| end >= (now() / 1000) as i64)
+            && self.expiry.0.is_none_or(|end| end >= (now() / 1000) as i64)
     }
     fn frame(&self, head: &PublishedSpaceHead, peer: &Peer) -> Option<(Frame, LabelDictionary)> {
         let mut labels = LabelDictionary::new();
@@ -259,7 +270,7 @@ impl Live {
         edge: (Id, InterfaceId, &mut commonfabric_core_kernel::TimedLabel),
         external: Option<commonfabric_core_store::instances::ExternalInstance>,
         labels: &mut LabelDictionary,
-    ) -> Option<()> {
+    ) -> Option<ProviderExpiry> {
         let (handle, interface, label) = edge;
         let mut remote = None;
         let (live, id) = if let Some(address) = external {
@@ -307,6 +318,7 @@ impl Live {
                     role,
                 };
                 if let Some(exports) = &source.exports {
+                    exports.record_sources(worker);
                     let pd = source.program.declaration();
                     Frame::project_exports(
                         reader,
@@ -346,7 +358,7 @@ impl Live {
                         (did(&peer.session.principal.0).as_str().into(), members),
                     );
                 }
-                return Some(());
+                return Some(source.expiry);
             }
             remote = Some(self.source(address.space)?);
             (remote.as_ref()?.slot.live.as_deref()?, address.instance)
@@ -412,7 +424,12 @@ impl Live {
                 LabelDictionary::new(),
                 None,
             )?;
-            live.compose_projection(peer, &target, true, current, 0)?
+            // Isolate this composition's reads from the provider's own events.
+            let previous = live.application.observed.take();
+            let projection = live.compose_projection(peer, &target, true, current, 0);
+            exports.sources = live.application.observed.replace(previous);
+            exports.record_sources(&self.application);
+            projection?
         } else {
             live.projection(peer, *id.as_bytes(), &target, true)?
         };
@@ -439,12 +456,6 @@ impl Live {
         };
         let mut cacheable = true;
         if prepared {
-            let observed = live.application.observed.borrow();
-            for source in &nested.dependencies {
-                if let Some(observation) = observed.get(source) {
-                    exports.sources.insert(*source, observation.head.clone());
-                }
-            }
             cacheable = live.application.busy_sources.borrow().is_empty();
             let mut counters = Default::default();
             Frame::project_exports(
@@ -556,7 +567,7 @@ impl Live {
                 (did(&peer.session.principal.0).as_str().into(), members),
             );
         }
-        Some(())
+        Some(nested.provider_expiry)
     }
 
     pub(super) fn composed(
@@ -641,17 +652,16 @@ impl Live {
             if let Some(address) = external {
                 current.dependencies.insert(address.space);
                 for (_, _, interface, mut mark) in edges {
-                    if self
-                        .project_handle(
-                            peer,
-                            &mut host,
-                            &d.plan,
-                            (id, interface, &mut mark),
-                            external,
-                            &mut current.labels,
-                        )
-                        .is_none()
-                    {
+                    if let Some(expiry) = self.project_handle(
+                        peer,
+                        &mut host,
+                        &d.plan,
+                        (id, interface, &mut mark),
+                        external,
+                        &mut current.labels,
+                    ) {
+                        current.provider_expiry.include(expiry);
+                    } else {
                         for export in std::iter::once(None).chain(
                             d.plan.interface.requires[&interface]
                                 .outputs
@@ -716,11 +726,7 @@ impl Live {
             )?;
             let frame = nested.frame(target.hash)?;
             current.labels = nested.labels;
-            current.provider_expiry = current
-                .provider_expiry
-                .into_iter()
-                .chain(nested.provider_expiry)
-                .min();
+            current.provider_expiry.include(nested.provider_expiry);
             current.dependencies.extend(nested.dependencies);
             for (row, field, interface, mark) in edges {
                 // Nested occurrences have no column of their own to bind.
@@ -1402,7 +1408,7 @@ mod socket;
 async fn foreign_windows_pin_warm_heads_and_release_the_last_watcher() -> HostResult<()> {
     foreign_windows(
         include_str!("../../../../../../patterns/system/loom/note.tsx"),
-        false,
+        Check::Windows,
     )
     .await
 }
@@ -1415,7 +1421,7 @@ import {pattern, type PatternState, type Default, type Wish} from "@commonfabric
 type State={name:Default<string,"Note">; alias?:Wish<string,"home","alias">};
 export const Note=pattern((s:PatternState<State>)=>({ title:s.alias??s.name }));
 "#,
-        false,
+        Check::Windows,
     )
     .await
 }
@@ -1424,13 +1430,51 @@ export const Note=pattern((s:PatternState<State>)=>({ title:s.alias??s.name }));
 async fn foreign_commit_records_the_published_source_position() -> HostResult<()> {
     foreign_windows(
         include_str!("../../../../../../patterns/system/loom/note.tsx"),
-        true,
+        Check::Basis,
     )
     .await
 }
 
+#[tokio::test]
+async fn demand_without_freshness_stays_warm_across_clock_ticks() -> HostResult<()> {
+    foreign_windows(
+        r#"
+import {pattern, generateText, type PatternState, type Default} from "@commonfabric/pattern-language";
+export const Note=pattern((s:PatternState<{name:Default<string,"Note">}>)=>{
+    const answer=generateText({prompt:s.name});
+    return {title:answer.result??s.name};
+});
+"#,
+        Check::Clock,
+    ).await
+}
+
+#[tokio::test]
+async fn foreign_commits_record_transitive_positions_on_cold_and_warm_reads() -> HostResult<()> {
+    foreign_windows(
+        r#"
+import {pattern, handler, type PatternState, type InstanceRef, type Default} from "@commonfabric/pattern-language";
+type Entry={piece:InstanceRef<{title:string}>};
+type State={entries:Default<Entry[],[]>};
+const append=handler<Entry,State>(({piece},s)=>{s.entries.push({piece});});
+export const Shelf=pattern((s:PatternState<State>)=>({
+    append:append(s),title:s.entries.map(row=>row.piece.title).at(0)??"Empty"
+}));
+"#,
+        Check::Transitive,
+    ).await
+}
+
 #[cfg(test)]
-async fn foreign_windows(provider: &str, check_basis: bool) -> HostResult<()> {
+enum Check {
+    Windows,
+    Clock,
+    Basis,
+    Transitive,
+}
+
+#[cfg(test)]
+async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
     use crate::{
         auth::Auth,
         compile::{CompileConfig, CompileMode},
@@ -1519,6 +1563,14 @@ async fn foreign_windows(provider: &str, check_basis: bool) -> HostResult<()> {
         include_str!("../../../../../../patterns/system/loom/note.tsx"),
     )
     .await?;
+    if matches!(check, Check::Transitive) {
+        let append = parse_lenient(&format!("{note}/append"), None)?;
+        let args = json!({"piece":replacement.to_string()});
+        let reply = client
+            .call(&append, args, [29; 32], &mut |_| Ok(false))
+            .await?;
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
     let book = install(
         &mut client,
         20,
@@ -1645,54 +1697,80 @@ export const Book = pattern((s:PatternState<State>)=>({
     assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
 
     let held = shared.turn(space(&note)?).await;
+    if matches!(check, Check::Clock) {
+        // The directory uses wall-clock seconds for demand response selection.
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    }
+    let warm = exchange(&mut socket, window.clone()).await;
     assert!(
-        matches!(
-            exchange(&mut socket, window.clone()).await,
-            ServerMessage::Frame(_)
-        ),
-        "A warm foreign handle must read the published source while its writer is busy"
+        matches!(&warm, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
+        "Expected a warm window while the writer was busy, got {warm:?}"
     );
-    if check_basis {
-        let message = ClientMessage::Event(crate::protocol::EventMessage {
-            space: space(&book)?.to_vec(),
-            instance: instance.to_vec(),
-            handler: view("duplicate"),
-            client_event_id: vec![33; 32],
-            plan: Some(description.plan_hash.0),
-            created_at_ms: now() as f64,
-            arguments: commonfabric_core_protocol::argument::encode_arguments(&Default::default())
-                .unwrap(),
-            evidence: None,
-            session_values: vec![],
-            owning_row: None,
-            dependencies: vec![],
-        });
-        let reply = exchange(&mut socket, message.encode()?).await;
-        assert!(
-            matches!(&reply,ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Committed{..})),
-            "{reply:?}"
-        );
-        let turn = shared.turn(space(&book)?).await;
-        let store = turn.slot.live.as_ref().unwrap().core.store();
-        let record = store
-            .read(|s| {
-                let pos = s.image_positions()?;
-                commonfabric_core_store::log::read_batch(s, pos.generation, pos.batch)
-            })?
-            .unwrap();
-        let source = space(&note)?;
-        let head = shared.heads.get(source).unwrap();
-        let pos = head.root.positions();
-        assert_eq!(
-            record.remote_basis,
-            [commonfabric_core_store::log::RemoteBasisEntry {
-                space_id: source,
-                generation: pos.generation,
-                position: pos.batch,
-            }]
-        );
-        drop(turn);
+    if matches!(check, Check::Basis | Check::Transitive) {
+        let mut sources = vec![space(&note)?];
+        if matches!(check, Check::Transitive) {
+            sources.push(space(&replacement)?);
+        }
+        sources.sort_unstable();
         drop(held);
+        // Force a cold traversal of every edge. The second commit must
+        // recover the same positions while all provider writers are held.
+        for id in std::iter::once(space(&book)?).chain(sources.iter().copied()) {
+            let mut turn = shared.turn(id).await;
+            let live = turn.slot.live.as_mut().unwrap();
+            live.application.foreign.get_mut().clear();
+        }
+        let mut writers = Vec::new();
+        for nonce in [33, 34] {
+            if nonce == 34 {
+                for &source in &sources {
+                    writers.push(shared.turn(source).await);
+                }
+            }
+            let message = ClientMessage::Event(crate::protocol::EventMessage {
+                space: space(&book)?.to_vec(),
+                instance: instance.to_vec(),
+                handler: view("duplicate"),
+                client_event_id: vec![nonce; 32],
+                plan: Some(description.plan_hash.0),
+                created_at_ms: now() as f64,
+                arguments: commonfabric_core_protocol::argument::encode_arguments(
+                    &Default::default(),
+                )
+                .unwrap(),
+                evidence: None,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            });
+            let reply = exchange(&mut socket, message.encode()?).await;
+            assert!(
+                matches!(&reply,ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Committed{..})),
+                "{reply:?}"
+            );
+            let turn = shared.turn(space(&book)?).await;
+            let store = turn.slot.live.as_ref().unwrap().core.store();
+            let record = store
+                .read(|s| {
+                    let pos = s.image_positions()?;
+                    commonfabric_core_store::log::read_batch(s, pos.generation, pos.batch)
+                })?
+                .unwrap();
+            let expected = sources
+                .iter()
+                .map(|&source| {
+                    let head = shared.heads.get(source).unwrap();
+                    let pos = head.root.positions();
+                    commonfabric_core_store::log::RemoteBasisEntry {
+                        space_id: source,
+                        generation: pos.generation,
+                        position: pos.batch,
+                    }
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(record.remote_basis, expected);
+        }
+        drop(writers);
         stop.cancel();
         server.await??;
         return Ok(());

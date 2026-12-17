@@ -777,6 +777,10 @@ impl Live {
                     .as_ref()
                     .ok()
                     .and_then(|(_, _, effects)| effects.destination.as_ref().map(|(id, _)| *id));
+                let applied = |disposition: &Disposition| {
+                    matches!(disposition, Disposition::Committed { .. })
+                        || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
+                };
                 let (mut store, outcome) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => (self.core.into_store()?, rejected(class)),
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
@@ -784,6 +788,10 @@ impl Live {
                     }
                     (Ok((mut overlay, _, _)), Some((view, _))) => {
                         let id = view.branch_id;
+                        // Contextual rows move into the branch log below. Session
+                        // edits have already been removed from the overlay.
+                        let writes_rows =
+                            !overlay.upserts.is_empty() || !overlay.deletes.is_empty();
                         let mut queued = queued;
                         if ui.is_some() {
                             let edits = super::context::extract(&installed.plan, &mut overlay);
@@ -806,16 +814,7 @@ impl Live {
                             .map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
-                        changed = matches!(
-                            receipt.disposition,
-                            Disposition::Committed { .. } | Disposition::Undisclosed
-                        );
-                        if changed && let (Some(ui), Some(controls)) = (ui, &controls) {
-                            controls
-                                .lock()
-                                .expect("branch controls")
-                                .extend(ui.edits.take());
-                        }
+                        changed = writes_rows && applied(&receipt.disposition);
                         (self.core.into_store()?, Outcome::Receipt(receipt))
                     }
                     (Ok(mut overlay), None) => {
@@ -914,21 +913,19 @@ impl Live {
                 self.application.replenish(&mut store)?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
-                if branch.is_none()
-                    && matches!(&outcome,Outcome::Receipt(r) if matches!(r.disposition,Disposition::Committed{..}))
-                    && let (Some(ui), Some(controls)) = (ui, controls)
-                {
-                    let edits = ui.edits.take();
-                    session_changed |= !edits.is_empty();
-                    controls.lock().expect("live controls").extend(edits);
-                }
-                if branch.is_none()
-                    && matches!(&outcome,Outcome::Receipt(r) if matches!(r.disposition,Disposition::Committed{..}))
-                    && let Some(flags) = session_columns
-                    && !flags.is_empty()
-                {
-                    peer.columns.lock().expect("session flags").extend(flags);
-                    session_changed = true;
+                if matches!(&outcome, Outcome::Receipt(r) if applied(&r.disposition)) {
+                    if let (Some(ui), Some(controls)) = (ui, controls) {
+                        let edits = ui.edits.take();
+                        session_changed = !edits.is_empty();
+                        controls.lock().expect("live controls").extend(edits);
+                    }
+                    if branch.is_none()
+                        && let Some(flags) = session_columns
+                        && !flags.is_empty()
+                    {
+                        peer.columns.lock().expect("session flags").extend(flags);
+                        session_changed = true;
+                    }
                 }
                 if changed && let Some(target) = destination {
                     self.publish_response(target)?;

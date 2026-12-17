@@ -275,9 +275,19 @@ struct MountedSearch {
     classes: BTreeMap<u32, commonfabric_core_kernel::TimedLabel>,
 }
 
+/// Last whole second for which every input of a projection is current.
+#[derive(Clone, Copy, Default)]
+struct ProviderExpiry(Option<i64>);
+
+impl ProviderExpiry {
+    fn include(&mut self, other: Self) {
+        self.0 = self.0.into_iter().chain(other.0).min();
+    }
+}
+
 struct Projection {
     provider_rows: Option<Vec<ConfirmedRow>>,
-    provider_expiry: Option<i64>,
+    provider_expiry: ProviderExpiry,
     narrowed: bool,
     pins: crate::exec_core::WindowTargets,
     handles: Vec<commonfabric_core_exec::RowKey>,
@@ -1306,17 +1316,9 @@ impl Execution<'_> {
         }
         let mut handles = Vec::new();
         let mut pins = BTreeMap::new();
-        // A nested provider can expire before its parent. Demand responses
-        // also use the current coarse time to select a freshness bucket.
-        let mut provider_expiry = plan
-            .rules
-            .values()
-            .any(|rule| matches!(rule.trigger, RuleTrigger::Demand { .. }))
-            .then_some(time as i64);
+        let mut provider_expiry = ProviderExpiry::default();
         for row in &rows {
-            if let Some(end) = row.row.expiry {
-                provider_expiry = Some(provider_expiry.map_or(end, |old| old.min(end)));
-            }
+            provider_expiry.include(ProviderExpiry(row.row.expiry));
             // Class validation already visits the loaded rows. Record only
             // candidates for typed edge resolution on this same pass.
             let indexed = self
@@ -1498,7 +1500,13 @@ impl Execution<'_> {
         };
         if !plan.rules.is_empty() && installed.branch.is_none() {
             let (caller, _) = policy.session(&session, 0, &labels).ok()?;
-            self.join_responses(installed, instance, &caller, &mut world, &mut labels)?;
+            provider_expiry.include(self.join_responses(
+                installed,
+                &policy,
+                &caller,
+                &mut world,
+                &mut labels,
+            )?);
         }
         let homes = &self.application.homes;
         let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);

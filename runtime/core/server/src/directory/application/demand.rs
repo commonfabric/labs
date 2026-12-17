@@ -1,7 +1,7 @@
 //! Compiled demand uses the subscriber's query context and the installer's
 //! durable send authority. The request row owns coalescing across restarts.
 
-use super::{Execution, InstancePlan, Live, Peer, Read};
+use super::{BrowserPolicy, Execution, InstancePlan, Live, Peer, ProviderExpiry, Read};
 use crate::{
     HostResult, auth::did, connectors::Registry, directory::CreationPolicy, lifecycle::now,
     protocol::ReasonClass, queue::journal,
@@ -154,6 +154,10 @@ impl Read {
     }
 }
 
+fn budget_interval_ms(budget: &RuleBudget) -> u64 {
+    budget.interval_seconds.saturating_mul(1000).max(1)
+}
+
 // Each live activation opens a fresh dispatcher. Recover the public site's
 // interval count from its durable request headers, including pending rows.
 // A joined hit still takes precedence over a refusal for a new request.
@@ -165,7 +169,7 @@ fn at_limit(
     time: i64,
 ) -> bool {
     let limit = budget.effects as usize;
-    let interval = budget.interval_seconds.saturating_mul(1000).max(1);
+    let interval = budget_interval_ms(budget);
     let current = |row: &commonfabric_core_exec::Row| {
         let field = |n| row.fields.get(&FieldId(n)).map(|v| &*v.value);
         let Some(Value::Int(start)) = field(6) else {
@@ -415,19 +419,28 @@ impl Live {
     }
 }
 
+// Request keys use millisecond buckets. The directory samples them at
+// whole seconds, and row expiry includes the last valid second.
+fn bucket_expiry(time_ms: u64, interval_ms: u64) -> ProviderExpiry {
+    let start = time_ms - time_ms % interval_ms;
+    ProviderExpiry(Some((start.saturating_add(interval_ms - 1) / 1000) as i64))
+}
+
 impl Execution<'_> {
     /// Read only the response for this viewer's current request key. This
     /// projection is side-effect free, including on one-shot reads.
     pub(super) fn join_responses(
         &self,
         installed: &InstancePlan,
-        instance: [u8; 32],
+        policy: &BrowserPolicy,
         caller: &commonfabric_core_exec::cfc::Session,
         world: &mut commonfabric_core_exec::World,
         labels: &mut LabelDictionary,
-    ) -> Option<()> {
+    ) -> Option<ProviderExpiry> {
         let plan = &installed.plan;
-        let time = (now() / 1000 * 1000) as i64;
+        let instance = policy.instance;
+        let time = (policy.time * 1000) as i64;
+        let mut expiry = ProviderExpiry::default();
         for (&id, rule) in &plan.rules {
             if !matches!(rule.trigger, RuleTrigger::Demand { .. }) {
                 continue;
@@ -486,10 +499,32 @@ impl Execution<'_> {
                 continue;
             };
             let key = request.key(&site, binding.sink_id, self.application.public, time as u64);
+            if let Some(interval) = site.freshness_interval_ms {
+                expiry.include(bucket_expiry(time as u64, interval.get()));
+            }
             let error = at_limit(world, &site, &rule.budget, self.application.public, time)
                 .then(|| "Budget".to_owned());
+            // A budget window affects only a missing response.
+            if error.is_some()
+                && !world.rows.contains_key(&commonfabric_core_exec::RowKey {
+                    relation: slot.relation,
+                    id: commonfabric_core_ir::identity::Id::from_bytes(
+                        key.row_id(&self.application.identity),
+                    ),
+                })
+            {
+                expiry.include(bucket_expiry(time as u64, budget_interval_ms(&rule.budget)));
+            }
             request.join(world, labels, &self.application.identity, slot, key, error)?;
         }
-        Some(())
+        Some(expiry)
     }
+}
+
+#[test]
+fn demand_expiry_includes_only_seconds_in_the_current_bucket() {
+    assert_eq!(bucket_expiry(12_000, 10_000).0, Some(19));
+    assert_eq!(bucket_expiry(20_000, 10_000).0, Some(29));
+    assert_eq!(bucket_expiry(3_000, 2_250).0, Some(4));
+    assert_eq!(bucket_expiry(3_000, 250).0, Some(3));
 }

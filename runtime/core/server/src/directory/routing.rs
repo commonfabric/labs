@@ -3172,6 +3172,154 @@ mod tests {
     }
 
     #[test]
+    fn branch_draft_publishes_only_to_its_session_without_invalidating_other_spaces()
+    -> HostResult<()> {
+        use crate::lifecycle::now;
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, mut peer, mut output) = connect(&host);
+        Arc::get_mut(&mut peer).unwrap().engine = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let source = r#"
+import {pattern, handler, UI, type Default, type PerSession, type PatternState} from "@commonfabric/pattern-language";
+type State = {draft:PerSession<Default<string,"">>, title:Default<string,"">};
+const edit = handler<void,State>((_,s)=>{s.draft="private";});
+const save = handler<void,State>((_,s)=>{s.draft="";s.title="shared";});
+export const Form=pattern((s:PatternState<State>)=>({
+    [UI]:<div><button onClick={edit(s)}>Edit</button><button onClick={save(s)}>Save</button>
+        <span>{s.draft} {s.title}</span></div>
+}));
+"#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!()
+        };
+        let lineage = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?
+            .header
+            .lineage;
+        let hash = compiled.plan_hash;
+        let lock = compiled.updated_lock.clone();
+        let actor = peer.session;
+        live.save_system(actor, lineage, request, compiled)?;
+        let app = live
+            .core
+            .instantiate_event(
+                actor,
+                lineage,
+                &Default::default(),
+                false,
+                now() as i64,
+                Some((&[33; 32], live.position + 1)),
+            )
+            .unwrap();
+        let instance = app.instance_id.as_bytes().to_vec();
+        for label in crate::exec_core::principal_labels(actor.principal) {
+            live.core.admin_class(label).unwrap();
+        }
+        let image = super::super::branch::Image::fork(live, actor.principal).unwrap();
+        let base = live.core.store().read(|s| s.image_positions())?.batch;
+        let branch = live
+            .core
+            .fork(
+                actor,
+                base,
+                crate::persistence::encode(&image)?,
+                now() as i64,
+            )
+            .unwrap();
+        let mut serve = |message, write: &mut bool| {
+            shared.serve(
+                &mut turn.slot,
+                &peer,
+                Request::View(message, Default::default()),
+                Options {
+                    branch: Some(branch),
+                    ..Default::default()
+                },
+                Default::default(),
+                Default::default(),
+                write,
+            )
+        };
+        serve(
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: instance.clone(),
+                view: lock.views.active["entry#Form.[UI]"],
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+            }),
+            &mut false,
+        )?;
+        let first = ServerMessage::decode(&output.try_recv()?.0)?;
+        assert!(matches!(first, ServerMessage::First(_)), "{first:?}");
+        for (name, expected) in [("entry#edit", false), ("entry#save", true)] {
+            let handler = lock.handlers.active[name];
+            let mut write = true;
+            serve(
+                ClientMessage::Event(crate::protocol::EventMessage {
+                    space: id.to_vec(),
+                    instance: instance.clone(),
+                    handler,
+                    client_event_id: vec![handler as u8; 32],
+                    plan: Some(hash),
+                    created_at_ms: now() as f64,
+                    arguments: commonfabric_core_protocol::argument::encode_arguments(
+                        &Default::default(),
+                    )
+                    .unwrap(),
+                    evidence: None,
+                    session_values: vec![0; 4],
+                    owning_row: None,
+                    dependencies: vec![],
+                }),
+                &mut write,
+            )?;
+            let (frame, _) = FrameMessage::decode_batch(&output.try_recv()?.0)?;
+            assert!(
+                matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+                "{frame:?}"
+            );
+            assert_eq!(frame.deltas.len(), 1);
+            assert_eq!(write, expected, "cross-space invalidation for {name}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn group_publication_continues_when_a_caller_disconnects_between_outcomes() -> HostResult<()> {
         let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
         let dir = tempfile::tempdir()?;
