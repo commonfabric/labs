@@ -498,7 +498,7 @@ fn text_merge_limits_synchronous_work_at_multiple_levels_and_under_pressure() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.sqlite");
     let mut store = store(&path);
-    create(&mut store, FIRST);
+    store.write(|w| w.begin_text_rebuild(FIRST)).unwrap();
     let db = Connection::open(&path).unwrap();
     let suffix = "x".repeat(3000);
     let note = |id| {
@@ -507,8 +507,8 @@ fn text_merge_limits_synchronous_work_at_multiple_levels_and_under_pressure() {
             .collect::<String>();
         Note::new(id, "message", &body)
     };
-    // Reopening between appends leaves the segments on disk without
-    // running the next write's pending maintenance.
+    // Only published indexes recover their queue on open. Reopening
+    // during a rebuild lets the test accumulate a multi-level backlog.
     for id in 0..=140 {
         if id != 0 {
             drop(store);
@@ -559,6 +559,15 @@ fn text_merge_limits_synchronous_work_at_multiple_levels_and_under_pressure() {
 
 #[test]
 fn park_merges_an_idle_site_deferred_by_the_shared_attempt_limit() {
+    park_with_five_sites(true);
+}
+
+#[test]
+fn direct_park_recovers_the_fifth_text_merge_on_reopen() {
+    park_with_five_sites(false);
+}
+
+fn park_with_five_sites(write_before_park: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.sqlite");
     let mut store = store(&path);
@@ -579,9 +588,11 @@ fn park_merges_an_idle_site_deferred_by_the_shared_attempt_limit() {
             })
             .unwrap();
     }
-    store.take_work();
-    store.write(|_| Ok(())).unwrap();
-    assert_eq!(store.take_work().transactions, 5);
+    if write_before_park {
+        store.take_work();
+        store.write(|_| Ok(())).unwrap();
+        assert_eq!(store.take_work().transactions, 5);
+    }
     let db = Connection::open(&path).unwrap();
     let pending = || {
         db.query_row(
@@ -593,7 +604,86 @@ fn park_merges_an_idle_site_deferred_by_the_shared_attempt_limit() {
     };
     assert_eq!(pending(), 16);
     store.park().unwrap();
+    if !write_before_park {
+        assert_eq!(segments(&db), 1);
+        assert_eq!(pending(), 16);
+        let mut reopened = Store::open(&path).unwrap();
+        reopened.write(|_| Ok(())).unwrap();
+    }
     assert_eq!(pending(), 1);
+}
+
+fn descending_batch(store: &mut Store, count: u64) {
+    create(store, SECOND);
+    let notes = (0..count)
+        .map(|id| Note::new(id, "message", "body"))
+        .collect::<Vec<_>>();
+    // Shared row numbers force a new FTS5 segment for each descending insert.
+    seed(store, SECOND, &notes);
+    store
+        .write(|w| {
+            for note in notes.iter().rev() {
+                w.change_text_index(FIRST, None, note.project().as_ref())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn text_maintenance_retires_at_the_segment_limit_without_a_wal_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    descending_batch(&mut store, 1792);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(segments(&db), 1792);
+    store.merge_text_index(FIRST).unwrap();
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert_eq!(segments(&db), 1792);
+    let ready: i64 = db
+        .query_row("SELECT ready FROM search_formats WHERE idx=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ready, -1);
+}
+
+#[test]
+fn descending_text_batch_retires_before_exhausting_segment_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    store.write(|w| w.begin_text_rebuild(FIRST)).unwrap();
+    descending_batch(&mut store, 2050);
+    let db = Connection::open(&path).unwrap();
+    let count = segments(&db);
+    assert!((1792..2000).contains(&count), "{count}");
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert!(matches!(
+        store.write(|w| w.finish_text_rebuild(FIRST)),
+        Err(binding::Error::TextIndexRetired)
+    ));
+    drop(store);
+    let mut reopened = Store::open(&path).unwrap();
+    let extra = Note::new(2050, "later", "body");
+    reopened
+        .write(|w| change(w, FIRST, None, Some(&extra)))
+        .unwrap();
+    assert_eq!(segments(&db), count);
+    assert!(matches!(
+        reopened.write(|w| w.finish_text_rebuild(FIRST)),
+        Err(binding::Error::TextIndexRetired)
+    ));
+    reopened
+        .write(|w| {
+            w.begin_text_rebuild(FIRST)?;
+            w.change_text_index(FIRST, None, extra.project().as_ref())?;
+            w.finish_text_rebuild(FIRST)
+        })
+        .unwrap();
+    assert_eq!(ranked(&reopened, "later", false, 0, 1).hits.len(), 1);
 }
 
 #[test]
@@ -657,16 +747,18 @@ fn text_merge_survives_more_than_the_segment_limit_after_an_oversized_posting_li
     assert!(segments(&Connection::open(&path).unwrap()) < 128);
     drop(store);
     let reopened = Store::open(&path).unwrap();
-    let result = ranked(&reopened, "last", false, 0, 5);
-    assert_eq!(result.hits.len(), 5);
-    assert_reference(
-        &result,
-        &notes.iter().collect::<Vec<_>>(),
-        "last",
-        &Default::default(),
-        0,
-        5,
-    );
+    for term in ["last", "a"] {
+        let result = ranked(&reopened, term, false, 0, 5);
+        assert_eq!(result.hits.len(), 5);
+        assert_reference(
+            &result,
+            &notes.iter().collect::<Vec<_>>(),
+            term,
+            &Default::default(),
+            0,
+            5,
+        );
+    }
 }
 
 #[test]

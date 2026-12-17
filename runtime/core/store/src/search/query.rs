@@ -154,7 +154,7 @@ impl Query<'_> {
         }
         for source in self.sources {
             source.index.validate()?;
-            if source.index.format(db)? != Some(true) {
+            if source.index.format(db)? != Some(super::index::State::Ready) {
                 return Err(SearchError::NeedsRebuild);
             }
             if access.mode == RowMode::Strict {

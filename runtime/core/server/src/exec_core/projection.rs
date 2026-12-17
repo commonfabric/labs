@@ -226,16 +226,21 @@ impl Read<'_> {
             let walk = self.store.read(|snapshot| {
                 // SQLite indexes describe the head. Rewound projections read
                 // their materialized relations in the private image.
-                let postings = self
+                let lineage = plan.header.lineage;
+                let ready = self
                     .sites
-                    .get(&plan.header.lineage)
+                    .get(&lineage)
                     .filter(|_| !historical)
-                    .map(|sites| commonfabric_core_exec::eval::postings::Postings {
+                    .map(|sites| text::ready_sites(snapshot, lineage, request.plan, sites))
+                    .transpose()?;
+                let postings = ready.as_deref().map(|sites| {
+                    commonfabric_core_exec::eval::postings::Postings {
                         expired: &projection.expired,
                         snapshot,
                         sites,
                         classes: &projection.classes,
-                    });
+                    }
+                });
                 let mut evaluator = Evaluator::new(
                     verified,
                     world,

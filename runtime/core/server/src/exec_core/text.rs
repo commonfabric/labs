@@ -7,7 +7,7 @@ use commonfabric_core_store::{
     search::{Document, RowKey},
     sequencer::{BatchView, DeriveHook, DerivedBatch, DerivedRows},
 };
-use std::cell::RefCell;
+use std::{borrow::Cow, cell::RefCell};
 
 pub type Sites = BTreeMap<LineageId, BTreeMap<QueryId, Site>>;
 
@@ -21,6 +21,23 @@ fn definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
     bytes.extend(commonfabric_core_store::search::FORMAT.to_le_bytes());
     bytes.extend(commonfabric_core_store::search::sqlite_version().as_bytes());
     bytes
+}
+
+/// Checks the cached handles against the publication visible to this read.
+/// A missing query in the returned map uses the evaluator's scan path.
+pub(super) fn ready_sites<'a>(
+    snapshot: &binding::Snapshot,
+    lineage: LineageId,
+    hash: PlanHash,
+    sites: &'a BTreeMap<QueryId, Site>,
+) -> binding::Result<Cow<'a, BTreeMap<QueryId, Site>>> {
+    let mut ready = Cow::Borrowed(sites);
+    for (&id, site) in sites {
+        if snapshot.text_site(&definition(lineage, hash, id))? != Some(site.index.id) {
+            ready.to_mut().remove(&id);
+        }
+    }
+    Ok(ready)
 }
 
 fn directory_definition(lineage: LineageId, hash: PlanHash, id: QueryId) -> Vec<u8> {
@@ -96,7 +113,7 @@ impl ExecSpaceCore {
                 // A single document can exceed the WAL budget. Reads scan
                 // until all batches and the publication have committed.
                 match build_directory_site(store, relation, &mut site, &bytes) {
-                    Err(Error::WalBudgetExceeded) => continue,
+                    Err(Error::WalBudgetExceeded | Error::TextIndexRetired) => continue,
                     result => result?,
                 }
             }
@@ -195,6 +212,12 @@ pub(super) fn install(
     for (hash, asset) in assets.roots() {
         let verified = asset.installed.verified();
         let plan = verified.executable();
+        let lineage = plan.header.lineage;
+        if let Some(known) = sites.get_mut(&lineage)
+            && let Cow::Owned(ready) = store.read(|s| ready_sites(s, lineage, *hash, known))?
+        {
+            *known = ready;
+        }
         'queries: for (&id, query) in &plan.queries {
             let Some(site) = Site::new(plan, query, ordinal) else {
                 continue;
@@ -207,7 +230,10 @@ pub(super) fn install(
             {
                 continue;
             }
-            let definition = definition(plan.header.lineage, *hash, id);
+            if store.read(|s| s.text_site_retired(site.index.id))? {
+                continue;
+            }
+            let definition = definition(lineage, *hash, id);
             let relation = key(plan, site.relation);
             // A single oversized projection can exceed even an indivisible
             // batch. Keep the scan evaluator until the index can be published.
@@ -227,7 +253,7 @@ pub(super) fn install(
                     continue;
                 }
                 match backfill(store, relation, &site, &definition) {
-                    Err(Error::WalBudgetExceeded) => continue 'queries,
+                    Err(Error::WalBudgetExceeded | Error::TextIndexRetired) => continue 'queries,
                     result => result?,
                 }
             }
@@ -1005,6 +1031,117 @@ mod tests {
         assert!(sites[&plan.header.lineage].contains_key(&QUERY));
         assert!(store.wal_bytes().unwrap() <= store.wal_bound_bytes());
         assert_matches_scan(&store, &plan, &sites[&plan.header.lineage], Some(1000));
+    }
+
+    #[test]
+    fn retired_text_site_scans_live_and_stops_accepting_postings_across_reopen() {
+        use commonfabric_core_identity::SigningKey;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let plan = search_plan();
+        let file = dir.path().join("search.plan");
+        std::fs::write(&file, encode_executable(&plan).unwrap()).unwrap();
+        let assets = Arc::new(PlanAssets::load(&[file]).unwrap());
+        let actor = ActingSession {
+            id: SessionId(1),
+            principal: PrincipalId(SigningKey::from_seed(&[1; 32]).did().digest()),
+        };
+        let open = |store: &mut Store| {
+            let seed = serde_json::from_value(serde_json::json!({
+                "rows":[{"relation":0,"fields":{"0":"alpha"}}]
+            }))
+            .unwrap();
+            let mut core = ExecSpaceCore::new(assets.clone(), vec![actor.principal], seed);
+            core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+            core.open(store).unwrap();
+            (core, LabelStore::open(store).unwrap())
+        };
+        let mut store = Store::open(&path).unwrap();
+        store
+            .set_member(
+                commonfabric_core_store::members::Subject::Principal(actor.principal),
+                Some(Role::Owner),
+            )
+            .unwrap();
+        let (mut core, mut labels) = open(&mut store);
+        let request = crate::exec_core::tests::scan_request(
+            store.configured_instance(plan.header.lineage).unwrap(),
+        );
+        core.prepare_view(&mut store, &labels, actor, &request)
+            .unwrap();
+        let site = core.bindings.sites[&plan.header.lineage][&QUERY].clone();
+        let subscribe =
+            |core: &mut ExecSpaceCore, store: &mut Store, labels: &mut LabelStore, sub_id| {
+                let mut request = request.clone();
+                request.sub_id = sub_id;
+                let sequencer = Sequencer::open(store, Default::default()).unwrap();
+                let read = CoreRead {
+                    worlds: &mut Worlds::default(),
+                    sequencer: &sequencer,
+                    labels,
+                };
+                match core.subscribe(read, actor, request).unwrap() {
+                    ViewReply::Delivery(_) => core.bindings.peers[&actor.id]
+                        .recipient
+                        .views(sub_id)
+                        .unwrap()[&(VIEW, 0)]
+                        .rows
+                        .clone(),
+                    ViewReply::Refusal(reason) => {
+                        panic!("Text subscription {sub_id} failed: {reason:?}")
+                    }
+                }
+            };
+        let expected = subscribe(&mut core, &mut store, &mut labels, 1);
+        assert_eq!(expected.len(), 1);
+        store.write(|w| w.unpublish_text_site(site.index)).unwrap();
+        // Retirement can happen after preparation, with the site still cached.
+        assert_eq!(subscribe(&mut core, &mut store, &mut labels, 2), expected);
+        core.prepare_view(&mut store, &labels, actor, &request)
+            .unwrap();
+        assert!(core.bindings.sites.values().all(BTreeMap::is_empty));
+        drop(core);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let counts = || {
+            db.query_row(
+                "SELECT (SELECT count(*) FROM search_members WHERE idx=0),
+                    (SELECT count(*) FROM search_00000000_docsize),
+                    (SELECT count(DISTINCT segid) FROM search_00000000_idx)",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, usize>(0)?,
+                        r.get::<_, usize>(1)?,
+                        r.get::<_, usize>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(counts(), (1, 1, 1));
+        let relation = key(&plan, REL);
+        for id in [2, 3] {
+            let mut row = empty([id; 32], [0; 32], 0, &store.indexes(relation).unwrap());
+            row.fields.insert(KEY.0, Stored::text(&Text::from("alpha")));
+            store
+                .write(|w| {
+                    w.upsert(relation, &row)?;
+                    change(w, &site, None, Some(&row))
+                })
+                .unwrap();
+            assert_eq!(counts(), (1, 1, 1));
+            store.park().unwrap();
+            store = Store::open(&path).unwrap();
+        }
+        assert_eq!(store.read(|s| s.scan_relation(relation)).unwrap().len(), 3);
+        let (mut core, mut labels) = open(&mut store);
+        core.prepare_view(&mut store, &labels, actor, &request)
+            .unwrap();
+        assert!(core.bindings.sites.values().all(BTreeMap::is_empty));
+        let after = subscribe(&mut core, &mut store, &mut labels, 1);
+        assert_eq!(after.len(), 3);
+        assert_eq!(counts(), (1, 1, 1));
     }
 
     #[test]

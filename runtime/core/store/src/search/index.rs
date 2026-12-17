@@ -3,7 +3,7 @@
 use commonfabric_core_oplib::{Fuel, search::MAX_TERM_BYTES, tokenize};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value};
 
-use crate::binding::{Error, Result, Store, Writer};
+use crate::binding::{Error, Result, Store, TextMaintenance, Writer};
 
 use super::{Document, Index, fts5, sqlite_version};
 
@@ -11,6 +11,16 @@ pub const FORMAT: i64 = 4;
 
 const USER_MERGE: u64 = 16;
 const SEGMENT_PRESSURE: u64 = 128;
+// FTS5 allocates 2,000 IDs across all levels. Leave space for pending
+// postings and merge output even when a batch flushes many segments.
+const RETIRE_SEGMENTS: u64 = 1792;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum State {
+    Retired,
+    Building,
+    Ready,
+}
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS search_rows (
@@ -144,6 +154,9 @@ impl Writer<'_> {
                     params![index.id, index.fields, FORMAT, sqlite_version()],
                 )?;
                 if changed != 1 {
+                    if index.format(connection)? == Some(State::Retired) {
+                        return Err(Error::TextIndexRetired);
+                    }
                     return Err(Error::Format(
                         "Text search rebuild is absent or out of date",
                     ));
@@ -160,6 +173,17 @@ impl Writer<'_> {
         old: Option<&Document<'_>>,
         new: Option<&Document<'_>>,
     ) -> Result<()> {
+        // Descending row numbers can flush a segment on every insert.
+        // Check the current directory inside the row transaction, even when
+        // this site has no turn in the shared maintenance budget.
+        let state = self.write_op(|db| db.run(|c| index.state(c)))?;
+        if state == State::Retired {
+            return Ok(());
+        }
+        let work = self.write_op(|db| db.run(|c| index.structure(c, RETIRE_SEGMENTS)))?;
+        if matches!(work, TextMaintenance::Retire) {
+            return self.unpublish_text_site(index);
+        }
         if old.is_some() {
             self.finish_text_appends()?;
         }
@@ -173,7 +197,7 @@ impl Writer<'_> {
                     index.append_only(connection, true)?;
                     slot.insert(index);
                 }
-                if index.change(connection, old, new)? {
+                if index.change(connection, state, old, new)? {
                     self.text_merges.borrow_mut().insert(index.id, index);
                 }
                 Ok(())
@@ -200,7 +224,7 @@ impl Writer<'_> {
 // The pinned FTS5 structure starts with a four-byte cookie, followed
 // by SQLite varints. Each level lists its merge inputs and segment count,
 // then the ID and first and last leaf of each segment.
-fn merge_eligible(block: &[u8], extra: bool) -> Option<bool> {
+fn maintenance(block: &[u8], minimum: u64) -> Option<TextMaintenance> {
     let mut bytes = block.get(4..)?.iter().copied();
     let mut varint = || {
         let mut n = 0_u64;
@@ -215,31 +239,38 @@ fn merge_eligible(block: &[u8], extra: bool) -> Option<bool> {
     };
     let levels = varint()?;
     let total = varint()?;
-    if extra && total < SEGMENT_PRESSURE {
-        return Some(false);
+    if total >= RETIRE_SEGMENTS {
+        return Some(TextMaintenance::Retire);
+    }
+    if total < minimum {
+        return Some(TextMaintenance::Idle);
     }
     varint()?; // Write counter.
     for _ in 0..levels {
         let merging = varint()?;
         let segments = varint()?;
         if merging != 0 || segments >= USER_MERGE {
-            return Some(true);
+            return Some(TextMaintenance::Merge);
         }
         for _ in 0..segments * 3 {
             varint()?;
         }
     }
-    Some(false)
+    Some(TextMaintenance::Idle)
 }
 
 impl Index {
     // FTS5 stores its level directory in record 10. A healthy level may
     // have USER_MERGE - 1 segments, so total count alone cannot tell us
     // whether the merge command would do any work.
-    pub(crate) fn needs_merge(self, db: &Connection, extra: bool) -> Result<bool> {
-        if self.format(db)?.is_none() {
-            return Err(Error::Format("Text search index needs a rebuild"));
+    pub(crate) fn maintenance(self, db: &Connection, extra: bool) -> Result<TextMaintenance> {
+        if self.state(db)? == State::Retired {
+            return Ok(TextMaintenance::Idle);
         }
+        self.structure(db, if extra { SEGMENT_PRESSURE } else { 0 })
+    }
+
+    fn structure(self, db: &Connection, minimum: u64) -> Result<TextMaintenance> {
         let block: Vec<u8> = db
             .prepare_cached(&format!(
                 "SELECT block FROM {}_data WHERE id=10",
@@ -247,7 +278,11 @@ impl Index {
             ))?
             .query_row([], |r| r.get(0))?;
         // Let SQLite handle unfamiliar structure records.
-        Ok(merge_eligible(&block, extra).unwrap_or(!extra))
+        Ok(maintenance(&block, minimum).unwrap_or(if minimum == 0 {
+            TextMaintenance::Merge
+        } else {
+            TextMaintenance::Idle
+        }))
     }
 
     // Positive steps resume the current level merge. A negative step would
@@ -327,22 +362,34 @@ impl Index {
         Ok(())
     }
 
-    pub(super) fn format(self, db: &Connection) -> rusqlite::Result<Option<bool>> {
+    fn state(self, db: &Connection) -> Result<State> {
+        self.format(db)?
+            .ok_or(Error::Format("Text search index needs a rebuild"))
+    }
+
+    pub(super) fn format(self, db: &Connection) -> rusqlite::Result<Option<State>> {
         db.prepare_cached(
             "SELECT ready FROM search_formats
              WHERE idx = ? AND fields = ? AND format = ? AND sqlite = ?",
         )?
         .query_row(
             params![self.id, self.fields, FORMAT, sqlite_version()],
-            |row| row.get(0),
+            |row| row.get::<_, i64>(0),
         )
         .optional()
+        .map(|ready| match ready {
+            Some(-1) => Some(State::Retired),
+            Some(0) => Some(State::Building),
+            Some(1) => Some(State::Ready),
+            _ => None,
+        })
     }
 
     // Returns whether the change added postings that may need merging.
     fn change(
         self,
         db: &Connection,
+        state: State,
         old: Option<&Document<'_>>,
         new: Option<&Document<'_>>,
     ) -> Result<bool> {
@@ -359,9 +406,6 @@ impl Index {
                 "Text search row has a mismatched identity or field count",
             ));
         }
-        let ready = self
-            .format(db)?
-            .ok_or(Error::Format("Text search index needs a rebuild"))?;
         let number = if old.is_some() {
             db.prepare_cached("SELECT n FROM search_rows WHERE relation = ? AND id = ?")?
                 .query_row(params![key.relation, key.id], |row| row.get(0))?
@@ -442,7 +486,7 @@ impl Index {
                     new.position.to_be_bytes()
                 ])?;
             self.postings(db, part, number, new, 1)?;
-        } else if ready {
+        } else if state == State::Ready {
             // Draining a partial build removes postings, while the source
             // row retains its number throughout the rebuild.
             db.prepare_cached(

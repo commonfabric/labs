@@ -92,6 +92,7 @@ pub enum Error {
     MissingContribution(RelationKey),
     WritePoisoned,
     WalBudgetExceeded,
+    TextIndexRetired,
 
     /// A failed commit may be recovered because WAL cleanup was unconfirmed.
     CommitOutcomeIndeterminate,
@@ -131,6 +132,9 @@ impl fmt::Display for Error {
             }
             Self::WalBudgetExceeded => {
                 formatter.write_str("A write transaction exceeded its WAL frame budget")
+            }
+            Self::TextIndexRetired => {
+                formatter.write_str("Text search index retired during rebuild")
             }
             Self::CommitOutcomeIndeterminate => {
                 formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
@@ -343,6 +347,12 @@ enum OpenMode {
 // Includes rolled-back attempts and is shared across all sites in a write.
 const TEXT_MERGE_STEPS: usize = 4;
 
+pub(crate) enum TextMaintenance {
+    Idle,
+    Merge,
+    Retire,
+}
+
 #[derive(Clone, Copy)]
 enum MergeStep {
     Pages(i32),
@@ -353,6 +363,38 @@ enum MergeStep {
 struct TextMerges {
     pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
     next: u32,
+}
+
+impl TextMerges {
+    /// Recovers work left beyond the last maintenance pass from the durable
+    /// FTS5 directories. Unfinished builds and incompatible formats wait for reset.
+    fn recover(db: &Database) -> Result<Self> {
+        let mut merges = Self::default();
+        if !has_search_formats(db)? {
+            return Ok(merges);
+        }
+        let indexes = db.query(
+            "SELECT idx, fields FROM search_formats WHERE ready=1 AND format=? AND sqlite=?",
+            params![crate::search::FORMAT, crate::search::sqlite_version()],
+            |r| {
+                Ok(crate::search::Index {
+                    id: r.get(0)?,
+                    fields: r.get(1)?,
+                })
+            },
+        )?;
+        for index in indexes {
+            if !matches!(
+                db.run(|c| index.maintenance(c, false))?,
+                TextMaintenance::Idle
+            ) {
+                merges
+                    .pending
+                    .insert(index.id, (index, MergeStep::Pages(32)));
+            }
+        }
+        Ok(merges)
+    }
 }
 
 /// A locked space with one primary connection and a separate checkpointer for writes.
@@ -536,6 +578,7 @@ impl Store {
         #[cfg(all(test, unix))]
         crate::park::fault::wake("catalog")?;
         let catalog = Catalog::load(&db)?;
+        let text_merges = TextMerges::recover(&db)?;
         let mut store = Self {
             members: Default::default(),
             db,
@@ -547,7 +590,7 @@ impl Store {
             idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
-            text_merges: TextMerges::default(),
+            text_merges,
             wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: Some(lock),
@@ -848,19 +891,6 @@ impl Store {
         self.text_merges.pending.remove(&id);
     }
 
-    // Reserve room for the next row batch and FTS5's merge output before
-    // the pinned FTS5 implementation exhausts its 2,000 segment IDs.
-    fn text_segment_limit(&self, index: crate::search::Index) -> Result<bool> {
-        self.db.run(|db| {
-            let sql = format!(
-                "SELECT EXISTS(SELECT 1 FROM search_{:08x}_idx GROUP BY segid
-                 LIMIT 1 OFFSET 1791)",
-                index.id,
-            );
-            Ok(db.query_row(&sql, [], |row| row.get(0))?)
-        })
-    }
-
     /// Advances incremental merges in independent, WAL-bounded transactions.
     pub fn merge_text_index(&mut self, index: crate::search::Index) -> Result<()> {
         let mut remaining = TEXT_MERGE_STEPS;
@@ -879,8 +909,14 @@ impl Store {
             .map_or(MergeStep::Pages(32), |&(_, step)| step);
         let mut progressed = false;
         while *remaining > 0 {
-            if !self.db.run(|db| index.needs_merge(db, progressed))? {
-                break;
+            match self.db.run(|db| index.maintenance(db, progressed))? {
+                TextMaintenance::Idle => break,
+                TextMaintenance::Retire => {
+                    *remaining -= 1;
+                    self.transact(|db, _| unpublish_text_site(db, index.id))?;
+                    break;
+                }
+                TextMaintenance::Merge => {}
             }
             *remaining -= 1;
             let (pages, frames) = match step {
@@ -896,7 +932,7 @@ impl Store {
                 // FTS5 checks its page target between terms. Only a failed
                 // one-page step earns a retry under the commit ceiling.
                 Err(Error::WalBudgetExceeded) => {
-                    if frames == COMMIT_PAGES || self.text_segment_limit(index)? {
+                    if frames == COMMIT_PAGES {
                         self.transact(|db, _| unpublish_text_site(db, index.id))?;
                         break;
                     }
@@ -1241,6 +1277,16 @@ impl Drop for Store {
     }
 }
 
+fn has_search_formats(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_formats'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
 fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
     if !db
         .query(
@@ -1252,15 +1298,8 @@ fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
     {
         db.execute("DELETE FROM text_sites WHERE idx=?", [id])?;
     }
-    if !db
-        .query(
-            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_formats'",
-            [],
-            |_| Ok(()),
-        )?
-        .is_empty()
-    {
-        db.execute("UPDATE search_formats SET ready=0 WHERE idx=?", [id])?;
+    if has_search_formats(db)? {
+        db.execute("UPDATE search_formats SET ready=-1 WHERE idx=?", [id])?;
     }
     Ok(())
 }
@@ -1899,6 +1938,7 @@ impl Writer<'_> {
 
     /// Makes a site unavailable before its bounded teardown starts.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
+        self.finish_text_appends()?;
         self.write_op(|db| unpublish_text_site(db, index.id))
     }
 
@@ -1935,7 +1975,7 @@ impl Writer<'_> {
                 |r| r.get::<_, Vec<u8>>(0),
             )?;
             if existing.first().is_some_and(|d| d == definition)
-                && db.query("SELECT ready FROM search_formats WHERE idx=?", [index.id], |r| r.get::<_, bool>(0))? == [true]
+                && db.query("SELECT ready=1 FROM search_formats WHERE idx=?", [index.id], |r| r.get::<_, bool>(0))? == [true]
             {
                 return Ok(true);
             }
@@ -1981,6 +2021,19 @@ impl Writer<'_> {
 }
 
 impl Snapshot<'_> {
+    /// A retired ordinal stays scan-only until an explicit reset.
+    pub fn text_site_retired(&self, id: u32) -> Result<bool> {
+        Ok(has_search_formats(self.db)?
+            && !self
+                .db
+                .query(
+                    "SELECT 1 FROM search_formats WHERE idx=? AND ready=-1",
+                    [id],
+                    |_| Ok(()),
+                )?
+                .is_empty())
+    }
+
     /// Finds interrupted builds and retirements even when the current plan
     /// no longer uses those directory ordinals.
     pub fn unfinished_directory_text_sites(&self, lineage: &[u8; 32]) -> Result<Vec<u32>> {
@@ -1993,7 +2046,7 @@ impl Snapshot<'_> {
         }
         self.db.query(
             "SELECT idx FROM search_formats JOIN directory_text_sites USING(idx)
-             WHERE ready=0 AND substr(definition,1,32)=?",
+             WHERE ready!=1 AND substr(definition,1,32)=?",
             [lineage],
             |r| r.get(0),
         )
@@ -2006,7 +2059,7 @@ impl Snapshot<'_> {
             .db
             .query(
                 "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
-                 WHERE idx=? AND (ready=0 OR format!=? OR sqlite!=? OR definition=?)",
+                 WHERE idx=? AND (ready!=1 OR format!=? OR sqlite!=? OR definition=?)",
                 params![
                     id,
                     crate::search::FORMAT,
