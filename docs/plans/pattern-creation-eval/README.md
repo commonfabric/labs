@@ -48,7 +48,7 @@ something is missing from the language is recorded, since it says what to add.
 
 ## What a pattern has to give
 
-These come from Berni's ratings of generated patterns. They apply to the spec,
+These come from human ratings of generated patterns. They apply to the spec,
 the build, and the situations themselves.
 
 - **It brings something before anyone types.** It arrives with content: what an
@@ -169,8 +169,7 @@ goals. Score the resulting build separately.
    situations the pattern was made for. It must pick the right one.
 6. **Taste.** A judge compares two patterns for one situation without knowing
    which is which, in both orders. A preference counts only if both orders
-   agree. Otherwise record a tie. Calibrate against Berni, the first human
-   rater.
+   agree. Otherwise record a tie. Calibrate against a human rater.
 7. **Changes.** Apply all five in order. After each one, check the response
    against `expect`, verify `keeps` against the state and history, and rerun
    every gate, including secrecy. Record each result before proceeding. A
@@ -180,7 +179,7 @@ goals. Score the resulting build separately.
    source and the original starting data.
 
 Rate `build` on a four-point scale. A 1 is unusable, a 2 needs work, a 3 is
-something Berni would share, and a 4 is something people would talk about.
+something the rater would share, and a 4 is something people would talk about.
 A build needs at least 3 to pass. It must also pass every applicable check
 except taste, which measures preference between two builds.
 
@@ -223,7 +222,7 @@ absolute noise for that measure.
 | Spec-generation prompt, builder prompt, documentation, example patterns | Accepted when the comparison passes |
 | Error messages, a missing method of a standard JavaScript type | A pull request with ordinary review |
 | cf-harness, gVisor sandbox policy | A pull request with the evidence, reviewed by a person |
-| Meaning of the language | A proposal to Berni, with the failures behind it |
+| Meaning of the language | A design proposal to the language maintainers, with the failures behind it |
 
 Removing text from a prompt is proposed as regularly as adding it. An example
 pattern enters the library when it helps on situations it was not written for.
@@ -245,7 +244,7 @@ answer that is known before it is run.
 | Planted fault | What research found, the look, and the agent are removed from one build's input | The scores put it last, and the first minute fails it |
 | Diagnosis | An agent that is told of no fault reads the results | It names the missing input, and not the builder's prompt |
 | Empty change | Instructions are reworded with the same meaning | The change is refused |
-| Judge | The judge's scores are sealed before Berni rates the same builds, followed by a brief adjudication over the judge's defect notes | Blind and adjudicated agreement hold on order and on which builds pass |
+| Judge | The judge's scores are sealed before a human rater scores the same builds, followed by a brief adjudication over the judge's defect notes | Blind and adjudicated agreement hold on order and on which builds pass |
 | Transfer | An accepted change runs on the hidden situations | The gain is still there |
 | Unattended run | The whole loop runs overnight | It finishes, and counts its own infrastructure failures apart |
 
@@ -271,7 +270,7 @@ loop changes nothing on its own until all seven pass.
    in `looms/primary`.
 2. **Package and calibrate the judge.** Turn the separated sub-judges (including
    the visual-hygiene pass and secrecy differential test) into a reusable runner
-   and calibrate it against Berni's rated builds (blind + adjudicated) until all
+   and calibrate it against human-rated builds (blind + adjudicated) until all
    seven validation checks pass.
 3. **Spec-generation loop (Pipeline 1, bonus quest on the existing builder).**
    Fix the low-hanging upstream/builder gaps surfaced during validation
