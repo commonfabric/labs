@@ -506,7 +506,7 @@ export const plainAuthoringMatrix: readonly AuthoringCase[] = [
 /** Declarations that need host support or a separate fixture context. */
 export const excludedAuthoringExports = new Map<string, string>([
   ...excluded(
-    "anchorsOf fetch fetchJson fetchText generateObject generateText llmDialog",
+    "agent anchorsOf fetch fetchJson fetchText generateObject generateText llmDialog once",
     "Host operations declared without a JavaScript implementation",
   ),
   ...excluded(

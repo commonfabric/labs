@@ -393,8 +393,11 @@ function decodeWtf8(bytes: Uint8Array): string {
       for (let i = 0; i < tail.length; i++) {
         codeUnits[written++] = tail.charCodeAt(i);
       }
-      // deno-lint-ignore cf-spread/no-spread-arguments -- each chunk holds at most 4096 code units
-      parts.push(String.fromCharCode(...codeUnits.subarray(0, written)));
+      let chunk = "";
+      for (let i = 0; i < written; i++) {
+        chunk += String.fromCharCode(codeUnits[i]);
+      }
+      parts.push(chunk);
     } else {
       parts.push(tail);
     }

@@ -701,9 +701,13 @@ fn t_ident_11_explicit_profile_control_opens_a_session_as_the_profile() {
         2,
     );
     assert!(!path.exists());
+    let earliest = now().saturating_sub(60_000) / 1000 * 1000;
     s.ok(&[&issue[..], &["--no-expiry"]].concat());
     let bytes = fs::read(path).unwrap();
     let control = Delegation::decode(&bytes).unwrap();
+    let latest = now().saturating_sub(60_000) / 1000 * 1000;
+    assert!((earliest..=latest).contains(&control.not_before));
+    assert_eq!(control.not_before % 1000, 0);
     assert_eq!(control.expires, None);
     assert_eq!(control.delegate.as_str(), person);
     control

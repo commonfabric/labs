@@ -3,6 +3,7 @@
 import { bindTextField } from "../src/bindings/mod.ts";
 import { registerComponents } from "../src/boot/components.ts";
 import type { CFIframe } from "../../ui/src/v2/components/cf-iframe/index.ts";
+import { bindWasmCore } from "../src/worker/wasm.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import {
   confirmAction,
@@ -47,7 +48,11 @@ const api = {
         check();
       },
     };
+    const { instance } = await WebAssembly.instantiateStreaming(
+      fetch("/guest.wasm"),
+    );
     const guest = mountGuest(
+      bindWasmCore(instance.exports),
       host,
       source,
       new Map([

@@ -130,7 +130,7 @@ fn read(rx: &mut TcpStream) -> io::Result<Vec<u8>> {
     let mut frame = vec![0; 4 + n];
     frame[..4].copy_from_slice(&prefix);
     rx.read_exact(&mut frame[4..])?;
-    assert_eq!(&frame[4..9], b"CRPW\x02");
+    assert_eq!(&frame[4..9], b"CRPW\x03");
     Ok(frame)
 }
 
@@ -188,7 +188,8 @@ impl Delivery {
                     }
                 }
                 Action::Drop => return Ok(()),
-                Action::Tamper => *bytes.last_mut().unwrap() ^= 1,
+                // Flip the first ciphertext byte after the length and header.
+                Action::Tamper => bytes[4 + 15] ^= 1,
                 Action::Replay => replay = true,
                 Action::Truncate => {
                     tx.write_all(&bytes[..bytes.len() - 1])?;

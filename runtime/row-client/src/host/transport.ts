@@ -483,9 +483,9 @@ export class WebSocketRowTransport implements RowTransport {
         // The replacement advances no client request counter.
         const requestId = this.#lastRequest.get(m.subId) ?? 1;
         bytes = encodeMessage({ ...m, requestId });
-        Object.assign(bytes, { [baselineMode]: "live" });
+        baselineMode.set(bytes, "live");
       } else if (this.#reset.delete(m.subId)) {
-        Object.assign(bytes, { [baselineMode]: "discard" });
+        baselineMode.set(bytes, "discard");
       }
     }
     for (const d of updates) {

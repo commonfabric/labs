@@ -2,6 +2,9 @@
 
 import type { EventHandle } from "@commonfabric/ui-handles";
 
+import { FrameWriter, readCoreReply } from "../protocol/binary.ts";
+import type { bindWasmCore } from "../worker/wasm.ts";
+
 /** Each clause is a singleton, a set of alternative readers, or a deadline. */
 type Clause = string | readonly string[] | { readonly expires: number };
 export type Requirements = readonly Clause[];
@@ -15,29 +18,40 @@ function valid(clause: Clause): boolean {
     clause.every((a) => typeof a === "string" && a.length > 0);
 }
 
-/** Every destination alternative must imply an alternative of the observed clause. */
-function implies(sink: Clause, observed: Clause): boolean {
-  if (typeof observed !== "string" && "expires" in observed) {
-    return typeof sink !== "string" && "expires" in sink &&
-      sink.expires <= observed.expires;
-  }
-  if (typeof sink !== "string" && "expires" in sink) return false;
-  const allowed = typeof observed === "string" ? [observed] : observed;
-  return (typeof sink === "string" ? [sink] : sink).every((atom) =>
-    allowed.includes(atom)
-  );
+type GuestCore = Pick<ReturnType<typeof bindWasmCore>, "guestCanWrite">;
+
+/** Encodes the user and expiry subset of CRAB kernel evidence. */
+function label(requirements: Requirements) {
+  const writer = new FrameWriter("payload");
+  writer.list(requirements, (clause) => {
+    if (typeof clause !== "string" && "expires" in clause) {
+      writer.u32(1);
+      writer.u8(3);
+      writer.u64(BigInt(clause.expires));
+    } else {
+      writer.list(typeof clause === "string" ? [clause] : clause, (user) => {
+        writer.u8(0);
+        writer.text(user);
+      });
+    }
+  });
+  writer.u32(0); // No integrity witnesses.
+  return writer.finish();
 }
 
-/** Guest output carries no host witnesses, even after a certified delivery. */
+/** The host binds a local Wasm instance before receiving synchronous events. */
 export function guestCanWrite(
+  core: GuestCore,
   observed: Requirements,
   target: Pick<GuestDestination, "requires" | "requiresIntegrity">,
 ): boolean {
-  return (target.requiresIntegrity?.length ?? 0) === 0 &&
-    target.requires.every(valid) &&
-    observed.every((clause) =>
-      valid(clause) && target.requires.some((sink) => implies(sink, clause))
-    );
+  if (!observed.every(valid) || !target.requires.every(valid)) return false;
+  const writer = new FrameWriter();
+  writer.blob(label(observed));
+  writer.blob(label(target.requires));
+  writer.bool((target.requiresIntegrity?.length ?? 0) > 0);
+  const reply = readCoreReply(core.guestCanWrite(writer.finish()));
+  return reply.length === 1 && reply[0] === 1;
 }
 
 /** An event retains its guest provenance when forwarded to a verb. */
@@ -64,6 +78,7 @@ interface GuestHost extends HTMLElement {
  * The cap applies to the entire frame over a sliding second, including refusals.
  */
 export function mountGuest(
+  core: GuestCore,
   host: GuestHost,
   source: string,
   destinations: ReadonlyMap<string, GuestDestination>,
@@ -97,7 +112,7 @@ export function mountGuest(
     times.push(now);
     const target = destinations.get(event.data?.verb);
     if (!target) return refused("channel");
-    if (!guestCanWrite(taint, target)) return refused("label");
+    if (!guestCanWrite(core, taint, target)) return refused("label");
     target.event.send({
       integrity: "guest",
       label: structuredClone(taint),
@@ -113,7 +128,7 @@ export function mountGuest(
     deliver(value: unknown, label: Requirements) {
       if (!label.every(valid)) throw new Error("Invalid guest label");
       for (const clause of label) {
-        if (!taint.some((prior) => implies(prior, clause))) {
+        if (!guestCanWrite(core, [clause], { requires: taint })) {
           taint.push(structuredClone(clause));
         }
       }

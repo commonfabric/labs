@@ -309,7 +309,7 @@ export function readEnvelope(bytes: Bytes) {
 }
 
 /** Local delivery metadata. Only the transport can mark a received baseline. */
-export const baselineMode = Symbol("local baseline");
+export const baselineMode = new WeakMap<Uint8Array, "live" | "discard">();
 
 /** Copies a validated view message with the core's local mode and ordinal. */
 export function deliveryFragment(
@@ -322,8 +322,7 @@ export function deliveryFragment(
     throw new TypeError("Expected a view delivery");
   }
   const fragment = new Uint8Array(bytes);
-  const discard = kind === 4 && baselineMode in bytes &&
-    bytes[baselineMode] === "discard";
+  const discard = kind === 4 && baselineMode.get(bytes) === "discard";
   fragment[header.length] = discard ? 0x44 : kind | mode;
   new DataView(fragment.buffer).setBigUint64(
     body.byteOffset - bytes.byteOffset,

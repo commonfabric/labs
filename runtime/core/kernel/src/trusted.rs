@@ -333,6 +333,11 @@ impl Guest {
         self.label.confidentiality.dedup();
     }
 
+    /// Opaque guests cannot supply witnesses required by a destination.
+    pub fn can_write(observed: &Label, destination: &Label, requires_integrity: bool) -> bool {
+        !requires_integrity && destination.integrity.is_empty() && can_write(observed, destination)
+    }
+
     /// Returns the output label for a permitted event at the host's clock.
     pub fn send(&mut self, now_ms: u64, destination: &Label) -> Option<&Label> {
         while self
@@ -346,7 +351,7 @@ impl Guest {
             return None;
         }
         self.events.push_back(now_ms);
-        can_write(&self.label, destination).then_some(&self.label)
+        Self::can_write(&self.label, destination, false).then_some(&self.label)
     }
 }
 

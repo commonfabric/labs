@@ -124,8 +124,6 @@ jobs:
   test:
     needs: build
     if: *release
-    # Watershed takes every build: a failing test is reported, not a gate.
-    continue-on-error: true
     runs-on: ubuntu-24.04
     steps:
       - *checkout
@@ -179,7 +177,7 @@ jobs:
   # have none.
   publish:
     if: *release
-    needs: build
+    needs: [build, test]
     runs-on: ubuntu-24.04
     permissions:
       contents: read

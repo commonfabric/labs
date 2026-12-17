@@ -243,7 +243,7 @@ export class RowClientHost {
     this.#options = options;
     this.#maxQueuedDeliveryBytes = options.maxQueuedDeliveryBytes ??
       MAX_FRAME_BYTES * 2;
-    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 100;
+    this.#shutdownTimeoutMs = options.shutdownTimeoutMs ?? 5000;
     if (
       !Number.isSafeInteger(this.#maxQueuedDeliveryBytes) ||
       this.#maxQueuedDeliveryBytes <= 0 ||

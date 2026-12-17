@@ -2151,7 +2151,12 @@ describe("host", () => {
     });
   });
 
-  describe("WASM boundary", () => {
+  const native = {
+    ignore:
+      Deno.permissions.querySync({ name: "run", command: "cargo" }).state !==
+        "granted",
+  };
+  describe("WASM boundary", native, () => {
     async function releaseCore() {
       const cwd = new URL("../../core/", import.meta.url);
       const cargo = async (...args: string[]) => {
@@ -2178,7 +2183,8 @@ describe("host", () => {
       );
       const wasm = await Deno.readFile(
         new URL(
-          "target/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm",
+          (Deno.env.get("CARGO_TARGET_DIR") ?? "target") +
+            "/wasm32-unknown-unknown/wasm-release/commonfabric_core_wasm.wasm",
           cwd,
         ),
       );
@@ -2679,6 +2685,9 @@ describe("host", () => {
       expect(errors).toEqual([]);
       await host.close();
     });
+  });
+
+  describe("WASM adapter", () => {
     it("packs host time and scope into single requests and copies replies from grown memory", async () => {
       const memory = new WebAssembly.Memory({ initial: 1 });
       const requests: Bytes[] = [];
@@ -2702,6 +2711,7 @@ describe("host", () => {
         submit: exchange,
         tick: exchange,
         unsubscribe: exchange,
+        guest_can_write: exchange,
       });
       const gesture = new FrameWriter();
       gesture.text("\ud800");

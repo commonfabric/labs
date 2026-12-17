@@ -296,6 +296,14 @@ fn event(s: &Socket, size: usize) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn a_client_that_finishes_its_directory_lookup_gets_a_close_reply() {
+    let server = Server::start().await;
+    let (mut socket, _) = server.connect().await;
+    socket.send(Message::Close(None)).await.unwrap();
+    assert!(matches!(socket.next().await, Some(Ok(Message::Close(_)))));
+}
+
+#[tokio::test]
 async fn t_conn_2_negotiates_features_and_engine_support_independently_of_builds() {
     let server = Server::start().await;
     for (reason, names) in [

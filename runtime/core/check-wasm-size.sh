@@ -36,7 +36,7 @@ const functions = exports.filter(({ kind }) => kind === "function")
   .map(({ name }) => name).sort().join(" ");
 const memory = exports.some(({ name, kind }) => name === "memory" && kind === "memory");
 if (!memory || WebAssembly.Module.imports(module).length ||
-    functions !== "alloc dealloc deliver install reset submit tick unsubscribe") {
+    functions !== "alloc dealloc deliver guest_can_write install reset submit tick unsubscribe") {
   throw new Error(`Expected the browser startup Wasm ABI, found functions: ${functions}`);
 }
 JS
