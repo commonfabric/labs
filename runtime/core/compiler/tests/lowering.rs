@@ -6108,6 +6108,20 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
 }
 
 #[test]
+fn defaulting_an_optional_enum_keeps_the_event_field_in_the_write() {
+    let source = r#"import {Default, handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title: Default<string, "fallback"> }[] };
+const add = handler<{ title?: "open" | "closed" }, State>((event, s) => {
+  s.items.push(event);
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "title")
+    }));
+}
+
+#[test]
 fn comparing_a_draft_enum_with_a_string_keeps_both_inputs_in_the_write() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { items: { same: boolean }[] };

@@ -676,7 +676,7 @@ impl<'a> Lower<'a, '_> {
         {
             return self.instantiate(f, call, Some(ty));
         }
-        if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
+        let payload = if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize] {
             if self.undefined(f, e) {
                 return Ok(f.push(ty, Operation::OptionalNone, Trace::new()));
             }
@@ -687,7 +687,10 @@ impl<'a> Lower<'a, '_> {
                 let v = self.expected(f, e, value)?;
                 return self.cast_value(f, v, ty, e.span());
             }
-        }
+            value
+        } else {
+            ty
+        };
         if let Expression::StringLiteral(l) = e
             && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
         {
@@ -814,15 +817,15 @@ impl<'a> Lower<'a, '_> {
             }
             return Ok(f.push(ty, Operation::ArrayNew { elements }, trace));
         }
-        let v = self.expr(f, e)?;
-        if v.ty != ty
-            && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
+        let mut v = self.expr(f, e)?;
+        if v.ty != payload
+            && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. })
             && matches!(
                 self.plan.types[v.ty.0 as usize],
                 TypeDef::String | TypeDef::Enum { .. }
             )
         {
-            return self.enum_initializer(f, v, ty, e.span());
+            v = self.enum_initializer(f, v, payload, e.span())?;
         }
         self.cast_value(f, v, ty, e.span())
     }

@@ -1792,7 +1792,56 @@ export const rows = test("optional title", t => {
     ada.sends(app.add, {}),
     ada.sends(app.present, {}),
     ada.sends(app.absent, {}),
-    ada.sees(app.items, [{ title: "closed" }, { title: "open" }, {}]),
+    ada.sees(app.items, [{ title: "closed" }, { title: "open" }, { title: undefined }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn initializes_an_optional_draft_enum_from_a_literal_local() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title?: string }[] };
+const add = handler<{}, State>((_, s) => {
+  const mode = "open";
+  const draft: { mode?: "open" | "closed" } = { mode };
+  s.items.push({ title: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("optional draft mode", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{ title: "open" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn record_push_widens_a_present_enum_and_defaults_an_absent_one() {
+    let dir = scenario(
+        r#"import { Default, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: Default<string, "fallback"> }[] };
+const add = handler<{ title?: "open" | "closed" }, State>(
+  (event, s) => { s.items.push(event); }
+);
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("default title", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, { title: "open" }),
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{ title: "open" }, { title: "fallback" }]),
   ];
 });"#,
     );

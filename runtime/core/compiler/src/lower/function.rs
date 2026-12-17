@@ -2814,8 +2814,12 @@ impl<'a> Lower<'a, '_> {
                 (None, None) => self.event_field(f, key, span)?,
             };
             let value = if default.is_some()
-                && matches!(self.plan.types[value.ty.0 as usize], TypeDef::Optional { value } if value == ty)
-            {
+                && matches!(
+                    self.plan.types[value.ty.0 as usize],
+                    TypeDef::Optional { .. }
+                ) {
+                let optional = self.optional(ty);
+                let value = self.cast_value(f, value, optional, span)?;
                 self.present_or(f, value, default)?
             } else {
                 self.cast_value(f, value, ty, span)?
