@@ -47,12 +47,16 @@ type State = {
   files: PerSpace<Default<{file:BlobRef}[],[]>>;
   saved: TrustedActionWrite<Default<string, "">, typeof save>;
 };
+const batch = handler<{items:{rank:number}[]},Pick<State,"items">>(({items},s)=>{
+  for (const item of items) s.items.push({rank:item.rank});
+});
+const attach = handler<{file:BlobRef},Pick<State,"files">>(({file},s)=>{s.files.push({file});});
 const save = handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{
   s.saved=detail.value;
 });
 const bump = handler<void,Pick<State,"count">>((_,s)=>{s.count=s.count+1;});
 export const Board=pattern((s:PatternState<State>)=>({
-  page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50),
+  append:batch(s),attach:attach(s),page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50),
   count:s.count, bump:bump(s), save:save(s), saved:s.saved, [TITLE]:s.alias??"Guest",
   [UI]:<div>
     <a href="https://example.com">Link</a><button onClick={bump(s)}>Bump</button>
@@ -98,28 +102,8 @@ fn values(bytes: &[u8], delta: bool) -> Vec<Value> {
         assert_eq!(input.u32().unwrap(), 1);
         assert_eq!(input.byte().unwrap(), 3);
     } else {
-        let count = input.u32().unwrap();
-        assert_eq!(count, 50);
-        let mut ranks = vec![];
-        for _ in 0..count {
-            let _relation = input.u32().unwrap();
-            let id = input.fixed::<32>().unwrap();
-            assert_eq!(input.u64().unwrap(), 0);
-            assert_eq!(input.u32().unwrap(), 0);
-            assert_eq!(input.byte().unwrap(), 1);
-            let rank = input.u64().unwrap();
-            assert_eq!(&id[..8], rank.to_be_bytes());
-            assert_eq!(input.byte().unwrap(), 0);
-            assert_eq!(input.u32().unwrap(), 1);
-            let _field = input.u32().unwrap();
-            assert_eq!(input.u32().unwrap(), 0);
-            assert_eq!(input.byte().unwrap(), 1);
-            assert_eq!(input.byte().unwrap(), 3);
-            assert_eq!(f64::from_bits(input.u64().unwrap()), rank as f64);
-            ranks.push(rank);
-        }
-        ranks.sort();
-        assert_eq!(ranks, (9951..=10000).collect::<Vec<_>>());
+        assert_eq!(input.u32().unwrap(), 50);
+        assert_eq!(board::check_window(&mut input), 10_000.0);
     }
     let edits = commonfabric_core_protocol::payload::read_edits::<
         commonfabric_core_exec::client::views::Field,
@@ -315,7 +299,8 @@ async fn windows(dir: &Path) {
     assert!(!plan.interface.reviewed_writers.is_empty());
     assert!(!plan.interface.requires.is_empty());
     assert!(plan.inputs.values().any(|i| i.wish.is_some()));
-    let file = board::populate(dir, &lock, &plan, 10_000);
+    let file = board::populate(dir, &plan, 10_000).await;
+    fs::write(std::env::var_os("CF_WORK_LOG").unwrap(), []).unwrap();
     let (addr, stop, task) = installed::serve(dir).await;
     let mut tabs = vec![];
     for person in 1..=16 {

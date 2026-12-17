@@ -752,3 +752,54 @@ async fn connect_client(
     .await
     .unwrap()
 }
+
+#[tokio::test]
+async fn unclean_stream_cannot_certify_a_purged_retry_after_journal_rollback() -> HostResult<()> {
+    use rusqlite::Connection;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    let journal = sharded_path(&root.join("restore"), target.0);
+    let backup = temp.path().join("backup");
+    Connection::open(&db)?.execute("VACUUM INTO ?", [backup.to_str().unwrap()])?;
+    let mut reader = server.connect(2).await;
+    commit(&mut reader, target, 55, SpaceVerb::Leave).await;
+    let interrupted = fs::read(&journal)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&interrupted)?["streaming"],
+        true
+    );
+    drop((owner, reader));
+    server.stop().await;
+    fs::write(&journal, interrupted)?;
+    let log = Connection::open(journal.with_extension("entries"))?;
+    let key = [55u8; 32];
+    log.execute(
+        "DELETE FROM lookup_keys WHERE ingress IN (SELECT ingress FROM retries WHERE retry_key=?)",
+        [key],
+    )?;
+    assert_eq!(
+        log.execute("DELETE FROM retries WHERE retry_key=?", [key])?,
+        1
+    );
+    drop(log);
+    assert_eq!(
+        Connection::open(&db)?.execute("DELETE FROM events WHERE retry_key=?", [key])?,
+        1
+    );
+    let error = Directory::restore_backup(&root, target.0, &backup, false).unwrap_err();
+    assert_eq!(error.to_string(), "Stale restore journal");
+    let generation = Directory::restore_backup(&root, target.0, &backup, true)?;
+    let state = serde_json::from_slice::<serde_json::Value>(&fs::read(journal)?)?;
+    assert_eq!(state["journal_gap_gen"], generation);
+    Ok(())
+}

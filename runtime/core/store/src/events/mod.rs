@@ -387,6 +387,11 @@ impl ReadAdmission {
         )
     }
 
+    /// Counts the consecutive IDs available without another reservation.
+    pub fn remaining_ingress(&self) -> IngressId {
+        self.ingress.remaining()
+    }
+
     /// Reports when fresh events need another durable reservation.
     pub fn needs_ingress(&self) -> bool {
         self.ingress.is_empty()
@@ -419,6 +424,17 @@ impl ReadAdmission {
     /// keeps the reserved block. For a host that settles each event before
     /// it admits the next, so no admitted event is still queued.
     pub fn forget_retries(&mut self) {
+        self.retries
+            .limits
+            .release(
+                self.retries
+                    .entries
+                    .values()
+                    .filter_map(|state| match state {
+                        RetryState::InFlight(id) => Some(*id),
+                        _ => None,
+                    }),
+            );
         self.retries.entries.clear();
     }
 

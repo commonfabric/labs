@@ -143,9 +143,6 @@ impl Bursts {
                 anchor: session.session_anchor,
                 space_digest: o.space_digest,
             };
-            crate::directory::measurement::record(
-                crate::directory::measurement::Observation::Verify,
-            );
             signed
                 .verify(&verifier, key, [0; 32], [0; 32], Some(&o.target))
                 .map_err(|_| Error::Invalid)?;

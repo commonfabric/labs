@@ -593,6 +593,7 @@ pub(crate) struct Shared {
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
     persist(path, bytes)?.sync_all()?;
+    #[cfg(feature = "measure")]
     super::measurement::record(super::measurement::Observation::Checkpoint(0));
     Ok(())
 }
@@ -610,6 +611,7 @@ fn persist(path: &Path, bytes: &[u8]) -> HostResult<File> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
+    #[cfg(feature = "measure")]
     super::measurement::record(super::measurement::Observation::Checkpoint(bytes.len()));
     file.persist(path).map_err(|e| e.error)?;
     Ok(directory)
@@ -1088,6 +1090,7 @@ impl SpaceSlot {
                 Registration::Deleted | Registration::Unknown => return Ok(()),
                 Registration::Fenced => return Err("Space needs recovery".into()),
             }
+            #[cfg(feature = "measure")]
             crate::directory::measurement::record(
                 crate::directory::measurement::Observation::Wake(id),
             );

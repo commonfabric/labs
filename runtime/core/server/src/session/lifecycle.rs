@@ -52,6 +52,9 @@ pub struct SessionConfig {
     pub builds: Vec<Build>,
     pub server_build: String,
     pub events_per_second: u32,
+    /// Allow large signed test frames to finish verification in debug builds.
+    #[cfg(feature = "measure")]
+    pub seal_deadline_ms: u32,
 }
 
 impl Default for SessionConfig {
@@ -67,6 +70,8 @@ impl Default for SessionConfig {
             limits: Default::default(),
             builds: vec![],
             server_build: env!("CARGO_PKG_VERSION").into(),
+            #[cfg(feature = "measure")]
+            seal_deadline_ms: 1000,
             events_per_second: crate::queue::Limits::default()
                 .events_per_principal_instance_per_second as u32,
         }
@@ -343,7 +348,10 @@ impl Deployment {
                 seal_age_ms: 500,
                 max_unsealed_frames: 32,
                 max_unsealed_bytes: 65536,
+                #[cfg(not(feature = "measure"))]
                 seal_deadline_ms: 1000,
+                #[cfg(feature = "measure")]
+                seal_deadline_ms: self.config.seal_deadline_ms,
                 render_validity_ms: 60_000,
             }),
         };

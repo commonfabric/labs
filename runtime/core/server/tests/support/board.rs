@@ -1,10 +1,10 @@
-//! Stopped-directory installation and indexed board data for socket workloads.
+//! Installation and handler-driven board data for socket workloads.
 use super::{bundle, installed};
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_server::{auth::hex, exec_core::Bootstrap, http::PlanAssets};
 use commonfabric_core_store::{
-    binding::{Row, Store},
+    binding::Store,
     schema::{RelationKey, Value},
 };
 use std::{fs, path::Path};
@@ -136,93 +136,78 @@ pub fn seed(
     (compiled.updated_lock, plan, hash)
 }
 
-pub fn populate(
-    dir: &Path,
-    lock: &commonfabric_core_compiler::PlanLock,
-    plan: &ExecutablePlan,
-    size: u64,
-) -> Value {
-    let relation = *plan
-        .relations
-        .iter()
-        .find(|(_, d)| !d.indexes.is_empty())
-        .unwrap()
-        .0;
+pub async fn populate(dir: &Path, plan: &ExecutablePlan, size: u64) -> Value {
+    use super::socket::key;
+    use commonfabric_core_client::{Client, Credentials, Entity, Journal, at, parse_lenient};
+    use serde_json::json;
+    let instance = installed::root(dir, 7, &key(1), plan);
+    let (addr, stop, task) = installed::serve_with_policy(
+        dir,
+        commonfabric_core_server::directory::CreationPolicy {
+            max_file_bytes: 1024,
+            max_pending_file_bytes: 1024,
+            upload_lifetime_ms: 60000,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut client = Client::connect(
+        &format!("ws://{addr}"),
+        std::sync::Arc::new(Credentials {
+            signer: key(1),
+            chain: vec![],
+            scope: None,
+            deployment: Some(key(99).did().clone()),
+        }),
+        Journal(dir.join("seed-journal")),
+        None,
+    )
+    .await
+    .unwrap();
+    let base = parse_lenient(&format!("cf://{addr}/{}", key(7).did()), None).unwrap();
+    let export = |name: &str| at(&base, Entity::Row(instance), vec![name.into()]).unwrap();
+    for start in (1..=size).step_by(256) {
+        let items = (start..=size.min(start + 255))
+            .map(|rank| json!({"0":rank}))
+            .collect::<Vec<_>>();
+        let event = commonfabric_core_ir::bundle::content_hash(&start.to_le_bytes());
+        let reply = client
+            .call(&export("append"), json!({"0":items}), event, &mut |_| {
+                Ok(false)
+            })
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    let src = dir.join("board.png");
+    fs::write(&src, b"board file").unwrap();
+    let receipt = client
+        .upload_file(installed::id(7), &src, "image/png")
+        .await
+        .unwrap();
+    let reply = client
+        .call(
+            &export("attach"),
+            json!({"0":receipt}),
+            [88; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    drop(client);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+    let store = Store::open(installed::path(dir, 7)).unwrap();
     let key = RelationKey {
         lineage: plan.header.lineage,
-        relation,
+        relation: *plan
+            .relations
+            .iter()
+            .find(|(_, d)| !d.indexes.is_empty())
+            .unwrap()
+            .0,
     };
-    let rank = lock.fields[&relation.0].active["rank"];
-    let mut store = Store::open(installed::path(dir, 7)).unwrap();
-    let indexes = store.indexes(key).unwrap();
-    let owner = installed::id(1);
-    for start in (1..=size).step_by(256) {
-        store
-            .write(|w| {
-                for n in start..=size.min(start + 255) {
-                    let mut id = [0; 32];
-                    id[..8].copy_from_slice(&n.to_be_bytes());
-                    w.upsert(
-                        key,
-                        &Row {
-                            id,
-                            partition: 0,
-                            owner,
-                            issuer: None,
-                            labels: Default::default(),
-                            expiry: None,
-                            version: 0,
-                            occurrence: Some(n.to_be_bytes().to_vec()),
-                            fields: [(rank, Value::number(n as f64))].into(),
-                            field_labels: Default::default(),
-                            reference_labels: Default::default(),
-                            visibility: indexes.iter().map(|&i| (i, 0)).collect(),
-                        },
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-    let (&files, fields) = lock
-        .fields
-        .iter()
-        .find(|(_, fields)| fields.active.contains_key("file"))
-        .unwrap();
-    let files = RelationKey {
-        lineage: plan.header.lineage,
-        relation: RelationId(files),
-    };
-    let indexes = store.indexes(files).unwrap();
-    let file = Value::Blob(Box::new(commonfabric_core_store::schema::BlobRef {
-        space: installed::id(7),
-        hash: [33; 32],
-        media_type: "image/png".into(),
-        size: 10,
-        upload: None,
-    }));
-    store
-        .write(|w| {
-            w.upsert(
-                files,
-                &Row {
-                    id: [44; 32],
-                    partition: 0,
-                    owner,
-                    issuer: None,
-                    labels: Default::default(),
-                    expiry: None,
-                    version: 0,
-                    occurrence: Some(1u64.to_be_bytes().to_vec()),
-                    fields: [(fields.active["file"], file.clone())].into(),
-                    field_labels: Default::default(),
-                    reference_labels: Default::default(),
-                    visibility: indexes.iter().map(|&i| (i, 0)).collect(),
-                },
-            )?;
-            Ok(())
-        })
-        .unwrap();
     assert_eq!(
         store
             .reader()
@@ -233,5 +218,37 @@ pub fn populate(
         size as usize
     );
     store.park().unwrap();
-    file
+    Value::Blob(Box::new(commonfabric_core_store::schema::BlobRef {
+        space: installed::id(7),
+        hash: commonfabric_core_ir::bundle::content_hash(b"board file"),
+        media_type: "image/png".into(),
+        size: 10,
+        upload: None,
+    }))
+}
+
+/// The append handler mints opaque row IDs and occurrence keys. Check
+/// their uniqueness and the ranks carried by the actual row fields.
+pub fn check_window(input: &mut commonfabric_core_protocol::wire::Reader<'_>) -> f64 {
+    let mut ids = std::collections::BTreeSet::new();
+    let mut occurrences = std::collections::BTreeSet::new();
+    let mut ranks = vec![];
+    for _ in 0..50 {
+        let _relation = input.u32().unwrap();
+        assert!(ids.insert(input.fixed::<32>().unwrap()));
+        assert!(input.u64().unwrap() > 0);
+        assert_eq!(input.u32().unwrap(), 0);
+        assert_eq!(input.byte().unwrap(), 1);
+        assert!(occurrences.insert(input.u64().unwrap()));
+        assert_eq!(input.byte().unwrap(), 0);
+        assert_eq!(input.u32().unwrap(), 1);
+        let _field = input.u32().unwrap();
+        assert_eq!(input.u32().unwrap(), 0);
+        assert_eq!(input.byte().unwrap(), 1);
+        assert_eq!(input.byte().unwrap(), 3);
+        ranks.push(f64::from_bits(input.u64().unwrap()));
+    }
+    ranks.sort_by(f64::total_cmp);
+    assert!(ranks.windows(2).all(|pair| pair[1] == pair[0] + 1.0));
+    ranks[49]
 }

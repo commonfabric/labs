@@ -61,6 +61,7 @@ impl Live {
     fn local_setter_rows(
         &self,
         instance: [u8; 32],
+        configured: bool,
         overlay: &EventOverlay,
         requests: &[OutboxRequest],
         effects: &Effects,
@@ -104,7 +105,18 @@ impl Live {
                         .field_labels
                         .values()
                         .any(|&id| id != self.application.public)
-                    || row.id != *client::session_key(instance, key.relation, 0).id.as_bytes()
+                    || row.id
+                        != *if configured {
+                            crate::exec_core::install::space_state(
+                                &self.application.identity,
+                                commonfabric_core_ir::identity::Id::from_bytes(instance),
+                                key.lineage,
+                                key.relation,
+                            )
+                        } else {
+                            client::session_key(instance, key.relation, 0).id
+                        }
+                        .as_bytes()
             }))
     }
 
@@ -133,6 +145,10 @@ impl Live {
         let (instance, installed, handler, role) = self.authorize(peer, m, None)?;
         let actor = peer.session.principal;
         let plan = &installed.plan;
+        let configured =
+            crate::exec_core::install::configured(self.core.store(), plan.header.lineage)
+                .ok()?
+                .is_some_and(|root| root.id.as_bytes() == &instance);
         if !peer.direct()
             || !peer.verified.unrestricted()
             || peer.session.acts_for
@@ -148,8 +164,8 @@ impl Live {
             // Reviewed siblings can disclose a public setter's value. The
             // setter itself must pass verification and the public-row check.
             || plan.policies.values().any(|p| p.condition(atom_kind::REVIEWED_HANDLER).is_none())
-            || !plan.interface.requires.is_empty()
-            || plan.inputs.values().any(|i| i.wish.is_some())
+            || !configured && (!plan.interface.requires.is_empty()
+                || plan.inputs.values().any(|i| i.wish.is_some()))
             || plan.interface.reviewed_writers.contains(&handler)
             || plan.interface.opened_handlers.contains(&handler)
             || settings
@@ -159,7 +175,7 @@ impl Live {
             || plan
                 .relations
                 .values()
-                .any(|r| r.scope != Scope::PerSpace || r.allow_skip)
+                .any(|r| (!configured && r.scope != Scope::PerSpace) || r.allow_skip)
             || self.application.effects.harness_target(instance).is_some()
             || crate::directory::system::standalone(installed.hash)
         {
@@ -211,14 +227,15 @@ impl Live {
                     handler,
                     &queued,
                     &self.application.effects,
-                    true,
+                    false,
                     Some(prefix),
                 )
             })
             .ok()?
             .ok()?;
         if overlay.upserts.len() != 1
-            || !self.local_setter_rows(instance, &overlay, &requests, &effects)
+            || plan.relations[&overlay.upserts[0].0.relation].scope != Scope::PerSpace
+            || !self.local_setter_rows(instance, configured, &overlay, &requests, &effects)
         {
             return None;
         }
@@ -403,7 +420,8 @@ impl Live {
                 admitted_at_ms: time,
                 random_seed,
             };
-            bytes += queued.byte_len();
+            let proof = peer.verified.invocation_proof(m);
+            bytes += queued.byte_len() + proof.as_ref().map_or(0, |p| p.signature.len());
             let prepared =
                 binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
                     self.execution().prepare(
@@ -422,7 +440,7 @@ impl Live {
                 break;
             };
             if bytes > BatchLimits::default().max_bytes
-                || !self.local_setter_rows(instance, &overlay, &requests, &effects)
+                || !self.local_setter_rows(instance, false, &overlay, &requests, &effects)
             {
                 self.application.reserved()?.release(&entry);
                 break;
@@ -431,7 +449,7 @@ impl Live {
                 prefix.insert((*key, row.id), row.clone());
             }
             entries.push(entry);
-            if let Some(proof) = peer.verified.invocation_proof(m) {
+            if let Some(proof) = proof {
                 signer_keys.insert(queued.ingress, Box::new(proof.key));
                 signatures.insert(queued.ingress, proof.signature);
             }
@@ -738,10 +756,25 @@ impl Live {
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
         }
+        let edit = peer.verified.paired(message);
+        // A pair needs consecutive IDs and shares one retry cache until
+        // settlement, including when only one ID remains in the block.
+        if edit.is_some()
+            && self
+                .application
+                .admission
+                .as_ref()
+                .is_some_and(|held| held.remaining_ingress() < 2)
+        {
+            self.application.admission = None;
+        }
         self = self.with_ingress(settings)?;
         let mut prefix = Prefix::new();
         let mut paired = None;
-        if let Some(edit) = peer.verified.paired(message) {
+        let mut burst_entry = None;
+        let mut resolved_pair = None;
+        let signature = peer.verified.invocation_signature_len(message);
+        if let Some(edit) = edit {
             if branch.is_some()
                 || !installed.plan.interface.reviewed_writers.contains(&handler)
                 || !installed.plan.interface.listing_reads.is_empty()
@@ -753,6 +786,30 @@ impl Live {
             else {
                 return Ok((self, rejected(ReasonClass::Invalid), None));
             };
+            let resolved = match self.resolve_arguments(peer, message, &installed, handler) {
+                Ok(m) => m,
+                Err(class) => return Ok((self, rejected(class), None)),
+            };
+            let mut arguments = vec![LoggedArgument {
+                value: resolved.arguments.clone(),
+                label: argument_class,
+            }];
+            if ui.is_some() {
+                arguments.push(LoggedArgument {
+                    value: resolved.session_values.clone(),
+                    label: argument_class,
+                });
+            }
+            let send_bytes = commonfabric_core_store::sequencer::queued_len(
+                target.encode().len(),
+                Some(&resolved.client_event_id),
+                resolved.evidence.as_deref(),
+                &arguments,
+            );
+            if let Some(outcome) = pair_budget(queued.byte_len(), send_bytes, signature) {
+                return Ok((self, outcome, None));
+            }
+            resolved_pair = Some(resolved);
             let edit_target = EventTarget {
                 instance,
                 handler: edit.handler,
@@ -768,7 +825,7 @@ impl Live {
             )? {
                 Some(Admission::New(entry)) => {
                     queued.ingress = entry.ingress();
-                    held.release(&entry);
+                    burst_entry = Some(entry);
                     queued.admitted_at_ms = time;
                     getrandom::fill(&mut queued.random_seed)?;
                     let (key, row) = &overlay.upserts[0];
@@ -777,7 +834,6 @@ impl Live {
                 }
                 _ => return Ok((self, rejected(ReasonClass::Invalid), None)),
             }
-            self = self.with_ingress(settings)?;
         }
         let Some(decision) = self.application.reserved()?.admit(
             actor,
@@ -789,6 +845,11 @@ impl Live {
         else {
             return Err("Missing ingress reservation".into());
         };
+        if !matches!(decision, Admission::New(_))
+            && let Some(burst) = &burst_entry
+        {
+            self.application.reserved()?.release(burst);
+        }
         let mut changed = false;
         let mut session_changed = false;
         let outcome = match decision {
@@ -804,6 +865,14 @@ impl Live {
             Admission::New(entry) => {
                 let mut seed = [0; 32];
                 getrandom::fill(&mut seed)?;
+                let release = |worker: &mut super::Worker| -> HostResult<()> {
+                    let held = worker.reserved()?;
+                    held.release(&entry);
+                    if let Some(burst) = &burst_entry {
+                        held.release(burst);
+                    }
+                    Ok(())
+                };
                 let compatible = message.plan.is_none_or(|hash| {
                     hash == installed.hash.0
                         || self
@@ -820,7 +889,9 @@ impl Live {
                                 )
                             })
                 });
-                let resolved = if compatible {
+                let resolved = if let Some(resolved) = resolved_pair {
+                    Ok(resolved)
+                } else if compatible {
                     self.resolve_arguments(peer, message, &installed, handler)
                 } else {
                     Ok(message.clone())
@@ -828,7 +899,7 @@ impl Live {
                 let message = match &resolved {
                     Ok(message) => message,
                     Err(class) => {
-                        self.application.reserved()?.release(&entry);
+                        release(&mut self.application)?;
                         return Ok((self, rejected(*class), None));
                     }
                 };
@@ -840,7 +911,7 @@ impl Live {
                             &did(&peer.session.session_signing_key).as_str().into(),
                         ))
                 {
-                    self.application.reserved()?.release(&entry);
+                    release(&mut self.application)?;
                     return Ok((self, rejected(ReasonClass::Policy), None));
                 }
                 let mut execution = self.execution();
@@ -854,7 +925,7 @@ impl Live {
                         &message.arguments,
                     )?;
                     if execution.request.is_none() {
-                        self.application.reserved()?.release(&entry);
+                        release(&mut self.application)?;
                         return Ok((self, rejected(ReasonClass::Policy), None));
                     }
                 }
@@ -867,7 +938,7 @@ impl Live {
                 // The last argument in either form holds overlay candidate keys.
                 if let Some(ui) = ui {
                     let Some(label) = ui.supplied(self.core.store(), actor) else {
-                        self.application.reserved()?.release(&entry);
+                        release(&mut self.application)?;
                         return Ok((self, rejected(ReasonClass::Policy), None));
                     };
                     // RULING-PENDING(LABEL-92) The same authenticated session
@@ -885,8 +956,12 @@ impl Live {
                 // batch bound cannot settle. It is rejected before it runs,
                 // and its identifier stays unused.
                 let limits = BatchLimits::default();
-                if entry.queued_len(&arguments, message.evidence.as_deref()) > limits.max_bytes {
-                    self.application.reserved()?.release(&entry);
+                if entry
+                    .queued_len(&arguments, message.evidence.as_deref())
+                    .saturating_add(signature)
+                    > limits.max_bytes
+                {
+                    release(&mut self.application)?;
                     let reason = call::Reason::detailed(call::Detail::Limit {
                         limit: call::Limit::EventBytes,
                         value: limits.max_bytes as u64,
@@ -920,7 +995,7 @@ impl Live {
                             handler,
                             &queued,
                             registry,
-                            true,
+                            false,
                             Some(&prefix),
                         )
                     })?
@@ -1061,7 +1136,7 @@ impl Live {
                             .any(|p| matches!(p, PlaneRecord::ConsumedClaim { .. }));
                         let mut decision = overlay.0.commit_decision.clone();
                         let report = match commit_batch(
-                            paired,
+                            paired.clone(),
                             &mut store,
                             &mut self.application.sequencing,
                             registry,
@@ -1075,7 +1150,8 @@ impl Live {
                             Err(binding::Error::WalBudgetExceeded) => {
                                 decision.refuse(RefusalReason::CommitPages);
                                 let refused = EventOverlay::new(decision);
-                                commit(
+                                commit_batch(
+                                    paired,
                                     &mut store,
                                     &mut self.application.sequencing,
                                     registry,
@@ -1113,6 +1189,9 @@ impl Live {
                         (store, Outcome::Receipt(receipt))
                     }
                 };
+                if let Some(burst) = &burst_entry {
+                    self.application.reserved()?.release(burst);
+                }
                 self.application.replenish(&mut store)?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
@@ -4026,4 +4105,19 @@ impl Live {
         }
         Some((edits, projection.positions.space))
     }
+}
+
+/// SERVER-22 charges the detached proof to each logged invocation.
+fn pair_budget(burst: usize, send: usize, signature: usize) -> Option<Outcome> {
+    let limit = BatchLimits::default().max_bytes;
+    (burst
+        .saturating_add(send)
+        .saturating_add(signature.saturating_mul(2))
+        > limit)
+        .then(|| Outcome::Rejected {
+            reason: call::Reason::detailed(call::Detail::Limit {
+                limit: call::Limit::EventBytes,
+                value: limit as u64,
+            }),
+        })
 }

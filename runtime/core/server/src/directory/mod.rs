@@ -346,12 +346,16 @@ mod work;
 
 /// Optional observation points for isolated end-to-end work measurements.
 #[doc(hidden)]
+#[cfg(feature = "measure")]
 pub mod measurement {
     pub enum Observation {
         Rows(usize),
         DisclosureChanged,
         Message(u8),
-        Verify,
+        Arena(
+            super::SpaceId,
+            commonfabric_core_store::image::MemoryAccounting,
+        ),
         Wake(super::SpaceId),
         Refresh(super::SpaceId),
         Checkpoint(usize),

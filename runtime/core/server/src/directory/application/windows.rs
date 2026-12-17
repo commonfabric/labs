@@ -642,7 +642,7 @@ impl Live {
             &bindings,
             &authority,
         );
-        let members = ui::collection(self, &installed, labels, &eval, &assets)?;
+        let members = ui::collection(self, peer, &installed, labels, &eval, &assets)?;
         if let Some(members) = &members {
             eval.query_bindings = Some(members.bindings());
         }

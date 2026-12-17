@@ -47,6 +47,9 @@ struct Server {
 
 impl Server {
     async fn start(dir: &Path, server: u8) -> Self {
+        Self::start_with(dir, server, SessionConfig::default()).await
+    }
+    async fn start_with(dir: &Path, server: u8, config: SessionConfig) -> Self {
         let public = dir.join("public");
         fs::create_dir_all(&public).unwrap();
         let auth = Auth::new(
@@ -58,7 +61,7 @@ impl Server {
                     acts_for_ms: 60000,
                     revocations: Arc::new(Records::default()),
                 }),
-                ..Default::default()
+                ..config
             },
         )
         .unwrap();

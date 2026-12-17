@@ -563,6 +563,8 @@ fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
 pub(super) struct Journal {
     path: PathBuf,
     log: Connection,
+    // A clean close can certify only the interval this writer observed.
+    incomplete: bool,
 }
 
 impl Journal {
@@ -578,13 +580,18 @@ impl Journal {
                     return Ok(());
                 };
                 let mut state = checkpoint_state(&path)?;
+                let incomplete = state.streaming;
                 state.streaming = true;
                 replace(&path, &serde_json::to_vec(&state)?)?;
                 let log = entries(&path)?;
                 log.execute_batch(
                     "PRAGMA journal_mode=WAL; PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;",
                 )?;
-                slot.insert(Self { path, log })
+                slot.insert(Self {
+                    path,
+                    log,
+                    incomplete,
+                })
             }
         };
         let db = reader(store.path())?;
@@ -614,7 +621,7 @@ impl Journal {
     fn finish(&self) -> HostResult<()> {
         let mut state = checkpoint_state(&self.path)?;
         merge(&self.log, &mut state)?;
-        state.streaming = false;
+        state.streaming = self.incomplete;
         replace(&self.path, &serde_json::to_vec(&state)?)
     }
 }
@@ -1233,7 +1240,7 @@ impl super::Directory {
                 && state.journal_gap_gen == 0
         };
         let stale = !covered
-            || state.streaming && !present
+            || state.streaming
             || counter(&source, "ingress_bound")? > state.ingress
             || counter(&source, "generation")? > generation
             || !path.try_exists()?;

@@ -762,20 +762,14 @@ impl Roots {
         let Some(auth) = self.sessions.get(&actor.id).filter(|v| v.has_read_grant()) else {
             return Ok(());
         };
-        let direct = crate::describe::clearance(actor.principal, labels);
-        let delegated = self
-            .reader(actor)
-            .map(|p| crate::describe::clearance(p, labels));
-        for id in classes.filter(|&id| id != 0) {
-            let shape = labels.class_shape(id).ok_or("Missing label class")?;
-            if !direct.allows(shape)
-                && (!delegated.as_ref().is_some_and(|c| c.allows(shape))
-                    || !auth.admits_read_label(&portable_class(labels, id)?))
-            {
-                return Err("Read outside delegation scope".into());
-            }
-        }
-        Ok(())
+        check_local_labels(
+            auth,
+            actor.principal,
+            self.reader(actor),
+            labels,
+            crate::lifecycle::now() / 1000,
+            classes,
+        )
     }
 
     pub fn attach(
@@ -1072,4 +1066,31 @@ impl BrowserBindings {
         }
         Ok(())
     }
+}
+
+/// Checks local classes before Home facts participate in evaluation.
+pub(crate) fn check_local_labels(
+    auth: &Verified,
+    actor: PrincipalId,
+    reader: Option<PrincipalId>,
+    labels: &LabelStore,
+    time: u64,
+    classes: impl Iterator<Item = u32>,
+) -> HostResult<()> {
+    let mut classes = classes.filter(|&id| id != 0).peekable();
+    if classes.peek().is_none() {
+        return Ok(());
+    }
+    let direct = crate::describe::clearance_at(actor, labels, time);
+    let delegated = reader.map(|p| crate::describe::clearance_at(p, labels, time));
+    for id in classes {
+        let shape = labels.class_shape(id).ok_or("Missing label class")?;
+        if !direct.allows(shape)
+            && (!delegated.as_ref().is_some_and(|c| c.allows(shape))
+                || !auth.admits_read_label(&portable_class(labels, id)?))
+        {
+            return Err("Read outside delegation scope".into());
+        }
+    }
+    Ok(())
 }

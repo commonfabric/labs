@@ -320,11 +320,13 @@ fn confirmation(
             threshold: &[],
         })
         .collect::<Vec<_>>();
-    if snapshot_digest(&disclosed, sha256)? != review.snapshot_digest
-        || discloses_digest(&disclosed, sha256)? != review.discloses_digest
+    let changed = discloses_digest(&disclosed, sha256)? != review.discloses_digest;
+    if changed
+        || snapshot_digest(&disclosed, sha256)? != review.snapshot_digest
         || discloses_digest(&inputs, sha256)? != review.inputs_digest
     {
-        if discloses_digest(&disclosed, sha256)? != review.discloses_digest {
+        #[cfg(feature = "measure")]
+        if changed {
             super::measurement::record(super::measurement::Observation::DisclosureChanged);
         }
         return None;

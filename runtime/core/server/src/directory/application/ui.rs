@@ -353,6 +353,7 @@ impl Members<'_> {
 
 pub(super) fn collection<'a>(
     live: &Live,
+    peer: &Peer,
     installed: &InstancePlan,
     labels: &mut LabelDictionary,
     eval: &Evaluator<'a>,
@@ -361,15 +362,40 @@ pub(super) fn collection<'a>(
     if installed.ui.as_ref().is_some_and(Ui::configured)
         && inputs::member_input(&installed.plan).is_some()
     {
+        // The interface index contains mainline rows only.
+        if installed.branch.is_some() {
+            return None;
+        }
+        let actor = peer.session.principal;
+        let reader = peer.reader(live);
+        let time = live
+            .reader
+            .borrow()
+            .snapshot_time()
+            .unwrap_or_else(|| now() / 1000);
         let seed = install::bindings(live.core.store(), &installed.plan).ok()?;
         let provider = live
             .reader
             .borrow_mut()
             .read(|snapshot| {
-                Ok(
-                    crate::exec_core::Provider::configured(eval, assets, snapshot, labels, &seed)
-                        .ok(),
+                Ok(crate::exec_core::Provider::configured(
+                    eval,
+                    assets,
+                    snapshot,
+                    labels,
+                    &seed,
+                    |classes, id| {
+                        crate::exec_core::roots::check_local_labels(
+                            &peer.verified,
+                            actor,
+                            reader,
+                            classes,
+                            time,
+                            std::iter::once(id),
+                        )
+                    },
                 )
+                .ok())
             })
             .ok()??;
         return Some(Some(Members::Configured(provider)));
@@ -888,7 +914,7 @@ impl Browser {
                 .application
                 .assets(live.core.store(), installed.hash)
                 .ok()?;
-            collection(live, installed, labels, &eval, &assets_for_members)?
+            collection(live, peer, installed, labels, &eval, &assets_for_members)?
         } else {
             None
         };

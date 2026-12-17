@@ -41,6 +41,11 @@ impl super::chain::Verified {
         self.signed(event, |proof| proof.render_deadline).flatten()
     }
 
+    pub(crate) fn invocation_signature_len(&self, event: &EventMessage) -> usize {
+        self.signed(event, |proof| proof.signature.len())
+            .unwrap_or(0)
+    }
+
     pub(crate) fn invocation_proof(
         &self,
         event: &EventMessage,
@@ -102,6 +107,7 @@ enum ReplyKey {
     Save(u32),
 }
 pub(crate) struct Ticket {
+    pair_request: Option<u32>,
     space: [u8; 32],
     seq: u64,
     digest: [u8; 32],
@@ -175,9 +181,6 @@ impl Sequences {
             &payload,
             &signed.signature,
             |message, sig| {
-                crate::directory::measurement::record(
-                    crate::directory::measurement::Observation::Verify,
-                );
                 commonfabric_core_identity::verify_indexed(
                     &key,
                     verifier.slot,
@@ -191,7 +194,8 @@ impl Sequences {
             return None;
         }
         let space = did_from_public_key(signed.space.as_slice().try_into().ok()?).digest();
-        let ticket = Ticket {
+        let mut ticket = Ticket {
+            pair_request: None,
             space,
             seq: i.event_seq,
             digest: sha256(&payload),
@@ -221,6 +225,7 @@ impl Sequences {
                     && matches!(event.authority, Authority::Reviewed(_))
                     && b.plan_hash == event.plan_hash =>
             {
+                ticket.pair_request = Some(signed.request_id);
                 Some(b.clone())
             }
             _ => return None,
@@ -342,15 +347,40 @@ impl Sequences {
         w.seen.insert(t.seq, t.digest);
         w.seen.retain(|seq, _| *seq > w.high.saturating_sub(256));
     }
-    pub(crate) fn delivered(&mut self, bytes: &[u8]) {
+    pub(crate) fn delivered(
+        &mut self,
+        bytes: &[u8],
+        session: u32,
+    ) -> Option<commonfabric_core_protocol::interaction::Failure> {
+        use crate::protocol::call::{Detail, Limit};
         use crate::protocol::{FrameMessage, Outcome};
+        use commonfabric_core_protocol::interaction::{Failure, Reason};
         if self.pending.is_empty() {
-            return;
+            return None;
         }
         if bytes[5] == 5
             && let Ok((frame, _)) = FrameMessage::decode_batch(bytes)
         {
             for r in frame.replies {
+                if let Outcome::Rejected { reason } = &r.kind
+                    && let Some(Detail::Limit {
+                        limit: Limit::EventBytes,
+                        value,
+                    }) = reason.detail()
+                    && let Some(request_id) = self
+                        .pending
+                        .get(&ReplyKey::Event(r.client_event_id.clone()))
+                        .and_then(|t| t.pair_request)
+                {
+                    self.finish(ReplyKey::Event(r.client_event_id.clone()), false);
+                    return Some(Failure {
+                        session,
+                        seq: 1,
+                        request_id,
+                        client_event_id: r.client_event_id,
+                        reason: Reason::BudgetBatchPair(*value),
+                    });
+                }
                 self.finish(
                     ReplyKey::Event(r.client_event_id),
                     matches!(
@@ -369,6 +399,7 @@ impl Sequences {
                 matches!(result, SaveResult::Accepted { .. } | SaveResult::Refused),
             );
         }
+        None
     }
 }
 

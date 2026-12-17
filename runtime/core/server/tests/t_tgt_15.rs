@@ -79,16 +79,21 @@ export const Gallery = pattern((s: PatternState<Pin>) => {
   return { [UI]: <div><Adapter item={note}/><Adapter item={poll}/></div> };
 });
 type State={
- title:Default<string,"Room">;
+ title:PerSpace<Default<string,"Room">>;
  saved:TrustedActionWrite<Default<string,"">,typeof send>;
  alias?:Wish<string,"home","alias">;
  items:PerSpace<Default<{rank:number}[],[]>>;
  files:PerSpace<Default<{file:BlobRef}[],[]>>;
  cards:Members<Card>;
 };
+const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
+const batch = handler<{items:{rank:number}[]},Pick<State,"items">>(({items},s)=>{
+  for (const item of items) s.items.push({rank:item.rank});
+});
+const attach = handler<{file:BlobRef},Pick<State,"files">>(({file},s)=>{s.files.push({file});});
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 export default pattern((s:PatternState<State>)=>({
- send:send(s),saved:s.saved,
+ append:batch(s),attach:attach(s),edit:edit(s),title:s.title,send:send(s),saved:s.saved,
  page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50),
  [UI]:<div>{s.title}<cf-input discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}
  <a href="https://example.com">Link</a>
@@ -111,7 +116,7 @@ export const Board=pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-fn setup_board(
+async fn setup_board(
     dir: &Path,
     size: u64,
     people: &[u8],
@@ -128,7 +133,7 @@ fn setup_board(
         &[1],
     );
     let (lock, plan, hash) = board::seed(dir, 7, BOARD, people);
-    board::populate(dir, &lock, &plan, size);
+    board::populate(dir, &plan, size).await;
     fs::write(
         dir.join("creation.json"),
         json!({"endorsed_plans":[hex::encode(hash.0)]}).to_string(),
@@ -161,21 +166,11 @@ fn reviewed(
     let mut rows = commonfabric_core_protocol::wire::Reader::payload(&first.rows);
     let n = rows.u32().unwrap();
     // The only confirmed storage rows on this surface are the rank window.
-    for _ in 0..n {
-        let _relation = rows.u32().unwrap();
-        let id = rows.fixed::<32>().unwrap();
-        assert_eq!(rows.u64().unwrap(), 0);
-        assert_eq!(rows.u32().unwrap(), 0);
-        assert_eq!(rows.byte().unwrap(), 1);
-        let rank = rows.u64().unwrap();
-        assert_eq!(id[..8], rank.to_be_bytes());
-        assert_eq!(rows.byte().unwrap(), 0);
-        assert_eq!(rows.u32().unwrap(), 1);
-        let _field = rows.u32().unwrap();
-        assert_eq!(rows.u32().unwrap(), 0);
-        assert_eq!(rows.byte().unwrap(), 1);
-        assert_eq!(rows.byte().unwrap(), 3);
-        assert_eq!(rows.u64().unwrap(), (rank as f64).to_bits());
+    if plan.interface.requires.is_empty() {
+        assert_eq!(n, 0);
+    } else {
+        assert_eq!(n, 50);
+        board::check_window(&mut rows);
     }
     let mut positions = json!({"space":first.positions.space});
     let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
@@ -231,9 +226,8 @@ fn reviewed(
         assert!(
             fields
                 .iter()
-                .any(|f| matches!(f,Some(Stored::Blob(b)) if b.hash==[33;32]))
+                .any(|f| matches!(f,Some(Stored::Blob(b)) if b.hash==content_hash(b"board file")))
         );
-        assert_eq!(n, 50);
     }
     let edits = &projection[&(template.view, 0)];
     let column = template.holes.first_key_value().unwrap().1.field.0;
@@ -288,9 +282,13 @@ fn reviewed(
     let mut signed = wire::Signed {
         request_id: 43,
         session_slot: session.session_slot,
-        space: key(if burst.is_some() { 10 } else { 7 })
-            .public_key()
-            .to_vec(),
+        space: key(if plan.interface.requires.is_empty() {
+            10
+        } else {
+            7
+        })
+        .public_key()
+        .to_vec(),
         signature: vec![],
         body: wire::Body::Invoke(wire::Invocation {
             client_event_id: vec![nonce; 32],
@@ -329,6 +327,29 @@ fn reviewed(
 fn check_restore(dir: &Path, backup: &Path) {
     use commonfabric_core_server::directory::Directory;
     let file = installed::path(dir, 7);
+    // The durable restore sidecar survives ordinary event retirement.
+    let db = rusqlite::Connection::open(&file).unwrap();
+    let ingress: i64 = db
+        .query_row(
+            "SELECT ingress FROM reviewed_origins JOIN events USING(ingress) WHERE retry_key=?",
+            [[77u8; 32]],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        db.execute("DELETE FROM events WHERE ingress=?", [ingress])
+            .unwrap(),
+        1
+    );
+    let retained: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM reviewed_origins WHERE ingress=?)",
+            [ingress],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(!retained);
+    drop(db);
     for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
         let path = file.with_extension(ext);
         if path.exists() {
@@ -351,7 +372,7 @@ fn check_restore(dir: &Path, backup: &Path) {
 }
 
 async fn scale(dir: &Path, size: u64) -> (u64, u64) {
-    let (lock, plan, hash) = setup_board(dir, size, &[1, 2]);
+    let (lock, plan, hash) = setup_board(dir, size, &[1, 2]).await;
     let store = Store::open(installed::path(dir, 7)).unwrap();
     let instance = *store
         .reader()
@@ -373,7 +394,11 @@ async fn scale(dir: &Path, size: u64) -> (u64, u64) {
         lock.views.active["entry#default.[UI]"],
     )
     .await;
+    let mut rows = commonfabric_core_protocol::wire::Reader::payload(&first.rows);
+    assert_eq!(rows.u32().unwrap(), 50);
+    assert_eq!(board::check_window(&mut rows), size as f64);
     // Warm the writer epoch, ingress block and restore journal on the live socket.
+    measure::start();
     let warm = reviewed(&first, &session, instance, &plan, hash.0, 76, None);
     let frame = FrameMessage::decode_batch(&exchange(&mut browser, warm).await)
         .unwrap()
@@ -381,6 +406,16 @@ async fn scale(dir: &Path, size: u64) -> (u64, u64) {
     assert!(
         matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
         "{frame:?}"
+    );
+    let initial = measure::take();
+    eprintln!(
+        "initial reviewed action {} space, {} journal and {} other syncs",
+        initial.syncs, initial.journal, initial.other_syncs
+    );
+    assert_eq!(
+        (initial.syncs, initial.journal, initial.other_syncs),
+        (4, 8, 4),
+        "{initial:?}"
     );
     let backup = dir.join("before.sqlite");
     if size == 100 {
@@ -399,33 +434,43 @@ async fn scale(dir: &Path, size: u64) -> (u64, u64) {
         w.materialized
     );
     assert_eq!(w.messages, [41]);
+    assert_eq!(w.verifies, 2);
     assert!(w.materialized > 0 && w.materialized < 150);
     assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
-    let mut peer = server.connect(2).await;
-    measure::start();
-    commit(
-        &mut peer,
-        (id(7), *reserved.as_bytes()),
-        55,
-        SpaceVerb::Leave,
-    )
-    .await;
-    let w = measure::take();
-    assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
-    drop((browser, peer));
-    server.stop().await;
-    if size == 100 {
-        check_restore(dir, &backup);
-    }
     let log = fs::read_to_string(std::env::var_os("CF_WORK_LOG").unwrap()).unwrap();
     let event = log
         .lines()
         .rev()
         .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap())
-        .filter(|v| v["request"] == "event")
-        .nth(1)
+        .find(|v| v["request"] == "event")
         .unwrap();
+    let mut peer = server.connect(2).await;
+    let mut leave = signed(
+        &mut peer,
+        (id(7), *reserved.as_bytes()),
+        55,
+        SpaceVerb::Leave,
+        2,
+    )
+    .await;
+    let created = now() + 30_000;
+    leave.created_at_ms = created as f64;
+    measure::start();
+    let reply = invoke(&mut peer, leave).await;
+    assert!(
+        matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+        "{reply:?}"
+    );
+    let w = measure::take();
+    assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
+    assert_retry_window(dir, 7, &[55; 32], created);
+    drop((browser, peer));
+    exercise_burst(&server, dir, instance, &lock, &plan, hash.0, true).await;
+    server.stop().await;
+    if size == 100 {
+        check_restore(dir, &backup);
+    }
     eprintln!("{size} rows {event}, reviewed and leave each 1 space + 1 restore sync");
     assert_eq!(event["writer"]["syncs"], 1);
     let reads = (
@@ -512,7 +557,6 @@ async fn burst(dir: &Path, paired: bool) {
     use commonfabric_core_abi::{
         administration::{Condition, Options},
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
-        space::arguments,
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::decode_executable;
@@ -547,7 +591,13 @@ async fn burst(dir: &Path, paired: bool) {
         json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]}).to_string(),
     )
     .unwrap();
-    let server = Server::start(dir, 99).await;
+    // Count syncs and verifications independently of host scheduling
+    // during 32 round trips or a maximum-size debug signature check.
+    let config = SessionConfig {
+        seal_deadline_ms: 30_000,
+        ..Default::default()
+    };
+    let server = Server::start_with(dir, 99, config).await;
     let (mut owner, target) = setup(&server).await;
     let instance: [u8; 32] = {
         let save = SourceMessage::SavePattern {
@@ -577,24 +627,42 @@ async fn burst(dir: &Path, paired: bool) {
         instantiate(&mut owner, target, &lock).await
     };
 
-    let (browser, session) = signed_socket(&server).await;
+    exercise_burst(&server, dir, instance, &lock, &plan, hash, paired).await;
+    server.stop().await;
+}
+
+async fn exercise_burst(
+    server: &Server,
+    dir: &Path,
+    instance: [u8; 32],
+    lock: &commonfabric_core_compiler::PlanLock,
+    plan: &ExecutablePlan,
+    hash: [u8; 32],
+    paired: bool,
+) {
+    let (space, name) = if plan.interface.requires.is_empty() {
+        (10, "Board")
+    } else {
+        (7, "default")
+    };
+    let (browser, session) = signed_socket(server).await;
     let (mut browser, _) = socket::subscription(
         browser,
-        target.0.to_vec(),
+        id(space).to_vec(),
         instance.to_vec(),
         false,
-        lock.views.active["entry#Board.title"],
+        lock.views.active[&format!("entry#{name}.title")],
     )
     .await;
     let signer = key(1);
     let target = wire::Target {
         instance,
-        handler: lock.exports.active["verb:entry#Board.edit"],
+        handler: lock.exports.active[&format!("verb:entry#{name}.edit")],
         owning_row: None,
     };
-    let mut setter = Setter::new(session.clone(), key(10).public_key(), target, hash).unwrap();
+    let mut setter = Setter::new(session.clone(), key(space).public_key(), target, hash).unwrap();
     let args = |v: &str| arguments(&[(0, call::Value::text(&v.into()))].into()).unwrap();
-    let t = now();
+    let t = now() + 30_000;
     let warm = setter
         .edit(&signer, t, [1; 16], 2, 1, args("Room"))
         .unwrap();
@@ -609,9 +677,9 @@ async fn burst(dir: &Path, paired: bool) {
         let request = ClientMessage::Subscribe(SubscribeMessage {
             sub_id: 2,
             request_id: 43,
-            space: id(10).to_vec(),
+            space: id(space).to_vec(),
             instance: instance.to_vec(),
-            view: lock.views.active["entry#Board.[UI]"],
+            view: lock.views.active[&format!("entry#{name}.[UI]")],
             parameters: vec![],
             window: ViewWindow {
                 cursor: vec![],
@@ -631,7 +699,7 @@ async fn burst(dir: &Path, paired: bool) {
     } else {
         None
     };
-    measure::start();
+    let mut micros = Vec::new();
     let mut seal = None;
     let count = if paired { 2 } else { 32 };
     for i in 1..=count {
@@ -641,24 +709,10 @@ async fn burst(dir: &Path, paired: bool) {
         if i == 1 && !paired {
             wire_bounds(&frames[0]);
         }
-        let preview = exchange(&mut browser, frames.remove(0)).await;
-        let (_, marks) = FrameMessage::decode_live(&preview).unwrap();
-        assert!(
-            !marks.is_empty(),
-            "{:?}",
-            FrameMessage::decode_batch(&preview)
-        );
-        assert_eq!(marks[0].kind, LiveKind::Provisional);
+        micros.push(frames.remove(0));
         seal = frames.pop();
     }
-    let w = measure::take();
-    assert_eq!(w.messages, vec![39; count as usize]);
-    assert_eq!(
-        (w.syncs, w.journal, w.other_syncs, w.verifies),
-        (0, 0, 0, 0)
-    );
-    measure::start();
-    let seal = seal.unwrap_or_else(|| setter.seal(&signer, now()).unwrap());
+    let seal = seal.unwrap_or_else(|| setter.seal(&signer, t + count).unwrap());
     let signed = wire::Signed::decode(&seal).unwrap();
     let wire::Body::Seal { burst, .. } = signed.body else {
         panic!()
@@ -689,23 +743,92 @@ async fn burst(dir: &Path, paired: bool) {
             first.as_ref().unwrap(),
             &session,
             instance,
-            &plan,
+            plan,
             hash,
-            77,
+            78,
             Some(wire::SealedBurst::Live(burst)),
         )
     } else {
         seal
     };
-    let reply = exchange(&mut browser, bytes).await;
+    let mut oversized = None;
+    if paired && space == 10 {
+        // The send alone fits, including its detached signature. Only the
+        // second signature pushes this pair over the batch limit.
+        let mut large = wire::Signed::decode(&bytes).unwrap();
+        let wire::Body::Invoke(invocation) = &mut large.body else {
+            panic!()
+        };
+        let wire::Action::Event(event) = &mut invocation.action else {
+            panic!()
+        };
+        let wire::Authority::Reviewed(review) = &mut event.authority else {
+            panic!()
+        };
+        review
+            .path
+            .resize(review.path.len() + 9 * 1024 * 1024 - 5000 - bytes.len(), 0);
+        large.signature = signer
+            .try_sign(&large.payload(session.session_anchor, None, sha256).unwrap())
+            .unwrap()[1952..]
+            .to_vec();
+        oversized = Some(large.encode().unwrap());
+        // The same sequence and keys are available when the slot opens.
+        let failure = exchange(&mut browser, bytes.clone()).await;
+        assert_eq!(
+            wire::Failure::decode(&failure).unwrap().reason,
+            wire::Reason::ExpiredBurst([2; 16])
+        );
+    }
+    measure::start();
+    for micro in micros {
+        if space == 7 {
+            // A Home-dependent view stays confirmed until settlement.
+            browser.send(Message::Binary(micro.into())).await.unwrap();
+            continue;
+        }
+        let preview = exchange(&mut browser, micro).await;
+        let (_, marks) = FrameMessage::decode_live(&preview).unwrap();
+        assert!(
+            !marks.is_empty(),
+            "{:?}",
+            FrameMessage::decode_batch(&preview)
+        );
+        assert_eq!(marks[0].kind, LiveKind::Provisional);
+    }
+    if space == 10 {
+        let w = measure::take();
+        assert_eq!(w.messages, vec![39; count as usize]);
+        assert_eq!(
+            (w.syncs, w.journal, w.other_syncs, w.verifies),
+            (0, 0, 0, 0)
+        );
+        if let Some(large) = oversized {
+            let reply = exchange(&mut browser, large).await;
+            assert_eq!(
+                wire::Failure::decode(&reply).unwrap().reason,
+                wire::Reason::BudgetBatchPair(9 * 1024 * 1024)
+            );
+        }
+        measure::start();
+    }
+    let reply = exchange(&mut browser, bytes.clone()).await;
     let (frame, marks) = FrameMessage::decode_live(&reply).unwrap();
-    assert!(marks.iter().any(|mark| mark.kind == LiveKind::Sealed));
+    if space == 10 {
+        assert!(marks.iter().any(|mark| mark.kind == LiveKind::Sealed));
+    } else {
+        assert!(!frame.deltas.is_empty(), "{frame:?}");
+    }
     let w = measure::take();
     eprintln!(
         "after {count} micros with zero syncs, paired {paired}, {} verification, {} space sync, {} directory bytes",
         w.verifies, w.syncs, w.directory_bytes
     );
-    assert_eq!(w.messages, [if paired { 41 } else { 40 }]);
+    if space == 7 {
+        assert_eq!(w.messages, [39, 39, 41]);
+    } else {
+        assert_eq!(w.messages, [if paired { 41 } else { 40 }]);
+    }
     assert_eq!(
         (w.syncs, w.journal, w.other_syncs, w.verifies),
         (1, 0, 0, 1)
@@ -715,7 +838,7 @@ async fn burst(dir: &Path, paired: bool) {
     if paired {
         assert_eq!(w.directory_bytes, 0);
         assert_eq!(w.changed, 1);
-        assert_eq!(frame.outcomes[1].client_event_id, [77; 32]);
+        assert_eq!(frame.outcomes[1].client_event_id, [78; 32]);
         assert!(
             matches!(&frame.outcomes[1].kind,Outcome::Refused{reason} if reason.class()==call::ReasonClass::Evidence),
             "{frame:?}"
@@ -725,12 +848,107 @@ async fn burst(dir: &Path, paired: bool) {
         matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
         "{frame:?}"
     );
+    if paired {
+        let replay = exchange(&mut browser, bytes).await;
+        let (replay, _) = FrameMessage::decode_batch(&replay).unwrap();
+        assert!(
+            replay.outcomes.iter().any(|o| o.client_event_id == [78; 32]
+                && matches!(o.kind, Outcome::Refused { .. })),
+            "{replay:?}"
+        );
+        if space == 10 {
+            setter.settled([2; 16]);
+            let mut seals = vec![];
+            for id in [3, 4] {
+                let step = setter
+                    .edit(
+                        &signer,
+                        t + u64::from(id),
+                        [id; 16],
+                        id.into(),
+                        id.into(),
+                        args(&format!("Step {id}")),
+                    )
+                    .unwrap();
+                let reply = exchange(&mut browser, step[0].clone()).await;
+                assert_eq!(
+                    FrameMessage::decode_live(&reply).unwrap().1[0].kind,
+                    LiveKind::Provisional
+                );
+                seals.push(setter.seal(&signer, t + u64::from(id)).unwrap());
+            }
+            let wire::Body::Seal { burst, .. } = wire::Signed::decode(&seals[1]).unwrap().body
+            else {
+                panic!()
+            };
+            let blocked = reviewed(
+                first.as_ref().unwrap(),
+                &session,
+                instance,
+                plan,
+                hash,
+                79,
+                Some(wire::SealedBurst::Live(burst)),
+            );
+            let reply = exchange(&mut browser, blocked).await;
+            let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+            assert!(
+                frame
+                    .replies
+                    .iter()
+                    .any(|r| matches!(r.kind, Outcome::Busy { .. })),
+                "{frame:?}"
+            );
+            // Both slots remain usable on the same connection.
+            for (id, seal) in [3u8, 4].into_iter().zip(seals) {
+                browser.send(Message::Binary(seal.into())).await.unwrap();
+                loop {
+                    let reply = receive(&mut browser).await;
+                    let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+                    // Recomputing the successor's preview can send an
+                    // additional live delta between the two outcomes.
+                    if frame.replies.is_empty() {
+                        continue;
+                    }
+                    assert!(
+                        frame.outcomes.iter().any(|o| o.client_event_id == [id; 16]
+                            && matches!(o.kind, Outcome::Committed { .. })),
+                        "{frame:?}"
+                    );
+                    break;
+                }
+            }
+        }
+    }
     drop(browser);
-    server.stop().await;
-    let db = rusqlite::Connection::open(installed::path(dir, 10)).unwrap();
-    let count:i64=db.query_row("SELECT count(*) FROM events WHERE batch=(SELECT batch FROM events WHERE retry_key=?1) AND retry_key IN (?1,?2) AND outcome IS NOT NULL",rusqlite::params![[2u8;16],[77u8;32]],|r|r.get(0)).unwrap();
+
+    let db = rusqlite::Connection::open(installed::path(dir, space)).unwrap();
+    let count: i64 = db
+        .query_row(
+            "SELECT count(*) FROM events
+         WHERE batch=(SELECT batch FROM events WHERE retry_key=?1)
+           AND retry_key IN (?1,?2) AND outcome IS NOT NULL",
+            rusqlite::params![[2u8; 16], [78u8; 32]],
+            |r| r.get(0),
+        )
+        .unwrap();
     assert_eq!(count, if paired { 2 } else { 1 });
+    assert_retry_window(dir, space, &[2; 16], t + 1);
 }
+
+// A client clock ahead of the server extends the batch's retention deadline.
+fn assert_retry_window(dir: &Path, space: u8, key: &[u8], created: u64) {
+    let db = rusqlite::Connection::open(installed::path(dir, space)).unwrap();
+    let through: u64 = db
+        .query_row(
+            "SELECT through_ms FROM retry_limits JOIN events USING(batch) WHERE retry_key=?1",
+            [key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(through >= created + 86_400_000);
+}
+
 #[tokio::test]
 async fn t_tgt_15_micro_burst_syncs_and_conn2_wire_bounds() {
     if !measure::child() {
@@ -744,83 +962,36 @@ async fn t_tgt_15_micro_burst_syncs_and_conn2_wire_bounds() {
 mod measure;
 #[tokio::test]
 async fn t_tgt_15_viewer_class_memory_bound() {
-    if !measure::child() {
-        return;
-    }
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let (lock, _, _) = setup_board(dir, 10000, &(1..=18).collect::<Vec<_>>());
-    let store = Store::open(installed::path(dir, 7)).unwrap();
-    let instance = *store
-        .reader()
-        .unwrap()
-        .read(|s| s.root_instance())
-        .unwrap()
-        .unwrap()
-        .id
-        .as_bytes();
-    store.park().unwrap();
-    let server = Server::start(dir, 99).await;
-    let mut tabs = vec![];
-    let mut principals = std::collections::BTreeSet::new();
-    for i in 1..=18 {
-        assert!(principals.insert(id(i)));
-        tabs.push(server.connect(i).await);
-    }
-    let view = lock.views.active["entry#default.page"];
-    let request = ClientMessage::Subscribe(SubscribeMessage {
-        sub_id: 1,
-        request_id: 42,
-        space: id(7).to_vec(),
-        instance: instance.to_vec(),
-        view,
-        parameters: vec![],
-        window: ViewWindow {
-            cursor: vec![],
-            count: 50,
-        },
-        held_plan_hashes: vec![],
-        positions: None,
-        include_changes: false,
-    })
-    .encode()
-    .unwrap();
-    // Exercise the socket buffers and the page allocator before retaining any
-    // windows. The next request on each socket follows its unsubscribe.
-    for tab in &mut tabs {
-        assert!(matches!(
-            ServerMessage::decode(&exchange(tab, request.clone()).await),
-            Ok(ServerMessage::First(_))
-        ));
-    }
-    for tab in &mut tabs {
-        tab.send(Message::Binary(
-            ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 })
-                .encode()
-                .unwrap()
-                .into(),
-        ))
-        .await
-        .unwrap();
-        let describe = commonfabric_core_protocol::describe::Describe {
-            request_id: 45,
-            instance,
-            space: id(7),
-        };
-        commonfabric_core_protocol::describe::Described::decode(
-            &exchange(tab, describe.encode().unwrap()).await,
-        )
-        .unwrap();
-    }
-    // The page names only PerSpace rows. No user partition or Home
-    // input participates as the authenticated viewer changes.
-    let mut before = (0, 0);
-    for (i, tab) in tabs.iter_mut().enumerate() {
-        if i == 2 {
-            measure::memory();
-            before = measure::memory();
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // Each client keeps its own socket and decoded page alive until the
+    // server process has sampled both the space arena and resident pages.
+    if let Ok(config) = std::env::var("CF_VIEWER") {
+        let (addr, control, principal, request): (SocketAddr, SocketAddr, u8, Vec<u8>) =
+            serde_json::from_str(&config).unwrap();
+        let (mut tab, welcome) = open_at(addr, principal, vec![], None).await;
+        assert!(matches!(welcome, Control::Welcome { .. }));
+        let mut signal = tokio::net::TcpStream::connect(control).await.unwrap();
+        signal.write_u8(principal).await.unwrap();
+        assert_eq!(signal.read_u8().await.unwrap(), 1);
+        // Exercise the pool with the baseline principals alone. Each
+        // unsubscribe precedes the next request on the same socket.
+        if principal <= 2 {
+            for _ in 0..commonfabric_core_server::launch::directory_workers().unwrap() {
+                assert!(matches!(
+                    ServerMessage::decode(&exchange(&mut tab, request.clone()).await),
+                    Ok(ServerMessage::First(_))
+                ));
+                tab.send(Message::Binary(
+                    ClientMessage::Unsubscribe(UnsubscribeMessage { sub_id: 1 })
+                        .encode()
+                        .unwrap()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+            }
         }
-        let reply = exchange(tab, request.clone()).await;
+        let reply = exchange(&mut tab, request).await;
         let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
             panic!("missing page")
         };
@@ -843,7 +1014,75 @@ async fn t_tgt_15_viewer_class_memory_bound() {
                 .map(|n| commonfabric_core_store::schema::Value::number(n as f64))
                 .collect::<Vec<_>>()
         );
+        signal.write_u8(1).await.unwrap();
+        assert_eq!(signal.read_u8().await.unwrap(), 0);
+        return;
     }
+    if !measure::child() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (lock, _, _) = setup_board(dir, 10000, &(1..=18).collect::<Vec<_>>()).await;
+    let store = Store::open(installed::path(dir, 7)).unwrap();
+    let instance = *store
+        .reader()
+        .unwrap()
+        .read(|s| s.root_instance())
+        .unwrap()
+        .unwrap()
+        .id
+        .as_bytes();
+    store.park().unwrap();
+    let server = Server::start(dir, 99).await;
+    let view = lock.views.active["entry#default.page"];
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 1,
+        request_id: 42,
+        space: id(7).to_vec(),
+        instance: instance.to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 50,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    })
+    .encode()
+    .unwrap();
+    let control = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut viewers = Vec::new();
+    let mut principals = std::collections::BTreeSet::new();
+    for i in 1..=18 {
+        assert!(principals.insert(id(i)));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", std::thread::current().name().unwrap()])
+            .env(
+                "CF_VIEWER",
+                serde_json::to_string(&(server.addr, control.local_addr().unwrap(), i, &request))
+                    .unwrap(),
+            )
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (mut signal, _) = timeout(LIMIT, control.accept()).await.unwrap().unwrap();
+        assert_eq!(signal.read_u8().await.unwrap(), i);
+        viewers.push((child, signal));
+    }
+    // Establish transport buffers first. Only the baseline principals have
+    // made a view request when we sample the open board.
+    let mut before = None;
+    for (i, (_, signal)) in viewers.iter_mut().enumerate() {
+        if i == 2 {
+            before = Some(measure::memory());
+        }
+        signal.write_u8(1).await.unwrap();
+        assert_eq!(signal.read_u8().await.unwrap(), 1);
+    }
+    let before = before.unwrap();
     let after = measure::memory();
     let arena = after.0.saturating_sub(before.0);
     let rss = after.1.saturating_sub(before.1);
@@ -853,7 +1092,10 @@ async fn t_tgt_15_viewer_class_memory_bound() {
         rss as f64 / 16.
     );
     assert!(arena <= 16 * 65536 && rss <= 16 * 65536);
-    drop(tabs);
+    for (mut child, mut signal) in viewers {
+        signal.write_u8(0).await.unwrap();
+        assert!(child.wait().unwrap().success());
+    }
     server.stop().await;
 }
 
@@ -876,6 +1118,13 @@ fn titles(bytes: &[u8], delta: bool) -> Vec<String> {
         .collect()
 }
 
+fn parked_id(n: u32) -> [u8; 32] {
+    let mut id = [0; 32];
+    id[..2].copy_from_slice(&[0xfa, 0xce]);
+    id[28..].copy_from_slice(&n.to_be_bytes());
+    id
+}
+
 // Clone the checkpoint of an actual bound shelf into distinct parked files.
 // Only setup uses a relaxed SQLite connection, before any observation.
 fn parked(
@@ -892,6 +1141,11 @@ fn parked(
     use rusqlite::Connection;
     let file = |id| sharded_path(&root.join("data"), id).join("space.sqlite");
     let record = |id| sharded_path(&root.join("records"), id);
+    let journal = |id| sharded_path(&root.join("restore"), id);
+    let checkpoint = fs::read(journal(shelf))?;
+    let entries = root.join("shelf.entries");
+    Connection::open(journal(shelf).with_extension("entries"))?
+        .execute("VACUUM INTO ?", [entries.to_str().unwrap()])?;
     let template = root.join("shelf.sqlite");
     Connection::open(file(shelf))?.execute("VACUUM INTO ?", [template.to_str().unwrap()])?;
     let db = Connection::open(&template)?;
@@ -903,9 +1157,10 @@ fn parked(
     let mut registration: serde_json::Value = serde_json::from_slice(&fs::read(record(shelf))?)?;
     let catalog = Catalog::open(root, false)?;
     for n in 0u32..1000 {
-        let mut id = [0; 32];
-        id[..2].copy_from_slice(&[0xfa, 0xce]);
-        id[28..].copy_from_slice(&n.to_be_bytes());
+        let id = parked_id(n);
+        fs::create_dir_all(journal(id).parent().unwrap())?;
+        fs::write(journal(id), &checkpoint)?;
+        fs::copy(&entries, journal(id).with_extension("entries"))?;
         let path = file(id);
         fs::create_dir_all(path.parent().unwrap())?;
         fs::copy(&template, &path)?;
@@ -1051,6 +1306,7 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
     }
     let mut tabs = vec![];
     let mut export = None;
+    let mut shelf_view = None;
     for (i, address) in [&leaf, &shelves[0], &shelves[1], &top]
         .into_iter()
         .enumerate()
@@ -1067,6 +1323,9 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
         let Some(Entity::Row(instance)) = address.entity() else {
             panic!()
         };
+        if i == 1 {
+            shelf_view = Some((*instance, view));
+        }
         let mut tab = server.connect(1).await;
         let first = subscribe(&mut tab, (space(address)?, *instance), view).await;
         let count = if i == 3 { 2 } else { 1 };
@@ -1099,8 +1358,7 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
     }
     let a = space(&top)?;
     let w = measure::take();
-    drop((tabs, client));
-    server.stop().await;
+
     let evaluated = w.refreshes.iter().filter(|&&v| v == a).count();
     eprintln!(
         "diamond evaluations {evaluated}, wakes {}, parked reads {}, bytes {}",
@@ -1112,5 +1370,159 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
         (evaluated, w.wakes.len(), w.parked_reads, w.parked_bytes),
         (1, 0, 0, 0)
     );
+    let (instance, view) = shelf_view.unwrap();
+    for n in [0, 499, 999] {
+        let mut tab = server.connect(1).await;
+        let first = subscribe(&mut tab, (parked_id(n), instance), view).await;
+        assert_eq!(titles(&first.rows, false), ["After"]);
+    }
+    drop((tabs, client));
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_members_require_local_clearance_and_a_mainline_snapshot() -> HostResult<()> {
+    use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{FieldId, LineageId},
+    };
+    use commonfabric_core_kernel::{Atom, Label};
+    use commonfabric_core_store::{
+        instances::InterfaceCell, labels::LabelStore, schema::key::Kind,
+    };
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let (lock, _, _) = setup_board(dir, 0, &[1, 2]).await;
+    let mut db = Store::open(installed::path(dir, 7))?;
+    let instance = *db
+        .reader()?
+        .read(|s| s.root_instance())?
+        .unwrap()
+        .id
+        .as_bytes();
+    let target = (
+        id(7),
+        *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes(),
+    );
+    let collection = Id::from_bytes([8; 32]);
+    let member = db.configured_instance(LineageId([10; 32]))?;
+    let mut row = db
+        .reader()?
+        .read(|s| s.interface_row(collection, member))?
+        .unwrap();
+    let (&field, InterfaceCell::Value(title)) = row.fields.iter_mut().next().unwrap() else {
+        panic!()
+    };
+    title.label = LabelStore::open(&db)?.intern_labels(
+        &mut db,
+        &[Label {
+            confidentiality: vec![vec![Atom::User(did(&id(1)))]],
+            ..Default::default()
+        }],
+    )?[0];
+    title.value = commonfabric_core_store::schema::Value::text(&"Secret note".into());
+    db.write(|w| {
+        w.put_interface(
+            collection,
+            member,
+            &row,
+            &[(FieldId(field), Kind::Text)].into(),
+            &[],
+        )
+    })?;
+    let position = db.reader()?.read(|s| Ok(s.image_positions()?.batch))?;
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let url = format!("ws://{}/ws", server.addr);
+    let request = subscription(id(7), instance, lock.views.active["entry#default.[UI]"]);
+    let mut owner = socket::authenticate_url(url.clone(), 1).await;
+    let reply = exchange(&mut owner, request.clone()).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
+        panic!()
+    };
+    let values =
+        commonfabric_core_protocol::payload::decode_projection(&first.rows, false).unwrap();
+    let secret = commonfabric_core_store::schema::Value::text(&"Secret note".into());
+    assert!(
+        values.values().flatten().any(|edit| {
+            let commonfabric_core_protocol::payload::Edit::Update { fields, .. } = edit else {
+                return false;
+            };
+            fields
+                .values()
+                .flatten()
+                .any(|field| field.value.as_ref() == Some(&secret))
+        }),
+        "{values:?}"
+    );
+    let grant = ReadDelegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        ReadsFor,
+        Scope {
+            spaces: Covered::Only(vec![key(1).did().clone()]),
+            role: Role::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: None,
+        },
+        now() - 1000,
+        Some(now() + 60000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let (mut viewer, _) = socket::open_with_reader(
+        url.clone(),
+        2,
+        ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }),
+        Some(&grant),
+    )
+    .await;
+    let reply = exchange(&mut viewer, request.clone()).await;
+    assert!(
+        matches!(ServerMessage::decode(&reply), Ok(ServerMessage::Refusal(_))),
+        "{:?}",
+        ServerMessage::decode(&reply)
+    );
+    let mut admin = server.connect(1).await;
+
+    let fork = event(
+        target,
+        80,
+        SpaceVerbId::Branch,
+        arguments(&[(1, call::Value::Bytes(position.to_le_bytes().to_vec()))].into()).unwrap(),
+        None,
+    );
+    let frame = invoke(&mut admin, fork).await;
+    let Outcome::Receipt(r) = &frame.replies[0].kind else {
+        panic!("{frame:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Bytes(bytes)),
+        ..
+    } = &r.disposition
+    else {
+        panic!("{frame:?}")
+    };
+    let branch = u64::from_le_bytes(bytes.as_slice().try_into()?);
+    let mut tab = socket::authenticate_url(url, 1).await;
+    let scoped = ClientMessage::decode(&request)
+        .unwrap()
+        .encode_scoped(Some(branch))
+        .unwrap();
+    let reply = exchange(&mut tab, scoped).await;
+    assert!(
+        matches!(ServerMessage::decode(&reply), Ok(ServerMessage::Refusal(_))),
+        "{:?}",
+        ServerMessage::decode(&reply)
+    );
+    drop((owner, viewer, admin, tab));
+    server.stop().await;
     Ok(())
 }

@@ -1,37 +1,15 @@
-//! Isolate global allocator and SQLite observations from the parallel test runner.
+//! Isolate process, arena, verification and SQLite observations from the parallel test runner.
 use commonfabric_core_server::directory::measurement::{OBSERVER, Observation};
 use std::{
-    alloc::{GlobalAlloc, Layout, System},
     ffi::{CStr, c_char},
     process::Command,
-    sync::{
-        Mutex,
-        atomic::{AtomicUsize, Ordering::Relaxed},
-    },
+    sync::{Mutex, atomic::Ordering::Relaxed},
 };
 
-struct Allocator;
-#[global_allocator]
-static ALLOCATOR: Allocator = Allocator;
-static LIVE: AtomicUsize = AtomicUsize::new(0);
-
-// All pointers and layouts pass through to System unchanged. Counting
-// retained bytes also covers allocations outside the row image.
-unsafe impl GlobalAlloc for Allocator {
-    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(l) };
-        if !p.is_null() {
-            LIVE.fetch_add(l.size(), Relaxed);
-        }
-        p
-    }
-    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
-        LIVE.fetch_sub(l.size(), Relaxed);
-        unsafe { System.dealloc(p, l) }
-    }
-}
+static ARENA: Mutex<Option<commonfabric_core_store::image::MemoryAccounting>> = Mutex::new(None);
 pub fn memory() -> (usize, usize) {
-    let arena = LIVE.load(Relaxed);
+    let arena = ARENA.lock().unwrap().as_ref().unwrap().total_bytes();
+    assert!(arena > 0);
     let out = Command::new("ps")
         .args(["-o", "rss=", "-p", &std::process::id().to_string()])
         .output()
@@ -64,10 +42,13 @@ pub struct Work {
 static WORK: Mutex<Option<Work>> = Mutex::new(None);
 
 pub fn start() {
+    commonfabric_core_identity::VERIFICATIONS.store(0, Relaxed);
     *WORK.lock().unwrap() = Some(Work::default())
 }
 pub fn take() -> Work {
-    WORK.lock().unwrap().take().unwrap()
+    let mut w = WORK.lock().unwrap().take().unwrap();
+    w.verifies = commonfabric_core_identity::VERIFICATIONS.load(Relaxed);
+    w
 }
 
 extern "C" fn io(path: *const c_char, read: i32, write: i32) {
@@ -124,12 +105,20 @@ pub fn child() -> bool {
     assert!(
         OBSERVER
             .set(|event| {
+                if let Observation::Arena(space, meter) = event {
+                    static BOARD: std::sync::LazyLock<[u8; 32]> =
+                        std::sync::LazyLock::new(|| super::id(7));
+                    if space == *BOARD {
+                        *ARENA.lock().unwrap() = Some(meter);
+                    }
+                    return;
+                }
                 if let Some(w) = WORK.lock().unwrap().as_mut() {
                     match event {
                         Observation::Message(kind) => w.messages.push(kind),
                         Observation::DisclosureChanged => w.changed += 1,
                         Observation::Rows(n) => w.materialized += n,
-                        Observation::Verify => w.verifies += 1,
+                        Observation::Arena(..) => unreachable!(),
                         Observation::Wake(id) => w.wakes.push(id),
                         Observation::Refresh(id) => w.refreshes.push(id),
                         Observation::Checkpoint(bytes) => {

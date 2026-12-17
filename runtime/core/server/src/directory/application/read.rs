@@ -491,6 +491,7 @@ impl Read {
             let mut dependencies = BTreeSet::new();
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
+                #[cfg(feature = "measure")]
                 if delta {
                     crate::directory::measurement::record(
                         crate::directory::measurement::Observation::Refresh(live.core.space_id()),
@@ -925,6 +926,16 @@ impl Read {
         self.recipient = next;
         self.recipient
             .share_views(sub, &mut live.application.last_view.borrow_mut());
+        #[cfg(feature = "measure")]
+        if let Ok(Some(meter)) =
+            live.with_space_engine(|core| {
+                Ok(crate::queue::SpaceCore::pattern_image(core)
+                    .map(|image| image.accounting().meter()))
+            })
+        {
+            use crate::directory::measurement::{Observation, record};
+            record(Observation::Arena(live.core.space_id(), meter));
+        }
         Some(Released::Ready(bytes))
     }
 

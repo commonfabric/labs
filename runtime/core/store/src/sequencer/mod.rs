@@ -42,7 +42,7 @@ pub use overlay::{BatchView, OverlayView, RowChange, RowKey};
 pub type RowId = [u8; 32];
 
 /// The size a queued event with these parts counts against the batch bound.
-pub(crate) fn queued_len(
+pub fn queued_len(
     target: usize,
     retry_key: Option<&[u8]>,
     evidence: Option<&[u8]>,

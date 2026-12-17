@@ -167,6 +167,7 @@ impl<'a> Provider<'a> {
         snapshot: &binding::Snapshot,
         labels: &mut LabelDictionary,
         seed: &Bootstrap,
+        check: impl Fn(&LabelStore, u32) -> HostResult<()>,
     ) -> HostResult<Self> {
         let classes = LabelStore::load(snapshot)?;
         let mut provider = Self {
@@ -188,6 +189,7 @@ impl<'a> Provider<'a> {
                     InputId(input),
                     binding,
                     &classes,
+                    &|id| check(&classes, id),
                     None,
                     None,
                     &mut Worlds::default(),
@@ -206,6 +208,7 @@ impl<'a> Provider<'a> {
         input: InputId,
         binding: &MemberInput,
         classes: &LabelStore,
+        check: &dyn Fn(u32) -> HostResult<()>,
         read: Option<&projection::Read>,
         mounted: Option<&BTreeSet<InterfaceId>>,
         worlds: &mut Worlds,
@@ -229,6 +232,7 @@ impl<'a> Provider<'a> {
         let order = FieldId(binding.order);
         for (row, field, _) in snapshot.interface_classes(collection, order)? {
             for class in [row, field] {
+                check(class)?;
                 let mark = labels.intern(portable_class(classes, class)?)?;
                 existence = labels.join_ids(&existence, &mark)?;
             }
@@ -271,12 +275,14 @@ impl<'a> Provider<'a> {
                 }
             }
             let instance = Id::from_bytes(row.instance);
+            check(row.existence)?;
             let label = labels.intern(portable_class(classes, row.existence)?)?;
             let mut fields = BTreeMap::new();
             for (field, column) in &contract.outputs {
                 let Some(InterfaceCell::Value(cell)) = row.fields.get(&field.0) else {
                     return Err("Unavailable member column".into());
                 };
+                check(cell.label)?;
                 if plan
                     .interface
                     .text_contracts
@@ -376,6 +382,10 @@ impl<'a> Provider<'a> {
                     input,
                     binding,
                     read.labels,
+                    &|id| {
+                        read.roots
+                            .check_local(read.actor, read.labels, std::iter::once(id))
+                    },
                     Some(read),
                     Some(&demand.member_interfaces),
                     &mut worlds,

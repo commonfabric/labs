@@ -1489,6 +1489,7 @@ impl Execution<'_> {
             && plan.rules.is_empty()
             && plan.inputs.values().all(|d| d.wish.is_none()))
         .then(|| rows.clone());
+        #[cfg(feature = "measure")]
         super::measurement::record(super::measurement::Observation::Rows(rows.len()));
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(instance));
