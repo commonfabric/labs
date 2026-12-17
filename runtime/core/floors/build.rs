@@ -57,7 +57,29 @@ fn stamp() {
 fn main() {
     stamp();
     if std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("wasm32") {
-        cc::Build::new()
+        let mut build = cc::Build::new();
+        println!("cargo:rerun-if-env-changed=OPENSSL_DIR");
+        let openssl = std::env::var_os("OPENSSL_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+                    return ["/opt/homebrew/opt/openssl", "/usr/local/opt/openssl"]
+                        .into_iter()
+                        .map(std::path::PathBuf::from)
+                        .find(|path| path.exists());
+                }
+                None
+            });
+        if let Some(prefix) = openssl {
+            build.include(prefix.join("include"));
+            println!(
+                "cargo:rustc-link-search=native={}",
+                prefix.join("lib").display()
+            );
+        }
+        println!("cargo:rustc-link-lib=crypto");
+        build
+            .file("src/native/signature.c")
             .include(std::env::var_os("DEP_SQLITE3_INCLUDE").expect("SQLite header path"))
             .file("src/native/probes.c")
             .compile("floor_sqlite_probes");
