@@ -3,27 +3,27 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 work="$PWD/.work"
-core="$PWD/../../../../runtime/core"
+core="$PWD/../../../runtime/core"
 mkdir -p "$work/bin"
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work"
 deno check --frozen ./*.ts test/compare.ts ./*.tsx probes/*.tsx
 if [[ ${1:-} != browser ]]; then
   deno eval --frozen '
-    import {linkTool} from "../../../../runtime/row-client/scripts/native-fixture.ts";
+    import {linkTool} from "../../../runtime/row-client/scripts/native-fixture.ts";
     const base=Deno.cwd();
     await linkTool(base+"/verify.rs",base+"/.work/verify","commonfabric-compiler",
       ["--offline","-p","commonfabric-core-compiler"]);
   '
-  deno run -A --frozen test/compare.ts main.tsx portable.tsx open.tsx catalog.tsx pieces.tsx probes/*.tsx ../../survey/fabrichat/main.tsx
+  deno run -A --frozen test/compare.ts main.tsx portable.tsx open.tsx catalog.tsx pieces.tsx probes/*.tsx ../survey/fabrichat/main.tsx
   if [[ ${1:-} == compare ]]; then exit 0; fi
 else
   shift
 fi
 
 deno eval --frozen '
-  import {buildFixture,linkTool} from "../../../../runtime/row-client/scripts/native-fixture.ts";
+  import {buildFixture,linkTool} from "../../../runtime/row-client/scripts/native-fixture.ts";
   const base=Deno.cwd();
-  await buildFixture(base+"/.work",base+"/../../../../runtime/row-client/demo/fixtures.rs");
+  await buildFixture(base+"/.work",base+"/../../../runtime/row-client/demo/fixtures.rs");
   await linkTool(base+"/members.rs",base+"/.work/members","commonfabric-row-server",
     ["--offline","-p","commonfabric-core-server","-p","commonfabric-core-compiler"]);
 '
@@ -49,5 +49,5 @@ if [[ $# == 0 ]]; then set -- read pin post react thread offers obliterate lifec
 for scenario in "$@"; do
   echo "Chrome $scenario"
   PATH="$work/bin:$PATH" CHAT_CASE="$scenario" deno run -A --frozen \
-    ../../../../runtime/row-client/integration/fabrichat-browser.ts
+    ../../../runtime/row-client/integration/fabrichat-browser.ts
 done

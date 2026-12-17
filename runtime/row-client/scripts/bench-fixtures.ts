@@ -13,7 +13,7 @@ import {
   readTopics,
   seed,
   type SnapshotTopic,
-} from "../../../base/pattern-language/fidelity/topics/test/snapshot.ts";
+} from "../../../base/pattern-language/topics/test/snapshot.ts";
 
 /** Cargo workspace for the server, compiler and workload targets. */
 export const core = resolve(import.meta.dirname!, "../../core");
@@ -101,7 +101,7 @@ const entries = {
   chat: "system/fabrichat/main.tsx",
   poll: "apps/lunch-poll/main.tsx",
   note: "apps/shared-note/main.tsx",
-  topics: "../base/pattern-language/fidelity/topics/main.tsx",
+  topics: "../base/pattern-language/topics/main.tsx",
 };
 
 const emptyRoom = roomRows(false);

@@ -119,7 +119,7 @@ describe("check-row-patterns", () => {
         await Deno.copyFile(
           join(
             REPO_ROOT,
-            "base/pattern-language/fidelity/fabrichat/probes/flow.tsx",
+            "base/pattern-language/fabrichat/probes/flow.tsx",
           ),
           join(dir, "main.tsx"),
         );

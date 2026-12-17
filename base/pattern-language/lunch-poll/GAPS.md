@@ -48,14 +48,13 @@ through 49,999 and all vote counts through 200.
 ## Remaining gaps
 
 - **Dynamic CSS has a narrower vocabulary than static CSS.** The native
-  [style check](../../../../runtime/core/exec/src/cfc/sinks.rs) accepts
-  percentage widths but rejects a dynamic declaration containing `transition`,
-  `cursor` or the `border` shorthand. The bar puts the dynamic percentage on a
+  [style check](../../../runtime/core/exec/src/cfc/sinks.rs) accepts percentage
+  widths but rejects a dynamic declaration containing `transition`, `cursor` or
+  the `border` shorthand. The bar puts the dynamic percentage on a
   `display:contents` wrapper. Its flex item inherits that width and declares the
   transition in a static style. Chrome fires a real `transitionrun`.
 - **SVG attributes differ across layers.** Rust rejects `aria-hidden` on `svg`.
-  The
-  [browser geometry writer](../../../../runtime/row-client/src/render/svg.ts)
+  The [browser geometry writer](../../../runtime/row-client/src/render/svg.ts)
   rejects `role` and `style` on the SVG itself. The icon uses literal geometry
   and paint, with layout on its HTML wrapper.
 - **Identity and artwork depend on the host.** The
@@ -79,7 +78,7 @@ under `runtime/core/target`. Use a fresh output directory for each server run.
 The demo bootstrap provides the two profiles required for joining.
 
 ```sh
-P=base/pattern-language/fidelity/lunch-poll
+P=base/pattern-language/lunch-poll
 out=$(mktemp -d)
 deno check --frozen "$P"/*.ts*
 deno fmt --check "$P"
@@ -99,7 +98,7 @@ In a second terminal, use the printed loopback origin. An optional second
 argument names an existing directory for the two screenshots.
 
 ```sh
-deno run -A base/pattern-language/fidelity/lunch-poll/smoke.ts http://127.0.0.1:8090
+deno run -A base/pattern-language/lunch-poll/smoke.ts http://127.0.0.1:8090
 ```
 
 Stop the demo and remove the temporary output directory after the run.

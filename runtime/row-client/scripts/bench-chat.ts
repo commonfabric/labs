@@ -3,7 +3,7 @@
 import { join, resolve } from "@std/path";
 
 import { sha256 } from "@commonfabric/content-hash";
-import { rows } from "@commonfabric/pattern-language/fidelity/fabrichat";
+import { rows } from "@commonfabric/pattern-language/fabrichat";
 
 import { run } from "../integration/browser.ts";
 import { receive } from "../integration/directory.ts";

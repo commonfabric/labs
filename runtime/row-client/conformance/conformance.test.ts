@@ -10,7 +10,11 @@ import {
 } from "../../cf-harness/src/row-adapter/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
 import { didFromDigest, SigningKey } from "../src/identity/mod.ts";
-import { decodeClientMessage, decodeRows } from "../src/protocol/mod.ts";
+import {
+  decodeClientMessage,
+  decodeRows,
+  FrameReader,
+} from "../src/protocol/mod.ts";
 import {
   addArguments,
   check,
@@ -241,15 +245,14 @@ function commandLine(dir: string, key: string): Surface {
             expect((await replay.describe(instance)).planHash).toBe(
               description.planHash,
             );
-            const entry: unknown = JSON.parse(
-              await Deno.readTextFile(join(dir, "journal", id + ".json")),
+            const entry = new FrameReader(
+              await Deno.readFile(join(dir, "journal", id + ".entry")),
+              "payload",
             );
-            if (!isObjectNotArray(entry) || typeof entry.request !== "string") {
-              throw new Error("Missing journaled request");
-            }
-            const event = decodeClientMessage(
-              Uint8Array.fromHex(entry.request),
+            expect(entry.bytes(5)).toEqual(
+              new TextEncoder().encode("CFJR\x01"),
             );
+            const event = decodeClientMessage(entry.blob());
             if (event.kind !== "event") {
               throw new Error("Expected a verb event");
             }

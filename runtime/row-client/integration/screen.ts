@@ -37,7 +37,7 @@ export async function checkBundle(survey: "home" | "fabrichat") {
     const entry = new URL(
       survey === "home"
         ? "patterns/system/home/main.tsx"
-        : "base/pattern-language/fidelity/fabrichat/portable.tsx",
+        : "base/pattern-language/fabrichat/portable.tsx",
       root,
     );
     await build(fromFileUrl(entry), dir);
