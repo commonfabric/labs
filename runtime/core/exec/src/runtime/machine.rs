@@ -4,7 +4,7 @@ use crate::try_map;
 use std::{cell::RefCell, rc::Rc};
 
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
+use commonfabric_core_kernel::{IntegrityAtom, LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{
     Fuel,
     collections::{MAX_DEPTH, MAX_ELEMENTS, MAX_VALUE_BYTES},
@@ -257,6 +257,15 @@ impl InputFuel {
     }
 }
 
+/// The authorship that an unchanged event input brings to the field it is
+/// written to. Only that value claims it at commit.
+struct PassedOn {
+    row: super::RowKey,
+    field: FieldId,
+    value: Rc<Value>,
+    authors: Vec<IntegrityAtom>,
+}
+
 struct Machine<'p, 'e, 'k> {
     plan: &'p ExecutablePlan,
     environment: &'e Evaluator<'e>,
@@ -272,6 +281,7 @@ struct Machine<'p, 'e, 'k> {
     operands: Option<TimedLabel>,
     overlay: super::Overlay,
     represented_rows: super::RowTable<String>,
+    passed_on: Vec<PassedOn>,
     handler: Option<HandlerId>,
     handler_inputs: Option<Vec<TimedLabel>>,
     ingress: u64,
@@ -369,6 +379,7 @@ pub(crate) fn execute(
         handler,
         handler_inputs: None,
         represented_rows: Default::default(),
+        passed_on: Vec::new(),
         ingress,
         ordinals: PlanTable::new(),
         occurrence_ordinal: 0,

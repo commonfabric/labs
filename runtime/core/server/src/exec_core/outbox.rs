@@ -435,7 +435,7 @@ impl Invocation<'_> {
         )?;
         let bindings = Default::default();
         let authority = Default::default();
-        let evaluator = Evaluator::new(
+        let mut evaluator = Evaluator::new(
             verified,
             world,
             &session,
@@ -443,6 +443,9 @@ impl Invocation<'_> {
             &bindings,
             &authority,
         );
+        if matches!(self.input, Input::Client(_)) {
+            evaluator.origin = EventOrigin::Session;
+        }
         let handler = HandlerId(self.target.handler);
         let argument = match self.input {
             Input::Client(request) => {

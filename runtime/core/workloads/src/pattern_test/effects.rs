@@ -3,6 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{
     demand::Consumer,
+    eval::EventOrigin,
     outbox::{
         DerivedRequests, Failure, OutboxCheck, OutboxResponse, PayerConfig, SinkSpec,
         derived::{Binding, Demand, DerivedFailure, Site},
@@ -584,15 +585,18 @@ impl Runner<'_> {
                     integrity: None,
                 },
             );
-            let run = Evaluator::new(
+            let bindings = Default::default();
+            let authority = Default::default();
+            let mut evaluator = Evaluator::new(
                 &plan,
                 &snap.world,
                 &snap.session,
                 &snap.identity,
-                &Default::default(),
-                &Default::default(),
-            )
-            .invoke(
+                &bindings,
+                &authority,
+            );
+            evaluator.origin = EventOrigin::Session;
+            let run = evaluator.invoke(
                 handler,
                 vec![arg.clone()],
                 queued.ingress,

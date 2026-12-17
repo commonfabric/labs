@@ -101,10 +101,25 @@ pub type Audit<'a> = dyn Fn(&RowKey) -> Result<(), Refusal> + 'a;
 #[derive(Default)]
 pub struct EventAllocations(pub(crate) std::cell::Cell<(PlanTable<SiteId, u64>, u64)>);
 
+/// Whether a session sent the event a handler runs for. Only a session's
+/// own event states something new in its principal's name (LABEL-108).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EventOrigin {
+    /// No session sent it (LABEL-99). A rule's firing, a connector's response
+    /// and a model's tool call run as a principal who did not write their data.
+    #[default]
+    Engine,
+    /// An authenticated session sent it, or the host replays one it sent.
+    Session,
+}
+
 /// Snapshot inputs resolved by the authenticated execution host.
 pub struct Evaluator<'a> {
     /// A firing inherits the entire trigger even if the verb ignores its argument.
     pub trigger: Option<&'a TimedLabel>,
+    /// A host that runs a session's own event states so. The default attests
+    /// no authorship.
+    pub origin: EventOrigin,
     pub(crate) plan: &'a VerifiedPlan<'a>,
     pub world: &'a World,
     pub session: &'a Session,
@@ -168,6 +183,7 @@ impl<'a> Evaluator<'a> {
         Self {
             plan,
             trigger: None,
+            origin: EventOrigin::default(),
             world,
             session,
             identity,
