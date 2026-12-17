@@ -1,8 +1,3 @@
-/**
- * Tests for control-character substitution and grapheme-cluster boundaries in
- * `runtime/c./display.ts`.
- */
-
 import { assertEquals } from "@std/assert";
 import { characterAt, glyphFor } from "./display.ts";
 import { test } from "@commonfabric/test-support/test";

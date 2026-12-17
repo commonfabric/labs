@@ -27,10 +27,10 @@ const DIRECTING =
   /[\p{Zl}\p{Zp}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu;
 
 /**
- * `text` with a tab drawn as a space, and every other character a terminal
- * would act on rather than print, or that would turn the text around, drawn
- * as a glyph standing for it, so that what the board holds cannot drive the
- * terminal, and is measured as it is drawn.
+ * Replaces each tab with a space, each direction control or Unicode line or
+ * paragraph separator with ␦, and other controls with their {@link glyphFor}
+ * pictures. Each replacement preserves the original code point's position.
+ * Rendering this text keeps terminal controls in board content inert.
  */
 export function printable(text: string): string {
   let shown = "";
@@ -41,10 +41,11 @@ export function printable(text: string): string {
 }
 
 /**
- * Returns the indices in `chars`, the code points of some text, at which the
- * character that holds the one at `col` starts and ends, as a reader sees
- * characters once control characters are replaced by pictures, or the length
- * of `chars` for both when `col` is past its end.
+ * Returns the start and exclusive end of the grapheme containing code point
+ * `col` in `chars`. Measures the text after {@link printable} substitutes spaces
+ * for tabs and visible glyphs for controls and separators, so the cursor steps
+ * over the same clusters the field draws. Both indices equal `chars.length`
+ * when `col` is at or past the end.
  */
 export function characterAt(
   chars: readonly string[],
