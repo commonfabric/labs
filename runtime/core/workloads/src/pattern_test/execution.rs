@@ -1825,28 +1825,37 @@ fn direct_row_exports_require_the_viewers_resolved_fields() {
     use commonfabric_core_server::exec_core::composition::State;
 
     let plan = compile_scenario(
-        r#"import { Default, handler, pattern, PatternState, PerUser } from "@commonfabric/pattern-language";
-type State = { items: { title: string; note: PerUser<Default<string, "">> }[] };
+        r#"import { Default, handler, pattern, PatternState, PerSession, PerUser } from "@commonfabric/pattern-language";
+type Item = {
+  title: string;
+  note: PerUser<Default<string, "">>;
+  draft?: PerSession<string>;
+  tag?: PerUser<string>;
+};
+type State = { items: Item[] };
 const add = handler<{}, State>((_, s) => {
-  s.items.push({ title: "shared", note: "mine" });
+  s.items.push({ title: "shared", note: "mine", draft: "editing" });
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
         r#"import { test } from "@commonfabric/pattern-language/test";
 import List from "./main.tsx";
 export const notes = test("personal notes", t => {
   const ada = t.owner("Ada");
+  const second = ada.session("second");
   const ben = t.reader("Ben");
   const app = List({ items: [] });
   return [
     ada.sends(app.add, {}),
-    ada.sees(app.items, [{ title: "shared", note: "mine" }]),
+    ada.sees(app.items, [{ title: "shared", note: "mine", draft: "editing" }]),
+    second.sees(app.items, [{ title: "shared", note: "mine" }]),
     ben.sees(app.items, [{ title: "shared", note: "" }]),
   ];
 });"#,
     );
     let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
     let ada = runner.snapshot(0, 0).unwrap();
-    let ben = runner.snapshot(1, 0).unwrap();
+    let second = runner.snapshot(1, 0).unwrap();
+    let ben = runner.snapshot(2, 0).unwrap();
     let instance = &runner.instances[0];
     let decl = instance.declaration(0).unwrap();
     let labels = &mut runner.labels;
@@ -1871,8 +1880,17 @@ export const notes = test("personal notes", t => {
     let names = Map::from([
         ("title".into(), Shape::String),
         ("note".into(), Shape::String),
+        ("draft".into(), Shape::Optional(Box::new(Shape::String))),
+        ("tag".into(), Shape::Optional(Box::new(Shape::String))),
     ]);
-    for (mut snap, note) in [(ada, "mine"), (ben, "")] {
+    for (mut snap, expected) in [
+        (
+            ada,
+            json!([{ "title": "shared", "note": "mine", "draft": "editing" }]),
+        ),
+        (second, json!([{ "title": "shared", "note": "mine" }])),
+        (ben, json!([{ "title": "shared", "note": "" }])),
+    ] {
         let frame = state
             .snapshot_for(&decl, &snap.browser, &snap.policy, labels)
             .unwrap();
@@ -1891,13 +1909,21 @@ export const notes = test("personal notes", t => {
         assert_eq!(
             snap.project_references(&decl.plan, instance.source, &names, &items, labels)
                 .unwrap(),
-            json!([{ "title": "shared", "note": note }])
+            expected
         );
-        snap.world.scoped_fields.clear();
-        assert_eq!(
-            snap.project_references(&decl.plan, instance.source, &names, &items, labels)
-                .unwrap_err(),
-            "Refused"
-        );
+        for name in ["note", "draft", "tag"] {
+            let ids = &instance.source.names[&ScopeName::Field(relation.0)];
+            let address = FieldUse {
+                relation,
+                field: FieldId(ids[name]),
+            };
+            assert!(snap.world.scoped_fields.remove(&address));
+            assert_eq!(
+                snap.project_references(&decl.plan, instance.source, &names, &items, labels)
+                    .unwrap_err(),
+                "Refused"
+            );
+            snap.world.scoped_fields.insert(address);
+        }
     }
 }

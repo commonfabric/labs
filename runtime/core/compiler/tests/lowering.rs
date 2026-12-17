@@ -6091,3 +6091,42 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "active")
     }));
 }
+
+#[test]
+fn widening_an_optional_draft_enum_keeps_the_input_in_the_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title?: string }[] };
+const add = handler<{ mode: "open" | "closed" }, State>(({ mode }, s) => {
+  const draft: { mode?: "open" | "closed" } = { mode };
+  s.items.push({ title: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
+
+#[test]
+fn comparing_a_draft_enum_with_a_string_keeps_both_inputs_in_the_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { same: boolean }[] };
+const add = handler<{ mode: "open" | "closed"; text: string }, State>(({ mode, text }, s) => {
+  const draft: { mode: "open" | "closed" } = { mode };
+  s.items.push({ same: COMPARISON });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for comparison in [
+        "draft.mode === text",
+        "draft.mode !== text",
+        "text === draft.mode",
+        "text !== draft.mode",
+    ] {
+        let (compiled, _) = accepted(&request(&source.replace("COMPARISON", comparison)));
+        assert!(compiled.flows.iter().any(|flow| {
+            flow.sink == "write to items"
+                && flow.value.iter().any(|input| input.read == "mode")
+                && flow.value.iter().any(|input| input.read == "text")
+        }));
+    }
+}

@@ -289,10 +289,14 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Optional { value } => value,
             _ => ty,
         };
+        let source = match self.plan.types[v.ty.0 as usize] {
+            TypeDef::Optional { value } if payload != ty => value,
+            _ => v.ty,
+        };
         if self.plan.types[payload.0 as usize] == TypeDef::String
-            && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Enum { .. })
+            && matches!(self.plan.types[source.0 as usize], TypeDef::Enum { .. })
         {
-            let string = self.stringify(f, v)?;
+            let string = self.map_optional(f, v, Self::stringify)?;
             return self.convert_value(f, string, ty);
         }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
@@ -561,8 +565,20 @@ impl<'a> Lower<'a, '_> {
         m: &'a StaticMemberExpression<'a>,
     ) -> Result<Value> {
         let v = self.expr(f, &m.object)?;
+        self.map_optional(f, v, |lower, frame, row| {
+            lower.member(frame, row, m.property.name.as_str(), m.span)
+        })
+    }
+
+    /// Applies the projection only on the edge where the payload exists.
+    fn map_optional(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        project: impl FnOnce(&mut Self, &mut Frame, Value) -> Result<Value>,
+    ) -> Result<Value> {
         let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize] else {
-            return self.member(f, v, m.property.name.as_str(), m.span);
+            return project(self, f, v);
         };
         let condition = f.push(
             self.ty(TypeDef::Bool),
@@ -570,14 +586,14 @@ impl<'a> Lower<'a, '_> {
             v.trace.clone(),
         );
         let mut yes = self.branch_frame(f, 0)?;
-        let row = yes.push(
+        let inner = yes.push(
             value,
             Operation::OptionalGet { value: v.id },
             v.trace.clone(),
         );
-        let field = self.member(&mut yes, row, m.property.name.as_str(), m.span)?;
-        let ty = self.optional(field.ty);
-        let field = self.cast_value(&mut yes, field, ty, m.span)?;
+        let projected = project(self, &mut yes, inner)?;
+        let ty = self.optional(projected.ty);
+        let projected = self.convert_value(&mut yes, projected, ty)?;
         let mut no = self.branch_frame(f, 1)?;
         let none = no.push(ty, Operation::OptionalNone, Trace::new());
         if !f.pure {
@@ -588,9 +604,9 @@ impl<'a> Lower<'a, '_> {
             Operation::If {
                 condition: condition.id,
                 no: Box::new(no.arm(ty, Some(none.id))),
-                yes: Box::new(yes.arm(ty, Some(field.id))),
+                yes: Box::new(yes.arm(ty, Some(projected.id))),
             },
-            field.trace,
+            projected.trace,
         ))
     }
 

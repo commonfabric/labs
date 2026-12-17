@@ -1707,6 +1707,17 @@ impl<'a> Lower<'a, '_> {
         {
             return self.compare_optional(f, a, op, b);
         }
+        let (a, b) = match (
+            &self.plan.types[a.ty.0 as usize],
+            &self.plan.types[b.ty.0 as usize],
+        ) {
+            (TypeDef::Enum { .. }, TypeDef::String) | (TypeDef::String, TypeDef::Enum { .. })
+                if matches!(op, "===" | "!==") =>
+            {
+                (self.stringify(f, a)?, self.stringify(f, b)?)
+            }
+            _ => (a, b),
+        };
         let (left, right) = (a.id, b.id);
         if self.plan.types[a.ty.0 as usize] == TypeDef::String && a.ty == b.ty {
             let result = match op {
