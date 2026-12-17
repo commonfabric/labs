@@ -156,6 +156,7 @@ pub(super) async fn open_engine(url: String, signer: u8) -> (Socket, [u8; 32]) {
 
 pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Socket, [u8; 32]) {
     let mut request = url.into_client_request().unwrap();
+    let authority = request.uri().authority().unwrap().to_string();
     request
         .headers_mut()
         .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
@@ -168,7 +169,6 @@ pub(super) async fn open_kind(url: String, signer: u8, kind: ClientKind) -> (Soc
     else {
         panic!()
     };
-    let authority = socket.get_ref().get_ref().peer_addr().unwrap().to_string();
     let open = Control::Open(Open {
         kind,
         understands: vec!["base".into()],

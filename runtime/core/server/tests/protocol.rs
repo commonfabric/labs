@@ -441,3 +441,52 @@ fn t_conn_1_counts_the_entire_envelope_against_the_frame_limit() {
     bytes[6..10].copy_from_slice(&len.to_le_bytes());
     assert!(RowMessage::decode(&bytes).is_err());
 }
+
+#[test]
+fn delivery_matches_decoding_for_opened_receipts_and_predictions() {
+    let opened = Outcome::Opened(
+        Box::new(call::Outcome {
+            event: None,
+            request: Some(2),
+            generation: 7,
+            observation: None,
+            disposition: Disposition::Committed {
+                positions: Default::default(),
+                minted: vec![call::Minted {
+                    site: [3; 32],
+                    ordinal: 1,
+                    id: [4; 32],
+                }],
+                result: Shown::Value(call::Value::Ref([5; 32])),
+            },
+        }),
+        "cf://localhost/".into(),
+    );
+    let replies = [
+        opened,
+        Outcome::Committed {
+            allocations: vec![1, 2, 3],
+        },
+        Outcome::Refused {
+            reason: call::Reason::new(call::ReasonClass::Invalid),
+        },
+        Outcome::PlanChanged,
+        Outcome::Fault,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, kind)| EventOutcome {
+        client_event_id: vec![i as u8; 32],
+        kind,
+    })
+    .collect();
+    let mut frame = FrameMessage {
+        seq: 1,
+        replies,
+        ..Default::default()
+    };
+    let bytes = frame.clone().encode_batch(1, &[]).unwrap();
+    let (decoded, _) = FrameMessage::decode_batch(&bytes).unwrap();
+    frame.normalize_replies();
+    assert_eq!(frame, decoded);
+}

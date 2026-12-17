@@ -1722,14 +1722,16 @@ impl Live {
     ) -> HostResult<()> {
         // Keep the author's outcome atomic with its own deltas. A writer
         // without subscriptions can receive the receipt immediately.
-        if let Some((caller, _)) = &reply
+        let author_result = if let Some((caller, _)) = &reply
             && (!changed || !self.subscribers.contains_key(&caller.id))
         {
             let (caller, event) = reply.take().unwrap();
             let mut batch = frame();
-            batch.outcomes.push(event);
-            self.send_batch(caller, batch, &[])?;
-        }
+            batch.replies.push(event);
+            self.send_batch(caller, batch, &[])
+        } else {
+            Ok(())
+        };
         if changed {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
@@ -1827,8 +1829,8 @@ impl Live {
                         false
                     }
                 });
-                batch.outcomes.extend(outcome);
-                if batch.outcomes.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
+                batch.replies.extend(outcome);
+                if batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
                     return !subscriber.demands.is_empty();
                 }
                 // Queue the end before another space can reuse the same ID.
@@ -1849,13 +1851,13 @@ impl Live {
             subscribers.extend(author);
             self.subscribers = subscribers;
         }
-        Ok(())
+        author_result
     }
 
     /// Registers exactly the frame being queued. Only a subscription end
     /// needs the consuming batch encoder for its additional extension.
     fn send_batch(&self, peer: &Peer, batch: FrameMessage, ended: &[(u32, u32)]) -> HostResult<()> {
-        let message = ServerMessage::Frame(batch);
+        let mut message = ServerMessage::Frame(batch);
         let bytes = if ended.is_empty() {
             with_generation(message.encode()?, self.generation)?
         } else {
@@ -1864,6 +1866,9 @@ impl Live {
             };
             batch.clone().encode_batch(self.generation, ended)?
         };
+        if let ServerMessage::Frame(frame) = &mut message {
+            frame.normalize_replies();
+        }
         peer.ids
             .lock()
             .unwrap()
@@ -2061,5 +2066,148 @@ impl Peer {
                 delegate: PrincipalId(self.verified.principal().digest()),
                 delegation_ids: p.delegations,
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        lifecycle::{Deployment, chain::verify_open, open_bytes},
+        protocol::{Outcome, SubscribeMessage, ViewWindow},
+    };
+    use commonfabric_core_abi::session::{ClientKind, Open};
+    use commonfabric_core_exec::space_instance::{Genesis, SpaceInstance};
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_store::binding::Store;
+
+    #[test]
+    fn a_failed_author_frame_still_publishes_the_committed_instance() {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default()).unwrap();
+        let signer = SigningKey::from_seed(&[2; 32]);
+        let principal = PrincipalId(signer.did().digest());
+        let session = Session {
+            principal,
+            session_signing_key: principal.0,
+            acts_for: false,
+        };
+        let connect = || {
+            let nonce = [3; 16];
+            let challenge = open_bytes(&nonce, host.key.did().as_str(), "localhost");
+            let open = Open {
+                kind: ClientKind::Row,
+                understands: vec!["base".into()],
+                requires: vec![],
+                client_nonce: [4; 16],
+                signing_key: signer.did().to_string(),
+                signature: signer.try_sign(&challenge).unwrap().to_vec(),
+                chain: vec![],
+                scope: None,
+                client: None,
+            };
+            let verified =
+                verify_open(&host.key, &open, &challenge, None, crate::lifecycle::now()).unwrap();
+            let (lease, _) = host.open(&nonce, "localhost", open, None).unwrap();
+            let (peer, rx) = Peer::channel(
+                (
+                    lease.public_id,
+                    commonfabric_core_address::Authority::new("localhost", None).unwrap(),
+                ),
+                false,
+                Limits::default(),
+                session,
+                verified,
+                host.sessions.clone(),
+                lease.token,
+            );
+            (lease, peer, rx)
+        };
+        let (_writer, author, _output) = connect();
+        let (_reader, subscriber, mut updates) = connect();
+        let mut store = Store::open_in_memory().unwrap();
+        let plan = crate::exec_core::fixture::fixture();
+        store.install_plan(&plan).unwrap();
+        let reader = store.reader().unwrap();
+        let application =
+            super::super::application::Worker::new(&mut store, &Default::default()).unwrap();
+        let space_id = [5; 32];
+        let core = SpaceInstance::create(
+            store,
+            Genesis {
+                space_id,
+                first_owner: principal,
+                root_lineage: None,
+                created_at_ms: 1,
+            },
+            false,
+        )
+        .unwrap();
+        let mut live = Live {
+            core,
+            application,
+            reader: reader.into(),
+            instance: [6; 32],
+            generation: 1,
+            position: 1,
+            stages: Default::default(),
+            consumers: vec![],
+            engine: None,
+            subscribers: Default::default(),
+        };
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: space_id.to_vec(),
+            instance: live.instance.to_vec(),
+            view: 9,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let mut demand = Demand::new(
+            &live,
+            &subscriber,
+            &request,
+            &Default::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        demand
+            .release(&live, &subscriber, 1, &mut frame().dictionaries, false)
+            .unwrap();
+        live.subscribers.insert(
+            subscriber.id,
+            Subscriber {
+                peer: Arc::downgrade(&subscriber),
+                demands: [(1, demand)].into(),
+            },
+        );
+        let created = live
+            .core
+            .instantiate(session, plan.header.lineage, &Default::default(), false, 2)
+            .unwrap();
+        let invalid = EventOutcome {
+            client_event_id: vec![],
+            kind: Outcome::Fault,
+        };
+        assert!(
+            live.publish(&author, Some(invalid), true, None, Publication::Space)
+                .is_err()
+        );
+        let (bytes, _) = updates.try_recv().expect("subscription update");
+        let (frame, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert_eq!(frame.deltas.len(), 1);
+        assert!(
+            frame.deltas[0]
+                .delta
+                .windows(32)
+                .any(|id| id == created.instance_id.as_bytes())
+        );
     }
 }

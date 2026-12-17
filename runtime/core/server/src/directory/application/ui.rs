@@ -988,6 +988,229 @@ mod tests {
         )
     }
 
+    #[test]
+    fn an_empty_configured_page_observes_the_confidential_filter() {
+        check_page(Page::Empty);
+    }
+
+    #[test]
+    fn a_self_listing_view_has_an_independent_twenty_row_window() {
+        check_page(Page::Nested);
+    }
+
+    #[test]
+    fn an_unwindowed_scan_still_reaches_the_intermediate_storage_limit() {
+        check_page(Page::Scan);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Page {
+        Empty,
+        Nested,
+        Scan,
+    }
+
+    fn check_page(case: Page) {
+        use commonfabric_core_store::schema::RelationKey;
+        let (mut plan, lock) = compile_links(
+            r#"
+import {pattern,type PatternState,type Default} from "@commonfabric/pattern-language";
+type Item = {rank:number,key:number};
+export const Feed=pattern((s:PatternState<{items:Default<Item[],[]>,selected:Default<number,1>}>)=>({
+    thread:s.items.filter(r=>r.key===s.selected).toSorted((a,b)=>b.rank-a.rank),
+    page:s.items.filter(r=>r.key===s.selected).toSorted((a,b)=>b.rank-a.rank).slice(0,20)
+}));
+"#,
+        );
+        let page = ViewId(lock.views.active["entry#Feed.page"]);
+        let thread = ViewId(lock.views.active["entry#Feed.thread"]);
+        let root = if matches!(case, Page::Empty) {
+            page
+        } else {
+            thread
+        };
+        let query = plan.views[&root].query;
+        let relation = plan.interface.index_reads[&query].relation;
+        let count = if matches!(case, Page::Nested) { 1 } else { 20 };
+        match case {
+            Page::Empty => {}
+            Page::Scan => {
+                // The other query still owns the same physical index.
+                plan.interface.index_reads.remove(&query);
+            }
+            Page::Nested => {
+                let mut window = plan.queries[&plan.views[&page].query]
+                    .nodes
+                    .iter()
+                    .find_map(|n| match &n.operator {
+                        Operator::Window { spec, .. } => Some(spec.clone()),
+                        _ => None,
+                    })
+                    .unwrap();
+                window.anchor = WindowAnchor::Start;
+                let item = TemplateId(1);
+                plan.views.get_mut(&root).unwrap().template = Some(TemplateId(0));
+                for (id, node) in [
+                    (
+                        TemplateId(0),
+                        TemplateNode::List {
+                            view: root,
+                            item,
+                            window,
+                            key: plan.queries[&query].identity.clone(),
+                        },
+                    ),
+                    (item, TemplateNode::Fragment { children: vec![] }),
+                ] {
+                    plan.templates.insert(
+                        id,
+                        TemplateDef {
+                            view: root,
+                            root: node,
+                            holes: Default::default(),
+                        },
+                    );
+                }
+            }
+        }
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let request = BrowserSubscription {
+            id: 1,
+            space: vec![1; 32],
+            instance: vec![2; 32],
+            plan: verified.hash(),
+            view: root,
+            params: vec![],
+            window: commonfabric_core_exec::subs::ViewWindow {
+                after: None,
+                count: Some(count),
+            },
+        };
+        let mut store = Store::open_in_memory().unwrap();
+        store.install_plan(&plan).unwrap();
+        let key = RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        };
+        let indexes = store.indexes(key).unwrap();
+        let fields = &lock.fields[&relation.0].active;
+        let value = Value::number(if matches!(case, Page::Empty) { 2. } else { 1. });
+        let row = |n: u64| {
+            let mut id = [0; 32];
+            id[..8].copy_from_slice(&n.to_be_bytes());
+            let mut row = crate::exec_core::empty(id, [2; 32], 0, &indexes);
+            row.occurrence = Some(n.to_be_bytes().to_vec());
+            row.fields.insert(fields["rank"], Value::number(n as f64));
+            row.fields.insert(fields["key"], value.clone());
+            row
+        };
+        // Exceed the 32 MiB budget even at the minimum 256 bytes per scan row.
+        let size = if matches!(case, Page::Scan) {
+            131_073
+        } else {
+            20
+        };
+        for start in (1..=size).step_by(512) {
+            store
+                .write(|w| {
+                    for n in start..=size.min(start + 511) {
+                        w.upsert(key, &row(n))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let member = link_member(1);
+        let secret = Label {
+            confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(
+                member.principal.clone(),
+            )]],
+            ..Default::default()
+        };
+        let mut labels = LabelDictionary::new();
+        let classes = [(1, labels.intern(secret.clone()).unwrap())].into();
+        let mut policy = BrowserPolicy::default();
+        let mut inputs = vec![];
+        bind_locked_inputs(
+            &plan,
+            &lock,
+            &mut policy,
+            &Default::default(),
+            &mut inputs,
+            &labels.public(),
+        )
+        .unwrap();
+        let selected =
+            policy.inputs[&InputId(lock.exports.active["input:entry#Feed.selected"])].clone();
+        inputs
+            .iter_mut()
+            .find(|r| r.relation == selected.relation)
+            .unwrap()
+            .row
+            .field_labels
+            .insert(selected.field.0, 1);
+        let named = reads::view(&plan, root, &[], Some(count), &Default::default()).unwrap();
+        let load = reads::loaded(&plan, None, named, Some(&[])).unwrap();
+        let mut evaluate = |narrow: bool| {
+            let page = load
+                .windows
+                .get(&relation)
+                .filter(|_| narrow)
+                .and_then(|window| {
+                    store
+                        .read(|s| {
+                            reads::configured_window(s, key, window, 0, &[Some(Value::number(1.))])
+                        })
+                        .unwrap()
+                });
+            let rows = page.unwrap_or_else(|| store.read(|s| s.scan_relation(key)).unwrap());
+            let world = client::materialize(
+                &policy,
+                &plan,
+                inputs
+                    .clone()
+                    .into_iter()
+                    .chain(rows.into_iter().map(|row| ConfirmedRow {
+                        relation,
+                        row: row.into(),
+                    })),
+                &mut labels,
+                &classes,
+            )
+            .unwrap();
+            let (viewer, display) = policy.session(&member, 0, &labels).unwrap();
+            let identity = SpaceIdentity::new(&[7; 32]);
+            let bindings = Default::default();
+            let authority = Default::default();
+            let eval = Evaluator::new(&verified, &world, &viewer, &identity, &bindings, &authority);
+            view_image(&plan, &request, &eval, &display, &mut labels, true)
+        };
+        let full = evaluate(false);
+        let narrowed = evaluate(true);
+        match case {
+            Page::Scan => {
+                let expected = ReadFailure {
+                    cause: commonfabric_core_exec::Refusal::Limit,
+                    bound: Some((crate::protocol::call::Limit::ValueBytes, 32 * 1024 * 1024)),
+                };
+                assert_eq!(full.err(), Some(expected));
+                assert_eq!(narrowed.err(), Some(expected));
+            }
+            Page::Empty => {
+                for image in [full.unwrap(), narrowed.unwrap()] {
+                    assert!(image[&(root, 0)].rows.is_empty());
+                    assert_eq!(image[&(root, 0)].existence, secret);
+                }
+            }
+            Page::Nested => {
+                for image in [full.unwrap(), narrowed.unwrap()] {
+                    assert_eq!(image[&(root, 0)].rows.len(), 1);
+                    assert_eq!(image[&(root, 1)].rows.len(), 20);
+                }
+            }
+        }
+    }
+
     fn link_member(n: u8) -> BrowserSession {
         BrowserSession {
             id: vec![n],

@@ -52,6 +52,18 @@ impl Named {
         }
     }
 
+    /// The reference load for a scan that exhausts the evaluator budget.
+    /// Keep only the verified index operations and include every relation.
+    pub(super) fn window_reference(&self, plan: &ExecutablePlan) -> Option<Self> {
+        (!self.windows.is_empty()).then(|| Self {
+            relations: plan.relations.keys().copied().collect(),
+            windows: self.windows.clone(),
+            seeks: Default::default(),
+            search: None,
+            appends: Default::default(),
+        })
+    }
+
     pub(super) fn searching(&self) -> bool {
         self.search.is_some()
     }
@@ -147,7 +159,7 @@ fn mounted(
     plan: &ExecutablePlan,
     root: ViewId,
 ) -> Option<(BTreeSet<ViewId>, BTreeSet<RelationId>)> {
-    let mut views = BTreeSet::from([root]);
+    let mut views = BTreeSet::new();
     let mut relations = BTreeSet::new();
     let mut pending = plan
         .views
@@ -161,7 +173,11 @@ fn mounted(
             continue;
         }
         let template = plan.templates.get(&id)?;
-        views.insert(template.view);
+        // The root template itself uses the subscription window. Only an
+        // independent list or capture can require another read of that view.
+        if template.view != root {
+            views.insert(template.view);
+        }
         let mut nodes = vec![&template.root];
         while let Some(node) = nodes.pop() {
             match node {
@@ -294,7 +310,9 @@ pub(super) fn view(
     let mut shared = BTreeSet::new();
     let mut windows = BTreeMap::new();
     let mut search = None;
-    for id in views {
+    // Visit the subscription separately. If a list mounts the same view,
+    // the shared relation must cover both windows.
+    for id in std::iter::once(root).chain(views) {
         let view = plan.views.get(&id)?;
         let query = plan.queries.get(&view.query)?;
         let inputs = view.inputs.iter().chain(&query.inputs);
@@ -306,6 +324,11 @@ pub(super) fn view(
         let arguments = if id == root { caller } else { &[] };
         if let Some(mut window) = sorted_window_for(plan, view.query, arguments)
             .or_else(|| projected.get(&view.query).cloned())
+            // A matching index owned by another query does not turn a scan
+            // into a paged read. Keep its full evaluator work and limits.
+            && (window.rows.is_some()
+                || window.first.is_some()
+                || plan.interface.index_reads.contains_key(&view.query))
             && local_fields(plan, window.relation)
             && !plan.relations[&window.relation].allow_skip
         {
@@ -594,7 +617,12 @@ pub(super) fn configured_window(
     if !page(&unordered, 1)?.is_empty() {
         return Ok(None);
     }
-    let rows = page(prefix, limit.max(2))?;
+    let mut rows = page(prefix, limit.max(2))?;
+    if rows.is_empty() && !prefix.is_empty() {
+        // A nonmatching row makes the evaluator observe the predicate's
+        // input label even when the result has no members.
+        rows = page(&[], 1)?;
+    }
     Ok(rows
         .iter()
         .all(|row| row.partition == 0 && row.visibility.get(&window.index) == Some(&0))

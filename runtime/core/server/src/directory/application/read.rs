@@ -434,6 +434,10 @@ impl Read {
             let compare = || {
                 let narrowed = names.is_some();
                 let search = names.as_ref().is_some_and(|n| n.searching());
+                let reference = names
+                    .as_ref()
+                    .filter(|_| check_loads())
+                    .and_then(|n| n.window_reference(plan));
                 let result = compute(names);
                 // A search in a conditional arm might never run. If eager
                 // preparation fails, let the selected template decide.
@@ -447,8 +451,27 @@ impl Read {
                         .1
                         .is_some_and(|(error, visible)| visible && error.bound.is_some());
                 if narrowed && (check_loads() || disclose) {
-                    let full = compute(None);
+                    let mut full = compute(None);
                     if check_loads() {
+                        // A full scan can exhaust the evaluator budget even
+                        // when the declared page fits (VIEW-14). Keep those
+                        // index operations and scan every other relation.
+                        if result.0.is_some()
+                            && full.1.is_some_and(|(error, _)| {
+                                matches!(
+                                    error.bound,
+                                    Some((
+                                        call::Limit::ValueBytes
+                                            | call::Limit::Fuel
+                                            | call::Limit::Elements,
+                                        _
+                                    ))
+                                )
+                            })
+                            && let Some(reference) = reference
+                        {
+                            full = compute(Some(reference));
+                        }
                         assert_eq!(
                             result.1.map(|f| f.0),
                             full.1.map(|f| f.0),
@@ -493,6 +516,7 @@ impl Read {
             }
         };
         let (rendered, failure, dependencies) = if let Some(cache) = fanout
+            && !check_loads()
             && self.session_independent
             && let Some(key) =
                 Group::new(peer, demand, &installed, &request, self.browser.is_some())
@@ -948,6 +972,7 @@ impl Default for Fanout {
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct Group {
+    authority: String,
     principal: [u8; 32],
     redaction: [u8; 32],
     instance: [u8; 32],
@@ -985,6 +1010,7 @@ impl Group {
             return None;
         };
         Some(Self {
+            authority: peer.authority.to_string(),
             principal: peer.session.principal.0,
             redaction: digest,
             instance: request.instance.as_slice().try_into().ok()?,
