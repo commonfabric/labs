@@ -234,6 +234,8 @@ export interface RendererOptions {
     node: number;
     owningRow?: string;
     disclosed: Record<string, string>;
+    view: number;
+    columns: ReadonlyMap<string, number>;
   }) => ((event: RenderEvent) => void) | undefined;
   readonly guests?: GuestSession;
   readonly onGuest?: SubmitGuest;
@@ -700,7 +702,9 @@ export class Renderer {
         let owner: Mounted | undefined = mounted;
         while (owner && !owner.item) owner = owner.owner;
         const disclosed: Record<string, string> = {};
+        const columns = new Map<string, number>();
         for (const id of review.discloses) {
+          columns.set(String(id), definition.holes.get(id)!.field);
           const value = mounted.shown.get(id);
           if (value === undefined) return;
           disclosed[id] = value;
@@ -710,6 +714,8 @@ export class Renderer {
           planHash: templateKey.planHash,
           owningRow: owner?.item?.key.toString(),
           disclosed,
+          view,
+          columns,
         });
       };
       if (review) {

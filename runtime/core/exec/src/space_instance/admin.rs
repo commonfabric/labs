@@ -744,6 +744,21 @@ impl SpaceInstance {
             .map_err(AdminError::Save)
     }
 
+    /// Restores the exact lock and linked hashes from a private installation.
+    pub fn branch_installation(
+        &self,
+        actor: PrincipalId,
+        id: u64,
+        key: &[u8],
+    ) -> Result<Option<Installation>> {
+        self.owner(actor)?;
+        let branch = self.open_branch(actor, id)?;
+        let Some((index, event)) = branch_save(&branch, actor, key) else {
+            return Ok(None);
+        };
+        Ok(Some(rehearsal_details(event, index)?.0))
+    }
+
     /// The compile hook runs once for a fresh request. A check never opens
     /// the sequencer, whose writer epoch would itself be a durable change.
     pub fn save<'a>(
@@ -788,15 +803,8 @@ impl SpaceInstance {
             .transpose()?;
         if !request.check {
             if let Some(branch) = &branch {
-                for (i, e) in branch.events().iter().enumerate() {
-                    if e.target == REHEARSAL
-                        && e.principal == actor.0
-                        && e.arguments
-                            .get(3)
-                            .is_some_and(|arg| arg.value == request.client_event_id)
-                    {
-                        return Ok(SaveResult::Saved(rehearsal(e, i)?.0));
-                    }
+                if let Some((index, event)) = branch_save(branch, actor, request.client_event_id) {
+                    return Ok(SaveResult::Saved(rehearsal(event, index)?.0));
                 }
             } else if let Some(saved) = self.saved_receipt(actor, request.client_event_id)? {
                 return Ok(SaveResult::Saved(saved));
@@ -1039,10 +1047,14 @@ impl SpaceInstance {
             .collect();
             let mut event = admission.queue(plan_hash.0, args, None, request.now_ms, [0; 32]);
             event.target = REHEARSAL.to_vec();
+            let mut receipt = revision.to_le_bytes().to_vec();
+            for import in imports {
+                receipt.extend(executable_hash(import.plan).map_err(Error::from)?.0);
+            }
             branch.record(
                 &mut self.store,
                 event,
-                EventOverlay::new(EventOutcome::Accepted(revision.to_le_bytes().to_vec())),
+                EventOverlay::new(EventOutcome::Accepted(receipt)),
             )?;
             return Ok(SaveResult::Rehearsed(saved, changes));
         }
@@ -1067,7 +1079,34 @@ impl SpaceInstance {
     }
 }
 
+/// Immutable metadata of an accepted installation.
+pub struct Installation {
+    pub saved: Saved,
+    pub lock: Vec<u8>,
+    pub imports: Vec<Hash>,
+}
+
+fn branch_save<'a>(
+    branch: &'a Branch,
+    actor: PrincipalId,
+    key: &[u8],
+) -> Option<(usize, &'a BranchEvent)> {
+    branch.events().iter().enumerate().find(|(_, e)| {
+        e.target == REHEARSAL
+            && e.principal == actor.0
+            && e.arguments.get(3).is_some_and(|arg| arg.value == key)
+    })
+}
+
 pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {
+    let (installation, plan) = rehearsal_details(event, index)?;
+    Ok((installation.saved, plan))
+}
+
+fn rehearsal_details(
+    event: &BranchEvent,
+    index: usize,
+) -> binding::Result<(Installation, ExecutablePlan)> {
     let [plan, bundle, _, _] = event.arguments.as_slice() else {
         return Err(INVALID);
     };
@@ -1076,14 +1115,26 @@ pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, E
     };
     let plan = decode_executable(&plan.value)?;
     let bundle = SourceBundle::decode(&bundle.value)?;
+    let (revision, imports) = bytes.split_first_chunk::<8>().ok_or(INVALID)?;
+    let (imports, rest) = imports.as_chunks::<32>();
+    if !rest.is_empty() {
+        return Err(INVALID);
+    }
     let saved = Saved {
         lineage: plan.header.lineage,
         plan_hash: PlanHash(event.plan_hash),
-        revision: u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| INVALID)?),
+        revision: u64::from_le_bytes(*revision),
         bundle_id: Some(bundle.hash()?.0),
         position: index as u64 + 1,
     };
-    Ok((saved, plan))
+    Ok((
+        Installation {
+            saved,
+            lock: bundle.lock.ok_or(INVALID)?,
+            imports: imports.to_vec(),
+        },
+        plan,
+    ))
 }
 
 /// The directory binds singleton state to the instance's own column. A

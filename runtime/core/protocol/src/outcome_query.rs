@@ -40,6 +40,22 @@ fn request(bytes: &[u8]) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+/// The full installation receipt includes the lock at the committed revision.
+/// Keep its lookup distinct from the plan-only save receipt.
+pub fn installation_target(branch: Option<u64>) -> [u8; 32] {
+    let mut target = *b"cf-install-receipt-v2\0\0\0\0\0\0\0\0\0\0\0";
+    if let Some(id) = branch {
+        target[23] = 1;
+        target[24..].copy_from_slice(&id.to_le_bytes());
+    }
+    target
+}
+
+pub fn installation_branch(target: [u8; 32]) -> Option<Option<u64>> {
+    let branch = (target[23] == 1).then(|| u64::from_le_bytes(*target.last_chunk().unwrap()));
+    (target == installation_target(branch)).then_some(branch)
+}
+
 impl OutcomeQuery {
     pub fn encode(&self) -> Option<Vec<u8>> {
         if self.request_id == 0 {

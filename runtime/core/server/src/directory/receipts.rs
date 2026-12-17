@@ -13,16 +13,60 @@ use crate::{
 use commonfabric_core_abi::space::{decode_evidence, read_arguments, space_verb};
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::space_instance::{
-    AdminError, Call, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId,
+    AdminError, Call, Installation, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId,
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
 use commonfabric_core_store::{events::EventTarget, log::EventOutcome, schema::Value};
 
 impl super::Directory {
+    pub(crate) async fn branch_recorded(
+        &self,
+        peer: &Peer,
+        branch: u64,
+        event: &EventMessage,
+    ) -> HostResult<bool> {
+        let space = event.space.as_slice().try_into()?;
+        if !peer.verified.covers(&space) {
+            return Ok(false);
+        }
+        let mut turn = self.shared.turn(space).await;
+        turn.slot.wake(&self.shared, space)?;
+        let Some(live) = turn
+            .slot
+            .live
+            .as_ref()
+            .filter(|l| l.private_branch(peer, branch).is_some())
+        else {
+            return Ok(false);
+        };
+        let actor = peer.session.principal;
+        let target = EventTarget {
+            instance: event.instance.as_slice().try_into()?,
+            handler: event.handler,
+            owning_row: event
+                .owning_row
+                .as_deref()
+                .map(TryInto::try_into)
+                .transpose()?,
+        };
+        if target == live.target(SpaceVerbId::Remove as u32) {
+            return Ok(live
+                .branch_receipt(actor, branch, event)
+                .map_err(|_| "Branch lookup failed")?
+                .is_some());
+        }
+        Ok(live
+            .core
+            .branch_receipt(actor, branch, target, &event.client_event_id)
+            .map_err(|_| "Branch lookup failed")?
+            .is_some())
+    }
+
     /// A duplicate install has no sequence cost, even after the window moves.
     pub(crate) async fn save_recorded(
         &self,
         peer: &Peer,
+        branch: Option<u64>,
         space: [u8; 32],
         event: &[u8],
     ) -> HostResult<bool> {
@@ -34,6 +78,11 @@ impl super::Directory {
         }
         let mut turn = self.shared.turn(space).await;
         turn.slot.wake(&self.shared, space)?;
+        if let Some(id) = branch
+            && let Some(live) = turn.slot.live.as_ref()
+        {
+            return Ok(live.branch_install(peer, id, event)?.is_some());
+        }
         Ok(turn.slot.live.as_ref().is_some_and(|live| {
             matches!(
                 live.core.saved_receipt(peer.session.principal, event),
@@ -89,23 +138,69 @@ impl Live {
     }
 
     pub(super) fn lookup(&mut self, key: Retry, peer: &Peer) -> HostResult<SettledState> {
-        if key.target == content_hash(b"cf-save-v2\0")
+        let install = commonfabric_core_protocol::outcome_query::installation_branch(key.target);
+        if (install.is_some() || key.target == content_hash(b"cf-save-v2\0"))
             && !peer.verified.bounded()
             && peer.verified.permits(super::views::LINEAGE.0, "save")
         {
-            let disposition = match self.core.saved_receipt(peer.session.principal, &key.event) {
-                Ok(Some(saved)) => Some(call::Disposition::Committed {
-                    positions: call::Positions {
-                        space: saved.position,
-                        user: None,
-                    },
-                    result: call::Shown::Value(call::Value::Bytes(saved.plan_hash.0.to_vec())),
-                    minted: vec![],
-                }),
+            let actor = peer.session.principal;
+            let receipt = if let Some(Some(id)) = install {
+                if self.private_branch(peer, id).is_none() {
+                    return Ok(SettledState::Found(call::Outcome {
+                        observation: None,
+                        event: Some(key.event.to_vec()),
+                        request: None,
+                        generation: self.generation,
+                        disposition: call::Disposition::Undisclosed,
+                    }));
+                }
+                self.core.branch_installation(actor, id, &key.event)
+            } else {
+                self.core
+                    .saved_receipt(actor, &key.event)
+                    .and_then(|receipt| {
+                        receipt
+                            .map(|saved| {
+                                let (lock, imports) = if install.is_some() {
+                                    self.core.save_files(actor, saved)?
+                                } else {
+                                    Default::default()
+                                };
+                                Ok(Installation {
+                                    saved,
+                                    lock,
+                                    imports,
+                                })
+                            })
+                            .transpose()
+                    })
+            };
+            let disposition = match receipt {
+                Ok(Some(Installation {
+                    saved,
+                    lock,
+                    imports,
+                })) => {
+                    let bytes = if install.is_some() {
+                        self.installation_reply(key.event, saved, lock, imports)?
+                    } else {
+                        saved.plan_hash.0.to_vec()
+                    };
+                    Some(call::Disposition::Committed {
+                        positions: call::Positions {
+                            space: saved.position,
+                            user: None,
+                        },
+                        result: call::Shown::Value(call::Value::Bytes(bytes)),
+                        minted: vec![],
+                    })
+                }
                 Err(AdminError::Save(reason)) => Some(call::Disposition::Refused {
                     reason: call::Reason::new(reason.class()),
                 }),
-                _ => None,
+                Ok(None) => None,
+                Err(AdminError::Refused(_)) => Some(call::Disposition::Undisclosed),
+                Err(_) => return Err("Cannot read installation receipt".into()),
             };
             if let Some(disposition) = disposition {
                 let mut receipt = call::Outcome {

@@ -308,7 +308,7 @@ impl Client {
             instance: instance.to_vec(),
             handler: verb.id() as u32,
             client_event_id: id.to_vec(),
-            plan: Some(self.describe_labeled(address).await?.plan_hash.0),
+            plan: Some(self.signing_coordinates(address).await?),
             created_at_ms: now() as f64,
             arguments,
             evidence: None,

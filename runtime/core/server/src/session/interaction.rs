@@ -290,8 +290,6 @@ pub(crate) struct Renders {
 pub(crate) struct Render {
     pub positions: Positions,
     pub at: u64,
-    pub labels: [u8; 32],
-    pub projection: [u8; 32],
 }
 
 impl Renders {
@@ -325,32 +323,24 @@ impl Renders {
         {
             self.history.pop_first();
         }
-        let mut add = |sub, positions, labels: &[u8], projection: &[u8]| {
+        let mut add = |sub, positions| {
             if !self.subscriptions.contains_key(&sub) {
                 return;
             }
             if self.history.len() >= 65536 {
                 self.history.pop_first();
             }
-            self.history.insert(
-                (seq, sub),
-                Render {
-                    positions,
-                    at,
-                    labels: sha256(labels),
-                    projection: sha256(projection),
-                },
-            );
+            self.history.insert((seq, sub), Render { positions, at });
         };
         if bytes[5] == 4
             && let Ok(ServerMessage::First(m)) = ServerMessage::decode(bytes)
         {
-            add(m.sub_id, m.positions, &m.dictionaries.labels, &m.rows);
+            add(m.sub_id, m.positions);
         } else if bytes[5] == 5
             && let Ok((frame, _)) = FrameMessage::decode_batch(bytes)
         {
             for d in frame.deltas {
-                add(d.sub_id, d.positions, &frame.dictionaries.labels, &d.delta);
+                add(d.sub_id, d.positions);
             }
         }
     }

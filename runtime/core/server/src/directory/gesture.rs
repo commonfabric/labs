@@ -284,31 +284,36 @@ fn confirmation(
     if let Some(user) = render.positions.user {
         positions.insert("user".into(), user);
     }
-    // The mounted action exposes displayed strings. Bind them to the exact
-    // confirmed projection and its label dictionary. Without historical
-    // per-hole labels, require a fresh view on any intervening position change.
-    if !current.disclosed.is_empty() && current.positions != render.positions {
-        return None;
-    }
     let plan = message.plan?;
-    macro_rules! bindings {
-        ($values:expr) => {
-            $values
-                .iter()
-                .map(|(name, value)| Binding {
-                    name: name.as_bytes(),
-                    value: value.as_bytes(),
-                    label: &render.labels,
-                    provenance: &render.projection,
-                    threshold: &plan,
-                })
-                .collect::<Vec<_>>()
-        };
-    }
-    let disclosed = bindings!(current.disclosed);
+    let disclosed = current
+        .disclosed
+        .iter()
+        .map(|(name, value)| {
+            let (label, provenance) = current.bindings.get(name)?;
+            Some(Binding {
+                name: name.as_bytes(),
+                value: value.as_bytes(),
+                label,
+                provenance,
+                // The executable fixes the integrity policy for this template hole.
+                threshold: &plan,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let inputs = evidence
+        .user_inputs
+        .iter()
+        .map(|(name, value)| Binding {
+            name: name.as_bytes(),
+            value: value.as_bytes(),
+            label: &[],
+            provenance: &[],
+            threshold: &[],
+        })
+        .collect::<Vec<_>>();
     if snapshot_digest(&disclosed, sha256)? != review.snapshot_digest
         || discloses_digest(&disclosed, sha256)? != review.discloses_digest
-        || discloses_digest(&bindings!(evidence.user_inputs), sha256)? != review.inputs_digest
+        || discloses_digest(&inputs, sha256)? != review.inputs_digest
     {
         return None;
     }
@@ -700,10 +705,18 @@ impl SpaceProof<'_> {
 }
 
 impl super::Directory {
+    pub(crate) fn invite_target(&self, peer: &Peer, id: [u8; 32], instance: [u8; 32]) -> bool {
+        peer.direct() && self.reserved_target(id, instance, self.reserved_plan())
+    }
+
     // SPACE-25 signs the verb and space. The omitted plan and instance must
     // be the reserved pair before routing can select an application writer.
+    pub(crate) fn reserved_plan(&self) -> [u8; 32] {
+        super::views::plan().0
+    }
+
     pub(crate) fn reserved_target(&self, id: [u8; 32], instance: [u8; 32], plan: [u8; 32]) -> bool {
-        plan == super::views::plan().0
+        plan == self.reserved_plan()
             && matches!(super::create::read_registration(&self.shared.root,id),
             Ok(super::create::Registration::Active{instance:registered,..}) if registered==instance)
     }

@@ -23,6 +23,7 @@ pub(super) struct Restore {
     pub authority: Vec<AuthorityRecord>,
     pub revocations: Vec<Vec<u8>>,
     attempts: Vec<Attempt>,
+    retry_ingresses: std::collections::BTreeSet<i64>,
 }
 
 /// On open, the space transaction can be one sync ahead of the directory.
@@ -175,6 +176,7 @@ pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
 pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<()> {
     let path = journal(outbox)?;
     let mut state = checkpoint_state(&path)?;
+    let retry_count = state.retry_ingresses.len();
     let current = outbox
         .attempt(id, number)?
         .ok_or("Missing outbox attempt")?;
@@ -182,6 +184,7 @@ pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<
         let db = reader(outbox.store().path())?;
         let origins = originating_retries(&db, id)?;
         capture_attempt(&path, &current, &origins)?;
+        retain_retries(&reader(&path.with_extension("entries"))?, &mut state)?;
     }
     if let Some(saved) = state
         .attempts
@@ -189,6 +192,9 @@ pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<
         .find(|r| r.reservation.idempotency_key == id && r.number == number)
     {
         if *saved == current {
+            if state.retry_ingresses.len() != retry_count {
+                replace(&path, &serde_json::to_vec(&state)?)?;
+            }
             return Ok(());
         }
         if saved.reservation != current.reservation || saved.egress.is_some() {
@@ -414,6 +420,19 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     if bound < state.ingress || gap < state.journal_gap_gen {
         return Ok(false);
     }
+    let mut rows = log.prepare(
+        "SELECT r.ingress FROM retries r JOIN lookup_keys k USING(ingress,principal) ORDER BY r.ingress",
+    )?;
+    let mut present = rows.query_map([], |r| r.get::<_, i64>(0))?;
+    for expected in &state.retry_ingresses {
+        loop {
+            match present.next().transpose()? {
+                Some(id) if id < *expected => continue,
+                Some(id) if id == *expected => break,
+                _ => return Ok(false),
+            }
+        }
+    }
     for record in &state.authority {
         if !log.query_row(
             "SELECT EXISTS(SELECT 1 FROM history WHERE position=? AND record=?)",
@@ -450,7 +469,18 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     Ok(true)
 }
 
+// The sidecar can be one commit ahead. Never shrink the expected set when
+// opening a store that may have trimmed some of the original invocations.
+fn retain_retries(log: &Connection, state: &mut Restore) -> HostResult<()> {
+    let mut rows = log.prepare("SELECT ingress FROM retries")?;
+    for row in rows.query_map([], |r| r.get::<_, i64>(0))? {
+        state.retry_ingresses.insert(row?);
+    }
+    Ok(())
+}
+
 fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
+    retain_retries(log, state)?;
     let mut history = log.prepare("SELECT record FROM history ORDER BY position")?;
     let mut rows = history.query([])?;
     let mut n = 0;
@@ -505,7 +535,17 @@ pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<
     let mut log = entries(&path)?;
     let tx = log.transaction()?;
     capture_changes(&db, &tx, instance, &store.authority_records()?)?;
+    if !path.try_exists()? {
+        tx.commit()?;
+        return Ok(());
+    }
+    let mut state = checkpoint_state(&path)?;
+    let count = state.retry_ingresses.len();
+    retain_retries(&tx, &mut state)?;
     tx.commit()?;
+    if count != state.retry_ingresses.len() {
+        replace(&path, &serde_json::to_vec(&state)?)?;
+    }
     Ok(())
 }
 
@@ -551,6 +591,23 @@ fn install_origins(database: &Path) -> HostResult<()> {
       WHEN OLD.retry_key IS NULL AND OLD.outcome IS NULL AND NEW.batch>OLD.batch
       BEGIN
         INSERT OR IGNORE INTO rule_sources VALUES(NEW.batch,OLD.batch);
+      END;
+      -- A completed scan can still have unmarked candidates waiting for
+      -- a later budget interval. Its event can itself be trimmed by then.
+      CREATE TABLE IF NOT EXISTS issue_scans(
+        principal BLOB,instance BLOB,source INTEGER,PRIMARY KEY(principal,instance,source));
+      CREATE TRIGGER IF NOT EXISTS remember_issue_scan AFTER UPDATE OF outcome ON events
+      WHEN OLD.retry_key IS NULL AND OLD.outcome IS NULL AND NEW.outcome=CAST('delivered' AS BLOB)
+        AND substr(OLD.target,33,4) IN (x'fbffffff',x'fcffffff')
+        AND EXISTS(SELECT 1 FROM rule_origins WHERE source=OLD.batch)
+      BEGIN
+        INSERT OR IGNORE INTO issue_scans VALUES(OLD.principal,substr(OLD.target,1,32),OLD.batch);
+      END;
+      CREATE TRIGGER IF NOT EXISTS remember_deferred_issue_source AFTER INSERT ON events
+      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
+      BEGIN
+        INSERT OR IGNORE INTO rule_sources SELECT NEW.batch,source FROM issue_scans
+        WHERE principal=NEW.principal AND instance=substr(NEW.target,1,32) AND source<NEW.batch;
       END;
       CREATE TRIGGER IF NOT EXISTS remember_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
@@ -876,6 +933,7 @@ impl super::Directory {
             covers(&reader(&sidecar)?, &state)?
         } else {
             state.ingress == 0
+                && state.retry_ingresses.is_empty()
                 && state.attempts.is_empty()
                 && state.revocations.is_empty()
                 && state.journal_gap_gen == 0
@@ -908,6 +966,9 @@ impl super::Directory {
             && origin != identity(&source)?
         {
             return Err("Wrong backup lineage".into());
+        }
+        if !covered {
+            state.retry_ingresses.clear();
         }
         merge(&log, &mut state)?;
         let last: u64 = log.query_row("SELECT coalesce(max(generation),0) FROM gaps", [], |r| {

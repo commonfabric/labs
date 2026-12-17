@@ -106,6 +106,26 @@ fn address(bytes: &[u8]) -> Result<&str> {
 }
 
 impl Resolve {
+    /// Requests the signing key and reserved plan with the resolution.
+    pub fn signing_coordinates(&self) -> Option<Vec<u8>> {
+        if self.request_id == 0 {
+            return None;
+        }
+        Writer::message(RESOLVE).tagged(&[
+            &self.request_id.to_le_bytes(),
+            address(self.address.as_bytes()).ok()?.as_bytes(),
+            &[1],
+        ])
+    }
+
+    pub fn requests_coordinates(bytes: &[u8]) -> bool {
+        let Ok((RESOLVE, r)) = Reader::message(bytes) else {
+            return false;
+        };
+        r.optional_fields::<3>()
+            .is_ok_and(|fields| fields[2] == Some(&[1]))
+    }
+
     pub fn encode(&self) -> Option<Vec<u8>> {
         envelope(
             RESOLVE,

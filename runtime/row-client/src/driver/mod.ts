@@ -164,7 +164,7 @@ export class RowDriver {
   readonly #space: string;
   readonly #root?: Root;
   readonly #key: SigningKey;
-  #reserved?: string;
+  #reserved?: { instance: string; planHash: string };
   #spaceKey?: Bytes;
   #sequence = 0n;
   readonly #messages: Delivery[] = [];
@@ -288,13 +288,24 @@ export class RowDriver {
   /** Resolves a canonical address on main or in a private branch. */
   async resolve(address: string, { branch }: { branch?: bigint } = {}) {
     const requestId = ++this.#request;
-    return await this.#exchange(
+    const result = await this.#exchange(
       { kind: "resolve", requestId, address, branch },
       (m) =>
         m.kind === "resolved" && m.requestId === requestId
           ? m.result
           : undefined,
     );
+    if (
+      branch === undefined && result.kind === "found" &&
+      result.target.kind === "instance" && result.space === this.#space &&
+      digest.test(this.#space) && address === this.#reservedAddress()
+    ) {
+      this.#reserved = {
+        instance: result.entity,
+        planHash: result.target.plan,
+      };
+    }
+    return result;
   }
 
   /** Requests the structural interface at the selected branch. */
@@ -344,20 +355,21 @@ export class RowDriver {
     return rows;
   }
 
+  #reservedAddress() {
+    const did = didFromDigest(Uint8Array.fromHex(this.#space));
+    return `cf://${this.#connection.authority}/${did}/~space`;
+  }
+
   /** Resolves the permanent space instance independently of the app root. */
   async spaceInstance() {
-    if (this.#reserved) return this.#reserved;
-    const did = didFromDigest(Uint8Array.fromHex(this.#space));
-    const target = await this.resolve(
-      `cf://${this.#connection.authority}/${did}/~space`,
-    );
+    if (this.#reserved) return this.#reserved.instance;
+    const target = await this.resolve(this.#reservedAddress());
     if (target.kind === "unavailable") throw new Error("Directory busy");
     if (
       target.kind !== "found" || target.space !== this.#space ||
       target.target.kind !== "instance"
     ) throw new RowUnavailable("Space unavailable");
-    this.#reserved = target.entity;
-    return this.#reserved;
+    return target.entity;
   }
 
   /** Returns all retained main positions, oldest first. */
@@ -421,8 +433,8 @@ export class RowDriver {
 
   /** Signs a fresh shell review only after confirmation of the target. */
   async recover(position: bigint, confirm: ConfirmRecovery) {
-    const instance = this.#reserved ?? await this.spaceInstance();
-    const { planHash } = await this.describe(instance);
+    if (!this.#reserved) await this.spaceInstance();
+    const { instance, planHash } = this.#reserved!;
     const result = await this.reviewSpace(
       { instance, planHash, handler: spaceVerbs.recover },
       spacePosition(position),
@@ -734,10 +746,10 @@ export class RowDriver {
 
   /** Requires an acknowledged space operation before changing local state. */
   async #admin(handler: number, args: Bytes, evidence?: Bytes) {
-    const instance = this.#reserved ?? await this.spaceInstance();
+    const instance = await this.spaceInstance();
     const outcome = await this.call(handler, args, {
       instance,
-      planHash: (await this.describe(instance)).planHash,
+      planHash: this.#reserved!.planHash,
       evidence,
     });
     if (outcome.kind !== "committed") {

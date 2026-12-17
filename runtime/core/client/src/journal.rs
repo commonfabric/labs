@@ -649,18 +649,35 @@ impl Client {
         if let Some((SourceMessage::SavePattern { .. }, options)) =
             SourceMessage::decode_with(&entry.request)
         {
-            if options.check || options.branch.is_some() {
-                return Err(
-                    usage("Cannot establish a main save outcome for a branch or preview").into(),
-                );
+            if options.check
+                || options.branch != entry.branch
+                || options.client_event_id.as_deref() != Some(&id)
+            {
+                return Err(usage("Invalid installation journal entry").into());
             }
-            return self
-                .query_labeled(
-                    &parse_lenient(&entry.target, None)?,
-                    content_hash(b"cf-save-v2\0"),
-                    id,
-                )
-                .await;
+            let address = parse_lenient(&entry.target, None)?;
+            let target =
+                commonfabric_core_protocol::outcome_query::installation_target(options.branch);
+            let mut reply = self.query_labeled(&address, target, id).await?;
+            if reply.json["status"] == "committed" {
+                let bytes = hex::decode(
+                    reply.json["result"]
+                        .as_str()
+                        .ok_or("Missing installation receipt")?,
+                )?;
+                let saved = self.saved(&bytes, id, false, &address)?;
+                if saved["status"] != "committed" {
+                    return Err("Invalid installation receipt".into());
+                }
+                reply.json["result"] = saved["plan_hash"].clone();
+                reply
+                    .json
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(saved.as_object().unwrap().clone());
+                self.clear_cache();
+            }
+            return Ok(reply);
         }
         let Ok((ClientMessage::Event(event), _, branch)) =
             ClientMessage::decode_scoped(&entry.request)
@@ -830,6 +847,39 @@ impl Client {
                 .ok_or("Invalid journal save")?
         };
         Ok((Key::Request(id), bytes))
+    }
+
+    // A shortened peer DID cannot be inverted into the full SPACE-1 key.
+    // Check the key against the address before persisting it for signed retries.
+    pub(crate) async fn signing_coordinates(&self, address: &Address) -> Result<Id> {
+        use commonfabric_core_protocol::resolve::{RESOLVED, Resolve};
+        let request_id = self.request_id()?;
+        let request = Resolve {
+            request_id,
+            address: address.to_string(),
+        };
+        let bytes = self
+            .exchange(
+                Key::Request(request_id),
+                request
+                    .signing_coordinates()
+                    .ok_or("Invalid space address")?,
+            )
+            .await?;
+        let (RESOLVED, mut reader) = Reader::message(&bytes).map_err(|_| "Invalid resolution")?
+        else {
+            return Err("Expected space resolution".into());
+        };
+        reader.u64().map_err(|_| "Missing sequence")?;
+        let fields = reader
+            .optional_fields::<17>()
+            .map_err(|_| "Invalid resolution fields")?;
+        let key = fields[15].ok_or("Unavailable space key")?.try_into()?;
+        if commonfabric_core_identity::did_from_public_key(key).digest() != space(address)? {
+            return Err("Invalid space key".into());
+        }
+        self.remember_space_key(key)?;
+        Ok(fields[16].ok_or("Missing reserved plan")?.try_into()?)
     }
 
     /// Remembers the public space key for CLIENT-112 on digest-addressed routes.
@@ -1071,6 +1121,15 @@ impl Client {
                 || options.check
             {
                 return Err("Invalid journal save".into());
+            }
+            if self.space_key(&space_id)?.is_none() {
+                let base = Address::new(
+                    address.authority().clone(),
+                    address.space().map(str::to_owned),
+                    None,
+                    vec![],
+                )?;
+                self.signing_coordinates(&base).await?;
             }
             Key::Request(request_id)
         };

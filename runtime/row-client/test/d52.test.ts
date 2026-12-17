@@ -14,6 +14,7 @@ import {
   decodeOutcomeQuery,
   encodeControl,
   encodeMessage,
+  encodeResolution,
   encodeSettled,
   FrameWriter,
 } from "../src/protocol/mod.ts";
@@ -27,6 +28,7 @@ import {
   disclosesDigest,
   initialHead,
   type Review,
+  ReviewLabels,
   sessionAnchor,
   sign,
   signInvocation,
@@ -66,6 +68,7 @@ function fixture() {
 function recoveryHost() {
   const { document, root } = testDom();
   const sent: Bytes[] = [];
+  const errors: unknown[] = [];
   const times: (bigint | undefined)[] = [];
   let now = 123;
   const retries = new Set<() => void>();
@@ -98,6 +101,7 @@ function recoveryHost() {
   const host = new RowClientHost({
     document,
     root,
+    onError: (e) => errors.push(e),
     sessionId: bytes().toHex(),
     entryCounter: { count() {} },
     transport: {
@@ -147,49 +151,110 @@ function recoveryHost() {
       },
     },
   });
-  return { host, listener: listener!, queried, event, sent, times, advance };
+  return {
+    errors,
+    host,
+    listener: listener!,
+    queried,
+    event,
+    sent,
+    times,
+    advance,
+  };
 }
 
 describe("D52 session-bound interactions", () => {
-  it("queries a live reviewed submission before any reconnect replay and holds a generation-zero miss", async () => {
-    const { host, listener, queried, event, sent } = recoveryHost();
-    try {
-      host.subscribe({
-        subId: 1,
-        space: event.space,
-        instance: event.instance,
-        view: 1,
-        parameters: bytes(0),
-        window: { cursor: bytes(0), count: 1 },
-        includeChanges: false,
+  it("keeps short reviewed IDs held on a generation-zero miss without a saved generation", async () => {
+    let records: unknown;
+    const open = () =>
+      new PendingEventsStore("d52", "principal", "tab", {
+        read: () => records,
+        write: (_key, queue) => {
+          records = queue;
+        },
       });
-      host.submit({
-        instance: 1,
-        bindingIndex: 1,
-        eventType: "click",
-        handles: {},
-      }, bytes(16));
-      listener!.connected(false);
-      listener!.connected(true);
-      expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
-      const query = decodeOutcomeQuery(await queried.promise);
-      expect(query.clientEventId).toBe(event.clientEventId);
-      listener!.receive(
-        encodeSettled({
-          kind: "settled",
-          seq: 1n,
-          requestId: query.requestId,
-          state: { kind: "not-recorded", trimmedBeforeMs: 0n },
-        }),
-      );
-      expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 24]);
-      expect(host.accessForTestingOnly.pendingEventSpace(event.clientEventId))
-        .toBe(event.space);
-    } finally {
-      await host.close();
-    }
+    const store = open();
+    store.track({
+      kind: "event",
+      clientEventId: "01",
+      space: "aa",
+      instance: "bb",
+      handler: 1,
+      arguments: bytes(),
+      sessionValues: bytes(0),
+      dependencies: [],
+      createdAtMs: 100,
+      evidence: bytes(),
+    }, "Grant");
+    expect((await store.persist()).saved).toBe(true);
+    const queue = open();
+    expect(
+      await queue.recover("01", () =>
+        Promise.resolve({
+          kind: "not-recorded",
+          trimmedBeforeMs: 0n,
+        })),
+    ).toEqual({ kind: "fresh-gesture-required" });
+    const restored = open();
+    await restored.load();
+    restored.replay(() => {
+      throw new Error("Replayed stale evidence");
+    });
   });
 
+  for (const reason of ["fresh-gesture-required", "unknowable"]) {
+    it("releases the space after " + reason, async () => {
+      const { errors, host, listener, queried, event, sent } = recoveryHost();
+      try {
+        host.subscribe({
+          subId: 1,
+          space: event.space,
+          instance: event.instance,
+          view: 1,
+          parameters: bytes(0),
+          window: { cursor: bytes(0), count: 1 },
+          includeChanges: false,
+        });
+        host.submit({
+          instance: 1,
+          bindingIndex: 1,
+          eventType: "click",
+          handles: {},
+        }, bytes(16));
+        listener!.connected(false);
+        listener!.connected(true);
+        expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
+        const query = decodeOutcomeQuery(await queried.promise);
+        expect(query.clientEventId).toBe(event.clientEventId);
+        listener!.receive(
+          encodeSettled({
+            kind: "settled",
+            seq: 1n,
+            requestId: query.requestId,
+            state: {
+              kind: "not-recorded",
+              trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
+            },
+          }),
+        );
+        expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 24]);
+        expect(host.accessForTestingOnly.pendingEventSpace(event.clientEventId))
+          .toBeUndefined();
+        expect(errors).toHaveLength(1);
+        expect(String(errors[0])).toContain(reason);
+        event.clientEventId = bytes(32, 7).toHex();
+        host.submit({
+          instance: 1,
+          bindingIndex: 1,
+          eventType: "click",
+          handles: {},
+        });
+        expect(sent.at(-1)?.[5]).toBe(3);
+      } finally {
+        await host.close();
+      }
+    });
+  }
   it("recovers a signed installation without resending a settled save", async () => {
     const { host, listener, queried, sent, times } = recoveryHost();
     const { key, publicKey, binding, space } = fixture();
@@ -360,6 +425,30 @@ describe("D52 session-bound interactions", () => {
       },
     ));
     const driver = await opening;
+    const resolving = driver.resolve("cf://localhost/" + key.did + "/~space");
+    const instance = bytes(32, 3).toHex();
+    const plan = bytes(32, 5).toHex();
+    deliver(encodeResolution({
+      kind: "resolved",
+      seq: 1n,
+      requestId: 1,
+      result: {
+        kind: "found",
+        entity: instance,
+        space: parseDid(key.did)!.toHex(),
+        canonical: "cf://localhost/" + key.did + "/~space",
+        target: { kind: "instance", lineage: bytes().toHex(), plan },
+      },
+    }));
+    expect((await resolving).kind).toBe("found");
+    expect(await driver.spaceInstance()).toBe(instance);
+    const recovering = driver.recover(10n, () => true);
+    await Promise.resolve();
+    expect(sent.map((b) => b[5])).toEqual([14, 20, 41]);
+    const recovery = decodeSigned(sent[2]);
+    if (recovery.kind !== "event") throw new Error("Expected recovery event");
+    expect(recovery.planHash.toHex()).toBe(plan);
+    expect(recovery.target.instance.toHex()).toBe(instance);
     const id = bytes(32, 15).toHex();
     const call = driver.reviewSpace(
       { instance: bytes().toHex(), planHash: bytes().toHex(), handler: 1 },
@@ -368,10 +457,11 @@ describe("D52 session-bound interactions", () => {
       id,
     );
     await Promise.resolve();
-    if (sent.length === 1) await call;
+    expect(sent).toHaveLength(4);
     socket.onclose!(new CloseEvent("close"));
+    await expect(recovering).rejects.toThrow();
     await expect(call).rejects.toThrow();
-    const signed = decodeSigned(sent[1]);
+    const signed = decodeSigned(sent[3]);
     if (signed.kind !== "event") throw new Error("Missing review");
     expect(signed.clientEventId.toHex()).toBe(id);
   });
@@ -516,6 +606,53 @@ describe("D52 session-bound interactions", () => {
     expect(
       verify({ ...proof, arguments: bytes(12, 7) }, binding, publicKey, space),
     ).toBe(false);
+  });
+
+  it("pins the disclosed column across unrelated edits and detects a label-only change", () => {
+    const labels = new ReviewLabels();
+    const row = bytes(32, 6);
+    const target = {
+      view: 1,
+      planHash: bytes().toHex(),
+      columns: new Map([["0", 2]]),
+      disclosed: { "0": "Room" },
+    };
+    const packet = (delta: boolean, column: number, label: number) => {
+      const w = new FrameWriter("payload");
+      w.u32(delta ? 1 : 0);
+      if (delta) w.u8(3);
+      w.u32(1);
+      w.u32(1);
+      w.u32(0);
+      w.u32(delta ? 1 : 2);
+      if (!delta) {
+        w.u8(3);
+        w.u32(0);
+        w.blob(bytes(1, 7));
+      }
+      w.u8(2);
+      w.bytes(row);
+      w.bool(!delta);
+      if (!delta) w.u32(0);
+      w.u32(1);
+      w.u32(column);
+      w.bool(true);
+      w.bool(false);
+      w.bool(false);
+      w.u32(1);
+      w.u32(delta ? 0 : 1);
+      w.blob(bytes(1, label));
+      w.u32(0);
+      return w.finish();
+    };
+    labels.apply(packet(false, 2, 1), false);
+    const pinned = labels.bindings(target)!;
+    const digest = snapshotDigest(pinned);
+    labels.apply(packet(true, 3, 4), true);
+    expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+    labels.apply(packet(true, 2, 5), true);
+    expect(snapshotDigest(labels.bindings(target)!)).not.toEqual(digest);
+    expect(snapshotDigest(pinned)).toEqual(digest);
   });
 
   it("CLIENT-65 binds the disclosed labels, delivered sequence and inclusive render lifetime", () => {

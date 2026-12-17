@@ -68,11 +68,13 @@ async function sent(store: PendingEventsStore, now = 1) {
 
 describe("pending-events", () => {
   describe("CALL-18 journal recovery", () => {
-    async function restart() {
+    async function restart(reviewed = true) {
       const disk = storage();
       const open = () => new PendingEventsStore("server", "actor", "tab", disk);
       const original = open();
-      const event = events()[0];
+      const event = reviewed
+        ? events()[0]
+        : { ...events()[0], evidence: undefined };
       original.track(event, labels[0]);
       expect((await original.persist()).saved).toBe(true);
       return { open, event, queue: open() };
@@ -117,7 +119,7 @@ describe("pending-events", () => {
     }
 
     it("holds admitted events on reconnect and resumes the same bytes only after a conclusive miss", async () => {
-      const { queue, event, open } = await restart();
+      const { queue, event, open } = await restart(false);
       const lookup = (state: SettledState) =>
         queue.recover(event.clientEventId, () => Promise.resolve(state));
       expect(await lookup({ kind: "admitted" })).toEqual({ kind: "admitted" });
@@ -160,7 +162,7 @@ describe("pending-events", () => {
     });
 
     it("preserves busy deadlines and serializes lookups through a transport failure", async () => {
-      const { queue, event } = await restart();
+      const { queue, event } = await restart(false);
       const id = event.clientEventId;
       expect(await sent(queue, 0)).toEqual([encodeMessage(event)]);
       await queue.settle(

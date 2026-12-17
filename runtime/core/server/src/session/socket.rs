@@ -331,6 +331,16 @@ fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
     .encode()
 }
 
+fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
+    let count = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
+    bytes[18..22].copy_from_slice(&(count + 1).to_le_bytes());
+    bytes.push(tag);
+    bytes.extend((field.len() as u32).to_le_bytes());
+    bytes.extend(field);
+    let size = (bytes.len() - 10) as u32;
+    bytes[6..10].copy_from_slice(&size.to_le_bytes());
+}
+
 fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     ServerMessage::Frame(FrameMessage {
         seq: 1,
@@ -376,17 +386,17 @@ impl Routing {
                 else {
                     return Err(End::Protocol);
                 };
-                let recorded = options.branch.is_none()
-                    && self
-                        .state
-                        .directory
-                        .save_recorded(
-                            &self.peer,
-                            space.as_slice().try_into().map_err(|_| End::Protocol)?,
-                            options.client_event_id.as_deref().ok_or(End::Protocol)?,
-                        )
-                        .await
-                        .map_err(|_| Closing::Restart)?;
+                let recorded = self
+                    .state
+                    .directory
+                    .save_recorded(
+                        &self.peer,
+                        options.branch,
+                        space.as_slice().try_into().map_err(|_| End::Protocol)?,
+                        options.client_event_id.as_deref().ok_or(End::Protocol)?,
+                    )
+                    .await
+                    .map_err(|_| Closing::Restart)?;
                 if !recorded && !sequences.reserve(verified.ticket, None, request_id) {
                     return Err(End::Protocol);
                 }
@@ -394,12 +404,12 @@ impl Routing {
             }
             Invocation::Event(event, after) => {
                 let actor = self.peer.session.principal;
-                let recorded = options.branch.is_none()
-                    && self
-                        .state
-                        .directory
-                        .predecessor_settled(actor, &event, &event.client_event_id)
-                        .map_err(|_| Closing::Restart)?;
+                let directory = &self.state.directory;
+                let recorded = match options.branch {
+                    Some(branch) => directory.branch_recorded(&self.peer, branch, &event).await,
+                    None => directory.predecessor_settled(actor, &event, &event.client_event_id),
+                }
+                .map_err(|_| Closing::Restart)?;
                 let auth = &self.peer.verified;
                 let now = crate::lifecycle::now();
                 if !recorded
@@ -694,7 +704,7 @@ fn register(
 
 // The interaction codecs deliberately reject branch extensions. Recognize the
 // branch on a structurally valid burst so the writer can refuse just that edit.
-fn branch_burst(bytes: &[u8]) -> Option<[u8; 16]> {
+fn branch_burst(bytes: &[u8], slots: &mut BTreeMap<u16, [u8; 16]>) -> Option<[u8; 16]> {
     use commonfabric_core_protocol::interaction::{Body, Micro, Signed};
     let mut body = bytes
         .strip_suffix(bytes.last_chunk::<8>()?)?
@@ -705,7 +715,11 @@ fn branch_burst(bytes: &[u8]) -> Option<[u8; 16]> {
     if body[5] == 39 {
         let n = body.last_mut()?;
         *n = n.checked_sub(1)?;
-        Some(Micro::decode(&body).ok()?.opening?.burst_id)
+        let frame = Micro::decode(&body).ok()?;
+        if let Some(open) = frame.opening {
+            slots.insert(frame.burst_slot, open.burst_id);
+        }
+        slots.get(&frame.burst_slot).copied()
     } else {
         let count = body.last_chunk_mut::<4>()?;
         *count = u32::from_le_bytes(*count).checked_sub(1)?.to_le_bytes();
@@ -727,6 +741,8 @@ async fn run(
 ) -> Option<()> {
     let mut seq = 0u64;
     let mut descriptions = BTreeMap::new();
+    let mut resolutions = BTreeMap::<u32, (_, Option<[u8; 32]>)>::new();
+    let mut burst_slots = BTreeMap::new();
     let mut signed_session = lease.signed;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
@@ -750,15 +766,21 @@ async fn run(
                     if bytes[5]==DESCRIBED && let Some(reply)=Described::decode(&bytes)
                         && let Some(space)=descriptions.remove(&reply.request_id)
                         && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)?{
-                        let count=u32::from_le_bytes(bytes[18..22].try_into().unwrap());
-                        bytes[18..22].copy_from_slice(&(count+1).to_le_bytes());
-                        bytes.push(16);
-                        bytes.extend((key.len() as u32).to_le_bytes());
-                        bytes.extend(key);
-                        let size=(bytes.len()-10)as u32;
-                        bytes[6..10].copy_from_slice(&size.to_le_bytes());
+                        append_field(&mut bytes,16,&key);
+                    }else if bytes[5]==RESOLVED && let Some(reply)=ResolvedMessage::decode(&bytes)
+                        && let Some((space,instance))=resolutions.remove(&reply.request_id) {
+                        // An invitee already knows the opaque reserved instance. Release
+                        // only the signing coordinates, without granting interface access.
+                        let plan = state.directory.reserved_plan();
+                        if (matches!(reply.result, Resolved::Found{space:found,..} if found==space)
+                            || instance.is_some_and(|id|state.directory.invite_target(&routing.peer,space,id)))
+                            && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)? {
+                            append_field(&mut bytes,16,&key);
+                            append_field(&mut bytes,17,&plan);
+                        }
                     }else if bytes[5]==6 && let Ok(ServerMessage::Refusal(m))=ServerMessage::decode(&bytes){
                         descriptions.remove(&m.request_id);
+                        resolutions.remove(&m.request_id);
                     }
                     if let Err(reason) = lease.live() {
                         if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
@@ -797,7 +819,7 @@ async fn run(
                         // A MAC authenticates a step, but only a checked coalescing
                         // handler can release a projection. Never echo caller rows.
                         signed_session=true;
-                        if let Some(id)=branch_burst(&bytes) {
+                        if let Some(id)=branch_burst(&bytes,&mut burst_slots) {
                             let mut reply=event_reply(&id,crate::queue::rejected(ReasonClass::Invalid)).encode().map_err(|_|End::Protocol)?;
                             seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                             reply[10..18].copy_from_slice(&seq.to_le_bytes());
@@ -806,6 +828,7 @@ async fn run(
                             let limits=binding.welcome.as_ref().ok_or(End::Protocol)?;
                             let frame=Micro::verified(&bytes,binding.session_slot,&limits.micro_mac_key).map_err(|_|End::Protocol)?;
                             let Some(open)=frame.opening else {continue};
+                            burst_slots.insert(frame.burst_slot,open.burst_id);
                             let mut reply=event_reply(&open.burst_id,crate::queue::rejected(ReasonClass::Invalid)).encode().map_err(|_|End::Protocol)?;
                             seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                             reply[10..18].copy_from_slice(&seq.to_le_bytes());
@@ -852,6 +875,17 @@ async fn run(
                             }
                             let genesis=match &request{
                                 Request::Create(m)=>Some(m.genesis.clone()),
+                                Request::Resolve(m,Some(address)) if signed_session && address.tokens().is_empty() && Resolve::requests_coordinates(&bytes) => {
+                                    if resolutions.len() >= 1024 { return Err(End::Protocol) }
+                                    if let Some(space)=address.space().and_then(crate::auth::parse_did) {
+                                        let instance=match address.entity() {
+                                            Some(commonfabric_core_address::Entity::Row(id))=>Some(*id),
+                                            _=>None
+                                        };
+                                        resolutions.insert(m.request_id,(space.digest(),instance));
+                                    }
+                                    None
+                                }
                                 Request::Describe(m) if signed_session => {
                                     if descriptions.len() >= 1024 { return Err(End::Protocol) }
                                     descriptions.insert(m.request_id, m.space);

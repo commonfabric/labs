@@ -1,8 +1,10 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
-import { sha256 } from "@commonfabric/content-hash";
-
-import { saveOutcomeQuery, templateEvidence } from "../trusted/interaction.ts";
+import {
+  ReviewLabels,
+  saveOutcomeQuery,
+  templateEvidence,
+} from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
@@ -169,7 +171,7 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
-  render?: { seq: bigint; labels: Bytes; projection: Bytes };
+  render?: { seq: bigint; labels: ReviewLabels };
   request?: Request;
   cancelRetry?: () => void;
   retryAt?: number;
@@ -460,7 +462,10 @@ export class RowClientHost {
     const owningRow = target.owningRow ?? instance;
     const requestId = ++this.#nextRequest;
     const transport = this.#options.transport;
-    const render = transport.welcome?.interaction ? sub.render : undefined;
+    const bindings = sub.render?.labels.bindings(target);
+    const render = sub.render && bindings
+      ? { seq: sub.render.seq, bindings }
+      : undefined;
     const reply = Promise.withResolvers<string | undefined>();
     if (transport.welcome?.interaction) {
       if (!render) return;
@@ -529,8 +534,6 @@ export class RowClientHost {
                 render,
                 sub.view,
                 positions,
-                target.planHash,
-                target.disclosed,
                 bytes,
                 proof.payload,
               )
@@ -937,14 +940,19 @@ export class RowClientHost {
         const key = query.clientEventId;
         const { state, seq } = message;
         if (state.kind === "not-recorded") {
-          if (this.#pending.miss(event, state) === "not-applied") {
+          if (!this.#pending.spaceFor(event.clientEventId)) return;
+          const reason = this.#pending.miss(event, state);
+          if (reason === "not-applied") {
             this.#pending.hold(event.clientEventId, false);
             this.#flushEvents();
+            return;
           }
-          return;
-        }
-        if (state.kind === "admitted") return;
-        if (state.outcome.clientEventId !== key) {
+          const error = new Error(reason + " for event " + event.clientEventId);
+          this.#settlement?.reject(error);
+          this.#settlement = undefined;
+          this.#options.onError?.(error);
+        } else if (state.kind === "admitted") return;
+        else if (state.outcome.clientEventId !== key) {
           this.#fail(new Error("Mismatched receipt"));
           return;
         }
@@ -955,7 +963,15 @@ export class RowClientHost {
           identifiers: new Uint8Array(),
           labels: new Uint8Array(),
           deltas: [],
-          outcomes: [{ ...state.outcome, clientEventId: event.clientEventId }],
+          outcomes: [
+            state.kind === "found"
+              ? { ...state.outcome, clientEventId: event.clientEventId }
+              : {
+                kind: "rejected",
+                clientEventId: event.clientEventId,
+                reason: { class: event.evidence ? "evidence" : "invalid" },
+              },
+          ],
         };
         bytes = encodeMessage(message);
       } else if (message.kind === "settled") return;
@@ -1344,15 +1360,24 @@ export class RowClientHost {
 
   #applyDelivery(message: ViewMessage, epoch: number): void {
     const transport = this.#options.transport;
-    const render = (projection: Bytes) =>
-      transport.welcome?.interaction &&
-        (message.kind === "frame" || message.kind === "first")
-        ? {
-          seq: transport.deliverySequence?.(message.seq) ?? message.seq,
-          labels: new Uint8Array(sha256(message.labels)),
-          projection: new Uint8Array(sha256(projection)),
-        }
-        : undefined;
+    const render = (projection: Bytes, previous?: ReviewLabels) => {
+      if (
+        !transport.welcome?.interaction ||
+        (message.kind !== "frame" && message.kind !== "first")
+      ) return;
+      const labels = previous ?? new ReviewLabels();
+      try {
+        labels.apply(projection, message.kind === "frame");
+      } catch (error) {
+        // Prediction payloads without a confirmed row projection cannot authorize a review.
+        if (error instanceof TypeError || error instanceof RangeError) return;
+        throw error;
+      }
+      return {
+        seq: transport.deliverySequence?.(message.seq) ?? message.seq,
+        labels,
+      };
+    };
     switch (message.kind) {
       case "first": {
         if (message.identifiers.length) {
@@ -1378,7 +1403,7 @@ export class RowClientHost {
         for (const delta of message.deltas) {
           const sub = this.#subscriptions.get(delta.subId);
           if (!sub) continue;
-          sub.render = render(delta.delta);
+          sub.render = render(delta.delta, sub.render?.labels);
           sub.positions = delta.positions;
           if (
             delta.requestId !== undefined &&

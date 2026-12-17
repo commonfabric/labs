@@ -25,6 +25,7 @@ import type {
   OutcomeQuery,
   SavePattern,
 } from "../protocol/messages.ts";
+import { projectionEdits } from "../protocol/rows.ts";
 import { decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
@@ -873,25 +874,108 @@ export function checkedWelcome(bytes: Bytes, slot: number, anchor: Bytes) {
   return binding;
 }
 
+interface ReviewRow {
+  label?: Bytes;
+  columns: Map<number, readonly Bytes[]>;
+}
+
+interface ReviewWindow {
+  view: number;
+  label?: Bytes;
+  rows: Map<string, ReviewRow>;
+}
+
+/** Keeps confirmed labels across incremental edits until focus pins a review. */
+export class ReviewLabels {
+  readonly #windows = new Map<string, ReviewWindow>();
+
+  /** Applies label-only edits as well as replacements and removals. */
+  apply(bytes: Bytes, delta: boolean) {
+    if (!delta) this.#windows.clear();
+    if (!bytes.length) return;
+    for (const { view, slot, edits } of projectionEdits(bytes, delta)) {
+      const key = view + "/" + slot;
+      const window: ReviewWindow = this.#windows.get(key) ??
+        { view, rows: new Map() };
+      this.#windows.set(key, window);
+      for (const edit of edits) {
+        if (edit.kind === "existence") window.label = edit.label.slice();
+        if (edit.kind === "remove") window.rows.delete(edit.id);
+        if (edit.kind !== "update" || edit.support !== undefined) continue;
+        const row: ReviewRow = window.rows.get(edit.id) ??
+          { columns: new Map() };
+        if (edit.label) row.label = edit.label.slice();
+        for (const [column, field] of edit.fields) {
+          if (field) {
+            row.columns.set(
+              column,
+              field.labels.map((label) => label.slice()),
+            );
+          } else row.columns.delete(column);
+        }
+        window.rows.set(edit.id, row);
+      }
+    }
+  }
+
+  /** Copies only the mounted row's disclosed fields into the gesture. */
+  bindings(
+    target: {
+      view: number;
+      owningRow?: string;
+      columns: ReadonlyMap<string, number>;
+      disclosed: Record<string, string>;
+      planHash: string;
+    },
+  ): Binding[] | undefined {
+    if (!target.columns.size) return [];
+    for (const window of this.#windows.values()) {
+      if (window.view !== target.view || !window.label) continue;
+      const id = target.owningRow ??
+        (window.rows.size === 1 ? window.rows.keys().next().value : undefined);
+      if (!id) continue;
+      const row = window.rows.get(id);
+      if (!row?.label) continue;
+      const result: Binding[] = [];
+      for (const [name, column] of target.columns) {
+        const labels = row.columns.get(column);
+        if (!labels) return;
+        const records = [window.label, row.label, ...labels];
+        result.push({
+          name: text.encode(name),
+          value: text.encode(target.disclosed[name]),
+          threshold: Uint8Array.fromHex(target.planHash),
+          label: payload((w) => {
+            for (const record of records) w.blob(record);
+          }),
+          provenance: payload((w) => {
+            w.u32(window.view);
+            w.bytes(Uint8Array.fromHex(id));
+            w.u32(column);
+          }),
+        });
+      }
+      return result;
+    }
+  }
+}
+
 /** Binds a shell confirmation to the confirmed delivery that supplied the action. */
 export function templateEvidence(
-  render: { seq: bigint; labels: Bytes; projection: Bytes },
+  render: { seq: bigint; bindings: Binding[] },
   sub: { subId: number; view: number },
   positions: { space: bigint; user?: bigint },
-  plan: string,
-  disclosed: Record<string, string>,
   proof: Bytes,
   json: string,
 ) {
   const e = JSON.parse(json);
-  const bindings = (values: Record<string, string>) =>
-    Object.entries(values).map(([k, v]) => ({
-      name: text.encode(k),
-      value: text.encode(v),
-      label: render.labels,
-      provenance: render.projection,
-      threshold: Uint8Array.fromHex(plan),
-    }));
+  const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
+    name: text.encode(k),
+    value: text.encode(v),
+    label: new Uint8Array(),
+    provenance: new Uint8Array(),
+    threshold: new Uint8Array(),
+  }));
   const evidence: Review = {
     kind: "review",
     templateHash: Uint8Array.fromHex(e.template_hash),
@@ -908,9 +992,9 @@ export function templateEvidence(
       if (positions.user !== undefined) w.u64(positions.user);
     }),
     renderSeq: render.seq,
-    snapshotDigest: snapshotDigest(bindings(disclosed)),
-    disclosesDigest: disclosesDigest(bindings(disclosed)),
-    inputsDigest: disclosesDigest(bindings(e.user_inputs)),
+    snapshotDigest: snapshotDigest(render.bindings),
+    disclosesDigest: disclosesDigest(render.bindings),
+    inputsDigest: disclosesDigest(inputs),
   };
   return payload((w) => {
     w.u8(2);

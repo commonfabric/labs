@@ -320,6 +320,13 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     add_branch(&mut branched);
     let response = exchange(&mut s, branched).await;
     assert_invalid(&response);
+    let mut step = wire::Micro::decode(&micro[0]).unwrap();
+    step.opening = None;
+    step.burst_seq = 2;
+    let mut continuation = step.encode().unwrap();
+    *continuation.last_mut().unwrap() = 1;
+    add_branch(&mut continuation);
+    assert_invalid(&exchange(&mut s, continuation).await);
     let bytes = exchange(&mut s, micro[0].clone()).await;
     let (invalid, _) = FrameMessage::decode_batch(&bytes).unwrap();
     assert!(
@@ -791,6 +798,103 @@ async fn signed_socket(server: &Server) -> (Socket, wire::Session) {
     (s, a)
 }
 
+async fn branch_retry_outside_window(
+    server: &Server,
+    owner: &mut Socket,
+    target: Space,
+    instance: [u8; 32],
+) {
+    use commonfabric_core_abi::{
+        describe::{Describe, Described},
+        space::arguments,
+    };
+    let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
+    let fork = invoke(
+        owner,
+        event(
+            target,
+            51,
+            SpaceVerbId::Branch,
+            one(2u64.to_le_bytes().to_vec()),
+            None,
+        ),
+    )
+    .await;
+    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
+        panic!("{fork:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Bytes(branch)),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("{receipt:?}")
+    };
+    let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+    let (mut socket, binding) = signed_socket(server).await;
+    let description = Describe {
+        request_id: 1,
+        space: target.0,
+        instance: target.1,
+    };
+    let plan_hash = Described::decode(&exchange(&mut socket, description.encode().unwrap()).await)
+        .unwrap()
+        .plan_hash
+        .0;
+    let sign = |seq: u32, branch, handler: SpaceVerbId, arguments| {
+        let mut signed = wire::Signed {
+            request_id: seq,
+            session_slot: 0,
+            space: key(10).public_key().to_vec(),
+            signature: vec![],
+            body: wire::Body::Invoke(wire::Invocation {
+                client_event_id: vec![seq as u8; 32],
+                created_at_ms: now(),
+                event_seq: seq.into(),
+                branch,
+                action: wire::Action::Event(Box::new(wire::Event {
+                    target: wire::Target {
+                        instance: target.1,
+                        handler: handler as u32,
+                        owning_row: None,
+                    },
+                    plan_hash,
+                    arguments,
+                    authority: wire::Authority::Ordinary,
+                    dependencies: vec![],
+                    session_scope_values: vec![],
+                    after_burst_id: None,
+                    sealed_burst: None,
+                })),
+            }),
+        };
+        signed.signature = key(1)
+            .try_sign(
+                &signed
+                    .payload(binding.session_anchor, None, sha256)
+                    .unwrap(),
+            )
+            .unwrap()[1952..]
+            .to_vec();
+        signed.encode().unwrap()
+    };
+    let remove = sign(2, Some(branch), SpaceVerbId::Remove, one(instance.to_vec()));
+    let newer = sign(
+        300,
+        None,
+        SpaceVerbId::Branch,
+        one(2u64.to_le_bytes().to_vec()),
+    );
+    for request in [remove.clone(), newer, remove] {
+        let bytes = exchange(&mut socket, request).await;
+        let frame = FrameMessage::decode_batch(&bytes).unwrap().0;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
     use call::Value;
@@ -909,6 +1013,7 @@ export default pattern((s: PatternState<State>) => ({
 
         id.as_slice().try_into().unwrap()
     };
+    branch_retry_outside_window(&server, &mut owner, target, instance).await;
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) = socket::subscription(
         browser,
@@ -939,11 +1044,47 @@ export default pattern((s: PatternState<State>) => ({
     let mut path = first.sub_id.to_le_bytes().to_vec();
     path.extend(template.view.0.to_le_bytes());
     path.extend(SignedGesture { payload, signature }.encode_evidence());
+    use commonfabric_core_protocol::{
+        payload::{Edit, decode_projection, evidence},
+        wire::Writer,
+    };
+    let projection = decode_projection(&first.rows, false).unwrap();
+    let edits = &projection[&(template.view, 0)];
+    let column = template.holes.first_key_value().unwrap().1.field.0;
+    let mut labels = Writer::payload();
+    let mut provenance = template.view.0.to_le_bytes().to_vec();
+    for edit in edits {
+        match edit {
+            Edit::Existence(l) => evidence::encode(&mut labels, l).unwrap(),
+            Edit::Update {
+                id,
+                label: Some(label),
+                fields,
+                support: None,
+            } => {
+                evidence::encode(&mut labels, label).unwrap();
+                for l in &fields[&column].as_ref().unwrap().labels {
+                    evidence::encode(&mut labels, l).unwrap();
+                }
+                provenance.extend(id.as_bytes());
+                provenance.extend(column.to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+    // An unrelated membership change advances the space without changing the title.
+    commit(
+        &mut owner,
+        target,
+        45,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
     let shown = [Binding {
         name: b"0",
         value: b"Room",
-        label: &sha256(&first.dictionaries.labels),
-        provenance: &sha256(&first.rows),
+        label: &labels.finish(),
+        provenance: &provenance,
         threshold: &hash,
     }];
     let inputs = [Binding {

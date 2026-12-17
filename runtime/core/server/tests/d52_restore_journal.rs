@@ -253,6 +253,17 @@ async fn stale_entries_with_current_checkpoint_requires_gap() {
     .await;
     drop(owner);
     server.stop().await;
+    let conn = rusqlite::Connection::open(&sidecar).unwrap();
+    assert_eq!(
+        conn.execute(
+            "DELETE FROM retries WHERE ingress=(SELECT min(ingress) FROM retries)",
+            []
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    assert!(Directory::restore_backup(&root, target.0, &backup, false).is_err());
     fs::write(sidecar, old).unwrap();
     assert!(Directory::restore_backup(&root, target.0, &backup, false).is_err());
     let generation = Directory::restore_backup(&root, target.0, &backup, true).unwrap();
@@ -262,6 +273,15 @@ async fn stale_entries_with_current_checkpoint_requires_gap() {
 
 #[tokio::test]
 async fn effect_dispatch_retains_direct_and_prior_rule_origins() {
+    check_rule_origins(false).await;
+}
+
+#[tokio::test]
+async fn budget_deferred_issue_retains_its_origin_after_scan_retention() {
+    check_rule_origins(true).await;
+}
+
+async fn check_rule_origins(deferred: bool) {
     use commonfabric_core_server::connectors::OutboxDispatcher;
     use commonfabric_core_store::{
         binding::Store,
@@ -339,13 +359,36 @@ async fn effect_dispatch_retains_direct_and_prior_rule_origins() {
     };
     conn.execute(
         "INSERT INTO events(ingress,principal,target,batch) VALUES(103,?,?,41)",
-        params![actor, rule.encode()],
+        params![
+            actor,
+            EventTarget {
+                handler: if deferred { u32::MAX - 4 } else { rule.handler },
+                ..rule
+            }
+            .encode()
+        ],
     )
     .unwrap();
     // Retention can trim the source before the rule runs.
     conn.execute("DELETE FROM events WHERE ingress=101", [])
         .unwrap();
-    conn.execute("UPDATE events SET batch=42,outcome=(SELECT outcome FROM events WHERE ingress=102) WHERE ingress=103",[]).unwrap();
+    if deferred {
+        conn.execute(
+            "UPDATE events SET outcome=? WHERE ingress=103",
+            [b"delivered"],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM events WHERE ingress=103", [])
+            .unwrap();
+        // The budget allows the marker to fire only after the scan has settled.
+        conn.execute(
+        "INSERT INTO events SELECT 104,principal,?,?,batch,outcome FROM events WHERE ingress=102",
+        params![rule.encode(), marker],
+    )
+    .unwrap();
+    } else {
+        conn.execute("UPDATE events SET batch=42,outcome=(SELECT outcome FROM events WHERE ingress=102) WHERE ingress=103",[]).unwrap();
+    }
     let binding = Binding {
         grant: [3; 32],
         idempotent: false,
@@ -392,7 +435,7 @@ async fn save_recovery_returns_the_install_and_ordinary_batches_leave_the_journa
     let (mut owner, target) = setup(&server).await;
     let address = parse_lenient(&format!("cf://{}/{}", server.addr, did(&target.0)), None).unwrap();
     let mut client = signed_client(&server, temp.path()).await;
-    client.remember_space_key(key(10).public_key()).unwrap();
+
     let path = sharded_path(&temp.path().join("directory/restore"), target.0);
     let snapshot = || {
         (
@@ -433,8 +476,72 @@ export const Counter = pattern((s: PatternState<State>) => ({increment: incremen
     let found = next.replay([8; 32]).await.unwrap();
     assert_eq!(found["status"], "committed", "{found}");
     assert_eq!(found["result"], result["plan_hash"]);
+    for field in [
+        "lock",
+        "lineage",
+        "revision",
+        "bundle_id",
+        "plan_hash",
+        "sub_plans",
+    ] {
+        assert_eq!(found[field], result[field], "{field}");
+    }
     use call::Value;
     use commonfabric_core_abi::space::arguments;
+    let fork = invoke(
+        &mut owner,
+        event(
+            target,
+            32,
+            SpaceVerbId::Branch,
+            arguments(&[(1, Value::Bytes(1u64.to_le_bytes().to_vec()))].into()).unwrap(),
+            None,
+        ),
+    )
+    .await;
+    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
+        panic!("{fork:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(Value::Bytes(branch)),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("{receipt:?}")
+    };
+    let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+    let mut private = connect_client(&server, temp.path(), 1, Some(branch)).await;
+    let installed = private
+        .send_save(
+            &address,
+            Save {
+                bundle: SourceBundle {
+                    entry: "main.tsx".into(),
+                    modules: [("main.tsx".into(), source.into())].into(),
+                    lock: Some(result["lock"].as_str().unwrap().as_bytes().to_vec()),
+                },
+                condition: Condition::Revision(1),
+                check: false,
+                update_lock: false,
+                edits: vec![],
+                event_id: [9; 32],
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(installed["revision"], 2, "{installed}");
+    drop(private);
+    let recovered = next.outcome([9; 32]).await.unwrap();
+    for field in [
+        "status",
+        "revision",
+        "lock",
+        "lineage",
+        "bundle_id",
+        "plan_hash",
+    ] {
+        assert_eq!(recovered[field], installed[field], "{field}");
+    }
     let lineage = hex::decode(result["lineage"].as_str().unwrap()).unwrap();
     let args = arguments(
         &[
@@ -541,18 +648,63 @@ export const Counter = pattern((s: PatternState<State>) => ({increment: incremen
     server.stop().await;
 }
 
+#[tokio::test]
+async fn nonmember_redeems_from_a_canonical_address_without_interface_access() {
+    use commonfabric_core_client::{Entity, at, parse_lenient};
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let invitation = [7; 16];
+    let gift = SpaceVerb::Invite(core::Invite {
+        id: invitation,
+        role: Role::Reader,
+        addressee: Some(PrincipalId(id(3))),
+        max_uses: 1,
+        expires_at_ms: now() as i64 + 50000,
+        note: "Join",
+        space_name: None,
+        inviter_name: None,
+        secret: None,
+    });
+    let mut offer = signed(&mut owner, target, 1, gift, 1).await;
+    offer.arguments = commonfabric_core_abi::space::invitation_arguments(gift).unwrap();
+    assert!(matches!(
+        invoke(&mut owner, offer).await.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let base = parse_lenient(&format!("cf://{}/{}", server.addr, did(&target.0)), None).unwrap();
+    let address = at(&base, Entity::Row(target.1), vec![]).unwrap();
+    let mut guest = connect_client(&server, temp.path(), 3, None).await;
+    let receipt = guest
+        .redeem(&address, invitation, None, [2; 32])
+        .await
+        .unwrap();
+    assert_eq!(receipt["status"], "committed", "{receipt}");
+    drop((guest, owner));
+    server.stop().await;
+}
+
 async fn signed_client(server: &Server, path: &Path) -> commonfabric_core_client::Client {
+    connect_client(server, path, 1, None).await
+}
+
+async fn connect_client(
+    server: &Server,
+    path: &Path,
+    signer: u8,
+    branch: Option<u64>,
+) -> commonfabric_core_client::Client {
     use commonfabric_core_client::{Client, Credentials, Journal};
     Client::connect(
         &format!("ws://{}", server.addr),
         Arc::new(Credentials {
-            signer: key(1),
+            signer: key(signer),
             chain: vec![],
             scope: None,
             deployment: Some(key(99).did().clone()),
         }),
         Journal(path.join("client")),
-        None,
+        branch,
     )
     .await
     .unwrap()

@@ -535,6 +535,7 @@ export class PendingEventsStore {
         return state.outcome;
       case "not-recorded":
         if (
+          event.createdAtMs > state.trimmedBeforeMs ||
           state.generation !== undefined || event.instance.length === 64 ||
           event.clientEventId.length >= 32 ||
           queue.actions.some((a) =>
@@ -544,10 +545,6 @@ export class PendingEventsStore {
           const kind = queue.miss(event, state);
           await hold(kind !== "not-applied");
           return { kind } as const;
-        }
-        if (event.createdAtMs > state.trimmedBeforeMs) {
-          await hold(false);
-          return { kind: "not-applied" } as const;
         }
         await hold(true);
         return { kind: "outside-retry-window" } as const;
