@@ -500,6 +500,18 @@ impl ColdCatchup {
                     next_clock_ms: engine.next_clock(input.source)?,
                     authority_deps: engine.authority(input.source)?,
                 };
+                // A live turn can absorb a newer cut while the background
+                // worker still holds this source's pinned snapshot.
+                if turns.is_some()
+                    && old.as_ref().is_some_and(|w| {
+                        w.source_gen == mark.source_gen
+                            && (w.source_space_pos > mark.source_space_pos
+                                || w.source_batch > mark.source_batch
+                                || w.export_rev > mark.export_rev)
+                    })
+                {
+                    continue;
+                }
                 let delta = transient.get(&input.source);
                 let mut plan = Invalidation::between(
                     old.as_ref(),
@@ -557,7 +569,6 @@ impl ColdCatchup {
                     }
                 }
                 Demand::Sustained => {
-                    checkpoint(turns)?;
                     let read = reads.remove(&node.id).unwrap();
                     let total = work.entry(node.id).or_default();
                     if let Some(turns) = turns {
@@ -565,8 +576,17 @@ impl ColdCatchup {
                             persist_background(node, engine, read, updates, outputs, turns, total)?;
                         reads.insert(node.id, next);
                         if !complete {
-                            // A live turn changed the hub. Reevaluate from its
-                            // current watermark before writing another page.
+                            // Replan against the live turn's hub and upstream
+                            // cuts, including any generation changes.
+                            for source in nodes
+                                .iter()
+                                .filter(|n| node.inputs.iter().any(|i| i.source.0 == n.id))
+                            {
+                                checkpoint(Some(turns))?;
+                                let upstream = reads.get_mut(&source.id).unwrap();
+                                *work.entry(source.id).or_default() += upstream.take_work();
+                                *upstream = ParkedRead::open(&source.path)?;
+                            }
                             continue;
                         }
                     } else {
@@ -629,91 +649,70 @@ fn publish(
     Ok(())
 }
 
-/// Each permit covers one bounded transaction. Until every row is durable,
-/// the old watermarks keep interrupted work eligible for replay.
+/// Pages group rows by identity, so only the complete refresh has a
+/// corresponding source position. Publish it in one transaction (STORE-87).
 fn persist_background(
     node: &Node,
     engine: &impl ColdEngine,
     read: ParkedRead,
-    mut updates: Vec<Refresh>,
-    mut outputs: BTreeMap<ExportKey, TransientExportDelta>,
+    updates: Vec<Refresh>,
+    outputs: BTreeMap<ExportKey, TransientExportDelta>,
     turns: &Turns,
     total: &mut Work,
 ) -> HostResult<(ParkedRead, bool)> {
     let head = read.head().clone();
-    let (file, mut epoch) = read.writer_version()?;
+    let version = read.writer_version()?;
     *total += read.take_work();
     drop(read);
-    let mut input = 0;
-    let mut absorbed = 0;
-    loop {
-        let page = updates.get_mut(input).map(|update| {
-            let part = Refresh {
-                input: update.input,
-                invalidation: update.invalidation,
-                watermark: update.watermark.clone(),
-                rows: std::iter::from_fn(|| update.rows.pop_first())
+
+    // Stage pages between permits with no hub reader or writer held.
+    let mut staged = Vec::with_capacity(updates.len());
+    for mut update in updates {
+        let mut pages = Vec::new();
+        loop {
+            checkpoint(Some(turns))?;
+            if update.rows.len() <= CHUNK {
+                pages.push(std::mem::take(&mut update.rows));
+                break;
+            }
+            pages.push(
+                std::iter::from_fn(|| update.rows.pop_first())
                     .take(CHUNK)
                     .collect(),
-            };
-            if update.rows.is_empty() {
-                input += 1;
-            } else {
+            );
+        }
+        staged.push((update, pages));
+    }
+    checkpoint(Some(turns))?;
+    let read = ParkedRead::open(&node.path)?;
+    if read.head() != &head || read.writer_version()? != version {
+        return Ok((read, false));
+    }
+    *total += read.take_work();
+    *total += read.catch_up(|writer| {
+        for (mut update, pages) in staged {
+            for rows in pages {
+                update.rows = rows;
+                engine.persist(node.id, writer, std::slice::from_ref(&update))?;
                 update.invalidation.full = false;
                 update.invalidation.reset_labels = false;
             }
-            part
-        });
-
-        // Publish one export per transaction after all interface rows are
-        // durable. The last page can also cover a bounded set of watermarks.
-        let export = if input == updates.len() {
-            outputs.pop_first()
-        } else {
-            None
-        };
-        let end = if input == updates.len() && outputs.is_empty() {
-            (absorbed + CHUNK).min(updates.len())
-        } else {
-            absorbed
-        };
-        let done = end == updates.len();
-        // Reopen only after the permit so a paused worker holds neither
-        // the hub writer nor a WAL read mark across a live turn.
-        checkpoint(Some(turns))?;
-        let read = ParkedRead::open(&node.path)?;
-        if read.head() != &head || read.writer_version()? != (file, epoch) {
-            return Ok((read, false));
+            writer.absorb(update.input.1, &update.watermark)?;
         }
-        *total += read.take_work();
-        *total += read.catch_up(|writer| {
-            if let Some(part) = &page {
-                engine.persist(node.id, writer, std::slice::from_ref(part))?;
+        for (&key, delta) in &outputs {
+            if delta.full || delta.rows.len() > CHUNK {
+                // A missing revision forces a full downstream refresh
+                // without serializing a large change list under the lock.
+                writer.advance_export(key)?;
+            } else {
+                publish(writer, key, delta)?;
             }
-            if let Some((key, delta)) = &export {
-                if delta.full || delta.rows.len() > CHUNK {
-                    // A missing revision forces a full downstream refresh
-                    // without serializing a large change list under the lock.
-                    writer.advance_export(*key)?;
-                } else {
-                    publish(writer, *key, delta)?;
-                }
-            }
-            for u in &updates[absorbed..end] {
-                writer.absorb(u.input.1, &u.watermark)?;
-            }
-            if done {
-                writer.trim_export_changes()?;
-            }
-            Ok(())
-        })?;
-        absorbed = end;
-        epoch += 1;
-        if done {
-            checkpoint(Some(turns))?;
-            return Ok((ParkedRead::open(&node.path)?, true));
         }
-    }
+        writer.trim_export_changes()?;
+        Ok(())
+    })?;
+    checkpoint(Some(turns))?;
+    Ok((ParkedRead::open(&node.path)?, true))
 }
 
 pub const IDLE_BUDGET: Duration = Duration::from_millis(1);
@@ -791,5 +790,187 @@ impl IdleSweep {
             self.queue.push_back(hub);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::exec_core::{empty, fixture};
+    use binding::Store;
+
+    const SOURCE: SpaceId = [1; 32];
+    const HUB: SpaceId = [2; 32];
+    const KEY: ExportKey = ExportKey {
+        instance: [3; 32],
+        export: 1,
+        params_digest: [0; 32],
+    };
+
+    struct Projection {
+        relation: RelationKey,
+        live: Option<[PathBuf; 2]>,
+        interrupt: bool,
+    }
+
+    impl Projection {
+        fn row(&self, id: u8, value: i64) -> Row {
+            let mut row = empty([id; 32], SOURCE, 0, &[Index::Owner]);
+            row.fields.insert(fixture::KEY.0, Value::Int(value));
+            row
+        }
+    }
+
+    impl ColdEngine for Projection {
+        fn authority(&self, _: Export) -> HostResult<Vec<Authority>> {
+            Ok(vec![])
+        }
+
+        fn next_clock(&self, _: Export) -> HostResult<Option<u64>> {
+            Ok(None)
+        }
+
+        fn reset_translations(&mut self, _: SpaceId) {}
+
+        fn reevaluate(
+            &mut self,
+            _: SpaceId,
+            _: &Snapshot<'_>,
+            inputs: &[Refresh],
+        ) -> HostResult<BTreeMap<ExportKey, TransientExportDelta>> {
+            if let Some([source, hub]) = self.live.take() {
+                let mut mark = inputs[0].watermark.clone();
+                let row = self.row(0, 2);
+                ParkedRead::open(source)?.catch_up(|w| {
+                    w.upsert(self.relation, &row)?;
+                    mark.export_rev = w.advance_export(KEY)?;
+                    Ok(())
+                })?;
+                ParkedRead::open(hub)?.catch_up(|w| {
+                    for r in inputs[0].rows.values().flatten() {
+                        w.upsert(self.relation, r)?;
+                    }
+                    w.upsert(self.relation, &row)?;
+                    w.absorb(KEY, &mark)
+                })?;
+            }
+            Ok(BTreeMap::new())
+        }
+
+        fn persist(&self, _: SpaceId, w: &Writer<'_>, inputs: &[Refresh]) -> binding::Result<()> {
+            for row in inputs[0].rows.values().flatten() {
+                if self.interrupt && row.id == [CHUNK as u8; 32] {
+                    return Err(binding::Error::Format("Interrupted on second page"));
+                }
+                w.upsert(self.relation, row)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn setup(root: &std::path::Path) -> ([Node; 2], Projection) {
+        let plan = fixture::fixture();
+        let relation = RelationKey {
+            lineage: plan.header.lineage,
+            relation: fixture::REL,
+        };
+        let engine = Projection {
+            relation,
+            live: None,
+            interrupt: false,
+        };
+        let mut nodes = [SOURCE, HUB].map(|id| {
+            let path = root.join(id[0].to_string());
+            let mut store = Store::open(&path).unwrap();
+            store.install_plan(&plan).unwrap();
+            if id == SOURCE {
+                store
+                    .write(|w| {
+                        for n in 0..=CHUNK {
+                            w.upsert(relation, &engine.row(n as u8, 1))?;
+                        }
+                        w.advance_export(KEY)?;
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            store.park().unwrap();
+            Node {
+                id,
+                path,
+                inputs: vec![],
+            }
+        });
+        nodes[1].inputs.push(Input {
+            source: (SOURCE, KEY),
+            bucket_ms: None,
+            ranges: vec![BoundRange {
+                relation,
+                index: Index::Owner,
+                visibility: 0,
+                prefix: vec![],
+                lower: vec![],
+                upper: vec![],
+            }],
+        });
+        (nodes, engine)
+    }
+
+    fn run(nodes: &[Node], engine: &mut Projection) -> HostResult<()> {
+        let mut cold = ColdCatchup::default();
+        thread::scope(|scope| {
+            let mut job = cold.background(scope, nodes, 100, engine)?;
+            while job.resume(Instant::now() + IDLE_BUDGET, || true)?.is_none() {}
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn background_retry_preserves_the_revision_absorbed_by_a_live_turn() {
+        let root = tempfile::tempdir().unwrap();
+        let (nodes, mut engine) = setup(root.path());
+        engine.live = Some(nodes.each_ref().map(|node| node.path.clone()));
+        run(&nodes, &mut engine).unwrap();
+        let hub = ParkedRead::open(&nodes[1].path).unwrap();
+        let snapshot = hub.snapshot();
+        let mark = snapshot.watermark(SOURCE, KEY).unwrap().unwrap();
+        assert_eq!(mark.export_rev, 2);
+        assert_eq!(
+            snapshot.get(engine.relation, &[0; 32]).unwrap(),
+            Some(engine.row(0, 2))
+        );
+    }
+
+    #[test]
+    fn interrupted_background_refresh_keeps_rows_and_watermark_together() {
+        let root = tempfile::tempdir().unwrap();
+        let (nodes, mut engine) = setup(root.path());
+        engine.interrupt = true;
+        let error = run(&nodes, &mut engine).unwrap_err();
+        assert!(
+            error.to_string().contains("Interrupted on second page"),
+            "{error}"
+        );
+        let hub = ParkedRead::open(&nodes[1].path).unwrap();
+        assert_eq!(hub.snapshot().watermark(SOURCE, KEY).unwrap(), None);
+        assert_eq!(hub.snapshot().get(engine.relation, &[0; 32]).unwrap(), None);
+        drop(hub);
+        engine.interrupt = false;
+        run(&nodes, &mut engine).unwrap();
+        let hub = ParkedRead::open(&nodes[1].path).unwrap();
+        assert_eq!(
+            hub.snapshot()
+                .watermark(SOURCE, KEY)
+                .unwrap()
+                .unwrap()
+                .export_rev,
+            1
+        );
+        for n in 0..=CHUNK {
+            assert_eq!(
+                hub.snapshot().get(engine.relation, &[n as u8; 32]).unwrap(),
+                Some(engine.row(n as u8, 1))
+            );
+        }
     }
 }

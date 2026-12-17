@@ -137,6 +137,15 @@ impl RuleWatch {
         {
             return Err("Invalid rule occurrence order".into());
         }
+        // A replay can start before the local cursor. Save the quiet
+        // prefix up to the first outstanding firing in each generation.
+        for segment in pending.chunk_by(|a, b| a.key.origin_gen == b.key.origin_gen) {
+            let first = &segment[0];
+            let ack = self.acked_by_gen.get_mut(&first.key.origin_gen).unwrap();
+            ack.verified_through_batch = ack
+                .verified_through_batch
+                .max(first.batch.saturating_sub(1));
+        }
         db.save_watch(peer, self)?;
         let mut remaining = pending.as_slice();
         while !remaining.is_empty() {
@@ -298,4 +307,70 @@ impl Peer {
 
 fn watch_error(failure: Failure) -> Box<dyn std::error::Error + Send + Sync> {
     format!("Rule watch failed {failure:?}").into()
+}
+
+#[cfg(test)]
+#[test]
+fn replay_verifies_quiet_batches_before_a_failed_firing() {
+    use commonfabric_core_kernel::{FactoredLabel, Label};
+    use commonfabric_core_store::{binding::Store, two_commit::encode_label, watermarks::RetryKey};
+
+    let root = tempfile::tempdir().unwrap();
+    let db = Catalog::open(root.path(), false).unwrap();
+    let peer = [4; 32];
+    let mut watch = RuleWatch {
+        source_space: [1; 32],
+        consumer: [2; 32],
+        watch: [3; 32],
+        source_gen: 0,
+        acked_by_gen: [(0, Ack::default())].into(),
+        latest_state: false,
+    };
+    let label = encode_label(&FactoredLabel::try_from(Label::default()).unwrap()).unwrap();
+    let mut source = Store::open_in_memory().unwrap();
+    source
+        .write(|tx| {
+            for batch in [1, 5] {
+                tx.retain_occurrence(
+                    watch.watch,
+                    &Occurrence {
+                        key: RetryKey {
+                            source_space: watch.source_space,
+                            origin_gen: 0,
+                            source_pos: batch,
+                            ordinal: 0,
+                        },
+                        batch,
+                        before_label: None,
+                        after_label: Some(label.clone()),
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let wake = |w: &RuleWatch, end, floor| {
+        source
+            .read(|s| Ok(w.reconcile(s, end, end, floor)))
+            .unwrap()
+            .unwrap()
+    };
+    let replay = wake(&watch, 5, 0);
+    let first = wake(&watch, 1, 0);
+    watch.drain(&db, peer, first, |_, _| Ok(())).unwrap();
+    let error = watch
+        .drain(&db, peer, replay, |events, _| {
+            assert_eq!(events[0].batch, 5);
+            Err("interrupted".into())
+        })
+        .unwrap_err();
+    assert_eq!(error.to_string(), "interrupted");
+    let mut saved = db.watches(peer).unwrap().pop().unwrap();
+    assert_eq!(saved.acked_by_gen[&0].last, Some((1, 0)));
+    assert_eq!(saved.acked_by_gen[&0].verified_through_batch, 4);
+    let retry = wake(&saved, 5, 5);
+    assert_eq!(retry.events.len(), 1);
+    assert_eq!(retry.events[0].batch, 5);
+    saved.drain(&db, peer, retry, |_, _| Ok(())).unwrap();
+    assert_eq!(saved.acked_by_gen[&0].verified_through_batch, 5);
 }

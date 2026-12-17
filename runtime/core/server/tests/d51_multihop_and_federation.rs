@@ -376,6 +376,7 @@ struct Engine {
     resets: Vec<SpaceId>,
     values: Rows,
     persisted: Cell<Vec<usize>>,
+    evaluated: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl ColdEngine for Engine {
@@ -397,6 +398,9 @@ impl ColdEngine for Engine {
         let u = &inputs[0];
         self.refreshed.push((id, u.invalidation, u.rows.len()));
         self.values = u.rows.clone();
+        if let Some(signal) = self.evaluated.take() {
+            signal.send(())?;
+        }
         if self.values.is_empty() {
             return Ok(BTreeMap::new());
         }
@@ -879,7 +883,7 @@ fn advances_while_a_hub_is_paused_schedule_one_fresh_snapshot() {
 }
 
 #[test]
-fn live_writer_commits_between_background_pages_before_the_watermark_advances() {
+fn live_writer_commits_before_background_rows_and_watermark_publish_together() {
     let root = tempfile::tempdir().unwrap();
     let mut nodes = vec![];
     for space in [C, B] {
@@ -918,7 +922,11 @@ fn live_writer_commits_between_background_pages_before_the_watermark_advances() 
         });
     }
 
-    let mut engine = Engine::default();
+    let (signal, evaluated) = std::sync::mpsc::channel();
+    let mut engine = Engine {
+        evaluated: Some(signal),
+        ..Default::default()
+    };
     let mut cold = ColdCatchup::default();
     let path = &nodes[1].path;
     std::thread::scope(|scope| {
@@ -929,13 +937,11 @@ fn live_writer_commits_between_background_pages_before_the_watermark_advances() 
             .unwrap()
             .is_none()
         {
-            if job.running() || wrote {
+            if job.running() || wrote || evaluated.try_recv().is_err() {
                 continue;
             }
             let hub = ParkedRead::open(path).unwrap();
-            if hub.snapshot().get(REL, &id(0)).unwrap().is_none() {
-                continue;
-            }
+            assert!(hub.snapshot().get(REL, &id(0)).unwrap().is_none());
             assert!(hub.snapshot().get(REL, &id(16)).unwrap().is_none());
             assert!(hub.snapshot().watermark(C, KEY).unwrap().is_none());
             drop(hub);
@@ -961,9 +967,11 @@ fn live_writer_commits_between_background_pages_before_the_watermark_advances() 
         assert!(wrote);
     });
     assert_eq!(engine.refreshed.len(), 2);
-    assert_eq!(engine.persisted.into_inner(), [16, 16, 16, 3]);
+    assert_eq!(engine.persisted.into_inner(), [16, 16, 3]);
     let hub = ParkedRead::open(path).unwrap();
     assert!(hub.snapshot().watermark(C, KEY).unwrap().is_some());
+    assert!(hub.snapshot().get(REL, &id(0)).unwrap().is_some());
+    assert!(hub.snapshot().get(REL, &id(16)).unwrap().is_some());
     assert!(hub.snapshot().get(REL, &id(34)).unwrap().is_some());
     assert!(hub.snapshot().get(REL, &id(99)).unwrap().is_some());
 }
