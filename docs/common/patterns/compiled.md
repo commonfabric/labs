@@ -56,6 +56,11 @@ that should be reachable only through the UI.
 | `PerSession<T>` | A local draft or selection for this session. |
 | `Presence<T>` | A transient publication such as a cursor. Read live entries with `present(field)` and clear your own by assigning `undefined`. |
 
+The [live status example](../../../patterns/examples/presence-status/main.tsx)
+shows one entry per session, including separate tabs of the same principal.
+In `cf test`, publishing renews the session's one-hour presence lease.
+Use `wait({ hours: 1 })` to expire idle entries.
+
 Scope decides which state is selected. A confidentiality label limits who can
 read a value and follows it into derived results. For a private draft use
 `PerUser<Confidential<Default<string, "">, Private>>` where `Private` is
@@ -74,7 +79,9 @@ space and change its membership.
 Test removal from the audience as well as admission. A view filter alone
 cannot enforce confidentiality.
 
-Use `RequiresOwner<Event>` on a handler to restrict a verb to owners.
+By default, `handler` requires writer access. Writers and owners can run it,
+and readers are automatically blocked. Use `RequiresOwner<Event>` only for
+owner-only actions that must also exclude writers.
 `myRole()` can guide the view. For a write requiring review, wrap the
 protected field in `TrustedActionWrite<T, typeof commit>`, bind the named
 handler to the reviewed control and configure the deployment's

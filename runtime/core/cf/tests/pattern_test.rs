@@ -1437,3 +1437,86 @@ export const refs = test("instance arguments", t => {
     .unwrap();
     assert!(run(dir.path(), &["main.test.ts"], 0).contains("PASS instance arguments"));
 }
+
+#[test]
+fn user_roles_limit_reads_to_the_bound_principal_or_roster() {
+    let dir = scenario(
+        r#"import { Confidential, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+type State = {
+  recipient: Principal;
+  team: Principal[];
+  note: Confidential<string, readonly [UserRole<"recipient">]>;
+  announcement: Confidential<string, readonly [UserRole<"team">]>;
+};
+export default pattern((s: PatternState<State>) => ({
+  note: s.note, announcement: s.announcement
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import Inbox from "./main.tsx";
+export const access = test("only the recipient reads the note", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const inbox = Inbox({ recipient: ben, team: [ada, ben], note: "hello", announcement: "news" });
+  return [
+    ben.sees(inbox.note, "hello"),
+    ada.sees(inbox.announcement, "news"),
+    ben.sees(inbox.announcement, "news"),
+    ada.sees(inbox.note, "hello"),
+  ];
+});
+export const team = test("only the roster reads the announcement", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const cam = t.reader("Cam");
+  const inbox = Inbox({ recipient: cam, team: [ada, ben], note: "hello", announcement: "news" });
+  return [
+    cam.sees(inbox.note, "hello"),
+    cam.sees(inbox.announcement, "news"),
+  ];
+});"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let tests = report["tests"].as_array().unwrap();
+    assert_eq!(tests.len(), 2);
+    for (test, denied) in tests.iter().zip([
+        r#"ada.sees(inbox.note, "hello")"#,
+        r#"cam.sees(inbox.announcement, "news")"#,
+    ]) {
+        assert_eq!(test["failure"]["step"], denied, "{report}");
+        assert_eq!(test["failure"]["detail"], "query refused: Refused");
+    }
+}
+
+#[test]
+fn private_presence_is_visible_only_to_sessions_of_the_publisher() {
+    let dir = scenario(
+        r#"import { Confidential, CurrentPrincipal, handler, pattern, PatternState, Presence, present, UI } from "@commonfabric/pattern-language";
+type Private = readonly [
+  { type: "https://commonfabric.org/cfc/atom/User"; subject: CurrentPrincipal },
+  { type: "https://commonfabric.org/cfc/atom/DisplayableToUser"; subject: CurrentPrincipal }
+];
+type State = { status: Presence<Confidential<string, Private>> };
+const publish = handler<void, State>((_, s) => { s.status = "Busy"; });
+export default pattern((s: PatternState<State>) => ({
+  [UI]: <div>
+    <button onClick={publish(s)}>Publish</button>
+    {present(s.status).map(entry => <p>{entry.value}</p>)}
+  </div>
+}));"#,
+        r#"import { button, control, test } from "@commonfabric/pattern-language/test";
+import Status from "./main.tsx";
+export const access = test("private presence", t => {
+  const ada = t.owner("Ada");
+  const tab = ada.session("Other tab");
+  const ben = t.reader("Ben");
+  const app = Status({});
+  return [
+    ada.presses(button("Publish")),
+    tab.sees(control("p", "").textContent, "Busy"),
+    ben.sees(control("p", "").count, 0),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}

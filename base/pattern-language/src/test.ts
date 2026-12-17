@@ -4,18 +4,78 @@ import type { BlobRef, InstanceRef, Principal, Verb } from "./authoring.ts";
 
 declare const step: unique symbol;
 declare const selector: unique symbol;
+declare const observation: unique symbol;
 declare const subset: unique symbol;
 
 /** A declaration interpreted in source order by the native runner. */
 type Step = { readonly [step]: true };
 
 /** A control in one instance's rendered view. */
-type Control = { readonly [selector]: true };
+type Selector = { readonly [selector]: true };
+
+/** A rendered property evaluated by `sees()` in the acting session. */
+type Observation<T> = { readonly [observation]: T };
+
+/** A single match or every match in template order. */
+type Property<T, All extends boolean> = Observation<
+  All extends true ? readonly T[] : T
+>;
+
+/** Rendered properties and attributes exposed by the native test compiler. */
+type Properties<All extends boolean> = {
+  /** Number of matches, available only on the selector. */
+  readonly count: Observation<All extends true ? never : number>;
+
+  /** Text of the projected children. */
+  readonly textContent: Property<string, All>;
+
+  /** Serialized class attribute. */
+  readonly className: Property<string, All>;
+
+  /** Serialized inline style and individual declarations. */
+  readonly style: Property<string, All> & {
+    readonly [key: string]: Property<string, All>;
+  };
+
+  /** Empty state message. */
+  readonly message: Property<string, All>;
+
+  /** Link preview destination. */
+  readonly url: Property<string, All>;
+
+  /** Text claim on an authorship component. */
+  readonly requiredTextIntegrity: Property<{
+    kind: "authored-by";
+    subject: string | Principal;
+  }, All>;
+
+  /** Confidentiality ceiling of a render boundary. */
+  readonly maxConfidentiality: Property<readonly unknown[], All>;
+
+  /** Verdict for the projected text and its labels. */
+  readonly authorshipState: Property<
+    "verified" | "unverified" | "unknown",
+    All
+  >;
+} & {
+  /** Other attributes carry scalar values. */
+  readonly [attribute: string]: Property<string | number | boolean, All>;
+};
+
+/** A selector with observations for unique and repeated matches. */
+type Control = Selector & Properties<false> & {
+  /** Properties of every match. */
+  readonly all: Properties<true>;
+};
 
 /** The exports visible to the principal performing this step. */
 interface Reads {
   /** Reads a value or evaluates a parameterized query at this step. */
-  read<T>(output: T extends (...args: never[]) => unknown ? never : T): T;
+  read<T>(
+    output: T extends
+      Selector | Observation<unknown> | ((...args: never[]) => unknown) ? never
+      : T,
+  ): T;
   read<P, R>(
     query: ((parameters: P) => R) & (R extends void ? never : unknown),
     parameters: NoInfer<P>,
@@ -93,18 +153,18 @@ interface Actor extends Principal {
 
   /** Compares a view's current value. */
   sees<T>(
-    output: T extends (...args: never[]) => unknown ? never : T,
-    expected: NoInfer<Expected<T>>,
+    output: T extends Selector | ((...args: never[]) => unknown) ? never : T,
+    expected: NoInfer<Expected<T extends Observation<infer V> ? V : T>>,
   ): Step;
 
   /** Sets a visible field's value. */
-  fills(target: Control, value: AtStep<string | number | boolean>): Step;
+  fills(target: Selector, value: AtStep<string | number | boolean>): Step;
 
   /** Activates a visible control through its binding. */
-  presses(target: Control): Step;
+  presses(target: Selector): Step;
 
   /** Requires the control to be absent for this principal. */
-  lacks(target: Control): Step;
+  lacks(target: Selector): Step;
 }
 
 /** The roles available when declaring a test. */

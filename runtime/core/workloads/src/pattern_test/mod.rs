@@ -223,6 +223,8 @@ pub fn run_test_plan(plan: &TestPlan, seed: u64, dump_dir: Option<&Path>) -> Rep
 
 struct SessionRow {
     row: Row,
+    // First publication number and labeled value for each active field.
+    publications: Map<FieldId, (u64, Datum)>,
     order: Option<(u64, TimedLabel)>,
 }
 
@@ -241,6 +243,7 @@ struct Runner<'a> {
     members: Vec<commonfabric_core_exec::runtime::SpaceMember>,
     // Steps and ephemeral rows use session indices. Durable rows use the principal.
     session_principals: Vec<usize>,
+    presence_leases: Map<usize, i64>,
     instances: Vec<Instance<'a>>,
     store: effects::Writer,
     effects: effects::Effects,
@@ -304,6 +307,7 @@ impl Runner<'_> {
             }
             Action::Wait(ms) => {
                 self.time = self.time.checked_add(*ms).ok_or("clock overflow")?;
+                self.expire_presence();
                 self.settle()
             }
             Action::See(actor, target, params, expected) => {

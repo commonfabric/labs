@@ -3,7 +3,7 @@
 use super::*;
 use commonfabric_core_exec::{
     Refusal,
-    cfc::Session,
+    cfc::{Session, readable, resolve_readers},
     client::views,
     eval::{OutputRow, QueryBindings},
     runtime::{
@@ -16,14 +16,15 @@ use commonfabric_core_server::exec_core::composition::Frame;
 use commonfabric_core_store::{
     binding,
     events::{Admission, EventTarget},
+    instances::{Binding, Source},
+    labels::LabelStore,
     log::{EventOutcome, LoggedArgument},
     schema::{
-        RelationKey,
+        RelationKey, Value as Stored,
         outcome::{Outcome as Receipt, Reason},
     },
     sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer, text::Field},
 };
-use commonfabric_core_store::{instances::Source, labels::LabelStore};
 
 /// DATA-43 test creation accepts an empty Members input. Keep its
 /// existence separate from the instance's ordinary scalar fields.
@@ -102,49 +103,79 @@ fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u8; 32] {
     }
 }
 
-// Resolve CurrentPrincipal with the authenticated viewer. The core checks
-// static declarations, handler identities and access to the resulting label.
+/// Reads a public principal or roster from the instance's creation bindings.
+fn role_members(binding: &Binding, public: u32) -> Result<Vec<String>> {
+    fn principal(value: &Stored) -> Result<String> {
+        let (Stored::Text(bytes) | Stored::Opaque(bytes)) = value else {
+            return Err("expected a principal".into());
+        };
+        let name = Text::from_index_key(bytes).map_err(debug)?;
+        String::from_utf16(&name.to_utf16()).map_err(debug)
+    }
+    let Source::Value(value) = &binding.source else {
+        return Err("expected a literal role input".into());
+    };
+    if value.label != public {
+        return Err("role input not available".into());
+    }
+    match &value.value {
+        Stored::Array(items) => items
+            .iter()
+            .map(|v| principal(v.as_ref().ok_or("missing principal")?))
+            .collect(),
+        v => Ok(vec![principal(v)?]),
+    }
+}
+
+/// Resolves dynamic clauses as a whole so static alternatives keep their
+/// disjunctive meaning. The executor binds independent module and static clauses.
 fn principal_bindings(
     plan: &ExecutablePlan,
     viewer: &str,
+    inputs: &Map<InputId, Binding>,
+    public: u32,
     labels: &mut LabelDictionary,
     classes: &mut Map<u32, TimedLabel>,
 ) -> Result<Map<PolicyId, u32>> {
     let mut bindings = Map::new();
+    let mut roles = Map::new();
     for (&id, policy) in &plan.policies {
-        let mut label = Label::default();
-        let mut dynamic = false;
+        let mut clauses = PlanKeys::new();
         for clause in &policy.confidentiality.clauses {
-            let mut alternatives = vec![];
+            let mut dynamic = false;
+            let mut alternatives = PlanKeys::new();
             for mut atom in clause.alternatives.iter().cloned() {
-                if atom.kind == atom_kind::MODULE_POLICY {
-                    // Resolved by the executor against the authenticated space.
-                    continue;
-                }
-                for parameter in &mut atom.parameters {
-                    if matches!(
-                        parameter,
-                        AtomParameter::Context {
-                            value: ContextValue::Principal
-                        }
-                    ) {
+                match atom.parameters.as_mut_slice() {
+                    [AtomParameter::Input { input }] => {
+                        let binding = inputs.get(input).ok_or("missing role input")?;
+                        roles.insert(*input, role_members(binding, public)?);
+                        dynamic = true;
+                    }
+                    [
+                        parameter @ AtomParameter::Context {
+                            value: ContextValue::Principal,
+                        },
+                    ] => {
+                        // The viewer also binds Service and DisplayableToUser.
                         *parameter = AtomParameter::Principal {
                             value: viewer.into(),
                         };
                         dynamic = true;
                     }
+                    _ => {}
                 }
-                alternatives.push(
-                    commonfabric_core_exec::cfc::lower_atom(atom)
-                        .map_err(debug)?
-                        .ok_or("unresolved confidentiality atom")?,
-                );
+                alternatives.insert(atom);
             }
-            if !alternatives.is_empty() || clause.alternatives.is_empty() {
-                label.confidentiality.push(alternatives);
+            if dynamic {
+                clauses.insert(PolicyClause { alternatives });
             }
         }
-        if dynamic {
+        if !clauses.is_empty() {
+            let label = Label {
+                confidentiality: resolve_readers(&Confidentiality { clauses }, viewer, &roles)
+                    .map_err(debug)?,
+                ..Default::default()
+            };
             // Reserve a snapshot-local class above the durable classes in use.
             let class = classes
                 .keys()
@@ -277,6 +308,46 @@ fn restore_text(
         .map_err(debug)
 }
 
+impl SessionRow {
+    /// Keeps an entry's identity across replacements. Clearing it or losing
+    /// the lease makes the next publication a new entry.
+    fn publish(
+        &mut self,
+        previous: Option<&Self>,
+        relation: RelationId,
+        ingress: u64,
+        snapshot: &Snapshot,
+        labels: &mut LabelDictionary,
+    ) -> Result<()> {
+        for (&field, datum) in &self.row.fields {
+            let declared = &snapshot.world.field_labels[&(relation, field)];
+            if matches!(*datum.value, Value::Undefined)
+                || !labels
+                    .can_access_id(&snapshot.display, declared)
+                    .map_err(debug)?
+                || !labels
+                    .can_write_ids(&datum.label, declared)
+                    .map_err(debug)?
+            {
+                continue;
+            }
+            let mut value = match &*datum.value {
+                Value::Some(inner) => inner.clone(),
+                _ => datum.clone(),
+            };
+            // Retain the publisher's floor even for a public literal when
+            // CurrentPrincipal resolves differently for the recipient.
+            let label = labels.join_ids(&datum.label, declared).map_err(debug)?;
+            value.label = labels.join_ids(&value.label, &label).map_err(debug)?;
+            let number = previous
+                .and_then(|row| row.publications.get(&field))
+                .map_or(ingress, |(number, _)| *number);
+            self.publications.insert(field, (number, value));
+        }
+        Ok(())
+    }
+}
+
 impl Runner<'_> {
     fn role(&self, actor: usize) -> Option<space::Role> {
         space::role(
@@ -369,6 +440,60 @@ impl Runner<'_> {
             .map_err(debug)
     }
 
+    /// Test sessions renew on publication. Advancing the clock sends no
+    /// heartbeats, so an expired lease drops its entries across all instances.
+    pub(super) fn expire_presence(&mut self) {
+        self.presence_leases.retain(|actor, expiry| {
+            if self.time < *expiry {
+                return true;
+            }
+            for instance in &mut self.instances {
+                if let Some(rows) = instance.sessions.get_mut(actor) {
+                    let plan = instance.plan.verified();
+                    rows.retain(|key, _| !plan.relations[&key.relation].presence());
+                }
+            }
+            false
+        });
+    }
+
+    /// The evaluator reads the local entry from the session row and reserves
+    /// entry zero for it. Other tabs of the same principal are remote entries.
+    fn project_presence(
+        &mut self,
+        actor: usize,
+        index: usize,
+        snapshot: &mut Snapshot,
+    ) -> Result<()> {
+        let instance = &self.instances[index];
+        let world = &mut snapshot.world;
+        for &peer in self.presence_leases.keys() {
+            if peer == actor {
+                continue;
+            }
+            let principal = self.actors[self.session_principals[peer]].key.did();
+            for (key, state) in instance.sessions.get(&peer).into_iter().flatten() {
+                let relation = key.relation;
+                for (&field, (number, value)) in &state.publications {
+                    let declared = &world.field_labels[&(relation, field)];
+                    if self
+                        .labels
+                        .can_access_id(&snapshot.display, declared)
+                        .map_err(debug)?
+                        && readable(value, &snapshot.display, &mut self.labels).map_err(debug)?
+                    {
+                        world
+                            .presence
+                            .entry(FieldUse { relation, field })
+                            .or_default()
+                            .insert(*number, (principal.as_str().into(), value.clone()));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn local_snapshot(&mut self, actor: usize, index: usize) -> Result<Snapshot> {
         let instance = &self.instances[index];
         let plan = instance.plan.verified();
@@ -420,8 +545,14 @@ impl Runner<'_> {
             principal: principal.key.did().to_string(),
         };
         classes.insert(self.public, self.labels.public());
-        let bindings =
-            principal_bindings(&plan, &browser.principal, &mut self.labels, &mut classes)?;
+        let bindings = principal_bindings(
+            &plan,
+            &browser.principal,
+            &inputs,
+            self.public,
+            &mut self.labels,
+            &mut classes,
+        )?;
         let space = commonfabric_core_identity::derive_child_seed(&self.seed, "space");
         let mut policy = client::BrowserPolicy {
             viewer_role: self.role(actor),
@@ -516,7 +647,8 @@ impl Runner<'_> {
         let mut world = client::materialize(&policy, &plan, rows, &mut self.labels, &classes)
             .map_err(|e| format!("policy resolution: {e:?}"))?;
         restore_text(&self.store, &plan, &mut world, &mut self.labels, &durable)?;
-        for (key, SessionRow { row, order }) in instance.sessions.get(&actor).into_iter().flatten()
+        for (key, SessionRow { row, order, .. }) in
+            instance.sessions.get(&actor).into_iter().flatten()
         {
             world.rows.insert(key.clone(), row.clone());
             world
@@ -535,6 +667,7 @@ impl Runner<'_> {
         };
         if policy.viewer_role.is_some_and(space::Role::can_read) {
             instance.project_children(&mut snapshot, browser, &policy, &mut self.labels)?;
+            self.project_presence(actor, index, &mut snapshot)?;
         }
         Ok(snapshot)
     }
@@ -1361,11 +1494,21 @@ impl Runner<'_> {
                 Some(SessionRow {
                     row: row.clone(),
                     order,
+                    publications: Map::new(),
                 }),
             ));
         }
         for entry in changes.iter().filter(|entry| entry.text.is_some()) {
             class(&entry.label)?;
+        }
+        for (key, edit) in &mut edits {
+            if role >= space::Role::Writer
+                && plan.relations[&key.relation].presence()
+                && let Some(row) = edit
+            {
+                let previous = instance.sessions.get(&actor).and_then(|rows| rows.get(key));
+                row.publish(previous, key.relation, ingress, &snap, &mut self.labels)?;
+            }
         }
         let mut sequencer = Sequencer::open(&mut self.store, Default::default()).map_err(debug)?;
         if let Disposition::Committed { positions, .. } = &mut disposition {
@@ -1467,6 +1610,12 @@ impl Runner<'_> {
             }
             let rows = instance.sessions.entry(actor).or_default();
             for (k, edit) in edits {
+                if plan.relations[&k.relation].presence() {
+                    let lease =
+                        commonfabric_core_server::lifecycle::SessionConfig::default().lifetime_ms;
+                    self.presence_leases
+                        .insert(actor, self.time.saturating_add(lease as i64));
+                }
                 if let Some(v) = edit {
                     rows.insert(k, v);
                 } else {

@@ -342,6 +342,7 @@ pub(super) fn open<'a>(
         actors,
         members,
         session_principals: sessions,
+        presence_leases: Map::new(),
         instances,
         store,
         labels,

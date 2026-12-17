@@ -29,7 +29,21 @@ export const sample = test("count votes", (t) => {
   ada.sees(p.tally, [{ votes: "two" }]);
   // @ts-expect-error A verb is not a query.
   ada.sees(p.vote, undefined).given({ flavor: "a" });
+  // @ts-expect-error Rendered text is a string.
+  ada.sees(control("status", "Tally").textContent, 2);
+  // @ts-expect-error Count applies to the selector itself.
+  ada.sees(button("Add").all.count, [1]);
+  ada.sees(p.flavors, ({ read }) => {
+    // @ts-expect-error Only instance exports are available to read().
+    read(button("Add").textContent);
+    return [];
+  });
   return [
+    ada.sees(control("status", "Tally").textContent, "Two"),
+    ada.sees(button("Add").style.backgroundColor, "blue"),
+    ada.sees(button("Add").all.style.color, ["white"]),
+    ada.sees(field("New flavor").count, 1),
+    ada.sees(control("p", "").all.textContent, ["Tea"]),
     ada.fills(field("New flavor"), "plum"),
     ada.presses(button("Add", p)),
     t.stranger("eve").lacks(control("button", "Add")),
