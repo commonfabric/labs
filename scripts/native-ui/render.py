@@ -114,8 +114,10 @@ def shell(tree, cfg, receipt):
     return (token, review, cfg["verbs"][template["verb"]])
 
 
-def stream(app, target):
-    if not app.isalnum() or target not in ("terminal", "swiftUI", "web"):
+def stream(app, target, focus="0"):
+    if focus != "0" and target != "gpu":
+        raise ValueError("Unexpected focus")
+    if not app.isalnum() or target not in ("terminal", "swiftUI", "web", "gpu"):
         raise ValueError("Unknown target")
     cfg = json.loads((D / f"{app}-{target}.json").read_text())
     if cfg.get("template"):
@@ -152,7 +154,7 @@ def stream(app, target):
             op="follow",
             address=cfg["follow"],
             count=1,
-            parameters=struct.pack("<IBd", 1, 3, 0).hex(),
+            parameters=struct.pack("<IBd", 1, 3, int(focus)).hex(),
         )
         tree = review = None
         pending = set()

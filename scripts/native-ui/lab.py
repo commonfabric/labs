@@ -34,6 +34,12 @@ if __name__ == "__main__":
     description = call("describe", board)
     (D / "interface.json").write_text(json.dumps(description))
     print("Exports:", [e["name"] for e in description["exports"]])
+    if "--snapshot" in sys.argv:
+        sp.run(
+            [sys.executable, "populate.py", sys.argv[sys.argv.index("--snapshot") + 1]],
+            check=True,
+        )
+        sys.exit()
     sample = [
         (
             "Mira",
@@ -51,6 +57,12 @@ if __name__ == "__main__":
             "I want to check another discussion and come back to the paragraph I was writing. Should Back keep my draft?",
         ),
     ]
+    seed = []
+    if "--gpu" in sys.argv or "--verify-gpu" in sys.argv:
+        seed = json.loads((E / "sample.json").read_text())
+        sample = [item[:3] for item in seed]
+    directory = [[i, t] for i, (_, t, _) in enumerate(sample, 1)]
+    (D / "directory.json").write_text(json.dumps(directory[::-1]))
     r = call(
         "call",
         board + "/file",
@@ -58,3 +70,15 @@ if __name__ == "__main__":
     )
     print("seed:", r["status"])
     print(str(call("read", board + "/activity")["edits"])[:360])
+    if seed:
+        from wire import one, read, dispatch
+
+        rows = []
+        for i, entry in enumerate(seed, 1):
+            article = one(read(board + "/detail", {"number": i, "start": 0}))["4"][0][
+                "0"
+            ]
+            rows.extend(
+                {"0": a, "1": [], "2": False, "3": t, "4": article} for a, t in entry[3]
+            )
+        result = dispatch(board + "/comment", {"rows": rows})

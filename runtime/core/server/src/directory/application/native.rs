@@ -249,7 +249,10 @@ fn compose(
         return Some(None);
     };
     let name = String::from_utf16(&output.name.current.to_utf16()).ok()?;
-    if !matches!(name.as_str(), "[UIterminal]" | "[UIswift]" | "webPanel") {
+    if !matches!(
+        name.as_str(),
+        "[UIterminal]" | "[UIswift]" | "[UIgpu]" | "webPanel"
+    ) {
         return Some(None);
     }
     let file = std::path::PathBuf::from(&dir).join(hex(&p.policy.instance));
@@ -365,7 +368,43 @@ fn compose(
                 scope.see(&result.existence)?;
                 if e[0] == "rows" {
                     let mut rows = vec![];
-                    for row in result.rows.iter().take(e[3].as_u64()?.min(50) as usize) {
+                    let limit = e[3].as_u64()?.min(50) as usize;
+                    let mut window = Vec::new();
+                    // An imported fixture keeps its public navigation order even
+                    // when replay gives its rows new activity timestamps.
+                    let page = &cfg["windows"][&name];
+                    if page["view"] == *x {
+                        let order = page["order"].as_array()?;
+                        let size = (page["size"].as_u64()? as usize).min(limit);
+                        let field = Text::from(page["field"].as_str()?);
+                        let column = columns.values().find(|f| f.name.current == field)?;
+                        let pos = if let Some(n) = cursor {
+                            order
+                                .iter()
+                                .position(|v| v.as_f64().map(f64::to_bits) == Some(n.bits()))?
+                        } else {
+                            0
+                        };
+                        let start = pos.checked_div(size)? * size;
+                        let mut index = BTreeMap::new();
+                        for row in result.rows.iter() {
+                            scope.see(&row.record.label)?;
+                            let cell = row.field(column.field).ok()?;
+                            scope.see(&cell.label)?;
+                            let Value::Number(n) = &*cell.value else {
+                                return None;
+                            };
+                            if index.insert(n.bits(), row).is_some() {
+                                return None;
+                            }
+                        }
+                        for id in order.iter().skip(start).take(size) {
+                            window.push(*index.get(&id.as_f64()?.to_bits())?);
+                        }
+                    } else {
+                        window.extend(result.rows.iter().take(limit));
+                    }
+                    for row in window {
                         scope.see(&row.record.label)?;
                         let mut fields = BTreeMap::new();
                         for k in keys(&e[2]["fields"])? {

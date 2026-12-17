@@ -26,7 +26,7 @@ catalog = {
     "sources": providers,
     "trusted": {},
     "external": {},
-    "names": {"terminal": "Noor", "swiftUI": "Eli", "web": "Ada"},
+    "names": {"terminal": "Noor", "swiftUI": "Eli", "web": "Ada", "gpu": "You (local)"},
 }
 apps = [("topics", "presentation"), ("studio", "control")]
 if "--verify" in sys.argv:
@@ -45,11 +45,22 @@ for alias, app in apps:
         "source": source,
         "plan": desc["plan_hash"],
         "providerPlan": call("describe", source)["plan_hash"],
-        "verbs": ["comment"] if alias == "topics" else ["setLevel", "lock"],
+        "verbs": ["comment", "update"] if alias == "topics" else ["setLevel", "lock"],
     }
     catalog["trusted"].setdefault(lineage, grant)
     if alias == "topics":
-        catalog["external"][source] = {key: lineage for key in ["terminal", "swiftUI"]}
+        directory = json.loads((D / "directory.json").read_text())
+        grant["windows"] = {
+            "[UIgpu]": {
+                "view": "activity",
+                "field": "number",
+                "order": [row[0] for row in directory],
+                "size": 7,
+            }
+        }
+        catalog["external"][source] = {
+            key: lineage for key in ["terminal", "swiftUI", "gpu"]
+        }
     (D / "catalog.json").write_text(json.dumps(catalog))
     from link import register
 

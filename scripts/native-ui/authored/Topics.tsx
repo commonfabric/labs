@@ -4,6 +4,7 @@ import {
   type InstanceRef,
   pattern,
   type PatternState,
+  UIgpu,
   UIswift,
   UIterminal,
   type Verb,
@@ -43,6 +44,15 @@ interface Provider {
   activity: Summary[];
   revision: number;
   detail: (page: { number: number; start: number }) => Detail;
+  update: Verb<
+    {
+      author: string;
+      body: boolean;
+      continuation: string[];
+      text: string;
+      topic: RowRef;
+    }
+  >;
   comment: Verb<
     {
       rows: {
@@ -56,6 +66,7 @@ interface Provider {
   >;
 }
 interface View {
+  continuation: string[];
   author: string;
   body: string;
   items: Summary[];
@@ -72,6 +83,14 @@ export default pattern(
     const selected = cursor(items[0].number);
     const detail = page.detail({ number: selected, start: 0 });
     const topic = detail.threads[0];
+    const rename = (text: string) =>
+      page.update({
+        author: viewer,
+        body: false,
+        continuation: [],
+        text,
+        topic: topic.address,
+      });
     const post = (text: string) =>
       page.comment({
         rows: [{
@@ -88,7 +107,8 @@ export default pattern(
       replies: detail.replies,
       title: topic.value.title,
       author: topic.value.author,
-      body: topic.value.body + topic.value.continuation.join(""),
+      body: topic.value.body,
+      continuation: topic.value.continuation,
     };
     return {
       ...page,
@@ -117,7 +137,10 @@ export default pattern(
             </tui-pane>
             <tui-pane text="Discussion">
               <tui-text style="gold" text={view.title} />
-              <tui-text text={view.author + "  /  " + view.body} />
+              <tui-text
+                text={view.author + "  /  " + view.body +
+                  view.continuation.join("")}
+              />
               {view.replies.map((r) => (
                 <tui-text
                   style="accent"
@@ -153,7 +176,7 @@ export default pattern(
             </swift-hstack>
             <swift-text style="title" text={view.title} />
             <swift-text style="muted" text={"Started by " + view.author} />
-            <swift-text text={view.body} />
+            <swift-text text={view.body + view.continuation.join("")} />
             <swift-divider />
             <swift-text
               style="headline"
@@ -187,6 +210,114 @@ export default pattern(
             ))}
           </swift-vstack>
         </swift-scroll>
+      ),
+      [UIgpu]: (
+        <gpu-scene
+          style={bundle("design.json")}
+          text="Topics · Constellations"
+          value={page.revision}
+        >
+          <gpu-group style="atlas">
+            <gpu-surface style="sky" text="Explore discussions">
+              {view.items.map((item) => (
+                <gpu-point
+                  action={select}
+                  value={item.number}
+                  size={item.count}
+                  style={item.number === view.selected ? "active" : "normal"}
+                  text={item.title}
+                  key={"top/" + String(item.number) + " · " + (item.count === 1
+                    ? "1 reply"
+                    : String(item.count) + " replies")}
+                />
+              ))}
+            </gpu-surface>
+            <gpu-group style="brand">
+              <gpu-text style="mark" text="✧" />
+              <gpu-heading style="wordmark" text="Topics" />
+              <gpu-text style="edition" text="Constellations" />
+            </gpu-group>
+            <gpu-browser
+              style="finder"
+              text="Find by title or number"
+              key="top/"
+              size={7}
+              value={view.selected}
+            />
+            <gpu-group style="tools">
+              <gpu-button
+                key="pause"
+                text="Pause motion"
+                style="Resume motion"
+              />
+              <gpu-button key="home" text="Reset view" />
+              <gpu-button key="minus" text="Zoom out" />
+              <gpu-button key="plus" text="Zoom in" />
+            </gpu-group>
+            <gpu-group style="legend">
+              <gpu-text
+                style="main"
+                text="Select a star to read"
+              />
+              <gpu-text style="moon" text="Orbiting lights are replies" />
+            </gpu-group>
+          </gpu-group>
+          <gpu-group style="sheet">
+            <gpu-group style="band">
+              <gpu-text
+                style="folio"
+                text={"top/" + String(view.selected)}
+              />
+              <gpu-status
+                style="signal"
+                text="Local copy · edits stay here"
+              />
+            </gpu-group>
+            <gpu-group style="scroll">
+              <gpu-heading
+                style="title"
+                text={view.title}
+                action={rename}
+                value={view.selected}
+                key="Rename locally"
+                size={96}
+              />
+              <gpu-text style="byline" text={view.author} />
+              <gpu-group style="lead">
+                <gpu-text style="run" text={view.body} />
+                {view.continuation.map((part) => (
+                  <gpu-text style="run" text={part} />
+                ))}
+              </gpu-group>
+              <gpu-text
+                style="divider"
+                text={view.replies.length === 128
+                  ? "First 128 replies"
+                  : view.replies.length === 1
+                  ? "1 reply"
+                  : String(view.replies.length) + " replies"}
+              />
+              {view.replies.map((r) => (
+                <gpu-group style="entry">
+                  <gpu-text style="who" text={r.value.author} />
+                  <gpu-group style="copy">
+                    <gpu-text style="run" text={r.value.text} />
+                    {r.value.continuation.map((part) => (
+                      <gpu-text style="run" text={part} />
+                    ))}
+                  </gpu-group>
+                </gpu-group>
+              ))}
+            </gpu-group>
+            <gpu-input
+              action={post}
+              value={view.selected}
+              style="answer"
+              text="Write a local reply…"
+              key="Reply locally"
+            />
+          </gpu-group>
+        </gpu-scene>
       ),
     };
   },

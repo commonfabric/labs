@@ -1,0 +1,69 @@
+[
+  [
+    "Leon",
+    "Offline on a train",
+    "At what point do we tell someone that the network went away? I’d love to keep reading and writing all the way through a tunnel.",
+    [
+      [
+        "Ada",
+        "Let the send button turn into a small clock until we reconnect."
+      ],
+      ["Eli", "And keep the last open thread available offline."]
+    ]
+  ],
+  [
+    "Mira",
+    "Field notes",
+    "I spent a week working outside. The best ideas arrived on walks, usually five minutes after I put my phone away.",
+    [["Noor", "A single tap for a voice note would be lovely."]]
+  ],
+  [
+    "Jonas",
+    "A quieter inbox",
+    "Which updates deserve an interruption? My vote is a direct question, or a reply to something I started.",
+    [
+      ["Mira", "I’d like to set a different rhythm for each circle."],
+      ["Tess", "A morning bundle works for me."],
+      ["Ada", "Mentions can wait too, most of the time."]
+    ]
+  ],
+  [
+    "Tess",
+    "Shared bookmarks",
+    "What would a reading list look like if it belonged to a small group instead of an individual?",
+    [
+      ["Ren", "I want to see the sentence that made someone save it."],
+      ["Eli", "Let’s try leaving a note beside each link."]
+    ]
+  ],
+  [
+    "Noor",
+    "The first five minutes",
+    "What should a new neighbor see when they open our shared space for the first time?",
+    [["Jonas", "An invitation to introduce themselves, with room to skip it."]]
+  ],
+  [
+    "Ren",
+    "A room for sketches",
+    "I’d love somewhere to share an idea before I know how to describe it. Does anyone want to try a weekly sketch exchange?",
+    [
+      ["Leon", "Yes! What about a one-minute time limit?"],
+      ["Tess", "I’ll bring the pencils."],
+      ["Mira", "Count me in."],
+      ["Ada", "Friday afternoon?"]
+    ]
+  ],
+  [
+    "Ada",
+    "Where should drafts live?",
+    "I want to check another discussion and come back to the paragraph I was writing. Should Back keep my draft?",
+    [
+      [
+        "Noor",
+        "Keep a draft per thread. Coming back should feel like opening a notebook."
+      ],
+      ["Eli", "I’d save it locally until I press Send."],
+      ["Mira", "A little light beside the thread could show where I left off."]
+    ]
+  ]
+]

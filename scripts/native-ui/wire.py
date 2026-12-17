@@ -4,6 +4,10 @@ from lab import *
 import atexit, secrets, select
 
 
+class FuelLimit(RuntimeError):
+    pass
+
+
 class Session:
     """One signed transport per process. Requests are serialized in this demo."""
 
@@ -32,6 +36,15 @@ class Session:
             "first",
             "committed",
         ):
+            reply = data.get("reply", {})
+            detail = reply.get("detail")
+            if (
+                data.get("id") == self.counter
+                and reply.get("status") == "refused"
+                and isinstance(detail, dict)
+                and detail.get("Limit", {}).get("limit") == "fuel"
+            ):
+                raise FuelLimit("Batch exceeded the operation budget")
             raise RuntimeError("Session request refused")
         return data["reply"]
 

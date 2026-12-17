@@ -40,7 +40,7 @@ def restrict():
     lamp = catalog["sources"]["studio"]
     addrs = [
         json.loads((D / f"topics-{t}.json").read_text())["follow"]
-        for t in ["terminal", "swiftUI"]
+        for t in ["terminal", "swiftUI", "gpu"]
     ]
     file = D / "native" / addrs[0].split("cfrow1:")[1].split("/")[0]
     original = file.read_text()
@@ -52,7 +52,7 @@ def restrict():
         for addr in addrs:
             check(response(addr, outside))
             check(response(addr, env, {"forged": 3}))
-        print("Unrelated signer and client-supplied view rejected on both targets")
+        print("Unrelated signer and client-supplied view rejected on all Topics targets")
         check(
             response(
                 lamp + "/setLevel",
@@ -81,7 +81,7 @@ def restrict():
                 )
                 assert denied["status"] == "rejected", denied["status"]
         print(
-            "Reader saw both views. Both captured verb calls rejected for reader and empty verb scopes."
+            "Reader saw all Topics views. Captured verb calls rejected for reader and empty verb scopes."
         )
         for shape in [False, True]:
             for who in [owner, other]:
@@ -101,7 +101,7 @@ def restrict():
             print(
                 "Restricted",
                 "row existence" if shape else "fields",
-                "on both targets. Authorized read-only. Other reader label refused.",
+                "on all Topics targets. Authorized read-only. Other reader label refused.",
             )
         file.write_text(json.dumps(dict(cfg, providerPlan="0" * 64)))
         for addr in addrs:

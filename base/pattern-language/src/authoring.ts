@@ -41,6 +41,9 @@ export const UIterminal: unique symbol = Symbol("UIterminal");
 /** The SwiftUI view supplied by a presentation. */
 export const UIswift: unique symbol = Symbol("UIswift");
 
+/** A presentation for a programmable GPU surface. */
+export const UIgpu: unique symbol = Symbol("UIgpu");
+
 /** Plain text supplied to the host by the mounted pattern. */
 export const TITLE: unique symbol = Symbol("TITLE");
 

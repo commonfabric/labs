@@ -560,7 +560,10 @@ impl<'a> Checker<'a, '_> {
         }
         if let PropertyKey::Identifier(id) = k
             && let T::Author(n) = self.identifier(id)?
-            && matches!(n.as_str(), "UI" | "TITLE" | "UIterminal" | "UIswift")
+            && matches!(
+                n.as_str(),
+                "UI" | "TITLE" | "UIterminal" | "UIswift" | "UIgpu"
+            )
         {
             return Ok(format!("[{n}]"));
         }

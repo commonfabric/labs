@@ -1,10 +1,10 @@
 # Native UI subscription experiment
 
 This local demo runs the compiled row server, Ratatui and macOS SwiftUI on
-fictional data. Studio light also opens a loopback web panel. Both native
-clients follow a single native view on a separate presentation pattern. Topics
-keeps its original exports and web UI. Studio light announces its preferred
-presentation.
+fictional data by default. Studio light also opens a loopback web panel. Both
+native clients follow a single native view on a separate presentation pattern.
+Topics keeps its original exports and web UI. Studio light announces its
+preferred presentation.
 
 ## Run
 
@@ -34,15 +34,54 @@ changed disclosures, template replacements, switched providers, stale frames,
 other sessions, read-only access and restricted fields cannot complete the lock.
 The temporary directory and snapshots disappear on exit.
 
+## Topics in WebGL
+
+Run the constellation view with a WebGL 2 browser. The demo starts with seven
+fictional discussions. Select a star or use the search field. Edit the heading
+with the pencil and press Return, or send a reply to add an orbiting light.
+Control-C closes the disposable server. Use `--no-open` to print the local URL
+without launching a browser.
+
+```sh
+bash scripts/native-ui/prepare.sh
+bash scripts/native-ui/Demo.command --gpu
+bash scripts/native-ui/Demo.command --verify-gpu
+```
+
+The verification command checks two independent subscriptions, live edits and
+rejection of expired or cross-session actions. It exercises the browser bridge
+without running a GPU.
+
+To try a larger board, supply a trusted local export containing only public
+Topics with contiguous numbers. The importer calls the provider's verbs on a
+fresh loopback space. It assigns new timestamps and uses the export's original
+activity order for navigation. The title index and oversize reply attachments
+are public fixture data outside the signed subscription. Never use private data
+with this importer. A reply that exceeds the single-event fuel budget gets a
+content-addressed placeholder in the board, expanded locally by the GPU host.
+
+```sh
+bash scripts/native-ui/prepare.sh --release
+bash scripts/native-ui/Demo.command --gpu --release --snapshot "$HOME/cf-snapshots/topics-board-snapshot.json"
+```
+
+`authored/Topics.tsx` defines `[UIgpu]` next to the terminal and SwiftUI
+presentations. The scene pins a bundle of pass definitions, shaders and CSS from
+`authored/`. The generic client rasterizes text into textures and exposes
+focusable controls for the points. The browser follows one seven-item window at
+a time. Paging or searching starts a new subscription. Titles refresh when their
+window is displayed. Detail shows the first 128 replies. The GPU bridge supports
+ordinary actions only.
+
 ## Scope
 
 - The authored TSX in `authored/` goes through `lower.ts`. The generated
-  patterns in `control/` and `presentation/` contain both views and a closed
+  patterns in `control/` and `presentation/` contain the views and a closed
   graph. The demo supports a single same-space provider, a nonempty first window
   and a numeric cursor. Zero requests the authored default.
 - The installer checks public contracts and writes trusted metadata for this
   private server. The server reads the graph on each evaluation. Treat this
-  directory as server code. Use only the included fixtures. The public schema
+  directory as server code. Use only trusted local fixtures. The public schema
   still describes an internal record.
 - `runtime/core/server/src/directory/application/native.rs` evaluates provider
   queries under the caller and transfers labeled data into the presenter. A

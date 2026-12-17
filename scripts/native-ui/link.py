@@ -44,6 +44,8 @@ def register(grant, alias, catalog):
     require(one(read(local["[UI]"]["address"])) == grant["source"], "Changed web mount")
     composed = {name: item["address"] for name, item in original.items()}
     routes = [("terminal", "[UIterminal]"), ("swiftUI", "[UIswift]")]
+    if "[UIgpu]" in local:
+        routes.append(("gpu", "[UIgpu]"))
     if "webPanel" in local:
         routes.append(("web", "webPanel"))
     for _, key in routes:

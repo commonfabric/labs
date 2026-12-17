@@ -7,7 +7,7 @@ deno check --frozen lower.ts
 deno check --frozen --config ../../deno.jsonc ../../patterns/apps/topics/ui.tsx lamp/main.tsx presentation/main.tsx control/main.tsx
 (
   cd ../../runtime/core
-  cargo build --locked -p commonfabric-core-server -p commonfabric-core-cf
+  cargo build --locked "$@" -p commonfabric-core-server -p commonfabric-core-cf
 )
-(cd terminal && cargo build --locked)
+(cd terminal && cargo build --locked "$@")
 swiftc -parse-as-library swift/Renderer.swift -o target/fabric-swift

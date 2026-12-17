@@ -3,6 +3,18 @@
 import ts from "typescript";
 
 const targets: Record<string, [string, string[]]> = {
+  "[UIgpu]": ["[UIgpu]", [
+    "gpu-scene",
+    "gpu-surface",
+    "gpu-browser",
+    "gpu-point",
+    "gpu-group",
+    "gpu-text",
+    "gpu-heading",
+    "gpu-button",
+    "gpu-input",
+    "gpu-status",
+  ]],
   webPanel: ["webPanel", ["web-stack", "web-text", "web-button"]],
   "[UIterminal]": ["[UIterminal]", [
     "tui-stack",
@@ -24,7 +36,34 @@ const targets: Record<string, [string, string[]]> = {
   ]],
 };
 const [src, dst] = Deno.args;
+async function bundleScene() {
+  const base = src.slice(0, src.lastIndexOf("/") + 1);
+  const design = JSON.parse(Deno.readTextFileSync(base + "design.json"));
+  const files: Record<string, string> = {};
+  for (
+    const name of [
+      design.css,
+      ...design.passes.flatMap((
+        p: { vertex: string; fragment: string },
+      ) => [p.vertex, p.fragment]),
+    ]
+  ) {
+    if (!/^[a-zA-Z0-9_.-]+\.(css|glsl)$/.test(name)) {
+      throw Error("Invalid asset");
+    }
+    files[name] = Deno.readTextFileSync(base + name);
+  }
+  const bundle = JSON.stringify({ design, files });
+  const digest = Array.from(
+    new Uint8Array(
+      await crypto.subtle.digest("SHA-256", new TextEncoder().encode(bundle)),
+    ),
+  ).map((x) => x.toString(16).padStart(2, "0")).join("");
+  Deno.writeTextFileSync(dst + ".assets", bundle);
+  return digest;
+}
 const input = Deno.readTextFileSync(src);
+const digest = input.includes("[UIgpu]") ? await bundleScene() : undefined;
 const file = ts.createSourceFile(
   src,
   input,
@@ -41,7 +80,8 @@ function emit(n: ts.Node, tags?: string[]): string {
     const kind = tag.tagName.getText(file);
     if (kind === "TrustedLock") {
       if (
-        !ts.isJsxSelfClosingElement(n) || tag.attributes.properties.length ||
+        active === "[UIgpu]" || !ts.isJsxSelfClosingElement(n) ||
+        tag.attributes.properties.length ||
         n.parent !== root || mounts[active] || actions.review
       ) throw Error("Expected one direct, unmodified trusted mount");
       const platform = active === "[UIterminal]"
@@ -79,6 +119,13 @@ function emit(n: ts.Node, tags?: string[]): string {
       if (ts.isStringLiteral(init)) attrs[name] = JSON.stringify(init.text);
       else if (ts.isJsxExpression(init) && init.expression) {
         const exp = init.expression;
+        if (
+          kind === "gpu-scene" && name === "style" &&
+          exp.getText(file) === 'bundle("design.json")'
+        ) {
+          attrs[name] = JSON.stringify(digest);
+          continue;
+        }
         if (name === "action") {
           const binding = exp.getText(file);
           if (binding !== "select" && !Object.hasOwn(actions, binding)) {
@@ -330,7 +377,7 @@ const types = view
 Deno.writeTextFileSync(
   dst,
   input.slice(0, file.statements[0].getStart(file)) +
-    'import { type InstanceRef, pattern, type PatternState, UI, UIswift, UIterminal } from "@commonfabric/pattern-language";\n' +
+    'import { type InstanceRef, pattern, type PatternState, UI, UIgpu, UIswift, UIterminal } from "@commonfabric/pattern-language";\n' +
     types +
     "\ninterface Input {page: InstanceRef<{" + scalars.join(" ") + "}>}\n" +
     "export default pattern((s: PatternState<Input>)=>{ const {page}=s; return { [UI]:page, owner:page, composition:" +
