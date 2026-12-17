@@ -585,14 +585,16 @@ pub(super) fn handles(
         || !plan.plan.interface.opened_handlers.is_empty()
         || accepts_files(&plan.plan)
         || linked_child(live,&plan)
-        // The directory authorizes exported verbs. Plan delivery breaks a
-        // tie only when the same number also names an Engine handler.
+        // The directory authorizes exported verbs. Plan delivery (or an
+        // unsubscribed Engine retry/write whose peer has no directory IDs)
+        // breaks a tie when the same number also names an Engine handler.
         || matches!(message, ClientMessage::Event(m)
             if m.plan.is_some()
                 && !crate::exec_core::is_refresh(m)
                 && plan.plan.interface.verbs.contains_key(&VerbId(m.handler))
                 && !(plan.plan.handlers.contains_key(&HandlerId(m.handler))
-                    && live.engine.as_ref().is_some_and(|e| e.delivered(peer, plan.hash.0))))
+                    && (live.engine.as_ref().is_some_and(|e| e.delivered(peer, plan.hash.0))
+                        || !peer.ids.lock().unwrap().permits(m))))
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
         // An indexed page of plain scalar rows carries confirmed storage
         // keys for prediction and the directory's scan-limit disclosure.
