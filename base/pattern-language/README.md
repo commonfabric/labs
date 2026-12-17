@@ -40,19 +40,25 @@ output type declares no keys can return arbitrary stored fields alongside
 A handler body finishes synchronously and returns `void` or `undefined`.
 `Verb<Event>` is callable only when the event type passes the stored data check.
 
-The plan requires `writer` by default. To declare that a verb also admits
-`sender`, use `handler<AdmitsSender<Event>, State>` and export the bound handler
-as `Verb<Event>`. Use `handler<RequiresOwner<Event>, State>` to require an
-owner. The compiler recognizes aliases of either wrapper. Use only one, as the
-outermost type of the handler's event. The declaration leaves the event fields
-and their labels unchanged.
+Use ordinary handlers even when only one person edits. By default, a handler
+requires `writer` access. It admits `owner` and `writer` and refuses `reader`.
+Reserve `handler<RequiresOwner<Event>, State>` for owner-only actions that must
+also exclude writers.
+
+`handler<AdmitsSender<Event>, State>` sets the minimum role to `sender`. It
+admits `sender`, `reader`, `writer`, and `owner`, subject to deployment
+configuration and policy. Export the bound handler as `Verb<Event>`. The
+compiler recognizes aliases of either wrapper. Use only one, as the outermost
+type of the handler's event. The declaration leaves the event fields and their
+labels unchanged.
 
 In a view or derived value, `myRole()` reads the viewer's role in this space.
 Pass a row or instance reference to `myRole(ref)` to read the role in its space.
-Only the viewer receives the result. A missing role is `refused`. Use
-`myRole() === "owner"` to choose which controls to show and `RequiresOwner` to
-control who can send a verb. Handlers and rules cannot read `myRole`. A plain
-evaluation supplies a `role` function in its fixture.
+Only the viewer receives the result. A missing role is `refused`. Show ordinary
+editing controls when `myRole() === "owner" || myRole() === "writer"`. For
+owner-only actions, show controls when `myRole() === "owner"` and use
+`RequiresOwner` on the handler to enforce access. Handlers and rules cannot read
+`myRole`. A plain evaluation supplies a `role` function in its fixture.
 
 Use `<cf-space-act act="grant" subject={person} role="writer" verb="record" />`
 to propose a membership change. The shell shows its own confirmation. The

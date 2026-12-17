@@ -196,6 +196,8 @@ describe("collectPatternFiles", () => {
     expect(await collectPatternFiles(join(root, PATTERNS_DIR))).toEqual([]);
     const files = await collectRowPatternFiles(root);
     expect(files).toContain("patterns/system/home/main.tsx");
+    expect(files).toContain("patterns/examples/guest-counter/contract.ts");
+    expect(files).not.toContain("patterns/examples/guest-counter/guest.ts");
     expect(files.toSorted()).toEqual(files);
     expect(files.some((file) => /\.test\.tsx?$/.test(file))).toBe(false);
   });
