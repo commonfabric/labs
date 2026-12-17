@@ -342,7 +342,9 @@ impl<'a> Lower<'a, '_> {
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {
-            return Ok(f.push(ty, Operation::OptionalSome { value: v.id }, v.trace));
+            return Ok(f
+                .push(ty, Operation::OptionalSome { value: v.id }, v.trace)
+                .with_allocations(v.allocations));
         }
         if let TypeDef::Optional { value } = self.plan.types[v.ty.0 as usize]
             && value == ty
@@ -391,6 +393,8 @@ impl<'a> Lower<'a, '_> {
             no.block.exit = Exit::InvalidValue;
             None
         };
+        let mut allocations = v.allocations;
+        allocations.all_local &= fallback.is_none();
         Ok(f.push(
             value,
             Operation::If {
@@ -399,7 +403,8 @@ impl<'a> Lower<'a, '_> {
                 yes: Box::new(yes.arm(value, Some(got.id))),
             },
             v.trace,
-        ))
+        )
+        .with_allocations(allocations))
     }
 
     pub(super) fn member(
@@ -631,7 +636,7 @@ impl<'a> Lower<'a, '_> {
             Operation::OptionalGet { value: v.id },
             v.trace.clone(),
         );
-        let projected = project(self, &mut yes, inner)?;
+        let projected = project(self, &mut yes, inner.with_allocations(v.allocations))?;
         let ty = self.optional(projected.ty);
         let projected = self.convert_value(&mut yes, projected, ty)?;
         let mut no = self.branch_frame(f, 1)?;
@@ -647,7 +652,8 @@ impl<'a> Lower<'a, '_> {
                 yes: Box::new(yes.arm(ty, Some(projected.id))),
             },
             projected.trace,
-        ))
+        )
+        .with_allocations(projected.allocations))
     }
 
     pub(super) fn tuple_field(&self, f: &mut Frame, value: &Value, index: u32) -> Result<Value> {
@@ -764,6 +770,7 @@ impl<'a> Lower<'a, '_> {
                 let fields = fields.clone();
                 let mut entries = vec![];
                 let mut trace = Trace::new();
+                let mut allocations = function::Allocations::default();
                 for p in &o.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = p else {
                         return Err(f.fail("use named record fields"));
@@ -782,10 +789,13 @@ impl<'a> Lower<'a, '_> {
                     let field = index as u32;
                     let want = self.read_type(&fields[&field]);
                     let v = self.expected(f, &p.value, want)?;
+                    allocations.contain(&v.allocations);
                     trace.extend(v.trace);
                     entries.push(RecordEntry { field, value: v.id });
                 }
-                return Ok(f.push(ty, Operation::RecordNew { fields: entries }, trace));
+                return Ok(f
+                    .push(ty, Operation::RecordNew { fields: entries }, trace)
+                    .with_allocations(allocations));
             }
         }
         if let Expression::ArrayExpression(a) = e
@@ -812,6 +822,7 @@ impl<'a> Lower<'a, '_> {
             let mut elements = vec![];
             let mut trace = Trace::new();
             let mut arrays = vec![];
+            let mut nested = Set::new();
             for el in &a.elements {
                 if let ArrayExpressionElement::SpreadElement(spread) = el {
                     if !elements.is_empty() {
@@ -836,6 +847,7 @@ impl<'a> Lower<'a, '_> {
                         self.expected(f, &spread.argument, ty)?
                     };
                     trace.extend(v.trace);
+                    nested.extend(v.allocations.nested);
                     arrays.push(v.id);
                     continue;
                 }
@@ -846,16 +858,21 @@ impl<'a> Lower<'a, '_> {
                     element,
                 )?;
                 elements.push(v.id);
+                nested.extend(v.allocations.ids);
+                nested.extend(v.allocations.nested);
                 trace.extend(v.trace);
             }
-            if !arrays.is_empty() {
+            let mut result = if !arrays.is_empty() {
                 arrays.push(
                     f.push(ty, Operation::ArrayNew { elements }, trace.clone())
                         .id,
                 );
-                return Ok(f.push(ty, Operation::ArrayConcat { arrays }, trace));
-            }
-            return Ok(f.push(ty, Operation::ArrayNew { elements }, trace));
+                f.push(ty, Operation::ArrayConcat { arrays }, trace)
+            } else {
+                f.push(ty, Operation::ArrayNew { elements }, trace)
+            };
+            result.allocations.nested = nested;
+            return Ok(result);
         }
         let v = self.expr(f, e)?;
         if v.ty != ty && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. }) {
@@ -1026,6 +1043,8 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Reference { .. }
             | TypeDef::Record { .. }
             | TypeDef::Array { .. }
+            | TypeDef::Set { .. }
+            | TypeDef::Map { .. }
             | TypeDef::Bytes
             | TypeDef::Vector { .. } => {
                 let mut yes = self.literal(f, TypeDef::Bool, Literal::Bool { value: true });
@@ -1107,6 +1126,7 @@ impl<'a> Lower<'a, '_> {
                 && let TypeDef::Optional { value } = self.plan.types[left.ty.0 as usize]
             {
                 keep.push(value, Operation::OptionalGet { value: left.id }, left.trace)
+                    .with_allocations(left.allocations)
             } else {
                 left
             };
@@ -1117,6 +1137,8 @@ impl<'a> Lower<'a, '_> {
             f.branch.extend(evaluate.branch.iter().cloned());
         }
         f.merge_bindings(&evaluate);
+        let mut allocations = first.allocations;
+        allocations.merge(&other.allocations);
         let keep = Box::new(keep.arm(ty, Some(first.id)));
         let evaluate = Box::new(evaluate.arm(ty, Some(other.id)));
         let (yes, no) = if and {
@@ -1132,7 +1154,8 @@ impl<'a> Lower<'a, '_> {
                 no,
             },
             trace,
-        ))
+        )
+        .with_allocations(allocations))
     }
 
     pub(super) fn compare_optional(

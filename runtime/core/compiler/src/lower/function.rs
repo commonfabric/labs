@@ -7,11 +7,27 @@ use std::{cell::Cell, rc::Rc};
 #[derive(Clone, Default)]
 pub(super) struct Allocations {
     pub ids: Set<usize>,
+    // A write to an element affects its container. The reverse need not hold.
+    pub nested: Set<usize>,
     pub all_local: bool,
 }
 
 impl Allocations {
-    fn merge(&mut self, other: &Self) {
+    // Each site is paired with whether it is nested inside this value.
+    pub(super) fn sites(&self) -> impl Iterator<Item = (usize, bool)> {
+        self.ids
+            .iter()
+            .map(|&id| (id, false))
+            .chain(self.nested.iter().map(|&id| (id, true)))
+    }
+
+    pub(super) fn contain(&mut self, other: &Self) {
+        self.nested.extend(&other.ids);
+        self.nested.extend(&other.nested);
+    }
+
+    pub(super) fn merge(&mut self, other: &Self) {
+        self.nested.extend(&other.nested);
         self.ids.extend(&other.ids);
         self.all_local &= other.all_local;
     }
@@ -23,6 +39,13 @@ pub(super) struct Value {
     pub ty: TypeId,
     pub trace: Trace,
     pub allocations: Allocations,
+}
+
+impl Value {
+    pub(super) fn with_allocations(mut self, allocations: Allocations) -> Self {
+        self.allocations = allocations;
+        self
+    }
 }
 
 #[derive(Clone)]
@@ -64,6 +87,9 @@ pub(super) struct Frame {
     // Sibling blocks reuse value slots, so collection identities span the function.
     next_allocation: Rc<Cell<usize>>,
     pub assigned: Set<LocalId>,
+    // A write of a constant has an empty trace. It can still reveal which
+    // collection a previous iteration selected.
+    pub loop_writes: Map<usize, Option<Trace>>,
     pub ready: Set<InputId>,
 }
 
@@ -86,6 +112,7 @@ impl Frame {
             ready: Set::new(),
             next_allocation: Rc::default(),
             assigned: Set::new(),
+            loop_writes: Map::new(),
             env: Map::new(),
             slots: Map::new(),
             snapshots: Map::new(),
@@ -111,6 +138,12 @@ impl Frame {
         }
     }
 
+    pub(super) fn fresh_allocation(&self) -> usize {
+        let site = self.next_allocation.get();
+        self.next_allocation.set(site + 1);
+        site
+    }
+
     pub fn push(&mut self, ty: TypeId, operation: Operation, trace: Trace) -> Value {
         let id = ValueId(self.types.len() as u32);
         self.types.push(ty);
@@ -121,14 +154,16 @@ impl Frame {
             | Operation::SetValues { .. }
             | Operation::MapEntries { .. }
             | Operation::SetNew { .. }
-            | Operation::MapNew { .. } => {
-                let site = self.next_allocation.get();
-                self.next_allocation.set(site + 1);
-                Allocations {
-                    ids: Set::from([site]),
-                    all_local: true,
-                }
-            }
+            | Operation::MapNew { .. } => Allocations {
+                ids: Set::from([self.fresh_allocation()]),
+                all_local: true,
+                ..Default::default()
+            },
+            // An absent arm contributes no nonlocal array to a join.
+            Operation::OptionalNone => Allocations {
+                all_local: true,
+                ..Default::default()
+            },
             _ => Allocations::default(),
         };
         self.block.instructions.push(Instruction {
@@ -147,6 +182,11 @@ impl Frame {
     // from writes to those slots without leaking child-local value IDs.
     pub(super) fn merge_bindings(&mut self, inner: &Frame) {
         self.assigned.extend(inner.assigned.iter().copied());
+        for (id, writes) in &mut self.loop_writes {
+            if let Some(Some(trace)) = inner.loop_writes.get(id) {
+                writes.get_or_insert_default().extend(trace.iter().cloned());
+            }
+        }
         for (key, binding) in &mut self.env {
             match (binding, inner.env.get(key)) {
                 (Binding::Mutable(id, target), Some(Binding::Mutable(other, value)))
@@ -156,6 +196,7 @@ impl Frame {
                     target.trace.extend(value.trace.iter().cloned())
                 }
                 (Binding::Local(target), Some(Binding::Local(value))) if target.id == value.id => {
+                    target.allocations.nested.extend(&value.allocations.nested);
                     target.trace.extend(value.trace.iter().cloned())
                 }
                 _ => {}
@@ -904,11 +945,9 @@ impl<'a> Lower<'a, '_> {
             return match b {
                 Binding::Field(name) => self.read(f, &name, s),
                 Binding::Local(v) => Ok(v),
-                Binding::Mutable(local, v) => {
-                    let mut read = f.push(v.ty, Operation::LocalGet { local }, v.trace);
-                    read.allocations = v.allocations;
-                    Ok(read)
-                }
+                Binding::Mutable(local, v) => Ok(f
+                    .push(v.ty, Operation::LocalGet { local }, v.trace)
+                    .with_allocations(v.allocations)),
                 Binding::EventPath(name, path) => {
                     let (field, ty) = f.events[&name];
                     let row = f.event.as_ref().ok_or_else(|| f.fail("missing event"))?.id;
@@ -1511,6 +1550,7 @@ impl<'a> Lower<'a, '_> {
             in_loop: f.in_loop,
             ready: f.ready.clone(),
             next_allocation: f.next_allocation.clone(),
+            loop_writes: f.loop_writes.keys().map(|&id| (id, None)).collect(),
             assigned: Set::new(),
         };
         inner

@@ -6235,15 +6235,19 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
 }
 
 fn check_collection_write(inputs: &[&str], body: &str) {
+    check_found_write(inputs, "{ active: boolean }", body);
+}
+
+fn check_found_write(inputs: &[&str], row: &str, body: &str) {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
-type State = { found: { active: boolean }[] };
+type State = { found: ROW[] };
 type Event = { mode: "closed" | "open"; pick: boolean };
 const add = handler<Event, State>(({ mode, pick }, s) => {
   const draft: { mode: "closed" | "open" } = { mode };
   BODY
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
-    let (compiled, _) = accepted(&request(&source.replace("BODY", body)));
+    let (compiled, _) = accepted(&request(&source.replace("ROW", row).replace("BODY", body)));
     let flow = compiled
         .flows
         .iter()
@@ -6325,6 +6329,173 @@ fn conditional_writes_leave_unrelated_collections_alone() {
 }
 
 #[test]
+fn collection_flow_nullish_set_reaches_both_aliases() {
+    for alias in ["left", "right"] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const modes = (pick ? left : undefined) ?? right;
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: ALIAS.has("open") });"#
+                .replace("ALIAS", alias),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_nullish_map_reaches_both_aliases() {
+    for alias in ["left", "right"] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Map<string, string>();
+  const right = new Map<string, string>();
+  const modes = (pick ? left : undefined) ?? right;
+  modes.set("first", "closed").set("next", draft.mode);
+  s.found.push({ active: ALIAS.get("next") === "open" });"#
+                .replace("ALIAS", alias),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_short_circuit_keeps_collection_aliases() {
+    for expression in [
+        "(pick ? left : undefined) || right",
+        "((pick ? left : undefined) && right) ?? left",
+    ] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const modes = EXPRESSION;
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: right.has("open") });"#
+                .replace("EXPRESSION", expression),
+        );
+    }
+}
+
+#[test]
+fn collection_flow_set_write_reaches_a_later_iteration() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  let modes = left;
+  for (const n of [1, 2]) {
+    modes.add("closed").add(draft.mode);
+    modes = pick ? left : right;
+  }
+  s.found.push({ active: right.has("open") });"#,
+    );
+}
+
+#[test]
+fn collection_flow_map_write_follows_multiple_loop_assignments() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const left = new Map<string, string>();
+  const right = new Map<string, string>();
+  let modes = left;
+  let next = left;
+  for (const n of [1, 2, 3]) {
+    modes.set("first", "closed").set("next", draft.mode);
+    modes = next;
+    next = pick ? left : right;
+  }
+  s.found.push({ active: right.get("next") === "open" });"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_push_reads_current_array_contents() {
+    check_found_write(
+        &["mode"],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const row = { titles };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_push_reads_nested_array_contents() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  const row = { groups: [{ titles }] };
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_tracks_arrays_added_after_construction() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  let groups: { titles: string[] }[] = [];
+  const row = { groups };
+  groups.push({ titles });
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_tracks_arrays_captured_on_later_iterations() {
+    check_found_write(
+        &["mode"],
+        "{ groups: { titles: string[] }[] }",
+        r#"let titles: string[] = [];
+  let later: string[] = [];
+  let groups: { titles: string[] }[] = [];
+  const row = { groups };
+  for (const n of [1, 2]) {
+    groups.push({ titles });
+    titles = later;
+  }
+  later.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_record_keeps_the_captured_allocation_after_reassignment() {
+    check_found_write(
+        &[],
+        "{ titles: string[] }",
+        r#"let titles: string[] = [];
+  const row = { titles };
+  titles = [];
+  titles.push(draft.mode);
+  s.found.push(row);"#,
+    );
+}
+
+#[test]
+fn collection_flow_loop_leaves_independently_assigned_collections_alone() {
+    check_collection_write(
+        &[],
+        r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const other = new Set<string>();
+  let modes = left;
+  let separate = new Set<string>();
+  for (const n of [1, 2]) {
+    modes.add("closed").add(draft.mode);
+    modes = pick ? left : right;
+    separate = other;
+  }
+  s.found.push({ active: other.has("open") });"#,
+    );
+}
+
+#[test]
 fn scalar_state_arrays_reject_in_place_push() {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { titles: string[] };
@@ -6337,6 +6508,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         r#"const titles = s.titles; titles.push("x");"#,
         r#"const length = s.titles.push("x");"#,
         r#"const titles = s.titles.length ? s.titles : ["local"]; titles.push("x");"#,
+        r#"const titles = (s.titles.length ? s.titles : undefined) ?? ["local"]; titles.push("x");"#,
     ] {
         let error = refused(&request(&source.replace("BODY", body)), "PLAN-61");
         assert!(error.message.contains("local array"), "{error:?}");

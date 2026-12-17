@@ -10,26 +10,144 @@ impl Frame {
             Some(Operation::LocalGet { local }) => Some(*local),
             _ => None,
         };
+        self.propagate_write(
+            &collection.allocations,
+            &collection.trace,
+            Some(collection.id),
+            local,
+        );
+    }
+
+    fn propagate_write(
+        &mut self,
+        allocations: &function::Allocations,
+        trace: &Trace,
+        slot: Option<ValueId>,
+        local: Option<LocalId>,
+    ) {
+        let ids = &allocations.ids;
+        for id in ids {
+            if let Some(writes) = self.loop_writes.get_mut(id) {
+                writes.get_or_insert_default().extend(trace.iter().cloned());
+            }
+        }
         for binding in self.env.values_mut() {
             let value = match binding {
+                Binding::Local(value) if Some(value.id) == slot => value,
+                Binding::Mutable(id, value) if Some(*id) == local => value,
                 Binding::Local(value) | Binding::Mutable(_, value)
-                    if !value
-                        .allocations
-                        .ids
-                        .is_disjoint(&collection.allocations.ids) =>
+                    if !value.allocations.ids.is_disjoint(ids)
+                        || !value.allocations.nested.is_disjoint(ids) =>
                 {
                     value
                 }
-                Binding::Local(value) if value.id == collection.id => value,
-                Binding::Mutable(id, value) if Some(*id) == local => value,
                 _ => continue,
             };
-            value.trace.extend(collection.trace.iter().cloned());
+            value.trace.extend(trace.iter().cloned());
+            value.allocations.nested.extend(&allocations.nested);
         }
     }
 }
 
 impl<'a> Lower<'a, '_> {
+    // A marker identifies the value a local has at the start of an iteration.
+    // Two locals can start on the same allocation and diverge on the back edge.
+    fn loop_inputs(&self, outer: &Frame, inner: &mut Frame) -> Map<usize, Key> {
+        let mut inputs = Map::new();
+        for (key, binding) in &mut inner.env {
+            let Binding::Mutable(_, value) = binding else {
+                continue;
+            };
+            let ty = match self.plan.types[value.ty.0 as usize] {
+                TypeDef::Optional { value } => value,
+                _ => value.ty,
+            };
+            if matches!(
+                self.plan.types[ty.0 as usize],
+                TypeDef::Array { .. } | TypeDef::Set { .. } | TypeDef::Map { .. }
+            ) {
+                let marker = outer.fresh_allocation();
+                value.allocations.ids.insert(marker);
+                inner.loop_writes.insert(marker, None);
+                inputs.insert(marker, key.clone());
+            }
+        }
+        inputs
+    }
+
+    fn close_loop_aliases(
+        &mut self,
+        f: &mut Frame,
+        inner: &Frame,
+        inputs: Map<usize, Key>,
+    ) -> Result<()> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        // Follow each assignment back to the loop inputs it copied. Visit each
+        // marker once, even when assignments form a cycle.
+        for binding in f.env.values_mut() {
+            let (Binding::Local(value) | Binding::Mutable(_, value)) = binding else {
+                continue;
+            };
+            let mut pending = Vec::from_iter(value.allocations.sites());
+            while let Some((id, nested)) = pending.pop() {
+                let Some(key) = inputs.get(&id) else { continue };
+                let Some(Binding::Mutable(local, source)) = inner.env.get(key) else {
+                    return Err(inner.fail("missing loop input"));
+                };
+                if !inner.assigned.contains(local) {
+                    continue;
+                }
+                let allocations = &source.allocations;
+                self.graph.budget.charge(
+                    &f.file,
+                    64 * (1
+                        + source.trace.len()
+                        + allocations.ids.len()
+                        + allocations.nested.len()),
+                )?;
+                value.trace.extend(source.trace.iter().cloned());
+                if !nested {
+                    value.allocations.all_local &= allocations.all_local;
+                }
+                for (site, child) in allocations.sites() {
+                    let contained = nested || child;
+                    let sites = if contained {
+                        &mut value.allocations.nested
+                    } else {
+                        &mut value.allocations.ids
+                    };
+                    if sites.insert(site) {
+                        pending.push((site, contained));
+                    }
+                }
+            }
+            value.allocations.ids.retain(|id| !inputs.contains_key(id));
+            value
+                .allocations
+                .nested
+                .retain(|id| !inputs.contains_key(id));
+        }
+        // A write through the entry value can precede the assignment that
+        // supplies its receiver on a later iteration.
+        for (id, key) in inputs {
+            if let Some(writes) = &inner.loop_writes[&id]
+                && let Binding::Mutable(local, value) = &f.env[&key]
+                && inner.assigned.contains(local)
+            {
+                let allocations = value.allocations.clone();
+                let mut trace = value.trace.clone();
+                trace.extend(writes.iter().cloned());
+                self.graph
+                    .budget
+                    .charge(&f.file, 64 * (1 + trace.len()) * f.env.len())?;
+                f.propagate_write(&allocations, &trace, None, None);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn iterate(
         &mut self,
         f: &mut Frame,
@@ -165,6 +283,7 @@ impl<'a> Lower<'a, '_> {
             array.trace.clone(),
         );
         let mut trace = array.trace;
+        let inputs = self.loop_inputs(f, &mut inner);
         let (reads, update) = step(self, &mut inner, item, index, carried.as_ref())?;
         if inner.inline_callback && !matches!(inner.block.exit, Exit::Yield { .. }) {
             return Err(inner.fail("use a conditional expression inside the loop"));
@@ -174,6 +293,7 @@ impl<'a> Lower<'a, '_> {
             trace.extend(v.trace.iter().cloned());
         }
         f.merge_bindings(&inner);
+        self.close_loop_aliases(f, &inner, inputs)?;
         // Another iteration can read a local before its next assignment.
         // Conservatively close the influences of the modified accumulators.
         if inner.inline_callback && inner.assigned.len() > 1 {
@@ -1062,6 +1182,7 @@ impl<'a> Lower<'a, '_> {
                 .map(|arg| self.expected(f, arg, element))
                 .collect::<Result<Vec<_>>>()?;
             for value in values {
+                array.allocations.contain(&value.allocations);
                 let trace = self.append(f, &array, value);
                 array.trace.extend(trace);
             }
