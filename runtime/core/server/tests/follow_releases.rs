@@ -418,3 +418,157 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
         );
     }
 }
+
+#[test]
+fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_restore() {
+    merge_release(false);
+}
+
+#[test]
+fn merge_records_the_original_apply_delegation_after_reopen() {
+    merge_release(true);
+}
+
+fn merge_release(delegated: bool) {
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
+    use commonfabric_core_server::directory::Directory;
+    use commonfabric_core_store::{history::Branch, log::read_batch, signers, space::Provenance};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let cli = setup(root);
+    fs::write(root.join("main.tsx"), ROOT).unwrap();
+    let s = Server::start(root, &cli);
+    let publisher = s.call(1, &["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    let saved = s.call(1, &["save", source, "main.tsx", "--first"]);
+    let lineage = saved["lineage"].as_str().unwrap();
+    s.call(1, &["publish", source, lineage, "--audience", "everyone"]);
+    let consumer = s.call(1, &["create"]);
+    let space = consumer["address"].as_str().unwrap();
+    let follow = s.call(
+        1,
+        &[
+            "follow",
+            space,
+            lineage,
+            "--source",
+            source,
+            "--publisher",
+            &did(1),
+            "--mode",
+            "review",
+            "--hold-ms",
+            "0",
+        ],
+    );
+    let branch = s.call(1, &["branch", space, &follow["position"].to_string()]);
+    let id = branch["branch"].as_u64().unwrap();
+    let owner = SigningKey::from_seed(&[1; 32]);
+    let signer = if delegated { 2 } else { 1 };
+    let key = SigningKey::from_seed(&[signer; 32]);
+    let number = id.to_string();
+    let mut args = vec!["apply", space, lineage, "1", "--branch", &number];
+    let expected = delegated.then(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let link = Delegation::issue(
+            &owner,
+            key.did().clone(),
+            Kind::ActsFor,
+            Scope::ALL,
+            now,
+            Some(now + 120_000),
+        )
+        .unwrap();
+        fs::write(root.join("agent.link"), link.encode().unwrap()).unwrap();
+        args.extend(["--delegation", "agent.link"]);
+        Provenance {
+            delegate: PrincipalId(key.did().digest()),
+            delegation_ids: vec![link.id],
+        }
+    });
+    s.call(signer, &args);
+    drop(s);
+    let path = database(root, space);
+    let original = {
+        let store = Store::open(&path).unwrap();
+        let branch = Branch::open(&store, PrincipalId(owner.did().digest()), id).unwrap();
+        let [apply] = branch.events() else {
+            panic!("Expected one rehearsal")
+        };
+        assert_eq!(apply.provenance, expected);
+        assert_eq!(
+            apply.signature.as_ref().unwrap().len(),
+            commonfabric_core_identity::SIGNATURE_LEN
+        );
+        assert_eq!(
+            store
+                .read(|s| signers::by_id(s, apply.signer_id.unwrap()))
+                .unwrap()
+                .as_ref(),
+            Some(key.public_key())
+        );
+        apply.clone()
+    };
+    let s = Server::start(root, &cli);
+    let space = s.address(space);
+    let backup = root.join("before-merge.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    let source = s.address(source);
+    s.call(1, &["wake-followers", &source, lineage]);
+    let fields = |server: &Server<'_>, space: &str| {
+        let view = server.call(1, &["follows", space]);
+        view["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    assert_eq!(fields(&s, &space)["17"], "staged");
+    let merge = s.call(1, &["merge", &space, &id.to_string()]);
+    let live = fields(&s, &space);
+    assert_eq!(live["17"], "current", "{merge}");
+    assert!(live["22"].is_null());
+    assert_eq!(live["16"].as_array().unwrap().len(), 1);
+    let plan = saved["plan_hash"].as_str().unwrap();
+    assert!(
+        s.call(1, &["lineages", &space]).to_string().contains(plan),
+        "{merge}"
+    );
+    drop(s);
+    let store = Store::open(&path).unwrap();
+    let space_id = store.space_genesis().unwrap().unwrap().space_id;
+    let history = store.follow_history().unwrap();
+    let ingress = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [apply] = batch.events.as_slice() else {
+                panic!("Expected a replayed release")
+            };
+            assert!(apply.outcome.applied());
+            assert_eq!(apply.signer_id, original.signer_id);
+            assert_eq!(apply.signature, original.signature);
+            Ok(apply.ingress)
+        })
+        .unwrap();
+    assert_eq!(store.event_provenance(ingress).unwrap(), expected);
+    drop(store);
+    Directory::restore_backup(&root.join("spaces"), space_id, &backup, false).unwrap();
+    assert_eq!(
+        Store::open(&path).unwrap().follow_history().unwrap(),
+        history
+    );
+    let s = Server::start(root, &cli);
+    let space = s.address(&space);
+    s.call(1, &["wake-followers", &s.address(&source), lineage]);
+    assert_eq!(fields(&s, &space)["16"], live["16"]);
+    assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
+}

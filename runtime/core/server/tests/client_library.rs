@@ -565,3 +565,509 @@ async fn upload_receipt_commits_and_fetches_exact_file_bytes() {
     assert_eq!(fs::read(&dest).unwrap(), data);
     server.stop().await;
 }
+
+fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Provenance) {
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
+    use commonfabric_core_store::{events::PrincipalId, space::Provenance};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let link = |from, to, kind| {
+        Delegation::issue(
+            &key(from),
+            key(to).did().clone(),
+            kind,
+            Scope::ALL,
+            now,
+            Some(now + 120_000),
+        )
+        .unwrap()
+    };
+    let delegate = link(1, 2, Kind::ActsFor);
+    let device = link(2, 3, Kind::Represents);
+    let expected = Provenance {
+        delegate: PrincipalId(key(2).did().digest()),
+        delegation_ids: vec![delegate.id, device.id],
+    };
+    let mut auth = credentials(3);
+    Arc::get_mut(&mut auth).unwrap().chain = vec![delegate, device];
+    (auth, expected)
+}
+
+#[tokio::test]
+async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
+    use commonfabric_core_store::{binding::Store, log::read_batch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
+    let (app, _) = setup_source(&mut owner, SOURCE).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let fork = owner
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [4; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let (auth, expected) = delegated_writer();
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        auth,
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    let reply = writer
+        .call(
+            &export(&app, "add"),
+            json!({"title":"delegated"}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let addr = server.addr;
+    drop((writer, owner));
+    server.stop().await;
+
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    let mut owner = server.connect(Journal(dir.path().join("merge")), 1).await;
+    let merge = owner
+        .call(
+            &admin("merge"),
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+            [6; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge["result"][0]["2"], "committed", "{merge}");
+    server.stop().await;
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("spaces/data"),
+        space(&app).unwrap(),
+    )
+    .join("space.sqlite");
+    let store = Store::open(&path).unwrap();
+    let ingress = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [event] = batch.events.as_slice() else {
+                panic!("Expected one replayed event")
+            };
+            assert!(event.outcome.applied());
+            Ok(event.ingress)
+        })
+        .unwrap();
+    assert_eq!(store.event_provenance(ingress).unwrap(), Some(expected));
+}
+
+#[tokio::test]
+async fn detached_signature_counts_toward_the_event_byte_limit() {
+    use commonfabric_core_store::sequencer::BatchLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup(&mut client).await;
+    let limit = BatchLimits::default().max_bytes;
+    // Five UTF-16 strings leave room for framing but not the signature.
+    let body = "a".repeat((limit - 1024) / 10);
+    let reply = client
+        .call(
+            &export(&app, "append"),
+            json!({"messages": vec![json!({"0":body}); 5]}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "rejected", "{reply}");
+    assert_eq!(
+        reply["detail"],
+        json!({"Limit":{"limit":"event-bytes","value":limit}})
+    );
+    // A fresh journal lets the server decide whether the ID is still free.
+    let mut client = server.connect(Journal(dir.path().join("retry")), 1).await;
+    let retry = client
+        .call(
+            &export(&app, "append"),
+            json!({"messages":[{"0":"small"}]}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry["status"], "committed", "{retry}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob() {
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
+    use commonfabric_core_store::{
+        binding::Store, events::PrincipalId, history::Branch, log::read_batch, signers,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let source = r#"
+import { Default, PerSpace, Principal, handler, pattern, PatternState } from "@commonfabric/pattern-language";
+interface Item { title: string; issuer: Principal; sessionKey: Principal }
+type State = { items: PerSpace<Default<Item[],[]>>; count: PerSpace<Default<number,0>> };
+const append = handler<{title:string},State>(({title},s,{issuer,sessionKey})=>{
+    s.items.push({title,issuer,sessionKey});
+});
+const independent = handler<{},State>((_,s)=>{s.count += 1;});
+export const List = pattern((s:PatternState<State>)=>({
+    add:append(s), independent:independent(s), issuers:s.items.map(i=>i.issuer), keys:s.items.map(i=>i.sessionKey)
+}));
+"#;
+    let (app, _) = setup_source(&mut client, source).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let grant = client
+        .call(
+            &admin("grant"),
+            json!({"subject":hex::encode(key(2).did().digest()), "role":3}),
+            [7; 32],
+            &mut |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant["status"], "committed", "{grant}");
+    let fork = client
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [4; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let device = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        now,
+        Some(now + 120_000),
+    )
+    .unwrap();
+    let mut device_credentials = credentials(3);
+    Arc::get_mut(&mut device_credentials)
+        .unwrap()
+        .chain
+        .push(device);
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        device_credentials,
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    for (verb, args, nonce) in [
+        ("add", json!({"title":"needs the original signer"}), 8),
+        ("independent", json!({}), 9),
+    ] {
+        let reply = writer
+            .call(&export(&app, verb), args, [nonce; 32], &mut |_| Ok(false))
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
+    let body = "mail".repeat(1 << 18);
+    let reply = writer
+        .call(
+            &export(&app, "add"),
+            json!({"title":body}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let addr = server.addr;
+    drop((writer, client));
+    server.stop().await;
+
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("spaces/data"),
+        space(&app).unwrap(),
+    )
+    .join("space.sqlite");
+    let original = {
+        let store = Store::open(&path).unwrap();
+        let branch = Branch::open(&store, PrincipalId(key(1).did().digest()), id).unwrap();
+        let [_, _, event] = branch.events() else {
+            panic!("Expected three branch events")
+        };
+        assert!(event.evidence.is_none());
+        assert_eq!(
+            event.signature.as_ref().map(Vec::len),
+            Some(commonfabric_core_identity::SIGNATURE_LEN)
+        );
+        let signer = store
+            .read(|s| signers::by_id(s, event.signer_id.unwrap()))
+            .unwrap();
+        assert_eq!(signer.as_ref(), Some(key(3).public_key()));
+        event.clone()
+    };
+    for sequence in [1, 2] {
+        remove_branch_proof(&path, id, sequence);
+    }
+    let assert_one_body = || {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let largest: usize = db
+            .query_row(
+                "SELECT max(size) FROM (
+                    SELECT length(v) AS size FROM meta WHERE k LIKE 'branch/%' OR k LIKE 'step/%'
+                    UNION ALL SELECT length(record) FROM batch_log
+                )",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(largest < body.len(), "{largest}");
+        let blobs: usize = db
+            .query_row(
+                "SELECT count(*) FROM blobs WHERE length(bytes) >= ?",
+                [body.len()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(blobs, 1);
+    };
+    assert_one_body();
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    let mut client = server.connect(Journal(dir.path().join("merge")), 2).await;
+    let merge = client
+        .call(
+            &admin("merge"),
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+            [6; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge["status"], "committed", "{merge}");
+    assert_eq!(merge["result"][0]["2"], "refused", "{merge}");
+    assert_eq!(merge["result"][1]["2"], "committed", "{merge}");
+    assert_eq!(merge["result"][2]["2"], "committed", "{merge}");
+    for (field, expected) in [("issuers", 1), ("keys", 3)] {
+        let delivery = client
+            .read_typed(&export(&app, field), Read::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            update(&delivery).fields[0].value,
+            Some(TypedValue::Opaque(
+                key(expected).did().as_str().as_bytes().to_vec()
+            )),
+            "{field}"
+        );
+    }
+    server.stop().await;
+    let store = Store::open(&path).unwrap();
+    store
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [event] = batch.events.as_slice() else {
+                panic!("Expected one replayed event")
+            };
+            assert_eq!(event.target, original.target);
+            assert!(event.outcome.applied());
+            assert_eq!(event.signature, original.signature);
+            assert_eq!(event.signer_id, original.signer_id);
+            assert!(event.evidence.is_none());
+            assert_eq!(event.arguments[0], original.arguments[0]);
+            Ok(())
+        })
+        .unwrap();
+    assert_one_body();
+}
+
+// Model branch records written without a detached session proof.
+fn remove_branch_proof(path: &Path, id: u64, sequence: u64) {
+    use commonfabric_core_store::{
+        history::RecordedBranchEffect,
+        log::{LoggedEvent, PriorRowChange},
+    };
+    #[derive(serde::Serialize, serde::Deserialize)]
+    enum Entry {
+        Event {
+            event: LoggedEvent,
+            changes: Vec<PriorRowChange>,
+            effects: Vec<RecordedBranchEffect>,
+            external: bool,
+        },
+    }
+    let db = rusqlite::Connection::open(path).unwrap();
+    let key = format!("branch/{id:016x}/{sequence:016x}");
+    let bytes: Vec<u8> = db
+        .query_row("SELECT v FROM meta WHERE k=?", [&key], |r| r.get(0))
+        .unwrap();
+    let mut entry: Entry = rmp_serde::from_slice(&bytes).unwrap();
+    let Entry::Event { event, .. } = &mut entry;
+    assert!(event.signer_id.take().is_some());
+    assert!(event.signature.take().is_some());
+    db.execute(
+        "UPDATE meta SET v=? WHERE k=?",
+        rusqlite::params![rmp_serde::to_vec(&entry).unwrap(), key],
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
+    merge_save_and_removal(false).await;
+}
+
+#[tokio::test]
+async fn branch_merge_keeps_the_save_and_removal_delegation() {
+    merge_save_and_removal(true).await;
+}
+
+async fn merge_save_and_removal(delegated: bool) {
+    use commonfabric_core_store::{
+        binding::Store, events::PrincipalId, history::Branch, log::read_batch, signers,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, lock) = setup(&mut client).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let fork = client
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [8; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let (auth, expected) = if delegated {
+        let (auth, proof) = delegated_writer();
+        (auth, Some(proof))
+    } else {
+        (credentials(1), None)
+    };
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        auth,
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    let base = Address::new(
+        app.authority().clone(),
+        app.space().map(str::to_owned),
+        None,
+        vec![],
+    )
+    .unwrap();
+    install(&mut writer, &base, Some(lock), SOURCE).await;
+    let Some(Entity::Row(instance)) = app.entity() else {
+        panic!("Expected an instance")
+    };
+    let removal = writer
+        .call(
+            &admin("remove"),
+            json!({"instance":hex::encode(instance)}),
+            [9; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(removal["status"], "committed", "{removal}");
+    let addr = server.addr;
+    drop((writer, client));
+    server.stop().await;
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("spaces/data"),
+        space(&app).unwrap(),
+    )
+    .join("space.sqlite");
+    let auth_key = key(if delegated { 3 } else { 1 });
+    let (original, removal) = {
+        let store = Store::open(&path).unwrap();
+        let branch = Branch::open(&store, PrincipalId(key(1).did().digest()), id).unwrap();
+        let [save, remove] = branch.events() else {
+            panic!("Expected a branch save and removal")
+        };
+        assert_eq!(
+            save.signature.as_ref().unwrap().len(),
+            commonfabric_core_identity::SIGNATURE_LEN
+        );
+        assert_eq!(
+            store
+                .read(|s| signers::by_id(s, save.signer_id.unwrap()))
+                .unwrap()
+                .as_ref(),
+            Some(auth_key.public_key())
+        );
+        assert_eq!(remove.target, b"cf-space/remove");
+        assert_eq!(remove.signer_id, save.signer_id);
+        assert_eq!(
+            remove.signature.as_ref().unwrap().len(),
+            commonfabric_core_identity::SIGNATURE_LEN
+        );
+        assert_ne!(save.signature, remove.signature);
+        (save.clone(), remove.clone())
+    };
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    let mut client = server.connect(Journal(dir.path().join("merge")), 1).await;
+    let merge = client
+        .call(
+            &admin("merge"),
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+            [6; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge["status"], "committed", "{merge}");
+    server.stop().await;
+    let store = Store::open(&path).unwrap();
+    let ingresses = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [remove] = batch.events.as_slice() else {
+                panic!("Expected a replayed removal")
+            };
+            assert!(remove.outcome.applied());
+            assert_eq!(remove.signer_id, removal.signer_id);
+            assert_eq!(remove.signature, removal.signature);
+            let batch = read_batch(s, head.generation, head.batch - 2)?.unwrap();
+            let [save] = batch.events.as_slice() else {
+                panic!("Expected a replayed save")
+            };
+            assert!(save.outcome.applied());
+            assert_eq!(save.plan_hash, original.plan_hash);
+            assert_eq!(save.signer_id, original.signer_id);
+            assert_eq!(save.signature, original.signature);
+            Ok([save.ingress, remove.ingress])
+        })
+        .unwrap();
+    for ingress in ingresses {
+        assert_eq!(store.event_provenance(ingress).unwrap(), expected);
+    }
+}

@@ -380,7 +380,7 @@ impl Live {
         Ok(events.into_iter().find_map(|e| {
             if e.target == b"cf-space/remove"
                 && e.principal == actor.0
-                && let EventOutcome::Invocation { receipt, .. } = e.outcome
+                && let EventOutcome::Invocation { receipt, .. } = e.logged.outcome
                 && receipt.event.as_deref() == Some(event)
             {
                 Some(*receipt)

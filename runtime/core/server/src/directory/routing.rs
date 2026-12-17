@@ -710,6 +710,22 @@ pub(super) struct Pending {
     in_flight: usize,
 }
 
+impl Pending {
+    /// Includes requests already in flight until their replies are released.
+    fn charge(&self, peer: &Peer, m: &crate::protocol::EventMessage) -> Option<usize> {
+        let bytes = m.arguments.len()
+            + m.session_values.len()
+            + m.evidence.as_ref().map_or(0, Vec::len)
+            + m.dependencies.iter().map(Vec::len).sum::<usize>()
+            + m.client_event_id.len()
+            + peer.verified.signature_len(m)
+            + 512;
+        (self.queue.len() + self.in_flight < peer.limits.max_queued_requests
+            && bytes <= peer.limits.max_queue_bytes.saturating_sub(self.bytes))
+        .then_some(bytes)
+    }
+}
+
 impl Shared {
     /// A single task drains each FIFO. Dropping a socket's receiver cannot
     /// abandon a request already admitted on another socket.
@@ -725,20 +741,12 @@ impl Shared {
             unreachable!()
         };
         let id: SpaceId = m.space.as_slice().try_into()?;
-        let bytes = m.arguments.len()
-            + m.session_values.len()
-            + m.evidence.as_ref().map_or(0, Vec::len)
-            + m.dependencies.iter().map(Vec::len).sum::<usize>()
-            + m.client_event_id.len()
-            + 512;
         let (done, wait) = tokio::sync::oneshot::channel();
         {
             let mut pending = self.pending.lock().unwrap();
             let start = !pending.contains_key(&id);
             let lane = pending.entry(id).or_default();
-            if lane.queue.len() + lane.in_flight >= peer.limits.max_queued_requests
-                || lane.bytes + bytes > peer.limits.max_queue_bytes
-            {
+            let Some(bytes) = lane.charge(&peer, m) else {
                 if start {
                     pending.remove(&id);
                 }
@@ -751,7 +759,7 @@ impl Shared {
                 });
                 peer.send(ServerMessage::Frame(f).encode()?);
                 return Ok(());
-            }
+            };
             lane.bytes += bytes;
             lane.queue.push_back(Waiting {
                 admission,
@@ -4277,6 +4285,179 @@ mod tests {
             SourceMessage::decode(&first),
             SourceMessage::decode(&save(None)?)
         );
+        Ok(())
+    }
+
+    fn setter_message(n: u8, value: &str) -> crate::protocol::EventMessage {
+        use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+        crate::protocol::EventMessage {
+            space: vec![3; 32],
+            instance: vec![4; 32],
+            handler: 1,
+            client_event_id: vec![n; 32],
+            plan: None,
+            created_at_ms: crate::lifecycle::now() as f64,
+            arguments: encode_arguments(&[(0, Argument::Text(value.into()))].into()).unwrap(),
+            evidence: None,
+            session_values: vec![0; 4],
+            owning_row: None,
+            dependencies: vec![],
+        }
+    }
+
+    fn attach_signature(peer: &Peer, m: &crate::protocol::EventMessage) {
+        use crate::lifecycle::interaction::{Evidence, InvocationProof};
+        *peer.verified.invocation.lock().unwrap() = Some(Evidence::Event(
+            Box::new(m.clone()),
+            InvocationProof {
+                signature: vec![m.client_event_id[0]; commonfabric_core_identity::SIGNATURE_LEN],
+                seal: false,
+                render_deadline: None,
+            },
+        ));
+    }
+
+    #[test]
+    fn pending_queue_charges_the_matching_detached_signature() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let mut lane = Pending::default();
+        let message = setter_message(1, "hello");
+        let unsigned = lane.charge(&peer, &message).unwrap();
+        attach_signature(&peer, &message);
+        let signed = unsigned + commonfabric_core_identity::SIGNATURE_LEN;
+        lane.bytes = peer.limits.max_queue_bytes - signed;
+        assert_eq!(lane.charge(&peer, &message), Some(signed));
+        lane.bytes += 1;
+        assert_eq!(lane.charge(&peer, &message), None);
+        assert_eq!(
+            lane.charge(&peer, &setter_message(2, "hello")),
+            Some(unsigned)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn directory_group_splits_before_the_last_signed_setter() -> HostResult<()> {
+        use crate::lifecycle::now;
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let source = r#"
+import { pattern, handler, type PatternState, type Default, type PerSpace } from "@commonfabric/pattern-language";
+type State = {title: PerSpace<Default<string, "Room">>};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
+"#;
+        let request = CompileRequest {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), source.into())].into(),
+            lock: None,
+            edits: Default::default(),
+            lock_mode: LockMode::Init,
+            limits: Default::default(),
+        };
+        let CompileResponse::Analyzed {
+            executable: Some(compiled),
+            ..
+        } = compile_in_process(&request)
+        else {
+            panic!()
+        };
+        let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+        let lineage = plan.header.lineage;
+        let handler = plan.interface.verbs.first_key_value().unwrap().0.0;
+        let hash = compiled.plan_hash;
+        let actor = peer.session;
+        live.save_system(actor, lineage, request, compiled)?;
+        let app = live
+            .core
+            .instantiate_event(
+                actor,
+                lineage,
+                &Default::default(),
+                false,
+                now() as i64,
+                Some((&[33; 32], live.position + 1)),
+            )
+            .unwrap();
+        let instance = app.instance_id.as_bytes().to_vec();
+        for label in crate::exec_core::principal_labels(actor.principal) {
+            live.core.admin_class(label).unwrap();
+        }
+        let message = |peer: &Peer, n, value: &str| {
+            peer.ids
+                .lock()
+                .unwrap()
+                .sent(id, *app.instance_id.as_bytes());
+            crate::protocol::EventMessage {
+                space: id.to_vec(),
+                instance: instance.clone(),
+                handler,
+                plan: Some(hash),
+                ..setter_message(n, value)
+            }
+        };
+        let single = |live: Live, peer: &Peer, m: &crate::protocol::EventMessage| {
+            let effects = live.application.effects.clone();
+            let (live, outcome, _) =
+                live.application_event(peer, m, &shared.policy, &effects, None)?;
+            assert!(
+                matches!(&outcome, Outcome::Receipt(r) if matches!(r.disposition, crate::protocol::Disposition::Committed{..})),
+                "{outcome:?}"
+            );
+            Ok(live)
+        };
+        turn.slot
+            .update(|live| single(live, &peer, &message(&peer, 1, "warm")))?;
+        // Six encoded values leave 1 KiB each for framing, less than one signature.
+        let limit = commonfabric_core_store::sequencer::BatchLimits::default().max_bytes;
+        let sessions = (0..6).map(|_| connect(&host)).collect::<Vec<_>>();
+        let committed = |outcome: &Outcome| matches!(outcome, Outcome::Receipt(r) if matches!(r.disposition, crate::protocol::Disposition::Committed { .. }));
+        let value = "a".repeat(limit / 12 - 512);
+        for (first_id, signed) in [(2, false), (8, true)] {
+            let messages = sessions
+                .iter()
+                .enumerate()
+                .map(|(i, (_, peer, _))| {
+                    let m = message(peer, first_id + i as u8, &value);
+                    if signed {
+                        attach_signature(peer, &m);
+                    }
+                    m
+                })
+                .collect::<Vec<_>>();
+            let calls = sessions
+                .iter()
+                .zip(&messages)
+                .map(|((_, peer, _), m)| (peer.as_ref(), m))
+                .collect::<Vec<_>>();
+            turn.slot.update(|live| {
+                let (live, outcomes, _) = live.application_group(&calls, &shared.policy)?;
+                assert_eq!(outcomes.len(), if signed { 5 } else { 6 }, "{outcomes:?}");
+                assert!(outcomes.iter().all(committed));
+                if signed {
+                    single(live, calls[5].0, calls[5].1)
+                } else {
+                    Ok(live)
+                }
+            })?;
+        }
         Ok(())
     }
 

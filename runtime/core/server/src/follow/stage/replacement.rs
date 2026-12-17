@@ -61,7 +61,7 @@ pub(super) fn install(
     else {
         return Ok(None);
     };
-    let old = prior(live, lineage)?.ok_or("Missing predecessor")?;
+    let old = prior(&live.core, lineage)?.ok_or("Missing predecessor")?;
     let plan = material.plan.verified();
     let before = old.schema()?;
     let at = Occasion {

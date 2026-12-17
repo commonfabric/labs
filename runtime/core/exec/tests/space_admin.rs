@@ -943,6 +943,7 @@ fn rehearsals_use_retained_rows_private_effects_and_replay_only_inputs() {
     let previous_lock = Some((s.lineages(OWNER).unwrap()[0].bundle_id, &lock));
     let report = s
         .merge_branch(owner, id, 111, |replay| match replay {
+            Replay::Apply(..) => panic!("Unexpected release"),
             Replay::Event(store, event) => {
                 assert_eq!(main_value(store), Value::Int(20));
                 assert_eq!(event.target, b"edit");

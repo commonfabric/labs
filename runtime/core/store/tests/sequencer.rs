@@ -2367,6 +2367,7 @@ fn save_source_fixture(
     root: &ExecutablePlan,
     text: &str,
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    provenance: Option<commonfabric_core_store::space::Provenance>,
 ) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
@@ -2399,7 +2400,7 @@ fn save_source_fixture(
     }];
     let record = files.record("build-17").unwrap();
     let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
-    let result = sequencer.save_source(
+    let result = sequencer.save_source_with_provenance(
         install.with_signer(signer.map(|key| {
             Box::new(commonfabric_core_store::signers::SignedBy {
                 key: *key,
@@ -2407,6 +2408,7 @@ fn save_source_fixture(
             })
         })),
         None,
+        provenance,
     );
     (store, result)
 }
@@ -2487,7 +2489,17 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
         store
     };
     let key = [9; 1952];
-    let (store, result) = save_source_fixture(seed(&path), &root, "indexed", Some(Box::new(key)));
+    let provenance = commonfabric_core_store::space::Provenance {
+        delegate: commonfabric_core_store::events::PrincipalId([8; 32]),
+        delegation_ids: vec![[1; 16], [2; 16]],
+    };
+    let (store, result) = save_source_fixture(
+        seed(&path),
+        &root,
+        "indexed",
+        Some(Box::new(key)),
+        Some(provenance.clone()),
+    );
     let pos = result.unwrap().durable;
     let mut copy = seed(&replica);
     store
@@ -2503,6 +2515,12 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
     for db in [&store, &copy] {
         let batch = record(db, pos.generation, pos.batch);
         let id = batch.events[0].signer_id.unwrap();
+        assert_eq!(
+            db.event_provenance(batch.events[0].ingress)
+                .unwrap()
+                .as_ref(),
+            Some(&provenance)
+        );
         assert_eq!(
             batch.events[0].signature,
             Some(vec![7; commonfabric_core_identity::SIGNATURE_LEN])
@@ -2570,7 +2588,7 @@ fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
     let open = || Store::open(&path).unwrap();
     let root = plan();
     let hash = executable_hash(&root).unwrap();
-    let save = |store, text: &str| save_source_fixture(store, &root, text, None);
+    let save = |store, text: &str| save_source_fixture(store, &root, text, None, None);
     let store = open();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER fail_log BEFORE INSERT ON batch_log BEGIN SELECT RAISE(ABORT, 'fail log'); END;").unwrap();

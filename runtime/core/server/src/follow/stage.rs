@@ -5,6 +5,7 @@ use super::*;
 use crate::exec_core::{PatternSpace, UpgradeOffer};
 use api::{Apply, Event, Stage, State, Target};
 use commonfabric_core_compiler::PlanLock;
+use commonfabric_core_exec::space_instance::SpaceInstance;
 use commonfabric_core_exec::{
     roles::SpaceRoles,
     upgrade::follow::{self, Occasion, Publication, reach},
@@ -38,7 +39,7 @@ struct History {
 }
 
 mod migration;
-use migration::Destination;
+pub(super) use migration::Destination;
 mod replacement;
 mod replay;
 
@@ -228,14 +229,13 @@ impl Prior {
     }
 }
 
-fn prior(live: &Live, lineage: LineageId) -> HostResult<Option<Prior>> {
-    let Some(saved) = live.core.running(lineage) else {
+fn prior(core: &SpaceInstance, lineage: LineageId) -> HostResult<Option<Prior>> {
+    let Some(saved) = core.running(lineage) else {
         return Ok(None);
     };
     let mut imports = Vec::new();
-    for hash in live.core.lineage_imports(saved)? {
-        let bytes = live
-            .core
+    for hash in core.lineage_imports(saved)? {
+        let bytes = core
             .executable_bytes(PlanHash(hash))?
             .ok_or("Missing prior import")?;
         imports.push(
@@ -247,8 +247,7 @@ fn prior(live: &Live, lineage: LineageId) -> HostResult<Option<Prior>> {
             .map_err(|_| "Invalid prior import")?,
         );
     }
-    let bytes = live
-        .core
+    let bytes = core
         .executable_bytes(saved.plan_hash)?
         .ok_or("Missing prior executable")?;
     let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
@@ -263,7 +262,13 @@ fn prior(live: &Live, lineage: LineageId) -> HostResult<Option<Prior>> {
 }
 
 impl Prepared<'_> {
-    fn rehearse(&self, live: &mut Live, id: u64, event: Event<'_>) -> HostResult<Outcome> {
+    fn rehearse(
+        &self,
+        live: &mut Live,
+        id: u64,
+        event: Event<'_>,
+        arguments: &[u8],
+    ) -> HostResult<Outcome> {
         use commonfabric_core_store::{
             events::EventTarget,
             log::{EventOutcome, LoggedArgument},
@@ -317,6 +322,10 @@ impl Prepared<'_> {
             )?,
             self.material.lock.clone(),
             exchange::encode(&self.source.records),
+            arguments.to_vec(),
+            self.release.digest.to_vec(),
+            // Replay checks this marker against the branch proof to detect a missing chain.
+            vec![event.session.acts_for.into()],
         ]
         .into_iter()
         .map(|value| LoggedArgument { value, label: 0 })
@@ -352,14 +361,14 @@ impl Prepared<'_> {
         dest: &mut Destination<'_>,
         view: &mut Stage,
         owner: Option<Event<'_>>,
-        branch: Option<u64>,
+        branch: Option<(u64, &[u8])>,
     ) -> HostResult<Option<Outcome>> {
-        let live = dest.live()?;
+        let core = dest.core()?;
         let f = self.follow;
         let lineage = LineageId(f.target.lineage);
-        let current = live.core.running(lineage).map_or(0, |v| v.revision);
+        let current = core.running(lineage).map_or(0, |v| v.revision);
         let at = Occasion {
-            space: live.core.space_id(),
+            space: core.space_id(),
             staged_revision: self.revision,
             current_revision: current,
             now_ms: now(),
@@ -367,7 +376,7 @@ impl Prepared<'_> {
         if at.now_ms >= self.source.expires || current != self.revision {
             return Err(migration::Restage.into());
         }
-        let old = prior(live, lineage)?;
+        let old = prior(core, lineage)?;
         let before = old.as_ref().map(Prior::schema).transpose()?;
         let plan = self.material.plan.verified();
         if plan.header.lineage != lineage {
@@ -380,8 +389,7 @@ impl Prepared<'_> {
             .unwrap_or_default();
         view.difference = Some(prior_reach.difference(&reach(&plan)?).encode());
         let next_lock = lock(&self.material.lock)?;
-        let old_lock = live
-            .core
+        let old_lock = core
             .lineage_lock(lineage)?
             .map(|bytes| lock(&bytes))
             .transpose()?;
@@ -440,7 +448,7 @@ impl Prepared<'_> {
         .ok_or("guard: release admission")?;
         let space = PatternSpace {
             id: at.space,
-            roles: SpaceRoles::new(live.core.store().members()),
+            roles: SpaceRoles::new(core.store().members()),
         };
         let (actor, offer) = match owner {
             None => (proof.actor(), UpgradeOffer::Follow(&proof)),
@@ -452,11 +460,11 @@ impl Prepared<'_> {
         space
             .decide(actor, Some(lineage), offer)
             .map_err(|_| "policy: release refused")?;
-        if let (Some(id), Some(e)) = (branch, owner) {
-            return self.rehearse(live, id, e).map(Some);
+        if let (Some((id, arguments)), Some(e)) = (branch, owner) {
+            return self.rehearse(dest.live()?, id, e, arguments).map(Some);
         }
         let migration = dest.migrate(dir, f, current, &input, Some(self.source))?;
-        let live = dest.live()?;
+        let core = dest.core()?;
         let key = &dir.following.runtime().key;
         let cutover = api::Cutover {
             evidence: proof.evidence(),
@@ -475,10 +483,8 @@ impl Prepared<'_> {
             restored_position: None,
         };
         replay::retain(dir, f, proof.digest(), &cutover.input)?;
-        let receipt = live.core.cutover_release(
-            cutover,
-            owner.map(|e| (e, Apply::Release(number))),
-            |tx| {
+        let receipt =
+            core.cutover_release(cutover, owner.map(|e| (e, Apply::Release(number))), |tx| {
                 let position = tx.positions.space_position;
                 let signed =
                     commonfabric_core_exec::follow_upgrade_statement!(&proof, key.did(), position)
@@ -489,8 +495,7 @@ impl Prepared<'_> {
                 signed
                     .digest()
                     .map_err(|_| api::Failure::Refused(ReasonClass::Guard))
-            },
-        )?;
+            })?;
         Ok(Some(receipt))
     }
 }
@@ -680,7 +685,7 @@ pub(super) fn apply(
     event: Event<'_>,
     lineage: LineageId,
     target: Apply,
-    branch: Option<u64>,
+    branch: Option<(u64, &[u8])>,
 ) -> HostResult<Outcome> {
     if branch.is_none()
         && let Apply::Replacement(digest) = target
@@ -696,22 +701,43 @@ pub(super) fn apply(
     {
         return Ok(out);
     }
+    apply_release(
+        dir,
+        &mut Destination::Held(live),
+        event,
+        lineage,
+        target,
+        branch,
+        None,
+    )
+}
+
+pub(super) fn apply_release(
+    dir: &Shared,
+    dest: &mut Destination<'_>,
+    event: Event<'_>,
+    lineage: LineageId,
+    target: Apply,
+    branch: Option<(u64, &[u8])>,
+    expected: Option<Hash>,
+) -> HostResult<Outcome> {
+    let core = dest.core()?;
     if let Apply::Release(n) = target
-        && let Some(f) = live
-            .core
+        && let Some(f) = core
             .store()
             .list_follows()?
             .into_iter()
             .find(|f| f.status == Status::Active && f.target.lineage == lineage.0)
     {
         let key = Key::from(&f);
-        if let Some(source) = Source::open_for(dir, key, Some(live.core.space_id()))
+        if let Some(source) = Source::open_for(dir, key, Some(core.space_id()))
             && let Some(history) = History::read(&source.records, key)
             && let Some(release) = history.target(f, Some(n))
+            && expected.is_none_or(|digest| digest == release.digest)
             && let Some(material) =
                 Material::fetch(&dir.following, &source, release, f.settings.keeps_source)
         {
-            let revision = live.core.running(lineage).map_or(0, |s| s.revision);
+            let revision = core.running(lineage).map_or(0, |s| s.revision);
             let p = Prepared {
                 history: &history,
                 source: &source,
@@ -720,13 +746,20 @@ pub(super) fn apply(
                 follow: f,
                 revision,
             };
-            if let Ok(Some(out)) = p.install(
-                dir,
-                &mut Destination::Held(live),
-                &mut history.observation(f),
-                Some(event),
-                branch,
-            ) {
+            if let Ok(Some(out)) =
+                p.install(dir, dest, &mut history.observation(f), Some(event), branch)
+            {
+                if branch.is_none() && matches!(out.disposition, Disposition::Committed { .. }) {
+                    // Publish the verified digest with the cutover. The next
+                    // mirror turn may already have another release to stage.
+                    let mut view = history.observation(f);
+                    view.observed_digest = Some(release.digest);
+                    let stages = match dest {
+                        Destination::Replay(_, stages) => &mut **stages,
+                        _ => &mut dest.live()?.stages,
+                    };
+                    stages.insert(f.follow_id, view);
+                }
                 return Ok(out);
             }
         }
@@ -736,13 +769,13 @@ pub(super) fn apply(
             observation: None,
             event: Some(event.key.to_vec()),
             request: None,
-            generation: live.generation,
+            generation: dest.live()?.generation,
             disposition: Disposition::Refused {
                 reason: commonfabric_core_store::schema::outcome::Reason::new(ReasonClass::Guard),
             },
         });
     }
-    Ok(live.core.apply(event, lineage, target, |_, _| {
+    Ok(dest.core()?.apply(event, lineage, target, |_, _| {
         Err(api::Failure::Refused(ReasonClass::Guard))
     })?)
 }

@@ -17,6 +17,7 @@ use crate::{
     image::MemoryImage,
     log::{BatchRecord, EventOutcome, meta, read_batch},
     sequencer::{BatchOptions, BatchReport, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+    space::Provenance,
 };
 
 // A versioned system target has a different length from either invocation site.
@@ -32,6 +33,8 @@ struct Installation {
     receipt: Option<crate::kept::SaveReceipt>,
     #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
     ingress_bound: Option<[u8; 8]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provenance: Option<Provenance>,
 }
 
 impl Installation {
@@ -118,6 +121,7 @@ impl<'a> SourceInstall<'a> {
         let evidence = to_bytes(&Installation {
             receipt: receipt.clone(),
             ingress_bound: Some([0; 8]),
+            provenance: None,
             compiler_version: record.compiler_version.clone(),
             bundle: bundle.encode()?,
             plans: plans
@@ -261,6 +265,7 @@ impl Sequencer<'_> {
             },
             None,
             bound,
+            saved.provenance,
         )
     }
 
@@ -269,6 +274,16 @@ impl Sequencer<'_> {
         &mut self,
         install: SourceInstall<'_>,
         image: Option<&mut MemoryImage>,
+    ) -> Result<BatchReport> {
+        self.save_source_with_provenance(install, image, None)
+    }
+
+    /// Includes the authenticated delegation in the save and its recovery input.
+    pub fn save_source_with_provenance(
+        &mut self,
+        install: SourceInstall<'_>,
+        image: Option<&mut MemoryImage>,
+        provenance: Option<Provenance>,
     ) -> Result<BatchReport> {
         if let Some(root) = install.plans.last()
             && self
@@ -282,8 +297,9 @@ impl Sequencer<'_> {
         let evidence = install.event.evidence.as_mut().expect("save payload");
         let mut saved: Installation = from_bytes(evidence)?;
         saved.ingress_bound = Some(bound.to_le_bytes());
+        saved.provenance = provenance;
         *evidence = to_bytes(&saved)?;
-        self.commit_source(install, image, bound)
+        self.commit_source(install, image, bound, saved.provenance)
     }
 
     // Replay uses the original admission decision even when the restored
@@ -293,6 +309,7 @@ impl Sequencer<'_> {
         install: SourceInstall<'_>,
         image: Option<&mut MemoryImage>,
         bound: u64,
+        provenance: Option<Provenance>,
     ) -> Result<BatchReport> {
         let SourceInstall {
             receipt,
@@ -306,7 +323,7 @@ impl Sequencer<'_> {
             .split_last()
             .ok_or(Error::Format("Missing save root"))?;
         let ingress = event.ingress;
-        let options = BatchOptions {
+        let mut options = BatchOptions {
             signatures: signature.into_iter().map(|s| (ingress, s)).collect(),
             signer_keys: signer.into_iter().map(|key| (ingress, key)).collect(),
             coarse_time_ms: event.admitted_at_ms,
@@ -336,6 +353,7 @@ impl Sequencer<'_> {
             })),
             ..Default::default()
         };
+        crate::space::attach_provenance(&mut options, ingress, provenance);
         let mut accept = |event: &QueuedEvent, _: &mut OverlayView<'_>| {
             let digest = content_hash(event.evidence.as_deref().expect("save payload"));
             Ok(EventOverlay::new(EventOutcome::Accepted(digest.to_vec())))

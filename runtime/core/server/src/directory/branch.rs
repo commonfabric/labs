@@ -106,7 +106,7 @@ impl Image {
                         image.position += 1;
                         continue;
                     }
-                    let [code, lock, _] = event.arguments.as_slice() else {
+                    let [code, lock, _, ..] = event.arguments.as_slice() else {
                         return Err(INVALID.into());
                     };
                     let (plan, hash) =
@@ -209,6 +209,18 @@ impl Image {
         });
         self.position += 1;
     }
+}
+
+/// Scopes retries to one original input on one branch.
+pub(super) fn merge_key(
+    branch: u64,
+    event: &commonfabric_core_store::history::BranchEvent,
+) -> Vec<u8> {
+    let mut key = b"cf-space/merge/".to_vec();
+    key.extend(branch.to_le_bytes());
+    key.extend(event.ingress.to_le_bytes());
+    key.extend(event.random_seed);
+    commonfabric_core_ir::bundle::content_hash(&key).to_vec()
 }
 
 #[cfg(test)]

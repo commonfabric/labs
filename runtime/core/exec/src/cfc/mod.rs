@@ -39,7 +39,7 @@ pub struct Session {
     pub(crate) members: Option<crate::runtime::MemberSnapshot>,
     pub(crate) viewer_role: Option<commonfabric_core_store::schema::Role>,
     principal: Datum,
-    session_key: Text,
+    session_key: Option<Text>,
     owner: Option<Text>,
     #[cfg(not(target_arch = "wasm32"))]
     review: Option<Rc<ReviewTarget>>,
@@ -64,7 +64,7 @@ impl Session {
         Self {
             members: None,
             viewer_role: None,
-            session_key: principal.clone(),
+            session_key: Some(principal.clone()),
             principal: Datum::new(Value::Principal(principal), principal_label),
             owner: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -80,7 +80,12 @@ impl Session {
 
     /// RULING-PENDING(IDENT-4) A delegated session authenticates a separate signing key.
     pub fn bind_session_key(&mut self, key: Text) {
-        self.session_key = key;
+        self.session_key = Some(key);
+    }
+
+    /// A replay without an authenticated signer must refuse reads of `sessionKey`.
+    pub fn clear_session_key(&mut self) {
+        self.session_key = None;
     }
 
     pub(crate) fn with_members(
@@ -151,13 +156,14 @@ impl Session {
         world
             .context
             .insert(ContextValue::Principal, self.principal.clone());
-        world.context.insert(
-            ContextValue::SessionKey,
-            Datum::new(
-                Value::Principal(self.session_key.clone()),
-                self.principal_label(),
-            ),
-        );
+        if let Some(key) = &self.session_key {
+            world.context.insert(
+                ContextValue::SessionKey,
+                Datum::new(Value::Principal(key.clone()), self.principal_label()),
+            );
+        } else {
+            world.context.remove(&ContextValue::SessionKey);
+        }
         world.context.insert(
             ContextValue::Time,
             Datum::new(Value::Time(self.time), labels.public()),

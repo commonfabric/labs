@@ -379,7 +379,6 @@ impl Routing {
     async fn signed_request(
         &self,
         verified: crate::lifecycle::interaction::VerifiedEvent,
-        _envelope: &[u8],
         sequences: &mut crate::lifecycle::interaction::Sequences,
         number: u32,
         seq: &mut u64,
@@ -893,7 +892,6 @@ impl Edits {
         routing: &Routing,
         lease: &Lease,
         seal: &Signed,
-        _bytes: &[u8],
     ) -> Result<(), BurstError> {
         let Body::Seal { burst, .. } = &seal.body else {
             return Err(BurstError::Invalid);
@@ -1068,7 +1066,7 @@ async fn run(
                         } else {
                             let seal=Signed::decode(&bytes).map_err(|_|End::Protocol)?;
                             let Body::Seal{burst,..}=&seal.body else {return Err(End::Protocol)};
-                            let result=edits.seal(&routing,&lease,&seal,&bytes).await;
+                            let result=edits.seal(&routing,&lease,&seal).await;
                             if result.is_ok() {continue}
                             seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                             if result==Err(BurstError::Expired) {
@@ -1092,7 +1090,7 @@ async fn run(
                             signed_session=true;
                             lease.live()?;
                             let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
-                            routing.signed_request(verified,&bytes, &mut sequences, number, &mut seq, &outgoing).await?
+                            routing.signed_request(verified, &mut sequences, number, &mut seq, &outgoing).await?
                         } else {
                             let decoded=request(&bytes,&lease.authority)?;
                             if signed_session && matches!(&decoded,

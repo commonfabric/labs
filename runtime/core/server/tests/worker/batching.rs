@@ -930,3 +930,68 @@ fn vector_key() -> SigningKey {
     let seed = hex::decode(vectors()["seeds"][0]["seed"].as_str().unwrap()).unwrap();
     SigningKey::from_seed(&seed.try_into().unwrap())
 }
+
+#[tokio::test]
+async fn detached_signatures_split_queued_events_at_the_sequencer_bound() {
+    use crate::lifecycle::{
+        chain::verify_open,
+        interaction::{Evidence, InvocationProof},
+    };
+    use commonfabric_core_abi::session::{ClientKind, Open};
+    use commonfabric_core_identity::SIGNATURE_LEN;
+
+    let (gate, entered, release) = gate();
+    let server = TestServer::start(
+        Limits {
+            max_sequencer_bytes: SIGNATURE_LEN + 256,
+            ..Default::default()
+        },
+        Some(gate),
+    )
+    .await;
+    let mut socket = server.connect(0).await;
+    let signer = &server.keys[0];
+    let open = Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [1; 16],
+        signing_key: signer.did().to_string(),
+        signature: signer.try_sign(b"challenge").unwrap().to_vec(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    };
+    let verified = verify_open(signer, &open, b"challenge", None, 0).unwrap();
+    let invocation = verified.invocation.clone();
+    assert!(
+        socket
+            .session
+            .delivery
+            .set((verified, Default::default()))
+            .is_ok()
+    );
+
+    send(&mut socket, ClientMessage::Event(event(0))).await;
+    timeout(BACKSTOP, entered).await.unwrap().unwrap();
+    for id in 1..=2 {
+        let message = event(id);
+        *invocation.lock().unwrap() = Some(Evidence::Event(
+            Box::new(message.clone()),
+            InvocationProof {
+                signature: vec![id; SIGNATURE_LEN],
+                seal: false,
+                render_deadline: None,
+            },
+        ));
+        send(&mut socket, ClientMessage::Event(message)).await;
+    }
+    release.send(()).unwrap();
+    for id in 0..=2 {
+        let frame = frame(&mut socket).await;
+        assert_eq!(frame.outcomes.len(), 1);
+        assert_eq!(frame.outcomes[0].client_event_id, [id]);
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    }
+    server.stop().await;
+}

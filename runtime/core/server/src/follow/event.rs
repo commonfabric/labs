@@ -100,6 +100,91 @@ fn parse(verb: Verb, args: &BTreeMap<u32, Value>) -> Option<Command<'_>> {
 }
 
 impl Shared {
+    /// Rechecks the active follow and the exact signed release before cutover.
+    pub(in crate::directory) fn replay_apply(
+        &self,
+        core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
+        stages: &mut BTreeMap<Hash, api::Stage>,
+        peer: &Peer,
+        input: &commonfabric_core_store::history::BranchEvent,
+        instance: Hash,
+        branch: u64,
+    ) -> Result<
+        commonfabric_core_store::log::EventOutcome,
+        commonfabric_core_exec::space_instance::AdminError,
+    > {
+        use commonfabric_core_store::{log::EventOutcome, signers};
+        let [_, _, _, arguments, release, delegation] = input.arguments.as_slice() else {
+            return Err(ReasonClass::Guard.into());
+        };
+        let args = commonfabric_core_abi::space::read_arguments(&arguments.value)
+            .ok_or(ReasonClass::Invalid)?;
+        let Some(Command::Apply(lineage, target @ Apply::Release(_))) = parse(Verb::Apply, &args)
+        else {
+            return Err(ReasonClass::Invalid.into());
+        };
+        let digest = release
+            .value
+            .as_slice()
+            .try_into()
+            .map_err(|_| ReasonClass::Invalid)?;
+        let proof = core
+            .store()
+            .read(|s| signers::for_event(s, input))?
+            .ok_or(ReasonClass::Evidence)?;
+        let signer = commonfabric_core_identity::did_from_public_key(&proof.key).digest();
+        let session = commonfabric_core_exec::space_instance::Session {
+            principal: PrincipalId(input.principal),
+            session_signing_key: signer,
+            acts_for: input.provenance.is_some(),
+        };
+        // A delegated rehearsal without its chain cannot be attributed.
+        if delegation.value.as_slice() != [u8::from(session.acts_for)] {
+            return Err(ReasonClass::Evidence.into());
+        }
+        if !peer.active()
+            || peer.verified.live(now()).is_err()
+            || !peer.permits_follow("apply", Verb::Apply)
+        {
+            return Err(ReasonClass::Policy.into());
+        }
+        let key = crate::directory::branch::merge_key(branch, input);
+        let time = now() as i64;
+        core.set_authenticated_call(
+            Call {
+                instance,
+                key: key.clone(),
+                digest: content_hash(&arguments.value),
+                created: time,
+                provenance: input.provenance.clone(),
+            },
+            Some(proof),
+        );
+        let event = api::Event {
+            session,
+            key: &key,
+            now_ms: time,
+            permitted: true,
+        };
+        let receipt = stage::apply_release(
+            self,
+            &mut stage::Destination::Replay(core, stages),
+            event,
+            lineage,
+            target,
+            None,
+            Some(digest),
+        )
+        .map_err(|_| commonfabric_core_store::binding::Error::Format("Cannot replay release"))?;
+        Ok(EventOutcome::Invocation {
+            applied: matches!(
+                receipt.disposition,
+                crate::protocol::Disposition::Committed { .. }
+            ),
+            receipt: Box::new(receipt),
+        })
+    }
+
     pub(in crate::directory) fn follow_event(
         &self,
         live: &mut Live,
@@ -230,9 +315,14 @@ impl Shared {
                     receipt
                 }
                 Command::Unfollow(lineage) => live.core.unfollow(event, lineage)?,
-                Command::Apply(lineage, target) => {
-                    stage::apply(self, live, event, lineage, target, branch)?
-                }
+                Command::Apply(lineage, target) => stage::apply(
+                    self,
+                    live,
+                    event,
+                    lineage,
+                    target,
+                    branch.map(|id| (id, m.arguments.as_slice())),
+                )?,
             })
         })();
         live.core.set_call(None);

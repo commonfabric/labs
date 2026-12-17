@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use commonfabric_core_ir::plan::PolicyDef;
 use commonfabric_core_kernel::Clearance;
@@ -19,6 +19,7 @@ use crate::{
     members::Role,
     schema::{RelationKey, outcome::ReasonClass},
     sequencer::{EventOverlay, QueuedEvent, RowId},
+    space::Provenance,
 };
 
 use super::{
@@ -27,8 +28,20 @@ use super::{
     role,
 };
 
-/// Replay receives only the original input and branch verdict.
-pub type BranchEvent = LoggedEvent;
+/// A private input and its verdict, with the authenticated writer's attribution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchEvent {
+    pub logged: LoggedEvent,
+    pub provenance: Option<Provenance>,
+}
+
+impl std::ops::Deref for BranchEvent {
+    type Target = LoggedEvent;
+
+    fn deref(&self) -> &LoggedEvent {
+        &self.logged
+    }
+}
 
 /// Overrides indexed by the same lineage and permanent policy ID as main.
 pub type BranchPolicyOverrides = PolicySet;
@@ -53,19 +66,110 @@ enum Entry {
     },
     Policy(Vec<u8>),
     Event {
-        event: Box<BranchEvent>,
+        event: Box<LoggedEvent>,
         changes: Vec<PriorRowChange>,
         effects: Vec<RecordedBranchEffect>,
+        #[serde(default)]
+        external: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<Provenance>,
     },
 }
 
-pub(crate) fn branch_ingress(bytes: &[u8]) -> binding::Result<u64> {
-    match rmp_serde::from_slice(bytes)
-        .map_err(|_| binding::Error::Format("Invalid branch entry"))?
-    {
-        Entry::Event { event, .. } => Ok(event.ingress),
-        _ => Ok(0),
+impl Entry {
+    /// Each use owns a reference, even when the row and input share a blob.
+    fn blob_hashes(&mut self) -> binding::Result<Vec<[u8; 32]>> {
+        let Self::Event {
+            event,
+            changes,
+            external,
+            ..
+        } = self
+        else {
+            return Ok(vec![]);
+        };
+        let mut hashes = if *external {
+            log::arguments::restore(None, std::slice::from_mut(event.as_mut()))?
+        } else {
+            vec![]
+        };
+        for change in changes {
+            if let log::PriorRowState::Existed(prior) = &change.prior {
+                for field in prior.changed_fields.values() {
+                    if let log::PriorFieldValue::BlobHash { hash, .. } = field {
+                        hashes.push(*hash);
+                    }
+                }
+            }
+        }
+        Ok(hashes)
     }
+}
+
+/// A recovery step holds one reference per distinct address in its entry.
+/// Discard may retire the branch while a snapshot still needs the step.
+pub(crate) fn step_blobs(bytes: &[u8]) -> binding::Result<BTreeSet<[u8; 32]>> {
+    let mut entry: Entry =
+        rmp_serde::from_slice(bytes).map_err(|_| binding::Error::Format("Invalid branch entry"))?;
+    Ok(entry.blob_hashes()?.into_iter().collect())
+}
+
+/// Restores the branch's private references before publishing its entry.
+pub(crate) fn replay_branch_inputs(
+    writer: &binding::Writer<'_>,
+    source: &binding::Snapshot<'_>,
+    bytes: &[u8],
+    embedded: Option<&[serde_bytes::ByteBuf]>,
+) -> binding::Result<u64> {
+    let mut entry: Entry =
+        rmp_serde::from_slice(bytes).map_err(|_| binding::Error::Format("Invalid branch entry"))?;
+    let blobs = embedded
+        .unwrap_or_default()
+        .iter()
+        .map(|bytes| {
+            let hash = binding::external_hash(bytes)
+                .ok_or(binding::Error::Format("Invalid branch blob"))?;
+            Ok((hash, bytes))
+        })
+        .collect::<binding::Result<BTreeMap<_, _>>>()?;
+    let mut restored = BTreeSet::new();
+    for hash in entry.blob_hashes()? {
+        let missing = binding::Error::Format("Missing branch blob");
+        if embedded.is_some() {
+            binding::retain_blob(writer.db(), &hash, blobs.get(&hash).ok_or(missing)?)?;
+        } else if restored.insert(hash) {
+            let data = binding::fetch_blob(source.db(), &hash)?.ok_or(missing)?;
+            binding::retain_blob(writer.db(), &hash, &data)?;
+            retain_existing(writer.db(), &hash)?;
+        } else {
+            retain_existing(writer.db(), &hash)?;
+        }
+    }
+    let Entry::Event { event, .. } = entry else {
+        return Ok(0);
+    };
+    if let Some(id) = event.signer_id {
+        let key = crate::signers::by_id(source, id)?
+            .ok_or(binding::Error::Format("Missing branch signer"))?;
+        if crate::signers::intern(writer, &key)? != id {
+            return Err(binding::Error::Format("Branch signer identifier mismatch"));
+        }
+    }
+    Ok(event.ingress)
+}
+
+/// Acquires another reference without copying a known blob into the journal.
+fn retain_existing(db: &binding::Database, hash: &[u8; 32]) -> binding::Result<()> {
+    if db.execute(
+        "UPDATE blobs SET refs = refs + 1 WHERE hash = ? AND refs < 9223372036854775807",
+        [hash],
+    )? != 1
+    {
+        return Err(binding::Error::Format(
+            "Missing branch blob or reference count overflow",
+        ));
+    }
+    Ok(())
 }
 
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
@@ -180,32 +284,20 @@ impl Branch {
     ) -> Result<()> {
         self.current(store)?;
         let entry = store.write_batch(|writer| {
-            let entry = make(writer)?;
+            let mut entry = make(writer)?;
             let bytes = rmp_serde::to_vec(&entry)
                 .map_err(|_| binding::Error::Format("Cannot encode branch record"))?;
-            let mut blobs = Vec::new();
-            if let Entry::Event { event, changes, .. } = &entry {
+            if let Entry::Event { event, .. } = &entry {
                 binding::steps::advance_ingress(writer.db(), event.ingress)?;
-                for change in changes {
-                    if let log::PriorRowState::Existed(prior) = &change.prior {
-                        for field in prior.changed_fields.values() {
-                            if let log::PriorFieldValue::BlobHash { hash, .. } = field {
-                                blobs.push(
-                                    binding::fetch_blob(writer.db(), hash)?
-                                        .ok_or(binding::Error::Format("Missing branch blob"))?
-                                        .into(),
-                                );
-                            }
-                        }
-                    }
-                }
+            }
+            for hash in entry.blob_hashes()?.into_iter().collect::<BTreeSet<_>>() {
+                retain_existing(writer.db(), &hash)?;
             }
             writer.append_branch(self.id, self.next, &bytes)?;
-            binding::steps::Step::ReservedBranch(
+            binding::steps::Step::ReferencedBranch(
                 self.id,
                 self.next,
                 bytes,
-                blobs,
                 log::meta(writer.db(), "ingress_bound")?,
             )
             .record(writer.db())?;
@@ -222,11 +314,19 @@ impl Branch {
                 self.overrides.insert(key, def);
             }
             Entry::Event {
-                event,
+                mut event,
                 changes,
                 effects,
+                external,
+                provenance,
             } => {
                 store.reader()?.read(|s| {
+                    if external {
+                        log::arguments::restore(
+                            Some(s.db()),
+                            std::slice::from_mut(event.as_mut()),
+                        )?;
+                    }
                     for change in changes {
                         let (relation, id) = (change.relation, change.id);
                         let mut rows = BTreeMap::new();
@@ -238,7 +338,10 @@ impl Branch {
                     }
                     Ok(())
                 })?;
-                self.events.push(*event);
+                self.events.push(BranchEvent {
+                    logged: *event,
+                    provenance,
+                });
                 self.effects.extend(effects);
             }
         }
@@ -352,7 +455,19 @@ impl Branch {
         &mut self,
         store: &mut Store,
         event: QueuedEvent,
+        overlay: EventOverlay,
+    ) -> Result<()> {
+        self.record_with_signer(store, event, overlay, None, None)
+    }
+
+    /// Interns the verified key in the same transaction as the private input.
+    pub fn record_with_signer(
+        &mut self,
+        store: &mut Store,
+        event: QueuedEvent,
         mut overlay: EventOverlay,
+        signed: Option<crate::signers::SignedBy>,
+        provenance: Option<Provenance>,
     ) -> Result<()> {
         let actor = PrincipalId(event.principal);
         authorize(store, actor, Role::Writer)?;
@@ -414,8 +529,21 @@ impl Branch {
                 .into_iter()
                 .map(|((relation, id), row)| log::capture(writer, relation, id, row, None))
                 .collect::<binding::Result<_>>()?;
+            let mut event = event.into_logged(overlay.commit_decision);
+            if let Some(proof) = signed {
+                if proof.signature.len() != commonfabric_core_identity::SIGNATURE_LEN {
+                    return Err(binding::Error::Format("Invalid branch signature"));
+                }
+                event.signer_id = Some(crate::signers::intern(writer, &proof.key)?);
+                event.signature = Some(proof.signature);
+            }
+            let external =
+                log::arguments::externalize(writer.db(), std::slice::from_mut(&mut event))?
+                    .is_some();
             Ok(Entry::Event {
-                event: Box::new(event.into_logged(overlay.commit_decision)),
+                event: Box::new(event),
+                provenance,
+                external,
                 changes,
                 effects,
             })
@@ -577,18 +705,10 @@ impl binding::Writer<'_> {
                 "SELECT v FROM meta WHERE k BETWEEN ? AND ?",
                 range.each_ref(),
                 |r| {
-                    let entry: Entry = rmp_serde::from_slice(&r.get::<_, Vec<u8>>(0)?)
+                    let mut entry: Entry = rmp_serde::from_slice(&r.get::<_, Vec<u8>>(0)?)
                         .map_err(|_| binding::Error::Format("Invalid branch entry"))?;
-                    if let Entry::Event { changes, .. } = entry {
-                        for change in changes {
-                            if let log::PriorRowState::Existed(prior) = change.prior {
-                                for field in prior.changed_fields.into_values() {
-                                    if let log::PriorFieldValue::BlobHash { hash, .. } = field {
-                                        binding::retire_blob(db, &hash)?;
-                                    }
-                                }
-                            }
-                        }
+                    for hash in entry.blob_hashes()? {
+                        binding::retire_blob(db, &hash)?;
                     }
                     Ok(true)
                 },
