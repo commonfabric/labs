@@ -155,24 +155,31 @@ On Unix, send the process SIGHUP to reload the feature lists from the same file.
 Sessions that no longer satisfy the requirements receive a closing message.
 Other settings take effect at startup.
 
+`CF_DIRECTORY_WORKERS` sets the lookup worker count and the limit on
+simultaneous background deliveries. The default is available parallelism clamped
+to 8–32. Values from 1 through 128 allow tuning for memory limits or storage
+waits. The lookup queue holds four requests per worker with a minimum of 32. The
+directory starts the same number of additional engine workers at initialization.
+Each space keeps its projection state on one of those threads.
+
 Set `CF_WORK_LOG` to a file path to record the store work of each request to a
 space. The server appends one JSON line for each request: its kind (`subscribe`,
-`window`, `event` or `other`), its time in `micros` from entering the directory
-to its outcome, which includes waking the space, the `rows_read`, `rows_decoded`
-and `pages_read` that the store binding counted on the space's projection reader
-while the request was served, and under `writer` the `rows_read`, `pages_read`,
-`bytes_read`, `bytes_written`, `syncs` and `transactions` it counted on the
-space's writer connection. A line holds no content of the space. The setting has
-no field in the configuration file and is read once at startup.
+`window`, `event` or `other`), its time in `micros` from acquiring the worker
+with the space turn held to its outcome (including wake and any wait for an
+engine worker, excluding waits for the turn and the lookup queue), the
+`rows_read`, `rows_decoded` and `pages_read` that the store binding counted on
+the space's projection reader while the request was served, and under `writer`
+the `rows_read`, `pages_read`, `bytes_read`, `bytes_written`, `syncs` and
+`transactions` it counted on the space's writer connection. A line holds no
+content of the space. The setting has no field in the configuration file and is
+read once at startup.
 
-Set `CF_CHECK_LOADS` to any value to check that a read loads everything its
-result depends on. A read of a row client loads only the relations its view
-reads. With the setting, the server computes each such read a second time from
-every relation of the instance, and panics with both results when the rows and
-labels it would send, the positions, the read's dependencies or the bound it
-would state differ. Every read then costs a load of the whole instance, so the
-setting is for tests and for diagnosis. It has no field in the configuration
-file and is read once at startup.
+Set `CF_CHECK_LOADS` to any value to check that the directory application loads
+every relation its view reads and event handlers depend on. The server runs each
+read and handler a second time against all relations of the instance and panics
+if rows, labels, positions, dependencies, or bounds differ. The separate engine
+projection path is outside this check. Use the setting for tests and diagnosis.
+It has no field in the configuration file and is read once at startup.
 
 For a reverse proxy, terminate TLS at the proxy and set `CF_AUTHORITY` to the
 authority used in the signed exchange. For a loopback development proxy an exact

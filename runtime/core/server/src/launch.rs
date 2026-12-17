@@ -88,8 +88,8 @@ fn json_setting<T: DeserializeOwned>(name: &str) -> HostResult<Option<T>> {
         .transpose()
 }
 
-/// Resolves the deployment's directory thread budget. A small installation
-/// can pin fewer workers than the default floor.
+/// Resolves the deployment's directory worker budget. I/O-bound installations
+/// can allow more concurrent turns than there are CPUs.
 pub fn directory_workers() -> HostResult<usize> {
     worker_count(
         std::thread::available_parallelism().ok().map(usize::from),
@@ -98,11 +98,11 @@ pub fn directory_workers() -> HostResult<usize> {
 }
 
 fn worker_count(parallelism: Option<usize>, configured: Option<usize>) -> HostResult<usize> {
-    const MAX: usize = 32;
+    const MAX: usize = 128;
     match configured {
         Some(count @ 1..=MAX) => Ok(count),
         Some(_) => Err(format!("CF_DIRECTORY_WORKERS must be between 1 and {MAX}").into()),
-        None => Ok(parallelism.unwrap_or(8).clamp(8, MAX)),
+        None => Ok(parallelism.unwrap_or(8).clamp(8, 32)),
     }
 }
 
@@ -359,10 +359,10 @@ fn directory_workers_scale_with_available_cpus_and_accept_bounded_overrides() {
     ] {
         assert_eq!(worker_count(cpus, None).unwrap(), expected);
     }
-    for count in [1, 4, 8, 32] {
+    for count in [1, 4, 8, 32, 64, 128] {
         assert_eq!(worker_count(Some(16), Some(count)).unwrap(), count);
     }
-    for count in [0, 33, usize::MAX] {
+    for count in [0, 129, usize::MAX] {
         assert!(worker_count(Some(16), Some(count)).is_err());
     }
 }

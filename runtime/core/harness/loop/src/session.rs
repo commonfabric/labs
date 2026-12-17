@@ -1749,6 +1749,7 @@ impl Gateway for NoGateway {
     ) -> BoxFuture<'a, Result<ModelResponse, GatewayFailure>> {
         Box::pin(async {
             Err(GatewayFailure {
+                canceled: false,
                 class: Class::interrupted(),
                 message: "The session was not restored.".into(),
                 detail: None,

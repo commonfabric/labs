@@ -120,6 +120,98 @@ pub fn owners(
     Ok(result)
 }
 
+// A filtered selector removes its region even though the delivery still
+// contains the slots below it. Regions inherit their row, while lists
+// switch to the rows of their own delivered window.
+fn hidden_region(
+    eval: &Evaluator,
+    template: TemplateId,
+    row: &crate::eval::OutputRow,
+    target: &views::Mount,
+    labels: &mut LabelDictionary,
+    counters: &mut EvalCounters,
+) -> Result<bool, Refusal> {
+    let plan = eval.plan();
+    let (_, parameters) = eval.delivered.ok_or(Refusal::Missing)?;
+    let mut outside_window = false;
+    let mut pending = vec![(template, row.id == target.row)];
+    let mut seen = PlanKeys::new();
+    while let Some((id, owns_row)) = pending.pop() {
+        if !seen.insert((id, owns_row)) {
+            continue;
+        }
+        let def = &plan.templates[&id];
+        let mut nodes = vec![&def.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Fragment { children }
+                | TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. } => nodes.extend(children),
+                TemplateNode::Region {
+                    selector,
+                    arms,
+                    default,
+                } if id != template
+                    || !row.fields()?.contains_key(&def.holes[selector].field.0) =>
+                {
+                    for &arm in arms.values().chain(default) {
+                        if arm == target.template && owns_row {
+                            return Ok(true);
+                        }
+                        pending.push((arm, owns_row));
+                    }
+                }
+                TemplateNode::List {
+                    view, window, item, ..
+                } if id != template => {
+                    let query = plan.views[view].query;
+                    let args = if plan.queries[&query]
+                        .parameters
+                        .iter()
+                        .any(|p| p.source == ParameterSource::Caller)
+                    {
+                        parameters
+                    } else {
+                        &[]
+                    };
+                    let base = eval.delivered_slot(query, 0, args);
+                    let derived;
+                    let output = match eval
+                        .delivered_window(query, window, args, labels, BUDGET, counters)?
+                    {
+                        Some(output) => output,
+                        None => {
+                            let Some(source) = base else {
+                                continue;
+                            };
+                            derived = eval.window_from_rows(
+                                query, window, args, source, labels, BUDGET, counters,
+                            )?;
+                            &derived
+                        }
+                    };
+                    let owns_row = output.rows.iter().any(|r| r.id == target.row);
+                    if *item == target.template {
+                        if owns_row {
+                            return Ok(true);
+                        }
+                        outside_window |=
+                            base.is_some_and(|b| b.rows.iter().any(|r| r.id == target.row));
+                    }
+                    if !output.rows.is_empty() {
+                        pending.push((*item, owns_row));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if outside_window {
+        return Err(Refusal::Refused);
+    }
+    Ok(false)
+}
+
 #[derive(Clone)]
 struct Entry {
     id: u32,
@@ -174,6 +266,22 @@ impl Windows {
         })
     }
 
+    // Removing an ancestor disposes its entire subtree, including scalar slots.
+    fn retained(&self, slot: &SlotRef, subscriptions: &BrowserMounts, id: u32) -> bool {
+        let mut owner = slot.instance.clone();
+        let n = slots::explicit(&mut owner);
+        if *n & slots::CHILD != 0 {
+            *n &= !slots::CHILD;
+            subscriptions
+                .mounted(&owner)
+                .is_some_and(|(sub, _)| sub == id)
+        } else {
+            self.renderer
+                .mounted(&owner)
+                .is_some_and(|(sub, _)| self.entries.iter().any(|e| e.id == sub))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) fn paint(
         &mut self,
@@ -182,10 +290,10 @@ impl Windows {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
+        evaluator: &Evaluator,
         roots: &mut RenderBatch,
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
-        identity: &SpaceIdentity,
         ids: &mut PlanTable<u32, u32>,
     ) -> Result<Vec<Command>, Refusal> {
         let mut output = vec![];
@@ -203,99 +311,151 @@ impl Windows {
                 self.addresses.push((0, addr));
             }
         }
-        for m in mounts {
-            let parent = if m.parent == 0 {
-                0
+        // Parent ordinals index the delivered mounts, including omitted subtrees
+        // and scalar slots. Only rendered views have an entry for gesture routing.
+        let mut owner_images = PlanTable::new();
+        let mut rendered: Vec<Option<usize>> = vec![None; mounts.len()];
+        'mount: for (index, m) in mounts.iter().enumerate() {
+            let host_plan = if m.parent == 0 {
+                root.plan
             } else {
-                self.entries
+                mounts[..index]
                     .get(m.parent as usize - 1)
                     .ok_or(Refusal::Missing)?
-                    .id
+                    .plan
             };
-            let (owner, template) = self
-                .addresses
-                .iter()
-                .find_map(|(p, addr)| {
-                    if *p != parent {
-                        return None;
+            let host = plans.get(&host_plan).ok_or(Refusal::Missing)?.verified();
+            let definition = host.templates.get(&m.template).ok_or(Refusal::Missing)?;
+            let slots = sites(&definition.root);
+            let site = slots.get(m.slot as usize).ok_or(Refusal::Missing)?;
+            // Check the declared site even when its owner or an ancestor is hidden.
+            let (interface, reference) = match site {
+                TemplateNode::Application { sub_plan, .. } => match host.sub_plans[sub_plan].target
+                {
+                    SubPlanTarget::Reference { interface } => {
+                        let Some(Binding::Column { field }) =
+                            host.interface.ref_sites.get(sub_plan)
+                        else {
+                            return Err(Refusal::Refused);
+                        };
+                        (Some(interface), Some(*field))
                     }
-                    let (k, node) = if *p == 0 {
-                        subscriptions.mounted(addr)?
-                    } else {
-                        self.renderer.mounted(addr)?
+                    SubPlanTarget::Plan { hash } if hash == m.plan => (None, None),
+                    _ => return Err(Refusal::Refused),
+                },
+                TemplateNode::MemberView { interface, .. } => (Some(*interface), None),
+                _ => return Err(Refusal::InvalidInput),
+            };
+            let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
+            if interface.is_some_and(|id| !host.accepts_slot(id, &child)) {
+                return Err(Refusal::Refused);
+            }
+            let scalar = if let TemplateNode::Application { sub_plan, .. } = site
+                && host.interface.ref_outputs.contains_key(sub_plan)
+            {
+                let (view, field) = host
+                    .slot_output(*sub_plan, &child)
+                    .ok_or(Refusal::Missing)?;
+                if view != m.view {
+                    return Err(Refusal::InvalidInput);
+                }
+                Some(field)
+            } else {
+                None
+            };
+            let owner_entry = if m.parent == 0 {
+                None
+            } else {
+                let Some(parent_index) = rendered[m.parent as usize - 1] else {
+                    continue;
+                };
+                Some(&self.entries[parent_index])
+            };
+            let parent = owner_entry.map_or(0, |entry| entry.id);
+            let (tree, owner_id) = if parent == 0 {
+                (subscriptions, id)
+            } else {
+                (&self.renderer, parent)
+            };
+            let owners = self.addresses.iter().filter_map(|(p, addr)| {
+                if *p != parent {
+                    return None;
+                }
+                let (k, node) = tree.mounted(addr)?;
+                let row = node.row.as_ref()?;
+                (k == owner_id).then_some((addr, node, row))
+            });
+            let Some((owner, template, row)) = owners
+                .clone()
+                .find(|(_, node, row)| node.template == m.template && row.id == m.row)
+            else {
+                let world = World::default();
+                let nested;
+                let eval = if parent == 0 {
+                    evaluator
+                } else {
+                    nested = Evaluator {
+                        plan: &host,
+                        world: &world,
+                        delivered: Some((&owner_images[&m.parent], &[])),
+                        ..*evaluator
                     };
-                    (k == if *p == 0 { id } else { *p }
-                        && node.template == m.template
-                        && node.row.as_ref()?.id == m.row)
-                        .then_some((addr.clone(), node))
-                })
-                .ok_or(Refusal::Missing)?;
-            let host = plans[&template.plan].verified();
+                    &nested
+                };
+                for (_, node, row) in owners {
+                    if hidden_region(eval, node.template, row, m, labels, counters)? {
+                        continue 'mount;
+                    }
+                }
+                return Err(Refusal::Missing);
+            };
+            let fields = row.fields()?;
             let mut parent_slot = SlotRef {
-                instance: owner,
+                instance: owner.clone(),
                 slot: m.slot,
             };
             if parent == 0 {
                 *slots::explicit(&mut parent_slot.instance) |= slots::CHILD;
             }
             let mut verbs = PlanTable::new();
-            let mut scalar = None;
-            let key = match sites(&host.templates[&m.template].root)
-                .get(m.slot as usize)
-                .ok_or(Refusal::Missing)?
-            {
+            let key = match site {
                 TemplateNode::Application { sub_plan, bindings } => {
                     let site = &host.sub_plans[sub_plan];
-                    let target = SubPlanTarget::Plan { hash: m.plan };
-                    if site.target != target {
-                        let SubPlanTarget::Reference { interface } = site.target else {
-                            return Err(Refusal::Refused);
+                    if let Some(field) = reference {
+                        let Some(reference) = fields.get(&field.0) else {
+                            continue;
                         };
-                        let provider = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
-                        if host.interface.ref_outputs.contains_key(sub_plan) {
-                            let (view, field) = host
-                                .slot_output(*sub_plan, &provider)
-                                .ok_or(Refusal::Missing)?;
-                            if view != m.view {
-                                return Err(Refusal::InvalidInput);
-                            }
-                            scalar = Some(field);
-                        }
-                        if !host.interface.ref_sites.contains_key(sub_plan)
-                            || !host.accepts_slot(interface, &provider)
-                        {
-                            return Err(Refusal::Refused);
+                        let reference = match &*reference.value {
+                            Value::Some(inner) => inner,
+                            _ => reference,
+                        };
+                        match &*reference.value {
+                            Value::Reference(crate::Reference::Pattern { .. }) => {}
+                            Value::Undefined => continue,
+                            _ => return Err(Refusal::InvalidInput),
                         }
                     }
                     let mut captures = site.bindings.clone();
                     captures.extend(bindings.clone());
                     for (input, binding) in captures {
-                        let route = match binding {
-                            Binding::Verb { handler, .. } => {
+                        let route = match (binding, owner_entry) {
+                            (Binding::Verb { handler, .. }, _) => {
                                 Some((endpoint(m.row, handler, input), template.plan, handler))
                             }
                             // A nested application may forward a verb through a
                             // query column. Only the immediate owner's verified
                             // endpoints can provide a destination for that handle.
-                            Binding::Column { field } if m.parent != 0 => {
-                                let value = template
-                                    .row
-                                    .as_ref()
-                                    .ok_or(Refusal::Missing)?
-                                    .field(field)?;
+                            (Binding::Column { field }, owner) => {
+                                let Some(value) = fields.get(&field.0) else {
+                                    continue 'mount;
+                                };
                                 member(value).and_then(|id| {
-                                    self.entries[m.parent as usize - 1]
-                                        .verbs
-                                        .values()
-                                        .find(|route| route.0 == id)
-                                        .copied()
+                                    owner?.verbs.values().find(|route| route.0 == id).copied()
                                 })
                             }
-                            Binding::Input { input } if m.parent != 0 => self.entries
-                                [m.parent as usize - 1]
-                                .verbs
-                                .get(&input)
-                                .copied(),
+                            (Binding::Input { input }, Some(entry)) => {
+                                entry.verbs.get(&input).copied()
+                            }
                             _ => None,
                         };
                         if let Some(route) = route {
@@ -306,21 +466,17 @@ impl Windows {
                         instance: root.instance.clone(),
                         site: site.site,
                         owner: matches!(site.mode, SubPlanMode::PerRow { .. }).then_some(m.row),
-                        target,
+                        target: SubPlanTarget::Plan { hash: m.plan },
                     }
                 }
                 TemplateNode::MemberView {
                     interface, member, ..
                 } => {
-                    let field = host.templates[&m.template].holes[member].field;
-                    if self::member(
-                        template
-                            .row
-                            .as_ref()
-                            .ok_or(Refusal::Missing)?
-                            .field(field)?,
-                    ) != Some(m.instance)
-                    {
+                    let field = definition.holes[member].field;
+                    let Some(value) = fields.get(&field.0) else {
+                        continue;
+                    };
+                    if self::member(value) != Some(m.instance) {
                         return Err(Refusal::Refused);
                     }
                     ChildKey::Member {
@@ -330,7 +486,6 @@ impl Windows {
                 }
                 _ => return Err(Refusal::InvalidInput),
             };
-            let child = plans.get(&m.plan).ok_or(Refusal::Missing)?.verified();
             let mut image = views::Image::new();
             views::apply(&mut image, &m.changes)?;
             let delivered = views::restore(&child, &image, labels)?;
@@ -341,13 +496,16 @@ impl Windows {
                 &child,
                 &world,
                 &root.session,
-                identity,
+                evaluator.identity,
                 &bindings,
                 &authority,
             );
             eval.delivered = Some((&delivered, &[]));
             if let Some(field) = scalar {
-                let text = slot_text(&eval, m.view, field, &root.display, labels, counters)?;
+                let text = match slot_text(&eval, m.view, field, &root.display, labels, counters) {
+                    Err(Refusal::Refused | Refusal::Missing) => continue,
+                    result => result?,
+                };
                 self.texts.push(parent_slot.clone());
                 output.push(Command::Minimum {
                     parent: parent_slot,
@@ -363,7 +521,13 @@ impl Windows {
                 window: Default::default(),
                 ..root.clone()
             };
-            let scene = crate::subs::compose(&eval, &sub, labels, counters, BUDGET)?;
+            let scene = match crate::subs::compose(&eval, &sub, labels, counters, BUDGET) {
+                Err(Refusal::Refused) => {
+                    // Leave the previous entry in `old` for the removal pass.
+                    continue;
+                }
+                result => result?,
+            };
             let local = if let Some(pos) = old.iter().position(|e| {
                 e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
             }) {
@@ -396,6 +560,9 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
+            // Several hidden slots can share the same list window.
+            owner_images.insert(index as u32 + 1, delivered);
+            rendered[index] = Some(self.entries.len());
             self.entries.push(Entry {
                 id: local,
                 parent: parent_slot,
@@ -406,26 +573,14 @@ impl Windows {
         }
         let mut removals = vec![];
         for parent in old_texts {
-            if !self.texts.contains(&parent) {
+            if !self.texts.contains(&parent) && self.retained(&parent, subscriptions, id) {
                 removals.push(Command::Minimum { parent, text: None });
             }
         }
         for entry in old {
             let mut changes = vec![];
             self.renderer.unsubscribe(entry.id, &mut changes);
-            let mut owner = entry.parent.instance.clone();
-            let n = slots::explicit(&mut owner);
-            let retained = if *n & slots::CHILD != 0 {
-                *n &= !slots::CHILD;
-                subscriptions
-                    .mounted(&owner)
-                    .is_some_and(|(sub, _)| sub == id)
-            } else {
-                self.renderer
-                    .mounted(&owner)
-                    .is_some_and(|(sub, _)| self.entries.iter().any(|e| e.id == sub))
-            };
-            if retained {
+            if self.retained(&entry.parent, subscriptions, id) {
                 removals.extend(changes.into_iter().map(Command::Render));
             }
         }

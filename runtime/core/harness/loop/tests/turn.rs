@@ -1014,6 +1014,97 @@ async fn agent_53_an_output_too_large_for_an_events_row_is_whole_in_a_file() {
     );
 }
 
+async fn cancel_during_gateway_poll(reply: Reply) -> Vec<EventBody> {
+    let world = World::new(profile(), vec![]);
+    world.script.push([reply]);
+    let session = world.open("one").await;
+    let accepted = Messages::default();
+    *world.script.on_request.lock().unwrap() = Some(Box::new({
+        let harness = world.harness.clone();
+        let session = session.clone();
+        let accepted = accepted.clone();
+        move |_| {
+            let (harness, session) = (harness.clone(), session.clone());
+            accepted
+                .lock()
+                .unwrap()
+                .push(arrive(async move { harness.cancel(&session).await }));
+        }
+    }));
+    let report = world
+        .turn(&session, vec![part(PromptRole::Context, "go")])
+        .await;
+    world.script.on_request.lock().unwrap().take();
+    assert_eq!(answers(&accepted).await, [Ok(())]);
+    assert_eq!(report.outcome, RunOutcome::Cancelled);
+    assert_eq!(world.script.seen().len(), 1);
+    world
+        .events(&session)
+        .into_iter()
+        .map(|event| event.body)
+        .collect()
+}
+
+#[tokio::test]
+async fn cancellation_during_the_gateway_poll_records_no_failed_attempt() {
+    let events = cancel_during_gateway_poll(Reply::Hang).await;
+    let kinds: Vec<_> = events.iter().map(EventBody::kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            EventKind::SessionOpened,
+            EventKind::TurnStarted,
+            EventKind::CancelRequested,
+            EventKind::RunCancelled
+        ]
+    );
+}
+
+#[tokio::test]
+async fn cancellation_during_the_gateway_poll_keeps_completed_failures_without_retry() {
+    let Reply::Fail(mut failure) = fails(Class::gateway(), true) else {
+        unreachable!()
+    };
+    let broken = Reply::Break(failure.clone());
+    failure.usage = Some(Box::new(Usage {
+        model: "kit".into(),
+        observed_model: None,
+        tokens: TokenCounts::default(),
+        reported_cost: Some(Money {
+            amount: 1.5,
+            currency: "USD".into(),
+        }),
+        estimated_cost: None,
+        estimate_gap: None,
+    }));
+    for (reply, cost, class) in [
+        (Reply::Fail(failure), Some(1.5), Class::gateway()),
+        (broken, None, Class::gateway()),
+        (blank(), None, LoopClass::EmptyResponse.into()),
+    ] {
+        let events = cancel_during_gateway_poll(reply).await;
+        let [
+            EventBody::SessionOpened(_),
+            EventBody::TurnStarted(_),
+            EventBody::CancelRequested(_),
+            EventBody::ModelAttempt(attempt),
+            EventBody::Usage(usage),
+            EventBody::RunCancelled(_),
+        ] = events.as_slice()
+        else {
+            panic!("unexpected events: {events:?}");
+        };
+        assert_eq!(
+            attempt.result,
+            harness_records::AttemptResult::Failed {
+                class,
+                retried: false
+            }
+        );
+        assert_eq!(usage.usage.reported_cost.as_ref().map(|m| m.amount), cost);
+    }
+}
+
 #[tokio::test]
 async fn t_agent_15_canceling_during_a_model_request_records_cancelled_once() {
     let world = World::new(profile(), vec![]);

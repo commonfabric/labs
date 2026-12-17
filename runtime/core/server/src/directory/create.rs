@@ -43,6 +43,9 @@ pub struct CompositionPolicy {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(default)]
@@ -214,7 +217,21 @@ impl SpaceSlot {
     ) -> HostResult<()> {
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
-        self.live = Some(Box::new(apply(*live)?));
+        let directory = live.application.directory.clone();
+        let id = live.core.space_id();
+        match apply(*live) {
+            Ok(live) => self.live = Some(Box::new(live)),
+            Err(mut error) => {
+                if let Some(panic) = error.downcast_mut::<super::engine::EnginePanic>() {
+                    self.record = record;
+                    if let Err(error) = panic.recover(self, directory, id) {
+                        self.fence();
+                        return Err(error);
+                    }
+                }
+                return Err(error);
+            }
+        }
         self.record = record;
         Ok(())
     }
@@ -404,10 +421,16 @@ pub struct Directory {
 }
 
 impl Directory {
+    #[cfg(test)]
+    pub(crate) fn delivery_permits(&self) -> usize {
+        self.shared.deliveries.available_permits()
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.shared.stop.cancel();
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
+        self.shared.worlds.shutdown();
     }
 }
 
@@ -438,6 +461,7 @@ pub(crate) struct Shared {
     effects: Registries,
     pub(super) stop: tokio_util::sync::CancellationToken,
     pub(super) tasks: tokio_util::task::TaskTracker,
+    pub(super) worlds: super::engine::WorldPool,
     pub(super) deliveries: Arc<tokio::sync::Semaphore>,
     pub(super) worker_timers: Mutex<BTreeMap<SpaceId, tokio::task::AbortHandle>>,
     pub(super) root: PathBuf,
@@ -513,6 +537,7 @@ impl Directory {
     }
 
     fn open_with(path: &Path, policy: CreationPolicy, effects: Registries) -> HostResult<Self> {
+        let workers = crate::launch::directory_workers()?;
         let mut policy = policy;
         policy.reviewed_actions.extend(super::system::decisions());
         let canonical_hash = |s: &str| decode_hex::<32>(s).is_some_and(|hash| hex(&hash) == s);
@@ -589,7 +614,8 @@ impl Directory {
             effects,
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
-            deliveries: Arc::new(tokio::sync::Semaphore::new(8)),
+            worlds: super::engine::WorldPool::new(workers)?,
+            deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
             previews: Mutex::new(super::routing::preview_quota(&policy)),
             root,

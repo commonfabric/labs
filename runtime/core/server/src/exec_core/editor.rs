@@ -32,11 +32,7 @@ impl Demand {
 
 impl BrowserBindings {
     fn demand_for(&self, actor: ActingSession, editor: Editor) -> Option<&Demand> {
-        let peer = self.peers.get(&actor.id)?;
-        if peer.actor != actor {
-            return None;
-        }
-        peer.demand.get(&editor.sub_id)
+        self.event_demands(actor)?.get(&editor.sub_id)
     }
 
     pub(super) fn editor_input(
