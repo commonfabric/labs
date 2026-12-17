@@ -1,6 +1,10 @@
 //! Signed events, reviewed render slices, and provisional session edits.
 
 use super::{Result, Run, probes};
+use fips204::{
+    ml_dsa_65,
+    traits::{KeyGen, Signer, Verifier},
+};
 use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use std::{array, collections::VecDeque, hint::black_box, sync::Arc};
@@ -24,7 +28,7 @@ fn micro_frame(run: &Run) {
         |(frame, tag, mut live)| {
             let mut verifier = mac.clone();
             verifier.update(&frame);
-            probes::tag(verifier.verify_truncated_left(&tag)).unwrap();
+            verifier.verify_truncated_left(&tag).unwrap();
             let sequence = u64::from_le_bytes(*frame.first_chunk().unwrap());
             Arc::make_mut(&mut live)[sequence as usize % 256] = sequence + 256;
             probes::written(1);
@@ -44,35 +48,55 @@ fn micro_frame(run: &Run) {
     );
 }
 
-fn reviewed_action(run: &Run) {
-    let values: [[u8; 32]; 5] = array::from_fn(|i| [i as u8; 32]);
-    let labels: [[u8; 64]; 5] = array::from_fn(|i| [i as u8 + 5; 64]);
-    let provenance = [10_u8; 32];
-    let mut slice = Vec::new();
-    for i in 0..5 {
-        slice.extend(values[i]);
-        slice.extend(labels[i]);
+struct ReviewedAction {
+    bindings: [[u8; 32]; 5],
+    labels: [[u8; 64]; 5],
+    provenance: [u8; 32],
+}
+
+fn reviewed_input(sample: usize) -> ReviewedAction {
+    fn record<const N: usize>(sample: usize, field: usize) -> [u8; N] {
+        let mut bytes = [field as u8; N];
+        bytes[..8].copy_from_slice(&(sample as u64).to_le_bytes());
+        bytes
     }
-    slice.extend(provenance);
-    let expected = (Sha256::digest(slice), Sha256::digest(values.concat()));
-    run.measure(
+    ReviewedAction {
+        bindings: array::from_fn(|i| record(sample, i)),
+        labels: array::from_fn(|i| record(sample, i + 5)),
+        provenance: record(sample, 10),
+    }
+}
+
+fn reviewed_action(run: &Run) {
+    run.measure_prepared(
         "F41",
         "CLIENT-65 SHA-256 over the 512-byte labeled slice and its 160 bytes of disclosed values",
-        |_| {
+        reviewed_input,
+        |input| {
             let mut snapshot = Sha256::new();
             let mut discloses = Sha256::new();
-            for (value, label) in black_box(&values).iter().zip(black_box(&labels)) {
-                snapshot.update(value);
-                snapshot.update(label);
-                discloses.update(value);
+            for i in 0..5 {
+                snapshot.update(input.bindings[i]);
+                snapshot.update(input.labels[i]);
+                discloses.update(input.bindings[i]);
             }
-            snapshot.update(black_box(provenance));
+            snapshot.update(input.provenance);
             (
                 probes::digest(snapshot.finalize()),
                 probes::digest(discloses.finalize()),
             )
         },
-        |_, actual| assert_eq!(actual, expected),
+        |sample, (snapshot, discloses)| {
+            let input = reviewed_input(sample);
+            let mut slice = Vec::with_capacity(512);
+            for (binding, label) in input.bindings.iter().zip(input.labels) {
+                slice.extend(binding);
+                slice.extend(label);
+            }
+            slice.extend(input.provenance);
+            assert_eq!(snapshot, Sha256::digest(slice));
+            assert_eq!(discloses, Sha256::digest(input.bindings.concat()));
+        },
     );
 }
 
@@ -105,6 +129,7 @@ fn revert(run: &Run) {
                 rows: *durable.first_chunk().unwrap(),
                 text: rebased,
             });
+            probes::written(delta.rows.len());
             for queue in &mut queues {
                 queue.push_back(probes::enqueue(delta.clone()));
             }
@@ -134,40 +159,21 @@ pub(super) fn run(run: &Run) -> Result<()> {
 }
 
 fn signature(run: &Run) -> Result<()> {
-    use std::ffi::c_void;
-
-    unsafe extern "C" {
-        fn floor_sign(message: *const u8, signature: *mut u8) -> *mut c_void;
-        fn floor_verify(key: *mut c_void, message: *const u8, signature: *const u8) -> i32;
-        fn EVP_PKEY_free(key: *mut c_void);
+    let (public, private) = ml_dsa_65::KG::keygen_from_seed(&[42; 32]);
+    let mut signed = Vec::new();
+    for index in 0..16_u64 {
+        let mut message = [42; 256];
+        message[..8].copy_from_slice(&index.to_le_bytes());
+        let signature = private.try_sign_with_seed(&[0; 32], &message, &[])?;
+        signed.push((message, signature));
     }
-
-    struct PublicKey(*mut c_void);
-    impl Drop for PublicKey {
-        fn drop(&mut self) {
-            // floor_sign transfers one owned key to this wrapper.
-            unsafe { EVP_PKEY_free(self.0) };
-        }
-    }
-
-    let mut message = [42_u8; 256];
-    let mut signature = [0_u8; 3309];
-    // Both buffers have the exact sizes required by the one-shot signing helper.
-    let key = PublicKey(unsafe { floor_sign(message.as_ptr(), signature.as_mut_ptr()) });
-    if key.0.is_null() {
-        return Err("F38 needs an OpenSSL provider with ML-DSA-65 (OpenSSL 3.5 or newer)".into());
-    }
-    // The decoded public key and fixed-length buffers outlive every call.
-    let verify =
-        |message: &[u8; 256]| unsafe { floor_verify(key.0, message.as_ptr(), signature.as_ptr()) };
-    message[0] ^= 1;
-    assert_eq!(verify(&message), 0);
-    message[0] ^= 1;
-    run.measure(
+    assert!(!public.verify(&signed[0].0, &signed[1].1, &[]));
+    run.measure_prepared(
         "F38",
-        "Verify one ML-DSA-65 signature on 256 bytes with a decoded OpenSSL public key",
-        |_| probes::signature(verify(&message)),
-        |_, valid| assert_eq!(valid, 1),
+        "Verify one ML-DSA-65 signature on 256 bytes with a decoded public key",
+        |sample| &signed[sample % signed.len()],
+        |(message, signature)| probes::signature(public.verify(message, signature, &[])),
+        |_, valid| assert!(valid),
     );
     Ok(())
 }

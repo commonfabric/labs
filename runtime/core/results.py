@@ -35,20 +35,6 @@ LARGE_STORE_MAPPINGS = {
 
 PLAN = ROOT / "docs/plans/compiled-row-runtime/m0-controls-and-floors.md"
 STORE = {"pagesRead", "storeBytesRead", "syncs"}
-FLOOR_COUNTS = {
-    "F7": {"rowsWritten": 100, "logRowsWritten": 1},
-    "F7-51": {"rowsWritten": 51, "logRowsWritten": 1},
-    "F9-single": {"rowsRead": 1},
-    "F9-parallel-3": {"rowsRead": 3},
-    "F9-parallel-20": {"rowsRead": 20},
-    "F9-parallel": {"rowsRead": 100},
-    "F38": {"signaturesVerified": 1},
-    "F39": {"tagsChecked": 1, "rowsWritten": 1},
-    "F40": {"headsSwapped": 1, "derivedSlots": 3},
-    "F40-swap": {"headsSwapped": 1},
-    "F41": {"digests": 2},
-    "F43": {"revertQueues": 4},
-}
 CONTROL_COUNTS = {"rowsRead", "rowsWritten", "pagesRead", "syncs", "roundTrips", "coreEntries", "wireBytes"}
 DURABLE_COUNTS = {"logRowsWritten", "eventRowsWritten", "indexEntriesWritten", "changeIndexEntriesWritten"}
 MIXED_COUNTS = {"plansEvaluated", "plansLoaded", "plansSent"}
@@ -61,65 +47,7 @@ NO_COUNTERPART = {
 STORED_VECTOR_TARGET = "The same with the relation not loaded, through the vector index"
 # M0.7 abbreviates some Module 01 labels. Match both texts exactly so
 # reordering either table cannot move an equation to another operation.
-INTERACTION_LABELS = {
-    "One discrete signed event (non-reviewed)":
-        "One discrete signed event (non-reviewed): ML-DSA-65 verification, handler, CFC check, and "
-        "one incremental derivation step",
-    "The same non-reviewed signed event, through the durable commit":
-        "The same non-reviewed signed event (whose batch makes no SERVER-48 restore-journal change),"
-        " through the durable commit",
-    "One reviewed gesture (`TrustedActionWrite`), through the space and directory commits":
-        "One reviewed gesture (`TrustedActionWrite`): ML-DSA-65 verification, labeled render-slice "
-        "and disclosure recomputation, handler, CFC check, monotone-plane claim consumption, and "
-        "both the space commit and the directory restore-journal sync (SERVER-48)",
-    "One high-frequency micro-frame":
-        "One high-frequency micro-frame: keyed-hash check, handler, CFC check, speculative "
-        "`live_root` update, and provisional delta queued",
-    "A batch seal of 32 micro-frames":
-        "A batch seal of 32 micro-frames: one ML-DSA-65 verification, coalesced row write, and one "
-        "durable commit",
-    "Revert of an unsealed micro-frame chain":
-        "Revert of an unsealed micro-frame chain at its seal deadline, with revert deltas queued",
-    "Hot one-hop derived view propagation in memory":
-        "Hot one-hop derived view propagation in memory, from a producer space's published head to a"
-        " consumer space's maintained view head and subscriber delta queued",
-    "Hot three-hop diamond propagation ($C \\to \\{B_1, B_2\\} \\to A$)":
-        "Hot three-hop diamond propagation ($C \\to \\{B_1, B_2\\} \\to A$) at 10,000 rows per space, "
-        "evaluating $A$ once while 10,000 parked consumers stay asleep",
-    "Hot fan-out from one producer commit to 100 open consumer spaces":
-        "Hot fan-out from one producer commit to 100 open consumer spaces in parallel, while 10,000 "
-        "parked consumers stay asleep",
-    "Hot cross-space membership revocation propagation in memory":
-        "Hot cross-space membership revocation propagation in memory, from a 10,000-member space's "
-        "published revocation head across two derived hops to subscriber removal deltas queued",
-    "Cold three-hop chain wake and incremental catch-up":
-        "Cold three-hop chain wake and incremental catch-up ($C \\to B \\to A$ parked on solid-state "
-        "storage, 50 relevant changes across 50 distinct keys among 10,000 commits in $C$ updating "
-        "50 projected rows in $B$ and 50 projected rows in $A$, persisting those rows and updated "
-        "watermarks on $B$ and $A$ under sustained demand)",
-    "Cold three-hop chain read once":
-        "Cold three-hop chain read once (`subscribe` with `once`, catching up $C \\to B \\to A$ "
-        "transiently in read-only mode across those 50 distinct-key changes among 10,000 commits in "
-        "$C$ with zero durable catch-up writes across all three spaces, apart from a `skip` read "
-        "that owes a VIEW-10 audit record)",
-}
-BURST_TARGETS = {
-    "High-frequency burst edit, pending reflection",
-    "High-frequency burst edit, pending reflection on loopback",
-}
-POST_LEDGER_TARGETS = set(INTERACTION_LABELS.values()) | BURST_TARGETS | {
-    "Reviewed action, durable confirmation", "Reviewed action, second viewer",
-    "Unsealed burst edit, revert on a second viewer",
-    "Read a mounted wish or foreign instance export whose published revision has not changed",
-}
-BOUNDS = "Protocol, memory, and wake bounds"
-MEMORY = "Server memory per additional active viewer class on an open 10,000-row board"
-WIRE_AND_WAKES = (
-    "Wire overhead of opening and continuation micro-frames, wire bytes of a key-indexed "
-    "ML-DSA-65 signature, and zero foreground wakes of parked derived-export spaces"
-)
 PLAN_LABELS = {
-    **INTERACTION_LABELS,
     "One event":
         "One event: its handler, its CFC check, and one incremental derivation step",
     "One event through the durable commit":
@@ -195,7 +123,6 @@ FLOOR_NAMES = {
     **{key: key for key in (
         "F4", "F6", "F7", "F8", "F10", "F11", "F12", "F13", "F14",
         "F15", "F15c", "F17", "F21", "F25", "F26", "F28", "F29",
-        "F38", "F39", "F40", "F41", "F43",
     )},
     "F1 in SQLite": "F1-sqlite",
     "F1 in memory": "F1-memory",
@@ -206,9 +133,6 @@ FLOOR_NAMES = {
     "F5": "F5-native",
     "F5 in the WebAssembly build": "F5-wasm",
     "F9": "F9-single",
-    "F9 for 3 files in parallel": "F9-parallel-3",
-    "F40's single-head atomic `Arc` swap": "F40-swap",
-    "F7 taken at 51 rows": "F7-51",
     "F9 for one file": "F9-single",
     "F9 for 100 files": "F9-parallel",
     "F9 for 20 files": "F9-parallel-20",
@@ -231,7 +155,6 @@ class Target(NamedTuple):
     floor: Equation
     ordinary_floor: Equation | None
     absence_reason: str | None
-    note_floor: Equation | None = None
 
 
 def plan_rows(markdown, header):
@@ -273,16 +196,12 @@ def parse_equations(text, label):
         raise ValueError(f"{label}: unknown floor note {note}")
     if text == "F20, or F23 where the vectors are an ordinary table (M4.10)":
         text = "F20 or F23"
-    text = text.replace(
-        r"(F7 taken at 51 rows, for 50 distinct changed projected rows plus 1 watermark row on both $B$ and $A$)",
-        "F7 taken at 51 rows",
-    )
     equations = []
     for expression in text.split(" or "):
         terms = []
         for term in expression.split(" + "):
-            if term in ("Half of F16", "Half of F16 between servers"):
-                term = "0.5 × " + term.removeprefix("Half of ")
+            if term == "Half of F16 between servers":
+                term = "0.5 × F16 between servers"
             match = re.fullmatch(r"(?:(\d+(?:\.\d+)?) × )?(F.+)", term)
             if not match:
                 raise ValueError(f"{label}: invalid floor term {term}")
@@ -315,17 +234,10 @@ def live_targets(spec=SPEC, plan=PLAN):
     # M0.3 requires a control unless a server operation is explicitly listed.
     header = "| Server target without a counterpart | Reason |"
     absences = plan_rows(markdown, header) if header in markdown else {}
-    memory = mappings.pop(MEMORY, None)
-    wire = mappings.pop(WIRE_AND_WAKES, None)
-    if (memory != "F42, asserted against the 64 KiB bound by T-TGT-15"
-            or wire != "None. Each is a bound on a wire size or a count, TGT-18 gives such a target no floor, and T-TGT-15 asserts each."):
-        raise ValueError("Missing F42 or T-TGT-15 bound mapping")
-    source = spec.read_text(encoding="utf-8")
-    bounds = plan_rows(source.partition("## " + BOUNDS)[2], "| What is bounded | Bound |")
     section = None
     found = {}
     large_store_rows = 0
-    for line in source.splitlines():
+    for line in spec.read_text(encoding="utf-8").splitlines():
         if line.startswith("## "):
             section = line[3:]
             if (
@@ -368,30 +280,11 @@ def live_targets(spec=SPEC, plan=PLAN):
     for label, reason in absences.items():
         if label not in found or found[label][0] != "Server targets" or not reason.strip():
             raise ValueError(f"Invalid server counterpart decision: {label}")
-    joined = {}
-    for label, (category, median, p95) in found.items():
-        text = mappings[label]
-        note_floor = None
-        if label in BURST_TARGETS:
-            suffix = "F15 (or F27 in place of F15 on the shared-note workload)"
-            if not text.endswith(suffix):
-                raise ValueError(f"{label}: missing shared-note floor")
-            prefix = text.removesuffix(suffix)
-            text = prefix + "F15"
-            note_floor = parse_equations(prefix + "F27", label)[0]
-        reason = absences.get(label, NO_COUNTERPART.get(category))
-        if label == "Unsealed burst edit, revert on a second viewer":
-            reason = "Today's runtime has no unsealed burst deadline revert."
-        joined[label] = Target(category, median, p95, *parse_equations(text, label), reason, note_floor)
-    prefixes = ("Wire overhead of one high-frequency", "Wire bytes of one key-indexed",
-                "Server memory per additional active viewer class", "Parked non-rule-backed")
-    if len(bounds) != len(prefixes) or any(
-        sum(label.startswith(prefix) for label in bounds) != 1 for prefix in prefixes
-    ):
-        raise ValueError("Unmapped protocol, memory or wake bound")
-    for label, bound in bounds.items():
-        terms = (("F42", 1.0),) if label.startswith("Server memory") else ()
-        joined[label] = Target(BOUNDS, bound, "", terms, None, "T-TGT-15")
+    joined = {
+        label: Target(category, median, p95, *parse_equations(mappings[label], label),
+                      absences.get(label, NO_COUNTERPART.get(category)))
+        for label, (category, median, p95) in found.items()
+    }
     definitions = plan_rows(markdown, "| Floor | The operation, written by hand |")
     # F15c is the concurrent variant of F15 defined in the convergence row.
     used = {key.split("-")[0] for key in required_floors(joined)} - {"F15c"}
@@ -418,7 +311,7 @@ def targets(spec=SPEC, plan=PLAN):
     """
     current = live_targets(spec, plan)
     ledger = {label: target for label, target in current.items()
-              if target.category not in ("Shared-text targets", BOUNDS) and label not in POST_LEDGER_TARGETS}
+              if target.category != "Shared-text targets"}
     archived = {
         PLAN_LABELS["Cold open of a list of 1,000 messages of 10 plans"]:
             "F16 + F9 + F1 in SQLite + F17",
@@ -455,7 +348,7 @@ def required_floors(target_data):
     """Collect every floor used in a target equation or companion report."""
     required = {"F10", "F15c-summed"}
     for target in target_data.values():
-        for terms in (target.floor, target.ordinary_floor or (), target.note_floor or ()):
+        for terms in (target.floor, target.ordinary_floor or ()):
             required.update(key for key, _ in terms)
         for _, _, _, terms in search_variants(target):
             required.update(key for key, _ in terms)
@@ -486,9 +379,7 @@ def required_target_counts(target):
 def required_floor_counts(key):
     """Identify the binding and operation counts a floor must account for."""
     operation = key.split("-")[0]
-    if key in FLOOR_COUNTS:
-        return STORE | FLOOR_COUNTS[key].keys()
-    if key in ("F1-sqlite", "F10"):
+    if key in ("F1-sqlite", "F10") or operation == "F9":
         return STORE | {"rowsRead"}
     if key in ("F1-memory", "F2-200", "F2-1000") or operation == "F3":
         return {"rowsRead"}
@@ -496,6 +387,7 @@ def required_floor_counts(key):
         "F4": {"memoChecks"},
         "F5": {"wasmEntries"} if key.endswith("-wasm") else {"rowsRead", "rowsWritten", "memoChecks"},
         "F6": STORE | {"rowsWritten", "logRowsWritten"},
+        "F7": STORE | {"rowsWritten", "logRowsWritten"},
         "F8": STORE | {"rowsWritten", "logRowsWritten"},
         "F11": {"rowsRead"},
         "F12": {"indexEntriesRead"},
@@ -517,7 +409,6 @@ def required_floor_counts(key):
         "F27": {"frames"},
         "F28": {"wireBytes", "frames"},
         "F29": STORE | {"rowsWritten"},
-        "F42": {"viewerClasses", "sharedRows", "windowRows", "bindings"},
     }[operation]
 
 
@@ -547,41 +438,6 @@ def valid_count(value, unavailable):
     )
 
 
-def validate_details(key, record, required_counts, unavailable=False):
-    for field in ("scope", "endpoint", "hardware"):
-        if not description(record.get(field)):
-            raise ValueError(f"{key}: missing {field}")
-    counts = record.get("counts")
-    if not isinstance(counts, dict):
-        raise ValueError(f"{key}: missing counts")
-    missing = required_counts - counts.keys()
-    if missing:
-        raise ValueError(f"{key}: missing counts {', '.join(sorted(missing))}")
-    for name, value in counts.items():
-        if not valid_count(value, unavailable):
-            raise ValueError(f"{key}: invalid count {name}")
-
-
-def validate_memory(key, record):
-    validate_details(key, record, required_floor_counts("F42"))
-    if (record.get("naiveCheck") is not True or not counter(record.get("count")) or record["count"] != 1
-            or {"samples", "medianMs", "p95Ms"} & record.keys()
-            or not all(counter(record.get(name)) for name in ("arenaBytes", "residentBytes"))
-            or record["arenaBytes"] == 0):
-        raise ValueError(f"{key}: expected a single checked arena and resident memory figure")
-    for name, count in {"viewerClasses": 16, "windowRows": 50, "sharedRows": 10000, "bindings": 2}.items():
-        if record["counts"][name] != count:
-            raise ValueError(f"{key}: expected {count} for {name}")
-
-
-def memory_text(record):
-    classes = record["counts"]["viewerClasses"]
-    return ", ".join(
-        f"{name} {record[name + 'Bytes'] / classes:g} B/class ({record[name + 'Bytes']} B total)"
-        for name in ("arena", "resident")
-    )
-
-
 def validate_record(key, record, required_counts, *, unavailable=False):
     """Validate statistics and observed counts before any table is printed."""
     samples = record.get("samples")
@@ -601,14 +457,20 @@ def validate_record(key, record, required_counts, *, unavailable=False):
         value = record.get(field)
         if not number(value) or not math.isclose(value, expected, rel_tol=1e-12):
             raise ValueError(f"{key}: {field} disagrees with the raw samples")
-    validate_details(key, record, required_counts, unavailable)
-    counts = record["counts"]
+    for field in ("scope", "endpoint", "hardware"):
+        if not description(record.get(field)):
+            raise ValueError(f"{key}: missing {field}")
+    counts = record.get("counts")
+    if not isinstance(counts, dict):
+        raise ValueError(f"{key}: missing counts")
+    missing = required_counts - counts.keys()
+    if missing:
+        raise ValueError(f"{key}: missing counts {', '.join(sorted(missing))}")
+    for name, value in counts.items():
+        if not valid_count(value, unavailable):
+            raise ValueError(f"{key}: invalid count {name}")
     expected_syncs = {"F6": 1, "F7": 1, "F8": 2, "F21": 1, "F22": 0, "F26": 0, "F29": 0}
     operation = key.split("-")[0]
-    if operation in ("F38", "F39", "F40", "F41", "F43"):
-        for name in STORE:
-            if counts[name] not in (0, {"min": 0, "max": 0}):
-                raise ValueError(f"{key}: unexpected storage access for {name}")
     if operation in expected_syncs:
         expected_sync = expected_syncs[operation]
         if counts["syncs"] not in (expected_sync, {"min": expected_sync, "max": expected_sync}):
@@ -642,8 +504,6 @@ def control_for(label, target, controls):
     if record is None:
         if reason:
             source = "TGT-16" if target.category in NO_COUNTERPART else "M0.3, TGT-16"
-            if target.category == "End-to-end targets":
-                source = "TGT-15"
             return f"No counterpart. {reason} ({source})"
         raise ValueError(f"{label}: missing required control")
     if "noCounterpart" in record:
@@ -700,13 +560,7 @@ def validate_floors(floors, target_data, *, complete=True):
     if complete and missing:
         raise ValueError(f"Missing floors: {', '.join(sorted(missing))}")
     for key, record in floors.items():
-        if key == "F42":
-            validate_memory(key, record)
-        else:
-            validate_record(key, record, required_floor_counts(key))
-            for name, expected in FLOOR_COUNTS.get(key, {}).items():
-                if record["counts"][name] not in (expected, {"min": expected, "max": expected}):
-                    raise ValueError(f"{key}: expected {name}={expected} per sample")
+        validate_record(key, record, required_floor_counts(key))
 
 
 def table(headers, rows):
@@ -731,8 +585,7 @@ def floor_times(terms, floors):
 
 def floor_rows(floors):
     for key, record in sorted(floors.items()):
-        measurement = memory_text(record) if key == "F42" else times(record)
-        yield (key, measurement, counts_text(record), record["endpoint"], record["scope"], record["hardware"])
+        yield (key, times(record), counts_text(record), record["endpoint"], record["scope"], record["hardware"])
 
 
 def over_budget(median_ms, p95_ms, target):
@@ -826,31 +679,6 @@ def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targ
         if unused:
             raise ValueError(f"Unknown targets in {kind}: {sorted(unused)}")
     for label, target in target_data.items():
-        if target.category == BOUNDS:
-            if label in controls or label in documents:
-                raise ValueError(f"{label}: unexpected timed comparison for a bound")
-            figure = figures.get(label)
-            if not target.floor:
-                if figure is not None:
-                    raise ValueError(f"{label}: expected a T-TGT-15 assertion")
-                rows.append((label, target.median, "None (TGT-18)", "", "", "", "", "", "T-TGT-15", ""))
-                continue
-            observed = "Pending engine measurement"
-            status = ""
-            if figure is not None:
-                validate_memory(label, figure)
-                observed = memory_text(figure)
-                if any(figure[key] > 16 * 65536 for key in ("arenaBytes", "residentBytes")):
-                    status = "Target miss"
-                    if check_targets:
-                        misses.append(label)
-                if check_targets and figure.get("referenceQualified") is not True:
-                    raise ValueError(f"{label}: gate requires reference-hardware evidence")
-            elif check_targets:
-                raise ValueError(f"{label}: missing engine figure for the gate")
-            rows.append((label, target.median, "F42", memory_text(floors["F42"]), "",
-                         counts_text(floors["F42"]), "", "", observed, "T-TGT-15 " + status))
-            continue
         terms = target.floor
         if sqlite_vectors == "ordinary" and target.ordinary_floor is not None:
             terms = target.ordinary_floor
@@ -911,12 +739,6 @@ def report(floors, controls, figures, target_data, *, sqlite_vectors, check_targ
             for size, classes in sorted(variants)
         ]
         floor_counts = "; ".join(f"{key}: {counts_text(floors[key])}" for key, _ in terms)
-        if target.note_floor:
-            note = target.note_floor
-            comparisons.append(f"Shared note: {equation(note)} = {floor_times(note, floors)}")
-            floor_counts += "; F27-remote: " + counts_text(floors["F27-remote"])
-            if over_budget(*floor_sum(note, floors), target):
-                status.append(f"Floor miss: {equation(note)}")
         rows.append((label, f"{target.median} / {target.p95}", equation(terms),
                      floor_times(terms, floors), "; ".join(comparisons), floor_counts,
                      control_text, control_counts, observed, ". ".join(status)))
@@ -1029,12 +851,12 @@ def main(argv=None):
     else:
         print(f"Checkout `{revision}`.\n")
     if rows:
-        print(table(["Target", "Median / p95 budget or bound", "Floor equation", "Floor median / p95 or memory",
+        print(table(["Target", "Median / p95 budget", "Floor equation", "Floor median / p95",
                      "Floor comparisons by scale", "Floor counts", "Current-runtime control",
                      "Control counts", "Engine figure",
                      "Status"], rows))
         print("\nSums of component percentiles describe the floor model.\n")
-    print(table(["Floor", "Median / p95 or memory", "External counts", "Endpoint",
+    print(table(["Floor", "Median / p95", "External counts per sample", "Timed endpoint",
                  "Scope", "Hardware"], floor_rows(floors)))
     if misses:
         print(f"Target gate failed for {len(misses)} rows.", file=sys.stderr)

@@ -3,6 +3,7 @@
 use super::{ROWS, Run, probes};
 use std::{
     array,
+    hint::black_box,
     sync::{
         Arc, Barrier,
         atomic::{AtomicPtr, AtomicUsize, Ordering},
@@ -29,7 +30,7 @@ impl Head {
             .0
             .swap(Arc::into_raw(next).cast_mut(), Ordering::AcqRel);
         // Each pointer came from into_raw and is removed exactly once.
-        probes::swap(unsafe { Arc::from_raw(old) })
+        unsafe { Arc::from_raw(old) }
     }
 }
 
@@ -56,6 +57,7 @@ pub(super) fn run(run: &Run) {
     }
 
     let ready = &Barrier::new(4);
+    let joined = &[const { AtomicUsize::new(0) }; ROWS];
     thread::scope(|scope| {
         let producer = Head::new();
         let (derived, inputs) = mpsc::channel();
@@ -66,10 +68,8 @@ pub(super) fn run(run: &Run) {
                 let slots = Arc::new([const { AtomicUsize::new(0) }; ROWS]);
                 ready.wait();
                 for (slot, upstream) in work {
-                    slots[slot].store(
-                        probes::derived(upstream[slot] + branch + 1),
-                        Ordering::Relaxed,
-                    );
+                    slots[slot].store(probes::row(upstream[slot]) + branch + 1, Ordering::Relaxed);
+                    probes::written(1);
                     derived
                         .send((slot, slots.clone(), probes::take_local()))
                         .unwrap();
@@ -80,7 +80,6 @@ pub(super) fn run(run: &Run) {
         drop(derived);
         let (done, result) = mpsc::channel();
         scope.spawn(move || {
-            let mut slots = [0; ROWS];
             ready.wait();
             while let Ok((slot, left, first)) = inputs.recv() {
                 let (other, right, second) = inputs.recv().unwrap();
@@ -88,10 +87,12 @@ pub(super) fn run(run: &Run) {
                 probes::merge_local(first);
                 probes::merge_local(second);
                 // Both sends precede the reads. The next wave waits for done.
-                slots[slot] =
-                    left[slot].load(Ordering::Relaxed) + right[slot].load(Ordering::Relaxed);
-                done.send((probes::derived(slots[slot]), probes::take_local()))
-                    .unwrap();
+                let total = probes::row(left[slot].load(Ordering::Relaxed))
+                    + probes::row(right[slot].load(Ordering::Relaxed));
+                joined[slot].store(total, Ordering::Relaxed);
+                probes::written(1);
+                black_box(joined);
+                done.send((total, probes::take_local())).unwrap();
             }
         });
         ready.wait();
@@ -108,7 +109,11 @@ pub(super) fn run(run: &Run) {
                 probes::merge_local(counts);
                 total
             },
-            |sample, total| assert_eq!(total, 2 * (sample + 1) + 3),
+            |sample, total| {
+                let expected = 2 * (sample + 1) + 3;
+                assert_eq!(total, expected);
+                assert_eq!(joined[sample % ROWS].load(Ordering::Relaxed), expected);
+            },
         );
     });
 }

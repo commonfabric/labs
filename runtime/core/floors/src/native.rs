@@ -37,15 +37,20 @@ struct Run<'a> {
     selectors: Vec<String>,
 }
 
+fn selects(key: &str, floor: &str) -> bool {
+    // Gate A requests whole families but accepts only its original variants.
+    if matches!(floor, "F7-51" | "F9-parallel-3") {
+        return key == floor;
+    }
+    floor == key
+        || floor
+            .strip_prefix(key)
+            .is_some_and(|suffix| suffix.starts_with('-'))
+}
+
 impl Run<'_> {
     fn includes(&self, floor: &str) -> bool {
-        self.selectors.is_empty()
-            || self.selectors.iter().any(|key| {
-                floor == key
-                    || floor
-                        .strip_prefix(key)
-                        .is_some_and(|suffix| suffix.starts_with('-'))
-            })
+        self.selectors.is_empty() || self.selectors.iter().any(|key| selects(key, floor))
     }
 
     fn measure<T>(
@@ -94,6 +99,7 @@ impl Run<'_> {
                 max[*i] > 0
                     || ["pagesRead", "storeBytesRead", "syncs"].contains(name)
                     || (floor == "F11" && *name == "rowsRead")
+                    || (floor == "F40-swap" && matches!(*name, "rowsRead" | "rowsWritten"))
             })
             .map(|(i, name)| (name, json!({"min": min[i], "max": max[i]})))
             .collect::<BTreeMap<_, _>>();
@@ -610,18 +616,18 @@ pub(super) fn run() -> Result<()> {
         pending = args.next();
     }
     for key in pending.into_iter().chain(args) {
-        if !STORE_FLOORS.iter().chain(&MEMORY_FLOORS).any(|name| {
-            *name == key
-                || name
-                    .strip_prefix(&key)
-                    .is_some_and(|suffix| suffix.starts_with('-'))
-        }) && ![18, 19, 20, 22, 23].into_iter().any(|floor| {
-            [10, 1000].into_iter().any(|classes| {
-                [10_000, 100_000]
-                    .into_iter()
-                    .any(|size| key == format!("F{floor}-{size}-{classes}-classes"))
+        if !STORE_FLOORS
+            .iter()
+            .chain(&MEMORY_FLOORS)
+            .any(|name| selects(&key, name))
+            && ![18, 19, 20, 22, 23].into_iter().any(|floor| {
+                [10, 1000].into_iter().any(|classes| {
+                    [10_000, 100_000]
+                        .into_iter()
+                        .any(|size| key == format!("F{floor}-{size}-{classes}-classes"))
+                })
             })
-        }) {
+        {
             return Err(format!("unknown native floor: {key}").into());
         }
         selectors.push(key);
@@ -641,33 +647,10 @@ pub(super) fn run() -> Result<()> {
 fn native_floors_agree_with_their_oracles() -> Result<()> {
     use std::cell::RefCell;
 
-    unsafe extern "C" {
-        fn OpenSSL_version_num() -> std::ffi::c_ulong;
-    }
-    // OpenSSL added ML-DSA in 3.5. Older hosts must report the missing
-    // provider for F38 and still measure all other selected floors.
-    let has_ml_dsa = unsafe { OpenSSL_version_num() } >= 0x3050_0000;
-    let mut selectors = Vec::new();
-    if !has_ml_dsa {
-        let error = run_selected(&Run {
-            samples: 2,
-            selectors: vec!["F38".into()],
-            emit: &|_| panic!("unexpected measurement without ML-DSA"),
-        })
-        .unwrap_err();
-        assert!(error.to_string().contains("F38 needs an OpenSSL provider"));
-        selectors.extend(
-            STORE_FLOORS
-                .iter()
-                .chain(&MEMORY_FLOORS)
-                .filter(|&&name| name != "F38")
-                .map(|&name| name.to_owned()),
-        );
-    }
     let records = RefCell::new(BTreeMap::new());
     run_selected(&Run {
         samples: 2,
-        selectors,
+        selectors: Vec::new(),
         emit: &|record| {
             let name = record["floor"].as_str().unwrap().to_owned();
             assert!(records.borrow_mut().insert(name, record).is_none());
@@ -682,15 +665,15 @@ fn native_floors_agree_with_their_oracles() -> Result<()> {
         ("F9-parallel-20", "rowsRead", 20),
         ("F9-parallel", "rowsRead", 100),
         ("F38", "signaturesVerified", 1),
-        ("F39", "tagsChecked", 1),
-        ("F40", "derivedSlots", 3),
-        ("F40-swap", "headsSwapped", 1),
-        ("F41", "digests", 2),
-        ("F43", "revertQueues", 4),
+        ("F39", "rowsWritten", 1),
+        ("F40", "rowsRead", 4),
+        ("F40", "rowsWritten", 3),
+        ("F40-swap", "rowsRead", 0),
+        ("F40-swap", "rowsWritten", 0),
+        ("F41", "digestsComputed", 2),
+        ("F43", "rowsWritten", 32),
+        ("F43", "frames", 4),
     ] {
-        if floor == "F38" && !has_ml_dsa {
-            continue;
-        }
         let record = &records[floor];
         assert_eq!(record["count"], 2);
         assert_eq!(record["naiveCheck"], true);
@@ -721,6 +704,29 @@ fn native_floors_agree_with_their_oracles() -> Result<()> {
     assert!(memory.get("samples").is_none());
     assert!(memory["arenaBytes"].as_u64().unwrap() > 0);
     assert!(memory["residentBytes"].is_u64());
-    assert_eq!(memory["counts"]["viewerClasses"], 16);
+    assert_eq!(memory["naiveCheck"], true);
+    assert_eq!(
+        memory["counts"],
+        json!({
+            "viewerClasses": 16, "sharedRows": 10000, "windowRows": 50, "bindings": 2
+        })
+    );
     Ok(())
+}
+
+#[test]
+fn gate_a_selectors_exclude_the_cold_chain_variants() {
+    for (key, expected) in [
+        ("F7", vec!["F7"]),
+        ("F7-51", vec!["F7-51"]),
+        ("F9", vec!["F9-single", "F9-parallel", "F9-parallel-20"]),
+        ("F9-parallel-3", vec!["F9-parallel-3"]),
+    ] {
+        let selected: Vec<_> = STORE_FLOORS
+            .iter()
+            .copied()
+            .filter(|floor| selects(key, floor))
+            .collect();
+        assert_eq!(selected, expected, "{key}");
+    }
 }

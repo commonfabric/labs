@@ -8,6 +8,7 @@ publish = false
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
 libsqlite3-sys = { version = "0.30.1", features = ["bundled"] }
 hmac = "0.12"
 rusqlite = { version = "0.32.1", features = ["bundled"] }

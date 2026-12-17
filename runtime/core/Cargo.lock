@@ -368,6 +368,7 @@ name = "commonfabric-core-floors"
 version = "0.0.0"
 dependencies = [
  "cc",
+ "fips204",
  "hmac",
  "libsqlite3-sys",
  "rusqlite",
