@@ -20,6 +20,49 @@ SECTIONS = {
 }
 LARGE_STORE_SECTION = "Large-store targets"
 LARGE_STORE_FLOORS = {f"F{n}" for n in range(30, 38)}
+BOUND_FLOORS = {"F42"}
+BOUND_MAPPINGS = {
+    "Server memory per additional active viewer class on an open 10,000-row board",
+    "Wire overhead of opening and continuation micro-frames, wire bytes of a key-indexed "
+    "ML-DSA-65 signature, and zero foreground wakes of parked derived-export spaces",
+}
+POST_GATE_A_TARGETS = {
+    "Reviewed action, durable confirmation",
+    "Reviewed action, second viewer",
+    "High-frequency burst edit, pending reflection",
+    "High-frequency burst edit, pending reflection on loopback",
+    "Unsealed burst edit, revert on a second viewer",
+    "One discrete signed event (non-reviewed): ML-DSA-65 verification, handler, CFC check, "
+    "and one incremental derivation step",
+    "The same non-reviewed signed event (whose batch makes no SERVER-48 restore-journal "
+    "change), through the durable commit",
+    "One reviewed gesture (`TrustedActionWrite`): ML-DSA-65 verification, labeled "
+    "render-slice and disclosure recomputation, handler, CFC check, monotone-plane claim "
+    "consumption, and both the space commit and the directory restore-journal sync (SERVER-48)",
+    "One high-frequency micro-frame: keyed-hash check, handler, CFC check, speculative "
+    "`live_root` update, and provisional delta queued",
+    "A batch seal of 32 micro-frames: one ML-DSA-65 verification, coalesced row write, "
+    "and one durable commit",
+    "Revert of an unsealed micro-frame chain at its seal deadline, with revert deltas queued",
+    "Read a mounted wish or foreign instance export whose published revision has not changed",
+    "Hot one-hop derived view propagation in memory, from a producer space's published head "
+    "to a consumer space's maintained view head and subscriber delta queued",
+    "Hot three-hop diamond propagation ($C \\to \\{B_1, B_2\\} \\to A$) at 10,000 rows per "
+    "space, evaluating $A$ once while 10,000 parked consumers stay asleep",
+    "Hot fan-out from one producer commit to 100 open consumer spaces in parallel, while "
+    "10,000 parked consumers stay asleep",
+    "Hot cross-space membership revocation propagation in memory, from a 10,000-member "
+    "space's published revocation head across two derived hops to subscriber removal deltas "
+    "queued",
+    "Cold three-hop chain wake and incremental catch-up ($C \\to B \\to A$ parked on "
+    "solid-state storage, 50 relevant changes across 50 distinct keys among 10,000 commits "
+    "in $C$ updating 50 projected rows in $B$ and 50 projected rows in $A$, persisting those "
+    "rows and updated watermarks on $B$ and $A$ under sustained demand)",
+    "Cold three-hop chain read once (`subscribe` with `once`, catching up $C \\to B \\to A$ "
+    "transiently in read-only mode across those 50 distinct-key changes among 10,000 commits "
+    "in $C$ with zero durable catch-up writes across all three spaces, apart from a `skip` "
+    "read that owes a VIEW-10 audit record)",
+}
 LARGE_STORE_MAPPINGS = {
     "Read a 50-row window of a collection in a stored order, at each size of the large store",
     "Read a 50-row window of the rows that hold one value of a field",
@@ -117,12 +160,54 @@ PLAN_LABELS = {
     "Shared edit of a topic of a plan the second viewer's client does not hold":
         "Shared edit of a topic of a plan the second viewer's client does not hold, from the "
         "author's gesture to the second viewer seeing the board's row change",
+    "One discrete signed event (non-reviewed)":
+        "One discrete signed event (non-reviewed): ML-DSA-65 verification, handler, CFC check, "
+        "and one incremental derivation step",
+    "The same non-reviewed signed event, through the durable commit":
+        "The same non-reviewed signed event (whose batch makes no SERVER-48 restore-journal "
+        "change), through the durable commit",
+    "One reviewed gesture (`TrustedActionWrite`), through the space and directory commits":
+        "One reviewed gesture (`TrustedActionWrite`): ML-DSA-65 verification, labeled "
+        "render-slice and disclosure recomputation, handler, CFC check, monotone-plane claim "
+        "consumption, and both the space commit and the directory restore-journal sync (SERVER-48)",
+    "One high-frequency micro-frame":
+        "One high-frequency micro-frame: keyed-hash check, handler, CFC check, speculative "
+        "`live_root` update, and provisional delta queued",
+    "A batch seal of 32 micro-frames":
+        "A batch seal of 32 micro-frames: one ML-DSA-65 verification, coalesced row write, "
+        "and one durable commit",
+    "Revert of an unsealed micro-frame chain":
+        "Revert of an unsealed micro-frame chain at its seal deadline, with revert deltas queued",
+    "Hot one-hop derived view propagation in memory":
+        "Hot one-hop derived view propagation in memory, from a producer space's published head "
+        "to a consumer space's maintained view head and subscriber delta queued",
+    "Hot three-hop diamond propagation ($C \\to \\{B_1, B_2\\} \\to A$)":
+        "Hot three-hop diamond propagation ($C \\to \\{B_1, B_2\\} \\to A$) at 10,000 rows per "
+        "space, evaluating $A$ once while 10,000 parked consumers stay asleep",
+    "Hot fan-out from one producer commit to 100 open consumer spaces":
+        "Hot fan-out from one producer commit to 100 open consumer spaces in parallel, while "
+        "10,000 parked consumers stay asleep",
+    "Hot cross-space membership revocation propagation in memory":
+        "Hot cross-space membership revocation propagation in memory, from a 10,000-member "
+        "space's published revocation head across two derived hops to subscriber removal deltas "
+        "queued",
+    "Cold three-hop chain wake and incremental catch-up":
+        "Cold three-hop chain wake and incremental catch-up ($C \\to B \\to A$ parked on "
+        "solid-state storage, 50 relevant changes across 50 distinct keys among 10,000 commits "
+        "in $C$ updating 50 projected rows in $B$ and 50 projected rows in $A$, persisting those "
+        "rows and updated watermarks on $B$ and $A$ under sustained demand)",
+    "Cold three-hop chain read once":
+        "Cold three-hop chain read once (`subscribe` with `once`, catching up $C \\to B \\to A$ "
+        "transiently in read-only mode across those 50 distinct-key changes among 10,000 commits "
+        "in $C$ with zero durable catch-up writes across all three spaces, apart from a `skip` "
+        "read that owes a VIEW-10 audit record)",
 }
 SAME_FRAME = "In the same frame, with no round trip"
 FLOOR_NAMES = {
     **{key: key for key in (
         "F4", "F6", "F7", "F8", "F10", "F11", "F12", "F13", "F14",
         "F15", "F15c", "F17", "F21", "F25", "F26", "F28", "F29",
+        "F38", "F39", "F40", "F41", "F43",
     )},
     "F1 in SQLite": "F1-sqlite",
     "F1 in memory": "F1-memory",
@@ -132,17 +217,21 @@ FLOOR_NAMES = {
     "F3 across two sets of arrays": "F3-cross",
     "F5": "F5-native",
     "F5 in the WebAssembly build": "F5-wasm",
+    "F7 taken at 51 rows, for 50 distinct changed projected rows plus 1 watermark row on both $B$ and $A$": "F7-51",
     "F9": "F9-single",
     "F9 for one file": "F9-single",
+    "F9 for 3 files in parallel": "F9-parallel-3",
     "F9 for 100 files": "F9-parallel",
     "F9 for 20 files": "F9-parallel-20",
     "F13 over 20": "F13-20",
+    "F15 (or F27 in place of F15 on the shared-note workload)": "F15",
     "F16": "F16-browser",
     "F16 between servers": "F16-servers",
     "F24 taken with 10 plans": "F24-10",
     "F24": "F24-50",
     "F27, for a local change": "F27-local",
     "F27": "F27-remote",
+    "F40's single-head atomic `Arc` swap": "F40-swap",
     **{key: f"{key}-100000-10-classes" for key in ("F18", "F19", "F20", "F22", "F23")},
 }
 Equation = tuple[tuple[str, float], ...]
@@ -202,10 +291,17 @@ def parse_equations(text, label):
         for term in expression.split(" + "):
             if term == "Half of F16 between servers":
                 term = "0.5 × F16 between servers"
-            match = re.fullmatch(r"(?:(\d+(?:\.\d+)?) × )?(F.+)", term)
+            elif term == "Half of F16":
+                term = "0.5 × F16"
+            match = re.fullmatch(r"(?:(\d+(?:\.\d+)?) × )?\(?(F[^)]+?)\)?", term)
             if not match:
                 raise ValueError(f"{label}: invalid floor term {term}")
             factor, name = match.groups()
+            if name not in FLOOR_NAMES and term.endswith(")"):
+                # Preserve parenthetical suffix when part of the floor phrase (e.g. F15 (...)).
+                paren = re.fullmatch(r"(?:(\d+(?:\.\d+)?) × )?(F.+)", term)
+                if paren:
+                    factor, name = paren.groups()
             floor = FLOOR_NAMES.get(name, name)
             multiple = float(factor) if factor is not None else 1.0
             if floor not in FLOOR_NAMES.values() or not 0 < multiple < math.inf:
@@ -223,10 +319,14 @@ def live_targets(spec=SPEC, plan=PLAN):
     markdown = plan.read_text(encoding="utf-8")
     mappings = {}
     large_store_mappings = {}
+    bound_mappings = {}
     for short, expression in plan_rows(markdown, "| Target | Its floor |").items():
         label = PLAN_LABELS.get(short, short)
         if label in LARGE_STORE_MAPPINGS:
             large_store_mappings[label] = expression
+            continue
+        if label in BOUND_MAPPINGS:
+            bound_mappings[label] = expression
             continue
         if label in mappings:
             raise ValueError(f"Duplicate floor mapping: {label}")
@@ -295,6 +395,13 @@ def live_targets(spec=SPEC, plan=PLAN):
                 f"{sorted(LARGE_STORE_MAPPINGS - set(large_store_mappings))}"
             )
         used |= LARGE_STORE_FLOORS
+    if bound_mappings:
+        if set(bound_mappings) != BOUND_MAPPINGS:
+            raise ValueError(
+                f"Bound floor mappings mismatch: missing "
+                f"{sorted(BOUND_MAPPINGS - set(bound_mappings))}"
+            )
+        used |= BOUND_FLOORS
     if definitions.keys() != used:
         raise ValueError(
             f"Missing floor definitions: {sorted(used - definitions.keys())}; "
@@ -310,8 +417,10 @@ def targets(spec=SPEC, plan=PLAN):
     covers four sections and uses the M0 equations from that measurement.
     """
     current = live_targets(spec, plan)
-    ledger = {label: target for label, target in current.items()
-              if target.category != "Shared-text targets"}
+    ledger = {
+        label: target for label, target in current.items()
+        if target.category != "Shared-text targets" and label not in POST_GATE_A_TARGETS
+    }
     archived = {
         PLAN_LABELS["Cold open of a list of 1,000 messages of 10 plans"]:
             "F16 + F9 + F1 in SQLite + F17",
@@ -409,6 +518,11 @@ def required_floor_counts(key):
         "F27": {"frames"},
         "F28": {"wireBytes", "frames"},
         "F29": STORE | {"rowsWritten"},
+        "F38": {"signaturesVerified"},
+        "F39": {"rowsWritten"},
+        "F40": {"rowsRead", "rowsWritten"},
+        "F41": {"digestsComputed"},
+        "F43": {"rowsWritten", "frames"},
     }[operation]
 
 

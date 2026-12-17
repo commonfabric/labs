@@ -39,7 +39,7 @@ def fixture():
         name: observation(results.required_floor_counts(name))
         for name in results.required_floors(TARGETS)
     }
-    for name, count in {"F6": 1, "F7": 1, "F8": 2, "F21": 1}.items():
+    for name, count in {"F6": 1, "F7": 1, "F7-51": 1, "F8": 2, "F21": 1}.items():
         floors[name]["counts"]["syncs"] = count
     controls = {}
     for name, target in TARGETS.items():
@@ -62,7 +62,7 @@ class ResultsTest(unittest.TestCase):
         floors, controls = fixture()
         results.validate_floors(floors, TARGETS)
         rows, misses = report(floors, controls, {})
-        self.assertEqual(len(rows), 44)
+        self.assertEqual(len(rows), 62)
         self.assertFalse(misses)
         self.assertIn("wireBytes=0", rows[0][7])
         self.assertEqual([row[0] for row in rows], list(TARGETS))
@@ -74,14 +74,18 @@ class ResultsTest(unittest.TestCase):
         ledger = results.targets()
         self.assertEqual(len(ledger), 38)
         self.assertEqual(set(ledger), {
-            label for label, t in TARGETS.items() if t.category != "Shared-text targets"
+            label for label, t in TARGETS.items()
+            if t.category != "Shared-text targets" and label not in results.POST_GATE_A_TARGETS
         })
         added = next(label for label in ledger if label.startswith("Adding a topic"))
         self.assertEqual(results.equation(ledger[added].floor), "0.001 × F14 + F5-native + F6")
         self.assertEqual(results.equation(TARGETS[added].floor), "F5-native + F6 + F25")
         self.assertEqual(
             results.required_floors(TARGETS) - results.required_floors(ledger),
-            {"F24-10", "F24-50", "F25", "F26", "F27-local", "F27-remote", "F28", "F29"},
+            {
+                "F24-10", "F24-50", "F25", "F26", "F27-local", "F27-remote", "F28", "F29",
+                "F7-51", "F9-parallel-3", "F38", "F39", "F40", "F40-swap", "F41", "F43",
+            },
         )
 
     def test_shared_text_requires_its_floor_even_for_the_archive_reader(self):
