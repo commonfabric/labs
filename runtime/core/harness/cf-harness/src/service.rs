@@ -234,6 +234,8 @@ struct Slot {
     lifecycle: AsyncMutex<()>,
     /// Whether a task of this process carries the session's run.
     running: watch::Sender<bool>,
+    /// A failed provider must be dropped before the next turn (RUN-14).
+    reopen: AtomicBool,
     /// A reconnect attaches to the same run, permit and deadline.
     lease: Mutex<Weak<Lease>>,
     /// How many operations have used the session, by which the idle timer
@@ -248,6 +250,7 @@ impl Slot {
         Arc::new(Self {
             lifecycle: AsyncMutex::new(()),
             running: watch::channel(false).0,
+            reopen: AtomicBool::new(false),
             lease: Mutex::default(),
             uses: AtomicU64::new(0),
             timed: AtomicBool::new(false),
@@ -554,18 +557,22 @@ impl Service {
         self.spawn(async move {
             let ended = service.harness.drive(&session).await;
             drop(lease);
-            // Whoever waits for the run, waits for this and not for what
-            // follows.
+            // A starter can already hold lifecycle while waiting for running
+            // to clear. Publish the failure before waking it and only then
+            // compete for lifecycle to release idle providers.
+            let provider_failed = matches!(
+                ended.as_ref().map(|report| &report.outcome),
+                Ok(RunOutcome::Failed { failure }) if matches!(
+                    failure.boundary,
+                    Boundary::Tool | Boundary::Mediator | Boundary::Sandbox
+                )
+            );
+            if provider_failed {
+                slot.reopen.store(true, Ordering::Release);
+            }
             slot.running.send_replace(false);
             match ended {
                 Ok(report) => {
-                    let provider_failed = matches!(
-                        &report.outcome,
-                        RunOutcome::Failed { failure } if matches!(
-                            failure.boundary,
-                            Boundary::Tool | Boundary::Mediator | Boundary::Sandbox
-                        )
-                    );
                     if let RunOutcome::Failed { failure } = &report.outcome
                         && let Some(detail) = &failure.detail
                     {
@@ -575,11 +582,8 @@ impl Service {
                         );
                     }
                     if provider_failed {
-                        // The next turn opens the providers again (RUN-14).
                         let _lifecycle = slot.lifecycle.lock().await;
-                        if !*slot.running.borrow() {
-                            service.harness.forget(&session).await;
-                        }
+                        service.forget_failed(&session, &slot).await;
                     }
                 }
                 Err(failure) => {
@@ -592,6 +596,16 @@ impl Service {
             }
             service.used(&session, &slot);
         });
+    }
+
+    /// Drops failed providers once, under the session's lifecycle lock.
+    /// Returns whether the caller needs to restore the session.
+    async fn forget_failed(&self, session: &SessionId, slot: &Slot) -> bool {
+        if !*slot.running.borrow() && slot.reopen.swap(false, Ordering::AcqRel) {
+            self.harness.forget(session).await;
+            return true;
+        }
+        false
     }
 
     /// Carries the run in flight of a session whose run no task of this
@@ -1197,13 +1211,14 @@ impl Service {
         let slot = self.slot(&session);
         let _lifecycle = slot.lifecycle.lock().await;
         self.used(&session, &slot);
-        self.opened(&session).await?;
-        // A caller that follows the session sees the end of its run as soon
-        // as it is durable, which is before the task that carried the run
-        // has ended. A turn it starts then is not refused as busy.
-        if !self.stored(&session)?.in_flight {
+        let in_flight = self.stored(&session)?.in_flight;
+        if !in_flight {
+            // A follower sees the durable end before the driver has handed
+            // off the provider failure.
             Self::run_ended(&slot).await;
+            self.forget_failed(&session, &slot).await;
         }
+        self.opened(&session).await?;
         if let Some(lease) = &lease
             && !*slot.running.borrow()
         {
@@ -1211,6 +1226,29 @@ impl Service {
             self.harness.adopt(&session, lease.signal.clone());
         }
         self.go_on(&session, &slot).await?;
+        if in_flight {
+            // A running driver can clear the loop's flight before start_with
+            // checks it. Only a retry may pass while that driver still owns
+            // the providers.
+            if *slot.running.borrow() {
+                if let Some(key) = &idempotency_key
+                    && let Some((turn, run)) = self
+                        .store
+                        .turn_by_key(&session, key)
+                        .map_err(store_failed)?
+                {
+                    return Ok(TurnResult { turn, run });
+                }
+                return Err(caller(
+                    LoopClass::Busy.into(),
+                    "The session's run is in flight, and its turns are serial.",
+                ));
+            }
+            // The run ended while this request was opening or resuming it.
+            if self.forget_failed(&session, &slot).await {
+                self.opened(&session).await?;
+            }
+        }
         self.store_images(&session, &parts).await?;
         let _held = self.surfaces.hold(&grant.commands, &session, &parts);
         let started = self
