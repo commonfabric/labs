@@ -200,12 +200,17 @@ interface Job {
   readonly run: () => void | Promise<void>;
   readonly connectionScoped: boolean;
   readonly deliveryBytes: number;
-  readonly recoveryFrame?: FrameMessage;
+  readonly recoveryFrame?: RecoveryFrame;
+}
+
+/** A journal receipt has already retired the invocation that could replay it. */
+interface RecoveryFrame {
+  message: FrameMessage;
+  readonly journaled: boolean;
 }
 
 /** The part of a server frame still waiting for replacement baselines. */
-interface DeferredFrame {
-  message: FrameMessage;
+interface DeferredFrame extends RecoveryFrame {
   readonly deliveryBytes: number;
   readonly outcomeSpaces: ReadonlyMap<string, string>;
 }
@@ -1178,7 +1183,7 @@ export class RowClientHost {
       }
     }
     if (message.kind === "frame" && this.#awaitingRecoveryAnchor) {
-      this.#deferFrame({ ...message, deltas: [] }, deliveryBytes);
+      this.#deferFrame({ ...message, deltas: [] }, deliveryBytes, journaled);
       return;
     }
     const epoch = this.#recoveryEpoch;
@@ -1199,7 +1204,7 @@ export class RowClientHost {
         if (message.kind === "frame") {
           const { ready, deferred } = this.#partitionFrame(message);
           delivery = ready;
-          if (deferred) this.#deferFrame(deferred, deliveryBytes);
+          if (deferred) this.#deferFrame(deferred, deliveryBytes, journaled);
         }
         return this.#deliver(
           delivery,
@@ -1221,7 +1226,7 @@ export class RowClientHost {
       deliveryBytes,
       // A receipt already retired by the journal must survive another disconnect.
       message.kind === "frame" && (journaled || this.#recoveringSubs.size)
-        ? message
+        ? { message, journaled }
         : undefined,
       isolated,
     );
@@ -1292,7 +1297,11 @@ export class RowClientHost {
   }
 
   /** Retains a frame fragment and the space of each known reply. */
-  #deferFrame(message: FrameMessage, deliveryBytes: number): void {
+  #deferFrame(
+    message: FrameMessage,
+    deliveryBytes: number,
+    journaled = false,
+  ): void {
     const outcomeSpaces = new Map<string, string>();
     const outcomes = message.outcomes.filter(({ clientEventId }) => {
       const space = this.#pending.spaceFor(clientEventId);
@@ -1303,6 +1312,7 @@ export class RowClientHost {
     if (!message.deltas.length && !outcomes.length) return;
     this.#deferredFrames.add({
       message: { ...message, outcomes },
+      journaled,
       deliveryBytes,
       outcomeSpaces,
     });
@@ -1448,18 +1458,20 @@ export class RowClientHost {
   }
 
   /** Discards deliveries from the old epoch and carries replies into recovery. */
-  #discardQueuedDeliveries(discardCommits = false): void {
-    // An interrupted drain replaces the remaining writes and commits together
-    // through fresh baselines and replay.
-    const outcomesOnly = (message: FrameMessage): FrameMessage => ({
+  #discardQueuedDeliveries(interruptedDrain = false): void {
+    // Replay replaces live commits with their writes. Journal receipts
+    // survive until the host applies them after the replacement baseline.
+    const outcomesOnly = (
+      { message, journaled }: RecoveryFrame,
+    ): FrameMessage => ({
       ...message,
       deltas: [],
-      outcomes: discardCommits
+      outcomes: interruptedDrain && !journaled
         ? message.outcomes.filter(({ kind }) => kind !== "committed")
         : message.outcomes,
     });
     for (const frame of this.#deferredFrames) {
-      const message = outcomesOnly(frame.message);
+      const message = outcomesOnly(frame);
       if (message.outcomes.length) frame.message = message;
       else this.#removeDeferredFrame(frame);
     }
@@ -1468,6 +1480,7 @@ export class RowClientHost {
         this.#deferFrame(
           outcomesOnly(job.recoveryFrame),
           job.deliveryBytes,
+          job.recoveryFrame.journaled,
         );
       }
       return !job.connectionScoped;
@@ -1948,7 +1961,7 @@ export class RowClientHost {
     run: Job["run"],
     connectionScoped = false,
     deliveryBytes = 0,
-    recoveryFrame?: FrameMessage,
+    recoveryFrame?: RecoveryFrame,
     isolated = false,
   ): void {
     if (this.#closing) return;

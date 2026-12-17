@@ -315,6 +315,115 @@ describe("D52 session-bound interactions", () => {
     );
   }
 
+  it("settles both journal commits across an interrupted drain and sends the next same-space write", async () => {
+    const store = new PendingEventsStore("server", "actor", "tab");
+    const outcomes: EventOutcome[] = [];
+    const recovered = Promise.withResolvers<void>();
+    const commit = (
+      clientEventId: string,
+    ): Extract<EventOutcome, { kind: "committed" }> => ({
+      kind: "committed",
+      clientEventId,
+      generation: 1n,
+      positions: { space: 1n },
+      minted: [],
+      result: { kind: "value", value: { kind: "unit" } },
+    });
+    const { host, listener, event, sent, subscribe, click, errors } =
+      recoveryHost(false, {
+        recoverEvents(settle) {
+          return store.resume(
+            ({ clientEventId }) =>
+              Promise.resolve({
+                kind: "found",
+                outcome: commit(clientEventId),
+              }),
+            settle,
+            recovered.resolve,
+            recovered.reject,
+          );
+        },
+        onOutcome(outcome) {
+          outcomes.push(outcome);
+          if (outcomes.length === 1) listener.connected(false);
+        },
+      });
+    const dictionaries = {
+      plans: bytes(0),
+      identifiers: bytes(0),
+      labels: bytes(0),
+    };
+    const reconnect = () => {
+      listener.connected(true);
+      const request = decodeClientMessage(sent.at(-1)!);
+      if (request.kind !== "subscribe") {
+        throw new Error("Expected a subscription");
+      }
+      listener.receive(encodeMessage({
+        kind: "first",
+        seq: 1n,
+        subId: request.subId,
+        requestId: request.requestId,
+        positions: { space: 1n },
+        rows: bytes(0),
+        supportRows: bytes(0),
+        ...dictionaries,
+      }));
+    };
+    try {
+      subscribe();
+      const first = event.clientEventId;
+      const second = bytes(32, 5).toHex();
+      for (const id of [first, second]) {
+        event.clientEventId = id;
+        host.submit(click);
+        const submitted = decodeClientMessage(sent.at(-1)!);
+        if (submitted.kind !== "event") throw new Error("Expected a write");
+        store.track(submitted, "Write");
+      }
+      store.flush(() => true, 123);
+
+      // A sequence gap holds both receipts behind a replacement baseline.
+      const frame = {
+        kind: "frame",
+        seq: 2n,
+        deltas: [],
+        ...dictionaries,
+      } as const;
+      listener.receive(encodeMessage({ ...frame, outcomes: [] }));
+      await recovered.promise;
+      expect(store.actions).toEqual([]);
+      expect(outcomes).toEqual([]);
+      listener.connected(false);
+      reconnect();
+      expect(outcomes).toEqual([commit(first)]);
+      reconnect();
+      expect(outcomes).toEqual([commit(first), commit(second)]);
+      for (const id of [first, second]) {
+        expect(host.accessForTestingOnly.pendingEventSpace(id)).toBeUndefined();
+      }
+
+      const third = bytes(32, 6).toHex();
+      event.clientEventId = third;
+      host.submit(click);
+      const writes = sent.map((b) => decodeClientMessage(b))
+        .filter((message) => message.kind === "event");
+      expect(writes.map((write) => write.clientEventId)).toEqual([
+        first,
+        second,
+        third,
+      ]);
+      expect(writes[2].space).toBe(event.space);
+      listener.receive(encodeMessage({ ...frame, outcomes: [commit(third)] }));
+      expect(outcomes).toEqual([commit(first), commit(second), commit(third)]);
+      expect(host.accessForTestingOnly.pendingEventSpace(third))
+        .toBeUndefined();
+      expect(errors).toEqual([]);
+    } finally {
+      await host.close();
+    }
+  });
+
   it("fences a reviewed gesture queued behind a busy host write", async () => {
     const {
       host,
