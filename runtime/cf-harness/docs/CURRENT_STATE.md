@@ -725,11 +725,15 @@ The current package provides:
   complete usage. Optional host input-byte and output-token ceilings can only
   narrow through callers and follow the shared model client into children.
   Bounded Codex calls check final request bytes, send the output ceiling
-  including reasoning, and make one provider attempt, or a second when the
-  provider refused the first one's access token (a 401) and the request is
-  issued again with a refreshed token; unverified gateway limits refuse before
-  dispatch. Native search context and image token expansion need separate
-  accounting. See [Local jobs](../../cli/README.md#local-jobs);
+  including reasoning, and make one provider attempt by default. A refused
+  access token (HTTP 401) permits one reissue with a refreshed token outside the
+  transport budget. With both ceilings set, Bar preparation profiles may enable
+  `barStreamRetry: true`. If an HTTP 200 body read fails before a terminal
+  event, a call without provider-native tools can retry once after one second.
+  The run report marks the lost attempt with `usageUnknown: true` because it may
+  still incur charges. Unsupported gateway limits fail before dispatch. Native
+  search context and image token expansion need separate accounting. See
+  [Local jobs](../../cli/README.md#local-jobs);
 - batch CLI execution with bounded model turns and optional streamed events;
 - machine-readable capability discovery with `--describe-capabilities`;
 - refusal of any flag an entrypoint does not declare — the batch CLI and its

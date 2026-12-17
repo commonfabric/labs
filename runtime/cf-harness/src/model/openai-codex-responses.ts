@@ -645,8 +645,6 @@ export class OpenAICodexResponsesClient implements HarnessModelClient {
     const bounded = request.maxInputBytes !== undefined ||
       request.maxOutputTokens !== undefined;
     const retryBarStream = request.barStreamRetry === true &&
-      request.maxInputBytes !== undefined &&
-      request.maxOutputTokens !== undefined &&
       request.nativeModelToolIds.length === 0;
     const schedule = retryBarStream
       ? this.#barSchedule

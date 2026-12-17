@@ -3,6 +3,15 @@ import type { HarnessModelClient, HarnessModelLimits } from "./client.ts";
 import { OPENAI_COMPATIBLE_GATEWAY_PROVIDER_ID } from "./openai-compatible-gateway.ts";
 
 export const assertHarnessModelLimits = (limits: HarnessModelLimits): void => {
+  if (
+    limits.barStreamRetry !== undefined &&
+    (limits.barStreamRetry !== true || limits.maxInputBytes === undefined ||
+      limits.maxOutputTokens === undefined)
+  ) {
+    throw new Error(
+      "barStreamRetry requires true and both maxInputBytes and maxOutputTokens",
+    );
+  }
   for (const [name, value] of Object.entries(limits)) {
     if (name !== "maxInputBytes" && name !== "maxOutputTokens") continue;
     const minimum = name === "maxOutputTokens" ? 16 : 1;

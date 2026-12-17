@@ -124,6 +124,28 @@ describe("model-limits", () => {
   });
 
   describe("Bar stream recovery", () => {
+    it("rejects Bar retry without both ceilings before dispatch", async () => {
+      let dispatched = 0;
+      const client = new OpenAICodexResponsesClient({
+        credentialResolver: { resolve: () => Promise.resolve(credential) },
+        fetchFn: () => {
+          dispatched++;
+          return Promise.resolve(completed());
+        },
+      });
+      for (
+        const bounds of [{}, { maxInputBytes: 65536 }, { maxOutputTokens: 64 }]
+      ) {
+        const limits = { ...bounds, barStreamRetry: true } as const;
+        expect(() => limitHarnessModelClient(client, limits)).toThrow(
+          "barStreamRetry",
+        );
+        await expect(client.complete({ ...request, ...limits })).rejects
+          .toThrow("barStreamRetry");
+      }
+      expect(dispatched).toBe(0);
+    });
+
     // A complete tool item alone cannot authorize dispatch. The connection
     // drops before the event that would have committed the turn.
     const interrupted = (status = 200) => {
@@ -254,7 +276,8 @@ describe("model-limits", () => {
     ) {
       it(`keeps one attempt for ${name}`, async () => {
         const { result, attempts, delays } = exercise(respond, {
-          optOut: name === "an ordinary bounded profile",
+          optOut: name === "an ordinary bounded profile" ||
+            name === "a single ceiling",
           native: name === "a native tool",
           outputOnly: name === "a single ceiling",
         });
