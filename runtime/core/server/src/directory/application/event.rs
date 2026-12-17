@@ -43,7 +43,7 @@ mod issues;
 #[derive(Clone, Copy)]
 pub(super) enum Origin<'a> {
     Live(&'a CreationPolicy),
-    Replay([u8; 32]),
+    Replay(Option<[u8; 32]>),
 }
 
 #[derive(Clone, Copy)]
@@ -1666,10 +1666,14 @@ impl Execution<'_> {
         if let Input::Verb(peer, message, _, origin) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
             let (key, settings) = match origin {
-                Origin::Live(settings) => (peer.session.session_signing_key, Some(settings)),
+                Origin::Live(settings) => (Some(peer.session.session_signing_key), Some(settings)),
                 Origin::Replay(key) => (key, None),
             };
-            caller.bind_session_key(did(&key).as_str().into());
+            if let Some(key) = key {
+                caller.bind_session_key(did(&key).as_str().into());
+            } else {
+                caller.clear_session_key();
+            }
             let target = if plan
                 .policies
                 .values()
@@ -3729,9 +3733,11 @@ impl super::Worker {
             return Ok(event.outcome.clone());
         }
         let signed = store.read(|s| commonfabric_core_store::signers::for_event(s, event))?;
-        let signing_key = signed.as_ref().map_or(event.principal, |proof| {
-            commonfabric_core_identity::did_from_public_key(&proof.key).digest()
-        });
+        // A legacy invocation envelope identifies the space and session slot.
+        // Only the authenticated signer record identifies the device (IDENT-4).
+        let signing_key = signed
+            .as_ref()
+            .map(|proof| commonfabric_core_identity::did_from_public_key(&proof.key).digest());
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);

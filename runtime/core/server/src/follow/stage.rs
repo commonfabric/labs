@@ -748,6 +748,17 @@ pub(super) fn apply_release(
             if let Ok(Some(out)) =
                 p.install(dir, dest, &mut history.observation(f), Some(event), branch)
             {
+                if branch.is_none() && matches!(out.disposition, Disposition::Committed { .. }) {
+                    // Publish the verified digest with the cutover. The next
+                    // mirror turn may already have another release to stage.
+                    let mut view = history.observation(f);
+                    view.observed_digest = Some(release.digest);
+                    let stages = match dest {
+                        Destination::Replay(_, stages) => &mut **stages,
+                        _ => &mut dest.live()?.stages,
+                    };
+                    stages.insert(f.follow_id, view);
+                }
                 return Ok(out);
             }
         }

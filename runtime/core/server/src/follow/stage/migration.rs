@@ -7,7 +7,7 @@ use commonfabric_core_store::binding::ReleaseMigration;
 
 pub(in crate::directory::follow) enum Destination<'a> {
     Held(&'a mut Live),
-    Replay(&'a mut SpaceInstance),
+    Replay(&'a mut SpaceInstance, &'a mut BTreeMap<Hash, Stage>),
     Automatic(Option<Turn>),
 }
 
@@ -15,7 +15,7 @@ impl Destination<'_> {
     pub(super) fn live(&mut self) -> HostResult<&mut Live> {
         match self {
             Self::Held(live) => Ok(live),
-            Self::Replay(_) => Err("Merge owns the space writer".into()),
+            Self::Replay(..) => Err("Merge owns the space writer".into()),
             Self::Automatic(turn) => turn
                 .as_mut()
                 .and_then(|t| t.slot.live.as_deref_mut())
@@ -25,7 +25,7 @@ impl Destination<'_> {
 
     pub(super) fn core(&mut self) -> HostResult<&mut SpaceInstance> {
         match self {
-            Self::Replay(core) => Ok(core),
+            Self::Replay(core, _) => Ok(core),
             _ => Ok(&mut self.live()?.core),
         }
     }
@@ -33,7 +33,7 @@ impl Destination<'_> {
     fn held(&self) -> Option<SpaceId> {
         match self {
             Self::Held(live) => Some(live.core.space_id()),
-            Self::Replay(core) => Some(core.space_id()),
+            Self::Replay(core, _) => Some(core.space_id()),
             Self::Automatic(_) => None,
         }
     }

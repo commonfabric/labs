@@ -423,18 +423,26 @@ impl Live {
                 }
                 super::branch::Image::load(self, view)?;
                 let mut previous = self.previous_locks(actor)?;
+                let mut releases = BTreeMap::new();
+                let directory = self
+                    .application
+                    .directory
+                    .upgrade()
+                    .ok_or(ReasonClass::Guard)?;
                 let result = self.core.merge_branch_event(
                     session,
                     id,
                     time,
                     |report| merge_value(&report.outcomes),
                     |input| match input {
-                        Replay::Apply(core, event) => self
-                            .application
-                            .directory
-                            .upgrade()
-                            .ok_or(ReasonClass::Guard)?
-                            .replay_apply(core, peer, event, self.instance, id),
+                        Replay::Apply(core, event) => directory.replay_apply(
+                            core,
+                            &mut releases,
+                            peer,
+                            event,
+                            self.instance,
+                            id,
+                        ),
                         Replay::Save(save) => {
                             super::source::replay(save, compiled, peer, &mut previous)
                         }
@@ -442,8 +450,16 @@ impl Live {
                             self.application.replay(store, peer, e, id, self.generation)
                         }
                     },
-                )?;
-                return Ok(merge_value(&result.outcomes));
+                );
+                // Each replayed release commits independently of later steps.
+                // Checkpoint even a committed prefix before leaving the turn.
+                if !releases.is_empty() {
+                    self.stages.extend(releases);
+                    directory.refresh_following(self).map_err(|error| {
+                        commonfabric_core_store::binding::Error::Io(std::io::Error::other(error))
+                    })?;
+                }
+                return Ok(merge_value(&result?.outcomes));
             }
             (15, 1) => self.core.discard_branch(session, n()?)?,
             (16, 1 | 2) => {

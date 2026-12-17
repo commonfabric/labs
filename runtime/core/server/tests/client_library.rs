@@ -607,6 +607,7 @@ async fn detached_signature_counts_toward_the_event_byte_limit() {
 
 #[tokio::test]
 async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob() {
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
     use commonfabric_core_store::{
         binding::Store, events::PrincipalId, history::Branch, log::read_batch, signers,
     };
@@ -617,12 +618,13 @@ async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob(
     let source = r#"
 import { Default, PerSpace, Principal, handler, pattern, PatternState } from "@commonfabric/pattern-language";
 interface Item { title: string; issuer: Principal; sessionKey: Principal }
-type State = { items: PerSpace<Default<Item[],[]>> };
+type State = { items: PerSpace<Default<Item[],[]>>; count: PerSpace<Default<number,0>> };
 const append = handler<{title:string},State>(({title},s,{issuer,sessionKey})=>{
     s.items.push({title,issuer,sessionKey});
 });
+const independent = handler<{},State>((_,s)=>{s.count += 1;});
 export const List = pattern((s:PatternState<State>)=>({
-    add:append(s), issuers:s.items.map(i=>i.issuer), keys:s.items.map(i=>i.sessionKey)
+    add:append(s), independent:independent(s), issuers:s.items.map(i=>i.issuer), keys:s.items.map(i=>i.sessionKey)
 }));
 "#;
     let (app, _) = setup_source(&mut client, source).await;
@@ -647,14 +649,42 @@ export const List = pattern((s:PatternState<State>)=>({
         .await
         .unwrap();
     let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let device = Delegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        Kind::Represents,
+        Scope::ALL,
+        now,
+        Some(now + 120_000),
+    )
+    .unwrap();
+    let mut device_credentials = credentials(3);
+    Arc::get_mut(&mut device_credentials)
+        .unwrap()
+        .chain
+        .push(device);
     let mut writer = Client::connect(
         &format!("ws://{}", server.addr),
-        credentials(1),
+        device_credentials,
         Journal(dir.path().join("branch")),
         Some(id),
     )
     .await
     .unwrap();
+    for (verb, args, nonce) in [
+        ("add", json!({"title":"needs the original signer"}), 8),
+        ("independent", json!({}), 9),
+    ] {
+        let reply = writer
+            .call(&export(&app, verb), args, [nonce; 32], &mut |_| Ok(false))
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
     let body = "mail".repeat(1 << 18);
     let reply = writer
         .call(
@@ -678,8 +708,8 @@ export const List = pattern((s:PatternState<State>)=>({
     let original = {
         let store = Store::open(&path).unwrap();
         let branch = Branch::open(&store, PrincipalId(key(1).did().digest()), id).unwrap();
-        let [event] = branch.events() else {
-            panic!("Expected one branch event")
+        let [_, _, event] = branch.events() else {
+            panic!("Expected three branch events")
         };
         assert!(event.evidence.is_none());
         assert_eq!(
@@ -689,9 +719,12 @@ export const List = pattern((s:PatternState<State>)=>({
         let signer = store
             .read(|s| signers::by_id(s, event.signer_id.unwrap()))
             .unwrap();
-        assert_eq!(signer.as_ref(), Some(key(1).public_key()));
+        assert_eq!(signer.as_ref(), Some(key(3).public_key()));
         event.clone()
     };
+    for sequence in [1, 2] {
+        remove_branch_proof(&path, id, sequence);
+    }
     let assert_one_body = || {
         let db = rusqlite::Connection::open(&path).unwrap();
         let largest: usize = db
@@ -727,7 +760,10 @@ export const List = pattern((s:PatternState<State>)=>({
         .await
         .unwrap();
     assert_eq!(merge["status"], "committed", "{merge}");
-    for field in ["issuers", "keys"] {
+    assert_eq!(merge["result"][0]["2"], "refused", "{merge}");
+    assert_eq!(merge["result"][1]["2"], "committed", "{merge}");
+    assert_eq!(merge["result"][2]["2"], "committed", "{merge}");
+    for (field, expected) in [("issuers", 1), ("keys", 3)] {
         let delivery = client
             .read_typed(&export(&app, field), Read::default())
             .await
@@ -735,7 +771,7 @@ export const List = pattern((s:PatternState<State>)=>({
         assert_eq!(
             update(&delivery).fields[0].value,
             Some(TypedValue::Opaque(
-                key(1).did().as_str().as_bytes().to_vec()
+                key(expected).did().as_str().as_bytes().to_vec()
             )),
             "{field}"
         );
@@ -759,6 +795,37 @@ export const List = pattern((s:PatternState<State>)=>({
         })
         .unwrap();
     assert_one_body();
+}
+
+// Model branch records written without a detached session proof.
+fn remove_branch_proof(path: &Path, id: u64, sequence: u64) {
+    use commonfabric_core_store::{
+        history::RecordedBranchEffect,
+        log::{LoggedEvent, PriorRowChange},
+    };
+    #[derive(serde::Serialize, serde::Deserialize)]
+    enum Entry {
+        Event {
+            event: LoggedEvent,
+            changes: Vec<PriorRowChange>,
+            effects: Vec<RecordedBranchEffect>,
+            external: bool,
+        },
+    }
+    let db = rusqlite::Connection::open(path).unwrap();
+    let key = format!("branch/{id:016x}/{sequence:016x}");
+    let bytes: Vec<u8> = db
+        .query_row("SELECT v FROM meta WHERE k=?", [&key], |r| r.get(0))
+        .unwrap();
+    let mut entry: Entry = rmp_serde::from_slice(&bytes).unwrap();
+    let Entry::Event { event, .. } = &mut entry;
+    assert!(event.signer_id.take().is_some());
+    assert!(event.signature.take().is_some());
+    db.execute(
+        "UPDATE meta SET v=? WHERE k=?",
+        rusqlite::params![rmp_serde::to_vec(&entry).unwrap(), key],
+    )
+    .unwrap();
 }
 
 #[tokio::test]

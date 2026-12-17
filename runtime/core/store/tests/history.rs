@@ -1095,7 +1095,18 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
 
 #[test]
 fn embedded_branch_steps_recover_without_a_source_blob() {
+    use commonfabric_core_kernel::{Clearance, make_principal};
+    use commonfabric_core_store::history::RecordedBranchEffect;
     use serde_bytes::ByteBuf;
+
+    #[derive(serde::Serialize)]
+    enum LegacyEntry<'a> {
+        Event {
+            event: &'a log::LoggedEvent,
+            changes: Vec<log::PriorRowChange>,
+            effects: Vec<RecordedBranchEffect>,
+        },
+    }
 
     #[derive(serde::Serialize)]
     enum LegacyStep {
@@ -1109,21 +1120,28 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
     submit(&mut source, 1, writes(vec![], &[]));
     let mut branch = Branch::fork(&mut source, WRITER, 7, 1).unwrap();
     let mut input = event(2);
-    let body = vec![7; 8192];
-    input.arguments[0].value = body.clone();
+    input.arguments[0].value = vec![9; 8192];
     branch
         .record(&mut source, input, writes(vec![], &[]))
         .unwrap();
     drop(source);
 
+    // A deletion captures a complete row image, including the blob address.
+    // Only the embedded step can supply its bytes during recovery.
+    let body = vec![7; 8192];
+    let mut local = row(3, 30);
+    local.fields.insert(3, Value::Bytes(body.clone()));
+    let mut rows = setup(&dir.path().join("rows"));
+    submit(&mut rows, 1, writes(vec![local.clone()], &[]));
+    submit(&mut rows, 2, writes(vec![], &[3]));
+    let entry = rmp_serde::to_vec(&LegacyEntry::Event {
+        event: &branch.events()[0],
+        changes: batch(&rows, 2).unwrap().prior_rows,
+        effects: vec![],
+    })
+    .unwrap();
+
     let db = rusqlite::Connection::open(&path).unwrap();
-    let entry: Vec<u8> = db
-        .query_row(
-            "SELECT v FROM meta WHERE k LIKE 'branch/%' ORDER BY k DESC LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
     db.execute("DELETE FROM meta WHERE k LIKE 'branch/%'", [])
         .unwrap();
     db.execute("DELETE FROM blobs", []).unwrap();
@@ -1155,9 +1173,13 @@ fn embedded_branch_steps_recover_without_a_source_blob() {
                 )
             })
             .unwrap();
-        assert_eq!(
-            Branch::open(&dest, WRITER, 7).unwrap().events(),
-            branch.events()
-        );
+        let restored = Branch::open(&dest, WRITER, 7).unwrap();
+        assert_eq!(restored.events(), branch.events());
+        let public = Clearance::new(&make_principal(10, &[]), &[], Default::default());
+        let recovered = restored
+            .get(&dest, WRITER, &public, R, &local.id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered.fields, local.fields);
     }
 }

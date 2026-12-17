@@ -420,7 +420,8 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
 }
 
 #[test]
-fn merge_installs_the_rehearsed_release_with_its_apply_signature() {
+fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_restore() {
+    use commonfabric_core_server::directory::Directory;
     use commonfabric_core_store::{history::Branch, log::read_batch, signers};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -480,16 +481,39 @@ fn merge_installs_the_rehearsed_release_with_its_apply_signature() {
     };
     let s = Server::start(root, &cli);
     let space = s.address(space);
+    let backup = root.join("before-merge.sqlite");
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute("VACUUM INTO ?", [backup.to_str().unwrap()])
+        .unwrap();
+    let source = s.address(source);
+    s.call(1, &["wake-followers", &source, lineage]);
+    let fields = |server: &Server<'_>, space: &str| {
+        let view = server.call(1, &["follows", space]);
+        view["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["op"] == "update")
+            .unwrap()["fields"]
+            .clone()
+    };
+    assert_eq!(fields(&s, &space)["17"], "staged");
     let merge = s.call(1, &["merge", &space, &id.to_string()]);
+    let live = fields(&s, &space);
+    assert_eq!(live["17"], "current", "{merge}");
+    assert!(live["22"].is_null());
+    assert_eq!(live["16"].as_array().unwrap().len(), 1);
+    let plan = saved["plan_hash"].as_str().unwrap();
     assert!(
-        s.call(1, &["lineages", &space])
-            .to_string()
-            .contains(saved["plan_hash"].as_str().unwrap()),
+        s.call(1, &["lineages", &space]).to_string().contains(plan),
         "{merge}"
     );
     drop(s);
-    Store::open(path)
-        .unwrap()
+    let store = Store::open(&path).unwrap();
+    let space_id = store.space_genesis().unwrap().unwrap().space_id;
+    let history = store.follow_history().unwrap();
+    store
         .read(|s| {
             let head = s.image_positions()?;
             let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
@@ -502,4 +526,15 @@ fn merge_installs_the_rehearsed_release_with_its_apply_signature() {
             Ok(())
         })
         .unwrap();
+    drop(store);
+    Directory::restore_backup(&root.join("spaces"), space_id, &backup, false).unwrap();
+    assert_eq!(
+        Store::open(&path).unwrap().follow_history().unwrap(),
+        history
+    );
+    let s = Server::start(root, &cli);
+    let space = s.address(&space);
+    s.call(1, &["wake-followers", &s.address(&source), lineage]);
+    assert_eq!(fields(&s, &space)["16"], live["16"]);
+    assert!(s.call(1, &["lineages", &space]).to_string().contains(plan));
 }

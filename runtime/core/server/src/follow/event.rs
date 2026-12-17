@@ -104,6 +104,7 @@ impl Shared {
     pub(in crate::directory) fn replay_apply(
         &self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
+        stages: &mut BTreeMap<Hash, api::Stage>,
         peer: &Peer,
         input: &commonfabric_core_store::history::BranchEvent,
         instance: Hash,
@@ -127,10 +128,11 @@ impl Shared {
             .as_slice()
             .try_into()
             .map_err(|_| ReasonClass::Invalid)?;
-        let proof = core.store().read(|s| signers::for_event(s, input))?;
-        let signer = proof.as_ref().map_or(input.principal, |p| {
-            commonfabric_core_identity::did_from_public_key(&p.key).digest()
-        });
+        let proof = core
+            .store()
+            .read(|s| signers::for_event(s, input))?
+            .ok_or(ReasonClass::Evidence)?;
+        let signer = commonfabric_core_identity::did_from_public_key(&proof.key).digest();
         let session = commonfabric_core_exec::space_instance::Session {
             principal: PrincipalId(input.principal),
             session_signing_key: signer,
@@ -164,7 +166,7 @@ impl Shared {
                     None
                 },
             },
-            proof,
+            Some(proof),
         );
         let event = api::Event {
             session,
@@ -174,7 +176,7 @@ impl Shared {
         };
         let receipt = stage::apply_release(
             self,
-            &mut stage::Destination::Replay(core),
+            &mut stage::Destination::Replay(core, stages),
             event,
             lineage,
             target,
