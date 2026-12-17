@@ -4,7 +4,8 @@ Pipeline 2 starts at the **spec seam**. Hold the spec fixed while comparing
 changes to the builder prompt, documentation, examples, compiler diagnostics or
 [compiled row pattern language](../../../common/patterns/compiled.md). Tier 1
 checks whether the builder can produce a working native pattern. Tier 2 isolates
-one interaction or runtime contract at a time.
+one interaction or runtime contract at a time. Tier 3 combines several contracts
+in one task so a change in one part can test the others.
 
 ## What the builder gets
 
@@ -17,9 +18,10 @@ directory and judge output outside the builder’s workspace and prompt.
 Include `idea.look` and `idea.agent` only when the occasion calls for them. The
 sound pad needs visual feedback that works with the volume down. The pantry
 helper needs an agent to plan a meal from the ingredients and a cook’s request.
-The other ten specs omit both fields.
+Every Tier 3 spec calls for an agent. The bird poster, stage clock and sky map
+also need a visual description.
 
-## What each spec isolates
+## What each spec tests
 
 | Tier | Spec                                                | Primitives and behavior                                                                           |
 | ---- | --------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
@@ -35,12 +37,18 @@ The other ten specs omit both fields.
 | 2    | [Festival schedule](tier2/t2-event-composer.json)   | Imported sub-pattern reuse, row reference identity and `open(row)`                                |
 | 2    | [Tool register](tier2/t2-inventory-evolution.json)  | Five changes, preserved loans and compiler lockfile checks with `--check-lock` and `--lock`       |
 | 2    | [Sound pad](tier2/t2-sound-pad-guest.json)          | Native round controls and a sandboxed `guest` with typed events                                   |
+| 3    | [Friday potluck](tier3/t3-allergy-potluck.json)     | Private profiles, host flags, tab filters, recipe checks and five changes                         |
+| 3    | [Care handover](tier3/t3-care-handover.json)        | Live shifts, caregiver confidentiality and reviewed schedule updates                              |
+| 3    | [Hiring panel](tier3/t3-hiring-panel.json)          | Sender availability, private notes, owner-led discussion and evidence comparison                  |
+| 3    | [Winter bird count](tier3/t3-garden-birds.json)     | Shared counts, tab comparisons, a playable poster, identification and five changes                |
+| 3    | [Lantern Hall setlist](tier3/t3-band-setlist.json)  | Song summaries, `open(row)`, owner lock, local cues, metronome and countdown                      |
+| 3    | [Rooftop sky](tier3/t3-night-sky.json)              | Shared sightings, personal lists, tab filters and a moving map with identification                |
 
 ## How to run a spec
 
 These files are runner-agnostic curriculum inputs for Pipeline 2. Any harness
-that executes them reads `tier1/` and `tier2/`, copies only `spec` into an
-isolated builder workspace and holds back `evaluation`. Locally, the
+that executes them reads `tier1/`, `tier2/` and `tier3/`, copies only `spec`
+into an isolated builder workspace and holds back `evaluation`. Locally, the
 compiled-row toolchain in this repository provides the gates:
 
 ```sh
@@ -59,16 +67,19 @@ and `--lock`) for specs with `changes`. The two-identity browser judge cannot
 cover the full multi-role curriculum on its own.
 
 1. Compile, deploy and open the pattern. Check for page errors. Compare the
-   build with the target primitives and expected surface. Eleven specs expect
-   `native`. Only the sound pad expects `native-with-guest`. Flag a different
-   surface for review.
+   build with the target primitives and expected surface. Expect
+   `native-with-guest` for the sound pad, bird count, setlist and sky map. The
+   other fourteen specs expect `native`. Flag a different surface for review.
 2. Run the goals in order on the same starting build. Give each actor the named
-   role and the outcome in `tries`. The runner checks `succeedsWhen` against
-   what people can observe. Check refusals with direct calls too. Use
+   role and the task in `tries`. The runner checks `succeedsWhen` against what
+   people can observe. Check refusals with direct calls too. Use
    [pattern tests](../../../development/pattern-tests.md) for deterministic
    checks and a browser for interactions that depend on the host. Native tests
    require a founding owner first. If the scenario names none, create a separate
-   fixture owner and keep every named writer in the writer role.
+   fixture owner and keep every named writer in the writer role. For Tier 3,
+   mock each agent reply in the goals and check the outgoing request against the
+   current data and visibility rules. Check guest interactions in a browser
+   alongside the shared state and each tab’s controls.
 3. For each `mustNotSee` rule, compare runs that differ only in that secret.
    Confirm delivery to the intended audience. Check all reads and rendered views
    for the actor in `who`, using the session specified in `what` when
