@@ -58,7 +58,7 @@ export const limitHarnessModelClient = (
       "maxInputBytes and maxOutputTokens require the openai-codex provider; the openai-compatible-gateway provider cannot verify them",
     );
   }
-  const { maxInputBytes, maxOutputTokens } = limits;
+  const { maxInputBytes, maxOutputTokens, barStreamRetry } = limits;
   const listModels = client.listModels?.bind(client);
   return {
     providerId: client.providerId,
@@ -70,6 +70,7 @@ export const limitHarnessModelClient = (
       assertHarnessModelLimits(request);
       return client.complete({
         ...request,
+        barStreamRetry,
         maxInputBytes: narrower(maxInputBytes, request.maxInputBytes),
         maxOutputTokens: narrower(maxOutputTokens, request.maxOutputTokens),
       });

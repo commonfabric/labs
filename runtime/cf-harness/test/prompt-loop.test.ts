@@ -565,6 +565,7 @@ test("CfHarnessPromptLoop executes injected model-client tool calls through the 
       assertEquals(request.reasoningEffort, "low");
       assertEquals(request.maxInputBytes, 65536);
       assertEquals(request.maxOutputTokens, 8192);
+      assertEquals(request.barStreamRetry, true);
       return Promise.resolve(
         turns === 1
           ? {
@@ -608,6 +609,7 @@ test("CfHarnessPromptLoop executes injected model-client tool calls through the 
     reasoningEffort: "low",
     maxInputBytes: 65536,
     maxOutputTokens: 8192,
+    barStreamRetry: true,
     engine: new CfHarnessEngine({
       sandboxRuntime: sandbox,
       runId: "run-model-client",

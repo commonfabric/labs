@@ -133,6 +133,38 @@ describe("local-jobs/profiles", () => {
       ).toEqual({ refusal: "The profile does not grant host mount `outbox`." });
     });
 
+    it("keeps the Bar retry on bounded preparation profiles only", async () => {
+      const profile = {
+        ...ASK,
+        taskRole: "context",
+        maxInputBytes: 65536,
+        maxOutputTokens: 8192,
+        barStreamRetry: true,
+      };
+      for (
+        const name of [
+          "preparation-read",
+          "preparation-prepare",
+          "preparation-compose",
+        ]
+      ) {
+        const loaded = (await read({ [name]: profile })).get(name)!;
+        expect(narrowLocalJobProfile(loaded, { maxOutputTokens: 256 }))
+          .toMatchObject({ profile: { barStreamRetry: true, retry: "never" } });
+      }
+      for (
+        const invalid of [
+          { ask: profile },
+          { "preparation-read": { ...ASK, barStreamRetry: true } },
+          { "preparation-read": { ...profile, maxOutputTokens: undefined } },
+          { "preparation-read": { ...profile, barStreamRetry: 2 } },
+          { "preparation-read": { ...profile, taskRole: "direct-command" } },
+        ]
+      ) {
+        await expect(read(invalid)).rejects.toThrow("barStreamRetry");
+      }
+    });
+
     it("retains host model bounds and refuses widening them", async () => {
       const profile = (await read({
         ask: { ...ASK, maxInputBytes: 65536, maxOutputTokens: 8192 },

@@ -1,5 +1,6 @@
 import { expect } from "@std/expect";
 import type {
+  HarnessModelAttemptDiagnostic,
   HarnessModelLimits,
   HarnessModelTurnRequest,
 } from "../src/model/client.ts";
@@ -120,6 +121,149 @@ describe("model-limits", () => {
       },
     })).rejects.toThrow();
     expect(dispatched).toBe(1);
+  });
+
+  describe("Bar stream recovery", () => {
+    // A complete tool item alone cannot authorize dispatch. The connection
+    // drops before the event that would have committed the turn.
+    const interrupted = (status = 200) => {
+      let sent = false;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          pull(controller) {
+            if (sent) {
+              controller.error(new Error("reset"));
+              return;
+            }
+            sent = true;
+            controller.enqueue(new TextEncoder().encode(
+              'data: {"type":"response.output_item.done","item":{"type":"function_call","name":"discard","call_id":"first","arguments":"{}"}}\n\n',
+            ));
+          },
+        }, { highWaterMark: 0 }),
+        { status },
+      );
+    };
+
+    const exercise = (
+      respond: (attempt: number) => Response,
+      options: {
+        optOut?: boolean;
+        abort?: AbortController;
+        native?: boolean;
+        outputOnly?: boolean;
+      } = {},
+    ) => {
+      const attempts: HarnessModelAttemptDiagnostic[] = [];
+      const bodies: string[] = [];
+      const delays: number[] = [];
+      const client = limitHarnessModelClient(
+        new OpenAICodexResponsesClient({
+          credentialResolver: { resolve: () => Promise.resolve(credential) },
+          fetchFn: (_url, init) => {
+            bodies.push(String(init?.body));
+            return Promise.resolve(respond(bodies.length));
+          },
+          transportRetryDelay: (ms, signal) => {
+            delays.push(ms);
+            options.abort?.abort();
+            signal?.throwIfAborted();
+            return Promise.resolve();
+          },
+        }),
+        {
+          maxOutputTokens: 64,
+          ...(options.outputOnly ? {} : { maxInputBytes: 65536 }),
+          ...(options.optOut ? {} : { barStreamRetry: true }),
+        },
+      );
+      const result = client.complete({
+        ...request,
+        nativeModelToolIds: options.native ? ["openai_web_search"] : [],
+        signal: options.abort?.signal,
+        onAttempt(attempt) {
+          attempts.push(attempt);
+        },
+      });
+      return { result, attempts, bodies, delays };
+    };
+
+    it("discards the interrupted tool item and repeats the bounded body once", async () => {
+      const { result, attempts, bodies, delays } = exercise((n) =>
+        n === 1 ? interrupted() : completed()
+      );
+      const { assistant } = await result;
+      expect(assistant.content).toBe("OK");
+      expect(assistant.toolCalls ?? []).toEqual([]);
+      expect(bodies).toEqual([bodies[0], bodies[0]]);
+      expect(JSON.parse(bodies[0]).max_output_tokens).toBe(64);
+      expect(delays).toEqual([1000]);
+      expect(attempts[0]).toMatchObject({
+        httpStatus: 200,
+        attempt: 1,
+        maxTransportAttempts: 2,
+        usageUnknown: true,
+        errorDetail: "Codex Responses stream read failed",
+        retry: { kind: "transport_error", delayMs: 1000 },
+      });
+      expect(attempts[1].retry).toBeUndefined();
+      expect(attempts[1].usageUnknown).toBeUndefined();
+    });
+
+    it("fails after two resets without a third attempt", async () => {
+      const { result, attempts, delays } = exercise(() => interrupted());
+      await expect(result).rejects.toThrow("stream read failed");
+      expect(delays).toEqual([1000]);
+      expect(attempts).toHaveLength(2);
+      expect(attempts.map((a) => a.usageUnknown)).toEqual([true, true]);
+      expect(attempts[1].retry).toBeUndefined();
+    });
+
+    it("honors cancellation during the wait", async () => {
+      const abort = new AbortController();
+      const { result, bodies, delays } = exercise(() => interrupted(), {
+        abort,
+      });
+      await expect(result).rejects.toMatchObject({ name: "AbortError" });
+      expect(delays).toEqual([1000]);
+      expect(bodies).toHaveLength(1);
+    });
+
+    for (
+      const [name, respond] of [
+        ["a different success status", () => interrupted(201)],
+        ["a server error", () => new Response("unavailable", { status: 503 })],
+        ["a malformed event", () => new Response("data: {bad}\n\n")],
+        ["a clean early end", () => new Response("")],
+        ["a partial event", () => new Response("data: {")],
+        ["an incomplete terminal event", () =>
+          new Response(
+            'data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}\n\n',
+          )],
+        ["a terminal failure", () =>
+          new Response(
+            'data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_error"}}}\n\n',
+          )],
+        ["a transport error before headers", () => {
+          throw new Error("unreachable");
+        }],
+        ["an ordinary bounded profile", () => interrupted()],
+        ["a native tool", () => interrupted()],
+        ["a single ceiling", () => interrupted()],
+      ] as const
+    ) {
+      it(`keeps one attempt for ${name}`, async () => {
+        const { result, attempts, delays } = exercise(respond, {
+          optOut: name === "an ordinary bounded profile",
+          native: name === "a native tool",
+          outputOnly: name === "a single ceiling",
+        });
+        await expect(result).rejects.toThrow();
+        expect(attempts).toHaveLength(1);
+        expect(attempts[0].retry).toBeUndefined();
+        expect(delays).toEqual([]);
+      });
+    }
   });
 
   it("refuses unverified gateway bounds before provider dispatch", async () => {

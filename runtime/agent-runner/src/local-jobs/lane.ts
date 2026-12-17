@@ -349,6 +349,7 @@ export const localJobSpecOf = async (
       ...(browser ? [LOCAL_JOB_BROWSER_SUBAGENT_PROFILE] : []),
     ],
     maxModelTurns: profile.maxModelTurns,
+    ...(profile.barStreamRetry ? { barStreamRetry: true } : {}),
     ...(profile.maxInputBytes !== undefined
       ? { maxInputBytes: profile.maxInputBytes }
       : {}),

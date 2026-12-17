@@ -689,6 +689,20 @@ describe("local-jobs/lane", () => {
       expect("reasoningEffort" in plain).toBe(false);
     });
 
+    it("takes the Bar retry only from the host profile", async () => {
+      const job = { request: REQUEST } as LocalJob;
+      const spec = await localJobSpecOf(job, {
+        ...ASK,
+        taskRole: "context",
+        maxInputBytes: 65536,
+        maxOutputTokens: 256,
+        barStreamRetry: true,
+      }, {});
+      expect(spec.barStreamRetry).toBe(true);
+      const plain = await localJobSpecOf(job, ASK, {});
+      expect(plain.barStreamRetry).toBeUndefined();
+    });
+
     it("hands the harness the profile's shared cache affinity key, and none where it names none", async () => {
       const spec = await localJobSpecOf(
         { request: REQUEST } as LocalJob,

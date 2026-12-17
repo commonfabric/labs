@@ -414,6 +414,22 @@ describe("runHarnessJob()", () => {
     expect(attachment.digest).toMatch(/^sha256:/);
   });
 
+  it("passes the Bar stream retry to the loop alongside its ceilings", async () => {
+    const { seen } = await runScripted(
+      plainSpec({
+        maxInputBytes: 65536,
+        maxOutputTokens: 8192,
+        barStreamRetry: true,
+      }),
+      answering("Titan"),
+    );
+    expect(seen.loopOptions).toMatchObject({
+      maxInputBytes: 65536,
+      maxOutputTokens: 8192,
+      barStreamRetry: true,
+    });
+  });
+
   it("passes model ceilings into the loop's shared model client", async () => {
     const { seen } = await runScripted(
       plainSpec({ maxInputBytes: 65536, maxOutputTokens: 8192 }),
