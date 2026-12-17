@@ -71,7 +71,7 @@ Within one space:
 | One event: its handler, its CFC check, and one incremental derivation step | 0.2 ms | 0.8 ms |
 | The same, through the durable commit | 1.5 ms | 4.0 ms |
 | One discrete signed event (non-reviewed): ML-DSA-65 verification, handler, CFC check, and one incremental derivation step | 0.25 ms | 0.8 ms |
-| The same non-reviewed signed event, through the durable commit | 1.5 ms | 4.0 ms |
+| The same non-reviewed signed event (whose batch makes no SERVER-48 restore-journal change), through the durable commit | 1.5 ms | 4.0 ms |
 | One reviewed gesture (`TrustedActionWrite`): ML-DSA-65 verification, labeled render-slice and disclosure recomputation, handler, CFC check, monotone-plane claim consumption, and both the space commit and the directory restore-journal sync (SERVER-48) | 2.8 ms | 6.5 ms |
 | One high-frequency micro-frame: keyed-hash check, handler, CFC check, speculative `live_root` update, and provisional delta queued | 0.15 ms | 0.5 ms |
 | A batch seal of 32 micro-frames: one ML-DSA-65 verification, coalesced row write, and one durable commit | 1.8 ms | 4.5 ms |
@@ -97,12 +97,12 @@ Across spaces on one server:
 | --- | --- | --- |
 | Read a mounted wish or foreign instance export whose published revision has not changed | 0.02 ms | 0.08 ms |
 | A join across two spaces, or following a statement into another space | 0.3 ms | 1.0 ms |
-| Hot one-hop derived propagation from a durable commit in one space to a consumer space's published head and subscriber delta queued | 0.35 ms | 1.0 ms |
+| Hot one-hop derived view propagation in memory, from a producer space's published head to a consumer space's maintained view head and subscriber delta queued | 0.35 ms | 1.0 ms |
 | Hot three-hop diamond propagation ($C \to \{B_1, B_2\} \to A$) at 10,000 rows per space, evaluating $A$ once while 10,000 parked consumers stay asleep | 0.80 ms | 2.2 ms |
 | Hot fan-out from one producer commit to 100 open consumer spaces in parallel, while 10,000 parked consumers stay asleep | 3.0 ms | 8.0 ms |
 | Cross-space membership revocation in a 10,000-member space, propagated across two derived hops to subscriber removal deltas queued | 0.50 ms | 1.5 ms |
 | A rule in one space fired by a commit in another, through both durable commits | 3.0 ms | 8.0 ms |
-| Cold three-hop chain wake and incremental catch-up ($C \to B \to A$ parked on solid-state storage, 50 relevant changes among 10,000 commits in $C$) | 22 ms | 50 ms |
+| Cold three-hop chain wake and incremental catch-up ($C \to B \to A$ parked on solid-state storage, 50 relevant changes among 10,000 commits in $C$, persisting updated watermarks on $B$ and $A$ under sustained demand) | 22 ms | 50 ms |
 | Read a summary and its labels from 100 spaces in parallel | 5 ms | 15 ms |
 | The same when all 100 spaces start parked on local solid-state storage | 40 ms | 100 ms |
 
@@ -378,8 +378,10 @@ benchmark, a pull request, or a document.
   write that changes its result, and the first read by another viewer of the
   same label classes. A repeated identical read is a fourth row and is
   labeled as one. A headline never rests on the fourth row.
-- **TGT-2. A figure names its endpoint.** An end-to-end figure starts at a
-  gesture or a navigation and ends when the stated viewers' screens show the
+- **TGT-2. A figure names its endpoint.** Each row's stated start event,
+  end event, and network delay are authoritative: an end-to-end figure
+  starts at the row's declared gesture, navigation, or server deadline
+  expiry and ends when the stated viewers' screens or outcomes show the
   result. A server figure starts when the request enters the core and ends
   when the stated outcome exists, durable where the target says durable. Two
   figures are compared only when they share an endpoint.
@@ -495,7 +497,7 @@ five large-store sizes:
 
 | What is bounded | Bound |
 | --- | --- |
-| Wire overhead of one high-frequency continuation `micro` frame (envelope, `session_slot`, `burst_slot`, `chain_seq`, and 16-byte keyed hash, apart from the delta payload), and of a burst's opening `micro` frame (also binding space, target handles, `burst_id`, and `created_at_ms`) | At most 36 bytes on a continuation frame, and at most 96 bytes on an opening frame, measured on encoded CONN-2 vectors for both instance and row-bound targets |
+| Wire overhead of one high-frequency continuation `micro` frame (envelope, `session_slot`, `burst_slot`, `burst_seq`, and 16-byte keyed hash, apart from `step_bytes`), and of a burst's opening `micro` frame (also binding the 32-byte `space_id`, direct `DATA-17` target identifiers, `burst_id`, and `created_at_ms` to `burst_slot`) | At most 36 bytes on a continuation frame, and at most 144 bytes on an opening frame, measured on encoded CONN-2 vectors for both instance and row-bound targets |
 | Wire bytes of one key-indexed ML-DSA-65 interaction signature (`session_slot`, framing, and 3,309-byte signature, with no repeated public key) | At most 3,328 bytes |
 | Server memory per additional active viewer class on the open 10,000-row board workload with one 50-row sorted window subscribed per class and user-partition and `Home` wish bindings held fixed | At most 64 KiB in both the space's allocator arena and process resident memory across 16 additional viewer classes, printed beside floor F42 |
 | Parked non-rule-backed `DerivedExport` spaces woken on the foreground commit turn of an upstream space (and while `background_catchup` is `measure-only`) | 0 wakes, 0 pages read, and 0 bytes written (pages read and syncs of SERVER-63's optional idle `budgeted` sweep are counted and reported apart) |
@@ -505,8 +507,12 @@ five large-store sizes:
 A control is the same scenario on today's runtime, under the conditions in
 this module, recorded at one commit before any engine figure is reported.
 
-- **TGT-15.** Every end-to-end target has a control, taken through
+- **TGT-15.** Every end-to-end target has a control for each scenario
+  today's runtime has a counterpart for (listing any row with no
+  counterpart, such as unsealed burst deadline revert, with the reason, as
+  TGT-16 does), taken through
   [the multi-runtime harness](../../../patterns/integration/multi-runtime-harness.ts)
+  from the row's declared start event to its declared end event (TGT-2)
   with an injected 50 ms round trip (or 0 ms for a row explicitly labeled
   `on loopback`), enforced access control, a file-backed store, and a parked
   start.
@@ -606,9 +612,9 @@ same way a latency is.
 | Any request | A bounded number of entries into the core, never one per row |
 | A read across servers | The number of sequential round trips stated in the plan's interface |
 | A relation with no consumer and no rule | Nothing per write beyond the row |
-| A discrete non-reviewed signed event | One message from client to server, zero pre-flight round trips, one ML-DSA-65 verification, one database transaction, and one sync |
-| A reviewed action (`TrustedActionWrite`) | One message from client to server, zero pre-flight round trips, one ML-DSA-65 verification, labeled render-slice and disclosure recomputation reading only the action's declared bindings, one space transaction and sync, and one sequential directory restore-journal transaction and sync for the consumed gesture claim (SERVER-48) |
-| A burst of up to 32 micro-frames sealed by a standalone `seal` (or by a non-reviewed `event`) | Zero syncs during the unsealed micro-frames, one ML-DSA-65 verification, one database transaction, and one sync at the seal (or two syncs across the space and directory files when piggybacked on a reviewed action under SERVER-48) |
+| A discrete non-reviewed signed event whose batch makes no SERVER-48 restore-journal change | One message from client to server, zero pre-flight round trips, one ML-DSA-65 verification, one database transaction, and one sync (a non-reviewed event that modifies the monotone plane, such as `~space/leave`, or reserves an identifier block or effect attempt takes the second sequential directory sync of SERVER-48) |
+| A reviewed action (`TrustedActionWrite`) that commits | One message from client to server, zero pre-flight round trips, one ML-DSA-65 verification, labeled render-slice and disclosure recomputation reading only the action's declared bindings, one space transaction and sync, and one sequential directory restore-journal transaction and sync for the consumed gesture claim before outcomes or confirmed subscriber deltas release (SERVER-48) |
+| A burst of up to 32 micro-frames sealed by a standalone `seal` (or by an `event` whose batch makes no SERVER-48 restore-journal change, including a piggybacked reviewed action refused under CLIENT-72 so no gesture claim is consumed) | Zero syncs during the unsealed micro-frames, one ML-DSA-65 verification, one database transaction, and one sync at the seal (or two syncs across the space and directory files when a piggybacked reviewed action commits and consumes its gesture claim under SERVER-48) |
 | A hot multi-hop wave across a DAG of open spaces | At most one evaluation turn per dirty open space in the wave, and zero opens of parked spaces that hold only derived-export edges |
 | The first response of a cold open | Bytes on the wire within the budget that [Client and rendering](09-client-and-rendering.md) states |
 
@@ -655,9 +661,12 @@ plan says which milestone each condition closes.
   client and session-signing slice. Every other target (including the
   single-server multi-hop wave, revocation, and zero-parked-wake targets of
   D50 and D51) is decided at the plan's Gate A.
-- Each target holds as unrelated history grows by a factor of ten and of one
-  hundred with the visible window fixed.
-- Every count of work holds under TGT-21.
+- For every target decided at Gate A, each figure holds as unrelated history
+  grows by a factor of ten and of one hundred with the visible window fixed,
+  and every count of work for those operations holds under TGT-21 (while the
+  history-scaling and work-count checks for across-server, large-store, and
+  D52 signed-interaction and burst operations are decided at M10's, the
+  large-store lane's, and M8's gates respectively).
 - The workload patterns are written in the language with nothing encoded
   around it.
 
@@ -782,8 +791,11 @@ separately.
   1,000, and 10,000 rows: the transport counts one client message and zero
   pre-flight round trips, rows read at commit do not grow with the
   relation, and sync counts record both the space file and the directory
-  restore journal (SERVER-48). A burst of 32 micro-frames followed by a
-  standalone `seal` performs zero syncs before the seal and one ML-DSA-65
+  restore journal for a committed reviewed action and for `~space/leave`
+  (two syncs each under SERVER-48), versus one space sync and zero
+  directory writes when a piggybacked reviewed `send` is refused under
+  CLIENT-72 while its burst commits. A burst of 32 micro-frames followed by
+  a standalone `seal` performs zero syncs before the seal and one ML-DSA-65
   verification and one sync at the seal, and the encoded CONN-2 vectors for
   opening and continuation micro-frames (for both instance and row-bound
   targets) and for key-indexed signatures hold the protocol bounds table.

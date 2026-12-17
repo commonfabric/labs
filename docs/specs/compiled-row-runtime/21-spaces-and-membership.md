@@ -246,7 +246,8 @@ struct MembershipChange {
   ([CONN-26](17-connection-and-compatibility.md#opening-a-session)), over
   the session anchor, the space, the verb's permanent identifier, the
   digest of the event's arguments in the encoding of the `abi` crate, the
-  client event identifier, the chain sequence and previous chain head, the
+  client event identifier, the per-space event sequence (`be64(event_seq)`,
+  CLIENT-112), the
   time of the gesture, and the kind of surface that showed the arguments:
   `shell` or `terminal`. No pre-flight `review` or `nonce` message is sent.
   The server verifies each covered field against the session's

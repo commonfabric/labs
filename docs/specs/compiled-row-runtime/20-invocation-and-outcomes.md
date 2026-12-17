@@ -43,8 +43,8 @@ success the sender may not observe, and retrieval.
   | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
-  | Optional sealed burst | A client sealing an open micro-frame chain | `(burst_slot, burst_id, burst_created_at_ms, from_seq..=to_seq, chain_head)` (CLIENT-115); when present, the coalesced burst commits first under `retry_key = burst_id` and the invocation runs second in the same batch under `client_event_id` |
-  | Key slot, chain sequence, previous chain head, and signature | The client or the shell | The session's key-indexed ML-DSA-65 interaction signature (CLIENT-112), or signed gesture evidence where the action is trusted (CLIENT-65, SPACE-25) |
+  | Optional sealed burst | A client sealing or replaying a micro-frame burst | Either `LiveBurst(burst_slot, burst_id, burst_created_at_ms, to_seq, chain_head)` on the burst's session or `ReplayBurst(burst_id, target_burst, burst_created_at_ms, coalesced_argument)` on recovery (CLIENT-115, CLIENT-116). Admitted or deferred with the invocation as an atomic two-event pair against SERVER-22's batch caps (or rejected with `pair-too-large` without consuming either key if an empty batch cannot fit both); once admitted, the burst runs first under `retry_key = burst_id` and the invocation runs second in the same batch under `client_event_id` |
+  | Key slot, event sequence, and signature | The client or the shell | The session's key-indexed ML-DSA-65 interaction signature over `session_anchor` and `event_seq` (CLIENT-112), or signed gesture evidence where the action is trusted (CLIENT-65, SPACE-25) |
   | Request identifier | The client | Carried to the outcome and the deltas for tracing (SERVER-10). It identifies nothing durable. |
 
 - **CALL-3.** Nothing in an invocation sets the context a handler sees
@@ -129,16 +129,20 @@ A client holds an event in one of these states:
 - **CALL-10.** A client that may need to find an outcome or resend after
   its process ends retains the complete logical invocation of CALL-2:
   `client_event_id`, `target`, `created_at_ms`, `plan` hash, `arguments`,
-  any predicting-client `dependencies` and `session-scope values`, and any
-  unsettled `sealed_burst` payload (or the signed message bytes while on
-  the same session). On a new session, ordinary events regenerate only the
-  connection-specific fields (`session_slot`, `chain_seq`,
-  `prev_chain_head`, and the signature over the new `session_anchor`) while
-  keeping every logical field unchanged, whereas uncertain reviewed actions
-  query `outcome` first (CALL-18, CLIENT-112) until settled or rejected. A
-  client that sends an action again under a new identifier has asked for
-  the action twice (STORE-16), and no rule of the server protects it from
-  that.
+  any predicting-client `dependencies` and `session-scope values`, and for
+  any unsettled burst its logical `(burst_id, target_burst,
+  burst_created_at_ms, coalesced_argument)` (or the signed message bytes
+  while on the same session). On a new session, ordinary events regenerate
+  `session_slot`, `event_seq`, any `ReplayBurst` encoding, and the
+  signature over the new `session_anchor` while keeping every logical field
+  unchanged; for an uncertain reviewed action (and any burst piggybacked on
+  one), the client queries `outcome` first for each key (CALL-18,
+  CLIENT-112, CLIENT-116), replays only an unrecorded `ReplayBurst`, and if
+  the reviewed action has no recorded outcome presents it on the refreshed
+  confirmed surface for a fresh gesture rather than re-signing old
+  evidence. A client that sends an action again under a new identifier has
+  asked for the action twice (STORE-16), and no rule of the server
+  protects it from that.
 
 ### What an outcome holds
 
@@ -396,9 +400,12 @@ dialog, so a response handled twice sends the same event.
 2. The shell sends `event` with the evidence. The commit verifies the
    signature, recomputes the disclosure digest, consumes the gesture digest
    (CLIENT-69), and records the outcome in one transaction.
-3. If the response is lost, the shell sends the same message again. The
-   server returns the recorded outcome and consumes nothing a second
-   time. A new gesture is needed only for a new action.
+3. If the response is lost on the same session, the shell sends the same
+   signed message again: the server returns the recorded outcome and
+   consumes nothing a second time. If the connection dropped instead, the
+   shell queries `outcome` (CALL-18) on the new session, taking the
+   recorded outcome if the action had settled and asking for a fresh
+   gesture on the refreshed surface if the action had never been admitted.
 
 **A background worker.** A service delivers each of a queue of jobs by
 calling a verb. It derives the client event identifier from the job's
@@ -500,11 +507,18 @@ identifier and the step, and it keeps no journal.
   starter disconnects and ends when `stop` is called from another session
   of the same principal.
 - **T-CALL-11. A reviewed action sent twice, and logical invocation across
-  restart.** Evidence for one gesture is sent, the response is dropped, and
-  the same message is sent again on the same session: the gesture digest is
-  consumed once, the handler ran once, and both sendings end with the same
-  outcome. After a client process restarts following a plan upgrade while
-  holding an unsettled ordinary event with a pending dependency and a
+  restart.** Evidence for one gesture is sent, the response is dropped on
+  the same session, and the same message is sent again: the gesture digest
+  is consumed once, the handler ran once, and both sendings end with the
+  same outcome. Across a dropped connection for a reviewed action—once lost
+  before admission and once lost after commit—the new session queries
+  `outcome` first, applies the recorded outcome in the post-commit case,
+  and requires a fresh gesture in the pre-admission case without accepting
+  re-signed old evidence. When a piggybacked `sealed_burst` + `event` pair
+  exceeds `SERVER-22`'s single-batch cap, `rejected(pair-too-large)` leaves
+  both keys unconsumed so sealing the burst first and sending the event
+  second succeeds. After a client process restarts following a plan upgrade
+  while holding an unsettled ordinary event with a pending dependency and a
   session-scope input, reconnecting replays the retained logical invocation
   (`plan` hash, dependency, and session-scope input intact) and settles
   under CALL-8 and CLIENT-44.

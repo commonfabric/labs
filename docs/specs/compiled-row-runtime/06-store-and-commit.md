@@ -234,7 +234,8 @@ CREATE TABLE upstream_watermarks (
   source_batch     INTEGER NOT NULL,
   source_space_pos INTEGER NOT NULL,
   export_rev       INTEGER NOT NULL,
-  next_expiry_ms   INTEGER,
+  next_clock_ms    INTEGER,
+  authority_deps   BLOB NOT NULL,
   PRIMARY KEY (source_space, export_key)
 ) WITHOUT ROWID;
 ```
@@ -249,7 +250,7 @@ CREATE TABLE upstream_watermarks (
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
 | `blobs` | Large values, each stored once (STORE-76), and the modules and encodings of bundles (STORE-82) | This module |
 | `signers` | Interned ML-DSA-65 signing public keys for session-submitted event, `save`, and batch-seal signatures, independent of the event's acting principal (STORE-86) | This module, verified by [09](09-client-and-rendering.md) and [17](17-connection-and-compatibility.md) |
-| `upstream_watermarks` | Each foreign export's last absorbed generation, source batch number, source space-partition position, durable export revision, and next expiry bound (STORE-87) | This module, read by [12](12-across-spaces-and-servers.md) |
+| `upstream_watermarks` | Each foreign export's last absorbed generation, source batch number, source space-partition position, durable export revision, next expiry or date-bucket bound, and transitive authority positions (STORE-87) | This module, read by [12](12-across-spaces-and-servers.md) |
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
 | `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82) | [03](03-compiler-and-plan.md) |
@@ -409,7 +410,7 @@ keeps.
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence submitted with it (absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
@@ -456,20 +457,23 @@ keeps.
   an event that no session sent (LABEL-99) records no `signer_id` and no
   client signature.
 - **STORE-87.** Each space persists its monotonic per-export `export_rev`
-  in `meta` across park and reopen. When a batch updates a local
-  `interface_relation` row (VIEW-86) or a space-scoped cross-space derived
-  relation from another space's export, the same transaction writes
-  `(source_space, export_key, source_gen, source_batch, source_space_pos,
-  export_rev, next_expiry_ms)` into `upstream_watermarks` (STORE-26), where
+  in `meta` when a batch commits (never on a read). When a batch under
+  sustained demand updates a local `interface_relation` row (VIEW-86) or a
+  space-scoped cross-space derived relation from another space's export,
+  the same transaction writes `(source_space, export_key, source_gen,
+  source_batch, source_space_pos, export_rev, next_clock_ms,
+  authority_deps)` into `upstream_watermarks` (STORE-26), where
   `source_batch` is the source's batch number for comparison against
   `history_floor` (STORE-44, STORE-64; never sent to clients),
   `source_space_pos` is the source's space-partition position (STORE-43),
-  `next_expiry_ms` is the earliest expiry bound read by the export
-  (VIEW-38, or `NULL` when none applies), and `export_key` encodes the
-  source instance, the export's permanent identifier, and the canonical
-  digest of bound parameters. Keeping watermarks inside the consumer
-  space's own file makes a backup and a restore of the space self-contained
-  (SERVER-46, XSPACE-14).
+  `next_clock_ms` is the earliest of any row `expiry` (VIEW-38) and any
+  date- or time-bucket boundary (VIEW-31) read by the export (`NULL` when
+  neither applies), `authority_deps` encodes `(space, generation,
+  policy_pos, grant_pos)` for every transitive `authority_spaces`
+  dependency (XSPACE-57), and `export_key` encodes the source instance,
+  the export's permanent identifier, and the canonical digest of bound
+  parameters. Keeping watermarks inside the consumer space's own file makes
+  a backup and a restore of the space self-contained (SERVER-46, XSPACE-14).
 
 ### The memory image
 
@@ -598,9 +602,14 @@ A _position_ is a point in a space's order of commits.
   to SQLite, `batch_log`, `change_index`, or `outbox`. One-shot reads
   (VIEW-10), rules (VIEW-63), and every read from another space (XSPACE-14)
   read the durable root alone. Durable sequencer batches always run against
-  the durable root, after which still-open speculative chains rebase onto
-  the new durable root (preserving their relative tie-break order even when
-  a newer burst seals ahead of an older still-open burst), so no durable
+  the durable root; when a commit updates a `Text` field (whether from an
+  ordinary `event` or a sealed burst) that specified `observed_provisional_seq`
+  relative to active provisional spans (CLIENT-114), the store rebases
+  still-open older provisional spans onto the new `confirmed_version` on the
+  declared side of that commit's insertion (left of an insertion placed
+  after the provisional span, right of one placed before it) and commits
+  that server-held rebased edit when the older burst seals, so provisional
+  and durable text order agree across both seal orders and no durable
   commit ever depends on an unsealed micro-frame.
 - **STORE-89.** When a session seals its open micro-frame chain with an
   ML-DSA-65 batch signature ([CLIENT-115](09-client-and-rendering.md)), the
@@ -684,8 +693,11 @@ within a grace period.
   `change_index` pages inside a read transaction without taking the writer
   lock, incrementing the writer epoch, or performing a sync. When a
   read-only open space receives its first writing turn (including a
-  downstream consumer whose catch-up writes updated `interface_relation`
-  and `upstream_watermarks` rows), it promotes to writer mode by taking the
+  downstream consumer catching up under sustained demand such as a
+  maintained subscription, a rule wake, or SERVER-63's budgeted hub turn,
+  whereas a one-shot `read` or `subscribe` with `once` catches up
+  transiently with zero durable writes across the whole chain under
+  VIEW-10 and XSPACE-60), it promotes to writer mode by taking the
   exclusive writer lock, re-reading `meta` to verify positions, and
   bumping the writer epoch of STORE-49 before running the sequencer.
 

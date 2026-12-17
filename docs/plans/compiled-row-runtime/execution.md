@@ -169,7 +169,7 @@ of the specification is named neither by a work package nor here.
 | T-CLIENT-32 | M8.6 for key-indexed signatures, speculative burst overlays, and revert on missing seal |
 | T-CONN-16 | The contracts lane's C.2 |
 | T-STORE-30 | M8.6 for interned signers and sealed bursts |
-| T-STORE-31 | M2.4 for speculative live-root isolation, M6.4 for read-only wakes and watermarks, and M8.6 for deadline revert |
+| T-STORE-31 | M6.4 for read-only wakes and watermarks, and M8.6 for speculative live-root isolation and deadline revert |
 | T-VIEW-28 | M6.7 for unified wish and link views, and M8.6 for provisional deltas |
 | T-LABEL-43 | M6.2 for point space membership, and M8.6 for speculative micro-frame bounds |
 | T-SERVER-18 | M6.4 and M6.5 for wave scheduling, wake policy, and cold-chain telemetry |

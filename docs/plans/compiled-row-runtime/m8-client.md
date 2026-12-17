@@ -103,7 +103,8 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - [ ] **Goal.** A trusted action's arguments are built by the server from
       what it showed, and its gesture evidence comes from something the
       server did not construct.
-- **Needs.** Nothing more. The rulings on verifying a trusted action, on
+- **Needs.** C.2 for the session handshake, M2 for the store, and M4 for
+  maintained views. The rulings on verifying a trusted action, on
   gesture evidence, and on the check in the browser are in
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Client and rendering: "Trusted actions". Labels and

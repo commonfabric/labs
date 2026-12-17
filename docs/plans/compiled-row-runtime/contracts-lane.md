@@ -91,8 +91,8 @@ same time.
          role, makes every check of what a principal may do, and the
          member relation has its place in the monotone plane (SPACE-9,
          SPACE-15).
-      5. A principal is an ML-DSA-65 identifier, every self-describing and
-         key-indexed session signature is verified through the identity
+      5. A principal is an ML-DSA-65 identifier, every signature
+         (self-describing or key-indexed) is verified through the identity
          library, a session keeps its signing key apart from its principal,
          and no field's limit is below a signature's length (IDENT-1,
          IDENT-4, IDENT-23).
@@ -120,14 +120,16 @@ same time.
 ### C.1 Vectors and the row-client driver
 
 - [ ] **Goal.** One file of vectors for every message kind (including
-      opening and continuation `micro` frames, `seal`, implicit
-      `sealed_burst` events, installing `save` signatures, and canonical
-      `CLIENT-112` hash-chain steps from $H_0$), one for addresses, one for
-      self-describing and key-indexed session signatures, delegations, and
-      control statements, and one for release statements, retractions,
-      deprecations, and hand-overs, each with accepted and refused cases,
-      and a row client in Rust and in TypeScript that tests use to drive a
-      server.
+      opening and continuation `micro` frames for both instance and
+      row-bound targets, `seal`, implicit `LiveBurst` and `ReplayBurst`
+      events, installing `save` signatures, and a mixed trace of per-burst
+      `CLIENT-113` hash-chain steps from $H_0$ showing the exact
+      `step_bytes_i` input and resulting head $H_i$ at each step), one for
+      addresses, one for self-describing and key-indexed signatures,
+      delegations, and control statements, and one for release statements,
+      retractions, deprecations, and hand-overs, each with accepted and
+      refused cases, and a row client in Rust and in TypeScript that tests
+      use to drive a server.
 - **Read first.** CONN-2, CONN-6, ADDR-13, IDENT-1, FOLLOW-3 to FOLLOW-6.
 - **Files owned.** `runtime/core/abi/vectors/`,
   `runtime/row-client/src/driver/`.

@@ -167,9 +167,12 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 - **Role.** One implementer for the benchmarks, the measurer for the
   record.
 - **Rules.** The record is the results script's table at one commit on the
-  reference machine. It states for each row: the target, the figure at
-  median and at the 95th percentile, the floor, the control, the counts at
-  three sizes, and what the figure does not exercise. The measurer also
+  reference machine. It states for each timed latency row: the target, the
+  figure at median and at the 95th percentile, the floor, the control, the
+  counts at three sizes, and what the figure does not exercise; for the
+  viewer-class memory bound, the single arena and resident figures beside
+  floor F42 (TGT-18); and for the zero-parked-wake count bound, the exact
+  wake, page-read, and write counts (which have no floor). The measurer also
   runs the matched comparison of TGT-41: the implementer adds to
   `runtime/core/workloads/` an arrangement of each workload's rows as one
   encoded document per entity, with no index beyond the identifier, behind
@@ -193,9 +196,11 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   by how much, and the owner decides what follows.
 - For every read target, the read after a write and another viewer's
   first read hold it as the repeated read does.
-- Each target holds as unrelated history grows by a factor of ten and of
-  one hundred with the visible window fixed, and no count grows with
-  unrelated history (TGT-21).
+- For every target decided at Gate A, each figure holds as unrelated
+  history grows by a factor of ten and of one hundred with the visible
+  window fixed, and no count for those operations grows with unrelated
+  history (TGT-21; D52's signed-interaction and burst count and scaling
+  checks run at M8's gate).
 - The workload patterns are written in the language by
   [L.1](language-lane.md) with nothing encoded around it.
 - The owner reads the record and decides whether the work continues,

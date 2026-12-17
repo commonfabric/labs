@@ -358,12 +358,16 @@ Checks run in four places:
   micro-frame carries a 16-byte session keyed hash (CONN-26), which is a
   transport authenticator between client and server (LABEL-79) and never
   evidence of a gesture (LABEL-25). While unsealed, a micro-frame is
-  refused for any `TrustedActionWrite` (LABEL-103), any gesture release of
-  a pattern reference (LABEL-94), any change to the monotone plane
-  (LABEL-51), any `outbox` effect, and any cross-space write or published
-  head (XSPACE-12), and its writes pass the kernel's confidentiality and
-  integrity checks before entering the speculative live root (STORE-88) or
-  any provisional delta (VIEW-93).
+  admitted only to a handler the plan verifier marks
+  `speculative-coalescing`—a shared `Text` `applyChanges` handler whose
+  steps compose into one `DATA-82` change set or a pure value-replacement
+  setter whose final step replaces earlier steps in the burst, never a
+  non-composable accumulator—and is refused for any `TrustedActionWrite`
+  (LABEL-103), any gesture release of a pattern reference (LABEL-94), any
+  change to the monotone plane (LABEL-51), any `outbox` effect, and any
+  cross-space write or published head (XSPACE-12), and its writes pass the
+  kernel's confidentiality and integrity checks before entering the
+  speculative live root (STORE-88) or any provisional delta (VIEW-93).
 
 ### Labels inside a function
 
@@ -1162,7 +1166,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | A person's gestures have no cap per pattern and a bound per principal. Input a machine paces stays capped (D13). |
 | Release on a frame tick to cleared viewers | Deltas to cleared viewers are released on a frame tick (LABEL-54). |
 | A request issued by a derived value | Permitted where the sink's binding allows requests that demand triggers. A response is keyed by the instance, the call site, the digest, the label class of the request, and the freshness bucket, within the budget of EFFECT-29 and charged to the payer of EFFECT-53 (D14). |
-| Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image (with prior values at `rendered_positions` retrievable from `batch_log` under STORE-31) in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); filed with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-72). |
+| Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit (requiring `rendered_positions` to lie at or above `history_floor` so prior values remain retrievable under STORE-31, and persisting the verified slice in `batch_log`) the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); ruled by the owner and pending filing with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-68, CLIENT-72). |
 | Gesture evidence signed by the session's signing key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
 | A label check performed by the kernel in the browser | Accepted for a value derived from session-scope rows, from redacted label entries. |
 | Guest frames as opaque functions | A guest frame's output carries the join of everything delivered to it. |
@@ -1244,7 +1248,7 @@ proposed.
 | A role that admits a write without a read | [SPACE-10](21-spaces-and-membership.md#members-and-roles) and [SHARE-14 to SHARE-16](23-sharing-and-invitations.md#sending-without-reading) add `sender` below the three capabilities of §4.9.3, and bound the label of what a sender writes. Behind `sender_role`. |
 | A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry, whereas §4.9.3 resolves `acl[principal] ?? acl["*"]` (taking an explicit entry first and falling back to `"*"` only when absent). How the two combine when an explicit entry is lower than `everyone` has to be ruled. |
 | Several owners, the last owner, and no owner by configuration | SPACE-12 to SPACE-14 make owners equal, refuse a change that leaves none, and give no role to a service principal or to the key that names a space. §4.9.3 gives the owner capability to service principals without defining them. |
-| Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the chain sequence, the time, and the surface, and counts the command line's prompt on a terminal as a surface. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether a terminal's prompt gives the assurance a policy asks for is not stated. The record states the kind of surface, so a policy can refuse `terminal`. |
+| Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the event sequence, the time, and the surface, and counts the command line's prompt on a terminal as a surface. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether a terminal's prompt gives the assurance a policy asks for is not stated. The record states the kind of surface, so a policy can refuse `terminal`. |
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
 | Removing a member | SPACE-15 applies a removal at the next check and rewrites no label. Not stated in the specification. |
 | The surface a trusted-action write names | LANG-121 and LABEL-103 name the handler and no surface: the surface is any endorsed template of the handler's own plan that binds the handler, and the action is that binding. §8.15.9 has a contract that names the trusted surface and the action. |

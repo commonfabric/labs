@@ -537,29 +537,35 @@ read or return a short page.
   only the rows entering or changing in a window delta, while engine
   clients continue to receive the cleared base rows of the window for local
   prediction.
-- **VIEW-93.** Every `first` response (on initial `subscribe` and on a
-  slow-session or gap resync, CONN-18) delivers the subscription's
-  confirmed baseline at the current durable positions together with an
-  optional `provisional_snapshot` tagged with the subscription's current
-  `provisional_rev` whenever the speculative live root (STORE-88) differs in
-  that window. Maintained subscriptions enter speculative updates through
-  `apply_provisional` ([Core execution](04-core-execution.md#the-entry-points))
-  and release deltas on the frame tick of LABEL-54 marked `provisional` with
+- **VIEW-93.** Every `first` response for a maintained subscription (an
+  initial `subscribe` without `once` and a slow-session or gap resync,
+  CONN-18) delivers the subscription's confirmed baseline at the current
+  durable positions together with an optional `provisional_snapshot` tagged
+  with the subscription's current `provisional_rev` whenever the
+  speculative live root (STORE-88) differs in that window; a one-shot
+  `subscribe` with `once` (READ-10, VIEW-10) returns the confirmed baseline
+  alone with zero provisional overlay. Maintained subscriptions enter
+  speculative updates through `apply_provisional`
+  ([Core execution](04-core-execution.md#the-entry-points)) and release
+  deltas on the frame tick of LABEL-54 marked `provisional` with
   `(base_positions, provisional_rev)`, after passing the same
   per-viewer-class clearance and display-ceiling checks as confirmed deltas
   (VIEW-49, VIEW-54). No session slot or connection identifier of the
   writer is sent in a `provisional` delta, and a write withheld from a
   viewer emits zero bytes to that viewer (LABEL-35). When a chain seals
-  (STORE-89), a session whose last delivered overlay matches
-  `promoted_provisional_rev` with no intervening rebase receives a `sealed`
-  promotion mark without resending unchanged row bytes, whereas any session
-  lacking that `provisional_rev` (including a late joiner or a resynchronized
-  session) receives the standard confirmed delta bytes in `frame`. When a
-  chain expires or its session ends without sealing, a `reverted` delta
-  returns each affected subscription to the durable root's output (plus any
-  remaining active provisional overlays). Rules (VIEW-63) and durable
-  derived relations (VIEW-20) evaluate against the durable root only and
-  never fire on provisional overlays.
+  (STORE-89), a session receives a mark-only `sealed` promotion without
+  resending row bytes only when it holds `promoted_provisional_rev`, no
+  other unsealed provisional overlay remains on the window, and the newly
+  committed durable window projection is byte-for-byte equal to what that
+  `provisional_rev` delivered; in every other case (including when another
+  session's provisional overlay remains active, after a rebase, or for a
+  late or resynchronized subscriber), `frame` delivers the explicit
+  confirmed delta bytes and any rebased remaining `provisional` overlay.
+  When a chain expires or its session ends without sealing, a `reverted`
+  delta returns each affected subscription to the durable root's output
+  (plus any remaining active provisional overlays). Rules (VIEW-63) and
+  durable derived relations (VIEW-20) evaluate against the durable root
+  only and never fire on provisional overlays.
 
 ### Incremental forms
 
@@ -1001,12 +1007,16 @@ build, and, where the browser evaluates the view, in the WebAssembly build.
   read of VIEW-86). Two rows sharing one foreign target keep its demand
   lease open when one row retargets and release the lease once when the
   second row unloads. While a session streams unsealed micro-frames,
-  subscribed views receive `provisional` deltas on the frame tick, a late
-  subscriber and a CONN-18 resynchronized subscriber each receive a `first`
-  baseline and converge whether `seal` or `reverted` follows, an armed rule
-  over the edited relation fires zero times until the seal arrives, and an
-  unsealed chain whose deadline passes emits a `reverted` delta that
-  restores the durable output.
+  maintained subscriptions receive `provisional` deltas on the frame tick
+  while a concurrent `subscribe` with `once` receives only the durable
+  baseline; when writer B seals while writer A's overlay remains open and A
+  then expires (including with a `first` taken between those two steps),
+  subscribers receive B's explicit confirmed delta plus A's remaining
+  overlay and then converge to a fresh `read` at each durable position; a
+  late subscriber and a CONN-18 resynchronized subscriber converge whether
+  `seal` or `reverted` follows; an armed rule over the edited relation
+  fires zero times until the seal arrives; and an unsealed chain whose
+  deadline passes emits a `reverted` delta that restores the durable output.
 
 ## Interfaces to other modules
 

@@ -69,8 +69,9 @@ M10.6 last.
     change index.
   - Across four processes, a 3-server derived chain refuses cycles and
     17th hops via `visited_path` and `max_upstream_hops` (XSPACE-62), a
-    4-server diamond coalesces sub-tick skew by causal origin without
-    stalling past one `16 ms` frame tick on a paused peer (XSPACE-63), a
+    4-server diamond coalesces sub-window skew by causal origin within an
+    arrival-relative `16 ms` window without holding a delta past `16 ms`
+    plus one frame tick when a peer is paused (XSPACE-63), a
     parked space's server-level `RuleWatch` wakes and runs its rule once
     including across a peer reconnect (XSPACE-64), and a stored row labeled
     with a remote `Space(C)` evaluates under a per-principal role lease with
@@ -119,8 +120,9 @@ M10.6 last.
 - **Rules.** A lease is issued to the grant's grantee for the grant's
   resource, with the ceiling the source decides. Chained mirrors propagate
   `visited_path` and `max_upstream_hops` to refuse cross-server cycles and
-  chains past 16 hops (XSPACE-62), coalesce diamond waves within one `16 ms`
-  frame tick by causal origin without blocking past the tick (XSPACE-63),
+  chains past 16 hops (XSPACE-62), coalesce diamond waves in an
+  arrival-relative `16 ms` window before the next frame tick without
+  blocking past that bound (XSPACE-63),
   and serve remote `Space(C)` checks from per-principal role leases without
   exposing the member list (XSPACE-65). A read for display may
   rely on a mirror within its lease. What a commit has to verify again is

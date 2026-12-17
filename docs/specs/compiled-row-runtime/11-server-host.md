@@ -76,7 +76,9 @@ One process serves many spaces. Its threads are of five kinds:
   ([Client and rendering](09-client-and-rendering.md)). Frames are binary.
   Their payload is the encoding the `abi` crate defines, which the host
   passes to the core unparsed beyond the envelope it needs for routing: the
-  space, the kind of message, and a request identifier.
+  space (or `burst_slot` on a continuation `micro` frame, resolved from the
+  session's open-burst table, CLIENT-113), the kind of message, and a
+  request identifier.
 - **SERVER-9.** Every message kind has one specified byte encoding. A test
   encodes and decodes each kind. A size the server reports for a message is
   the length of its encoding.
@@ -140,7 +142,8 @@ no second way to write.
 - **SERVER-21.** Events of one session run in the order the session sent
   them. Events of different sessions run in the order they were admitted.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
-  SERVER-2.
+  SERVER-2, admitting or deferring an `event` that carries a `sealed_burst`
+  as an atomic two-event pair (CLIENT-115, CALL-2).
 - **SERVER-23.** When a space's queue is full, the server answers a new
   event with a `busy` outcome that says when to retry. It never drops an
   event without an outcome. A later event of the same session that depends
@@ -338,9 +341,11 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   snapshot changed, the wave coordinator schedules dirty open consumers
   (including authority-only consumers, XSPACE-57) in rank order: spaces at
   equal rank run in parallel across the space workers (SERVER-1), and
-  overlapping upstream commits coalesce at each rank barrier so a diamond
-  consumer runs against a causally consistent cut where every dirty
-  predecessor path reflects at least the wave's target upstream position.
+  overlapping upstream commits advance the wave's pinned target position
+  together across all dirty paths at each rank barrier (waiting for slower
+  dirty branches to reach that target position rather than pairing one
+  branch at $p + 1$ with a sibling still at $p$) so a diamond consumer
+  evaluates only on exact causally matched cuts.
 - **SERVER-62.** `dep_edges` records each cross-space dependency by kind:
   `RuleTrigger` for a space with a rule watching the source (and
   transitively `rule_backed` `DerivedExport` hops upstream of a parked
@@ -471,7 +476,8 @@ relies on are taken outside the code they measure:
   ([EFFECT-11](10-effects-and-agents.md)), and the bound of every reserved
   block of ingress identifiers (STORE-13). An entry is written and synced
   after the space's own transaction is durable, and before the batch is
-  acknowledged, an effect it reserved is sent, or an identifier of the
+  acknowledged, any confirmed subscriber delta or cross-space head of the
+  batch is released, an effect it reserved is sent, or an identifier of the
   block is handed out. A batch that changes none of these writes nothing
   to the directory. After a crash between the two syncs the space holds an
   entry the journal lacks, and opening the space appends it.
@@ -615,8 +621,10 @@ relies on are taken outside the code they measure:
   parked `RuleTrigger` consumers, and 2,000 parked `DerivedExport`
   consumers: a commit in $C$ wakes the two `RuleTrigger` spaces, opens
   zero of the 2,000 `DerivedExport` files, and runs $A$ once after $B_1$
-  and $B_2$ run in parallel. Two rapid commits in $C$ while $B_2$ is
-  delayed never show $A$ reading $B_1$ at $p + 1$ with $B_2$ at $p - 1$,
+  and $B_2$ run in parallel. When both $B_1$ and $B_2$ project $C$'s
+  monotonic counter and two rapid commits in $C$ advance $B_1$ to $p + 1$
+  while $B_2$ is held at $p$, every frame emitted by $A$ shows equal
+  counters from both branches (never $(p + 1, p)$ or $(p + 1, p - 1)$),
   reciprocal `RuleTrigger` edges alongside a `DerivedExport` edge form no
   rank cycle, and in a parked chain $C \to B \to R$ where $R$'s rule watches
   $B$'s derived export with `background_catchup = measure-only`, a commit in

@@ -288,11 +288,12 @@ struct Welcome {
 - **CONN-16.** A `first` and a `frame` state the space's generation
   ([STORE-70](06-store-and-commit.md#positions)). A client that holds rows
   of an earlier generation discards them and what it derived from them,
-  subscribes without positions, and sends again every event that had not
-  settled. A client that holds rows at a later position than the server
-  offers within one generation treats the server as a different
-  generation and reports it, because a store has been replaced without
-  its generation being raised.
+  subscribes without positions, resends unsettled ordinary events, and
+  queries `outcome` first for any uncertain reviewed action without
+  re-signing old gesture evidence (CONN-15, CLIENT-112). A client that
+  holds rows at a later position than the server offers within one
+  generation treats the server as a different generation and reports it,
+  because a store has been replaced without its generation being raised.
 
 ### Ending a session
 
@@ -308,8 +309,10 @@ struct Welcome {
 | `features` | The server now requires a feature the session did not list, or no longer offers one it requires | As for `refused` with the matching reason |
 
   After `closing` the server admits no event from the session. An event
-  the session sent that was not admitted gets no outcome, and the client
-  sends it again on its next session.
+  the session sent that was not admitted gets no outcome: on its next
+  session the client re-signs and sends unsettled ordinary events, and for
+  an uncertain reviewed action queries `outcome` first and presents any
+  unrecorded action for a fresh gesture (CONN-15, CLIENT-112).
 - **CONN-18.** A session that does not read its messages is not ended for
   that. The server drops its queued deltas and marks its subscriptions
   for resynchronization

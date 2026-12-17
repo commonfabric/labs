@@ -27,23 +27,27 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
 
 - [ ] **Goal.** [The multi-runtime harness](../../../patterns/integration/multi-runtime-harness.ts)
       can run a scenario with an injected 50 ms round trip on the socket
-      between each client and the server, the space's access-control list
+      between each client and the server (or 0 ms for a loopback row,
+      TGT-15), the space's access-control list
       enforced, a file-backed store, and a parked start.
 - **Read first.** Targets and measurement: "End-to-end targets" and its
   conditions, TGT-3, TGT-4, TGT-15.
 - **Files owned.** The harness, and a new delay proxy beside it.
 - **Tests.** T-TGT-4: an empty round trip through the proxy takes 50 ms
-  within a stated tolerance. A scenario that starts parked shows no open
-  database file for the space before the first request.
+  (and 0 ms in loopback mode) within a stated tolerance. A scenario that
+  starts parked shows no open database file for the space before the first
+  request.
 - **Out of scope.** Changing what today's runtime does.
 - **Done when.** One existing integration scenario passes with all four
   conditions on.
 
 ### M0.2 Each control ends where its target ends
 
-- [ ] **Goal.** For each end-to-end target there is a scenario on today's
-      runtime that starts at the gesture or navigation and ends when the
-      stated viewers' screens show the result.
+- [ ] **Goal.** For each end-to-end target that today's runtime has a
+      counterpart for (listing any row with no counterpart and its reason,
+      TGT-15), there is a scenario on today's runtime that starts at the
+      row's declared start event and ends at its declared end event
+      (TGT-2).
       [The vote-burst benchmark](../../../patterns/integration/lunch-poll-vote-burst.bench.ts)
       is the starting point for the vote and is not itself the control: it
       drives worker clients with no browser and ends when the vote rows
@@ -61,8 +65,9 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   at least 300 samples before a 95th percentile is printed for it.
 - **Out of scope.** Fixing the product. A scenario that cannot run under the
   conditions is reported with its failure.
-- **Done when.** One scenario per row of the end-to-end table runs to its
-  endpoint under M0.1's conditions.
+- **Done when.** Every row of the end-to-end table runs to its declared
+  endpoint under its stated M0.1 conditions, or is listed with the reason
+  today's runtime has no counterpart.
 
 ### M0.3 Server controls
 
@@ -193,7 +198,7 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F38 | Verifying one ML-DSA-65 signature over a 256-byte message against an already-decoded public key in memory |
   | F39 | Checking one 16-byte keyed hash over a 128-byte frame and updating one row in a persistent 256-row column chunk in memory, with no SQLite call and no sync |
   | F40 | Swapping an atomic `Arc` snapshot head and running a two-rank diamond wave ($C \to \{B_1, B_2\} \to A$) across space worker threads, where each rank reads the upstream snapshot array in memory and updates one derived slot |
-  | F41 | Hashing five 32-byte disclosed bindings and their canonical label records with SHA-256 |
+  | F41 | Computing both SHA-256 digests of CLIENT-65: `snapshot_digest` over five 32-byte bindings, five 64-byte canonical label records, and one 32-byte component provenance record, and `discloses_digest` over the five 32-byte values |
   | F42 | The arena and resident memory added by one per-viewer-class 50-row sorted window cursor and two-entry binding map over a shared 10,000-row column array in Rust, measured across 16 viewer classes as one figure (TGT-18) |
   | F43 | Dropping one session's 32-row persistent-chunk overlay root in memory, rebasing one remaining provisional text edit onto the durable string, and queueing revert deltas for four subscriber sockets |
 
@@ -233,12 +238,12 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | Waking a space parked on disk | F9 for one file + F1 in SQLite |
   | Read a mounted wish or foreign instance export whose published revision has not changed | F11 |
   | A join across two spaces | F3 across two sets of arrays |
-  | Hot one-hop derived propagation | F5 |
+  | Hot one-hop derived view propagation in memory | F5 |
   | Hot three-hop diamond propagation ($C \to \{B_1, B_2\} \to A$) | F40 |
   | Hot fan-out from one producer commit to 100 open consumer spaces | F13 |
   | Cross-space membership revocation across two derived hops | F4 + F40 |
   | A rule fired across spaces, through both commits | 2 × F5 + F8 |
-  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 |
+  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 + 2 × F6 (or F9 for 3 files in parallel + F12 for a one-shot `once` read) |
   | A summary from 100 spaces in parallel | F13 |
   | The same with all 100 spaces parked | F9 for 100 files |
   | A read from a mirror under a current lease | F1 in memory |
