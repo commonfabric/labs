@@ -7,7 +7,12 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { chrome, unitOnly, withShell } from "../../integration/browser.ts";
 import { build } from "../../scripts/build-browser.ts";
 import { SigningKey } from "../identity/mod.ts";
-import { decodeClientMessage, encodeControl } from "../protocol/mod.ts";
+import {
+  decodeClientMessage,
+  decodeOutcomeQuery,
+  encodeControl,
+  outcomeQuery,
+} from "../protocol/mod.ts";
 import { assetPath, type BuildManifest } from "./manifest.ts";
 
 describe("reload", { ignore: unitOnly }, () => {
@@ -117,11 +122,20 @@ describe("reload", { ignore: unitOnly }, () => {
           expect([...reads].sort()).toEqual(
             [path, ...startup.map((file) => file.path)].sort(),
           );
-          expect(sent).toEqual(
-            await page.evaluate(() =>
-              JSON.parse(sessionStorage.getItem("attempts")!)
-            ),
+          const original: string[] = await page.evaluate(() =>
+            JSON.parse(sessionStorage.getItem("attempts")!)
           );
+          expect(original).toHaveLength(3);
+          // CALL-10 checks every uncertain key before replaying the missed calls.
+          for (const [index, bytes] of original.entries()) {
+            const event = decodeClientMessage(Uint8Array.fromBase64(bytes));
+            if (event.kind !== "event") throw new Error("Expected event");
+            const query = decodeOutcomeQuery(
+              Uint8Array.fromBase64(sent[index]),
+            );
+            expect(query).toEqual(await outcomeQuery(query.requestId, event));
+          }
+          expect(sent.slice(3)).toEqual(original);
           expect(
             await page.evaluate(() =>
               new Promise<string[]>((resolve, reject) => {
@@ -146,7 +160,7 @@ describe("reload", { ignore: unitOnly }, () => {
           await page.reload();
           await ready.waitFor();
           expect(await page.locator("strong").innerText()).toBe("3");
-          expect(sent).toHaveLength(3);
+          expect(sent).toHaveLength(6);
 
           // On the same build a failed write must leave all three actions visible.
           await page.evaluate(() => sessionStorage.removeItem("attempts"));
@@ -173,7 +187,7 @@ describe("reload", { ignore: unitOnly }, () => {
           await reload.click();
           await Promise.race([chosen, failures.promise]);
           await ready.waitFor();
-          expect(sent).toHaveLength(3);
+          expect(sent).toHaveLength(6);
         }));
     } finally {
       await Deno.remove(dir, { recursive: true });

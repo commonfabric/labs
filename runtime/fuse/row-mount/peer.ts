@@ -64,8 +64,15 @@ export interface RowPeer {
     spaceId: string;
     root: { instanceId: string; rootViewId: number };
   };
+  /** Signs logical writes at the authenticated socket boundary. */
+  sign?(request: EventMessage | SavePattern): Promise<Bytes>;
+
   send(bytes: Bytes): void;
-  listen(deliver: (bytes: Bytes) => void, close: () => void): void;
+  listen(
+    deliver: (bytes: Bytes) => void,
+    close: () => void,
+    consumed?: (seq: bigint) => void,
+  ): void;
   close(): void;
 }
 
@@ -93,13 +100,19 @@ export class MountSession {
   constructor(peer: RowPeer, lost: () => void) {
     this.#peer = peer;
     this.#lost = lost;
-    peer.listen((bytes) => {
-      try {
-        this.#receive(bytes);
-      } catch {
-        this.close(new MountError("EIO"));
-      }
-    }, () => this.close());
+    peer.listen(
+      (bytes) => {
+        try {
+          this.#receive(bytes);
+        } catch {
+          this.close(new MountError("EIO"));
+        }
+      },
+      () => this.close(),
+      (seq) => {
+        if (seq !== ++this.#seq) this.close(new MountError("EIO"));
+      },
+    );
   }
 
   /** Only transport loss permits an automatic reconnect. */
@@ -201,10 +214,9 @@ export class MountSession {
   /** Reuses the save identity across sessions and only refreshes request correlation. */
   async save(input: SavePattern) {
     const requestId = ++this.#id;
-    const result = await this.#request(
-      requestId,
-      encodeMessage({ ...input, requestId }),
-    );
+    const request = { ...input, requestId };
+    const bytes = await this.#encode(request);
+    const result = await this.#request(requestId, bytes);
     if (
       result.kind !== "saved" ||
       result.clientEventId !== undefined &&
@@ -230,6 +242,7 @@ export class MountSession {
 
   /** Waits for the matching outcome even when unrelated frames arrive. */
   async invoke(event: EventMessage) {
+    const bytes = await this.#encode(event);
     this.check();
     const id = event.clientEventId;
     if (this.#events.has(id)) throw new MountError("EAGAIN");
@@ -240,7 +253,7 @@ export class MountSession {
       30000,
     );
     try {
-      this.#send(encodeMessage(event));
+      this.#send(bytes);
       return await pending.promise;
     } finally {
       clearTimeout(timeout);
@@ -273,6 +286,19 @@ export class MountSession {
     } finally {
       clearTimeout(timeout);
       this.#requests.delete(id);
+    }
+  }
+
+  async #encode(request: EventMessage | SavePattern) {
+    this.check();
+    if (!this.#peer.sign || (request.kind === "save" && request.check)) {
+      return encodeMessage(request);
+    }
+    try {
+      return await this.#peer.sign(request);
+    } catch {
+      this.check();
+      throw new MountError("EIO");
     }
   }
 

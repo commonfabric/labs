@@ -11,11 +11,34 @@ import {
   decodeServerMessage,
   decodeSpaceMessage,
   encodeSpaceMessage,
+  type FirstMessage,
   genesisSigningBytes,
   type ResultValue,
   spaceArguments,
   spaceVerbs,
 } from "../src/protocol/mod.ts";
+import { templateEvidence } from "../src/trusted/interaction.ts";
+
+/** Binds an invalid gesture proof to a real delivery so it reaches admission. */
+export function invalidReview(
+  root: { instanceId: string; rootViewId: number },
+  first: FirstMessage,
+) {
+  return templateEvidence(
+    { seq: first.seq, bindings: [] },
+    { subId: first.subId, view: root.rootViewId },
+    first.positions,
+    Uint8Array.of(1),
+    JSON.stringify({
+      gesture_time: Date.now(),
+      user_inputs: {},
+      template_hash: "00".repeat(32),
+      action_node: "0",
+      instance: root.instanceId,
+      owning_row: root.instanceId,
+    }),
+  );
+}
 
 /** Registers a fresh genesis and grants the optional second writer by review. */
 export async function createSpace(

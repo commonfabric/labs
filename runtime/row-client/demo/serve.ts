@@ -38,8 +38,8 @@ import { binarySocket, handshake } from "./ws-deflate.ts";
 function relay(
   upstream: WebSocket,
   remove: () => void,
+  reopen: () => Promise<WebSocket>,
   history?: HistorySession,
-  reopen?: () => Promise<WebSocket>,
 ) {
   const transport = new WebSocketRowTransport(upstream);
   const queued: Uint8Array[] = [];
@@ -55,7 +55,7 @@ function relay(
 
   /** Reestablishes the engine after a directory operation retires its clients. */
   async function reconnect() {
-    const next = await reopen!();
+    const next = await reopen();
     if (closed) {
       next.close();
       return;
@@ -80,7 +80,7 @@ function relay(
     upstream.onclose = () => {
       clearTimeout(expire);
       remove();
-      if (!peer || closed || !reopen) return peer?.close();
+      if (!peer || closed) return peer?.close();
       reconnect().then(
         () => peer?.control({ reset: true }),
         () => peer?.close(),
@@ -329,10 +329,8 @@ async function handler(
     const session = relay(
       socket,
       () => sessions.delete(live),
+      async () => (await connectDirectory(origin, viewer, signers)).socket,
       history,
-      space
-        ? async () => (await connectDirectory(origin, viewer, signers)).socket
-        : undefined,
     );
     sessions.set(live, session);
     const window = prerenderWindow();

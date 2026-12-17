@@ -135,17 +135,21 @@ describe("row mount connections", () => {
             const peer = await openRowPeer(url, owner, identity);
             const interrupted = new RowMountVfs({
               ...peer,
-              listen(deliver, lost) {
-                peer.listen((bytes) => {
-                  if (bytes[5] === 5) {
-                    const frame = decodeServerMessage(bytes);
-                    if (frame.kind === "frame" && frame.outcomes.length) {
-                      lost();
-                      return;
+              listen(deliver, lost, consumed) {
+                peer.listen(
+                  (bytes) => {
+                    if (bytes[5] === 5) {
+                      const frame = decodeServerMessage(bytes);
+                      if (frame.kind === "frame" && frame.outcomes.length) {
+                        lost();
+                        return;
+                      }
                     }
-                  }
-                  deliver(bytes);
-                }, lost);
+                    deliver(bytes);
+                  },
+                  lost,
+                  consumed,
+                );
               },
             }, {
               spaces: [did],

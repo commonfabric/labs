@@ -186,8 +186,8 @@ export async function build(
   );
   const { js: bundle, worker, map } = await buildShell(browserEntry);
   const binary = await Deno.readFile(resolve(assets, wasm));
-  // The static entry uses the page bundle as its worker. Bind both worker
-  // inputs to this build before hashing the page, avoiding a self-reference.
+  // Bind the static entry to the dedicated worker and its Wasm before
+  // hashing the page. The standalone demo uses /main.js for both roles.
   let source = new TextDecoder().decode(bundle);
   for (
     const [alias, path] of [

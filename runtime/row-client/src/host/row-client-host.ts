@@ -1,7 +1,6 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
-import { equal } from "@std/assert/equal";
-
+import { deepEqual } from "@commonfabric/js-values/deep-equal";
 import {
   decodeExecutablePlan,
   type Window as ListWindow,
@@ -112,6 +111,9 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   readonly onSubscriptionRefused?: (subId: number) => void;
+
+  /** Reports whether a signed relay can still query installation receipts. */
+  readonly recoverSaves?: () => boolean;
 
   /** Recovers events accepted by a transport that journals its own sends. */
   readonly recoverEvents?: (
@@ -425,14 +427,15 @@ export class RowClientHost {
     const baseline = Array.from(this.#subscriptions.values()).find(
       (sub) => sub.view.space === space && sub.positions,
     )?.positions;
-    const install = this.#options.transport.welcome?.interaction
-      ? {
-        space,
-        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-        created: BigInt(this.#clock.now()),
-        sentGeneration: baseline && (baseline.generation ?? 0n),
-      }
-      : undefined;
+    const install =
+      this.#options.transport.welcome?.interaction || this.#options.recoverSaves
+        ? {
+          space,
+          clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+          created: BigInt(this.#clock.now()),
+          sentGeneration: baseline && (baseline.generation ?? 0n),
+        }
+        : undefined;
     const bytes = encodeMessage({
       kind: "save",
       clientEventId: install?.clientEventId,
@@ -491,7 +494,7 @@ export class RowClientHost {
           for (const child of node.children) nodes.push(child);
         } else if (node.variant === "List") {
           windows.push(node.window);
-          indices.push(windows.findIndex((w) => equal(w, node.window)) + 1);
+          indices.push(windows.findIndex((w) => deepEqual(w, node.window)) + 1);
         }
       }
       // The renderer numbers lists in document order.
@@ -1728,7 +1731,10 @@ export class RowClientHost {
       if (pending.kind === "save") {
         pending.cancelRetry?.();
         pending.cancelRetry = undefined;
-        if (reconnecting && pending.install) continue;
+        if (
+          reconnecting && pending.install &&
+          this.#options.recoverSaves?.() !== false
+        ) continue;
       }
       this.#sourceRequests.delete(id);
       pending.reject(new Error(reason));

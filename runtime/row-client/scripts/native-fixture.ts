@@ -92,6 +92,12 @@ export async function linkTool(
       const lib = artifact.filenames.find((path: string) =>
         path.endsWith(".rlib")
       );
+      // Axum enables raw_value on the server's serde_json. The build-script
+      // copy can use a different serde_core and Cargo can report either last.
+      if (
+        name === "serde_json" && libraries.has(name) &&
+        !artifact.features.includes("raw_value")
+      ) continue;
       if (lib) libraries.set(name, lib);
     }
   }

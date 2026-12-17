@@ -115,7 +115,7 @@ class SocketSigner {
   readonly #pending = new Map<number, Lookup>();
   #request = 0xffff_ffff;
   #seq = 0n;
-  skipped?: () => void;
+  skipped?: (seq: bigint) => void;
 
   constructor(
     readonly socket: WebSocket,
@@ -156,7 +156,7 @@ class SocketSigner {
         throw new Error("Space signing coordinates unavailable");
       }
       this.#pending.delete(reply.requestId);
-      this.skipped?.();
+      this.skipped?.(reply.seq);
       pending.ready.resolve();
       return true;
     } else if (bytes[5] === 6) {
@@ -359,6 +359,16 @@ export function bindBootstrapKey(
     if (!signer) throw new Error("Missing signing session");
     signer.learn(metadata.spaceId, Uint8Array.fromHex(metadata.spaceKey));
   }
+}
+
+/** Accounts for private resolutions in a direct socket consumer's transcript. */
+export function onSigningLookup(
+  socket: WebSocket,
+  consumed: (seq: bigint) => void,
+) {
+  const signer = signers.get(socket);
+  if (!signer) throw new Error("Missing signing session");
+  signer.skipped = consumed;
 }
 
 /** Signs a direct socket invocation on the same sequence as the host. */

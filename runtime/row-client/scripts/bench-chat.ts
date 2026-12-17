@@ -13,6 +13,7 @@ import {
   FrameWriter,
   spaceArguments,
 } from "../src/protocol/mod.ts";
+import { projectionEdits } from "../src/protocol/rows.ts";
 import { encodeSignedGestureEvidence } from "../src/trusted/review.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import type { SeedRow } from "./bench-install.ts";
@@ -93,19 +94,28 @@ export function reviewSend(
   const labels = new ReviewLabels();
   labels.apply(first.rows, false);
   const name = String(holes[0]);
-  const column = chat.columns.get(view);
-  if (column === undefined) throw new Error("Missing room title column");
+  const { column } = chat.title;
+  const window = projectionEdits(first.rows, false).find((w) =>
+    w.view === view && w.template === 0
+  );
+  const row = window?.edits.find((e) =>
+    e.kind === "update" && e.support === undefined
+  );
+  const title = row?.kind === "update" && row.fields.get(column)?.value;
+  if (chat.title.view !== view || !title || title.kind !== "text") {
+    throw new Error("Missing room title");
+  }
   const bindings = labels.bindings({
     view,
     template: 0,
     planHash,
     columns: new Map([[name, column]]),
-    disclosed: { [name]: "Design studio" },
+    disclosed: { [name]: title.value },
   });
   if (!bindings) throw new Error("Missing room title labels");
   const encoder = new TextEncoder();
   const disclosure = sha256(
-    encoder.encode(JSON.stringify([[String(holes[0]), "Design studio"]])),
+    encoder.encode(JSON.stringify([[name, title.value]])),
   ).toHex();
   const payload = JSON.stringify({
     plan_hash: planHash,

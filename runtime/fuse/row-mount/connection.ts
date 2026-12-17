@@ -3,7 +3,10 @@
 import { parseAddressLenient } from "@commonfabric/row-client/address";
 import {
   authenticateSocket,
+  bindBootstrapKey,
+  onSigningLookup,
   sessionSocket,
+  signSocketInvocation,
 } from "../../row-client/src/host/transport.ts";
 import {
   encodeScope,
@@ -107,7 +110,9 @@ export async function openRowPeer(
         headers: { Authorization: "Bearer " + welcome.token.toHex() },
       });
       if (response.ok) {
-        const { spaceId, instances } = await response.json();
+        const metadata = await response.json();
+        bindBootstrapKey(socket, metadata);
+        const { spaceId, instances } = metadata;
         const root = instances?.[0];
         if (
           root && /^[a-f0-9]{64}$/.test(spaceId) &&
@@ -126,7 +131,9 @@ export async function openRowPeer(
         chain.map((link) => link.toHex()),
       ]),
       bootstrap,
-      listen(deliver, lost) {
+      sign: (request) => signSocketInvocation(socket, request),
+      listen(deliver, lost, consumed) {
+        if (consumed) onSigningLookup(socket, consumed);
         socket.onmessage = ({ data }) => deliver(new Uint8Array(data));
         socket.onclose = lost;
         if (socket.readyState !== WebSocket.OPEN) lost();
