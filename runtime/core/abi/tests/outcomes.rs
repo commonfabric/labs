@@ -202,6 +202,9 @@ fn t_call_18_shared_outcome_envelopes() {
                         SettledState::NotRecorded { trimmed_before_ms } => {
                             assert_eq!(*trimmed_before_ms, -123)
                         }
+                        SettledState::NotRecordedWithRestore { .. } => {
+                            panic!("Unexpected restore metadata in {v}")
+                        }
                     }
                     m.encode()
                 }),

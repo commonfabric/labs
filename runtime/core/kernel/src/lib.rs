@@ -25,6 +25,7 @@ mod prompt_slot;
 pub mod ref_writes;
 use ref_writes::Writer;
 pub mod succession;
+pub mod text;
 pub mod trusted;
 
 pub use clearance::Clearance;

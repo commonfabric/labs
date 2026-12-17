@@ -44,6 +44,7 @@ pub enum ReasonClass {
     Evidence = 7,
     Budget = 8,
     Unavailable = 9,
+    StaleRender = 10,
 }
 
 impl ReasonClass {
@@ -60,6 +61,7 @@ impl ReasonClass {
             Self::Evidence => "evidence",
             Self::Budget => "budget",
             Self::Unavailable => "unavailable",
+            Self::StaleRender => "stale-render",
         }
     }
 }

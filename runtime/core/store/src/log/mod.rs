@@ -156,6 +156,9 @@ pub struct LoggedEvent {
     #[serde(with = "serde_bytes")]
     pub random_seed: [u8; 32],
     pub outcome: EventOutcome,
+    /// The signing key is shared across acting principals in this space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signer_id: Option<u64>,
 }
 
 /// The portion of a row restored even when none of its field values changed.

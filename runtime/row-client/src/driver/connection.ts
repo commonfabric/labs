@@ -29,6 +29,7 @@ import {
   type SpaceReply,
   type Welcome,
 } from "../protocol/mod.ts";
+import { decodeFailure, type Failure } from "../trusted/interaction.ts";
 
 /** Proofs for a single principal, checked against the challenge clock. */
 export interface SessionOptions {
@@ -45,6 +46,7 @@ export interface SessionOptions {
 /** Deliveries recorded in one authenticated session transcript. */
 export type Delivery =
   | KnownServerMessage
+  | (Failure & { readonly kind: "interaction-failure" })
   | Settled
   | ResolvedMessage
   | Described
@@ -62,6 +64,8 @@ function decodeDelivery(bytes: Bytes) {
     case 27:
     case 29:
       return decodeSpaceMessage(bytes);
+    case 43:
+      return { kind: "interaction-failure" as const, ...decodeFailure(bytes) };
     default:
       return decodeServerMessage(bytes);
   }

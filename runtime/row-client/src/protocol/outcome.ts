@@ -63,6 +63,7 @@ const classes = [
   "evidence",
   "budget",
   "unavailable",
+  "stale-render",
 ] as const;
 
 /** Static identifier for a rejection or refusal. */
@@ -106,7 +107,7 @@ export type Reason =
   }
   | { readonly class: "budget"; readonly detail?: Bound }
   | {
-    readonly class: "not-found" | "unavailable";
+    readonly class: "not-found" | "unavailable" | "stale-render";
     readonly detail?: never;
   };
 
@@ -383,8 +384,11 @@ export function writeValue(w: FrameWriter, v: ResultValue, depth = 0): void {
 }
 
 /** Skips a future class's entire detail before returning a generic refusal. */
-function readReason(r: FrameReader): { reason: Reason; present: boolean } {
-  const code = classes[r.u8()];
+function readReason(
+  r: FrameReader,
+): { reason: Reason; present: boolean } {
+  const tag = r.u8();
+  const code = classes[tag];
   const bytes = r.blob();
   if (code === undefined) {
     return { reason: { class: "unavailable" }, present: !!bytes.length };
@@ -437,7 +441,10 @@ function readReason(r: FrameReader): { reason: Reason; present: boolean } {
 }
 
 /** Bounds every detail separately so readers can skip unknown classes. */
-function writeReason(w: FrameWriter, reason: Reason): void {
+function writeReason(
+  w: FrameWriter,
+  reason: Reason,
+): void {
   w.u8(classes.indexOf(reason.class));
   const d = new FrameWriter("payload");
   if (reason.detail !== undefined) {
@@ -533,7 +540,14 @@ export function readResponse(frame: FrameReader): Response {
     ) {
       pendingDetail = false;
       const detailLabel = readObservation(bytes);
-      if (reply.reason.detail !== undefined) reply = { ...reply, detailLabel };
+      if (reply.reason.detail !== undefined) {
+        reply = {
+          ...reply,
+          kind: "refused",
+          reason: reply.reason,
+          detailLabel,
+        };
+      }
     } else if (tag === 3) {
       if (
         reply.kind !== "committed" || reply.result.kind !== "value" ||
@@ -551,7 +565,10 @@ export function readResponse(frame: FrameReader): Response {
 }
 
 /** Writes a length-delimited reply with room for tagged extensions. */
-export function writeResponse(frame: FrameWriter, reply: Response): void {
+export function writeResponse(
+  frame: FrameWriter,
+  reply: Response,
+): void {
   const w = new FrameWriter("payload");
   w.u8(
     [

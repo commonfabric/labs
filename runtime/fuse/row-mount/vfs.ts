@@ -42,6 +42,7 @@ const errors = {
   invalid: "EINVAL",
   "not-found": "ENOENT",
   expired: "EINVAL",
+  "stale-render": "EINVAL",
   dependency: "EAGAIN",
   handler: "EACCES",
   policy: "EACCES",

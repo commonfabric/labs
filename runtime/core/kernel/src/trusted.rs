@@ -12,6 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Label, can_write, join_labels};
 
+pub mod interaction;
+
 // RULING-PENDING(LABEL-97).
 mod succession;
 pub use succession::{Endorsement, PlanTrust, SuccessionEvidence, VerifiedSigner};

@@ -36,6 +36,8 @@ pub mod search;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod sequencer;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod signers;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod space;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod two_commit;

@@ -354,14 +354,19 @@ export interface OutcomeQuery extends Session {
   readonly clientEventId: string;
 }
 
-/** A missing record is conclusive only inside the retry window. */
+/** A missing record is conclusive only within the window and across a complete journal. */
 export type SettledState =
   | {
     readonly kind: "found";
     readonly outcome: Outcome & { readonly clientEventId: string };
   }
   | { readonly kind: "admitted" }
-  | { readonly kind: "not-recorded"; readonly trimmedBeforeMs: bigint };
+  | {
+    readonly kind: "not-recorded";
+    readonly trimmedBeforeMs: bigint;
+    readonly generation?: bigint;
+    readonly journalGapGen?: bigint;
+  };
 
 /** Query reply in the session's shared delivery sequence. */
 export interface Settled extends Session {

@@ -891,6 +891,19 @@ export function encodeSettled(message: Settled): Bytes {
         throw new RangeError("Invalid retry boundary");
       }
       state.u64(BigInt.asUintN(64, reply.trimmedBeforeMs));
+      if (
+        reply.journalGapGen !== undefined &&
+        (reply.generation === undefined ||
+          reply.journalGapGen > reply.generation)
+      ) throw new RangeError("Invalid journal gap");
+      if (reply.generation !== undefined) {
+        const metadata = new FrameWriter("payload");
+        metadata.u64(reply.generation);
+        if (reply.journalGapGen !== undefined) {
+          metadata.u64(reply.journalGapGen);
+        }
+        return queryFields(w, message, [state.finish(), metadata.finish()]);
+      }
       break;
   }
   return queryFields(w, message, [state.finish()]);
@@ -902,7 +915,7 @@ export function decodeSettled(bytes: Bytes): Settled {
   if (kind !== SETTLED) throw new TypeError("Expected settled reply");
   const r = new FrameReader(body, "payload");
   const seq = positive(r.u64());
-  const { requestId, fields, route } = readQueryFields(r, 2);
+  const { requestId, fields, route } = readQueryFields(r, 2, 3);
   const payload = new FrameReader(fields.get(2)!, "payload");
   let state: SettledState;
   switch (payload.u8()) {
@@ -928,5 +941,23 @@ export function decodeSettled(bytes: Bytes): Settled {
       throw new TypeError("Invalid settlement state");
   }
   payload.end();
+  const metadata = fields.get(3);
+  if (metadata) {
+    if (
+      state.kind !== "not-recorded" ||
+      (metadata.length !== 8 && metadata.length !== 16)
+    ) throw new TypeError("Invalid restore metadata");
+    const m = new FrameReader(metadata, "payload");
+    const generation = m.u64();
+    const journalGapGen = metadata.length === 16 ? m.u64() : undefined;
+    if (journalGapGen !== undefined && journalGapGen > generation) {
+      throw new TypeError("Invalid journal gap");
+    }
+    state = {
+      ...state,
+      generation,
+      ...(journalGapGen !== undefined && { journalGapGen }),
+    };
+  }
   return { ...route, kind: "settled", seq, requestId, state };
 }

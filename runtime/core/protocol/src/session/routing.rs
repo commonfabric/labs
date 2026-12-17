@@ -244,6 +244,20 @@ fn skip_payload(kind: u8, r: &mut Reader) -> Result<()> {
                 r.text_bytes()?;
             }
         }
+        43 => {
+            r.take(12)?;
+            blob(r)?;
+            match r.byte()? {
+                1 => {
+                    r.take(16)?;
+                }
+                2 => {}
+                3 => {
+                    r.u64()?;
+                }
+                _ => return Err(Error::Encoding),
+            }
+        }
         21 | 23 | 25 | 27 | 29 => {
             r.u64()?;
         }
