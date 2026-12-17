@@ -305,7 +305,7 @@ fn label_heads(db: &crate::binding::ReadOnlyDb<'_>) -> Result<[i64; 2]> {
 
 // Class and atom numbers are append-only. A creator may have reserved
 // them outside its batch, after the replay snapshot was taken.
-fn label_suffix(
+pub(crate) fn label_suffix(
     source: &Snapshot<'_>,
     destination: &Store,
     end: [i64; 2],

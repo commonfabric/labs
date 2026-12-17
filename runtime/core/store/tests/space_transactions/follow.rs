@@ -807,10 +807,22 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
     store.park()?;
     fs::copy(&source, &copy).unwrap();
     let mut store = Store::open(&source)?;
-    let mut dest = Store::open(&copy)?;
+    let mut previous = None;
     let mut checkpoint = |store: &Store, batch| -> Result<_> {
+        let mut dest = Store::open(&copy)?;
+        if !matches!(previous, Some((last, _)) if last == batch) {
+            previous = Some((
+                batch,
+                commonfabric_core_store::sequencer::SequencerState::open(
+                    &mut dest,
+                    Default::default(),
+                )?,
+            ));
+        }
+        let state = &mut previous.as_mut().unwrap().1;
+        assert!(state.holds(&dest)?);
         let report = store.read(|s| {
-            Sequencer::open(&mut dest, Default::default())?.replay_batch(
+            Sequencer::resume(&mut dest, state).replay_batch(
                 s,
                 0,
                 batch,
@@ -818,6 +830,7 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
                 Default::default(),
             )
         })?;
+        dest.park()?;
         equivalent(&source, &copy)?;
         Ok(report)
     };
@@ -1009,6 +1022,11 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         tx.record_admin(AdminChange::Branch { id: 100, base: 2 })?;
         Ok(Value::Unit.into())
     })?;
+    // Stop replay immediately after the head commit, before its private steps.
+    checkpoint(&store, 3)?;
+    let branch_ingress = fresh(&mut store, OWNER, 10, 99).ingress();
+    let bound = commonfabric_core_store::events::reserved_bound(&store)?;
+    assert!(bound > branch_ingress);
     let mut private = Branch::open(&store, OWNER, 100).unwrap();
     let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
     let mut row = store.read(|s| s.get(key, &[33; 32]))?.unwrap();
@@ -1026,7 +1044,7 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         .record(
             &mut store,
             commonfabric_core_store::sequencer::QueuedEvent {
-                ingress: 1,
+                ingress: branch_ingress,
                 principal: OWNER.0,
                 target: target(10).encode(),
                 retry_key: None,
@@ -1039,7 +1057,16 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
             overlay,
         )
         .unwrap();
-    checkpoint(&store, 3)?;
+    assert_eq!(checkpoint(&store, 3)?.events_processed, 0);
+    assert_eq!(checkpoint(&store, 3)?.events_processed, 0);
+    let probe = dir.path().join("reservation.sqlite");
+    fs::copy(&copy, &probe).unwrap();
+    let mut reopened = Store::open(&probe)?;
+    assert_eq!(
+        Branch::open(&reopened, OWNER, 100).unwrap().events(),
+        private.events()
+    );
+    assert!(fresh(&mut reopened, OWNER, 10, 100).ingress() > bound);
     let digest = invitations::digest(SPACE, INV, SECRET);
     let mut call = event(&invite);
     call.review = Some(evidence);
@@ -1119,12 +1146,39 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         &next,
         [(key.relation, [key.relation].into())].into(),
     )?;
-    assert!(!migration.turn(&mut store, 1, |_, mut inputs, _| {
-        let mut row = inputs.remove(&key.relation).unwrap();
-        row.fields.insert(1, Value::Int(84));
-        Ok(row)
-    })?);
     checkpoint(&store, 6)?;
+    let mut labels = LabelStore::open(&store).unwrap();
+    let other = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(server.did().to_string())]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    let joined = labels
+        .class_shape(class)
+        .unwrap()
+        .join(labels.class_shape(other).unwrap());
+    let joined_id = labels.next_class(0).unwrap();
+    assert_eq!(joined.confidentiality().len(), 2);
+    assert!(
+        !migration.turn_with_labels(&mut store, 1, |_, mut inputs, _, additions| {
+            let mut row = inputs.remove(&key.relation).unwrap();
+            additions.push((joined_id, joined.clone()));
+            row.field_labels.insert(1, joined_id);
+            row.fields.insert(1, Value::Int(84));
+            Ok(row)
+        })?
+    );
+    checkpoint(&store, 6)?;
+    {
+        let partial = Store::open(&copy)?;
+        assert_eq!(
+            LabelStore::open(&partial).unwrap().class_shape(joined_id),
+            Some(&joined)
+        );
+    }
     let follow_id = follow(&mut store);
     assert!(migration.turn(&mut store, 2, |_, mut inputs, _| {
         let mut row = inputs.remove(&key.relation).unwrap();
@@ -1158,6 +1212,7 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         Ok(Value::Unit.into())
     })?;
     checkpoint(&store, 8)?;
+    let dest = Store::open(&copy)?;
     let replayed = Branch::open(&dest, OWNER, 100).unwrap();
     assert_eq!(replayed.events(), private.events());
     assert_eq!(replayed.effects(), private.effects());

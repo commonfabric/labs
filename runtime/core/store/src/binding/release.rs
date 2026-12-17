@@ -19,10 +19,18 @@ pub struct ReleaseMigration {
 pub(crate) struct MigrationImage {
     relation: u32,
     layout: u32,
-    digest: Id,
+    payload: MigrationPayload,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+enum MigrationPayload {
+    Digest(Id),
+    Rows(Vec<Row>),
 }
 
 struct Job {
+    replay: Option<Vec<Row>>,
     schema: Schema,
     sources: BTreeMap<RelationKey, Schema>,
     indexes: Vec<Index>,
@@ -116,6 +124,7 @@ impl ReleaseMigration {
                 jobs.insert(
                     dest,
                     Job {
+                        replay: None,
                         schema,
                         sources,
                         indexes,
@@ -139,7 +148,7 @@ impl ReleaseMigration {
             .iter()
             .map(|(key, job)| {
                 Ok(MigrationImage {
-                    digest: page_digest(writer.db(), job.schema.layout)?,
+                    payload: MigrationPayload::Digest(page_digest(writer.db(), job.schema.layout)?),
                     relation: key.relation.0,
                     layout: job.schema.layout,
                 })
@@ -155,9 +164,15 @@ impl ReleaseMigration {
         let mut schemas = Schema::derive(plan).map_err(Error::Format)?;
         let mut jobs = BTreeMap::new();
         for entry in image {
-            if page_digest(writer.db(), entry.layout)? != entry.digest {
-                return Err(STALE);
-            }
+            let replay = match entry.payload {
+                MigrationPayload::Digest(digest)
+                    if page_digest(writer.db(), entry.layout)? == digest =>
+                {
+                    None
+                }
+                MigrationPayload::Digest(_) => return Err(STALE),
+                MigrationPayload::Rows(rows) => Some(rows),
+            };
             let relation = RelationId(entry.relation);
             let mut schema = schemas.remove(&relation).ok_or(STALE)?;
             schema.layout = entry.layout;
@@ -168,6 +183,7 @@ impl ReleaseMigration {
                     relation,
                 },
                 Job {
+                    replay,
                     schema,
                     sources: Default::default(),
                     indexes: vec![],
@@ -190,6 +206,24 @@ impl ReleaseMigration {
         limit: u32,
         mut transform: impl FnMut(RelationId, BTreeMap<RelationId, Row>, &[Index]) -> Result<Row>,
     ) -> Result<bool> {
+        self.turn_with_labels(store, limit, |dest, sources, indexes, _| {
+            transform(dest, sources, indexes)
+        })
+    }
+
+    /// Commits new class numbers and their atoms with the page that uses them.
+    pub fn turn_with_labels(
+        &mut self,
+        store: &mut Store,
+        limit: u32,
+        mut transform: impl FnMut(
+            RelationId,
+            BTreeMap<RelationId, Row>,
+            &[Index],
+            &mut Vec<(u32, commonfabric_core_kernel::FactoredLabel)>,
+        ) -> Result<Row>,
+    ) -> Result<bool> {
+        let mut additions = Vec::new();
         if limit == 0 {
             return Err(STALE);
         }
@@ -238,7 +272,7 @@ impl ReleaseMigration {
                             db.query(sql, params![dest.lineage.0, dest.relation.0, id], |r| {
                                 Ok((r.get::<_, u32>(0)?, r.get::<_, i64>(1)?))
                             })?;
-                        let row = transform(dest.relation, sources, &job.indexes)?;
+                        let row = transform(dest.relation, sources, &job.indexes, &mut additions)?;
                         for (class, position) in deadlines {
                             let preserved =
                                 crate::labels::row_label_positions(&row).any(|(p, c)| {
@@ -269,8 +303,24 @@ impl ReleaseMigration {
                 }
                 if !changes.is_empty() {
                     apply_page(w, dest, job.schema.layout, &changes)?;
-                    steps::Step::Page(dest.lineage.0, dest.relation.0, job.schema.layout, changes)
-                        .record(db)?;
+                    let step = if additions.is_empty() {
+                        steps::Step::Page(
+                            dest.lineage.0,
+                            dest.relation.0,
+                            job.schema.layout,
+                            changes,
+                        )
+                    } else {
+                        let dictionary = steps::Dictionary::append(w, &additions)?;
+                        steps::Step::LabeledPage(
+                            dest.lineage.0,
+                            dest.relation.0,
+                            job.schema.layout,
+                            changes,
+                            dictionary,
+                        )
+                    };
+                    step.record(db)?;
                 }
                 Ok(self.scans.is_empty() && self.dirty(db, 1)?.is_none())
             })
@@ -301,6 +351,25 @@ impl ReleaseMigration {
         plan: &ExecutablePlan,
     ) -> Result<()> {
         for (&key, job) in &self.jobs {
+            if let Some(rows) = &job.replay {
+                let schema = &job.schema;
+                let name = schema.table(key);
+                if let Some((existing, _)) = catalog.layouts.get(&schema.layout) {
+                    if *existing != name || staged_rows(db, catalog, key, schema)? != *rows {
+                        return Err(STALE);
+                    }
+                } else {
+                    db.batch(
+                        "CREATE TABLE IF NOT EXISTS release_spares(
+                        lineage BLOB, relation INTEGER, generation INTEGER, schema BLOB NOT NULL,
+                        PRIMARY KEY(lineage,relation,generation)) WITHOUT ROWID",
+                    )?;
+                    stage_table(db, catalog, plan, key, schema)?;
+                    for row in rows {
+                        rows::upsert(db, catalog, &name, &name, schema, row)?;
+                    }
+                }
+            }
             if catalog
                 .layouts
                 .get(&job.schema.layout)
@@ -423,6 +492,23 @@ pub(super) fn apply_page(
         db.execute(&format!("DELETE FROM {name}_dirty WHERE id=?"), [id])?;
     }
     Ok(())
+}
+
+fn staged_rows(
+    db: &Database,
+    catalog: &Catalog,
+    key: RelationKey,
+    schema: &Schema,
+) -> Result<Vec<Row>> {
+    let name = schema.table(key);
+    let select = format!(
+        "SELECT {} FROM {name} ORDER BY id",
+        schema.value_columns().join(", ")
+    );
+    rows::select_rows(db, &select, [], schema)?
+        .into_iter()
+        .map(|raw| raw.decode(db, catalog, &name, schema))
+        .collect()
 }
 
 fn stage_table(
@@ -639,4 +725,30 @@ pub(super) fn reclaim_page(w: &Writer<'_>, lineage: LineageId, limit: u32) -> Re
         }
         Ok(true)
     })
+}
+
+#[test]
+fn format_six_images_distinguish_rows_from_page_digests() -> Result<()> {
+    let row = Row {
+        id: [3; 32],
+        owner: [4; 32],
+        issuer: None,
+        partition: 0,
+        labels: Default::default(),
+        expiry: None,
+        version: 1,
+        occurrence: None,
+        fields: [(1, crate::schema::Value::Int(2))].into(),
+        field_labels: Default::default(),
+        reference_labels: Default::default(),
+        visibility: [(crate::schema::Index::Owner, 0)].into(),
+    };
+    let legacy = to_bytes(&(1u32, 2u32, vec![row; 32]))?;
+    let image: MigrationImage = from_bytes(&legacy)?;
+    assert!(matches!(&image.payload, MigrationPayload::Rows(rows) if rows.len() == 32));
+    assert_eq!(to_bytes(&image)?, legacy);
+    let digest = to_bytes(&(1u32, 2u32, [9u8; 32]))?;
+    let image: MigrationImage = from_bytes(&digest)?;
+    assert!(matches!(image.payload, MigrationPayload::Digest(id) if id == [9;32]));
+    Ok(())
 }

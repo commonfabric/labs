@@ -10,7 +10,7 @@ use super::*;
 
 #[derive(Clone)]
 pub(super) struct Classes {
-    shapes: Vec<FactoredLabel>,
+    pub(super) shapes: Vec<FactoredLabel>,
     ids: std::collections::HashMap<FactoredLabel, u32>,
 }
 

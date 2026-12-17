@@ -36,6 +36,21 @@ type Drains = std::collections::BTreeMap<Stream, std::sync::Weak<Mutex<()>>>;
 
 pub struct Catalog(Mutex<Connection>, Mutex<Drains>);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RuleCut {
+    pub source: SpaceId,
+    pub generation: u64,
+    pub position: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingRule {
+    pub id: i64,
+    pub consumer: SpaceId,
+    pub cut: RuleCut,
+    pub writer: super::routing::RuleWriter,
+}
+
 pub struct Active {
     pub id: SpaceId,
     pub owner: SpaceId,
@@ -600,37 +615,43 @@ impl Catalog {
         Ok(())
     }
 
-    pub(super) fn queued_through(&self) -> HostResult<i64> {
-        Ok(self
-            .db()
-            .query_row("SELECT coalesce(max(id),0) FROM rule_queue", [], |r| {
-                r.get(0)
-            })?)
-    }
-
-    pub(super) fn pending_rules(
-        &self,
-        consumer: SpaceId,
-        source: Option<SpaceId>,
-        recovered: i64,
-    ) -> HostResult<Vec<(i64, super::routing::RuleWriter)>> {
+    pub(super) fn pending_rules(&self, cut: Option<RuleCut>) -> HostResult<Vec<PendingRule>> {
         let db = self.db();
         let mut stmt = db.prepare_cached(
-            "SELECT id,writer FROM rule_queue WHERE consumer=? AND (source=? OR id<=?) ORDER BY id",
+            "SELECT id,consumer,source,generation,position,writer FROM rule_queue
+             WHERE ?1 IS NULL OR (source=?1 AND generation=?2 AND position=?3) ORDER BY id",
         )?;
-        stmt.query_map(params![consumer, source, recovered], |r| {
-            Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?))
-        })?
-        .map(|row| {
-            let (id, bytes) = row?;
-            Ok((id, rmp_serde::from_slice(&bytes)?))
-        })
-        .collect()
+        let mut rows = stmt.query(params![
+            cut.map(|c| c.source),
+            cut.map(|c| c.generation),
+            cut.map(|c| c.position)
+        ])?;
+        let mut causes = Vec::new();
+        while let Some(row) = rows.next()? {
+            causes.push(PendingRule {
+                id: row.get(0)?,
+                consumer: row.get(1)?,
+                cut: RuleCut {
+                    source: row.get(2)?,
+                    generation: row.get(3)?,
+                    position: row.get(4)?,
+                },
+                writer: rmp_serde::from_slice(&row.get::<_, Vec<u8>>(5)?)?,
+            });
+        }
+        Ok(causes)
     }
 
-    pub(super) fn finish_rule(&self, id: i64) -> HostResult<()> {
-        self.db()
-            .execute("DELETE FROM rule_queue WHERE id=?", [id])?;
+    pub(super) fn finish_rules(&self, ids: &[i64]) -> HostResult<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM rule_queue WHERE id=?", [id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 

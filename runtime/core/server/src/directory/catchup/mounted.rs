@@ -10,7 +10,11 @@ use crate::directory::{
 use std::sync::{Arc, Mutex};
 
 trait Bound: Send {
-    fn refresh(&mut self, live: Option<(SpaceId, &mut binding::Store)>) -> HostResult<()>;
+    fn refresh(
+        &mut self,
+        live: Option<(SpaceId, &mut binding::Store)>,
+        inputs: Option<&BTreeSet<SpaceId>>,
+    ) -> HostResult<()>;
     fn start(&mut self) -> HostResult<Pending>;
 }
 
@@ -20,11 +24,28 @@ struct Projection<E> {
 }
 
 impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
-    fn refresh(&mut self, live: Option<(SpaceId, &mut binding::Store)>) -> HostResult<()> {
+    fn refresh(
+        &mut self,
+        live: Option<(SpaceId, &mut binding::Store)>,
+        inputs: Option<&BTreeSet<SpaceId>>,
+    ) -> HostResult<()> {
         let mut state = self.state.lock().unwrap();
         let (cold, engine) = &mut *state;
+        // A ranked turn advances only the inputs reached from this cause.
+        // Other inputs keep their previous watermarks until their own turn.
+        let mut selected;
+        let nodes = if let Some(inputs) = inputs {
+            selected = self.nodes.as_ref().clone();
+            let leaf = selected.last_mut().expect("mounted projection");
+            let id = leaf.id;
+            leaf.inputs.retain(|i| inputs.contains(&i.source.0));
+            selected.retain(|n| n.id == id || inputs.contains(&n.id));
+            &selected
+        } else {
+            self.nodes.as_ref()
+        };
         cold.execute(
-            &self.nodes,
+            nodes,
             Demand::Sustained,
             crate::lifecycle::now(),
             engine,
@@ -122,6 +143,9 @@ impl Mounted {
             let Some(hub) = self.hubs.get(&id) else {
                 return Ok(true);
             };
+            if host.waves.lock().unwrap().contains_key(&id) {
+                return Ok(false);
+            }
             let Some(turn) = host.available(id) else {
                 return Ok(false);
             };
@@ -203,7 +227,12 @@ impl Shared {
             {
                 return Err("Projection rebound during catch-up".into());
             }
-            self.refresh_bound(space, &hub, ancestor.as_mut().map(|turn| &mut *turn.slot))?;
+            self.refresh_bound(
+                space,
+                &hub,
+                ancestor.as_mut().map(|turn| &mut *turn.slot),
+                None,
+            )?;
         }
         Ok(())
     }
@@ -212,10 +241,11 @@ impl Shared {
         &self,
         id: SpaceId,
         slot: &mut SpaceSlot,
+        inputs: Option<&BTreeSet<SpaceId>>,
     ) -> HostResult<()> {
         let hub = self.cold.lock().unwrap().hubs.get(&id).cloned();
         if let Some(hub) = hub {
-            self.refresh_bound(id, &hub, Some(slot))?;
+            self.refresh_bound(id, &hub, Some(slot), inputs)?;
         }
         Ok(())
     }
@@ -225,6 +255,7 @@ impl Shared {
         space: SpaceId,
         hub: &Mutex<Hub>,
         slot: Option<&mut SpaceSlot>,
+        inputs: Option<&BTreeSet<SpaceId>>,
     ) -> HostResult<()> {
         let mut hub = hub.lock().unwrap();
         // Dropping the permit interrupts a paused worker. The state
@@ -234,7 +265,7 @@ impl Shared {
         if let Some(slot) = slot.filter(|slot| slot.live.is_some()) {
             slot.update(|mut live| {
                 let mut store = live.core.into_store()?;
-                hub.bound.refresh(Some((space, &mut store)))?;
+                hub.bound.refresh(Some((space, &mut store)), inputs)?;
                 live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
                     store,
                     self.policy.sender_role,
@@ -245,7 +276,7 @@ impl Shared {
                 Ok(live)
             })?;
         } else {
-            hub.bound.refresh(None)?;
+            hub.bound.refresh(None, inputs)?;
         }
         Ok(())
     }

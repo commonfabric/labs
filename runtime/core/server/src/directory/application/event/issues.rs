@@ -93,17 +93,21 @@ impl Live {
             {
                 self = self.prepare_actor(actor, target.instance, &installed, settings)?;
                 let fired;
-                (self, fired) = self.evaluate_issues(
+                let deferred;
+                (self, fired, deferred) = self.evaluate_issues(
                     peer,
                     actor,
                     (target.instance, &installed),
                     None,
-                    Some(batch),
+                    (Some(batch), None),
                     settings,
                 )?;
                 changed |= fired;
                 if fired {
                     self.publish_response(target.instance)?;
+                }
+                if deferred.is_some() {
+                    continue;
                 }
                 outcome = "delivered";
             }
@@ -128,53 +132,33 @@ impl Live {
     /// its live delegation chain and write bound.
     pub(in crate::directory) fn fire_space_issues(
         mut self,
-        writer: &RuleWriter,
+        cause: &crate::directory::catalog::PendingRule,
         peer: Option<&Peer>,
+        current: bool,
         settings: &CreationPolicy,
-    ) -> HostResult<Self> {
+    ) -> HostResult<(Self, Option<u64>)> {
+        let writer = &cause.writer;
         let actor = writer.actor;
-        if !self.core.role(actor).is_some_and(Role::can_write)
+        if !current
+            || !self.core.role(actor).is_some_and(Role::can_write)
             || (writer.session.is_some() && peer.is_none())
             || peer.is_some_and(|p| {
                 !p.access(&self).is_some_and(Role::can_write) || p.verified.live(now()).is_err()
             })
         {
-            self = self.with_ingress(settings)?;
-            let time = now() as i64;
-            let target = EventTarget {
-                instance: self.instance,
-                handler: ISSUE_SCAN,
-                owning_row: None,
-            };
-            let Some(Admission::New(entry)) = self
-                .application
-                .reserved()?
-                .admit(actor, target, None, time, time)?
-            else {
-                return Err("Missing refusal ingress".into());
-            };
-            let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
-            let mut store = self.core.into_store()?;
-            let overlay = EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
-                ReasonClass::Policy,
-            )));
-            let mut effects = Effects::default();
-            effects.refused_writer = writer.proof.clone();
-            let report = commit(
-                &mut store,
-                &mut self.application.sequencing,
-                &self.application.effects,
-                None,
-                queued,
-                (overlay, vec![], effects),
-                None,
-            )?;
-            let store =
-                Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
-            self.core = SpaceInstance::open(store, settings.sender_role)?;
-            settings.configure(&mut self.core);
-            return Ok(self);
+            let mut targets =
+                crate::directory::restore::queued_issues(self.core.store().path(), cause.id)?;
+            if targets.is_empty() {
+                targets.push(EventTarget {
+                    instance: self.instance,
+                    handler: ISSUE_SCAN,
+                    owning_row: None,
+                });
+            }
+            self = self.refuse_issues(writer, targets, settings)?;
+            return Ok((self, None));
         }
+        let mut retry = None;
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
@@ -198,10 +182,70 @@ impl Live {
             let target = *id.as_bytes();
             self = self.prepare_actor(actor, target, &installed, settings)?;
             let changed;
-            (self, changed) = self.fire_issues(peer, actor, target, &installed, None, settings)?;
+            let deferred;
+            (self, changed, deferred) = self.evaluate_issues(
+                peer,
+                actor,
+                (target, &installed),
+                None,
+                (None, Some(cause.id)),
+                settings,
+            )?;
+            retry = retry.into_iter().chain(deferred).min();
             if changed {
                 self.publish_response(target)?;
             }
+        }
+        if retry.is_none() {
+            // A newer projection may have withdrawn a deferred candidate.
+            let remaining =
+                crate::directory::restore::queued_issues(self.core.store().path(), cause.id)?;
+            self = self.refuse_issues(writer, remaining, settings)?;
+        }
+        Ok((self, retry))
+    }
+
+    fn refuse_issues(
+        mut self,
+        writer: &RuleWriter,
+        targets: Vec<EventTarget>,
+        settings: &CreationPolicy,
+    ) -> HostResult<Self> {
+        let actor = writer.actor;
+        for target in targets {
+            self = self.with_ingress(settings)?;
+            let time = now() as i64;
+
+            let Some(Admission::New(entry)) = self.application.reserved()?.admit(
+                actor,
+                target,
+                target.owning_row.map(|key| key.to_vec()),
+                time,
+                time,
+            )?
+            else {
+                return Err("Missing refusal ingress".into());
+            };
+            let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
+            let mut store = self.core.into_store()?;
+            let overlay = EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                ReasonClass::Policy,
+            )));
+            let mut effects = Effects::default();
+            effects.refused_writer = writer.proof.clone();
+            let report = commit(
+                &mut store,
+                &mut self.application.sequencing,
+                &self.application.effects,
+                None,
+                queued,
+                (overlay, vec![], effects),
+                None,
+            )?;
+            let store =
+                Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+            self.core = SpaceInstance::open(store, settings.sender_role)?;
+            settings.configure(&mut self.core);
         }
         Ok(self)
     }
@@ -215,7 +259,15 @@ impl Live {
         view: Option<ViewId>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
-        self.evaluate_issues(peer, actor, (instance, installed), view, None, settings)
+        let (live, changed, _) = self.evaluate_issues(
+            peer,
+            actor,
+            (instance, installed),
+            view,
+            (None, None),
+            settings,
+        )?;
+        Ok((live, changed))
     }
 
     fn evaluate_issues(
@@ -224,9 +276,10 @@ impl Live {
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
-        source: Option<u64>,
+        (source, cause): (Option<u64>, Option<i64>),
         settings: &CreationPolicy,
-    ) -> HostResult<(Self, bool)> {
+    ) -> HostResult<(Self, bool, Option<u64>)> {
+        let mut retry = None;
         let plan = &installed.plan;
         let verified =
             commonfabric_core_verify::verify_plan(plan).map_err(|_| "Invalid issue plan")?;
@@ -338,6 +391,7 @@ impl Live {
                 let writers = crate::directory::restore::issue_writers(
                     self.core.store().path(),
                     source,
+                    cause,
                     &RuleWriter::new(actor, peer),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;
@@ -349,8 +403,9 @@ impl Live {
                     }
                     let used = usage.entry(shape.clone()).or_default();
                     if *used >= rule.budget.effects as usize {
-                        // Leave the key unmarked so the latest state can
-                        // supply it again in a subsequent interval.
+                        // The cause owns this key until a later interval or refusal.
+                        let deadline = (window + 1).saturating_mul(interval);
+                        retry = retry.into_iter().chain([deadline]).min();
                         continue;
                     }
                     self = self.with_ingress(settings)?;
@@ -493,6 +548,9 @@ impl Live {
                         prepared,
                         peer.map(|p| (p, None, self.generation)),
                     )?;
+                    if report.outcomes.iter().any(|(_, o)| o.applied()) {
+                        crate::directory::restore::materialized_issue(store.path(), target)?;
+                    }
                     self.application.pending |= !report.outbox.is_empty();
                     fired |= success && !report.changed.is_empty();
                     changed |= !report.changed.is_empty();
@@ -511,7 +569,7 @@ impl Live {
                 break;
             }
         }
-        Ok((self, changed))
+        Ok((self, changed, retry))
     }
 }
 

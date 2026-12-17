@@ -30,8 +30,24 @@ struct Installation {
     plans: Vec<Declaration>,
     #[serde(default)]
     receipt: Option<crate::kept::SaveReceipt>,
-    #[serde(with = "serde_bytes")]
-    ingress_bound: [u8; 8],
+    #[serde(default, with = "serde_bytes", skip_serializing_if = "Option::is_none")]
+    ingress_bound: Option<[u8; 8]>,
+}
+
+impl Installation {
+    fn canonical(&self, evidence: &[u8]) -> Result<bool> {
+        if to_bytes(self)? == evidence {
+            return Ok(true);
+        }
+        // A three-element CFPS record omits both trailing fields.
+        Ok(self.ingress_bound.is_none()
+            && self.receipt.is_none()
+            && to_bytes(&(
+                &self.compiler_version,
+                serde_bytes::Bytes::new(&self.bundle),
+                &self.plans,
+            ))? == evidence)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -101,7 +117,7 @@ impl<'a> SourceInstall<'a> {
         };
         let evidence = to_bytes(&Installation {
             receipt: receipt.clone(),
-            ingress_bound: [0; 8],
+            ingress_bound: Some([0; 8]),
             compiler_version: record.compiler_version.clone(),
             bundle: bundle.encode()?,
             plans: plans
@@ -183,8 +199,10 @@ impl Sequencer<'_> {
             return Err(invalid());
         }
         let saved: Installation = from_bytes(evidence)?;
-        let bound = u64::from_le_bytes(saved.ingress_bound);
-        if bound < event.ingress || to_bytes(&saved)? != evidence {
+        let bound = saved
+            .ingress_bound
+            .map_or(event.ingress, u64::from_le_bytes);
+        if bound < event.ingress || !saved.canonical(evidence)? {
             return Err(invalid());
         }
         let bundle = SourceBundle::decode(&saved.bundle)?;
@@ -263,7 +281,7 @@ impl Sequencer<'_> {
         let bound = crate::events::reserved_bound(self.store())?.max(install.event.ingress);
         let evidence = install.event.evidence.as_mut().expect("save payload");
         let mut saved: Installation = from_bytes(evidence)?;
-        saved.ingress_bound = bound.to_le_bytes();
+        saved.ingress_bound = Some(bound.to_le_bytes());
         *evidence = to_bytes(&saved)?;
         self.commit_source(install, image, bound)
     }
@@ -327,4 +345,20 @@ impl Sequencer<'_> {
             None => self.submit(vec![event], &mut accept, options),
         }
     }
+}
+
+#[test]
+fn source_evidence_accepts_both_legacy_record_lengths() -> Result<()> {
+    let bundle = serde_bytes::Bytes::new(b"bundle");
+    let plans: Vec<Declaration> = vec![];
+    for evidence in [
+        to_bytes(&("compiler", bundle, &plans))?,
+        to_bytes(&("compiler", bundle, &plans, None::<crate::kept::SaveReceipt>))?,
+    ] {
+        let saved: Installation = from_bytes(&evidence)?;
+        assert!(saved.canonical(&evidence)?);
+        assert!(saved.ingress_bound.is_none());
+        assert!(saved.receipt.is_none());
+    }
+    Ok(())
 }

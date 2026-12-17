@@ -506,7 +506,7 @@ impl<'a> Sequencer<'a> {
         )
     }
 
-    /// Replays a retained batch into a destination at the preceding state.
+    /// Replays a retained batch or resumes its trailing steps at the same head.
     /// The caller supplies the destination schema for the batch. The handler
     /// reruns accepted pattern events with the persisted executable and evidence.
     /// Space verbs restore the changes recorded by their settlement.
@@ -525,6 +525,27 @@ impl<'a> Sequencer<'a> {
         ) -> Result<EventOverlay>,
         options: BatchOptions<'_>,
     ) -> Result<BatchReport> {
+        if !self.state.holds(self.store)? {
+            return Err(Error::Format("Stale replay writer"));
+        }
+        if self.durable().generation == generation && self.durable().batch == batch {
+            let expected = read_batch(source, generation, batch)?
+                .ok_or(Error::Format("Replay batch is missing from the source log"))?;
+            if self
+                .store
+                .read(|s| read_batch(s, generation, batch))?
+                .as_ref()
+                != Some(&expected)
+            {
+                return Err(Error::Format("Conflicting replay head"));
+            }
+            crate::binding::steps::replay(self.store, source, generation, batch)?;
+            // The durable batch already released its effects and acknowledgments.
+            return Ok(BatchReport {
+                durable: self.durable().clone(),
+                ..Default::default()
+            });
+        }
         if self.durable().generation != generation
             || self.durable().batch.checked_add(1) != Some(batch)
         {

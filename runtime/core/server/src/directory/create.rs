@@ -561,8 +561,8 @@ pub(crate) struct Shared {
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
     pub(super) federation: super::federation::Federation,
-    pub(super) recovered_rules: i64,
-    pub(super) waves: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
+    pub(super) waves: Mutex<BTreeMap<SpaceId, Arc<tokio_util::sync::CancellationToken>>>,
+    pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -718,9 +718,8 @@ impl Directory {
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
-        let recovered_rules = catalog.queued_through()?;
         let shared = Arc::new_cyclic(|weak| Shared {
-            recovered_rules,
+            failed_effects: Default::default(),
             weak: weak.clone(),
             file_deadlines: Default::default(),
             #[cfg(test)]
@@ -749,9 +748,12 @@ impl Directory {
             following: Default::default(),
             _lock: lock,
         });
+        shared.recover_rules()?;
         for id in resume {
-            let turn = shared.lease(id).try_turn().unwrap();
-            shared.deliver(turn);
+            let host = shared.clone();
+            shared.tasks.spawn(async move {
+                host.deliver(host.turn(id).await);
+            });
         }
         let sweeper = Sweeper::start(shared.clone())?;
         Ok(Self { shared, sweeper })
@@ -1037,6 +1039,15 @@ impl SpaceSlot {
     }
 
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
+        self.wake_for(directory, id, None)
+    }
+
+    pub(super) fn wake_for(
+        &mut self,
+        directory: &Shared,
+        id: SpaceId,
+        inputs: Option<&BTreeSet<SpaceId>>,
+    ) -> HostResult<()> {
         self.discover(&directory.root, id)?;
         if self.live.is_none() {
             match self.record {
@@ -1044,16 +1055,17 @@ impl SpaceSlot {
                 Registration::Deleted | Registration::Unknown => return Ok(()),
                 Registration::Fenced => return Err("Space needs recovery".into()),
             }
-            directory.catch_up(id)?;
+            if let Some(inputs) = inputs {
+                directory.refresh_open(id, self, Some(inputs))?;
+            } else {
+                directory.catch_up(id)?;
+            }
             if let Some(live) =
                 self.open(&directory.root, &directory.policy, id, &directory.effects)?
             {
                 let mut live = live;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
-                if directory.recovered_rules != 0 {
-                    live = directory.drain_rule_queue(live, None, None)?;
-                }
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {

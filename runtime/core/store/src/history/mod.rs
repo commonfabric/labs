@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod branch;
+pub(crate) use branch::branch_ingress;
 mod policy;
 mod recovery;
 mod undo;

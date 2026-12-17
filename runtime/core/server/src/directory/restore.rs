@@ -604,9 +604,13 @@ fn install_origins(database: &Path) -> HostResult<()> {
       DROP TRIGGER IF EXISTS remember_issue_source;
       DROP TABLE IF EXISTS issue_scans;
       CREATE TABLE IF NOT EXISTS issue_writers(target BLOB PRIMARY KEY,writer BLOB NOT NULL);
-      CREATE TRIGGER IF NOT EXISTS consume_issue_writer AFTER INSERT ON events
+      DROP TRIGGER IF EXISTS consume_issue_writer;
+      CREATE TABLE IF NOT EXISTS queued_issues(
+        target BLOB PRIMARY KEY, cause INTEGER NOT NULL, instance BLOB, handler INTEGER, marker BLOB);
+      CREATE INDEX IF NOT EXISTS issue_cause ON queued_issues(cause);
+      CREATE TRIGGER IF NOT EXISTS consume_queued_issue AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
-      BEGIN DELETE FROM issue_writers WHERE target=NEW.target; END;
+      BEGIN DELETE FROM queued_issues WHERE target=NEW.target; END;
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
@@ -646,6 +650,7 @@ fn install_origins(database: &Path) -> HostResult<()> {
 pub(super) fn issue_writers(
     database: &Path,
     batch: Option<u64>,
+    cause: Option<i64>,
     writer: &super::routing::RuleWriter,
     targets: impl Iterator<Item = EventTarget>,
 ) -> HostResult<Vec<super::routing::RuleWriter>> {
@@ -659,12 +664,19 @@ pub(super) fn issue_writers(
             "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
             params![key, bytes],
         )? == 1
-            && let Some(batch) = batch
         {
-            tx.execute(
-                "INSERT OR IGNORE INTO issue_sources VALUES(?,?)",
-                params![key, batch],
-            )?;
+            if let Some(batch) = batch {
+                tx.execute(
+                    "INSERT OR IGNORE INTO issue_sources VALUES(?,?)",
+                    params![key, batch],
+                )?;
+            }
+            if let Some(id) = cause {
+                tx.execute(
+                    "INSERT INTO queued_issues VALUES(?,?,?,?,?)",
+                    params![key, id, target.instance, target.handler, target.owning_row],
+                )?;
+            }
         }
         let stored: Vec<u8> = tx.query_row(
             "SELECT writer FROM issue_writers WHERE target=?",
@@ -675,6 +687,32 @@ pub(super) fn issue_writers(
     }
     tx.commit()?;
     Ok(writers)
+}
+
+pub(super) fn queued_issues(database: &Path, cause: i64) -> HostResult<Vec<EventTarget>> {
+    let db = reader(database)?;
+    let mut stmt = db.prepare(
+        "SELECT instance,handler,marker FROM queued_issues WHERE cause=? ORDER BY target",
+    )?;
+    Ok(stmt
+        .query_map([cause], |row| {
+            Ok(EventTarget {
+                instance: row.get(0)?,
+                handler: row.get(1)?,
+                owning_row: row.get(2)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+// A refused commit has no materialized marker. Keep the writer pin so
+// another scan cannot retry the same key under a different principal.
+pub(super) fn materialized_issue(database: &Path, target: EventTarget) -> HostResult<()> {
+    space_writer(database)?.execute(
+        "DELETE FROM issue_writers WHERE target=?",
+        [target.encode()],
+    )?;
+    Ok(())
 }
 
 struct Origin {
@@ -1158,8 +1196,13 @@ mod tests {
                 commonfabric_core_store::events::PrincipalId([batch as u8; 32]),
                 None,
             );
-            let writers =
-                issue_writers(&path, Some(batch), &writer, markers.into_iter().map(target))?;
+            let writers = issue_writers(
+                &path,
+                Some(batch),
+                None,
+                &writer,
+                markers.into_iter().map(target),
+            )?;
             assert_eq!(writers[0].actor.0, [10; 32]);
             assert!(writers.iter().skip(1).all(|w| w == &writer));
             db.execute(

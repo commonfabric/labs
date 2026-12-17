@@ -84,6 +84,7 @@ impl Invalidation {
     }
 }
 
+#[derive(Clone)]
 pub struct BoundRange {
     pub relation: RelationKey,
     pub index: Index,
@@ -93,6 +94,7 @@ pub struct BoundRange {
     pub upper: Vec<Option<Value>>,
 }
 
+#[derive(Clone)]
 pub struct Input {
     pub source: Export,
     pub ranges: Vec<BoundRange>,
@@ -353,6 +355,7 @@ fn source_batch(
     Ok(start)
 }
 
+#[derive(Clone)]
 pub struct Node {
     pub id: SpaceId,
     pub path: PathBuf,

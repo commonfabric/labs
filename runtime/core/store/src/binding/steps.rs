@@ -12,6 +12,7 @@ pub(crate) enum Step {
         BTreeMap<u32, Vec<u32>>,
     ),
     Page([u8; 32], u32, u32, Vec<([u8; 32], Option<Row>)>),
+    LabeledPage([u8; 32], u32, u32, Vec<([u8; 32], Option<Row>)>, Dictionary),
     Reclaim([u8; 32], u32),
     Fork(u64, u64),
     Branch(
@@ -20,6 +21,85 @@ pub(crate) enum Step {
         #[serde(with = "serde_bytes")] Vec<u8>,
         Vec<serde_bytes::ByteBuf>,
     ),
+    ReservedBranch(
+        u64,
+        u64,
+        #[serde(with = "serde_bytes")] Vec<u8>,
+        Vec<serde_bytes::ByteBuf>,
+        u64,
+    ),
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Dictionary {
+    prior: [i64; 2],
+    atoms: Vec<(u32, serde_bytes::ByteBuf)>,
+    classes: Vec<(u32, serde_bytes::ByteBuf)>,
+}
+
+impl Dictionary {
+    pub(super) fn append(
+        w: &Writer<'_>,
+        additions: &[(u32, commonfabric_core_kernel::FactoredLabel)],
+    ) -> Result<Self> {
+        let db = w.db();
+        let head = |table| -> Result<i64> {
+            Ok(db.query(
+                &format!("SELECT coalesce(max(id),-1) FROM {table}"),
+                [],
+                |r| r.get(0),
+            )?[0])
+        };
+        let atoms = head("label_atoms")?;
+        let classes = head("label_dict")?;
+        let invalid = |_| Error::Format("Invalid migration label");
+        let labels = crate::labels::LabelStore::load_db(&db.read_only()).map_err(invalid)?;
+        let mut tx = labels.batch_writer(w).map_err(invalid)?;
+        for (expected, shape) in additions {
+            if tx.intern_class_shape(shape).map_err(invalid)? != *expected {
+                return Err(Error::Format("Migration label ID changed"));
+            }
+        }
+        let suffix = |table, after: i64| {
+            db.query(
+                &format!("SELECT * FROM {table} WHERE id>? ORDER BY id"),
+                [after],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        serde_bytes::ByteBuf::from(r.get::<_, Vec<u8>>(1)?),
+                    ))
+                },
+            )
+        };
+        Ok(Self {
+            prior: [atoms, classes],
+            atoms: suffix("label_atoms", atoms)?,
+            classes: suffix("label_dict", classes)?,
+        })
+    }
+
+    fn apply(&self, db: &Database) -> Result<()> {
+        for (table, entries) in [("label_atoms", &self.atoms), ("label_dict", &self.classes)] {
+            for (id, bytes) in entries {
+                db.execute(
+                    &format!("INSERT INTO {table} VALUES (?,?)"),
+                    params![id, bytes.as_ref()],
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn advance_ingress(db: &Database, bound: u64) -> Result<()> {
+    if meta(db, "ingress_bound")? < bound {
+        db.execute(
+            "INSERT OR REPLACE INTO meta VALUES ('ingress_bound', ?)",
+            [bound.to_le_bytes()],
+        )?;
+    }
+    Ok(())
 }
 
 fn prefix(generation: u64, batch: u64) -> String {
@@ -67,7 +147,11 @@ impl Step {
                         .collect(),
                 )?;
             }
-            Self::Page(lineage, relation, layout, changes) => {
+            Self::Page(lineage, relation, layout, changes)
+            | Self::LabeledPage(lineage, relation, layout, changes, _) => {
+                if let Self::LabeledPage(.., dictionary) = self {
+                    dictionary.apply(w.db())?;
+                }
                 let key = RelationKey {
                     lineage: LineageId(*lineage),
                     relation: RelationId(*relation),
@@ -78,7 +162,14 @@ impl Step {
                 release::reclaim_page(w, LineageId(*lineage), *limit)?;
             }
             Self::Fork(id, base) => w.fork_branch(*id, *base)?,
-            Self::Branch(id, sequence, entry, blobs) => {
+            Self::Branch(id, sequence, entry, blobs)
+            | Self::ReservedBranch(id, sequence, entry, blobs, _) => {
+                let bound = if let Self::ReservedBranch(.., bound) = self {
+                    *bound
+                } else {
+                    crate::history::branch_ingress(entry)?
+                };
+                advance_ingress(w.db(), bound)?;
                 for bytes in blobs {
                     let hash = external_hash(bytes).ok_or(Error::Format("Invalid branch blob"))?;
                     retain_blob(w.db(), &hash, bytes)?;
@@ -134,7 +225,21 @@ pub(crate) fn replay(
             }
         } else {
             let step: Step = from_bytes(&bytes)?;
+            // Interleaved writers can reserve classes between a snapshot
+            // and this page. Restore the append-only prefix before its delta.
+            let prefix = if let Step::LabeledPage(.., dictionary) = &step {
+                Some(crate::space::replay::label_suffix(
+                    source,
+                    store,
+                    dictionary.prior,
+                )?)
+            } else {
+                None
+            };
             store.write_batch(|w| {
+                if let Some(prefix) = prefix {
+                    prefix(w)?;
+                }
                 step.apply(w)?;
                 w.db()
                     .execute("INSERT INTO meta VALUES (?,?)", params![key, bytes])?;

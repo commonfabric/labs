@@ -352,6 +352,14 @@ impl Shared {
             .collect::<Vec<_>>();
         let mut result: HostResult<()> = Err("No live rule connection".into());
         for peer in peers {
+            if !wake.revoked
+                && self
+                    .catalog
+                    .registered_watch(remote, &wake.cursor)?
+                    .is_none()
+            {
+                return Ok(());
+            }
             result = peer.push_watch(&self.catalog, wake);
             if result.is_ok() {
                 break;
@@ -406,9 +414,7 @@ impl Shared {
                     }
                     // The receiver can wait for another space to commit.
                     drop(turn);
-                    if wake.revoked || host.catalog.registered_watch(remote, &watch)?.is_some() {
-                        host.push_on_live_link(remote, &wake)?;
-                    }
+                    host.push_on_live_link(remote, &wake)?;
                     Ok(())
                 })
                 .await;
@@ -462,7 +468,15 @@ async fn revocation_cancels_a_registered_rule_even_on_a_quiet_cut() -> HostResul
 }
 
 #[test]
-fn short_release_connection_leaves_watch_push_and_revocation_live() -> HostResult<()> {
+fn fallback_delivers_only_while_the_watch_is_active() -> HostResult<()> {
+    for revoke in [false, true] {
+        fail_in_flight(revoke)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn fail_in_flight(revoke: bool) -> HostResult<()> {
     use crate::peers::{Control, Request};
     use commonfabric_core_identity::SigningKey;
     use std::{
@@ -484,19 +498,18 @@ fn short_release_connection_leaves_watch_push_and_revocation_live() -> HostResul
         };
         std::thread::scope(|scope| {
             let remote = scope.spawn(|| open(listener.accept().unwrap().0, 2, 1));
-            (open(socket, 1, 2), remote.join().unwrap())
+            let interrupt = socket.try_clone().unwrap();
+            (open(socket, 1, 2), remote.join().unwrap(), interrupt)
         })
     };
     let root = tempfile::tempdir()?;
     let dir = Directory::open(root.path(), Default::default())?;
     let host = &dir.shared;
-    let ((watch_link, _rx), (_receiver, calls)) = pair();
+    let ((release, _), (_short, first), interrupt) = pair();
+    host.track_watch(&release);
+    let ((watch_link, _rx), (_receiver, calls), _) = pair();
     let remote = watch_link.remote().digest();
     host.track_watch(&watch_link);
-    let ((release, _), short) = pair();
-    host.track_watch(&release);
-    drop(short);
-    drop(release);
     let watch = RuleWatch {
         source_space: [2; 32],
         consumer: [3; 32],
@@ -507,8 +520,18 @@ fn short_release_connection_leaves_watch_push_and_revocation_live() -> HostResul
     };
     host.catalog.register_consumer(remote, &watch)?;
     std::thread::scope(|scope| -> HostResult<()> {
+        let registration = watch.clone();
         scope.spawn(move || {
-            for revoked in [false, true] {
+            let _in_flight = first.recv_timeout(Duration::from_secs(5)).unwrap();
+            if revoke {
+                host.catalog
+                    .defer_revocation(remote, &registration)
+                    .unwrap();
+            }
+            interrupt.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        scope.spawn(move || {
+            for revoked in [false, true].into_iter().skip(usize::from(revoke)) {
                 calls
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap()
@@ -533,9 +556,15 @@ fn short_release_connection_leaves_watch_push_and_revocation_live() -> HostResul
                 revoked: false,
             },
         )?;
-        let current = host.catalog.registered_watch(remote, &watch)?.unwrap();
-        assert_eq!(current.acked_by_gen[&0].verified_through_batch, 1);
-        host.catalog.defer_revocation(remote, &current)?;
+        let current = if revoke {
+            assert!(host.catalog.pending_revocation(remote, &watch)?);
+            watch
+        } else {
+            let current = host.catalog.registered_watch(remote, &watch)?.unwrap();
+            assert_eq!(current.acked_by_gen[&0].verified_through_batch, 1);
+            host.catalog.defer_revocation(remote, &current)?;
+            current
+        };
         host.push_on_live_link(remote, &current.revocation())?;
         assert!(host.catalog.pending_ends(remote)?.is_empty());
         Ok(())

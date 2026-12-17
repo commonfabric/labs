@@ -59,6 +59,15 @@ enum Entry {
     },
 }
 
+pub(crate) fn branch_ingress(bytes: &[u8]) -> binding::Result<u64> {
+    match rmp_serde::from_slice(bytes)
+        .map_err(|_| binding::Error::Format("Invalid branch entry"))?
+    {
+        Entry::Event { event, .. } => Ok(event.ingress),
+        _ => Ok(0),
+    }
+}
+
 // LIFE-21. A tombstone shadows the base even when the main row reappears.
 pub struct Branch {
     identity: DatabaseIdentity,
@@ -175,7 +184,8 @@ impl Branch {
             let bytes = rmp_serde::to_vec(&entry)
                 .map_err(|_| binding::Error::Format("Cannot encode branch record"))?;
             let mut blobs = Vec::new();
-            if let Entry::Event { changes, .. } = &entry {
+            if let Entry::Event { event, changes, .. } = &entry {
+                binding::steps::advance_ingress(writer.db(), event.ingress)?;
                 for change in changes {
                     if let log::PriorRowState::Existed(prior) = &change.prior {
                         for field in prior.changed_fields.values() {
@@ -191,7 +201,14 @@ impl Branch {
                 }
             }
             writer.append_branch(self.id, self.next, &bytes)?;
-            binding::steps::Step::Branch(self.id, self.next, bytes, blobs).record(writer.db())?;
+            binding::steps::Step::ReservedBranch(
+                self.id,
+                self.next,
+                bytes,
+                blobs,
+                log::meta(writer.db(), "ingress_bound")?,
+            )
+            .record(writer.db())?;
             Ok(entry)
         })?;
         self.apply(store, entry)

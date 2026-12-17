@@ -67,11 +67,12 @@ impl<'a> Migration<'a> {
         // Interleaved writes can allocate new class IDs.
         let mut classes = Classes::open(store)?;
         let mut failure = None;
-        let result = self.stage.turn(
+        let result = self.stage.turn_with_labels(
             store,
             MigrationTurnBudget::default().max_rows,
-            |dest, sources, indexes| {
-                transform(
+            |dest, sources, indexes, additions| {
+                let first = classes.shapes.len();
+                let row = transform(
                     self.input,
                     &mut self.runner,
                     &mut classes,
@@ -82,15 +83,22 @@ impl<'a> Migration<'a> {
                 .map_err(|error| {
                     failure = Some(error);
                     binding::Error::Format("Release migration refused")
-                })
+                })?;
+                additions.extend(
+                    classes
+                        .shapes
+                        .iter()
+                        .enumerate()
+                        .skip(first)
+                        .map(|(id, shape)| (id as u32, shape.clone())),
+                );
+                Ok(row)
             },
         );
         if let Some(error) = failure {
             return Err(error);
         }
-        let ready = result?;
-        classes.persist(store)?;
-        Ok(ready)
+        Ok(result?)
     }
 
     pub fn finish(self) -> ReleaseMigration {
