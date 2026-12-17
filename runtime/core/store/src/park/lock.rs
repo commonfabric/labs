@@ -20,7 +20,7 @@ pub(crate) struct SpaceLock(File);
 impl Drop for SpaceLock {
     fn drop(&mut self) {
         // A fork can briefly hold a duplicate descriptor until exec closes it.
-        let _ = advisory(&self.0, false);
+        let _ = advisory(&self.0, false, false);
     }
 }
 
@@ -49,7 +49,7 @@ pub(crate) fn acquire(path: &Path) -> Result<(PathBuf, SpaceLock)> {
         .create(true)
         .truncate(false)
         .open(&path)?;
-    advisory(&lock, true)?;
+    advisory(&lock, true, true)?;
     Ok((path, SpaceLock(lock)))
 }
 
@@ -57,10 +57,12 @@ pub(crate) fn acquire(path: &Path) -> Result<(PathBuf, SpaceLock)> {
 // on byte zero survives closes of independent SQLite connections.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 #[allow(unsafe_code)]
-fn advisory(file: &File, acquire: bool) -> Result<()> {
+fn advisory(file: &File, acquire: bool, exclusive: bool) -> Result<()> {
     use std::os::fd::AsRawFd;
     let range = libc::flock {
-        l_type: if acquire {
+        l_type: if acquire && !exclusive {
+            libc::F_RDLCK
+        } else if acquire {
             libc::F_WRLCK
         } else {
             libc::F_UNLCK
@@ -82,12 +84,23 @@ fn advisory(file: &File, acquire: bool) -> Result<()> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn advisory(file: &File, acquire: bool) -> Result<()> {
+fn advisory(file: &File, acquire: bool, exclusive: bool) -> Result<()> {
     if !acquire {
         return Ok(file.unlock()?);
     }
-    file.try_lock().map_err(|error| match error {
+    (if exclusive {
+        file.try_lock()
+    } else {
+        file.try_lock_shared()
+    })
+    .map_err(|error| match error {
         std::fs::TryLockError::WouldBlock => Error::SpaceLocked,
         std::fs::TryLockError::Error(error) => error.into(),
     })
+}
+
+pub(crate) fn shared(path: &Path) -> Result<SpaceLock> {
+    let file = File::open(path)?;
+    advisory(&file, true, false)?;
+    Ok(SpaceLock(file))
 }

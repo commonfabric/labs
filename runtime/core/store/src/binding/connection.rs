@@ -53,6 +53,24 @@ pub struct Work {
     pub transactions: u64,
 }
 
+impl std::ops::AddAssign for Work {
+    fn add_assign(&mut self, other: Self) {
+        self.rows_read += other.rows_read;
+        self.pages_read += other.pages_read;
+        self.bytes_read += other.bytes_read;
+        self.wal_validation_bytes += other.wal_validation_bytes;
+        self.combined_builds += other.combined_builds;
+        self.transactions += other.transactions;
+        self.rows_decoded += other.rows_decoded;
+        self.rows_written += other.rows_written;
+        self.bytes_written += other.bytes_written;
+        self.syncs += other.syncs;
+        self.full_syncs += other.full_syncs;
+        self.read_steps += other.read_steps;
+        self.read_sorts += other.read_sorts;
+    }
+}
+
 pub(crate) struct Database {
     pub(super) changed_groups: std::cell::RefCell<super::aggregate::Changes>,
     pub(super) db: Connection,
@@ -94,7 +112,9 @@ impl Database {
     pub(super) fn open_lease(path: &Path) -> Result<Self> {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
         #[cfg(unix)]
-        if crate::park::lock::sidecar(path, "-shm").try_exists()? {
+        if crate::park::lock::sidecar(path, "-shm").try_exists()?
+            || !crate::park::lock::sidecar(path, "-wal").try_exists()?
+        {
             use std::os::unix::ffi::{OsStrExt, OsStringExt};
             let mut uri = b"file:".to_vec();
             for &byte in path.as_os_str().as_bytes() {
@@ -105,7 +125,12 @@ impl Database {
                     _ => uri.push(byte),
                 }
             }
-            uri.extend_from_slice(b"?readonly_shm=1");
+            // With no WAL, the space lock makes the main file immutable.
+            if crate::park::lock::sidecar(path, "-wal").try_exists()? {
+                uri.extend_from_slice(b"?readonly_shm=1");
+            } else {
+                uri.extend_from_slice(b"?immutable=1");
+            }
             return Self::open(
                 Path::new(&std::ffi::OsString::from_vec(uri)),
                 flags | OpenFlags::SQLITE_OPEN_URI,
@@ -196,21 +221,7 @@ impl Database {
     }
 
     pub(super) fn include_work(&self, other: Work) {
-        self.update(|work| {
-            work.rows_read += other.rows_read;
-            work.pages_read += other.pages_read;
-            work.bytes_read += other.bytes_read;
-            work.wal_validation_bytes += other.wal_validation_bytes;
-            work.combined_builds += other.combined_builds;
-            work.transactions += other.transactions;
-            work.rows_decoded += other.rows_decoded;
-            work.rows_written += other.rows_written;
-            work.bytes_written += other.bytes_written;
-            work.syncs += other.syncs;
-            work.full_syncs += other.full_syncs;
-            work.read_steps += other.read_steps;
-            work.read_sorts += other.read_sorts;
-        });
+        self.update(|work| *work += other);
     }
 
     pub(crate) fn read_only(&self) -> ReadOnlyDb<'_> {

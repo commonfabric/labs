@@ -25,6 +25,11 @@ use super::{
     wire::{self, Frame, Kind, fields, pack},
 };
 
+use super::{
+    federation::{decode, encode},
+    topology::{Origin, Topology},
+};
+
 type Waiters = BTreeMap<u64, (Kind, mpsc::Sender<Outcome<Vec<u8>>>)>;
 
 struct Writer {
@@ -82,7 +87,7 @@ impl Drop for Pending {
 }
 
 impl Pending {
-    fn wait(self) -> Outcome<Vec<u8>> {
+    pub(super) fn wait(self) -> Outcome<Vec<u8>> {
         self.reply
             .recv_timeout(self.peer.0.timeout)
             .map_err(disconnected)?
@@ -268,7 +273,7 @@ impl Peer {
         Ok(calls)
     }
 
-    fn send(&self, kind: Kind, body: Vec<u8>) -> Outcome<Pending> {
+    pub(super) fn send(&self, kind: Kind, body: Vec<u8>) -> Outcome<Pending> {
         self.send_all(kind, vec![body])?.pop().ok_or(Refusal)
     }
 
@@ -368,7 +373,11 @@ impl Peer {
         data: &[u8],
         now: impl FnOnce() -> u64,
     ) -> Outcome<RemoteMirror> {
-        let [terms, sig, rows] = fields(data)?;
+        let [terms, sig, rows, header] = fields(data)?;
+        let topology: Topology = decode(header)?;
+        topology
+            .check(q.visited_path(), q.stage.source_space)
+            .map_err(invalid)?;
         let lease = Lease::decode(terms)?;
         if lease.expires_at_ms > q.until_ms {
             return Err(Refusal);
@@ -379,8 +388,10 @@ impl Peer {
             resource: q.resource,
             grant: q.stage.viewer_clearance,
         };
-        let verified = verify_lease(self.remote(), lease, sig)?;
+        let verified = verify_lease(self.remote(), lease, sig, header)?;
         Ok(RemoteMirror {
+            topology,
+            visited_path: q.visited_path().to_vec(),
             id,
             scope,
             viewer: q.viewer().digest(),
@@ -392,25 +403,46 @@ impl Peer {
     }
 
     pub fn push(&self, delta: &Delta<Lease>) -> Outcome<Pending> {
+        let t = Topology::local(&delta.lease);
+        self.push_chained(delta, &t, Some(t.upstream_origins[0]))
+    }
+
+    pub fn push_chained(
+        &self,
+        delta: &Delta<Lease>,
+        t: &Topology,
+        origin: Option<Origin>,
+    ) -> Outcome<Pending> {
         self.send(
             Kind::Push,
-            pack(&[
-                &delta.encode()?,
-                &super::node::sign_lease(self, &delta.lease)?,
-            ])?,
+            super::node::delta_frame(self, delta, t, origin)?,
         )
     }
 
     pub fn heartbeat(&self, lease: &Lease) -> Outcome<Pending> {
+        self.heartbeat_chained(lease, &Topology::local(lease))
+    }
+
+    pub fn heartbeat_chained(&self, lease: &Lease, t: &Topology) -> Outcome<Pending> {
+        let header = encode(t)?;
         self.send(
             Kind::Heartbeat,
-            pack(&[&lease.encode()?, &super::node::sign_lease(self, lease)?])?,
+            pack(&[
+                &lease.encode()?,
+                &super::node::sign_lease(self, lease, &header)?,
+                &header,
+            ])?,
         )
     }
 
     pub fn repair(&self, gap: &RepairRequest) -> Outcome<Delta> {
+        Ok(self.repair_chained(gap)?.0)
+    }
+
+    pub fn repair_chained(&self, gap: &RepairRequest) -> Outcome<(Delta, Topology)> {
         let data = self.send(Kind::Repair, pack(&[&gap.encode()?])?)?.wait()?;
-        Ok(verify_delta(self.remote(), &data)?.1)
+        let (_, delta, t, _) = verify_delta(self.remote(), &data)?;
+        Ok((delta, t))
     }
 
     pub fn release(&self, space: Key, generation: u64, lease: Key) -> Outcome<()> {
@@ -480,6 +512,8 @@ impl Peer {
 /// Delivery state for one authenticated viewer and source generation.
 /// Apply notices under the same lock as reads, before acknowledging them.
 pub struct RemoteMirror {
+    topology: Topology,
+    visited_path: Vec<Key>,
     pub(super) id: Key,
     scope: Scope,
     viewer: Key,
@@ -490,6 +524,20 @@ pub struct RemoteMirror {
 }
 
 impl RemoteMirror {
+    pub fn topology(&self) -> &Topology {
+        &self.topology
+    }
+    pub fn retarget(
+        &mut self,
+        t: Topology,
+    ) -> Result<(), commonfabric_core_ir::plan::UnavailableReason> {
+        if let Err(e) = t.check(&self.visited_path, self.space) {
+            self.mirror.release();
+            return Err(e);
+        }
+        self.topology = t;
+        Ok(())
+    }
     pub fn scope(&self) -> Scope {
         self.scope
     }
@@ -504,8 +552,24 @@ impl RemoteMirror {
             return Err(Refusal);
         }
         match notice {
-            Notice::Push(id, d) if id == self.id => self.mirror.push(d, now),
-            Notice::Heartbeat(id, l) if id == self.id => self.mirror.heartbeat(l, now),
+            Notice::Push(id, d, t, _) if id == self.id => {
+                if t.check(&self.visited_path, self.space).is_err() {
+                    self.mirror.release();
+                    return Err(Refusal);
+                }
+                self.mirror.push(d, now)?;
+                self.topology = t;
+                Ok(())
+            }
+            Notice::Heartbeat(id, l, t) if id == self.id => {
+                if t.check(&self.visited_path, self.space).is_err() {
+                    self.mirror.release();
+                    return Err(Refusal);
+                }
+                self.mirror.heartbeat(l, now)?;
+                self.topology = t;
+                Ok(())
+            }
             Notice::Revoke {
                 space,
                 generation,

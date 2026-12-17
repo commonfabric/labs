@@ -142,6 +142,49 @@ fn read_range(
     Ok(changes)
 }
 
+impl Snapshot<'_> {
+    /// Apply the same key ordering to a current or transient row that a
+    /// durable change-index seek applies to a stored entry.
+    pub fn in_change_window(
+        &self,
+        relation: RelationKey,
+        row: &Row,
+        prefix: &[Option<Value>],
+        window: ChangeWindow<'_>,
+    ) -> Result<bool> {
+        if row.partition != window.partition
+            || row.visibility.get(&window.index) != Some(&window.visibility)
+        {
+            return Ok(false);
+        }
+        if prefix.is_empty() && window.lower.is_empty() && window.upper.is_empty() {
+            return Ok(true);
+        }
+        let schema = self.change_schema(relation)?;
+        let access = schema
+            .indexes
+            .get(&index_name(window.index))
+            .ok_or(Error::Format("Unknown change index"))?;
+        let values: Vec<_> = access
+            .keys
+            .iter()
+            .map(|&(column, _)| match column {
+                Column::Field(field) => row.fields.get(&field).cloned(),
+                Column::Owner => Some(Value::Ref(row.owner)),
+                Column::Id => Some(Value::Ref(row.id)),
+                Column::Occurrence => row.occurrence.clone().map(Value::Bytes),
+            })
+            .collect();
+        if !values.starts_with(prefix) {
+            return Ok(false);
+        }
+        let key = |v: &[Option<Value>]| Bound::new(relation, schema, access, v).map(|b| b.full);
+        let current = key(&values)?;
+        Ok((window.lower.is_empty() || current >= key(window.lower)?)
+            && (window.upper.is_empty() || current <= key(window.upper)?))
+    }
+}
+
 struct Bound {
     full: Vec<u8>,
     seek_len: usize,

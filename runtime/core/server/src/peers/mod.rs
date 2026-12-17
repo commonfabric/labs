@@ -2,6 +2,11 @@
 //! The host owns space routing, admission, clocks and the single writer.
 
 mod client;
+mod federation;
+pub mod membership;
+pub mod topology;
+pub mod watch;
+pub use federation::Control;
 mod node;
 mod wire;
 

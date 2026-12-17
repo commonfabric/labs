@@ -16,9 +16,15 @@ const VERSION: u32 = 3_007_000;
 
 /// Verifies each complete frame in checksum order and returns bytes read.
 pub(crate) fn validate(path: &Path) -> Result<u64> {
+    inspect(path, true)
+}
+
+/// A parked reader can ignore the uncommitted tail. Only the next
+/// exclusive writer may truncate it before appending frames.
+pub(crate) fn inspect(path: &Path, repair: bool) -> Result<u64> {
     let mut file = match OpenOptions::new()
         .read(true)
-        .write(true)
+        .write(repair)
         .open(sidecar(path, "-wal"))
     {
         Ok(file) => file,
@@ -27,7 +33,7 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     };
     let len = file.metadata()?.len();
     if len < HEADER as u64 {
-        if len != 0 {
+        if repair && len != 0 {
             file.set_len(0)?;
             file.sync_all()?;
         }
@@ -38,6 +44,7 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     let error = |offset| Error::WalCorrupt { offset };
     let mut checksum = Checksum {
         big_endian: match be(&header[..4]) {
+            0 if !repair => return Ok(HEADER as u64),
             0 => {
                 file.set_len(0)?;
                 file.sync_all()?;
@@ -93,7 +100,7 @@ pub(crate) fn validate(path: &Path) -> Result<u64> {
     // Remove the ignored bytes before a later crash can leave a new frame
     // header above an old payload at the same physical offset.
     let bytes_read = file.stream_position()?;
-    if committed_end < len {
+    if repair && committed_end < len {
         file.set_len(committed_end)?;
         file.sync_all()?;
     }

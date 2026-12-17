@@ -299,6 +299,7 @@ pub(super) fn claim_epoch(store: &mut Store) -> Result<(u64, SpacePositions, i64
     store.write(|writer| {
         writer.write_op(|db| {
             let (positions, coarse_time_ms) = read_positions(db)?;
+            crate::watermarks::record_lineage(db)?;
             let epoch = meta(db, "writer_epoch")?
                 .checked_add(1)
                 .ok_or(Error::Format("Writer epoch is exhausted"))?;

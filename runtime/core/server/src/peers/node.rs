@@ -37,11 +37,20 @@ use super::{
     wire::{self, Kind, fields, fixed, number, pack},
 };
 
+use super::{
+    Control,
+    federation::{decode, encode},
+    membership::RoleLease,
+    topology::{Origin, Topology},
+    watch::RuleWake,
+};
+
 /// A viewer authorizes one bound export on a named server for a named peer.
 #[derive(Clone)]
 pub struct Query {
     // Local delivery state never crosses the wire or participates in the proof.
     pub(super) attested: bool,
+    visited_path: Vec<Key>,
     pub(super) stage: RemoteStageRequest,
     pub(super) resource: Key,
     pub(super) until_ms: u64,
@@ -62,6 +71,7 @@ impl Query {
     ) -> Outcome<Self> {
         let mut q = Self {
             attested: false,
+            visited_path: vec![],
             source: source.digest(),
             consumer: consumer.digest(),
             stage,
@@ -73,6 +83,29 @@ impl Query {
         q.signature = viewer.try_sign(&q.statement()?).map_err(invalid)?.to_vec();
         Ok(q)
     }
+    pub fn visited_path(&self) -> &[Key] {
+        &self.visited_path
+    }
+
+    pub fn with_path(
+        mut self,
+        path: Vec<Key>,
+    ) -> Result<Self, commonfabric_core_ir::plan::UnavailableReason> {
+        self.visited_path = path;
+        self.check_path()?;
+        Ok(self)
+    }
+
+    fn check_path(&self) -> Result<(), commonfabric_core_ir::plan::UnavailableReason> {
+        let target = self.stage.source_space;
+        Topology::root(Origin {
+            space: target,
+            generation: self.stage.generation,
+            position: 0,
+        })
+        .check(&self.visited_path, target)
+    }
+
     fn statement(&self) -> Outcome<Vec<u8>> {
         if self.attested {
             return pack(&[
@@ -106,9 +139,13 @@ impl Query {
             &self.signature,
             b"session",
         ];
-        pack(if self.attested { &parts } else { &parts[..5] })
+        pack(&[
+            &pack(if self.attested { &parts } else { &parts[..5] })?,
+            &encode(&self.visited_path)?,
+        ])
     }
     fn decode(peer: &Peer, data: &[u8]) -> Outcome<Self> {
+        let [data, path] = fields(data)?;
         let (attested, [request, resource, until, viewer, signature]) = match fields::<5>(data) {
             Ok(parts) => (false, parts),
             Err(_) => {
@@ -120,6 +157,7 @@ impl Query {
         };
         let q = Self {
             attested,
+            visited_path: decode(path)?,
             source: peer.local().digest(),
             consumer: peer.remote().digest(),
             stage: RemoteStageRequest::decode(request)?,
@@ -128,6 +166,7 @@ impl Query {
             viewer: MlDsa65Did::from_digest(fixed(viewer)?),
             signature: signature.into(),
         };
+
         Ok(q)
     }
     pub(super) fn verify(&self) -> Outcome<()> {
@@ -260,30 +299,63 @@ impl Publication<'_> {
     }
 }
 
-fn lease_statement(lease: &Lease) -> Outcome<Vec<u8>> {
-    pack(&[b"cf-row-peer/lease/v1", &lease.encode()?])
+fn lease_statement(lease: &Lease, header: &[u8]) -> Outcome<Vec<u8>> {
+    pack(&[b"cf-row-peer/lease/v2", &lease.encode()?, header])
 }
-pub(super) fn sign_lease(peer: &Peer, lease: &Lease) -> Outcome<Vec<u8>> {
+
+pub(super) fn sign_lease(peer: &Peer, lease: &Lease, header: &[u8]) -> Outcome<Vec<u8>> {
     if lease.grantee != peer.remote().digest() {
         return Err(Refusal);
     }
     Ok(peer
         .key()
-        .try_sign(&lease_statement(lease)?)
+        .try_sign(&lease_statement(lease, header)?)
         .map_err(invalid)?
         .to_vec())
 }
-fn authentic(peer: &MlDsa65Did, lease: &Lease, sig: &[u8]) -> bool {
-    lease_statement(lease)
+
+fn authentic(peer: &MlDsa65Did, lease: &Lease, sig: &[u8], header: &[u8]) -> bool {
+    lease_statement(lease, header)
         .is_ok_and(|data| verify_principal_signature(peer.as_str(), &data, sig).is_ok())
 }
-pub(super) fn verify_lease(peer: &MlDsa65Did, lease: Lease, sig: &[u8]) -> Outcome<VerifiedLease> {
-    lease.verify(|l| authentic(peer, l, sig))
+
+pub(super) fn verify_lease(
+    peer: &MlDsa65Did,
+    lease: Lease,
+    sig: &[u8],
+    header: &[u8],
+) -> Outcome<VerifiedLease> {
+    lease.verify(|l| authentic(peer, l, sig, header))
 }
-pub(super) fn verify_delta(peer: &MlDsa65Did, data: &[u8]) -> Outcome<(Key, Delta)> {
-    let [bytes, sig] = fields(data)?;
+
+pub(super) fn delta_frame(
+    peer: &Peer,
+    delta: &Delta<Lease>,
+    t: &Topology,
+    origin: Option<Origin>,
+) -> Outcome<Vec<u8>> {
+    let header = encode(&(t, origin))?;
+    pack(&[
+        &delta.encode()?,
+        &sign_lease(peer, &delta.lease, &header)?,
+        &header,
+    ])
+}
+
+pub(super) fn verify_delta(
+    peer: &MlDsa65Did,
+    data: &[u8],
+) -> Outcome<(Key, Delta, Topology, Option<Origin>)> {
+    let [bytes, sig, header] = fields(data)?;
     let delta = Delta::<Lease>::decode(bytes)?;
-    Ok((delta.lease.id, delta.verify(|l| authentic(peer, l, sig))?))
+    let (t, o): (Topology, Option<Origin>) = decode(header)?;
+    t.check(&[], delta.lease.source_space).map_err(invalid)?;
+    Ok((
+        delta.lease.id,
+        delta.verify(|l| authentic(peer, l, sig, header))?,
+        t,
+        o,
+    ))
 }
 
 #[derive(Clone, Copy)]
@@ -293,8 +365,8 @@ pub enum Revoked {
 }
 
 pub enum Notice {
-    Push(Key, Delta),
-    Heartbeat(Key, VerifiedLease),
+    Push(Key, Delta, Topology, Option<Origin>),
+    Heartbeat(Key, VerifiedLease, Topology),
     Revoke {
         space: Key,
         generation: u64,
@@ -304,6 +376,7 @@ pub enum Notice {
 }
 
 pub enum Request {
+    Control(Control),
     Releases {
         source: Key,
         lineage: Key,
@@ -327,6 +400,12 @@ pub enum Request {
 impl Request {
     pub(super) fn decode(peer: &Peer, kind: Kind, data: &[u8]) -> Outcome<Self> {
         Ok(match kind {
+            Kind::PathUpdate
+            | Kind::PathRelease
+            | Kind::TopologyUpdate
+            | Kind::RuleWatch
+            | Kind::RuleWake
+            | Kind::RoleCheck => Self::Control(Control::parse(kind, data)?),
             Kind::Hello | Kind::Proof => return Err(Refusal),
             Kind::Releases => {
                 let [source, lineage, proof] = fields(data)?;
@@ -342,15 +421,16 @@ impl Request {
             Kind::Stage => Self::Stage(Query::decode(peer, data)?),
             Kind::Subscribe => Self::Subscribe(Query::decode(peer, data)?),
             Kind::Push => {
-                let (id, delta) = verify_delta(peer.remote(), data)?;
-                Self::Notice(Notice::Push(id, delta))
+                let (id, delta, t, o) = verify_delta(peer.remote(), data)?;
+                Self::Notice(Notice::Push(id, delta, t, o))
             }
             Kind::Heartbeat => {
-                let [terms, sig] = fields(data)?;
+                let [terms, sig, header] = fields(data)?;
                 let l = Lease::decode(terms)?;
                 Self::Notice(Notice::Heartbeat(
                     l.id,
-                    verify_lease(peer.remote(), l, sig)?,
+                    verify_lease(peer.remote(), l, sig, header)?,
+                    decode(header)?,
                 ))
             }
             Kind::Repair => Self::Repair(RepairRequest::decode(fields::<1>(data)?[0])?),
@@ -438,7 +518,10 @@ impl Incoming {
         // Verify viewer proofs on the space worker so independent queries
         // can proceed together. No handler sees an unverified viewer.
         let verified = match &self.request {
-            Request::Stage(q) | Request::Subscribe(q) => self.peer.verify_viewer(q),
+            Request::Stage(q) | Request::Subscribe(q) => q
+                .check_path()
+                .map_err(invalid)
+                .and_then(|_| self.peer.verify_viewer(q)),
             _ => Ok(()),
         };
         let result = verified
@@ -449,12 +532,17 @@ impl Incoming {
 }
 
 pub enum Reply {
+    Topology(Topology),
+    RuleWake(RuleWake),
+    RoleLease(RoleLease),
+    Chained(Lease, RemoteStageResponse, Topology),
     Releases(Vec<u8>),
     Material(commonfabric_core_abi::material::MaterialResponse),
     Ack,
     Rows(RemoteStageResponse),
     Lease(Lease, RemoteStageResponse),
     Repair(Delta<Lease>),
+    ChainedRepair(Delta<Lease>, Topology),
     Confirmation(commonfabric_core_store::fence::FenceConfirmation),
     Changed(u64),
     Spent(SpendResult),
@@ -496,16 +584,29 @@ impl Reply {
 
     fn encode(self, peer: &Peer, kind: Kind) -> Outcome<Vec<u8>> {
         match (kind, self) {
+            (Kind::PathUpdate, Self::Topology(t)) => encode(&t),
+            (Kind::RuleWatch, Self::RuleWake(w)) => encode(&w),
+            (Kind::RoleCheck, Self::RoleLease(l)) => encode(&l),
+            (Kind::PathRelease | Kind::TopologyUpdate | Kind::RuleWake, Self::Ack) => Ok(vec![]),
             (Kind::Releases, Self::Releases(bytes)) => Ok(bytes),
             (Kind::Material, Self::Material(response)) => response.encode().ok_or(Refusal),
             (Kind::Stage, Self::Rows(image)) => image.encode(),
-            (Kind::Subscribe, Self::Lease(lease, image)) => pack(&[
-                &lease.encode()?,
-                &sign_lease(peer, &lease)?,
-                &image.encode()?,
-            ]),
+            (Kind::Subscribe, Self::Lease(lease, image)) => {
+                let t = Topology::local(&lease);
+                Self::Chained(lease, image, t).encode(peer, kind)
+            }
+            (Kind::Subscribe, Self::Chained(lease, image, t)) => {
+                let header = encode(&t)?;
+                pack(&[
+                    &lease.encode()?,
+                    &sign_lease(peer, &lease, &header)?,
+                    &image.encode()?,
+                    &header,
+                ])
+            }
+            (Kind::Repair, Self::ChainedRepair(delta, t)) => delta_frame(peer, &delta, &t, None),
             (Kind::Repair, Self::Repair(delta)) => {
-                pack(&[&delta.encode()?, &sign_lease(peer, &delta.lease)?])
+                delta_frame(peer, &delta, &Topology::local(&delta.lease), None)
             }
             (Kind::Fence, Self::Confirmation(proof)) => pack(&[&[0], &wire::confirmation(&proof)?]),
             (Kind::Fence, Self::Changed(at)) => pack(&[&[1], &at.to_le_bytes()]),

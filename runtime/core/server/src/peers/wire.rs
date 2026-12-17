@@ -30,7 +30,7 @@ use commonfabric_core_store::{
 };
 
 pub const MAX: usize = 2 * commonfabric_core_abi::MAX_FRAME_BYTES;
-const MAGIC: &[u8; 5] = b"CRPW\x03";
+const MAGIC: &[u8; 5] = b"CRPW\x04";
 const HEADER: usize = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,14 +52,40 @@ pub enum Kind {
     Record,
     Releases,
     Material,
+    PathUpdate,
+    PathRelease,
+    TopologyUpdate,
+    RuleWatch,
+    RuleWake,
+    RoleCheck,
 }
 
 impl Kind {
     fn parse(tag: u8) -> Outcome<Self> {
         use Kind::*;
         [
-            Hello, Proof, Stage, Subscribe, Push, Repair, Heartbeat, Release, Revoke, Role, Home,
-            Fence, Spend, Record, Releases, Material,
+            Hello,
+            Proof,
+            Stage,
+            Subscribe,
+            Push,
+            Repair,
+            Heartbeat,
+            Release,
+            Revoke,
+            Role,
+            Home,
+            Fence,
+            Spend,
+            Record,
+            Releases,
+            Material,
+            PathUpdate,
+            PathRelease,
+            TopologyUpdate,
+            RuleWatch,
+            RuleWake,
+            RoleCheck,
         ]
         .into_iter()
         .find(|k| *k as u8 == tag)
@@ -149,7 +175,7 @@ pub struct Traffic {
 
 impl Traffic {
     fn new(secret: &Key, sender: &Key) -> Self {
-        let key = hmac(secret, &[b"cf-row-peer/traffic/v3\0", sender, &[1]]);
+        let key = hmac(secret, &[b"cf-row-peer/traffic/v4\0", sender, &[1]]);
         Self {
             key: LessSafeKey::new(
                 UnboundKey::new(&CHACHA20_POLY1305, &key)
@@ -271,7 +297,7 @@ impl Frame {
 }
 
 fn statement(session: &Key, bytes: &[u8]) -> Vec<u8> {
-    [b"cf-row-peer/handshake/v3\0".as_slice(), session, bytes].concat()
+    [b"cf-row-peer/handshake/v4\0".as_slice(), session, bytes].concat()
 }
 
 /// Both ends prove possession over the same transcript in canonical DID order.
@@ -325,7 +351,7 @@ pub fn authenticate(
     // HKDF extract with the public transcript as salt. Bind key confirmation
     // to the sender and keep it separate from both traffic keys.
     let secret = hmac(&session, &[shared_secret]);
-    let confirm = |sender: &Key| hmac(&secret, &[b"cf-row-peer/confirm/v3\0", sender, &[1]]);
+    let confirm = |sender: &Key| hmac(&secret, &[b"cf-row-peer/confirm/v4\0", sender, &[1]]);
     let proof = exchange(Kind::Proof, pack(&[&remote, &confirm(&local)])?, &session)?;
     let [target, tag] = fields(&proof)?;
     if target != local {
