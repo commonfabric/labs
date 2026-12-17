@@ -54,7 +54,7 @@ mod bundle;
 mod installed;
 use commonfabric_core_abi::space::arguments;
 use commonfabric_core_client::burst::Setter;
-use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, template_hash};
+use commonfabric_core_ir::plan::{ExecutablePlan, PlanHash, VerbId, template_hash};
 use commonfabric_core_store::binding::Store;
 use serde_json::json;
 
@@ -85,15 +85,18 @@ type State={
  items:PerSpace<Default<{rank:number}[],[]>>;
  files:PerSpace<Default<{file:BlobRef}[],[]>>;
  cards:Members<Card>;
+ cardTitle:PerSpace<Default<string,"">>;
 };
 const edit=handler<{value:string},Pick<State,"title">>(({value},s)=>{s.title=value;});
+const rename=handler<{value:string},Pick<State,"cardTitle">>(({value},s)=>{s.cardTitle=value;});
+const retitle=handler<void,Pick<State,"cardTitle">>((_,s)=>{s.cardTitle="Branch";});
 const batch = handler<{items:{rank:number}[]},Pick<State,"items">>(({items},s)=>{
   for (const item of items) s.items.push({rank:item.rank});
 });
 const attach = handler<{file:BlobRef},Pick<State,"files">>(({file},s)=>{s.files.push({file});});
 const send=handler<{detail:{value:string}},Pick<State,"saved">>(({detail},s)=>{s.saved=detail.value;});
 export default pattern((s:PatternState<State>)=>({
- append:batch(s),attach:attach(s),edit:edit(s),title:s.title,send:send(s),saved:s.saved,
+ retitle:retitle(s),rename:rename(s),append:batch(s),attach:attach(s),edit:edit(s),title:s.title,send:send(s),saved:s.saved,
  page:s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50),
  [UI]:<div>{s.title}<cf-input discloses={[s.title]} oncf-submit={send(s)}/>{s.saved}
  <a href="https://example.com">Link</a>
@@ -101,6 +104,7 @@ export default pattern((s:PatternState<State>)=>({
  {s.items.toSorted((a,b)=>b.rank-a.rank).slice(0,50).map(item=><span>{item.rank}</span>)}
  {s.files.map(item=><img src={item.file} alt="file"/>)}
  {s.cards.map(card=><span>{card.title}</span>)}
+ <button onClick={retitle(s)}>Retitle</button>
  </div>
 }));
 "#;
@@ -133,7 +137,7 @@ async fn setup_board(
         &[1],
     );
     let (lock, plan, hash) = board::seed(dir, 7, BOARD, people);
-    board::populate(dir, &plan, size).await;
+    board::populate(dir, &plan, &lock, size).await;
     fs::write(
         dir.join("creation.json"),
         json!({"endorsed_plans":[hex::encode(hash.0)]}).to_string(),
@@ -152,9 +156,8 @@ fn reviewed(
     burst: Option<wire::SealedBurst>,
 ) -> Vec<u8> {
     use call::Value;
-    use commonfabric_core_kernel::trusted::{
-        SignedGesture,
-        interaction::{Binding, Review, discloses_digest, snapshot_digest},
+    use commonfabric_core_kernel::trusted::interaction::{
+        Binding, Review, discloses_digest, snapshot_digest,
     };
     let handler = plan.interface.reviewed_writers.iter().next().unwrap().0;
     let template = plan
@@ -187,13 +190,9 @@ fn reviewed(
         "user_inputs":{"detail":value},"nonce":hex::encode([nonce;32]),"gesture_time":created
     })
     .to_string();
-    let signature = key(1)
-        .try_sign(format!("cf-gesture\n{payload}").as_bytes())
-        .unwrap()
-        .to_vec();
     let mut path = first.sub_id.to_le_bytes().to_vec();
     path.extend(template.view.0.to_le_bytes());
-    path.extend(SignedGesture { payload, signature }.encode_evidence());
+    path.extend(payload.as_bytes());
     use commonfabric_core_protocol::{
         payload::{Edit, evidence, read_edits},
         wire::Writer,
@@ -371,7 +370,7 @@ fn check_restore(dir: &Path, backup: &Path) {
     assert!(store.members().entry(person(2)).is_none());
 }
 
-async fn scale(dir: &Path, size: u64) -> (u64, u64) {
+async fn scale(dir: &Path, size: u64, history: u8) -> (u64, u64, usize, usize) {
     let (lock, plan, hash) = setup_board(dir, size, &[1, 2]).await;
     let store = Store::open(installed::path(dir, 7)).unwrap();
     let instance = *store
@@ -384,6 +383,23 @@ async fn scale(dir: &Path, size: u64) -> (u64, u64) {
         .as_bytes();
     let reserved = commonfabric_core_server::resolve::space_instance(&store).unwrap();
     store.park().unwrap();
+    // Grow real authority, consumed administrative nonce and grant histories
+    // independently of the measured invocation. Reopen before warming the writer.
+    if history > 0 {
+        let setup = Server::start(dir, 99).await;
+        let mut owner = setup.connect(1).await;
+        for n in 0..history {
+            commit(
+                &mut owner,
+                (id(7), *reserved.as_bytes()),
+                100 + n,
+                SpaceVerb::Grant(person(10 + n), core::Role::Reader),
+            )
+            .await;
+        }
+        drop(owner);
+        setup.stop().await;
+    }
     let server = Server::start(dir, 99).await;
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) = socket::subscription(
@@ -417,6 +433,16 @@ async fn scale(dir: &Path, size: u64) -> (u64, u64) {
         (4, 8, 4),
         "{initial:?}"
     );
+    for n in 0..history {
+        let bytes = reviewed(&first, &session, instance, &plan, hash.0, 90 + n, None);
+        let frame = FrameMessage::decode_batch(&exchange(&mut browser, bytes).await)
+            .unwrap()
+            .0;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+    }
     let backup = dir.join("before.sqlite");
     if size == 100 {
         rusqlite::Connection::open(installed::path(dir, 7))
@@ -429,12 +455,19 @@ async fn scale(dir: &Path, size: u64) -> (u64, u64) {
     let reply = exchange(&mut browser, bytes).await;
     let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
     let w = measure::take();
+    let journal_rows = w.journal_rows;
+    let space_rows = w.space_rows;
+    eprintln!(
+        "journal reads {}, journal rows {journal_rows}, space rows {space_rows}",
+        w.journal_reads
+    );
+    assert!(journal_rows > 0 && space_rows > 0 && w.journal_reads < 128);
     eprintln!(
         "reviewed in one message, {} rows materialized",
         w.materialized
     );
     assert_eq!(w.messages, [41]);
-    assert_eq!(w.verifies, 2);
+    assert_eq!(w.verifies, 1);
     assert!(w.materialized > 0 && w.materialized < 150);
     assert_eq!((w.syncs, w.journal, w.other_syncs), (1, 1, 0), "{w:?}");
     assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
@@ -477,20 +510,45 @@ async fn scale(dir: &Path, size: u64) -> (u64, u64) {
         event["rows_read"].as_u64().unwrap(),
         event["writer"]["rows_read"].as_u64().unwrap(),
     );
-    assert!(reads.0 > 0 && reads.1 > 0 && reads.0 + reads.1 < 512);
-    reads
+    let total = reads.0 + reads.1 + (journal_rows + space_rows) as u64;
+    assert!(
+        reads.0 > 0 && reads.1 > 0 && total < 512,
+        "{total} rows read"
+    );
+    (reads.0, reads.1, journal_rows, space_rows)
 }
 #[tokio::test]
-async fn t_tgt_15_reviewed_action_scaling_and_sync_counts() {
+async fn t_tgt_15_ordinary_and_reviewed_pairs() {
     if !measure::child() {
         return;
     }
     let tmp = tempfile::tempdir().unwrap();
     burst(tmp.path(), true).await;
+}
+
+#[tokio::test]
+async fn t_tgt_15_reviewed_action_scaling_and_sync_counts() {
+    if !measure::child() {
+        return;
+    }
     let mut baseline = None;
     for size in [100, 1000, 10000] {
         let tmp = tempfile::tempdir().unwrap();
-        let reads = scale(tmp.path(), size).await;
+        let reads = scale(tmp.path(), size, 0).await;
+        assert_eq!(reads, *baseline.get_or_insert(reads));
+    }
+}
+
+#[tokio::test]
+async fn streaming_journal_reads_are_constant_with_authority_and_claim_history() {
+    if !measure::child() {
+        return;
+    }
+    let mut baseline = None;
+    for history in [0, 3, 12] {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, _, journal, source) = scale(tmp.path(), 100, history).await;
+        let reads = (journal, source);
         assert_eq!(reads, *baseline.get_or_insert(reads));
     }
 }
@@ -660,7 +718,13 @@ async fn exercise_burst(
         handler: lock.exports.active[&format!("verb:entry#{name}.edit")],
         owning_row: None,
     };
-    let mut setter = Setter::new(session.clone(), key(space).public_key(), target, hash).unwrap();
+    let mut setter = Setter::new(
+        session.clone(),
+        key(space).public_key(),
+        target.clone(),
+        hash,
+    )
+    .unwrap();
     let args = |v: &str| arguments(&[(0, call::Value::text(&v.into()))].into()).unwrap();
     let t = now() + 30_000;
     let warm = setter
@@ -917,6 +981,75 @@ async fn exercise_burst(
                     );
                     break;
                 }
+            }
+            for id in [3, 4] {
+                setter.settled([id; 16]);
+            }
+            let step = setter
+                .edit(&signer, t + 5, [5; 16], 5, 5, args("Live"))
+                .unwrap();
+            let reply = exchange(&mut browser, step[0].clone()).await;
+            assert_eq!(
+                FrameMessage::decode_live(&reply).unwrap().1[0].kind,
+                LiveKind::Provisional
+            );
+            let wire::Body::Seal { burst, .. } =
+                wire::Signed::decode(&setter.seal(&signer, t + 5).unwrap())
+                    .unwrap()
+                    .body
+            else {
+                panic!()
+            };
+            let replay = wire::ReplayBurst {
+                burst_id: [6; 16],
+                after_burst_id: Some([5; 16]),
+                target: target.clone(),
+                plan_hash: hash,
+                created_at_ms: t + 6,
+                coalesced_argument: args("Replay"),
+            };
+            for (id, burst) in [
+                (5u8, wire::SealedBurst::Live(burst)),
+                (6, wire::SealedBurst::Replay(replay)),
+            ] {
+                let mut send = wire::Signed {
+                    request_id: 90 + u32::from(id),
+                    session_slot: session.session_slot,
+                    space: key(space).public_key().to_vec(),
+                    signature: vec![],
+                    body: wire::Body::Invoke(wire::Invocation {
+                        client_event_id: vec![id; 32],
+                        event_seq: 90 + u64::from(id),
+                        created_at_ms: now(),
+                        branch: None,
+                        action: wire::Action::Event(Box::new(wire::Event {
+                            target: target.clone(),
+                            plan_hash: hash,
+                            arguments: args("Ordinary"),
+                            authority: wire::Authority::Ordinary,
+                            dependencies: vec![],
+                            session_scope_values: vec![],
+                            sealed_burst: Some(burst),
+                            after_burst_id: None,
+                        })),
+                    }),
+                };
+                send.signature = signer
+                    .try_sign(&send.payload(session.session_anchor, None, sha256).unwrap())
+                    .unwrap()[1952..]
+                    .to_vec();
+                let reply = exchange(&mut browser, send.encode().unwrap()).await;
+                let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+                assert_eq!(frame.outcomes.len(), 2, "{frame:?}");
+                assert_eq!(frame.outcomes[0].client_event_id, [id; 16]);
+                assert_eq!(frame.outcomes[1].client_event_id, [id; 32]);
+                assert!(
+                    frame
+                        .outcomes
+                        .iter()
+                        .all(|o| matches!(o.kind, Outcome::Committed { .. })),
+                    "{frame:?}"
+                );
             }
         }
     }
@@ -1382,7 +1515,7 @@ export const Note=pattern((s:PatternState<State>)=>({rename:rename(s),title:s.na
 }
 
 #[tokio::test]
-async fn configured_members_require_local_clearance_and_a_mainline_snapshot() -> HostResult<()> {
+async fn configured_members_require_independent_local_authority_and_clearance() -> HostResult<()> {
     use commonfabric_core_identity::{Covered, ReadDelegation, ReadsFor, Role, Scope};
     use commonfabric_core_ir::{
         identity::Id,
@@ -1402,10 +1535,6 @@ async fn configured_members_require_local_clearance_and_a_mainline_snapshot() ->
         .unwrap()
         .id
         .as_bytes();
-    let target = (
-        id(7),
-        *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes(),
-    );
     let collection = Id::from_bytes([8; 32]);
     let member = db.configured_instance(LineageId([10; 32]))?;
     let mut row = db
@@ -1432,7 +1561,7 @@ async fn configured_members_require_local_clearance_and_a_mainline_snapshot() ->
             &[],
         )
     })?;
-    let position = db.reader()?.read(|s| Ok(s.image_positions()?.batch))?;
+
     db.park()?;
     let server = Server::start(dir, 99).await;
     let url = format!("ws://{}/ws", server.addr);
@@ -1490,8 +1619,94 @@ async fn configured_members_require_local_clearance_and_a_mainline_snapshot() ->
         "{:?}",
         ServerMessage::decode(&reply)
     );
-    let mut admin = server.connect(1).await;
+    let local = ReadDelegation::issue(
+        &key(1),
+        key(3).did().clone(),
+        ReadsFor,
+        Scope {
+            spaces: Covered::Only(vec![key(7).did().clone()]),
+            role: Role::Reader,
+            further: false,
+            verbs: Covered::Only(vec![]),
+            reads: None,
+        },
+        now() - 1000,
+        Some(now() + 60000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    let engine = ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
+        formats: vec![1],
+        profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+    });
+    let (mut delegated, _) = socket::open_with_reader(url, 3, engine.clone(), Some(&local)).await;
+    let reply = exchange(&mut delegated, request.clone()).await;
+    assert!(
+        matches!(ServerMessage::decode(&reply), Ok(ServerMessage::First(_))),
+        "{:?}",
+        ServerMessage::decode(&reply)
+    );
+    drop(delegated);
+    drop((owner, viewer));
+    server.stop().await;
 
+    // The profile clears the field but only the delegator belongs to the space.
+    let mut db = Store::open(installed::path(dir, 7))?;
+    let InterfaceCell::Value(title) = row.fields.get_mut(&field).unwrap() else {
+        panic!()
+    };
+    title.label = LabelStore::open(&db)?.intern_labels(
+        &mut db,
+        &[Label {
+            confidentiality: vec![vec![Atom::User(did(&id(3)))]],
+            ..Default::default()
+        }],
+    )?[0];
+    db.write(|w| {
+        w.put_interface(
+            collection,
+            member,
+            &row,
+            &[(FieldId(field), Kind::Text)].into(),
+            &[],
+        )
+    })?;
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let (mut viewer, _) =
+        socket::open_with_reader(format!("ws://{}/ws", server.addr), 3, engine, Some(&local)).await;
+    let reply = exchange(&mut viewer, request).await;
+    assert!(
+        matches!(ServerMessage::decode(&reply), Ok(ServerMessage::Refusal(_))),
+        "{:?}",
+        ServerMessage::decode(&reply)
+    );
+    drop(viewer);
+    server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_members_follow_the_fork_and_its_private_edits() -> HostResult<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    let (lock, plan, hash) = setup_board(dir, 0, &[1]).await;
+    let db = Store::open(installed::path(dir, 7))?;
+    let instance = *db
+        .reader()?
+        .read(|s| s.root_instance())?
+        .unwrap()
+        .id
+        .as_bytes();
+    let target = (
+        id(7),
+        *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes(),
+    );
+    let position = db.reader()?.read(|s| Ok(s.image_positions()?.batch))?;
+    db.park()?;
+    let server = Server::start(dir, 99).await;
+    let mut admin = server.connect(1).await;
     let fork = event(
         target,
         80,
@@ -1510,19 +1725,83 @@ async fn configured_members_require_local_clearance_and_a_mainline_snapshot() ->
     else {
         panic!("{frame:?}")
     };
-    let branch = u64::from_le_bytes(bytes.as_slice().try_into()?);
-    let mut tab = socket::authenticate_url(url, 1).await;
-    let scoped = ClientMessage::decode(&request)
-        .unwrap()
-        .encode_scoped(Some(branch))
-        .unwrap();
-    let reply = exchange(&mut tab, scoped).await;
-    assert!(
-        matches!(ServerMessage::decode(&reply), Ok(ServerMessage::Refusal(_))),
-        "{:?}",
-        ServerMessage::decode(&reply)
-    );
-    drop((owner, viewer, admin, tab));
+    let branch = Some(u64::from_le_bytes(bytes.as_slice().try_into()?));
+    let request = ClientMessage::decode(&subscription(
+        id(7),
+        instance,
+        lock.views.active["entry#default.[UI]"],
+    ))
+    .unwrap();
+    let check = |scope, expected: &'static str| {
+        let url = format!("ws://{}/ws", server.addr);
+        let bytes = request.encode_scoped(scope).unwrap();
+        async move {
+            let mut tab = socket::authenticate_url(url, 1).await;
+            let reply = exchange(&mut tab, bytes).await;
+            let ServerMessage::First(first) = ServerMessage::decode(&reply).unwrap() else {
+                panic!("{:?}", ServerMessage::decode(&reply))
+            };
+            let values =
+                commonfabric_core_protocol::payload::decode_projection(&first.rows, false).unwrap();
+            let title = commonfabric_core_store::schema::Value::text(&expected.into());
+            assert!(
+                values.values().flatten().any(|edit| {
+                    let commonfabric_core_protocol::payload::Edit::Update { fields, .. } = edit
+                    else {
+                        return false;
+                    };
+                    fields
+                        .values()
+                        .flatten()
+                        .any(|f| f.value.as_ref() == Some(&title))
+                }),
+                "missing {expected} in {values:?}"
+            );
+        }
+    };
+    let rename = |n, name: &str, scope: Option<u64>| {
+        let mut edit = event(
+            (id(7), instance),
+            n,
+            SpaceVerbId::Branch,
+            arguments(&[(0, call::Value::text(&name.into()))].into()).unwrap(),
+            None,
+        );
+        let verb = lock.exports.active["verb:entry#default.rename"];
+        edit.handler = if scope.is_some() {
+            edit.session_values = vec![0; 4];
+            edit.arguments = arguments(&Default::default()).unwrap();
+            let retitle = lock.exports.active["verb:entry#default.retitle"];
+            let handler = plan.interface.verbs[&VerbId(retitle)].handler;
+            assert!(plan.handlers[&handler].bound);
+            handler.0
+        } else {
+            verb
+        };
+        edit.plan = scope.map(|_| hash.0);
+        ClientMessage::Event(edit).encode_scoped(scope).unwrap()
+    };
+    for (n, name, scope) in [(81, "Main", None), (82, "Branch", branch)] {
+        let reply = if scope.is_some() {
+            let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+            let first = exchange(&mut tab, request.encode_scoped(scope).unwrap()).await;
+            assert!(matches!(
+                ServerMessage::decode(&first),
+                Ok(ServerMessage::First(_))
+            ));
+            exchange(&mut tab, rename(n, name, scope)).await
+        } else {
+            exchange(&mut admin, rename(n, name, scope)).await
+        };
+        let frame = FrameMessage::decode_batch(&reply).unwrap().0;
+        assert!(
+            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+            "{frame:?}"
+        );
+        check(None, "Main").await;
+        check(branch, if scope.is_none() { "Note" } else { "Branch" }).await;
+    }
+    drop(admin);
     server.stop().await;
     Ok(())
 }

@@ -476,12 +476,17 @@ impl Store {
 
     /// Exports membership and invitation changes for the directory after sync.
     pub fn authority_records(&self) -> Result<Vec<AuthorityRecord>> {
+        self.authority_records_after(0)
+    }
+
+    /// Reads only the suffix not yet mirrored by the directory.
+    pub fn authority_records_after(&self, position: u64) -> Result<Vec<AuthorityRecord>> {
         let origin = self.db().identity()?.instance_id;
         let mut records = Vec::new();
         self.db().scan(
             "SELECT position,detail,event FROM authority_log
-             LEFT JOIN invitation_log USING(position) ORDER BY position",
-            [],
+             LEFT JOIN invitation_log USING(position) WHERE position > ? ORDER BY position",
+            [position],
             |r| {
                 records.push(AuthorityRecord {
                     origin,

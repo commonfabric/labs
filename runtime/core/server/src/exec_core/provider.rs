@@ -10,7 +10,7 @@ use commonfabric_core_exec::{
     runtime::QueryOrder,
 };
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
-use commonfabric_core_store::instances::InterfaceCell;
+use commonfabric_core_store::instances::{InterfaceCell, InterfaceRow};
 use std::rc::Rc;
 
 pub(crate) struct Provider<'a> {
@@ -167,6 +167,7 @@ impl<'a> Provider<'a> {
         snapshot: &binding::Snapshot,
         labels: &mut LabelDictionary,
         seed: &Bootstrap,
+        project: impl Fn(Id, FieldId, &LabelStore) -> binding::Result<Vec<(Id, InterfaceRow)>>,
         check: impl Fn(&LabelStore, u32) -> HostResult<()>,
     ) -> HostResult<Self> {
         let classes = LabelStore::load(snapshot)?;
@@ -190,6 +191,11 @@ impl<'a> Provider<'a> {
                     binding,
                     &classes,
                     &|id| check(&classes, id),
+                    Some(project(
+                        Id::from_bytes(binding.collection),
+                        FieldId(binding.order),
+                        &classes,
+                    )?),
                     None,
                     None,
                     &mut Worlds::default(),
@@ -209,6 +215,7 @@ impl<'a> Provider<'a> {
         binding: &MemberInput,
         classes: &LabelStore,
         check: &dyn Fn(u32) -> HostResult<()>,
+        projected: Option<Vec<(Id, InterfaceRow)>>,
         read: Option<&projection::Read>,
         mounted: Option<&BTreeSet<InterfaceId>>,
         worlds: &mut Worlds,
@@ -230,7 +237,20 @@ impl<'a> Provider<'a> {
         let mut rows = Vec::new();
         let collection = Id::from_bytes(binding.collection);
         let order = FieldId(binding.order);
-        for (row, field, _) in snapshot.interface_classes(collection, order)? {
+        let mut entries = Vec::new();
+        let classes_in_order = if let Some(projected) = projected {
+            entries = projected;
+            entries
+                .iter()
+                .map(|(_, row)| {
+                    let field = row.fields.get(&order.0).ok_or("Missing member order")?;
+                    Ok((row.existence, field.label(), row.allow_skip))
+                })
+                .collect::<HostResult<Vec<_>>>()?
+        } else {
+            snapshot.interface_classes(collection, order)?
+        };
+        for (row, field, _) in classes_in_order {
             for class in [row, field] {
                 check(class)?;
                 let mark = labels.intern(portable_class(classes, class)?)?;
@@ -240,14 +260,15 @@ impl<'a> Provider<'a> {
         if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
             return Err("Member order unavailable".into());
         }
-        let mut entries = Vec::new();
-        snapshot.scan_interface(collection, order, false, |id, row| {
-            if entries.len() >= 65_536 {
-                return Err(binding::Error::Format("Member input limit exceeded"));
-            }
-            entries.push((id, row));
-            Ok(true)
-        })?;
+        if read.is_some() {
+            snapshot.scan_interface(collection, order, false, |id, row| {
+                if entries.len() >= 65_536 {
+                    return Err(binding::Error::Format("Member input limit exceeded"));
+                }
+                entries.push((id, row));
+                Ok(true)
+            })?;
+        }
         for (id, row) in entries {
             let hash = PlanHash(row.plan);
             if let Some(asset) = self.assets.entries.get(&hash) {
@@ -386,6 +407,7 @@ impl<'a> Provider<'a> {
                         read.roots
                             .check_local(read.actor, read.labels, std::iter::once(id))
                     },
+                    None,
                     Some(read),
                     Some(&demand.member_interfaces),
                     &mut worlds,

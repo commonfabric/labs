@@ -14,7 +14,6 @@ import {
   spaceArguments,
 } from "../src/protocol/mod.ts";
 import { projectionEdits } from "../src/protocol/rows.ts";
-import { encodeSignedGestureEvidence } from "../src/trusted/review.ts";
 import type { Demo } from "./bench-fixtures.ts";
 import type { SeedRow } from "./bench-install.ts";
 
@@ -78,7 +77,7 @@ export function reviewSend(
   user: number,
   first: FirstMessage,
 ) {
-  const { root, chat, space, signers } = demo;
+  const { root, chat, space } = demo;
   if (!chat) throw new Error("Expected an endorsed room");
   const { instanceId: instance, planHash } = root;
   const {
@@ -132,14 +131,10 @@ export function reviewSend(
     nonce: crypto.getRandomValues(new Uint8Array(32)).toHex(),
     gesture_time: Date.now(),
   });
-  const signature = signers.keys[user].sign(
-    encoder.encode("cf-gesture\n" + payload),
-  );
   const evidence = templateEvidence(
     { seq, bindings },
     { subId, view },
     positions,
-    encodeSignedGestureEvidence({ payload, signature }),
     payload,
   );
   return (body: string): EventMessage => {

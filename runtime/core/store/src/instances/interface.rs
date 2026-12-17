@@ -9,6 +9,10 @@ CREATE TABLE IF NOT EXISTS interface_rows(
     collection BLOB, occurrence BLOB, payload BLOB NOT NULL,
     PRIMARY KEY(collection,occurrence)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS interface_versions(
+    collection BLOB, occurrence BLOB, batch INTEGER, projection BLOB,
+    PRIMARY KEY(collection,occurrence,batch)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS interface_inputs(
     collection BLOB, relation INTEGER,
     PRIMARY KEY(collection,relation)
@@ -76,7 +80,89 @@ pub struct InterfaceRow {
     pub fields: BTreeMap<u32, InterfaceCell>,
 }
 
+/// A direct projection of fields from a shared source row. The binding is
+/// stable across a fork, but the values and labels follow the source image.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct InterfaceSource {
+    pub lineage: [u8; 32],
+    pub relation: u32,
+    pub row: [u8; 32],
+    pub columns: BTreeMap<u32, u32>,
+}
+
+impl InterfaceSource {
+    fn key(&self) -> RelationKey {
+        RelationKey {
+            lineage: LineageId(self.lineage),
+            relation: RelationId(self.relation),
+        }
+    }
+
+    fn project(&self, row: &crate::binding::Row, target: &mut InterfaceRow) -> Result<()> {
+        if row.partition != 0 || row.expiry.is_some() {
+            return Err(Error::Format("Expected a persistent shared member"));
+        }
+        target.existence = row.labels.existence;
+        for (&field, source) in &self.columns {
+            let value = row
+                .fields
+                .get(source)
+                .ok_or(Error::Format("Missing member field"))?;
+            let label = row
+                .field_labels
+                .get(source)
+                .copied()
+                .unwrap_or(row.labels.derived);
+            target.fields.insert(
+                field,
+                InterfaceCell::Value(Labeled {
+                    value: value.clone(),
+                    label,
+                }),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Version {
+    row: InterfaceRow,
+    kinds: BTreeMap<u32, Kind>,
+    source: Option<InterfaceSource>,
+}
+
 impl Writer<'_> {
+    /// Installs a member whose columns come from an existing handler-written row.
+    pub fn project_interface(
+        &self,
+        collection: Id,
+        occurrence: Id,
+        member: &Instance,
+        source: InterfaceSource,
+        kinds: &BTreeMap<FieldId, Kind>,
+    ) -> Result<()> {
+        let mut row = InterfaceRow {
+            instance: *member.id.as_bytes(),
+            plan: member.plan.0,
+            existence: 0,
+            allow_skip: false,
+            fields: BTreeMap::new(),
+        };
+        let current = self
+            .get(source.key(), &source.row)?
+            .ok_or(Error::Format("Missing member row"))?;
+        source.project(&current, &mut row)?;
+        self.write_interface(
+            collection,
+            occurrence,
+            &row,
+            kinds,
+            &[RelationId(source.relation)],
+            Some(source),
+        )
+    }
+
     /// Replaces one projection and its keys in the source edit's transaction.
     pub fn put_interface(
         &self,
@@ -86,12 +172,27 @@ impl Writer<'_> {
         kinds: &BTreeMap<FieldId, Kind>,
         inputs: &[RelationId],
     ) -> Result<()> {
+        self.write_interface(collection, occurrence, row, kinds, inputs, None)
+    }
+
+    fn write_interface(
+        &self,
+        collection: Id,
+        occurrence: Id,
+        row: &InterfaceRow,
+        kinds: &BTreeMap<FieldId, Kind>,
+        inputs: &[RelationId],
+        source: Option<InterfaceSource>,
+    ) -> Result<()> {
         self.write_op(|db| {
             if row.fields.keys().copied().ne(kinds.keys().map(|id| id.0)) {
                 return Err(Error::Format("Invalid interface columns"));
             }
             let c = collection.as_bytes();
             let o = occurrence.as_bytes();
+            let version = Version { row: row.clone(), kinds: kinds.iter().map(|(id, kind)| (id.0, *kind)).collect(), source };
+            db.execute("INSERT OR REPLACE INTO interface_versions VALUES(?,?,?,?)",
+                params![c,o,crate::log::meta(db, "batch")?,encode(&version)?])?;
             db.execute("INSERT INTO interface_rows VALUES(?,?,?) ON CONFLICT DO UPDATE SET payload=excluded.payload",
                 params![c,o,encode(row)?])?;
             db.execute("DELETE FROM interface_keys WHERE collection=? AND occurrence=?", params![c,o])?;
@@ -115,6 +216,14 @@ impl Writer<'_> {
     /// Removes one occurrence without affecting another link to its instance.
     pub fn delete_interface(&self, collection: Id, occurrence: Id) -> Result<()> {
         self.write_op(|db| {
+            db.execute(
+                "INSERT OR REPLACE INTO interface_versions VALUES(?,?,?,NULL)",
+                params![
+                    collection.as_bytes(),
+                    occurrence.as_bytes(),
+                    crate::log::meta(db, "batch")?
+                ],
+            )?;
             let ids = params![collection.as_bytes(), occurrence.as_bytes()];
             db.execute(
                 "DELETE FROM interface_keys WHERE collection=? AND occurrence=?",
@@ -149,6 +258,73 @@ impl Writer<'_> {
 }
 
 impl Snapshot<'_> {
+    /// LIFE-21. Select occurrences and bindings at the fork, then order the
+    /// projected values after applying the branch's edits and tombstones.
+    pub fn projected_interfaces(
+        &self,
+        collection: Id,
+        order: FieldId,
+        batch: Option<u64>,
+        mut resolve: impl FnMut(RelationKey, &[u8; 32]) -> Result<Option<crate::binding::Row>>,
+    ) -> Result<Vec<(Id, InterfaceRow)>> {
+        let mut entries = BTreeMap::new();
+        // Live reads seek once per current occurrence. A stored projection
+        // without a version is usable only on main, never as a fork fallback.
+        let sql = if batch.is_some() {
+            "SELECT occurrence,projection,NULL,NULL FROM interface_versions v
+             WHERE collection=?1 AND batch=(SELECT max(batch) FROM interface_versions
+                WHERE collection=v.collection AND occurrence=v.occurrence AND batch<=?2)
+             AND projection IS NOT NULL"
+        } else {
+            "SELECT k.occurrence,v.projection,r.payload,k.asc_key FROM interface_keys k
+             JOIN interface_rows r USING(collection,occurrence)
+             LEFT JOIN interface_versions v ON v.collection=k.collection AND v.occurrence=k.occurrence
+                AND v.batch=(SELECT max(batch) FROM interface_versions
+                    WHERE collection=k.collection AND occurrence=k.occurrence)
+             WHERE k.collection=?1 AND k.field=?2"
+        };
+        self.db().scan(
+            sql,
+            params![collection.as_bytes(), batch.unwrap_or(u64::from(order.0))],
+            |record| {
+                let id = Id::from_bytes(record.get(0)?);
+                if entries.len() >= 65_536 {
+                    return Err(Error::Format("Member input limit exceeded"));
+                }
+                let Some(bytes) = record.get::<_, Option<Vec<u8>>>(1)? else {
+                    entries.insert((record.get(3)?, id), decode(&record.get::<_, Vec<u8>>(2)?)?);
+                    return Ok(true);
+                };
+                let Version {
+                    mut row,
+                    kinds,
+                    source,
+                } = decode(&bytes)?;
+                if let Some(source) = source {
+                    let Some(current) = resolve(source.key(), &source.row)? else {
+                        return Ok(true);
+                    };
+                    source.project(&current, &mut row)?;
+                }
+                let kind = *kinds
+                    .get(&order.0)
+                    .ok_or(Error::Format("Missing member order"))?;
+                let value = match row.fields.get(&order.0) {
+                    Some(InterfaceCell::Value(cell)) => Some(&cell.value),
+                    _ => None,
+                };
+                let key = key::encode(kind, value, false)
+                    .map_err(|_| Error::Format("Invalid member order"))?;
+                entries.insert((key, id), row);
+                Ok(true)
+            },
+        )?;
+        Ok(entries
+            .into_iter()
+            .map(|((_, id), row)| (id, row))
+            .collect())
+    }
+
     pub fn interface_row(&self, collection: Id, occurrence: Id) -> Result<Option<InterfaceRow>> {
         Ok(window(
             self.db(),

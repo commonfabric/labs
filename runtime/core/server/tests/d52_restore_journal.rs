@@ -803,3 +803,58 @@ async fn unclean_stream_cannot_certify_a_purged_retry_after_journal_rollback() -
     assert_eq!(state["journal_gap_gen"], generation);
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_stream_append_cannot_certify_a_backup_after_writer_drop() -> HostResult<()> {
+    use rusqlite::Connection;
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    let journal = sharded_path(&root.join("restore"), target.0);
+    let backup = temp.path().join("backup");
+    Connection::open(&db)?.execute("VACUUM INTO ?", [backup.to_str().unwrap()])?;
+    Connection::open(journal.with_extension("entries"))?.execute_batch(
+        "CREATE TRIGGER fail_append BEFORE INSERT ON retries BEGIN
+         SELECT RAISE(ABORT,'injected append failure'); END;",
+    )?;
+    let mut reader = server.connect(2).await;
+    let leave = signed(&mut reader, target, 55, SpaceVerb::Leave, 2).await;
+    reader
+        .send(Message::Binary(
+            ClientMessage::Event(leave).encode()?.into(),
+        ))
+        .await?;
+    let _ = timeout(LIMIT, reader.next()).await?;
+    drop((owner, reader));
+    server.stop().await;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&journal)?)?["streaming"],
+        true
+    );
+    assert_eq!(
+        Connection::open(&db)?.query_row(
+            "SELECT count(*) FROM events WHERE retry_key=?",
+            [[55u8; 32]],
+            |r| r.get::<_, u64>(0)
+        )?,
+        1
+    );
+    for ext in ["sqlite", "sqlite-wal", "sqlite-shm"] {
+        let file = db.with_extension(ext);
+        if file.exists() {
+            fs::rename(file, temp.path().join("lost").with_extension(ext))?;
+        }
+    }
+    let error = Directory::restore_backup(&root, target.0, &backup, false).unwrap_err();
+    assert_eq!(error.to_string(), "Stale restore journal");
+    Ok(())
+}

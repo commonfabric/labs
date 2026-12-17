@@ -964,7 +964,6 @@ export function templateEvidence(
   render: { seq: bigint; bindings: Binding[] },
   sub: { subId: number; view: number },
   positions: { space: bigint; user?: bigint },
-  proof: Bytes,
   json: string,
 ) {
   const e = JSON.parse(json);
@@ -982,7 +981,7 @@ export function templateEvidence(
     path: payload((w) => {
       w.u32(sub.subId);
       w.u32(sub.view);
-      w.bytes(proof);
+      w.bytes(text.encode(json));
     }),
     instanceHandle: Uint8Array.fromHex(e.instance),
     rowHandle: Uint8Array.fromHex(e.owning_row),

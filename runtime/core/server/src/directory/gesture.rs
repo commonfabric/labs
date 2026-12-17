@@ -283,7 +283,10 @@ fn confirmation(
     use commonfabric_core_identity::sha256;
     use trusted::interaction::{Binding, discloses_digest, snapshot_digest};
     let (review, render) = rendered(peer, message)?;
-    let proof = SignedGesture::decode_evidence(review.path.get(8..)?)?;
+    let proof = SignedGesture {
+        payload: std::str::from_utf8(review.path.get(8..)?).ok()?.to_owned(),
+        signature: peer.verified.reviewed_signature(message)?,
+    };
     let evidence: trusted::Evidence = serde_json::from_str(&proof.payload).ok()?;
     if evidence.gesture_time as f64 != message.created_at_ms || evidence.nonce.len() != 64 {
         return None;
@@ -380,6 +383,32 @@ pub(super) fn challenge(peer: &Peer, message: &EventMessage) -> Option<TemplateR
     })
 }
 
+/// Authenticates only the gesture carried inside the verified invocation.
+/// Independent challenges and succession certificates retain their own signatures.
+struct GestureCrypto<'a> {
+    verified: Option<&'a SignedGesture>,
+    principal: [u8; 32],
+}
+
+impl trusted::SessionCrypto for GestureCrypto<'_> {
+    fn verify_principal(&self, key: &[u8; 32], bytes: &[u8], signature: &[u8]) -> bool {
+        if let Some(proof) = self.verified
+            && let Some(payload) = bytes.strip_prefix(b"cf-gesture\n")
+        {
+            return *key == self.principal
+                && signature == proof.signature
+                && payload == proof.payload.as_bytes();
+        }
+        ReviewCrypto.verify_principal(key, bytes, signature)
+    }
+    fn decode(&self, payload: &str) -> Option<trusted::Evidence> {
+        ReviewCrypto.decode(payload)
+    }
+    fn disclosure_digest(&self, values: &Values) -> String {
+        ReviewCrypto.disclosure_digest(values)
+    }
+}
+
 pub(super) fn verify_gesture(
     reader: &mut commonfabric_core_store::binding::Reader,
     peer: &Peer,
@@ -452,7 +481,11 @@ pub(super) fn verify_gesture(
         presence: None,
     };
     if let Some((_, plan, handler, ingress)) = template {
-        session.verify_template(&ReviewCrypto, &mut tx, request, (plan, handler, ingress))?;
+        let crypto = GestureCrypto {
+            verified: tx.direct.as_ref().map(|_| &signed),
+            principal: peer.session.session_signing_key,
+        };
+        session.verify_template(&crypto, &mut tx, request, (plan, handler, ingress))?;
     } else if let Some(target) = target {
         session.verify_review(&ReviewCrypto, &mut tx, request, target)?;
     } else {

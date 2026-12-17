@@ -158,6 +158,21 @@ pub(crate) struct DirectoryText {
 }
 
 impl DirectoryText {
+    /// A refused second invocation can leave the setter as the only edit.
+    pub(crate) fn include_setter(
+        &mut self,
+        store: &mut Store,
+        plan: Option<&ExecutablePlan>,
+        hash: PlanHash,
+        edit: &EventOverlay,
+    ) -> binding::Result<()> {
+        if !plan.is_some_and(|p| self.sites.contains_key(&p.header.lineage)) {
+            let setter = ExecSpaceCore::directory_text(store, plan, hash, edit)?;
+            self.sites.extend(setter.sites);
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare(&self) -> impl DeriveHook + '_ {
         Prepare(self.sites.clone(), &self.pending)
     }
@@ -449,12 +464,12 @@ impl Batch {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{fixture::*, *};
     use commonfabric_core_exec::eval::{EvalCounters, postings::Postings};
     use commonfabric_core_kernel::LabelDictionary;
 
-    fn search_plan() -> ExecutablePlan {
+    pub(crate) fn search_plan() -> ExecutablePlan {
         let mut plan = fixture();
         plan.handlers.clear();
         plan.templates.clear();
@@ -1601,7 +1616,7 @@ mod tests {
         assert_eq!(read(&store, &[REL].into()), expected);
     }
 
-    fn assert_matches_scan(
+    pub(crate) fn assert_matches_scan(
         store: &Store,
         plan: &ExecutablePlan,
         sites: &BTreeMap<QueryId, Site>,

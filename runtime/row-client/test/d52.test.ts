@@ -1324,7 +1324,6 @@ describe("D52 session-bound interactions", () => {
       { seq: 2n, bindings: mounted },
       { subId: 1, view: 1 },
       { space: 2n },
-      bytes(1),
       JSON.stringify({
         template_hash: bytes().toHex(),
         action_node: "0",

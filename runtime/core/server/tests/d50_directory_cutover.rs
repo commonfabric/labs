@@ -299,7 +299,7 @@ async fn windows(dir: &Path) {
     assert!(!plan.interface.reviewed_writers.is_empty());
     assert!(!plan.interface.requires.is_empty());
     assert!(plan.inputs.values().any(|i| i.wish.is_some()));
-    let file = board::populate(dir, &plan, 10_000).await;
+    let file = board::populate(dir, &plan, &lock, 10_000).await;
     fs::write(std::env::var_os("CF_WORK_LOG").unwrap(), []).unwrap();
     let (addr, stop, task) = installed::serve(dir).await;
     let mut tabs = vec![];

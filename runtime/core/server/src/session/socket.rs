@@ -431,7 +431,14 @@ impl Routing {
                 }
                 .map_err(|_| Closing::Restart)?;
                 let (paired, error) = match verified.burst.as_ref().filter(|_| !recorded) {
-                    Some(b) => match live.0.paired(live.1, self, b, &event, &verified.digest) {
+                    Some(b) => match live.0.paired(
+                        live.1,
+                        self,
+                        b,
+                        &event,
+                        &verified.digest,
+                        options.branch,
+                    ) {
                         Ok(edit) => (Some(Box::new(edit)), None),
                         Err(error) => (None, Some(error)),
                     },
@@ -460,7 +467,10 @@ impl Routing {
                         request_id: verified.request_id,
                         client_event_id: event.client_event_id,
                         reason: if error == Some(BurstError::Expired) {
-                            Reason::ExpiredBurst(verified.burst.as_ref().unwrap().burst_id)
+                            let Some(SealedBurst::Live(b)) = &verified.burst else {
+                                return Err(End::Protocol);
+                            };
+                            Reason::ExpiredBurst(b.burst_id)
                         } else {
                             Reason::StaleRender
                         },
@@ -789,7 +799,9 @@ fn branch_burst(bytes: &[u8], slots: &mut BTreeMap<u16, [u8; 16]>) -> Option<Vec
 
 use crate::lifecycle::burst::{Bursts, Error as BurstError};
 use crate::protocol::EventMessage;
-use commonfabric_core_protocol::interaction::{Body, Failure, Micro, Opening, Reason, Signed};
+use commonfabric_core_protocol::interaction::{
+    Body, Failure, Micro, Opening, Reason, SealedBurst, Signed,
+};
 
 #[derive(Default)]
 struct Edits {
@@ -910,10 +922,58 @@ impl Edits {
         &self,
         lease: &Lease,
         routing: &Routing,
-        b: &commonfabric_core_protocol::interaction::LiveBurst,
+        burst: &SealedBurst,
         send: &EventMessage,
         digest: &[u8; 32],
+        branch: Option<u64>,
     ) -> Result<EventMessage, BurstError> {
+        if branch.is_some()
+            || crate::exec_core::is_refresh(send)
+            || send.plan == Some(routing.state.directory.reserved_plan())
+        {
+            return Err(BurstError::Invalid);
+        }
+        let b = match burst {
+            SealedBurst::Live(b)
+                if Some(b.plan_hash) == send.plan
+                    && b.burst_id.as_slice() != send.client_event_id =>
+            {
+                b
+            }
+            SealedBurst::Replay(b)
+                if send.evidence.is_none()
+                    && b.burst_id.as_slice() != send.client_event_id
+                    && b.target.instance.as_slice() == send.instance
+                    && b.target.owning_row.is_none()
+                    && Some(b.plan_hash) == send.plan
+                    && b.created_at_ms < 1 << 53 =>
+            {
+                let edit = EventMessage {
+                    space: send.space.clone(),
+                    instance: send.instance.clone(),
+                    plan: send.plan,
+                    handler: b.target.handler,
+                    owning_row: None,
+                    created_at_ms: b.created_at_ms as f64,
+                    client_event_id: b.burst_id.to_vec(),
+                    arguments: b.coalesced_argument.clone(),
+                    session_values: vec![],
+                    dependencies: vec![],
+                    evidence: None,
+                };
+                if let Some(prior) = b.after_burst_id
+                    && !routing
+                        .state
+                        .directory
+                        .predecessor_settled(routing.peer.session.principal, &edit, &prior)
+                        .map_err(|_| BurstError::Invalid)?
+                {
+                    return Err(BurstError::Busy);
+                }
+                return Ok(edit);
+            }
+            _ => return Err(BurstError::Invalid),
+        };
         let event = self
             .events
             .get(&b.burst_slot)
@@ -1160,7 +1220,9 @@ async fn run(
                             signed_session=true;
                             lease.live()?;
                             let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
-                            paired_slot=verified.burst.as_ref().map(|b|(b.burst_slot,b.burst_id));
+                            if let Some(SealedBurst::Live(b)) = &verified.burst {
+                                paired_slot=Some((b.burst_slot,b.burst_id));
+                            }
                             routing.signed_request(verified,(&edits,&lease), &mut sequences, number, &mut seq, &outgoing).await?
                         } else {
                             let decoded=request(&bytes,&lease.authority)?;

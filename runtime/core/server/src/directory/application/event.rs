@@ -342,6 +342,7 @@ impl Live {
                 || !peer.verified.covers(&self.core.space_id())
                 || m.instance != instance
                 || m.evidence.is_some()
+                || peer.verified.paired_bytes(m).is_some()
                 || m.owning_row.is_some()
                 || !m.dependencies.is_empty()
                 || m.client_event_id.len() != 32
@@ -776,7 +777,8 @@ impl Live {
         let signature = peer.verified.invocation_signature_len(message);
         if let Some(edit) = edit {
             if branch.is_some()
-                || !installed.plan.interface.reviewed_writers.contains(&handler)
+                || edit.plan != Some(installed.hash.0)
+                || edit.instance != instance
                 || !installed.plan.interface.listing_reads.is_empty()
                 || installed.plan.relations.values().any(|r| r.allow_skip)
             {
@@ -3684,7 +3686,7 @@ fn commit_batch(
     {
         child.prepare(store, peer.session.principal)?;
     }
-    let text = ExecSpaceCore::directory_text(
+    let mut text = ExecSpaceCore::directory_text(
         store,
         effects
             .destination
@@ -3697,6 +3699,9 @@ fn commit_batch(
             .map_or(PlanHash(queued.plan_hash), |(_, p)| p.hash),
         &overlay,
     )?;
+    if let Some((event, edit)) = &paired {
+        text.include_setter(store, plan, PlanHash(event.plan_hash), edit)?;
+    }
     // Progress updates only the reserved issue record, outside the queue's
     // application lineage. It has no searchable fields.
     let mut overlay = overlay;
@@ -3743,6 +3748,7 @@ fn commit_batch(
             signer_keys.insert(event.ingress, Box::new(proof.key));
         }
     }
+    let mut pair_expired = false;
     let report = check.submit(
         &mut sequencer,
         events,
@@ -3797,17 +3803,19 @@ fn commit_batch(
         },
         |_, view| {
             let at = now().max(time as u64);
-            if let Some(edit) = first.take() {
-                if caller
-                    .is_none_or(|(peer, _, _)| !peer.active() || peer.verified.live(at).is_err())
-                {
-                    return Err(binding::Error::Format("Expired paired writer"));
+            if let Some(mut edit) = first.take() {
+                pair_expired = caller
+                    .is_none_or(|(peer, _, _)| !peer.active() || peer.verified.live(at).is_err());
+                if pair_expired {
+                    edit.commit_decision
+                        .refuse(RefusalReason::class(ReasonClass::Policy));
+                    return Ok((EventOverlay::new(edit.commit_decision), vec![]));
                 }
                 return Ok((edit, vec![]));
             }
             if let Some((peer, message, generation)) = caller
                 && let Some(reason) = writer_refusal(
-                    peer.active() && peer.verified.live(at).is_ok(),
+                    !pair_expired && peer.active() && peer.verified.live(at).is_ok(),
                     message.and_then(|m| peer.verified.render_deadline(m)),
                     at,
                 )
@@ -4120,4 +4128,135 @@ fn pair_budget(burst: usize, send: usize, signature: usize) -> Option<Outcome> {
                 value: limit as u64,
             }),
         })
+}
+
+#[test]
+fn expired_pair_refuses_both_then_another_writer_indexes_a_setter_despite_send_refusal()
+-> HostResult<()> {
+    use crate::exec_core::{
+        assert_matches_scan, empty,
+        fixture::{KEY, QUERY, REL},
+        search_plan,
+    };
+    use commonfabric_core_abi::session::{ClientKind, Control, Open};
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_store::events::IngressReservations;
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("db"))?;
+    let plan = search_plan();
+    let hash = executable_hash(&plan).unwrap();
+    store.install_plan(&plan)?;
+    let relation = RelationKey {
+        lineage: plan.header.lineage,
+        relation: REL,
+    };
+    let auth = crate::auth::Auth::new(SigningKey::from_seed(&[99; 32]), Default::default())?;
+    let mut sequencing = super::Sequencing::default();
+    let mut ids = IngressReservations::open(&mut store, 16.try_into()?, 0, |_| Ok(()))?;
+    ids.take_block(&mut store)?;
+    ExecSpaceCore::ensure_directory_text(&mut store, &plan, hash)?;
+    for n in [1u8, 2] {
+        let key = SigningKey::from_seed(&[n; 32]);
+        let actor = key.did().digest();
+        let nonce = [n; 16];
+        let authority = "example.com";
+        let open = Open {
+            kind: ClientKind::Row,
+            understands: vec!["base".into()],
+            requires: vec![],
+            client_nonce: nonce,
+            signing_key: key.did().to_string(),
+            signature: key
+                .try_sign(&crate::lifecycle::open_bytes(
+                    &nonce,
+                    auth.identity(),
+                    authority,
+                ))
+                .unwrap()
+                .to_vec(),
+            chain: vec![],
+            scope: None,
+            client: None,
+        };
+        let (mut lease, Control::Welcome { renewal_nonce, .. }) =
+            auth.deployment.open(&nonce, authority, open, None).unwrap()
+        else {
+            panic!()
+        };
+        let (peer, _out) = Peer::channel(
+            (
+                lease.public_id,
+                commonfabric_core_address::parse_strict("cf://example.com")
+                    .unwrap()
+                    .authority()
+                    .clone(),
+            ),
+            true,
+            Default::default(),
+            commonfabric_core_exec::space_instance::Session {
+                principal: PrincipalId(actor),
+                session_signing_key: actor,
+                acts_for: false,
+            },
+            lease.verified().unwrap(),
+            auth.sessions(),
+            lease.token,
+        );
+        let queued = |i: u8| QueuedEvent {
+            ingress: i.into(),
+            principal: actor,
+            target: EventTarget {
+                instance: [5; 32],
+                handler: i.into(),
+                owning_row: None,
+            }
+            .encode(),
+            retry_key: Some(vec![i; 32]),
+            plan_hash: hash.0,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: now() as i64,
+            random_seed: [i; 32],
+        };
+        let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        let mut row = empty([n; 32], [0; 32], 0, &store.indexes(relation)?);
+        row.fields.insert(
+            KEY.0,
+            commonfabric_core_store::schema::Value::text(&"alpha".into()),
+        );
+        edit.upserts.push((relation, row));
+        let send = EventOverlay::new(if n == 1 {
+            EventOutcome::Accepted(vec![])
+        } else {
+            EventOutcome::Refused(RefusalReason::class(ReasonClass::Evidence))
+        });
+        assert!(peer.active());
+        if n == 1 {
+            let sig = key
+                .try_sign(&crate::lifecycle::renew_bytes(&renewal_nonce))
+                .unwrap();
+            lease.renew(&sig, 0).unwrap();
+            assert!(!peer.active());
+        }
+        let report = commit_batch(
+            Some((queued(n * 2 - 1), edit)),
+            &mut store,
+            &mut sequencing,
+            &Registry::default(),
+            Some(&plan),
+            queued(n * 2),
+            (send, vec![], Effects::default()),
+            Some((&peer, None, 1)),
+        )?;
+        assert_eq!(report.outcomes.len(), 2);
+        assert_eq!(report.outcomes[0].1.applied(), n == 2);
+        assert!(!report.outcomes[1].1.applied());
+        assert_eq!(store.read(|s| s.get(relation, &[n; 32]))?.is_some(), n == 2);
+    }
+    let site = store
+        .read(|s| ExecSpaceCore::directory_site(s, &plan, hash, QUERY))?
+        .unwrap();
+    let site = site.for_owners([[0; 32]].into());
+    assert_matches_scan(&store, &plan, &[(QUERY, site)].into(), Some(1));
+    Ok(())
 }

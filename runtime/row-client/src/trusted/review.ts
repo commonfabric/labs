@@ -154,9 +154,17 @@ export function confirmAction(
           nonce,
           gesture_time,
         });
-        const bytes = new TextEncoder().encode("cf-gesture\n" + payload);
-        const signature = key.sign(bytes);
-        return { payload, signature };
+        // CLIENT-65 signs the payload in the invocation. Only a standalone
+        // challenge needs the detached signature over these frozen bytes.
+        let signature: Uint8Array | undefined;
+        return {
+          payload,
+          get signature() {
+            return signature ??= key.sign(
+              new TextEncoder().encode("cf-gesture\n" + payload),
+            );
+          },
+        };
       }),
     );
   };

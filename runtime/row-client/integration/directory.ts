@@ -28,7 +28,6 @@ export function invalidReview(
     { seq: first.seq, bindings: [] },
     { subId: first.subId, view: root.rootViewId },
     first.positions,
-    Uint8Array.of(1),
     JSON.stringify({
       gesture_time: Date.now(),
       user_inputs: {},

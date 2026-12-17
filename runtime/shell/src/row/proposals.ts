@@ -4,10 +4,7 @@ import type {
   DeviceConnection,
   DeviceIdentity,
 } from "@commonfabric/lib-shell/row";
-import {
-  encodeSignedGestureEvidence,
-  interaction,
-} from "@commonfabric/row-client";
+import { interaction } from "@commonfabric/row-client";
 import {
   decodeRows,
   type Positions,
@@ -104,7 +101,6 @@ export async function proposalEvent(
     { seq: fresh.seq, bindings: [] },
     { subId: fresh.subId, view },
     fresh.positions,
-    encodeSignedGestureEvidence(proof),
     proof.payload,
   );
   return driver.event(verb.id, args, settlement, {

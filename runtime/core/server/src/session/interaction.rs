@@ -27,6 +27,32 @@ pub(crate) struct InvocationProof {
 }
 
 impl super::chain::Verified {
+    /// The socket verified the entire CLIENT-65 envelope before dispatch.
+    /// Argument resolution may rewrite a call, but never its evidence.
+    pub(crate) fn reviewed_signature(&self, event: &EventMessage) -> Option<Vec<u8>> {
+        let guard = self.invocation.lock().ok()?;
+        let Evidence::Event(original, proof) = guard.as_ref()? else {
+            return None;
+        };
+        (original.evidence.is_some()
+            && original.evidence == event.evidence
+            && original.instance == event.instance
+            && original.handler == event.handler
+            && original.plan == event.plan
+            && original.owning_row == event.owning_row
+            && original.space == event.space
+            && original.created_at_ms == event.created_at_ms
+            && original.client_event_id == event.client_event_id)
+            .then(|| proof.signature.clone())
+    }
+
+    pub(crate) fn paired_bytes(&self, event: &EventMessage) -> Option<usize> {
+        self.signed(event, |proof| {
+            proof.paired.as_ref().map(|edit| edit.arguments.len())
+        })
+        .flatten()
+    }
+
     pub(crate) fn paired(&self, event: &EventMessage) -> Option<EventMessage> {
         self.signed(event, |proof| proof.paired.as_deref().cloned())
             .flatten()
@@ -123,7 +149,7 @@ pub(crate) struct VerifiedEvent {
     pub message: Invocation,
     pub options: Options,
     pub ticket: Ticket,
-    pub burst: Option<commonfabric_core_protocol::interaction::LiveBurst>,
+    pub burst: Option<commonfabric_core_protocol::interaction::SealedBurst>,
     pub digest: [u8; 32],
 }
 
@@ -218,18 +244,10 @@ impl Sequences {
         let Action::Event(event) = &i.action else {
             return None;
         };
-        let burst = match &event.sealed_burst {
-            None => None,
-            Some(commonfabric_core_protocol::interaction::SealedBurst::Live(b))
-                if i.branch.is_none()
-                    && matches!(event.authority, Authority::Reviewed(_))
-                    && b.plan_hash == event.plan_hash =>
-            {
-                ticket.pair_request = Some(signed.request_id);
-                Some(b.clone())
-            }
-            _ => return None,
-        };
+        let burst = event.sealed_burst.clone();
+        if burst.is_some() {
+            ticket.pair_request = Some(signed.request_id);
+        }
         if matches!(event.authority, Authority::Guest(_)) {
             return None;
         }

@@ -61,19 +61,11 @@ pub fn seed(
             })
     {
         let contract = &plan.interface.requires[&interface];
-        use commonfabric_core_ir::identity::Id;
         use commonfabric_core_server::exec_core::MemberInput;
-        use commonfabric_core_store::{
-            instances::{InterfaceCell, InterfaceRow, Labeled},
-            schema::key::Kind,
-        };
         let field = contract.outputs.first_key_value().unwrap().0.0;
         let input = input.0;
         let [_, r, f] = *inputs.iter().find(|v| v[0] == input).unwrap();
         inputs.retain(|v| (v[1], v[2]) != (r, f));
-        installed::create(dir, n, &super::socket::key(people[0]), &plan);
-        let mut store = Store::open(installed::path(dir, n)).unwrap();
-        store.prepare_instances().unwrap();
         let mut provider = compiled
             .links
             .iter()
@@ -81,37 +73,10 @@ pub fn seed(
             .find(|p| p.interface.provides.contains_key(&interface))
             .unwrap();
         provider.header.lineage = LineageId([10; 32]);
-        let hash = executable_hash(&provider).unwrap();
         let path = dir.join("note.plan");
         fs::write(&path, encode_executable(&provider).unwrap()).unwrap();
         paths.push(path);
-        let instance = store.configured_instance(provider.header.lineage).unwrap();
-        let row = InterfaceRow {
-            instance: *instance.as_bytes(),
-            plan: hash.0,
-            existence: 0,
-            allow_skip: false,
-            fields: [(
-                field,
-                InterfaceCell::Value(Labeled {
-                    label: 0,
-                    value: Value::text(&"Note".into()),
-                }),
-            )]
-            .into(),
-        };
         let collection = [8; 32];
-        store
-            .write(|w| {
-                w.put_interface(
-                    Id::from_bytes(collection),
-                    instance,
-                    &row,
-                    &[(FieldId(field), Kind::Text)].into(),
-                    &[],
-                )
-            })
-            .unwrap();
         members.insert(
             input,
             MemberInput {
@@ -136,7 +101,84 @@ pub fn seed(
     (compiled.updated_lock, plan, hash)
 }
 
-pub async fn populate(dir: &Path, plan: &ExecutablePlan, size: u64) -> Value {
+/// Bind the card to the shared title written by the rename handler.
+fn project_card(dir: &Path, plan: &ExecutablePlan, lock: &commonfabric_core_compiler::PlanLock) {
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::{
+        instances::{Instance, InterfaceSource},
+        schema::key::Kind,
+    };
+    let mut store = Store::open(installed::path(dir, 7)).unwrap();
+    let lineage = LineageId([10; 32]);
+    let member = Instance {
+        id: store.configured_instance(lineage).unwrap(),
+        plan: store.active_plan(lineage).unwrap().unwrap(),
+        owner: None,
+        lineage,
+    };
+    let (relation, column) = lock
+        .fields
+        .iter()
+        .find_map(|(&relation, fields)| {
+            fields
+                .active
+                .get("cardTitle")
+                .map(|&id| (RelationId(relation), FieldId(id)))
+        })
+        .unwrap();
+    let source = RelationKey {
+        lineage: plan.header.lineage,
+        relation,
+    };
+    let row = store
+        .reader()
+        .unwrap()
+        .read(|s| s.scan_relation(source))
+        .unwrap()
+        .pop()
+        .unwrap();
+    let field = plan
+        .inputs
+        .values()
+        .find_map(|input| match plan.types[input.ty.0 as usize] {
+            TypeDef::Reference {
+                kind: RefKind::Members { interface },
+            } => Some(FieldId(
+                plan.interface.requires[&interface]
+                    .outputs
+                    .first_key_value()
+                    .unwrap()
+                    .0
+                    .0,
+            )),
+            _ => None,
+        })
+        .unwrap();
+    store
+        .write(|w| {
+            w.project_interface(
+                Id::from_bytes([8; 32]),
+                member.id,
+                &member,
+                InterfaceSource {
+                    lineage: source.lineage.0,
+                    relation: relation.0,
+                    row: row.id,
+                    columns: [(field.0, column.0)].into(),
+                },
+                &[(field, Kind::Text)].into(),
+            )
+        })
+        .unwrap();
+    store.park().unwrap();
+}
+
+pub async fn populate(
+    dir: &Path,
+    plan: &ExecutablePlan,
+    lock: &commonfabric_core_compiler::PlanLock,
+    size: u64,
+) -> Value {
     use super::socket::key;
     use commonfabric_core_client::{Client, Credentials, Entity, Journal, at, parse_lenient};
     use serde_json::json;
@@ -166,6 +208,26 @@ pub async fn populate(dir: &Path, plan: &ExecutablePlan, size: u64) -> Value {
     .unwrap();
     let base = parse_lenient(&format!("cf://{addr}/{}", key(7).did()), None).unwrap();
     let export = |name: &str| at(&base, Entity::Row(instance), vec![name.into()]).unwrap();
+    let cards = plan.inputs.values().any(|input| {
+        matches!(
+            plan.types[input.ty.0 as usize],
+            TypeDef::Reference {
+                kind: RefKind::Members { .. }
+            }
+        )
+    });
+    if cards {
+        let reply = client
+            .call(
+                &export("rename"),
+                json!({"0":"Note"}),
+                [89; 32],
+                &mut |_| Ok(false),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["status"], "committed", "{reply}");
+    }
     for start in (1..=size).step_by(256) {
         let items = (start..=size.min(start + 255))
             .map(|rank| json!({"0":rank}))
@@ -198,6 +260,9 @@ pub async fn populate(dir: &Path, plan: &ExecutablePlan, size: u64) -> Value {
     drop(client);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
+    if cards {
+        project_card(dir, plan, lock);
+    }
     let store = Store::open(installed::path(dir, 7)).unwrap();
     let key = RelationKey {
         lineage: plan.header.lineage,

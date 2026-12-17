@@ -382,11 +382,7 @@ fn capture_changes(
     capture_retries(db, log, instance)
 }
 
-fn capture_records(
-    db: &Connection,
-    log: &Connection,
-    authority: &[AuthorityRecord],
-) -> HostResult<()> {
+fn authority_cursor(db: &Connection, log: &Connection) -> HostResult<u64> {
     let identity: [u8; 32] =
         db.query_row("SELECT v FROM meta WHERE k='store_instance_id'", [], |r| {
             r.get(0)
@@ -401,12 +397,29 @@ fn capture_records(
     let prior: u64 = log.query_row("SELECT coalesce(max(position),0) FROM history", [], |r| {
         r.get(0)
     })?;
-    for change in authority.iter().filter(|r| r.position > prior) {
+    Ok(prior)
+}
+
+fn append_history<'a>(
+    log: &Connection,
+    records: impl Iterator<Item = &'a AuthorityRecord>,
+) -> HostResult<()> {
+    for change in records {
         log.execute(
             "INSERT INTO history VALUES(?,?)",
             params![change.position, rmp_serde::to_vec_named(change)?],
         )?;
     }
+    Ok(())
+}
+
+fn capture_records(
+    db: &Connection,
+    log: &Connection,
+    authority: &[AuthorityRecord],
+) -> HostResult<()> {
+    let prior = authority_cursor(db, log)?;
+    append_history(log, authority.iter().filter(|r| r.position > prior))?;
     for (table, column) in STATEMENTS {
         let mut stmt = db.prepare(&format!("SELECT issuer,{column},statement FROM {table}"))?;
         let mut rows = stmt.query([])?;
@@ -563,6 +576,8 @@ fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
 pub(super) struct Journal {
     path: PathBuf,
     log: Connection,
+    // Keep the schema and statement cache warm without holding a read transaction.
+    source: Connection,
     // A clean close can certify only the interval this writer observed.
     incomplete: bool,
 }
@@ -573,6 +588,17 @@ impl Journal {
         store: &binding::Store,
         batch: u64,
     ) -> HostResult<()> {
+        #[cfg(feature = "measure")]
+        {
+            super::measurement::record(super::measurement::Observation::JournalAppend(true));
+        }
+        let result = Self::append_batch(slot, store, batch);
+        #[cfg(feature = "measure")]
+        super::measurement::record(super::measurement::Observation::JournalAppend(false));
+        result
+    }
+
+    fn append_batch(slot: &mut Option<Self>, store: &binding::Store, batch: u64) -> HostResult<()> {
         let journal = match slot {
             Some(journal) => journal,
             None => {
@@ -590,13 +616,21 @@ impl Journal {
                 slot.insert(Self {
                     path,
                     log,
+                    source: reader(store.path())?,
                     incomplete,
                 })
             }
         };
-        let db = reader(store.path())?;
+        // Only a successful sync can certify this append. Any earlier gap
+        // survives later successes and a clean writer shutdown.
+        let incomplete = std::mem::replace(&mut journal.incomplete, true);
+        let db = &journal.source;
         let tx = journal.log.transaction()?;
-        capture_records(&db, &tx, &store.authority_records()?)?;
+        // Leave changes membership and reviewed application calls consume
+        // grants. Administrative statements and nonces use capture_records.
+        let prior = authority_cursor(db, &tx)?;
+        append_history(&tx, store.authority_records_after(prior)?.iter())?;
+        capture_plane(db, &tx)?;
         // The completed_batch index covers both invocations of a paired
         // commit. Recovery can also find them by the durable ingress marks.
         let mut count = 0;
@@ -615,6 +649,7 @@ impl Journal {
             return Err("Missing retry record for restore journal".into());
         }
         tx.commit()?;
+        journal.incomplete = incomplete;
         Ok(())
     }
 

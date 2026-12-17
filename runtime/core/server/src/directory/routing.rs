@@ -726,6 +726,7 @@ impl Shared {
         };
         let id: SpaceId = m.space.as_slice().try_into()?;
         let bytes = m.arguments.len()
+            + peer.verified.paired_bytes(m).unwrap_or(0)
             + m.session_values.len()
             + m.evidence.as_ref().map_or(0, Vec::len)
             + m.dependencies.iter().map(Vec::len).sum::<usize>()
@@ -2436,7 +2437,7 @@ impl Shared {
         if peer.engine
             && branch.is_none()
             && let Request::View(message, options) = &request
-            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some())
+            && !matches!(message, ClientMessage::Event(m) if access == Role::Sender || m.evidence.is_some() || peer.verified.paired_bytes(m).is_some())
             && !matches!(message, ClientMessage::Event(m) if self.system_event(live,peer,m))
             && super::engine::handles(live, peer, message, &self.policy)
         {

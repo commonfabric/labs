@@ -359,6 +359,7 @@ pub mod measurement {
         Wake(super::SpaceId),
         Refresh(super::SpaceId),
         Checkpoint(usize),
+        JournalAppend(bool),
     }
     pub static OBSERVER: std::sync::OnceLock<fn(Observation)> = std::sync::OnceLock::new();
 

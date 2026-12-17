@@ -358,15 +358,20 @@ pub(super) fn collection<'a>(
     labels: &mut LabelDictionary,
     eval: &Evaluator<'a>,
     assets: &'a crate::http::PlanAssets,
+    branch: Option<(&commonfabric_core_store::history::Branch, &context::Rows)>,
 ) -> Option<Option<Members<'a>>> {
     if installed.ui.as_ref().is_some_and(Ui::configured)
         && inputs::member_input(&installed.plan).is_some()
     {
-        // The interface index contains mainline rows only.
-        if installed.branch.is_some() {
+        let store = live.core.store();
+        let principal = peer.session.principal;
+        if installed.branch.is_some() != branch.is_some() {
             return None;
         }
-        let actor = peer.session.principal;
+        let actor = peer
+            .access(live)
+            .filter(|r| r.can_read())
+            .map(|_| peer.session.principal);
         let reader = peer.reader(live);
         let time = live
             .reader
@@ -384,6 +389,33 @@ pub(super) fn collection<'a>(
                     snapshot,
                     labels,
                     &seed,
+                    |collection, order, labels| {
+                        let batch = installed.branch.as_ref().map(|(view, _)| view.base_batch);
+                        snapshot.projected_interfaces(collection, order, batch, |key, id| {
+                            if let Some((branch, contextual)) = branch {
+                                // Contextual edits live in the directory branch log. The
+                                // projection has already applied its current policy checks.
+                                if key.lineage == installed.plan.header.lineage
+                                    && installed.plan.relations.contains_key(&key.relation)
+                                    && context::contextual(&installed.plan, key.relation)
+                                {
+                                    return Ok(contextual.get(&(key, *id)).cloned());
+                                }
+                                let clearance =
+                                    crate::describe::clearance_at(principal, labels, time);
+                                branch
+                                    .get(store, principal, &clearance, key, id)
+                                    .map(|row| row.cloned())
+                                    .map_err(|_| {
+                                        commonfabric_core_store::binding::Error::Format(
+                                            "Unreadable branch member",
+                                        )
+                                    })
+                            } else {
+                                snapshot.get(key, id)
+                            }
+                        })
+                    },
                     |classes, id| {
                         crate::exec_core::roots::check_local_labels(
                             &peer.verified,
@@ -914,7 +946,18 @@ impl Browser {
                 .application
                 .assets(live.core.store(), installed.hash)
                 .ok()?;
-            collection(live, peer, installed, labels, &eval, &assets_for_members)?
+            collection(
+                live,
+                peer,
+                installed,
+                labels,
+                &eval,
+                &assets_for_members,
+                projection
+                    .member_branch
+                    .as_ref()
+                    .map(|b| (b, &projection.contextual)),
+            )?
         } else {
             None
         };

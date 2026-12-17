@@ -238,10 +238,11 @@ impl Worker {
     /// The block is kept from one event to the next, so an event reserves
     /// only when [`Self::needs_ingress`] says it must.
     fn replenish(&mut self, store: &mut Store) -> HostResult<()> {
+        if let Some(held) = &mut self.admission {
+            held.forget_retries();
+        }
         if self.needs_ingress(store)? {
             self.admission = Some(admission(store)?);
-        } else if let Some(held) = &mut self.admission {
-            held.forget_retries();
         }
         Ok(())
     }
@@ -339,6 +340,7 @@ struct Projection {
     origins: BTreeMap<SubPlanUseId, pattern::Origin>,
     borrowed: std::collections::BTreeSet<RelationId>,
     external_fields: std::collections::BTreeSet<FieldUse>,
+    member_branch: Option<commonfabric_core_store::history::Branch>,
     contextual: context::Rows,
     local: Vec<ConfirmedRow>,
     policy: BrowserPolicy,
@@ -670,6 +672,7 @@ impl Execution<'_> {
         };
         let mut dependencies = std::collections::BTreeSet::new();
         let mut borrowed = std::collections::BTreeSet::new();
+        let mut member_branch = None;
         let mut contextual = context::Rows::new();
         let mut append_positions = BTreeMap::new();
         let mut seeks = BTreeMap::new();
@@ -746,6 +749,9 @@ impl Execution<'_> {
             let bindings = core
                 .bindings_at(actor, Id::from_bytes(instance), view.base_batch)
                 .ok()?;
+            if configured && inputs::member_input(plan).is_some() {
+                member_branch = Some(branch);
+            }
             let position = view.event_count as u64;
             (
                 bindings,
@@ -1655,18 +1661,20 @@ impl Execution<'_> {
         }
         if let Some(person) = delegated.or(fallback.person) {
             let permitted = crate::describe::clearance_at(person, &store, time);
+            let auth = &peer?.verified;
+            let direct = self.core.is_some_and(|core| {
+                core.role(actor).is_some_and(|r| r.can_read())
+                    && auth.covers(&core.space_id())
+                    && auth.cap().can_read()
+            });
             for value in classes.values() {
                 let shape = labels.resolve(value).ok()?;
-                if !clearance.allows(shape)
-                    && (delegated != Some(person)
-                        || !permitted.allows(shape)
-                        || !peer?
-                            .verified
-                            .admits_read_label(&commonfabric_core_kernel::Label {
-                                confidentiality: shape.confidentiality().to_vec(),
-                                integrity: shape.integrity().to_vec(),
-                            }))
-                {
+                let label = ui::portable(shape)?;
+                let own = direct && clearance.allows(shape) && auth.admits_label(&label);
+                let via_person = delegated == Some(person)
+                    && permitted.allows(shape)
+                    && auth.admits_read_label(&label);
+                if !own && !via_person {
                     return None;
                 }
             }
@@ -1682,6 +1690,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            member_branch,
             provider_rows,
             provider_expiry,
             narrowed: loaded.is_some(),

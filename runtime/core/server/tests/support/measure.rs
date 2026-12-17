@@ -32,12 +32,18 @@ pub struct Work {
     pub verifies: usize,
     pub syncs: usize,
     pub journal: usize,
+    pub journal_reads: usize,
+    pub journal_rows: usize,
+    pub space_rows: usize,
     pub directory_bytes: usize,
     pub other_syncs: usize,
     pub wakes: Vec<[u8; 32]>,
     pub refreshes: Vec<[u8; 32]>,
     pub parked_reads: usize,
     pub parked_bytes: usize,
+}
+thread_local! {
+    static APPENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 static WORK: Mutex<Option<Work>> = Mutex::new(None);
 
@@ -57,6 +63,9 @@ extern "C" fn io(path: *const c_char, read: i32, write: i32) {
     // The VFS retains each non-null SQLite filename through xClose.
     let path = unsafe { CStr::from_ptr(path) }.to_bytes();
     let has = |s: &[u8]| path.windows(s.len()).any(|b| b == s);
+    if read > 0 && has(b".entries") {
+        w.journal_reads += 1;
+    }
     if has(b"/data/fa/ce/") {
         w.parked_reads += usize::from(read > 0);
         w.parked_bytes += write.unsigned_abs() as usize;
@@ -72,6 +81,46 @@ extern "C" fn io(path: *const c_char, read: i32, write: i32) {
         } else {
             w.other_syncs += 1
         }
+    }
+}
+
+// Count result rows independently of the store counters. Restore opens
+// additional SQLite readers on both files outside the metered snapshot.
+use rusqlite::ffi;
+use std::ffi::{c_int, c_void};
+
+unsafe extern "C" fn trace(_: u32, _: *mut c_void, stmt: *mut c_void, _: *mut c_void) -> c_int {
+    if let Some(work) = WORK.lock().unwrap().as_mut() {
+        // SQLITE_TRACE_ROW provides a live statement. The connection owns the
+        // filename for the duration of this callback.
+        unsafe {
+            let db = ffi::sqlite3_db_handle(stmt.cast());
+            let path = ffi::sqlite3_db_filename(db, c"main".as_ptr());
+            if !path.is_null() {
+                let name = CStr::from_ptr(path).to_bytes();
+                work.journal_rows += usize::from(name.ends_with(b".entries"));
+                if name.ends_with(b"/space.sqlite") && APPENDING.get() {
+                    work.space_rows += 1;
+                }
+            }
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn observe(
+    db: *mut ffi::sqlite3,
+    _: *mut *mut c_char,
+    _: *const ffi::sqlite3_api_routines,
+) -> c_int {
+    // SQLite invokes the extension once for each new connection.
+    unsafe {
+        ffi::sqlite3_trace_v2(
+            db,
+            ffi::SQLITE_TRACE_ROW as u32,
+            Some(trace),
+            std::ptr::null_mut(),
+        )
     }
 }
 
@@ -102,6 +151,10 @@ pub fn child() -> bool {
         .unwrap();
     // Register once, after SQLite initialization and before any server thread.
     assert_eq!(unsafe { cf_store_observe_io(io) }, 0);
+    assert_eq!(
+        unsafe { ffi::sqlite3_auto_extension(Some(observe)) },
+        ffi::SQLITE_OK
+    );
     assert!(
         OBSERVER
             .set(|event| {
@@ -115,6 +168,7 @@ pub fn child() -> bool {
                 }
                 if let Some(w) = WORK.lock().unwrap().as_mut() {
                     match event {
+                        Observation::JournalAppend(active) => APPENDING.set(active),
                         Observation::Message(kind) => w.messages.push(kind),
                         Observation::DisclosureChanged => w.changed += 1,
                         Observation::Rows(n) => w.materialized += n,

@@ -1293,9 +1293,8 @@ async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
     };
     use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::{decode_executable, template_hash};
-    use commonfabric_core_kernel::trusted::{
-        SignedGesture,
-        interaction::{Binding, Review, discloses_digest, snapshot_digest},
+    use commonfabric_core_kernel::trusted::interaction::{
+        Binding, Review, discloses_digest, snapshot_digest,
     };
     use serde_json::json;
     let dir = tempfile::tempdir().unwrap();
@@ -1396,13 +1395,9 @@ export default pattern((s: PatternState<State>) => ({
         "user_inputs":{"detail":"committed"},"nonce":hex::encode([88;32]),"gesture_time":created
     })
     .to_string();
-    let signature = key(1)
-        .try_sign(format!("cf-gesture\n{payload}").as_bytes())
-        .unwrap()
-        .to_vec();
     let mut path = first.sub_id.to_le_bytes().to_vec();
     path.extend(template.view.0.to_le_bytes());
-    path.extend(SignedGesture { payload, signature }.encode_evidence());
+    path.extend(payload.as_bytes());
     use commonfabric_core_protocol::{
         payload::{Edit, decode_projection, evidence},
         wire::Writer,
