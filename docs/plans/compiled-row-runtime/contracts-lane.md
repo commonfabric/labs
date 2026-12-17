@@ -163,7 +163,11 @@ same time.
   in `runtime/core/abi/`, `runtime/row-client/src/host/transport.ts`.
 - **Rules.** Every message gains its kind, its length, and a list of
   tagged fields before any other package adds a message. No code path
-  that decides compatibility reads a build identifier.
+  that decides compatibility reads a build identifier. C.2 runs with
+  direct-principal sessions (including two distinct direct principals on one
+  connection in T-CONN-14 and T-CONN-16); the delegation-chain expiry bound
+  of T-CONN-7 and the profile control-statement and chain-refusal sub-cases
+  of T-CONN-14 complete in C.9.
 - **Tests.** T-CONN-2 to T-CONN-7, T-CONN-11, T-CONN-12, T-CONN-14,
   T-CONN-16. T-CONN-13 with C.19.
 
@@ -202,7 +206,8 @@ same time.
   Client and rendering: CLIENT-18.
 - **Files owned.** `runtime/core/server/src/resolve/`,
   `runtime/core/store/src/names/`.
-- **Tests.** T-ADDR-3 to T-ADDR-7, T-ADDR-9, T-ADDR-10.
+- **Tests.** T-ADDR-3 to T-ADDR-7, T-ADDR-9, T-ADDR-10, and T-CALL-12's
+  address-resolution cases.
 
 ### C.6 Describing and reading
 
@@ -228,8 +233,9 @@ same time.
 - **Files owned.** `runtime/core/store/src/events/`, the outcome types in
   `runtime/core/abi/`, `runtime/row-client/src/host/pending-events.ts`.
 - **Rules.** The cases of T-CALL that need an effect are completed in
-  [M9](m9-effects-and-agents.md), the live plan-upgrade queue and restart
-  cases of T-CALL-9 and T-CALL-11 in [M7](m7-compiler.md) and
+  [M9](m9-effects-and-agents.md), T-CALL-6's space member-removal case in
+  C.8 (label-access withdrawal is tested here), the live plan-upgrade queue
+  and restart cases of T-CALL-9 and T-CALL-11 in [M7.12](m7-compiler.md) and
   [M11.2](m11-lifecycle-and-rewrite.md) (argument-contract comparison on
   hand-written plans is tested here), the live reviewed-gesture and
   speculative-burst cases of T-CALL-8 and T-CALL-11 in
@@ -263,8 +269,9 @@ same time.
   C.10, saving a pattern in [M7](m7-compiler.md) and C.11, terminal prompts
   in C.12, and point-in-time `LIFE-24` recovery (`recover`) in
   [M11.3](m11-lifecycle-and-rewrite.md).
-- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, and
-  T-LABEL-43's 10,000-member `~space/grant` and `~space/revoke` wave cases.
+- **Tests.** T-SPACE-1 to T-SPACE-10, T-SPACE-12, T-SPACE-13, T-CALL-6's
+  space member-removal case, and T-LABEL-43's 10,000-member `~space/grant`
+  and `~space/revoke` wave cases.
 
 ### C.9 Identity and delegation
 
@@ -282,8 +289,10 @@ same time.
   no ruling, and each of their sites carries its marker (rule 7 of
   [the plan](README.md)). IDENT-24 is ruled by the owner: it holds with no
   setting, and its sites carry no marker.
-- **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14.
-  T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
+- **Tests.** T-IDENT-2 to T-IDENT-8, T-IDENT-11, T-IDENT-12, T-IDENT-14,
+  the delegation-chain and profile control-statement cases of T-CONN-7 and
+  T-CONN-14, and the delegation and statement-removal cases of T-SPACE-5,
+  T-SPACE-7, and T-SPACE-12. T-IDENT-1 with C.1, and T-IDENT-13 with C.0.
 
 ### C.10 Invitations and senders
 
@@ -297,7 +306,9 @@ same time.
 - **Rules.** The compiler lowers `AdmitsSender` into the requirements of
   the plan's interface (SHARE-22). The server evaluates no export of a
   pattern to decide who may call a verb.
-- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12, T-SHARE-13.
+- **Tests.** T-SHARE-1 to T-SHARE-10, T-SHARE-12, T-SHARE-13, and the
+  `invite`, `sender`, and invitation-view cases of T-SPACE-12 and
+  T-SPACE-13.
 
 ### C.11 Administration
 
@@ -312,7 +323,8 @@ same time.
 - **Rules.** The branch cases need
   [M11.3](m11-lifecycle-and-rewrite.md). T-LIFE-22 is written here and
   passes then.
-- **Tests.** T-LIFE-16 to T-LIFE-20, T-LIFE-22.
+- **Tests.** T-LIFE-16 to T-LIFE-20, T-LIFE-22, and T-SPACE-5's
+  second-owner `save` case.
 
 ### C.12 The command line
 
@@ -338,7 +350,9 @@ same time.
   FOLLOW-53 are added when [M11.9](m11-lifecycle-and-rewrite.md) serves
   their verbs and views. The test command is C.20's. A live document
   describes each command.
-- **Tests.** T-LIFE-11, T-ADDR-2, T-FOLLOW-16.
+- **Tests.** T-LIFE-11, T-ADDR-2, T-FOLLOW-16, the command-line and
+  setup-tool cases of T-CALL-1 and T-CALL-4, and T-SPACE-12's
+  terminal-prompt case.
 
 ### C.13 The inspector and the mount
 

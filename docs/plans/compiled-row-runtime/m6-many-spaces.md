@@ -28,8 +28,10 @@ figure to be compared with.
 ## Work packages
 
 M6.1 comes first. M6.2 to M6.5 own different modules and run at the same
-time. M6.7 needs M6.2. M6.6 needs all of them and [C.8](contracts-lane.md)'s
-pre-gate membership, `SPACE-25` `grant`/`revoke`, and T-LABEL-43 wave work.
+time. M6.7 needs M6.2. M6.6 needs all of them and [C.8](contracts-lane.md)
+(building on direct-principal sessions and local outcome handling from C.2
+and C.7 to supply the member relation, `SPACE-25` `grant`/`revoke`/`delete`
+evidence, and the 10,000-member `T-LABEL-43` wave cases).
 
 ### M6.1 Tests across spaces
 

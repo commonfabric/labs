@@ -838,21 +838,23 @@ collaboration were compared against the real-time targets:
   confirmed_rows ⊕ remote_provisional ⊕ local_pending`), so collaborators
   see live typing and slider movement within one network hop plus one frame
   tick. For a `Text` field (DATA-81), provisional deltas identify each
-  active provisional insertion span by `(span_id, base_offset, len)` (where
-  `span_id` is the 16-byte opaque HMAC token derived from the space's mint
-  secret, `abi(principal, target)`, the retry key, and the span's immutable
-  per-action `insert_id`, preserved with `trimmed_prefix_len` and deleted-span
-  tombstones through burst coalescing, STORE-88), and every text change
-  formed while viewing an active provisional overlay—whether sent in a
-  `micro` frame or in an ordinary discrete `event` by an idle writer, and
-  retained across retries (CALL-10)—carries its durable `base_version` range
-  together with optional `anchor = (span_id, sub_offset)` (`0` before that
-  span, `len` after it, or `0 < sub_offset < len` inside an unconfirmed
-  insertion); under DATA-82 and STORE-88, that durable `span_id` anchor
-  survives earlier-span deletions in the same burst, equal retry keys across
-  principals, and a disconnect or server restart before either writer
-  commits, producing identical text order across live sealing and both
-  post-restart retry orders. Trusted surfaces continue to render strictly
+  active provisional insertion slice by `(span_token, base_offset,
+  coord_start, len)` (where `span_token` is the 16-byte opaque HMAC token
+  derived from the space's mint secret, `abi(principal, target)`, and the
+  retry key, and `coord_start .. coord_start + len` names each surviving
+  character's immutable per-action UTF-16 creation coordinate preserved with
+  deleted-coordinate tombstones through burst coalescing, STORE-88), and
+  every text change formed while viewing an active provisional
+  overlay—whether sent in a `micro` frame or in an ordinary discrete `event`
+  by an idle writer, and retained across retries (CALL-10)—carries its
+  durable `base_version` range together with optional `anchor = (span_token,
+  coord, side)` (`Before` or `After` the observed character `coord`); under
+  DATA-82 and STORE-88, that immutable `(span_token, coord, side)` anchor
+  preserves the exact observed character boundary across earlier-span,
+  prefix, or interior deletions before or after observation, distinguishes
+  equal retry keys across principals, and orders each connected anchor group
+  as a contiguous unit against independent insertions by the group's
+  earliest committed member. Trusted surfaces continue to render strictly
   from `confirmed_rows` (CLIENT-51), so an unsealed remote edit never alters
   a reviewed action's disclosure set.
 - **CLIENT-115.** A client seals its open `micro` burst with one ML-DSA-65
@@ -1618,15 +1620,21 @@ process, with the registered `cf-*` components.
   `"ZaXYb"` followed by confirmed `"ZaXYb"` when A seals (and equally when A
   disconnects after B commits and replays `burst_id` on a new session; when
   A provisionally inserts `"P"` at offset 0 and `"XZ"` at offset 1 in one
-  burst, B forms `"Y"` at sub-offset 1 inside `"XZ"`'s `span_id`, A deletes
-  `"P"` in that same burst, and the server restarts before either commits,
-  preserving `"XZ"`'s immutable `insert_id` to produce `"aXYZb"` under both
-  post-restart retry orders `B then A` and `A then B`; and when two
-  principals choose the identical 16-byte `burst_id` on the same target to
-  insert `"XZ"` and `"MW"` at the same offset while a third writer anchors
-  `"Y"` inside the first principal's `span_id`, splitting only `"XZ"` into
-  `"XYZ"` while leaving `"MW"` intact), and A expiring without
-  replay yields live and confirmed `"ZaYb"`, with `Text.version` and
+  burst, B anchors `"Y"` at `X|Z`, and A deletes `"P"` before restart,
+  yielding `"aXYZb"` in both retry orders; when A inserts `"PXZ"` as one
+  slice at offset 1, anchoring `"Y"` at `P|XZ` *before* A trims `"P"` yields
+  `"aYXZb"` in both retry orders whereas anchoring `"Y"` at `X|Z` *after* A
+  trims `"P"` yields `"aXYZb"` in both retry orders, and anchoring `"Y"` at
+  `XPZ|Q` before A deletes interior `"P"` yields `"aXZYQb"` in both retry
+  orders; and when two principals choose the identical 16-byte `burst_id` on
+  the same target to insert `"XZ"` and `"MW"` at offset 1 of `"ab"` while a
+  third writer anchors `"Y"` at `X|Z` of `"XZ"`'s `span_token`, all six
+  post-restart commit permutations keep `"XYZ"` contiguous and never split
+  `"MW"`, yielding `"aXYZMWb"` in the four orders where `"XZ"` or `"Y"`
+  commits before `"MW"`—including `"Y"`, then `"MW"`, then `"XZ"`—and
+  `"aMWXYZb"` in the two orders where `"MW"` commits before both `"XZ"` and
+  `"Y"`), and A expiring without replay yields live and confirmed `"ZaYb"`,
+  with `Text.version` and
   occurrence rules matching an uninterrupted seal across an intervening
   durable write. When a slider burst ending at `10` loses its `seal` and
   rotates at `500 ms` into a second burst ending at `20` that pauses at
