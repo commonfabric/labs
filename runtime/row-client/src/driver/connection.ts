@@ -38,6 +38,9 @@ import {
   sessionAnchor,
 } from "../trusted/interaction.ts";
 
+/** A lost transport leaves in-flight invocations eligible for receipt lookup. */
+export class RowDisconnected extends Error {}
+
 /** Proofs for a single principal, checked against the challenge clock. */
 export interface SessionOptions {
   /** Ordered acting and representation delegations ending at the signer. */
@@ -178,7 +181,7 @@ export class Connection {
     if (!identity) this.#leases.set(0, {});
     socket.binaryType = "arraybuffer";
     socket.onclose = () => {
-      this.#fail(new Error("Row session closed"));
+      this.#fail(new RowDisconnected("Row session closed"));
       this.#closed.resolve();
     };
     socket.onmessage = ({ data }) => {
@@ -269,7 +272,9 @@ export class Connection {
     presence?: (message: PresenceMessage) => void,
   ) {
     const lease = this.#leases.get(session);
-    if (!lease) throw this.#failure ?? new Error("Row session closed");
+    if (!lease) {
+      throw this.#failure ?? new RowDisconnected("Row session closed");
+    }
     lease.receive = receive;
     lease.presence = presence;
     lease.end = end;
@@ -278,7 +283,7 @@ export class Connection {
   /** Checks the full envelope against this lease's limit. */
   send(bytes: Bytes, welcome?: Welcome) {
     if (this.#socket.readyState !== WebSocket.OPEN) {
-      throw new Error("Row session closed");
+      throw new RowDisconnected("Row session closed");
     }
     if (welcome && bytes.length > welcome.limits.message) {
       throw new Error("Request exceeds session limit");

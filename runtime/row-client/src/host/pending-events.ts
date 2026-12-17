@@ -23,6 +23,30 @@ export function uncertainMiss(
     (sent !== undefined && sent > (state.generation ?? 0n));
 }
 
+/** Terminal recovery failures reported to the original caller. */
+export type RecoveryProblem =
+  | "fresh-gesture-required"
+  | "unknowable"
+  | "not-found";
+
+/** Converts a recovery failure into a rollback the core can apply. */
+export function recoveryRejection(
+  clientEventId: string,
+  problem: RecoveryProblem,
+): EventOutcome {
+  return {
+    kind: "rejected",
+    clientEventId,
+    reason: {
+      class: problem === "fresh-gesture-required"
+        ? "evidence"
+        : problem === "not-found"
+        ? "not-found"
+        : "invalid",
+    },
+  };
+}
+
 /** Event identity and dependencies retained until settlement. */
 interface Pending {
   readonly reviewed: boolean;
@@ -114,7 +138,10 @@ export class PendingEvents {
       (typeof action.sentGeneration !== "bigint" || action.sentGeneration < 0n)
     ) throw new TypeError("Invalid sent generation");
     this.#add(0, event, bytes, action.label, action.sentGeneration);
-    if (action.held || event.instance.length === 64) {
+    if (
+      action.held || event.evidence !== undefined ||
+      event.instance.length === 64
+    ) {
       this.hold(action.clientEventId, true);
     }
   }
@@ -231,20 +258,41 @@ export class PendingEvents {
     transmission.sent = false;
   }
 
-  /** Fences sent invocations before any resumed subscription can flush them. */
-  uncertain() {
+  /** Fences old gestures and leaves journaled attempts to their recovery owner. */
+  uncertain(journaled = false) {
     const events: EventMessage[] = [];
-    for (const pending of this.#events.values()) {
+    const failures = new Map<string, RecoveryProblem>();
+    for (const [id, pending] of this.#events) {
       const tx = pending.transmission;
-      if (!tx?.attempted) continue;
+      if (!tx) continue;
+      if (!tx.attempted) {
+        if (pending.reviewed) {
+          tx.held = true;
+          failures.set(id, "fresh-gesture-required");
+        }
+        continue;
+      }
+      if (journaled) {
+        tx.held = true;
+        continue;
+      }
       const event = decodeClientMessage(tx.bytes);
       if (event.kind !== "event") throw new TypeError("Invalid invocation");
-      // Only the compiled row protocol has fixed-width invocation targets.
-      if (event.instance.length !== 64 || event.space.length !== 64) continue;
+      // CALL-18 can only address main with a fixed-width target.
+      if (
+        event.branch !== undefined || event.instance.length !== 64 ||
+        event.space.length !== 64
+      ) {
+        if (pending.reviewed) {
+          tx.held = true;
+          failures.set(id, "unknowable");
+        }
+        continue;
+      }
       tx.held = true;
-      if (event.branch === undefined) events.push(event);
+      events.push(event);
     }
-    return events;
+    return { events, failures };
   }
 
   /** Checks a negative CALL-18 response against the original send evidence. */
@@ -264,16 +312,21 @@ export class PendingEvents {
   /** Fences uncertain sends before the journal starts checking receipts. */
   recoveryIds(restored: ReadonlySet<string>, query: boolean) {
     const ids = [];
+    const unsent = new Set<string>();
     for (const [id, pending] of this.#events) {
       const tx = pending.transmission;
-      if (!tx || !(tx.attempted || restored.has(id))) continue;
+      if (!tx) continue;
+      if (!tx.attempted && !restored.has(id)) {
+        if (!pending.reviewed) continue;
+        unsent.add(id);
+      }
       tx.querying = undefined;
       if (query || pending.reviewed || pending.action?.instance.length === 64) {
         tx.held = true;
         ids.push(id);
       }
     }
-    return ids;
+    return { ids, unsent };
   }
 
   /** Marks all outstanding events for retransmission. */
@@ -338,11 +391,7 @@ export class PendingEvents {
         nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
         continue;
       }
-      if (!send(transmission.bytes)) {
-        // A review belongs to this lease even if the socket was backpressured.
-        if (pending.reviewed) transmission.attempted = true;
-        return nextRetry;
-      }
+      if (!send(transmission.bytes)) return nextRetry;
       transmission.sent = true;
       transmission.attempted = true;
       pending.outstandingSends++;
@@ -620,19 +669,21 @@ export class PendingEventsStore {
   /** Checks receipts serially and revisits admissions without resending them. */
   async resume(
     query: Parameters<PendingEventsStore["recover"]>[1] | undefined,
-    settled: (outcome: EventOutcome, problem?: string) => void,
+    settled: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
     flush: () => void,
     report: (error: unknown) => void,
   ) {
     this.stopRecovery();
     const epoch = this.#epoch;
-    const ids = this.#queue.recoveryIds(this.#restored, !!query);
+    const { ids, unsent } = this.#queue.recoveryIds(this.#restored, !!query);
     this.#queue.resend();
     const check = async (ids: string[]) => {
       const admitted: string[] = [];
       for (const id of ids) {
         if (epoch !== this.#epoch) return;
-        const result = query
+        const result = unsent.has(id)
+          ? { kind: "fresh-gesture-required" } as const
+          : query
           ? await this.recover(id, query)
           : { kind: "unknowable" } as const;
         if (!result || epoch !== this.#epoch) continue;
@@ -646,14 +697,14 @@ export class PendingEventsStore {
           case "unknowable":
           case "outside-retry-window":
           case "rejected": {
-            const fresh = result.kind === "fresh-gesture-required";
-            const outcome: EventOutcome = {
-              kind: "rejected",
-              clientEventId: id,
-              reason: { class: fresh ? "evidence" : "invalid" },
-            };
+            const problem = result.kind === "rejected"
+              ? result.reason.class
+              : result.kind === "outside-retry-window"
+              ? "unknowable"
+              : result.kind;
+            const outcome = recoveryRejection(id, problem);
             await this.settle(outcome);
-            settled(outcome, fresh ? result.kind : "unknowable");
+            settled(outcome, problem);
             break;
           }
           case "committed":

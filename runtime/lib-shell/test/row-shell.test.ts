@@ -21,6 +21,7 @@ import {
   browserSupport,
   buildManifest,
 } from "../../row-client/src/boot/manifest.ts";
+import { RowDisconnected } from "../../row-client/src/driver/connection.ts";
 import {
   decodeDelegation,
   decodeRevocation,
@@ -264,6 +265,99 @@ describe("Compiled-row shell", () => {
       },
     );
   }
+
+  for (const found of [true, false]) {
+    it(
+      "keeps the projected action caller through disconnect and " +
+        (found ? "receipt lookup" : "replay"),
+      async () => {
+        const { original, peer, events } = run(disk());
+        const event = events[0];
+        const committed = {
+          kind: "committed",
+          clientEventId: event.clientEventId,
+          generation: 1n,
+          positions: { space: 7n },
+          result: { kind: "withheld" },
+          minted: [],
+        } as const;
+        const attempt = Promise.withResolvers<EventOutcome>();
+        const sends: string[] = [];
+        peer.send = (bytes) => {
+          const message = decodeClientMessage(bytes);
+          if (message.kind !== "event") throw new Error("Expected event");
+          sends.push(message.clientEventId);
+          return sends.length === 1
+            ? attempt.promise
+            : Promise.resolve(committed);
+        };
+        peer.queryOutcome = () =>
+          Promise.resolve(
+            found
+              ? { kind: "found", outcome: committed }
+              : { kind: "not-recorded", trimmedBeforeMs: 0n, generation: 1n },
+          );
+        try {
+          await original.boot();
+          const receipt = original.invoke(event, "Edit");
+          attempt.reject(new RowDisconnected("Row session closed"));
+          await attempt.promise.catch(() => {});
+          await original.boot();
+          expect(await receipt).toEqual(committed);
+          expect(sends).toEqual(found ? ["e1"] : ["e1", "e1"]);
+          expect(original.pending).toEqual([]);
+        } finally {
+          original.close();
+        }
+      },
+    );
+  }
+
+  it("retires a projected action on a terminal send failure", async () => {
+    const { original, peer, events } = run(disk());
+    peer.report = () => {};
+    peer.send = () => Promise.reject(new Error("Invalid action"));
+    await original.boot();
+    await expect(original.invoke(events[0], "Edit")).rejects.toThrow(
+      "Invalid action",
+    );
+    expect(original.pending).toEqual([]);
+    original.close();
+  });
+
+  it("requires a fresh gesture for a review queued behind a busy write", async () => {
+    const { original, peer, events, sent } = run(disk());
+    const queries: string[] = [];
+    peer.report = () => {};
+    peer.queryOutcome = ({ clientEventId }) => {
+      queries.push(clientEventId);
+      return Promise.resolve({
+        kind: "found",
+        outcome: { kind: "undisclosed", generation: 1n, clientEventId },
+      });
+    };
+    try {
+      await original.boot();
+      original.submit(events[0], "Edit");
+      await original.settle({
+        kind: "busy",
+        clientEventId: "e1",
+        retryAfterMs: 60000,
+      });
+      const receipt = original.invoke({
+        ...events[2],
+        evidence: Uint8Array.of(1),
+      }, "Review");
+      expect(sent).toHaveLength(1);
+      await original.reconnected();
+      await expect(receipt).rejects.toThrow("fresh-gesture-required");
+      expect(queries).toEqual(["e1"]);
+      expect(sent).toHaveLength(1);
+      expect(original.pending).toEqual([]);
+    } finally {
+      original.close();
+    }
+  });
 
   for (const problem of ["fresh-gesture-required", "unknowable"]) {
     it(

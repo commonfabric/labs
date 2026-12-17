@@ -5,7 +5,10 @@ import { describe, it } from "@commonfabric/test-support/test";
 import { PendingEventsStore } from "../src/host/pending-events.ts";
 import { parseDid, SigningKey } from "../src/identity/mod.ts";
 import { RowDriver } from "../src/driver/mod.ts";
-import { RowClientHost } from "../src/host/row-client-host.ts";
+import {
+  RowClientHost,
+  type RowClientHostOptions,
+} from "../src/host/row-client-host.ts";
 import {
   bindBootstrapKey,
   bindSigningSocket,
@@ -25,6 +28,7 @@ import {
   encodeMessage,
   encodeResolution,
   encodeSettled,
+  type EventOutcome,
   FrameWriter,
 } from "../src/protocol/mod.ts";
 import { testDom } from "./dom.ts";
@@ -75,7 +79,10 @@ function fixture() {
   return { key, publicKey, binding, target, space };
 }
 
-function recoveryHost(throwOnError = false) {
+function recoveryHost(
+  throwOnError = false,
+  options?: Pick<RowClientHostOptions, "recoverEvents" | "onOutcome">,
+) {
   const { document, root } = testDom();
   const sent: Bytes[] = [];
   const errors: unknown[] = [];
@@ -109,6 +116,7 @@ function recoveryHost(throwOnError = false) {
     dependencies: [],
   };
   const host = new RowClientHost({
+    ...options,
     document,
     root,
     onError: (e) => {
@@ -164,7 +172,25 @@ function recoveryHost(throwOnError = false) {
       },
     },
   });
+  const subscribe = () =>
+    host.subscribe({
+      subId: 1,
+      space: event.space,
+      instance: event.instance,
+      view: 1,
+      parameters: bytes(0),
+      window: { cursor: bytes(0), count: 1 },
+      includeChanges: false,
+    });
+  const click = {
+    instance: 1,
+    bindingIndex: 1,
+    eventType: "click",
+    handles: {},
+  };
   return {
+    subscribe,
+    click,
     errors,
     host,
     listener: listener!,
@@ -215,29 +241,158 @@ describe("D52 session-bound interactions", () => {
     });
   });
 
-  for (const reason of ["fresh-gesture-required", "unknowable"]) {
+  const receipt = {
+    kind: "undisclosed",
+    generation: 1n,
+    clientEventId: bytes(32, 4).toHex(),
+  } as const;
+  const missing = { kind: "rejected", reason: { class: "not-found" } } as const;
+  for (
+    const [result, reply, expected] of [
+      ["not-found", missing, missing],
+      ["found", { kind: "found", outcome: receipt }, receipt],
+      [
+        "fresh-gesture-required",
+        { kind: "not-recorded", trimmedBeforeMs: 0n },
+        { kind: "rejected", reason: { class: "evidence" } },
+      ],
+      ["unknowable", { kind: "not-recorded", trimmedBeforeMs: 124n }, {
+        kind: "rejected",
+        reason: { class: "invalid" },
+      }],
+    ] as const
+  ) {
+    it(
+      "releases same-space writes after the journal reports " + result,
+      async () => {
+        const store = new PendingEventsStore("server", "actor", "tab");
+        const queries: string[] = [];
+        const outcomes: EventOutcome[] = [];
+        const recovered = Promise.withResolvers<void>();
+        const { host, listener, event, sent, subscribe, click } = recoveryHost(
+          false,
+          {
+            onOutcome: (outcome) => outcomes.push(outcome),
+            recoverEvents(settle) {
+              return store.resume(
+                ({ clientEventId }) => {
+                  queries.push(clientEventId);
+                  return Promise.resolve(reply);
+                },
+                settle,
+                recovered.resolve,
+                recovered.reject,
+              );
+            },
+          },
+        );
+        try {
+          subscribe();
+          host.submit(click, bytes(16));
+          const submitted = decodeClientMessage(sent[1]);
+          if (submitted.kind !== "event") throw new Error("Expected a write");
+          store.track(submitted, "Review");
+          store.flush(() => true, 123);
+          listener.connected(false);
+          listener.connected(true);
+          await recovered.promise;
+          const { clientEventId } = event;
+          expect(queries).toEqual([clientEventId]);
+          expect(store.actions).toEqual([]);
+          expect(outcomes).toEqual([{ ...expected, clientEventId }]);
+          expect(host.accessForTestingOnly.pendingEventSpace(clientEventId))
+            .toBeUndefined();
+          event.clientEventId = bytes(32, 7).toHex();
+          host.submit(click);
+          expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 3]);
+          expect(decodeClientMessage(sent.at(-1)!)).toMatchObject({
+            clientEventId: event.clientEventId,
+          });
+        } finally {
+          await host.close();
+        }
+      },
+    );
+  }
+
+  it("fences a reviewed gesture queued behind a busy host write", async () => {
+    const {
+      host,
+      listener,
+      event,
+      sent,
+      queried,
+      errors,
+      advance,
+      subscribe,
+      click,
+    } = recoveryHost();
+    try {
+      subscribe();
+      host.submit(click);
+      const first = event.clientEventId;
+      listener.receive(
+        encodeMessage({
+          kind: "frame",
+          seq: 1n,
+          plans: bytes(0),
+          identifiers: bytes(0),
+          labels: bytes(0),
+          deltas: [],
+          outcomes: [{ kind: "busy", clientEventId: first, retryAfterMs: 100 }],
+        }),
+      );
+      event.clientEventId = bytes(32, 7).toHex();
+      host.submit(click, bytes(16));
+      expect(sent.map((b) => b[5])).toEqual([0, 3]);
+      listener.connected(false);
+      listener.connected(true);
+      const query = decodeOutcomeQuery(await queried.promise);
+      expect(query.clientEventId).toBe(first);
+      listener.receive(
+        encodeSettled({
+          kind: "settled",
+          seq: 1n,
+          requestId: query.requestId,
+          state: {
+            kind: "found",
+            outcome: {
+              kind: "undisclosed",
+              clientEventId: first,
+              generation: 1n,
+            },
+          },
+        }),
+      );
+      advance(100);
+      expect(errors.map(String)).toEqual([
+        "Error: fresh-gesture-required for event " + event.clientEventId,
+      ]);
+      expect(host.accessForTestingOnly.pendingEventSpace(event.clientEventId))
+        .toBeUndefined();
+      expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 24]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  for (const reason of ["fresh-gesture-required", "unknowable", "not-found"]) {
     for (const throws of [false, true]) {
       const suffix = throws ? " when onError throws" : "";
       it("releases the space after " + reason + suffix, async () => {
-        const { errors, host, listener, queried, event, sent } = recoveryHost(
-          throws,
-        );
+        const {
+          errors,
+          host,
+          listener,
+          queried,
+          event,
+          sent,
+          subscribe,
+          click,
+        } = recoveryHost(throws);
         try {
-          host.subscribe({
-            subId: 1,
-            space: event.space,
-            instance: event.instance,
-            view: 1,
-            parameters: bytes(0),
-            window: { cursor: bytes(0), count: 1 },
-            includeChanges: false,
-          });
-          host.submit({
-            instance: 1,
-            bindingIndex: 1,
-            eventType: "click",
-            handles: {},
-          }, bytes(16));
+          subscribe();
+          host.submit(click, bytes(16));
           listener!.connected(false);
           listener!.connected(true);
           expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
@@ -245,15 +400,24 @@ describe("D52 session-bound interactions", () => {
           expect(query.clientEventId).toBe(event.clientEventId);
           const receive = () =>
             listener!.receive(
-              encodeSettled({
-                kind: "settled",
-                seq: 1n,
-                requestId: query.requestId,
-                state: {
-                  kind: "not-recorded",
-                  trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
-                },
-              }),
+              reason === "not-found"
+                ? encodeMessage({
+                  kind: "refusal",
+                  seq: 1n,
+                  subId: 0,
+                  requestId: query.requestId,
+                  reason: "refused",
+                  code: "not-found",
+                })
+                : encodeSettled({
+                  kind: "settled",
+                  seq: 1n,
+                  requestId: query.requestId,
+                  state: {
+                    kind: "not-recorded",
+                    trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
+                  },
+                }),
             );
           if (throws) expect(receive).toThrow(reason);
           else receive();
@@ -265,12 +429,7 @@ describe("D52 session-bound interactions", () => {
           expect(errors).toHaveLength(1);
           expect(String(errors[0])).toContain(reason);
           event.clientEventId = bytes(32, 7).toHex();
-          host.submit({
-            instance: 1,
-            bindingIndex: 1,
-            eventType: "click",
-            handles: {},
-          });
+          host.submit(click);
           expect(sent.at(-1)?.[5]).toBe(3);
         } finally {
           await host.close();

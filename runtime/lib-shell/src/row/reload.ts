@@ -12,9 +12,11 @@ import {
   type Positions,
 } from "@commonfabric/row-client/protocol";
 
+import { RowDisconnected } from "../../../row-client/src/driver/connection.ts";
 import {
   type EventStorage,
   PendingEventsStore,
+  type RecoveryProblem,
   StorageUnavailable,
   type UnconfirmedAction,
 } from "../../../row-client/src/host/pending-events.ts";
@@ -65,7 +67,10 @@ export interface RecoveryPeer {
   /** Checks journaled invocations before releasing retries. */
   queryOutcome?: Parameters<PendingEventsStore["recover"]>[1];
 
-  /** Sends one canonical wire image over the authenticated connection. */
+  /**
+   * Sends one canonical wire image. A projected action rejects with
+   * `RowDisconnected` when a replacement connection can recover its receipt.
+   */
   send(bytes: Bytes): boolean | Promise<EventOutcome>;
 
   /** Reports actions that need a new gesture or have an unknown outcome. */
@@ -150,10 +155,12 @@ export class RowSession {
   }
 
   /** Checks uncertain events against the replacement connection. */
-  async reconnected() {
+  async reconnected(
+    recovered?: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
+  ) {
     this.#connecting = true;
     try {
-      await this.#resume();
+      await this.#resume(recovered);
     } finally {
       this.#connecting = false;
     }
@@ -200,11 +207,18 @@ export class RowSession {
       const sent = this.#peer.send(bytes);
       if (typeof sent === "boolean") return sent;
       sent.then((outcome) => this.settle(outcome), (error) => {
+        if (error instanceof RowDisconnected) return;
         const event = decodeClientMessage(bytes);
-        if (event.kind === "event") {
-          this.#receipts.get(event.clientEventId)?.reject(error);
-        }
+        if (event.kind !== "event") throw error;
+        const { clientEventId } = event;
+        this.#receipts.get(clientEventId)?.reject(error);
+        const saved = this.settle({
+          kind: "rejected",
+          clientEventId,
+          reason: { class: "invalid" },
+        });
         this.#report(error);
+        return saved;
       }).catch((error) => this.#report(error));
       return true;
     }, now);
@@ -322,10 +336,20 @@ export class RowSession {
     else console.error(error);
   }
 
-  #resume() {
+  #resume(
+    recovered?: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
+  ) {
     return this.#store.resume(
       this.#peer.queryOutcome,
-      (outcome, problem) => this.#notify(outcome, problem),
+      (outcome, problem) => {
+        // A synchronous host can echo the receipt through `settle`. Give the
+        // original waiter the recovery result before forwarding the rollback.
+        try {
+          this.#notify(outcome, problem);
+        } finally {
+          recovered?.(outcome, problem);
+        }
+      },
       () => this.flush(),
       (error) => this.#report(error),
     );

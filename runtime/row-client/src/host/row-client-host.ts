@@ -73,7 +73,12 @@ import type {
   EntryCounter,
 } from "../worker/mod.ts";
 import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
-import { PendingEvents, uncertainMiss } from "./pending-events.ts";
+import {
+  PendingEvents,
+  type RecoveryProblem,
+  recoveryRejection,
+  uncertainMiss,
+} from "./pending-events.ts";
 import {
   browserClock,
   browserFrameScheduler,
@@ -107,6 +112,11 @@ export interface RowClientHostOptions {
   readonly onRenderIssues?: (issues: readonly RenderIssue[]) => void;
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   readonly onSubscriptionRefused?: (subId: number) => void;
+
+  /** Recovers events accepted by a transport that journals its own sends. */
+  readonly recoverEvents?: (
+    recovered: (outcome: EventOutcome, problem?: RecoveryProblem) => void,
+  ) => Promise<void>;
 
   /** Wakes the host when journal recovery settles without a view frame. */
   readonly hasPendingReplay?: (wake: () => void) => boolean;
@@ -871,6 +881,8 @@ export class RowClientHost {
       ]);
       return;
     }
+    // The initial subscription belongs to the journal's boot sequence.
+    if (this.#recoveryEpoch > 1) this.#recoverJournal();
     this.#enqueue(() => {
       for (const sub of this.#subscriptions.values()) {
         this.#request(sub, "subscribe");
@@ -891,12 +903,60 @@ export class RowClientHost {
       this.#lookup(query, id);
     }
     const epoch = this.#recoveryEpoch;
-    for (const event of this.#pending.uncertain()) {
+    const { recoverEvents } = this.#options;
+    const { events, failures } = this.#pending.uncertain(!!recoverEvents);
+    for (const [id, problem] of failures) {
+      this.#recovered(recoveryRejection(id, problem), problem);
+    }
+    for (const event of events) {
       void this.#queryOutcome(event, epoch).catch((error) => {
         if (epoch === this.#recoveryEpoch) this.#fail(error);
       });
     }
     this.#pending.resend();
+  }
+
+  /** Fences journal retries immediately, even while a worker call delays resubscription. */
+  #recoverJournal() {
+    const epoch = this.#recoveryEpoch;
+    void this.#options.recoverEvents?.((outcome, problem) => {
+      this.#recovered(outcome, problem, true);
+    }).catch((error) => {
+      if (epoch === this.#recoveryEpoch) this.#fail(error);
+    });
+  }
+
+  /** Delivers a recovered receipt through the same reconciliation as a live frame. */
+  #recovered(
+    outcome: EventOutcome,
+    problem?: RecoveryProblem,
+    journaled = false,
+  ) {
+    const id = outcome.clientEventId;
+    if (this.#closing || !this.#pending.spaceFor(id)) return;
+    const error = problem && new Error(problem + " for event " + id);
+    if (error) {
+      this.#settlement?.reject(error);
+      this.#settlement = undefined;
+    }
+    const frame: FrameMessage = {
+      kind: "frame",
+      seq: this.#lastSeq || 1n,
+      plans: new Uint8Array(),
+      identifiers: new Uint8Array(),
+      labels: new Uint8Array(),
+      deltas: [],
+      outcomes: [outcome],
+    };
+    const bytes = encodeMessage(frame);
+    this.#receiveView(frame, bytes, bytes.byteLength, journaled);
+    // The core may be awaiting a baseline. Release the host queue before
+    // reporting a failure to a handler that can throw.
+    if (error && this.#pending.spaceFor(id)) {
+      this.#pending.settle(frame.outcomes, this.#clock.now());
+      this.#flushEvents();
+    }
+    if (error && !journaled) this.#options.onError?.(error);
   }
 
   async #queryOutcome(event: EventMessage, epoch: number) {
@@ -980,55 +1040,31 @@ export class RowClientHost {
           this.#recoverSave(origin, message);
           return;
         }
-        if (message.kind === "refusal") return;
-        const event = origin;
-        const key = query.clientEventId;
-        const { state, seq } = message;
-        let terminalError: Error | undefined;
-        if (state.kind === "not-recorded") {
-          if (!this.#pending.spaceFor(event.clientEventId)) return;
-          const reason = this.#pending.miss(event, state);
-          if (reason === "not-applied") {
-            this.#pending.hold(event.clientEventId, false);
-            this.#flushEvents();
-            return;
-          }
-          terminalError = new Error(
-            reason + " for event " + event.clientEventId,
-          );
-          this.#settlement?.reject(terminalError);
-          this.#settlement = undefined;
-        } else if (state.kind === "admitted") return;
-        else if (state.outcome.clientEventId !== key) {
-          this.#fail(new Error("Mismatched receipt"));
+        const id = origin.clientEventId;
+        if (!this.#pending.spaceFor(id)) return;
+        if (message.kind === "refusal") {
+          const problem =
+            message.reason === "refused" && message.code === "not-found"
+              ? "not-found"
+              : "unknowable";
+          this.#recovered(recoveryRejection(id, problem), problem);
           return;
         }
-        message = {
-          kind: "frame",
-          seq,
-          plans: new Uint8Array(),
-          identifiers: new Uint8Array(),
-          labels: new Uint8Array(),
-          deltas: [],
-          outcomes: [
-            state.kind === "found"
-              ? { ...state.outcome, clientEventId: event.clientEventId }
-              : {
-                kind: "rejected",
-                clientEventId: event.clientEventId,
-                reason: { class: event.evidence ? "evidence" : "invalid" },
-              },
-          ],
-        };
-        this.#receiveView(message, encodeMessage(message), deliveryBytes);
-        if (terminalError) {
-          // The core may still be waiting for a baseline. Release the host
-          // queue before reporting the miss to a handler that can throw.
-          if (this.#pending.spaceFor(event.clientEventId)) {
-            this.#pending.settle(message.outcomes, this.#clock.now());
+        const { state } = message;
+        if (state.kind === "not-recorded") {
+          const reason = this.#pending.miss(origin, state);
+          if (reason === "not-applied") {
+            this.#pending.hold(id, false);
             this.#flushEvents();
+          } else {
+            this.#recovered(recoveryRejection(id, reason), reason);
           }
-          this.#options.onError?.(terminalError);
+        } else if (state.kind === "found") {
+          if (state.outcome.clientEventId !== query.clientEventId) {
+            this.#fail(new Error("Mismatched receipt"));
+            return;
+          }
+          this.#recovered({ ...state.outcome, clientEventId: id });
         }
         return;
       } else if (message.kind === "settled") return;
@@ -1099,6 +1135,7 @@ export class RowClientHost {
     message: ViewMessage,
     bytes: Bytes,
     deliveryBytes: number,
+    journaled = false,
   ): void {
     const response = message.kind === "first" || message.kind === "refusal"
       ? message
@@ -1182,7 +1219,8 @@ export class RowClientHost {
       },
       true,
       deliveryBytes,
-      message.kind === "frame" && this.#recoveringSubs.size
+      // A receipt already retired by the journal must survive another disconnect.
+      message.kind === "frame" && (journaled || this.#recoveringSubs.size)
         ? message
         : undefined,
       isolated,
@@ -1406,6 +1444,7 @@ export class RowClientHost {
       this.#restoringConnection = false;
       this.#flushEvents();
     }, true);
+    this.#recoverJournal();
   }
 
   /** Discards deliveries from the old epoch and carries replies into recovery. */

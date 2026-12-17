@@ -281,6 +281,7 @@ export async function mountPattern(
       }
     };
     setTheme(callbacks.theme);
+    let recovery: Promise<void> | undefined;
     const host = new RowClientHost({
       document,
       root: provider,
@@ -341,6 +342,10 @@ export async function mountPattern(
           return true;
         },
       },
+      recoverEvents(recovered) {
+        recovery = session.reconnected(recovered);
+        return recovery;
+      },
       hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onOutcome(outcome) {
         session.settle(outcome).catch((error) =>
@@ -389,7 +394,7 @@ export async function mountPattern(
         // The transport closes the previous socket and the host subscribes
         // again from its positions.
         live.connect(next.socket);
-        await session.reconnected();
+        await recovery;
         return next.socket;
       },
     };
@@ -522,9 +527,10 @@ export interface Mount {
  * and keeps what it has drawn, focus and text not yet committed included. A
  * lost connection, a session the server did not renew, and a server restart
  * each open the address again on new sessions and draw it again. Either way
- * the journal sends every unconfirmed action again under its identifier. Any
- * other end of a session ends the mount, and `ended` says why, also when the
- * server refused the first session.
+ * the journal checks unconfirmed actions and retries eligible ordinary
+ * writes under their original identifiers. Reviewed actions require a fresh
+ * gesture after a conclusive miss. Any other end of a session ends the
+ * mount, and `ended` says why, also when the server refused the first session.
  *
  * @throws Error when the address is on another deployment, the element is
  * not in a page, the server cannot be reached, or the address resolves to
