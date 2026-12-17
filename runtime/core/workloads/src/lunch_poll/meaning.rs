@@ -229,11 +229,21 @@ pub fn paired_worlds(
         let mut trial = trial;
         let mut later = later;
         if trial.transactions == 1 {
-            equal(PAIRED_WORLDS, (1..=2).contains(&trial.syncs), true)?;
+            if !(1..=2).contains(&trial.syncs) {
+                return Err(Failure {
+                    reason: PAIRED_WORLDS,
+                    detail: format!("expected trial.syncs in 1..=2, got {}", trial.syncs),
+                });
+            }
             trial.syncs = 1;
         }
         if later.transactions == 1 {
-            equal(PAIRED_WORLDS, (1..=2).contains(&later.syncs), true)?;
+            if !(1..=2).contains(&later.syncs) {
+                return Err(Failure {
+                    reason: PAIRED_WORLDS,
+                    detail: format!("expected later.syncs in 1..=2, got {}", later.syncs),
+                });
+            }
             later.syncs = 1;
         }
         Ok(Trace {
