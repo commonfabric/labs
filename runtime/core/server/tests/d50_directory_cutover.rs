@@ -463,3 +463,345 @@ async fn windows(dir: &Path) {
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn private_draft_sends_zero_peer_frames_before_the_next_public_edit() {
+    use commonfabric_core_exec::{Datum, Value as Input, client};
+    let data = tempfile::tempdir().unwrap();
+    let (lock, _, hash) = seed(data.path(), 7, BOARD, &[1, 2]);
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let view = lock.views.active["entry#Board.[UI]"];
+    let (mut author, _) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    let (mut peer, _) = socket::connect_view(addr, 7, hash, 2, false, view).await;
+    let mut edit = socket::browser_event(&author, 7, hash, &[1; 32]);
+    edit.handler = client::views::REFRESH;
+    edit.target = Some(client::Target::Refresh);
+    edit.arguments.clear();
+    let relation = lock.relations.active["entry#Board/PerSession"];
+    let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
+    edit.session_values.insert(
+        (
+            client::session_key(author.instance, RelationId(relation), partition),
+            FieldId(lock.fields[&relation].active["draft"]),
+        ),
+        Datum::new(
+            Input::Text("private".into()),
+            commonfabric_core_kernel::LabelDictionary::new().public(),
+        ),
+    );
+    author
+        .send(Message::Binary(
+            commonfabric_core_abi::Core::encode_event(&edit)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert!(
+        values(&delta(&mut author, true).await, true).contains(&Value::text(&"private".into()))
+    );
+    bump(&mut author, hash, lock.handlers.active["entry#bump"], 2).await;
+    delta(&mut author, true).await;
+    // FIFO delivery makes the public edit a barrier for any private traffic.
+    assert!(values(&delta(&mut peer, false).await, true).contains(&Value::number(1.)));
+    drop((author, peer));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[test]
+fn parking_releases_the_last_published_head_even_with_a_reader() {
+    use commonfabric_core_exec::space_instance::PrincipalId;
+    use commonfabric_core_server::{exec_core::SpaceEngine, queue::SpaceCore};
+    use commonfabric_core_store::members::{Role, Subject};
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let (lock, _, hash) = seed(dir.path(), 7, COUNTER, &[1]);
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let owner = PrincipalId(installed::id(1));
+    assert!(
+        store
+            .members()
+            .get(Subject::Principal(owner))
+            .is_some_and(|m| m.role == Role::Owner)
+    );
+    let assets = PlanAssets::catalog(dir.path(), hash, &[]).unwrap();
+    let mut engine = SpaceEngine::new(
+        Arc::new(assets),
+        vec![owner],
+        Bootstrap {
+            inputs: bundle::singleton_inputs(&lock),
+            ..Default::default()
+        },
+    );
+    engine.open(&mut store).unwrap();
+    let reader = engine.head_reader();
+    let weak = Arc::downgrade(&reader.load().unwrap());
+    drop(engine);
+    store.park().unwrap();
+    assert!(reader.load().is_none());
+    assert!(weak.upgrade().is_none());
+}
+
+#[tokio::test]
+async fn home_revision_replaces_the_alias_on_an_open_window() {
+    let data = tempfile::tempdir().unwrap();
+    let (home, _, hash) = seed(
+        data.path(),
+        1,
+        r#"
+import {pattern, handler, UI, type PatternState, type Default, type PerSpace} from "@commonfabric/pattern-language";
+type State = {alias:PerSpace<Default<string,"Ada">>};
+const rename = handler<void,State>((_,s)=>{s.alias="Grace";});
+export const Home = pattern((s:PatternState<State>)=>({
+    alias:s.alias, rename:rename(s),[UI]:<button onClick={rename(s)}>{s.alias}</button>
+}));"#,
+        &[1],
+    );
+    let (board, _, consumer) = seed(data.path(), 7, BOARD, &[1]);
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let (mut tab, _) = socket::connect_view(
+        addr,
+        7,
+        consumer,
+        1,
+        false,
+        board.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    let (mut writer, _) = socket::connect_view(
+        addr,
+        1,
+        hash,
+        1,
+        false,
+        home.views.active["entry#Home.[UI]"],
+    )
+    .await;
+    let mut edit = socket::browser_event(&writer, 1, hash, &[2; 32]);
+    edit.handler = HandlerId(home.handlers.active["entry#rename"]);
+    edit.arguments.clear();
+    writer
+        .send(Message::Binary(
+            commonfabric_core_abi::Core::encode_event(&edit)
+                .unwrap()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    delta(&mut writer, true).await;
+    let changed = tokio::time::timeout(socket::LIMIT, delta(&mut tab, false))
+        .await
+        .unwrap();
+    assert!(values(&changed, true).contains(&Value::text(&"Grace".into())));
+    drop((tab, writer));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_reviewed_role_grant_changes_the_open_peers_view() {
+    use commonfabric_core_exec::space_instance::{
+        PrincipalId, Review, ReviewSurface, Role, SpaceVerb, Subject, space_review_signing_bytes,
+    };
+    use futures_util::StreamExt;
+    let data = tempfile::tempdir().unwrap();
+    let (board, _, hash) = seed(data.path(), 7, BOARD, &[1, 2]);
+    let store = Store::open(installed::path(data.path(), 7)).unwrap();
+    let instance = commonfabric_core_server::resolve::space_instance(&store).unwrap();
+    store.park().unwrap();
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let (mut peer, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        2,
+        false,
+        board.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    let (mut admin, _) = socket::open_kind(format!("ws://{addr}/ws"), 1, ClientKind::Row).await;
+    let space = installed::id(7);
+    let grant = SpaceVerb::Grant(
+        Subject::Principal(PrincipalId(installed::id(2))),
+        Role::Owner,
+    );
+    let request = commonfabric_core_server::protocol::Review {
+        space_id: space,
+        request_id: 5,
+        verb_id: grant.id() as u32,
+    };
+    admin
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let nonce = Nonce::decode(&admin.next().await.unwrap().unwrap().into_data()).unwrap();
+    let args = grant.arguments();
+    let time = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let mut proof = space_review_signing_bytes(&Review {
+        space_id: space,
+        verb_id: grant.id(),
+        args_digest: commonfabric_core_ir::bundle::content_hash(&args),
+        nonce: nonce.nonce,
+        gesture_time_ms: time,
+        surface: ReviewSurface::Terminal,
+    });
+    proof.extend(socket::key(1).try_sign(&proof).unwrap());
+    let message = ClientMessage::Event(EventMessage {
+        space: space.to_vec(),
+        instance: instance.as_bytes().to_vec(),
+        handler: grant.id() as u32,
+        client_event_id: vec![9; 32],
+        plan: None,
+        created_at_ms: time as f64,
+        arguments: args,
+        evidence: Some(proof),
+        session_values: vec![],
+        owning_row: None,
+        dependencies: vec![],
+    });
+    admin
+        .send(Message::Binary(message.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let ServerMessage::Frame(frame) = socket::receive(&mut admin).await else {
+        panic!("missing grant receipt")
+    };
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    let bytes = tokio::time::timeout(socket::LIMIT, delta(&mut peer, false))
+        .await
+        .unwrap();
+    assert!(values(&bytes, true).contains(&Value::text(&"Owner".into())));
+    drop((peer, admin));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[allow(dead_code)]
+#[path = "support/release_cli.rs"]
+mod release_cli;
+
+#[test]
+fn automatic_home_upgrade_serves_the_next_projection_and_write() {
+    use release_cli::{Server, did, setup};
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let cli = setup(root);
+    fs::write(root.join("main.tsx"), COUNTER).unwrap();
+    let server = Server::start(root, &cli);
+    let home = server.call(1, &["home", "setup", "main.tsx", "--lock", "board.lock"]);
+    let base = home["address"].as_str().unwrap();
+    let lineage = home["lineage"].as_str().unwrap();
+    let publisher = server.call(1, &["create"]);
+    let source = publisher["address"].as_str().unwrap();
+    fs::write(
+        root.join("main.tsx"),
+        COUNTER.replace("s.count+1", "s.count+7"),
+    )
+    .unwrap();
+    let saved = server.call(
+        1,
+        &[
+            "save",
+            source,
+            "main.tsx",
+            "--first",
+            "--lock",
+            "board.lock",
+        ],
+    );
+    server.call(
+        1,
+        &[
+            "publish",
+            source,
+            lineage,
+            "--audience",
+            "everyone",
+            "--offer-source",
+        ],
+    );
+    server.call(
+        1,
+        &[
+            "follow",
+            base,
+            lineage,
+            "--source",
+            source,
+            "--publisher",
+            &did(1),
+            "--mode",
+            "auto",
+            "--hold-ms",
+            "0",
+            "--keep-source",
+        ],
+    );
+    server.call(1, &["wake-followers", source, lineage]);
+    let instance = format!("{base}/~root");
+    assert_eq!(
+        server.call(1, &["resolve", &instance])["target"]["plan_hash"],
+        saved["plan_hash"]
+    );
+    let read = || server.call(1, &["read", &format!("{instance}/count")]);
+    let before = read();
+    let write = server.call(1, &["call", &format!("{instance}/bump"), "{}"]);
+    assert_eq!(write["status"], "committed", "{write}");
+    let after = read();
+    assert_ne!(before["edits"], after["edits"], "{before} {after}");
+}
+
+#[tokio::test]
+async fn a_new_window_row_releases_its_own_link_destination() {
+    let data = tempfile::tempdir().unwrap();
+    let source = BOARD.replace(
+        "const bump = handler<void,Pick<State,\"count\">>((_,s)=>{s.count=s.count+1;});",
+        "const bump = handler<void,Pick<State,\"items\">>((_,s)=>{s.items.push({rank:7});});",
+    );
+    let (lock, _, hash) = seed(data.path(), 7, &source, &[1]);
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let (mut tab, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        1,
+        false,
+        lock.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    let mut links = std::collections::BTreeSet::new();
+    for nonce in [1, 2] {
+        bump(&mut tab, hash, lock.handlers.active["entry#bump"], nonce).await;
+        let bytes = delta(&mut tab, true).await;
+        let mut input = commonfabric_core_protocol::wire::Reader::payload(&bytes);
+        assert_eq!(input.u32().unwrap(), 2);
+        assert_eq!(input.byte().unwrap(), 3);
+        let edits = commonfabric_core_protocol::payload::read_edits::<
+            commonfabric_core_exec::client::views::Field,
+        >(&mut input)
+        .unwrap();
+        for edit in edits.values().flatten() {
+            if let commonfabric_core_exec::client::views::Edit::Update { fields, .. } = edit {
+                for value in fields.values().flatten() {
+                    if let Some(Value::Opaque(address)) = &value.value
+                        && !address.is_empty()
+                    {
+                        links.insert(address.clone());
+                    }
+                }
+            }
+        }
+        assert_eq!(links.len(), nonce as usize);
+        assert_eq!(input.byte().unwrap(), 0);
+    }
+    drop(tab);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}

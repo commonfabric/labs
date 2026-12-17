@@ -304,7 +304,7 @@ impl Live {
             }
             dependencies.insert(target.space);
             remote = self.source(target.space)?;
-            (&*remote, *target.instance.as_bytes())
+            (remote.slot.live.as_deref()?, *target.instance.as_bytes())
         } else {
             (self, id)
         };
@@ -439,14 +439,15 @@ struct Authority {
     time: u64,
 }
 
-/// Destinations belong to one checked subscription. Never reuse a foreign
-/// destination, a denial, or a lookup across a gap in the row reports.
+/// Destinations belong to one checked subscription. Foreign links also
+/// require the same published source and authority as the original lookup.
 #[derive(Default)]
 pub(super) struct Destinations {
     window: crate::exec_core::LinkWindow,
     authority: Option<Authority>,
     batch: u64,
     addresses: Addresses,
+    foreign: BTreeMap<[u8; 32], ([u8; 32], Weak<crate::exec_core::PublishedSpaceHead>)>,
     handles: BTreeSet<[u8; 32]>,
 }
 
@@ -622,7 +623,7 @@ impl Destinations {
         let mut handles = BTreeSet::new();
         let mut prepared = None;
         let mut next = Addresses::default();
-        let mut local = true;
+        let mut foreign = BTreeMap::new();
         for ((view, _), output) in image.iter() {
             for hole in plan
                 .templates
@@ -641,7 +642,21 @@ impl Destinations {
                     if !handles.insert(*id) {
                         continue;
                     }
-                    if cached(id) {
+                    if cached(id)
+                        && let Some((space, old)) = self.foreign.get(id)
+                        && let Some(head) = live.observe(*space)
+                        && old.ptr_eq(&Arc::downgrade(&head))
+                    {
+                        dependencies.insert(*space);
+                        live.application
+                            .remote_dependencies
+                            .borrow_mut()
+                            .insert(*space);
+                        foreign.insert(*id, (*space, old.clone()));
+                        next.0.insert(*id, self.addresses.0[id].clone());
+                        continue;
+                    }
+                    if cached(id) && !self.foreign.contains_key(id) {
                         next.0.insert(*id, self.addresses.0[id].clone());
                         continue;
                     }
@@ -662,9 +677,12 @@ impl Destinations {
                     }
                     let mut targets = BTreeSet::new();
                     if let Some(address) = live.link_address(peer, *id, &mut targets) {
+                        if let Some(&space) = targets.iter().find(|&t| t != id) {
+                            let observed = live.application.observed.borrow();
+                            foreign.insert(*id, (space, observed.get(&space)?.clone()));
+                        }
                         next.0.insert(*id, address);
                     }
-                    local &= targets.len() == 1;
                     dependencies.extend(targets);
                 }
             }
@@ -687,13 +705,23 @@ impl Destinations {
         self.window
             .release(plan, actor, Some(&next), image, &mut Default::default());
         self.batch = position.batch;
-        self.authority = local.then_some(authority);
+        self.authority = Some(authority);
+        self.foreign = foreign;
         self.addresses = next;
         Some(())
     }
 }
 
+fn released_value(value: &Value, shown: Option<&Value>, link: Option<&[u8; 32]>) -> bool {
+    match (value, shown) {
+        (Value::Ref(id), Some(Value::Opaque(address))) => !address.is_empty() && link == Some(id),
+        _ => shown == Some(value),
+    }
+}
+
 pub(super) struct Browser {
+    pub(super) unchanged: bool,
+    policy: Option<BrowserPolicy>,
     session_inputs: BTreeSet<[u8; 32]>,
     pub(super) paint: Option<Vec<u8>>,
     include_changes: bool,
@@ -713,6 +741,8 @@ impl Read {
 impl Browser {
     pub(super) fn new(request: &SubscribeMessage) -> Self {
         Self {
+            unchanged: false,
+            policy: None,
             paint: None,
             session_inputs: Default::default(),
             providers: Default::default(),
@@ -826,6 +856,20 @@ impl Browser {
         check(eval, request, display, &image, labels)
             .inspect_err(|&cause| *failure = Some((ReadFailure { cause, bound: None }, false)))
             .ok()?;
+        // Preserve the field identity across link release. A withheld
+        // destination cannot authorize a raw reference for prediction.
+        let mut links = BTreeMap::new();
+        if !projection.pins.is_empty() {
+            for (slot, output) in &image {
+                for row in &output.rows {
+                    for (&field, value) in &row.fields {
+                        if let Some(Value::Ref(id)) = value.value {
+                            links.insert((*slot, row.id, field), id);
+                        }
+                    }
+                }
+            }
+        }
         if read::check_loads() && !projection.narrowed {
             // The reference read must not inherit cached destination decisions.
             live.release_links(peer, plan, &mut image, dependencies);
@@ -889,15 +933,19 @@ impl Browser {
                 .map(|entry| (entry.row.id, entry))
                 .collect::<BTreeMap<_, _>>();
             let mut confirmed = Vec::new();
-            for output in image.values() {
+            for (slot, output) in &image {
                 for shown in &output.rows {
                     if let Some(entry) = candidates.remove(shown.id.as_bytes())
                         && !entry.row.fields.is_empty()
-                        && entry
-                            .row
-                            .fields
-                            .values()
-                            .all(|v| shown.fields.values().any(|f| f.value.as_ref() == Some(v)))
+                        && entry.row.fields.values().all(|v| {
+                            shown.fields.iter().any(|(&field, f)| {
+                                released_value(
+                                    v,
+                                    f.value.as_ref(),
+                                    links.get(&(*slot, shown.id, field)),
+                                )
+                            })
+                        })
                     {
                         confirmed.push(entry);
                     }
@@ -920,7 +968,7 @@ impl Browser {
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         Some(read::Rendered {
-            pins: projection.pins,
+            pins: read::visible_pins(projection.pins, &image),
             policy,
             classes,
             positions,
@@ -1000,6 +1048,14 @@ impl Browser {
                 }],
             };
             let changes = views::diff(recipient.views(sub)?, image);
+            self.unchanged = !changed
+                && frame.plans.is_empty()
+                && frame.deltas[0].edits.is_empty()
+                && changes.values().all(Vec::is_empty)
+                && self.policy.as_mut().is_some_and(|old| {
+                    old.time = policy.time;
+                    old == policy
+                });
             let checked = CheckedFrame::check_views(
                 &frame,
                 classes,
@@ -1106,6 +1162,7 @@ impl Browser {
                     .as_bytes()
             })
             .collect();
+        self.policy = Some(policy.clone());
         self.held.extend(delivered);
         self.providers
             .retain(|key, _| rendered.providers.contains_key(key));
@@ -1304,6 +1361,20 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prediction_requires_the_reference_to_have_a_released_destination() {
+        let target = [9; 32];
+        let value = Value::Ref(target);
+        let shown = Value::Opaque(b"cf://example".to_vec());
+        assert!(released_value(&value, Some(&shown), Some(&target)));
+        assert!(!released_value(&value, Some(&shown), Some(&[8; 32])));
+        assert!(!released_value(
+            &value,
+            Some(&Value::Opaque(vec![])),
+            Some(&target)
+        ));
+    }
 
     fn compile_links(source: &str) -> (ExecutablePlan, commonfabric_core_compiler::PlanLock) {
         use commonfabric_core_compiler::{

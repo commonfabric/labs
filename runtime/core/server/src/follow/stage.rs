@@ -516,12 +516,10 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration
     // Never hold another space's writer while waiting for that turn.
     for &id in &ids {
         let mut turn = acquire_turn(dir, id)?;
-        let home = turn.slot.home(id);
         if let Some(live) = turn.slot.live.as_mut() {
             let position = live.position;
             replay::restore(dir, live, key)?;
-            if home && live.position != position {
-                dir.homes.load(&live.core, id)?;
+            if live.position != position {
                 dir.invalidate_home(id);
             }
         }
@@ -668,11 +666,7 @@ pub(super) fn refresh(dir: &Arc<Shared>, mirror: &Mirror) -> HostResult<Duration
         if changed || installed {
             live.publication_changed(installed)?;
         }
-        if installed
-            && let Destination::Automatic(Some(turn)) = &dest
-            && turn.slot.home(id)
-        {
-            dir.homes.load(&dest.live()?.core, id)?;
+        if installed && matches!(&dest, Destination::Automatic(Some(_))) {
             dir.invalidate_home(id);
         }
         dest.reclaim(dir, LineageId(key.lineage))?;

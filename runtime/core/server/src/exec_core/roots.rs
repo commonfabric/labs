@@ -15,18 +15,33 @@ enum Home {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Homes(Arc<RwLock<BTreeMap<[u8; 32], Home>>>);
+pub(crate) struct Homes {
+    snapshots: Arc<RwLock<BTreeMap<[u8; 32], Home>>>,
+    pub(crate) heads: Arc<HeadTable>,
+}
 
 impl Homes {
+    pub(super) fn park(&self, id: [u8; 32], snapshot: Arc<Snapshot>) {
+        self.snapshots
+            .write()
+            .expect("home snapshots")
+            .insert(id, Home::Ready(snapshot));
+    }
+
     pub(super) fn mount(&self, id: [u8; 32], reader: HeadReader) {
-        self.0
+        self.snapshots
             .write()
             .expect("home snapshots")
             .insert(id, Home::Published(reader));
     }
 
     pub fn get(&self, id: [u8; 32]) -> Option<Arc<Snapshot>> {
-        match self.0.read().expect("home snapshots").get(&id) {
+        if let Some(head) = self.heads.get(id) {
+            return (head.space == id && head.roles.role(PrincipalId(id)) == Some(Role::Owner))
+                .then(|| head.home().cloned())
+                .flatten();
+        }
+        match self.snapshots.read().expect("home snapshots").get(&id) {
             Some(Home::Published(reader)) => {
                 let head = reader.load()?;
                 (head.space == id && head.roles.role(PrincipalId(id)) == Some(Role::Owner))
@@ -39,7 +54,7 @@ impl Homes {
     }
 
     pub(crate) fn unregistered(&self, id: [u8; 32]) {
-        self.0
+        self.snapshots
             .write()
             .expect("home snapshots")
             .insert(id, Home::Unregistered);
@@ -47,129 +62,14 @@ impl Homes {
 
     /// Retains only roots with a resident writer or an active consumer.
     pub(crate) fn retain(&self, keep: impl Fn(&[u8; 32]) -> bool) {
-        self.0
+        self.snapshots
             .write()
             .expect("home snapshots")
             .retain(|id, _| keep(id));
     }
 
     pub fn remove(&self, id: [u8; 32]) {
-        self.0.write().expect("home snapshots").remove(&id);
-    }
-
-    /// Reconstruct a parked home from its durable instance and label table.
-    pub fn load(
-        &self,
-        core: &commonfabric_core_exec::space_instance::SpaceInstance,
-        id: [u8; 32],
-    ) -> HostResult<()> {
-        let store = core.store();
-        let Some(root) = store.read(|s| s.root_instance())? else {
-            self.remove(id);
-            return Ok(());
-        };
-        let assets = match PlanAssets::from_store(store, root.plan) {
-            Ok(assets) => assets,
-            Err(error) => {
-                self.remove(id);
-                use commonfabric_core_verify::PlanRejection;
-                match error.downcast_ref::<PlanRejection>() {
-                    None | Some(PlanRejection::Encoding(_) | PlanRejection::HashMismatch) => {
-                        return Err(error);
-                    }
-                    Some(reason) => {
-                        eprintln!(
-                            "Home plan {} unavailable: {reason}",
-                            crate::auth::hex(&root.plan.0)
-                        );
-                        return Ok(());
-                    }
-                }
-            }
-        };
-        if store.installation(root.lineage)?.is_none() {
-            // Directory-created instances bind inputs from the saved lock
-            // and the instance table, including values supplied at creation.
-            let labels = LabelStore::open(store)?;
-            let plan = assets.entries[&root.plan].installed.verified().executable();
-            let actor = PrincipalId(id);
-            let mut policy = BrowserPolicy {
-                instance: *root.id.as_bytes(),
-                position: labels.position(),
-                partition: partition(actor),
-                ..Default::default()
-            };
-            let lock = core.lineage_lock(root.lineage)?;
-            let (bindings, mut rows) = store.read(|s| {
-                let mut rows = Vec::new();
-                for (&relation, def) in &plan.relations {
-                    if def.scope == Scope::PerSession {
-                        continue;
-                    }
-                    let owner =
-                        crate::directory::application::owner(policy.instance, id, def.scope);
-                    let partition = if def.scope == Scope::PerSpace {
-                        0
-                    } else {
-                        policy.partition
-                    };
-                    for row in s.scan_relation(key(plan, relation))? {
-                        if row.owner == owner && row.partition == partition {
-                            rows.push(confirmed_row(relation, row.into()));
-                        }
-                    }
-                }
-                Ok((s.bindings(root.id)?, rows))
-            })?;
-            if crate::directory::application::bind_inputs(
-                plan,
-                lock.as_deref(),
-                &mut policy,
-                &bindings,
-                &mut rows,
-                &labels.dictionary().public(),
-            )
-            .is_none()
-                || !role(actor, &SpaceRoles::new(store.members())).is_some_and(Role::can_read)
-            {
-                self.remove(id);
-                return Ok(());
-            }
-            let pos = store.read(|s| s.image_positions())?;
-            let snapshot = Snapshot {
-                generation: pos.generation,
-                role_revision: 0,
-                refused: BTreeSet::new(),
-                revisions: plan
-                    .interface
-                    .outputs
-                    .values()
-                    .map(|o| (o.name.current.clone(), pos.batch))
-                    .collect(),
-                assets,
-                hash: root.plan,
-                identity: store.space_identity()?,
-                classes: table(&labels, &policy, &rows)?,
-                policy,
-                rows: SnapshotRows::Parked(rows),
-            };
-            self.0
-                .write()
-                .expect("home snapshots")
-                .insert(id, Home::Ready(Arc::new(snapshot)));
-            return Ok(());
-        }
-        let seed = install::bindings(
-            store,
-            assets.entries[&root.plan].installed.verified().executable(),
-        )?;
-        let mut host = BrowserBindings::new(assets, vec![PrincipalId(id)], seed);
-        host.roots.space = id;
-        host.roots.roles = SpaceRoles::new(store.members());
-        host.roots.homes = self.clone();
-        host.preflight(store)?;
-        host.load(store)?;
-        Ok(())
+        self.snapshots.write().expect("home snapshots").remove(&id);
     }
 
     pub fn prepare_labels(
@@ -238,10 +138,11 @@ impl Homes {
         let address = address(actor);
         // Only a directory lookup can establish that this principal has no
         // home yet. A missing snapshot or a refused export stays unavailable.
-        if verified.is_some_and(|auth| auth.unrestricted() && !auth.has_read_grant())
+        if self.heads.get(actor.0).is_none()
+            && verified.is_some_and(|auth| auth.unrestricted() && !auth.has_read_grant())
             && plan.inputs.values().any(|def| optional_home(plan, def))
             && matches!(
-                self.0.read().expect("home snapshots").get(&actor.0),
+                self.snapshots.read().expect("home snapshots").get(&actor.0),
                 Some(Home::Unregistered)
             )
         {
@@ -461,7 +362,10 @@ pub(super) struct Roots {
 }
 
 enum SnapshotRows {
-    Parked(Vec<ConfirmedRow>),
+    Dynamic {
+        rows: Vec<ConfirmedRow>,
+        lock: Option<Vec<u8>>,
+    },
     Resident {
         root: Arc<image::Root>,
         principal: PrincipalId,
@@ -534,6 +438,188 @@ pub(crate) struct Snapshot {
 }
 
 impl Snapshot {
+    /// Binds the dynamic Home to the same sequenced image as local readers.
+    pub(super) fn dynamic(
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        root: Instance,
+        assets: Arc<PlanAssets>,
+        image: &mut MemoryImage,
+        dependencies: &engine::Dependencies,
+    ) -> HostResult<Option<Arc<Self>>> {
+        let store = core.store();
+        let id = core.space_id();
+        // Directory-created instances bind inputs from the saved lock
+        // and the instance table, including values supplied at creation.
+        let labels = LabelStore::open(store)?;
+        let plan = assets.entries[&root.plan].installed.verified().executable();
+        let actor = PrincipalId(id);
+        let mut policy = BrowserPolicy {
+            instance: *root.id.as_bytes(),
+            position: labels.position(),
+            partition: partition(actor),
+            ..Default::default()
+        };
+        let lock = core.lineage_lock(root.lineage)?;
+        let relations = plan
+            .relations
+            .iter()
+            .filter_map(|(&id, def)| (def.scope != Scope::PerSession).then_some(id))
+            .collect();
+        world::promote(dependencies, image, store, plan, relations)?;
+        let bindings = store.read(|s| s.bindings(root.id))?;
+        let mut rows = Vec::new();
+        for (&relation, def) in &plan.relations {
+            if def.scope == Scope::PerSession {
+                continue;
+            }
+            let owner = crate::directory::application::owner(policy.instance, id, def.scope);
+            let partition = if def.scope == Scope::PerSpace {
+                0
+            } else {
+                policy.partition
+            };
+            let source = image
+                .sequenced()
+                .relation(key(plan, relation))
+                .ok_or("Missing Home relation")?;
+            for slot in source.slots() {
+                let header = source.row_header(slot).ok_or("Missing Home row")?;
+                if header.owner == owner && header.partition == partition {
+                    rows.push(confirmed_row(
+                        relation,
+                        source.unindexed_row(slot).ok_or("Unreadable Home row")?,
+                    ));
+                }
+            }
+        }
+        if crate::directory::application::bind_inputs(
+            plan,
+            lock.as_deref(),
+            &mut policy,
+            &bindings,
+            &mut rows,
+            &labels.dictionary().public(),
+        )
+        .is_none()
+            || !role(actor, &SpaceRoles::new(store.members())).is_some_and(Role::can_read)
+        {
+            return Ok(None);
+        }
+        let pos = image.sequenced().positions();
+        let snapshot = Snapshot {
+            generation: pos.generation,
+            role_revision: 0,
+            refused: BTreeSet::new(),
+            revisions: plan
+                .interface
+                .outputs
+                .values()
+                .map(|o| (o.name.current.clone(), pos.batch))
+                .collect(),
+            assets,
+            hash: root.plan,
+            identity: store.space_identity()?,
+            classes: table(&labels, &policy, &rows)?,
+            policy,
+            rows: SnapshotRows::Dynamic { rows, lock },
+        };
+        Ok(Some(Arc::new(snapshot)))
+    }
+
+    pub(super) fn matches(&self, root: &Instance) -> bool {
+        self.hash == root.plan && self.policy.instance == *root.id.as_bytes()
+    }
+
+    /// A dynamic Home owns only a subset of each shared relation. Refresh
+    /// its bound rows by the sequencer's net keys before publishing the cut.
+    pub(super) fn advance(
+        &self,
+        space: [u8; 32],
+        store: &Store,
+        image: &image::Root,
+        labels: &LabelStore,
+        changed: &[commonfabric_core_store::sequencer::RowKey],
+    ) -> HostResult<Option<Self>> {
+        let SnapshotRows::Dynamic { rows, lock } = &self.rows else {
+            return Ok(None);
+        };
+        let plan = self.assets.entries[&self.hash]
+            .installed
+            .verified()
+            .executable();
+        let instance = self.policy.instance;
+        let mut policy = self.policy.clone();
+        policy.position = labels.position();
+        let mut rows = rows.clone();
+        let mut updated = false;
+        for &(key, id) in changed {
+            if key.lineage != plan.header.lineage {
+                continue;
+            }
+            let Some(def) = plan.relations.get(&key.relation) else {
+                continue;
+            };
+            let owner = crate::directory::application::owner(instance, space, def.scope);
+            let Some(source) = image.relation(key) else {
+                continue;
+            };
+            let row = source
+                .slot(&id)
+                .and_then(|slot| source.unindexed_row(slot))
+                .filter(|r| {
+                    r.owner == owner
+                        && r.partition
+                            == if def.scope == Scope::PerSpace {
+                                0
+                            } else {
+                                policy.partition
+                            }
+                });
+            if let Some(index) = rows
+                .iter()
+                .position(|e| e.relation == key.relation && e.row.id == id)
+            {
+                rows.remove(index);
+                updated = true;
+            }
+            if let Some(row) = row {
+                rows.push(confirmed_row(key.relation, row));
+                updated = true;
+            }
+        }
+        let bindings = store.read(|s| s.bindings(Id::from_bytes(instance)))?;
+        crate::directory::application::bind_inputs(
+            plan,
+            lock.as_deref(),
+            &mut policy,
+            &bindings,
+            &mut rows,
+            &labels.dictionary().public(),
+        )
+        .ok_or("Missing Home bindings")?;
+        let mut revisions = self.revisions.clone();
+        if updated {
+            revisions
+                .values_mut()
+                .for_each(|rev| *rev = image.positions().batch);
+        }
+        Ok(Some(Self {
+            generation: image.positions().generation,
+            role_revision: self.role_revision,
+            revisions,
+            refused: self.refused.clone(),
+            assets: self.assets.clone(),
+            hash: self.hash,
+            identity: store.space_identity()?,
+            classes: table(labels, &policy, &rows)?,
+            policy,
+            rows: SnapshotRows::Dynamic {
+                rows,
+                lock: lock.clone(),
+            },
+        }))
+    }
+
     // An ambient input can change between publications. The most recent
     // boundary advances when any one of the export's time buckets advances.
     fn clock(&self, name: &Text, now: u64) -> u64 {
@@ -590,7 +676,7 @@ impl wish::Root for Snapshot {
         let mut policy = self.policy.clone();
         policy.time = time;
         let rows = match &self.rows {
-            SnapshotRows::Parked(rows) => rows.clone(),
+            SnapshotRows::Dynamic { rows, .. } => rows.clone(),
             SnapshotRows::Resident {
                 root,
                 principal,
@@ -977,7 +1063,7 @@ impl BrowserBindings {
         if let Some(root) = published {
             self.roots
                 .homes
-                .0
+                .snapshots
                 .write()
                 .expect("home snapshots")
                 .insert(self.roots.space, Home::Ready(root));

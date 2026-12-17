@@ -347,7 +347,53 @@ async fn page_refusal(tab: &mut socket::Socket, view: u32, cursor: Vec<u8>) -> R
 }
 
 fn projection(bytes: &[u8], rank: Option<u64>) -> (Vec<u64>, std::collections::BTreeSet<[u8; 32]>) {
-    let edits = commonfabric_core_abi::decode_projection(bytes, rank.is_some()).unwrap();
+    use commonfabric_core_protocol::{payload, wire::Reader};
+    let mut input = Reader::payload(bytes);
+    let count = input.u32().unwrap();
+    // Each promotion replaces one confirmed row in the labeled window.
+    let delta = rank.is_some();
+    assert_eq!(count, if delta { 3 } else { 20 });
+    let projection = |input: &mut Reader<'_>| {
+        payload::read_edits::<commonfabric_core_exec::client::views::Field>(input).unwrap()
+    };
+    let edits = delta.then(|| {
+        assert_eq!(input.byte().unwrap(), 3);
+        projection(&mut input)
+    });
+    for _ in 0..if delta { 1 } else { count } {
+        if delta {
+            assert_eq!(input.byte().unwrap(), 0);
+        }
+        input.u32().unwrap();
+        input.fixed::<32>().unwrap();
+        input.u64().unwrap();
+        input.u32().unwrap();
+        if payload::boolean(&mut input).unwrap() {
+            input.u64().unwrap();
+        }
+        assert!(!payload::boolean(&mut input).unwrap());
+        assert_eq!(input.u32().unwrap(), 2);
+        let mut labeled = false;
+        for _ in 0..2 {
+            input.u32().unwrap();
+            labeled |= input.u32().unwrap() != 0;
+            assert!(payload::boolean(&mut input).unwrap());
+            assert!(matches!(
+                payload::stored(&mut input, 0).unwrap(),
+                Value::Number(_)
+            ));
+        }
+        if !delta {
+            assert!(labeled);
+        }
+    }
+    if delta {
+        assert_eq!(input.byte().unwrap(), 1);
+        input.u32().unwrap();
+        input.fixed::<32>().unwrap();
+    }
+    let edits = edits.unwrap_or_else(|| projection(&mut input));
+    input.finish().unwrap();
     let mut hidden = std::collections::BTreeSet::new();
     let mut ranks = vec![];
     for edit in edits.values().flatten() {

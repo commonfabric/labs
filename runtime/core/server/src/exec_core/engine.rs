@@ -30,6 +30,7 @@ pub enum Target {
 pub(super) enum Owner {
     Row(RowKey),
     Window(usize, RowKey),
+    Reader(usize),
     Instance(Id),
     Subscription(SessionId, u32),
 }
@@ -62,10 +63,12 @@ impl PublishedSpaceHead {
     /// A watched Home can outlive its idle writer. Keep its last immutable
     /// cut until the next wake or the last watcher disconnects.
     pub(crate) fn park_home(&self, homes: &roots::Homes) {
-        if self.home().is_some() {
-            let parked = HeadReader::default();
-            parked.publish(Some(self.clone()));
-            homes.mount(self.space, parked);
+        if let Some(home) = self.home()
+            && self.roles.role(PrincipalId(self.space)) == Some(Role::Owner)
+        {
+            homes.park(self.space, home.clone());
+        } else {
+            homes.remove(self.space);
         }
     }
 
@@ -162,6 +165,9 @@ impl<T> Slots<T> {
         let next = self.current.load(Ordering::Relaxed) ^ 1;
         *self.heads[next].write().expect("inactive head") = head.map(Arc::new);
         self.current.store(next, Ordering::Release);
+        // Readers pin an Arc under the guard. Once it drains, the retired
+        // slot must release its copy even if no further publication occurs.
+        self.heads[next ^ 1].write().expect("retired head").take();
     }
 }
 
@@ -368,12 +374,14 @@ pub(crate) struct WindowLease {
     table: std::sync::Weak<Dependencies>,
     id: usize,
     rows: WindowTargets,
+    targets: BTreeSet<Target>,
 }
 
 impl Drop for WindowLease {
     fn drop(&mut self) {
         if let Some(table) = self.table.upgrade() {
             let mut handles = table.lock().expect("handle table");
+            handles.replace(Owner::Reader(self.id), Default::default());
             for &key in self.rows.keys() {
                 handles.replace(Owner::Window(self.id, key), Default::default());
             }
@@ -382,7 +390,21 @@ impl Drop for WindowLease {
 }
 
 impl WindowLease {
-    pub fn update(&mut self, engine: &ExecSpaceCore, rows: &WindowTargets) {
+    pub(crate) fn reattach(&mut self, engine: &ExecSpaceCore) {
+        let previous = std::mem::take(self);
+        self.update(engine, &previous.rows, previous.targets.clone());
+    }
+
+    pub(crate) fn targets(&self) -> &BTreeSet<Target> {
+        &self.targets
+    }
+
+    pub fn update(
+        &mut self,
+        engine: &ExecSpaceCore,
+        rows: &WindowTargets,
+        targets: BTreeSet<Target>,
+    ) {
         let table = &engine.bindings.publication.dependencies;
         if !self.table.ptr_eq(&Arc::downgrade(table)) {
             static NEXT: AtomicUsize = AtomicUsize::new(1);
@@ -390,7 +412,15 @@ impl WindowLease {
                 table: Arc::downgrade(table),
                 id: NEXT.fetch_add(1, Ordering::Relaxed),
                 rows: Default::default(),
+                targets: Default::default(),
             };
+        }
+        if self.targets != targets {
+            table
+                .lock()
+                .expect("handle table")
+                .replace(Owner::Reader(self.id), targets.clone());
+            self.targets = targets;
         }
         if self.rows == *rows {
             return;
@@ -501,34 +531,85 @@ impl ExecSpaceCore {
         homes: &roots::Homes,
     ) -> HostResult<()> {
         let space = core.space_id();
-        let store = core.store();
-        if let Some(root) = store.read(|s| s.root_instance())?
-            && store.installation(root.lineage)?.is_some()
-            && let Ok(assets) = PlanAssets::from_store(store, root.plan)
-        {
-            if self.bindings.principals.is_empty() {
-                let seed = install::bindings(
-                    store,
-                    assets.entries[&root.plan].installed.verified().executable(),
-                )?;
-                self.configure_directory(assets, vec![PrincipalId(space)], seed);
-                self.bindings.preflight(store)?;
-                self.image = self.bindings.load(store)?;
-            }
-        } else {
-            let staging = roots::Homes::default();
-            staging.load(core, space)?;
-            self.bindings.roots.local = Arc::new(
-                staging
-                    .get(space)
-                    .map(|snapshot| (space, snapshot))
-                    .into_iter()
-                    .collect(),
-            );
-        }
+        self.refresh_home(core, core.store().read(|s| s.root_instance())?)?;
         let image = self.image.as_ref().ok_or("Missing directory image")?;
         self.bindings.publish(image.sequenced());
         homes.mount(space, self.head_reader());
+        Ok(())
+    }
+
+    fn refresh_home(
+        &mut self,
+        core: &commonfabric_core_exec::space_instance::SpaceInstance,
+        root: Option<instances::Instance>,
+    ) -> HostResult<()> {
+        let space = core.space_id();
+        let store = core.store();
+        let Some(root) = root else {
+            self.bindings.roots.local = Default::default();
+            return Ok(());
+        };
+        let descriptor = store.installation(root.lineage)?;
+        if self
+            .bindings
+            .roots
+            .local
+            .get(&space)
+            .is_some_and(|s| s.matches(&root))
+            && match &descriptor {
+                Some(current) => {
+                    self.assets.root(root.plan).is_some()
+                        && self
+                            .bindings
+                            .installations
+                            .get(&root.lineage)
+                            .is_some_and(|state| {
+                                &state.descriptor == current && state.owner == *root.id.as_bytes()
+                            })
+                }
+                None => !self.bindings.installations.contains_key(&root.lineage),
+            }
+        {
+            return Ok(());
+        }
+        let assets = match PlanAssets::from_store(store, root.plan) {
+            Ok(assets) => assets,
+            Err(error) => {
+                use commonfabric_core_verify::PlanRejection;
+                match error.downcast_ref::<PlanRejection>() {
+                    None | Some(PlanRejection::Encoding(_) | PlanRejection::HashMismatch) => {
+                        return Err(error);
+                    }
+                    Some(reason) => {
+                        eprintln!(
+                            "Home plan {} unavailable: {reason}",
+                            crate::auth::hex(&root.plan.0)
+                        );
+                        self.bindings.roots.local = Default::default();
+                        return Ok(());
+                    }
+                }
+            }
+        };
+        if descriptor.is_some() {
+            let seed = install::bindings(
+                store,
+                assets.entries[&root.plan].installed.verified().executable(),
+            )?;
+            self.configure_directory(assets, vec![PrincipalId(space)], seed);
+            self.bindings.preflight(store)?;
+            self.image = self.bindings.load(store)?;
+        } else {
+            let snapshot = roots::Snapshot::dynamic(
+                core,
+                root,
+                assets,
+                self.image.as_mut().ok_or("Missing directory image")?,
+                &self.bindings.publication.dependencies,
+            )?;
+            self.bindings.roots.local =
+                Arc::new(snapshot.map(|s| (space, s)).into_iter().collect());
+        }
         Ok(())
     }
 
@@ -596,15 +677,68 @@ impl ExecSpaceCore {
         Ok(image.sequenced().clone())
     }
 
+    /// A dispatcher turn can publish several harness requests before
+    /// returning the writer. Recover the exact net keys from each synced
+    /// record. Only the final cut has readable row values in the store.
+    pub(crate) fn connector_report(&mut self, store: &Store) -> HostResult<Option<BatchReport>> {
+        let image = self.image.as_mut().ok_or("Missing directory image")?;
+        let before = image.sequenced().positions().clone();
+        let head = store.read(|s| s.image_positions())?;
+        if before == head {
+            return Ok(None);
+        }
+        if head.generation != before.generation || head.batch <= before.batch {
+            return Err("Invalid connector batch position".into());
+        }
+        let mut changed = BTreeSet::new();
+        for batch in before.batch + 1..=head.batch {
+            let record = store
+                .read(|s| commonfabric_core_store::log::read_batch(s, head.generation, batch))?
+                .ok_or("Missing connector batch")?;
+            changed.extend(
+                record
+                    .prior_rows
+                    .into_iter()
+                    .map(|row| (row.relation, row.id)),
+            );
+            if batch < head.batch {
+                let mut partitions = record.header.partition_positions;
+                partitions.remove(&0);
+                image.sequence(image::DeltaBatch {
+                    positions: image::PositionDelta {
+                        generation: head.generation,
+                        batch,
+                        space_position: record.header.space_position,
+                        partitions,
+                    },
+                    changes: vec![],
+                })?;
+            }
+        }
+        self.bindings.root = Some(image.sequenced().clone());
+        Ok(Some(BatchReport {
+            durable: commonfabric_core_store::sequencer::SpacePositions {
+                generation: head.generation,
+                batch: head.batch,
+                space_position: head.space_position,
+                partition_positions: head
+                    .partitions
+                    .iter()
+                    .map(|(&id, &position)| (id, position))
+                    .collect(),
+            },
+            changed: changed.into_iter().collect(),
+            ..Default::default()
+        }))
+    }
+
     /// Advances a directory writer with no attached queue sessions.
     pub(crate) fn directory_committed(
         &mut self,
         store: &Store,
         report: &BatchReport,
     ) -> HostResult<()> {
-        let Some(image) = &mut self.image else {
-            return Ok(());
-        };
+        let image = self.image.as_mut().ok_or("Missing directory image")?;
         let before = image.sequenced().positions().batch;
         if before.checked_add(1) != Some(report.durable.batch) && before != report.durable.batch {
             // Plane writers can advance the durable head outside row admission.
@@ -626,8 +760,20 @@ impl ExecSpaceCore {
         for &(key, _) in &report.changed {
             self.bindings.revisions.insert(key, report.durable.batch);
         }
-        self.bindings
-            .publish_roots(store, &labels, image.sequenced(), Some(&report.changed))?;
+        let space = self.bindings.roots.space;
+        if let Some(snapshot) = self.bindings.roots.local.get(&space)
+            && let Some(next) =
+                snapshot.advance(space, store, image.sequenced(), &labels, &report.changed)?
+        {
+            Arc::make_mut(&mut self.bindings.roots.local).insert(space, Arc::new(next));
+        } else {
+            self.bindings.publish_roots(
+                store,
+                &labels,
+                image.sequenced(),
+                Some(&report.changed),
+            )?;
+        }
         self.bindings.publish(image.sequenced());
         Ok(())
     }
@@ -758,6 +904,15 @@ impl ExecSpaceCore {
             .publication
             .publish(&self.bindings.roots, image.sequenced());
         Ok(())
+    }
+
+    pub(crate) fn session_targets(&self, id: SessionId) -> impl Iterator<Item = &Target> {
+        self.bindings
+            .peers
+            .get(&id)
+            .into_iter()
+            .flat_map(|p| p.demand.values())
+            .flat_map(|d| &d.targets_read)
     }
 
     /// Drains coalesced first-acquire and last-release transitions for the directory.

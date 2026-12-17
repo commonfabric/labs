@@ -71,9 +71,12 @@ impl Live {
             report.changed.iter().map(|(_, id)| *id).collect(),
         ));
         let Some(queue) = engine.take() else {
-            if let Some(core) = application.space.get_mut() {
-                core.directory_committed(&store, report)?;
-            }
+            application
+                .space
+                .get_mut()
+                .as_mut()
+                .ok_or("Missing space engine")?
+                .directory_committed(&store, report)?;
             return Ok(store);
         };
         let delta = BatchReport {
@@ -1416,7 +1419,7 @@ impl Execution<'_> {
                 } else {
                     None
                 };
-                live.projection_of(peer, instance, installed, share, named)
+                live.projection_of(peer, instance, installed, share, named, &Default::default())
             }
             None => self.project_for(actor, peer, instance, installed, false),
         }
@@ -3055,6 +3058,18 @@ impl Live {
         publications: std::collections::BTreeSet<[u8; 32]>,
         replies: Vec<Response>,
     ) -> HostResult<Self> {
+        if let Some(report) =
+            self.with_space_engine(|engine| engine.connector_report(self.core.store()))?
+        {
+            let store = Self::install_batch(
+                &mut self.engine,
+                &mut self.application,
+                self.core.into_store()?,
+                &report,
+            )?;
+            self.core = SpaceInstance::open(store, settings.sender_role)?;
+            settings.configure(&mut self.core);
+        }
         for instance in publications {
             self.publish_response(instance)?;
         }
@@ -3509,6 +3524,8 @@ impl super::Worker {
             event.random_seed,
         );
         let execution = Execution {
+            windows: None,
+            capture_provider: false,
             request: None,
             live: None,
             core: None,

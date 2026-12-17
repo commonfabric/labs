@@ -8,6 +8,109 @@ use crate::{
 };
 use commonfabric_core_exec::{Reference, Value};
 
+use crate::exec_core::PublishedSpaceHead;
+use commonfabric_core_kernel::Label;
+use std::sync::Weak;
+
+type Space = [u8; 32];
+pub(in crate::directory) type ForeignReads = BTreeMap<(Space, Space, Id), Foreign>;
+
+/// Reader-specific bindings for one immutable source cut. A new source
+/// head invalidates both the authorization and the prepared inputs.
+pub(in crate::directory) struct Foreign {
+    head: Weak<PublishedSpaceHead>,
+    program: Program,
+    identity: Arc<SpaceIdentity>,
+    audience: Label,
+    rows: Vec<ProviderRow>,
+    policy: BrowserPolicy,
+    classes: BTreeMap<u32, Label>,
+    members: Option<Vec<commonfabric_core_exec::runtime::SpaceMember>>,
+}
+
+// Keep only keys for durable rows. Defaults and bound input columns
+// exist only in the authenticated provider projection.
+enum ProviderRow {
+    Stored(RelationKey, [u8; 32]),
+    Bound(Box<ConfirmedRow>),
+}
+
+impl ProviderRow {
+    fn pin(head: &PublishedSpaceHead, lineage: LineageId, entry: ConfirmedRow) -> Self {
+        let key = RelationKey {
+            lineage,
+            relation: entry.relation,
+        };
+        if let Some(source) = head.root.relation(key)
+            && let Some(slot) = source.slot(&entry.row.id)
+            && source.unindexed_row(slot).as_ref() == Some(&entry.row)
+        {
+            return Self::Stored(key, entry.row.id);
+        }
+        Self::Bound(Box::new(entry))
+    }
+
+    fn read(&self, head: &PublishedSpaceHead) -> Option<ConfirmedRow> {
+        match self {
+            Self::Stored(key, id) => {
+                let source = head.root.relation(*key)?;
+                Some(ConfirmedRow {
+                    relation: key.relation,
+                    row: source.unindexed_row(source.slot(id)?)?,
+                })
+            }
+            Self::Bound(entry) => Some((**entry).clone()),
+        }
+    }
+}
+
+impl Foreign {
+    pub(in crate::directory) fn current(&self, head: Option<&Arc<PublishedSpaceHead>>) -> bool {
+        head.is_some_and(|head| self.head.ptr_eq(&Arc::downgrade(head)))
+    }
+    fn frame(&self, head: &PublishedSpaceHead, peer: &Peer) -> Option<(Frame, LabelDictionary)> {
+        let mut labels = LabelDictionary::new();
+        labels.advance_positions(head.position).ok()?;
+        let classes = self
+            .classes
+            .iter()
+            .map(|(&id, label)| Some((id, labels.intern(label.clone()).ok()?)))
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        let mut policy = self.policy.clone();
+        policy.time = now() / 1000;
+        let declaration = self.program.declaration();
+        let plan = declaration.plan.executable();
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| row.read(head))
+            .collect::<Option<Vec<_>>>()?;
+        let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
+        let id = Id::from_bytes(policy.instance);
+        world.issue_instance = Some(id);
+        inputs::attach(plan, &policy, &mut world)?;
+        Frame::prepare(plan, &mut world, &mut labels).ok()?;
+        world.wishes.reset(head.space);
+        let session = BrowserSession {
+            principal: did(&peer.session.principal.0),
+            id: peer.id.to_vec(),
+        };
+        let (caller, _) = policy.session(&session, 0, &labels).ok()?;
+        Some((
+            Frame::directory(
+                self.program.hash,
+                id,
+                session,
+                caller,
+                world,
+                head.root.positions().space_position,
+            ),
+            labels,
+        ))
+    }
+}
+
+#[derive(Clone)]
 pub(super) struct Program {
     assets: std::sync::Arc<PlanAssets>,
     hash: PlanHash,
@@ -71,30 +174,33 @@ impl Projection {
 }
 
 impl Live {
-    // Never wait for another writer while holding this space. Keep successful
-    // turns until publication so source membership cannot change at commit.
-    pub(super) fn source(&self, space: super::super::SpaceId) -> Option<std::cell::Ref<'_, Live>> {
+    // A cold miss may need installation metadata. The turn belongs to
+    // the lookup and drops before evaluating the consumer, even on refusal.
+    pub(super) fn source(&self, space: Space) -> Option<super::super::create::Turn> {
         let worker = &self.application;
         worker.remote_dependencies.borrow_mut().insert(space);
         let directory = worker.directory.upgrade()?;
-        let mut sources = worker.sources.borrow_mut();
-        let turn = match sources.entry(space) {
-            std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
-            std::collections::btree_map::Entry::Vacant(slot) => {
-                let Some(turn) = directory.available(space) else {
-                    worker.busy_sources.borrow_mut().insert(space);
-                    return None;
-                };
-                slot.insert(turn)
-            }
+        let Some(mut turn) = worker
+            .sources
+            .borrow_mut()
+            .remove(&space)
+            .or_else(|| directory.available(space))
+        else {
+            worker.busy_sources.borrow_mut().insert(space);
+            return None;
         };
         turn.slot.wake(&directory, space).ok()?;
-        turn.slot.live.as_mut()?.application.homes = directory.homes.clone();
-        drop(sources);
-        std::cell::Ref::filter_map(self.application.sources.borrow(), |s| {
-            s[&space].slot.live.as_deref()
-        })
-        .ok()
+        self.observe(space);
+        Some(turn)
+    }
+
+    pub(super) fn observe(&self, space: Space) -> Option<Arc<PublishedSpaceHead>> {
+        let head = self.application.directory.upgrade()?.heads.get(space)?;
+        self.application
+            .observed
+            .borrow_mut()
+            .insert(space, Arc::downgrade(&head));
+        Some(head)
     }
 
     pub(super) fn project_handle(
@@ -107,13 +213,67 @@ impl Live {
         labels: &mut LabelDictionary,
     ) -> Option<()> {
         let (handle, interface, label) = edge;
-        let remote;
+        let mut remote = None;
         let (live, id) = if let Some(address) = external {
             if !peer.verified.covers(&address.space) || address.space == self.core.space_id() {
                 return None;
             }
-            remote = self.source(address.space)?;
-            (&*remote, address.instance)
+            let worker = &self.application;
+            worker
+                .remote_dependencies
+                .borrow_mut()
+                .insert(address.space);
+            let key = (peer.id, address.space, address.instance);
+            if let Some(head) = self.observe(address.space)
+                && let Some(source) = worker.foreign.borrow().get(&key)
+                && source.current(Some(&head))
+                && (!reader.reads_space_members() || source.members.is_some())
+            {
+                if !peer.active() || peer.verified.live(now()).is_err() {
+                    return None;
+                }
+                let role = head
+                    .roles
+                    .role(peer.session.principal)?
+                    .min(peer.verified.cap());
+                if !role.can_read() {
+                    return None;
+                }
+                let audience = labels.intern(source.audience.clone()).ok()?;
+                *label = labels.observe(label, &audience).ok()?;
+                let (frame, mut dictionary) = source.frame(&head, peer)?;
+                let site = crate::exec_core::composition::ReferenceSite {
+                    handle,
+                    interface,
+                    label: label.clone(),
+                    role,
+                };
+                frame
+                    .project_reference(
+                        reader,
+                        site,
+                        &source.program.declaration(),
+                        &source.identity,
+                        labels,
+                        Some((&mut dictionary, audience.clone())),
+                        &mut host.world,
+                        &host.session,
+                    )
+                    .ok()?;
+                if reader.reads_space_members() {
+                    let members = commonfabric_core_exec::runtime::MemberSnapshot::new(
+                        source.members.as_deref()?,
+                        audience,
+                    );
+                    host.world.instance_members.insert(
+                        handle,
+                        (did(&peer.session.principal.0).as_str().into(), members),
+                    );
+                }
+                return Some(());
+            }
+            remote = Some(self.source(address.space)?);
+            (remote.as_ref()?.slot.live.as_deref()?, address.instance)
         } else {
             (self, handle)
         };
@@ -141,7 +301,22 @@ impl Live {
         if !reader.accepts_slot(interface, &pd.plan) {
             return None;
         }
-        let mut nested = live.projection(peer, *id.as_bytes(), &target, true)?;
+        let mut nested = if external.is_some() {
+            let mut execution = live.execution();
+            execution.capture_provider = true;
+            let current = execution.project_with(
+                peer.session.principal,
+                Some(peer),
+                *id.as_bytes(),
+                &target,
+                true,
+                LabelDictionary::new(),
+                None,
+            )?;
+            live.compose_projection(peer, &target, true, current, 0)?
+        } else {
+            live.projection(peer, *id.as_bytes(), &target, true)?
+        };
         let frame = nested.frame(target.hash)?;
         let members = if external.is_some() && reader.reads_space_members() {
             Some(
@@ -155,6 +330,63 @@ impl Live {
         } else {
             None
         };
+        let identity = live.application.identity.clone();
+        if let Some(address) = external
+            && let Some(rows) = nested.provider_rows.take()
+            && let Some(head) = self
+                .application
+                .directory
+                .upgrade()?
+                .heads
+                .get(address.space)
+            && head.root.positions().space_position == nested.positions.space
+        {
+            let classes = rows
+                .iter()
+                .flat_map(|r| {
+                    r.row
+                        .field_labels
+                        .values()
+                        .chain([&r.row.labels.existence, &r.row.labels.derived])
+                })
+                .chain(nested.policy.bindings.values())
+                .map(|&id| {
+                    Some((
+                        id,
+                        ui::portable(reads::resolved_class(&nested.classes, id)?)?,
+                    ))
+                })
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            let entries = if reader.reads_space_members() {
+                let mut current = live.core.store().members().snapshot()?;
+                current.sort_unstable_by_key(|entry| entry.member.changed_at);
+                Some(current.into_iter().map(Into::into).collect())
+            } else {
+                None
+            };
+            let rows = rows
+                .into_iter()
+                .map(|entry| ProviderRow::pin(&head, target.plan.header.lineage, entry))
+                .collect();
+            let cached = Foreign {
+                head: Arc::downgrade(&head),
+                program: provider.clone(),
+                identity: identity.clone(),
+                audience: super::super::views::members_label(live),
+                rows,
+                policy: nested.policy.clone(),
+                classes,
+                members: entries,
+            };
+            self.application
+                .foreign
+                .borrow_mut()
+                .insert((peer.id, address.space, id), cached);
+        }
+        if let Some(address) = external {
+            self.observe(address.space);
+            drop(remote);
+        }
         let site = crate::exec_core::composition::ReferenceSite {
             handle,
             interface,
@@ -166,7 +398,7 @@ impl Live {
                 reader,
                 site,
                 &pd,
-                &live.application.identity,
+                &identity,
                 labels,
                 Some((&mut nested.labels, audience)),
                 &mut host.world,
@@ -989,7 +1221,6 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     let mut turn = directory.shared.turn(target).await;
     let held = directory.shared.turn(provider).await;
     let live = turn.slot.live.as_mut().unwrap();
-    live.application.directory = Arc::downgrade(&directory.shared);
     assert!(live.source(provider).is_none());
     assert!(live.application.busy_sources.borrow().contains(&provider));
     assert!(
@@ -999,9 +1230,7 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
             .contains(&provider)
     );
     drop(held);
-    assert_eq!(live.source(provider).unwrap().core.space_id(), provider);
-    assert!(directory.shared.available(provider).is_none());
-    live.application.sources.get_mut().clear();
+    assert_eq!(live.source(provider).unwrap().id, provider);
     assert!(directory.shared.available(provider).is_some());
 }
 
@@ -1020,7 +1249,7 @@ mod fixture;
 mod socket;
 
 #[tokio::test]
-async fn contended_subscribe_and_window_return_busy() -> HostResult<()> {
+async fn foreign_windows_pin_warm_heads_and_release_the_last_watcher() -> HostResult<()> {
     use crate::{
         auth::Auth,
         compile::{CompileConfig, CompileMode},
@@ -1070,7 +1299,7 @@ async fn contended_subscribe_and_window_return_busy() -> HostResult<()> {
     let directory = Directory::open(
         root.path(),
         CreationPolicy {
-            default: Some(2),
+            default: Some(3),
             ..Default::default()
         },
     )?;
@@ -1108,6 +1337,12 @@ async fn contended_subscribe_and_window_return_busy() -> HostResult<()> {
         include_str!("../../../../../../patterns/system/loom/note.tsx"),
     )
     .await?;
+    let replacement = install(
+        &mut client,
+        14,
+        include_str!("../../../../../../patterns/system/loom/note.tsx"),
+    )
+    .await?;
     let book = install(
         &mut client,
         20,
@@ -1117,8 +1352,12 @@ import {pattern, handler, isUnavailable, type PatternState, type InstanceRef,
 type Entry = {piece:InstanceRef<{title:string}>};
 type State = {entries:Default<Entry[], []>};
 const append = handler<Entry, State>(({piece},s)=>{s.entries.push({piece});});
+const retarget = handler<Entry, State>(({piece},s)=>{
+    const first=s.entries.at(0);
+    if(first!==undefined) first.piece=piece;
+});
 export const Book = pattern((s:PatternState<State>)=>({
-    append:append(s),
+    append:append(s), retarget:retarget(s),
     headings:s.entries.map(row=>row.piece.title),
     available:s.entries.map(row=>isUnavailable(row.piece.title) ? "unavailable" : row.piece.title)
 }));
@@ -1226,7 +1465,13 @@ export const Book = pattern((s:PatternState<State>)=>({
     assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
 
     let held = shared.turn(space(&note)?).await;
-    busy(exchange(&mut socket, window.clone()).await, 1, 42);
+    assert!(
+        matches!(
+            exchange(&mut socket, window.clone()).await,
+            ServerMessage::Frame(_)
+        ),
+        "A warm foreign handle must read the published source while its writer is busy"
+    );
     drop(held);
     let retry = loop {
         match exchange(&mut socket, window.clone()).await {
@@ -1243,6 +1488,95 @@ export const Book = pattern((s:PatternState<State>)=>({
         }
     };
     assert_eq!(retry.deltas[0].request_id, Some(42));
+    let consumer = space(&book)?;
+    let source = space(&note)?;
+    let watched = |source| {
+        shared
+            .watchers
+            .lock()
+            .unwrap()
+            .get(&source)
+            .is_some_and(|targets| targets.keys().any(|(target, _)| *target == consumer))
+    };
+    assert!(watched(source));
+    let mut other = SubscribeMessage {
+        sub_id: 4,
+        request_id: 43,
+        space: consumer.to_vec(),
+        instance: shared
+            .turn(consumer)
+            .await
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .instance
+            .to_vec(),
+        view: 1,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 1,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    };
+    assert!(matches!(
+        exchange(
+            &mut socket,
+            ClientMessage::Subscribe(other.clone()).encode()?
+        )
+        .await,
+        ServerMessage::First(_)
+    ));
+    let retarget = parse_lenient(&format!("{book}/retarget"), None)?;
+    let reply = client
+        .call(
+            &retarget,
+            json!({"piece":replacement.to_string()}),
+            [31; 32],
+            &mut |_| Ok(false),
+        )
+        .await?;
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let barrier = shared.turn(consumer).await;
+    assert!(!watched(source));
+    let source = space(&replacement)?;
+    assert!(watched(source));
+    drop(barrier);
+    for sub_id in [1, 3] {
+        socket
+            .send(Message::Binary(
+                ClientMessage::Unsubscribe(crate::protocol::UnsubscribeMessage { sub_id })
+                    .encode()?
+                    .into(),
+            ))
+            .await?;
+        other.request_id += 1;
+        let barrier = ClientMessage::Window(WindowMessage {
+            sub_id: 4,
+            request_id: other.request_id,
+            window: other.window.clone(),
+        });
+        socket
+            .send(Message::Binary(barrier.encode()?.into()))
+            .await?;
+        loop {
+            let ServerMessage::Frame(frame) = socket::receive(&mut socket).await else {
+                panic!("missing barrier")
+            };
+            if frame
+                .deltas
+                .iter()
+                .any(|d| d.sub_id == 4 && d.request_id == Some(other.request_id))
+            {
+                break;
+            }
+        }
+        let _turn = shared.turn(consumer).await;
+        assert_eq!(watched(source), sub_id == 1);
+    }
     stop.cancel();
     server.await??;
     Ok(())

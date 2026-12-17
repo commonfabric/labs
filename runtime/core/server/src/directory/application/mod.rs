@@ -60,16 +60,22 @@ pub(super) struct Worker {
     pub space: RefCell<Option<ExecSpaceCore>>,
     page: RefCell<Option<reads::SharedPage>>,
     // Only a contiguous row batch can carry a destination check forward.
-    changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
+    pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
     executable: RefCell<BTreeMap<PlanHash, Executable>>,
     mounts: RefCell<ui::Mounts>,
+    pub home: bool,
     pub directory: std::sync::Weak<super::create::Shared>,
     pub sources: RefCell<BTreeMap<super::SpaceId, super::create::Turn>>,
+    pub observed:
+        RefCell<BTreeMap<super::SpaceId, std::sync::Weak<crate::exec_core::PublishedSpaceHead>>>,
+    pub foreign: RefCell<compose::ForeignReads>,
+    pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
+    pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub homes: crate::exec_core::roots::Homes,
-    identity: SpaceIdentity,
+    identity: Arc<SpaceIdentity>,
     admission: Option<ReadAdmission>,
     /// The writer epoch and head of the last application commit, resumed
     /// by the next one while the store still holds them (STORE-49).
@@ -208,8 +214,7 @@ impl Worker {
         Ok(())
     }
 
-    pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
-        // The directory owns the reader for the lifetime of the space.
+    pub(super) fn engine(policy: &CreationPolicy) -> HostResult<ExecSpaceCore> {
         let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
         for (target, ceiling) in &policy.outcome_policies {
             core.set_outcome_policy(
@@ -217,6 +222,11 @@ impl Worker {
                 *ceiling,
             );
         }
+        Ok(core)
+    }
+
+    pub fn new(store: &mut Store, policy: &CreationPolicy) -> HostResult<Self> {
+        let core = Self::engine(policy)?;
         let mut receipts = Receipts::detached(store, &core)?;
         receipts.clock_lead_ms = policy.clock_lead_ms.unwrap_or(60_000);
         let public =
@@ -231,12 +241,17 @@ impl Worker {
             assets: Default::default(),
             executable: Default::default(),
             mounts: Default::default(),
+            home: false,
             directory: Default::default(),
             sources: Default::default(),
+            observed: Default::default(),
+            foreign: Default::default(),
+            leases: Default::default(),
+            watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
             homes: Default::default(),
-            identity: store.space_identity()?,
+            identity: Arc::new(store.space_identity()?),
             receipts,
             pending: false,
             composition: policy.composition,
@@ -262,6 +277,7 @@ struct MountedSearch {
 }
 
 struct Projection {
+    provider_rows: Option<Vec<ConfirmedRow>>,
     narrowed: bool,
     pins: crate::exec_core::WindowTargets,
     handles: Vec<commonfabric_core_exec::RowKey>,
@@ -298,6 +314,8 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    windows: Option<&'a std::collections::BTreeSet<RelationId>>,
+    capture_provider: bool,
     request: Option<crate::connectors::RequestWrite>,
     live: Option<&'a Live>,
     core: Option<&'a commonfabric_core_exec::space_instance::SpaceInstance>,
@@ -413,6 +431,8 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            windows: None,
+            capture_provider: false,
             request: None,
             live: Some(self),
             core: Some(&self.core),
@@ -440,8 +460,11 @@ impl Live {
         installed: &InstancePlan,
         skip: bool,
         named: Option<reads::Named>,
+        windows: &std::collections::BTreeSet<RelationId>,
     ) -> Option<Projection> {
-        let current = self.execution().project_with(
+        let mut execution = self.execution();
+        execution.windows = Some(windows);
+        let current = execution.project_with(
             peer.session.principal,
             Some(peer),
             instance,
@@ -1233,29 +1256,43 @@ impl Execution<'_> {
                 }
             }
         }
-        let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
-            ui::local_rows(plan, &policy, &rows)
-        } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
-            // Pin candidates before materialization consumes the page. Only
-            // a fully released row may enter the recipient's prediction set.
-            rows.iter()
-                .filter(|entry| {
-                    let row = &entry.row;
-                    loaded
-                        .as_ref()
-                        .is_some_and(|load| load.windows.contains_key(&entry.relation))
-                        && row.partition == 0
-                        && row.labels == Default::default()
-                        && row.field_labels.is_empty()
-                        && row.reference_labels.is_empty()
-                        && !row.fields.values().any(inputs::has_reference)
-                        && reads::local_fields(plan, entry.relation)
-                })
-                .cloned()
-                .collect()
-        } else {
-            vec![]
-        };
+        let local =
+            if installed.branch.is_some() && installed.ui.is_some() && skip {
+                ui::local_rows(plan, &policy, &rows)
+            } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
+                // Pin candidates before materialization consumes the page. Only
+                // a fully released row may enter the recipient's prediction set.
+                rows.iter()
+                    .filter(|entry| {
+                        let row = &entry.row;
+                        self.windows
+                            .is_some_and(|keys| keys.contains(&entry.relation))
+                            && row.partition == 0
+                            && row.labels.declared == 0
+                            && row.labels.integrity == 0
+                            && row.labels.link == 0
+                            && row.reference_labels.is_empty()
+                            && std::iter::once(&row.labels.existence)
+                                .chain(row.field_labels.values())
+                                .chain(row.fields.keys().map(|f| {
+                                    row.field_labels.get(f).unwrap_or(&row.labels.derived)
+                                }))
+                                .all(|&id| {
+                                    reads::resolved_class(&store, id).is_some_and(|shape| {
+                                        clearance.allows(shape)
+                                            || delegated.is_some_and(|p| {
+                                                crate::describe::clearance_at(p, &store, time)
+                                                    .allows(shape)
+                                            })
+                                    })
+                                })
+                            && reads::local_fields(plan, entry.relation)
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                vec![]
+            };
         labels.advance_positions(store.position()).ok()?;
         let mut classes = BTreeMap::new();
         for &id in policy
@@ -1272,9 +1309,9 @@ impl Execution<'_> {
         for row in &rows {
             // Class validation already visits the loaded rows. Record only
             // candidates for typed edge resolution on this same pass.
-            let indexed = loaded
-                .as_ref()
-                .is_some_and(|load| load.windows.contains_key(&row.relation));
+            let indexed = self
+                .windows
+                .is_some_and(|keys| keys.contains(&row.relation));
             if indexed || !configured && !plan.interface.requires.is_empty() {
                 let targets = crate::exec_core::targets(&row.row.fields);
                 if !targets.is_empty() {
@@ -1389,6 +1426,15 @@ impl Execution<'_> {
                 }
             }
         }
+        let provider_rows = (self.capture_provider
+            && patterns.is_empty()
+            && grouped_labels.is_empty()
+            && withheld_membership.is_empty()
+            && plan.interface.requires.is_empty()
+            && plan.rules.is_empty()
+            && plan.inputs.values().all(|d| d.wish.is_none())
+            && plan.interface.field_scopes.is_empty())
+        .then(|| rows.clone());
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {
@@ -1447,6 +1493,18 @@ impl Execution<'_> {
         }
         let homes = &self.application.homes;
         let fallback = homes.attach(actor, peer.map(|p| &p.verified), plan, &mut world);
+        if plan.inputs.iter().any(|(input, slot)| {
+            !policy.inputs.contains_key(input)
+                && slot
+                    .wish
+                    .as_ref()
+                    .is_some_and(|wish| wish.source == WishSource::Home)
+        }) {
+            dependencies.insert(actor.0);
+            if let Some(person) = fallback.person {
+                dependencies.insert(person.0);
+            }
+        }
         let home_inputs = if fallback.needs_binding() {
             let (caller, _) = policy.session(&session, 0, &labels).ok()?;
             // A linked consumer needs the same verified imports for its
@@ -1562,6 +1620,7 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            provider_rows,
             narrowed: loaded.is_some(),
             pins,
             handles,

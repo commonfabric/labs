@@ -44,6 +44,10 @@ pub(in crate::directory) struct Named {
 }
 
 impl Named {
+    pub(super) fn window_relations(&self) -> impl Iterator<Item = RelationId> + '_ {
+        self.windows.keys().copied()
+    }
+
     pub(super) fn demand(
         &mut self,
         demand: &commonfabric_core_exec::eval::indexed::groups::Demand,
