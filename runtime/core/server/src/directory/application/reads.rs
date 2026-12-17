@@ -33,6 +33,7 @@ use crate::{
 
 /// The relations a request names and the indexes that can supply them.
 pub(in crate::directory) struct Named {
+    pub(super) posting_query: Option<QueryId>,
     seeks: BTreeSet<(RelationId, SearchIndexId)>,
     relations: BTreeSet<RelationId>,
     windows: BTreeMap<RelationId, SortedWindow>,
@@ -58,6 +59,7 @@ impl Named {
         (!self.windows.is_empty()).then(|| Self {
             relations: plan.relations.keys().copied().collect(),
             windows: self.windows.clone(),
+            posting_query: None,
             seeks: Default::default(),
             search: None,
             appends: Default::default(),
@@ -69,7 +71,7 @@ impl Named {
     }
 
     pub(super) fn indexed(&self) -> bool {
-        !self.windows.is_empty() || self.search.is_some()
+        !self.windows.is_empty() || self.search.is_some() || self.posting_query.is_some()
     }
 }
 
@@ -310,6 +312,7 @@ pub(super) fn view(
     let mut shared = BTreeSet::new();
     let mut windows = BTreeMap::new();
     let mut search = None;
+    let mut posting_query = None;
     // Visit the subscription separately. If a list mounts the same view,
     // the shared relation must cover both windows.
     for id in std::iter::once(root).chain(views) {
@@ -337,6 +340,12 @@ pub(super) fn view(
             }
             windows.insert(window.relation, window);
         }
+        if id == root
+            && view.template.is_none()
+            && commonfabric_core_exec::eval::postings::Site::new(plan, query, 0).is_some()
+        {
+            posting_query = Some(view.query);
+        }
         if (id == root || search.is_none() && query.parameters.is_empty())
             && let Some(site) = commonfabric_core_exec::eval::postings::Site::windowed(plan, query)
             && local_fields(plan, site.relation)
@@ -350,6 +359,7 @@ pub(super) fn view(
         seeks: Default::default(),
         relations,
         windows,
+        posting_query,
         search: search.filter(|(_, r)| !shared.contains(r)),
         appends: BTreeSet::new(),
     })
@@ -417,6 +427,7 @@ pub(super) fn handler(
     });
     relations.extend(mandatory);
     Some(Named {
+        posting_query: None,
         seeks,
         appends: effects.creates.difference(&relations).copied().collect(),
         relations,
@@ -468,6 +479,7 @@ pub(super) fn loaded(
     inputs: Option<&[[u32; 3]]>,
 ) -> Option<Loaded> {
     let Named {
+        posting_query: _,
         mut seeks,
         mut relations,
         mut windows,

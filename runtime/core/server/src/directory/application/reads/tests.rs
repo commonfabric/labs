@@ -269,6 +269,7 @@ fn window() -> SortedWindow {
 fn a_second_use_of_a_window_relation_requires_all_rows() {
     let plan = fixture();
     let names = Named {
+        posting_query: None,
         seeks: Default::default(),
         relations: [REL].into(),
         windows: [(REL, window())].into(),

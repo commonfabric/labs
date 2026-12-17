@@ -320,6 +320,8 @@ pub enum Command {
     Describe { address: String },
     /// Read one window of a view
     Read(View),
+    /// Multiplex JSON line requests over one signed connection
+    Session,
     /// Stream a view, follow a publisher's lineage or record a standing follow
     Follow(Follow),
     /// Sign and publish the running compile

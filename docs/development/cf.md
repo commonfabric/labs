@@ -361,12 +361,33 @@ which principal reads it.
   outer view's rows. Nested windows participate in projection checks. The
   reply excludes the browser template, handlers and nested window data.
   Open the instance address in a browser to interact with the UI.
+- `cf session` shares a signed connection across concurrent requests. Send
+  one JSON object per line on stdin with an `op` and a positive integer `id`.
+  Increase the ID for each new request. `cancel` reuses the ID of the follow it stops.
+  Each output line contains that `id` and a `reply` in
+  the corresponding command's JSON format. Replies can interleave.
+  - `read` and `follow` take an `address` and optional `parameters`, `count`
+    and `after` as for `read`. For example,
+    `{"id":1,"op":"follow","address":"VIEW"}` starts a stream. Substitute
+    a view address for `VIEW`. Send `{"id":1,"op":"cancel"}` to stop it.
+    Ignore any replies already in flight for that ID.
+  - `call` takes an `address`, an `args` record and an explicit hex event
+    ID in `event`. A request requiring interactive consent is declined.
+    `outcome` takes the same `event` to look up a journaled result.
+  - Closing stdin or sending a malformed line or invalid request ID ends
+    subscriptions and drains outstanding requests before exit.
+    If the connection fails, start a new session, reopen views and check
+    outstanding event IDs with `outcome` before retrying a write.
 - `call VERB [JSON]` sends an argument record, defaulting to `{}`. Match
   the field names or numeric IDs from `describe`. For example, for a verb
   whose text field has ID 1, use `cf call "$app/add" '{"1":"milk"}'`.
-  Bytes use hex, decimals use `{"coefficient":125,"scale":2}`, and a row
-  reference takes an object with a numeric `relation` and a same-space
-  `address`. An instance field takes an address string. Use a full instance
+  Bytes use hex and decimals use `{"coefficient":125,"scale":2}`. On the
+  main line, pass a full same-space row address from a view or creation
+  receipt for a row reference. This works both for top-level fields and
+  for references nested in records and arrays. The directory resolves
+  the address against the handler's declared row type. Clients with a previously
+  delivered row ID and its numeric relation can also pass an object with
+  `relation` and `address`. An instance field takes an address string. Use a full instance
   address on this deployment, a space address for its designated root, or
   a local `cfrow1:` ID or 64 hex digits. For example,
   `addPanel` takes a `piece` address for an instance that exports a title.

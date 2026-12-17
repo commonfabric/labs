@@ -2611,6 +2611,56 @@ fn install_newest(s: &Server, source: &str) -> (String, String, Value) {
     (space, app, saved)
 }
 
+/// A client can search, write and replace one subscription on one lease.
+/// Check the projected search against an independent full scan.
+#[test]
+fn session_follows_parameterized_search_through_a_write() {
+    let s = Server::checking_loads();
+    let source=NEWEST.replace("import {pattern,", "import {searchText,pattern,").replace("  count:s.items.length,", r#"  hits:(text:string)=>searchText(s.items,text,{fields:row=>[row.key],prefix:true}).slice(0,50).map(hit=>hit.row.key),"#);
+    let (_, app, _) = install_newest(&s, &source);
+    let mut process = Process(
+        s.command(1, &["session"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut stdin = process.0.stdin.take().unwrap();
+    let mut lines = BufReader::new(process.0.stdout.take().unwrap()).lines();
+    let mut receive = || serde_json::from_str::<Value>(&lines.next().unwrap().unwrap()).unwrap();
+    let mut send = |v: Value| writeln!(stdin, "{v}").unwrap();
+    let hits = format!("{app}/hits");
+    let parameters = "0100000004040000007400720065006500";
+    send(json!({"id":1,"op":"follow","address":hits,"parameters":parameters}));
+    let first = receive();
+    assert_eq!(first["reply"]["status"], "first", "{first}");
+    send(
+        json!({"id":2,"op":"call","address":format!("{app}/fill"),"event":"71".repeat(32),"args":{"rows":[{"0":1,"1":"trees"},{"0":2,"1":"fruit"}]}}),
+    );
+    let mut replies = [receive(), receive()];
+    replies.sort_by_key(|v| v["id"].as_u64());
+    assert_eq!(replies[0]["reply"]["status"], "delta", "{replies:?}");
+    assert_eq!(replies[1]["reply"]["status"], "committed");
+    send(json!({"id":1,"op":"cancel"}));
+    send(json!({"id":3,"op":"read","address":format!("{app}/absent")}));
+    let error = receive();
+    assert_eq!(error["id"], 3);
+    assert_eq!(error["reply"]["status"], "not-found", "{error}");
+    send(json!({"id":4,"op":"read","address":hits,"parameters":parameters}));
+    let reply = receive();
+    assert_eq!(reply["id"], 4);
+    assert_eq!(column(&reply["reply"]), vec![json!("trees")]);
+    send(
+        json!({"id":5,"op":"call","address":format!("{app}/fill"),"event":"72".repeat(32),"args":{"rows":[{"0":3,"1":"treehouse"}]}}),
+    );
+    writeln!(stdin, "invalid").unwrap();
+    drop(stdin);
+    let committed = receive();
+    assert_eq!(committed["id"], 5);
+    assert_eq!(committed["reply"]["status"], "committed", "{committed}");
+    assert!(!process.0.wait().unwrap().success());
+}
+
 /// A literal search, an authored offset, and a second instance exercise
 /// the same subscription path as parameterized mail search.
 fn search_window(s: &Server, size: usize) -> u64 {
@@ -2618,7 +2668,8 @@ fn search_window(s: &Server, size: usize) -> u64 {
         .replace("import {pattern,", "import {searchText,pattern,")
         .replace(
             "  count:s.items.length,",
-            r#"  total:searchText(s.items,"word",{fields:(row)=>[row.key]}).length,
+            r#"  mapped:(q:string)=>searchText(s.items,q,{fields:r=>[r.key]}).slice(0,5).map(h=>h.row.key),
+  total:searchText(s.items,"word",{fields:(row)=>[row.key]}).length,
   hits:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(3,8),
   past:searchText(s.items,"word",{fields:(row)=>[row.key]}).slice(1000,1010),"#,
         );
@@ -2638,6 +2689,13 @@ fn search_window(s: &Server, size: usize) -> u64 {
         let reply = s.ok(&["read", &address]);
         assert_eq!(reply["rows"].as_array().map(Vec::len), Some(0), "{reply}");
     }
+    let mapped = s.ok(&[
+        "read",
+        &format!("{app}/mapped"),
+        "--parameters",
+        "01000000040400000077006f0072006400",
+    ]);
+    assert_eq!(column(&mapped).len(), 5);
     let count = s.ok(&["read", &format!("{app}/total")]);
     assert_eq!(scalar(&count).as_f64(), Some(1000.0), "{count}");
     let cursor = parse_lenient(count["rows"][0].as_str().unwrap(), None).unwrap();
@@ -2867,6 +2925,15 @@ export const List=pattern((s:PatternState<State>)=>({add:add(s),remove:remove(s)
         .to_owned();
     let add = call(&s, &format!("{app}/add"), json!({}));
     let address = add["minted"][0].as_str().unwrap();
+    // Each CLI call opens a fresh session with no previously delivered row IDs.
+    let echo = call(&s, &format!("{app}/echo"), json!({"item":address}));
+    assert_eq!(echo["result"], address, "{echo}");
+    let nested = call(&s, &format!("{app}/accept"), json!({"box":{"0":[address]}}));
+    assert_eq!(nested["status"], "committed", "{nested}");
+    assert_eq!(
+        s.ok(&["replay", nested["client_event_id"].as_str().unwrap()])["status"],
+        "committed"
+    );
     use commonfabric_core_client::{Client, Credentials, Failure, Journal, random};
     let credentials = std::sync::Arc::new(Credentials {
         signer: SigningKey::from_seed(&[1; 32]),
@@ -3350,6 +3417,94 @@ fn exported_verbs_use_fresh_session_defaults_with_and_without_a_root() {
             assert!(read["edits"].to_string().contains(expected), "{read}");
         }
     }
+}
+
+#[test]
+fn topics_checks_final_indexed_values_and_the_original_poster() {
+    let s = Server::checking_loads();
+    let entry = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../patterns/apps/topics/ui.tsx");
+    let created = s.ok(&["create"]);
+    let space = created["address"].as_str().unwrap();
+    let saved = s.ok(&["save", space, entry.to_str().unwrap(), "--first"]);
+    let installed = s.ok(&["instantiate", space, saved["lineage"].as_str().unwrap()]);
+    let app = installed["instance"].as_str().unwrap();
+    let invoke = |verb: &str, args| call(&s, &format!("{app}/{verb}"), args);
+    let file = |body: &str, rest: &str| {
+        invoke(
+            "file",
+            json!({"rows":[{"0":"Ada","1":body,"2":[rest],"3":"Lunch"}]}),
+        )
+    };
+    let first = file("Hello", " world");
+    let second = file("Next", "");
+    let one = first["minted"][0].as_str().unwrap();
+    let two = second["minted"][0].as_str().unwrap();
+    let activity = format!("{app}/activity");
+    let page = s.ok(&["read", &activity, "--count", "1"]);
+    let cursor = two.rsplit_once(':').unwrap().1;
+    let next = s.ok(&["read", &activity, "--count", "1", "--after", cursor]);
+    for (window, expected) in [(page, two), (next, one)] {
+        let placed: Vec<_> = window["edits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|edit| edit["op"] == "place")
+            .map(|edit| edit["address"].as_str().unwrap())
+            .collect();
+        assert_eq!(placed, [expected]);
+    }
+    assert_eq!(
+        invoke("cite", json!({"number":1,"target":one}))["class"],
+        "handler"
+    );
+    let edge = json!({"0":one, "1":two});
+    let pair = invoke("mention", json!({"rows":[edge,edge]}));
+    assert_eq!(pair["minted"].as_array().unwrap().len(), 1);
+    let comment = |text: &str, rest: &str| {
+        invoke(
+            "comment",
+            json!({"rows":[{"0":"Ada","1":[rest],"2":false,"3":text,"4":one}]}),
+        )
+    };
+    assert_eq!(comment(" ", " ")["class"], "handler");
+    let posted = comment("", "Hello");
+    let link = invoke(
+        "link",
+        json!({"rows":[{"0":"Ada","1":"  ","2":"web","3":false,"4":one,"5":"https://example.org"}]}),
+    );
+    s.ok(&["grant", space, &did(2), "writer", "--confirm-stdin"]);
+    for (verb, receipt) in [("retractComment", posted), ("retractLink", link)] {
+        let item = receipt["minted"][0]
+            .as_str()
+            .unwrap_or_else(|| panic!("{receipt}"));
+        let args = json!({"author":"Ada","item":item}).to_string();
+        let target = format!("{app}/{verb}");
+        s.run(2, &["call", &target, &args], 24);
+        s.ok(&["call", &target, &args]);
+    }
+
+    // A term can outgrow the posting index after joining chunks or folding
+    // Unicode. The event still commits and the full term remains searchable.
+    let joined = file(&"a".repeat(32750), "b");
+    assert_eq!(joined["status"], "committed", "{joined}");
+    let outcome = s.ok(&["outcome", joined["client_event_id"].as_str().unwrap()]);
+    assert_eq!(outcome["position"], joined["position"]);
+    let author = "և".repeat(11000);
+    let folded = invoke(
+        "file",
+        json!({"rows":[{"0":author,"1":"","2":[],"3":"Hello"}]}),
+    );
+    assert_eq!(folded["status"], "committed", "{folded}");
+    let mut parameter = vec![1, 0, 0, 0, 4];
+    parameter.extend((author.encode_utf16().count() as u32).to_le_bytes());
+    parameter.extend(author.encode_utf16().flat_map(u16::to_le_bytes));
+    let matches = s.ok(&[
+        "read",
+        &format!("{app}/matches"),
+        "--parameters",
+        &hex::encode(parameter),
+    ]);
+    assert_eq!(matches["rows"].as_array().map(Vec::len), Some(1));
 }
 
 #[test]

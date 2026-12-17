@@ -9,7 +9,7 @@ import {
   UI,
 } from "@commonfabric/pattern-language";
 
-import { audit } from "./ui.tsx";
+import { audit } from "./audit.ts";
 
 type Entries = {
   entries: Default<{ name: string; by: Principal; at: number }[], []>;

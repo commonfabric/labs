@@ -522,7 +522,7 @@ impl Browser {
         let mut image = projection
             .mounted
             .image(live, request, &eval, &display, labels, project)?
-            .inspect_err(|error| *failure = Some((*error, false)))
+            .inspect_err(|&error| *failure = Some((error, error.visible(world, &display, labels))))
             .ok()?;
         windows.origins = projection.origins;
         if project {
@@ -808,6 +808,26 @@ impl Browser {
 pub(super) struct ReadFailure {
     pub cause: commonfabric_core_exec::Refusal,
     pub bound: Option<(crate::protocol::call::Limit, u64)>,
+}
+
+impl ReadFailure {
+    // Which bound was reached depends on every row given to the evaluation.
+    pub(super) fn visible(
+        &self,
+        world: &World,
+        display: &commonfabric_core_kernel::Clearance,
+        labels: &mut LabelDictionary,
+    ) -> bool {
+        self.cause == commonfabric_core_exec::Refusal::Limit
+            && self.bound.is_some()
+            && world.rows.iter().all(|(_, row)| {
+                row.fields
+                    .values()
+                    .map(|field| &field.label)
+                    .chain([&row.existence])
+                    .all(|label| labels.can_access_id(display, label) == Ok(true))
+            })
+    }
 }
 
 impl MountedSearch {
@@ -1870,6 +1890,41 @@ export const Links=pattern((s:PatternState<State>)=>({
             .collect::<Vec<_>>();
         assert!(reader.windows(text.len()).any(|w| w == text));
         assert!(restricted.windows(text.len()).any(|w| w == text));
+    }
+
+    #[test]
+    fn read_limits_require_access_to_row_existence_and_fields() {
+        use commonfabric_core_exec::{Datum, Row, Value};
+        use commonfabric_core_kernel::Atom;
+        let policy = BrowserPolicy::default();
+        let mut labels = LabelDictionary::new();
+        let (_, display) = policy.session(&link_member(1), 0, &labels).unwrap();
+        let hidden = labels
+            .intern(Label {
+                confidentiality: vec![vec![Atom::User(link_member(2).principal)]],
+                ..Default::default()
+            })
+            .unwrap();
+        let public = labels.public();
+        let failure = ReadFailure {
+            cause: commonfabric_core_exec::Refusal::Limit,
+            bound: Some((crate::protocol::call::Limit::Elements, 4096)),
+        };
+        for (existence, field, visible) in [
+            (public.clone(), public.clone(), true),
+            (public.clone(), hidden.clone(), false),
+            (hidden, public, false),
+        ] {
+            let mut world = World::default();
+            world.rows.insert(
+                client::session_key([2; 32], RelationId(7), 3),
+                Row {
+                    existence,
+                    fields: [(FieldId(0), Datum::new(Value::Int(1), field))].into(),
+                },
+            );
+            assert_eq!(failure.visible(&world, &display, &mut labels), visible);
+        }
     }
 
     #[test]

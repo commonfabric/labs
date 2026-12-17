@@ -338,7 +338,8 @@ async fn input(
             }
         }
         Type::Reference(_) => {
-            let row = crate::parse_lenient(text(&v["address"])?, None).map_err(|_| invalid())?;
+            let address = if v.is_string() { v } else { &v["address"] };
+            let row = crate::parse_lenient(text(address)?, None).map_err(|_| invalid())?;
             let Some(Entity::Row(id)) = row.entity() else {
                 return Err(invalid().into());
             };
@@ -347,6 +348,11 @@ async fn input(
                 || !row.tokens().is_empty()
             {
                 return Err(usage("Expected a row in this space").into());
+            }
+            // The directory resolves textual row arguments against the installed
+            // declaration. A caller with a row address needs no private plan lock.
+            if v.is_string() {
+                return Ok(Input::Text(row.to_string().as_str().into()));
             }
             let relation = v["relation"]
                 .as_u64()
