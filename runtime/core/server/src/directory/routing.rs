@@ -2965,18 +2965,19 @@ impl Shared {
                 }
                 let previous = live.position;
                 let membership_position = live.core.membership_position();
-                let mut result = match live.settle(peer, m, branch, &compiled, verb, presented) {
-                    Ok(result) => result,
-                    Err(error) => {
-                        for subscriber in live.subscribers.values() {
-                            if let Some(peer) = subscriber.peer.upgrade() {
-                                peer.closed.cancel();
+                let (mut result, guard) =
+                    match live.settle(peer, m, branch, &compiled, verb, presented) {
+                        Ok(result) => result,
+                        Err(error) => {
+                            for subscriber in live.subscribers.values() {
+                                if let Some(peer) = subscriber.peer.upgrade() {
+                                    peer.closed.cancel();
+                                }
                             }
+                            slot.fence();
+                            return Err(error);
                         }
-                        slot.fence();
-                        return Err(error);
-                    }
-                };
+                    };
                 if let crate::protocol::Outcome::Receipt(r) = &mut result {
                     live.space_observation(peer, m.handler, r)?;
                 }
@@ -2994,10 +2995,6 @@ impl Shared {
                         return Err(error);
                     }
                 }
-                if invitation && !committed {
-                    peer.refuse(&request);
-                    return Ok(());
-                }
                 if committed
                     && live.position > previous
                     && verb != SpaceVerbId::Leave
@@ -3006,6 +3003,13 @@ impl Shared {
                 {
                     slot.fence();
                     return Err(error);
+                }
+                if let Some(previous) = guard {
+                    super::restore::Journal::complete(&mut live.application.journal, previous);
+                }
+                if invitation && !committed {
+                    peer.refuse(&request);
+                    return Ok(());
                 }
                 if committed
                     && matches!(m.handler, 1..=4 | 8)

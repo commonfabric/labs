@@ -131,11 +131,25 @@ impl InterfaceSource {
     }
 }
 
+/// How a version gets its value in another image.
+#[derive(Default, Serialize, Deserialize)]
+pub enum InterfaceBinding {
+    #[default]
+    Unknown,
+    Stored,
+    View {
+        view: u32,
+        columns: BTreeMap<u32, u32>,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 struct Version {
     row: InterfaceRow,
     kinds: BTreeMap<u32, Kind>,
     source: Option<InterfaceSource>,
+    #[serde(default)]
+    binding: InterfaceBinding,
 }
 
 impl Writer<'_> {
@@ -172,7 +186,7 @@ impl Writer<'_> {
             &row,
             kinds,
             &[RelationId(source.relation)],
-            Some(source),
+            (Some(source), InterfaceBinding::Stored),
         )
     }
 
@@ -185,7 +199,14 @@ impl Writer<'_> {
         kinds: &BTreeMap<FieldId, Kind>,
         inputs: &[RelationId],
     ) -> Result<()> {
-        self.write_interface(collection, occurrence, row, kinds, inputs, None)
+        self.write_interface(
+            collection,
+            occurrence,
+            row,
+            kinds,
+            inputs,
+            (None, InterfaceBinding::Stored),
+        )
     }
 
     pub(crate) fn replay_interface(
@@ -202,7 +223,7 @@ impl Writer<'_> {
             &v.row,
             &v.kinds.into_iter().map(|(f, k)| (FieldId(f), k)).collect(),
             &inputs.into_iter().map(RelationId).collect::<Vec<_>>(),
-            v.source,
+            (v.source, v.binding),
         )
     }
 
@@ -213,7 +234,7 @@ impl Writer<'_> {
         row: &InterfaceRow,
         kinds: &BTreeMap<FieldId, Kind>,
         inputs: &[RelationId],
-        source: Option<InterfaceSource>,
+        (source, binding): (Option<InterfaceSource>, InterfaceBinding),
     ) -> Result<()> {
         self.write_op(|db| {
             if row.fields.keys().copied().ne(kinds.keys().map(|id| id.0)) {
@@ -221,7 +242,7 @@ impl Writer<'_> {
             }
             let c = collection.as_bytes();
             let o = occurrence.as_bytes();
-            let version = Version { row: row.clone(), kinds: kinds.iter().map(|(id, kind)| (id.0, *kind)).collect(), source };
+            let version = Version { row: row.clone(), kinds: kinds.iter().map(|(id, kind)| (id.0, *kind)).collect(), source,binding };
             let bytes = encode(&version)?;
             self.record_space_change(|| crate::space::replay::Mutation::Interface(
                 *c, *o, bytes.clone(), inputs.iter().map(|r| r.0).collect(),
@@ -311,10 +332,11 @@ impl Snapshot<'_> {
     pub fn projected_interfaces(
         &self,
         collection: Id,
-        order: FieldId,
+        order: Option<FieldId>,
         batch: Option<u64>,
         removed: &[[u8; 32]],
         mut resolve: impl FnMut(RelationKey, &[u8; 32]) -> Result<Option<crate::binding::Row>>,
+        mut evaluate: impl FnMut(u32, &BTreeMap<u32, u32>, &mut InterfaceRow) -> Result<bool>,
     ) -> Result<Vec<(Id, InterfaceRow)>> {
         let mut entries = BTreeMap::new();
         // Live reads seek once per current occurrence. A stored projection
@@ -324,6 +346,14 @@ impl Snapshot<'_> {
              WHERE collection=?1 AND batch=(SELECT max(batch) FROM interface_versions
                 WHERE collection=v.collection AND occurrence=v.occurrence AND batch<=?2)
              AND projection IS NOT NULL"
+        } else if order.is_none() {
+            // Live text has no usable packed order. Return every occurrence
+            // for the provider to authorize and sort with the resolved keys.
+            "SELECT r.occurrence,v.projection,r.payload,X'' FROM interface_rows r
+             LEFT JOIN interface_versions v USING(collection,occurrence)
+             WHERE r.collection=?1 AND ?2 IS NULL AND (v.batch IS NULL OR
+                v.batch=(SELECT max(batch) FROM interface_versions
+                    WHERE collection=r.collection AND occurrence=r.occurrence))"
         } else {
             "SELECT k.occurrence,v.projection,r.payload,k.asc_key FROM interface_keys k
              JOIN interface_rows r USING(collection,occurrence)
@@ -334,7 +364,10 @@ impl Snapshot<'_> {
         };
         self.db().scan(
             sql,
-            params![collection.as_bytes(), batch.unwrap_or(u64::from(order.0))],
+            params![
+                collection.as_bytes(),
+                batch.or_else(|| order.map(|field| u64::from(field.0)))
+            ],
             |record| {
                 let id = Id::from_bytes(record.get(0)?);
                 if entries.len() >= 65_536 {
@@ -348,16 +381,34 @@ impl Snapshot<'_> {
                     mut row,
                     kinds,
                     source,
+                    binding,
                 } = decode(&bytes)?;
                 if removed.contains(&row.instance) {
                     return Ok(true);
                 }
-                if let Some(source) = source {
+                if batch.is_some() {
+                    match &binding {
+                        InterfaceBinding::Unknown => {
+                            return Err(Error::Format("Missing branch member binding"));
+                        }
+                        InterfaceBinding::View { view, columns } => {
+                            if !evaluate(*view, columns, &mut row)? {
+                                return Ok(true);
+                            }
+                        }
+                        InterfaceBinding::Stored => {}
+                    }
+                }
+                if let (InterfaceBinding::Stored, Some(source)) = (&binding, source) {
                     let Some(current) = resolve(source.key(), &source.row)? else {
                         return Ok(true);
                     };
                     source.project(&current, &mut row)?;
                 }
+                let Some(order) = order else {
+                    entries.insert((Vec::new(), id), row);
+                    return Ok(true);
+                };
                 let kind = *kinds
                     .get(&order.0)
                     .ok_or(Error::Format("Missing member order"))?;

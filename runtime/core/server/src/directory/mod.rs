@@ -360,7 +360,12 @@ pub mod measurement {
         Refresh(super::SpaceId),
         Checkpoint(usize),
         JournalAppend(bool),
+        JournalMaintenance(bool),
+        JournalFrames(u64),
+        IngressReplenished,
     }
+    pub static INGRESS_BLOCK: std::sync::OnceLock<std::num::NonZeroU64> =
+        std::sync::OnceLock::new();
     pub static OBSERVER: std::sync::OnceLock<fn(Observation)> = std::sync::OnceLock::new();
 
     pub(crate) fn record(event: Observation) {

@@ -38,13 +38,29 @@ impl SpaceInstance {
     }
 
     pub(super) fn reserve(&mut self) -> binding::Result<ReadAdmission> {
+        self.reserve_block(AdmissionConfig {
+            block_size: 1.try_into().unwrap(),
+            ..Default::default()
+        })
+    }
+
+    /// Reserves the next application block while the writer is idle.
+    pub fn reserve_application(
+        &mut self,
+        config: AdmissionConfig,
+    ) -> binding::Result<ReadAdmission> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        // Charge the checkpoint and next WAL header to the reservation turn.
+        self.store.backfill_wal()?;
+        self.reserve_block(config)
+    }
+
+    fn reserve_block(&mut self, config: AdmissionConfig) -> binding::Result<ReadAdmission> {
         let store = &mut self.store;
         let path = store.path().to_owned();
         let append = |bound| self.journal.map_or(Ok(()), |f| f(&path, bound));
-        let config = AdmissionConfig {
-            block_size: 1.try_into().unwrap(),
-            ..Default::default()
-        };
         let block =
             IngressReservations::open(store, config.block_size, 0, append)?.take_block(store)?;
         ReadAdmission::open(store, config, block)
@@ -303,7 +319,7 @@ impl SpaceInstance {
         let window = AdmissionConfig::default()
             .retry_window_ms
             .saturating_add(lead);
-        let keep = self.store.reader()?.read(|s| {
+        let keep = self.store.read(|s| {
             let head = s.image_positions()?;
             let floor = log::history_floor(s)?.max(1);
             if floor >= head.batch {

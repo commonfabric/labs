@@ -173,7 +173,7 @@ impl<'a> Provider<'a> {
         views: &BTreeSet<ViewId>,
         labels: &mut LabelDictionary,
         seed: &Bootstrap,
-        project: impl Fn(Id, FieldId, &LabelStore) -> binding::Result<Vec<(Id, InterfaceRow)>>,
+        project: impl Fn(Id, Option<FieldId>, &LabelStore) -> binding::Result<Vec<(Id, InterfaceRow)>>,
         check: impl Fn(&LabelStore, u32) -> HostResult<()>,
         text: &mut MemberText<'_>,
     ) -> HostResult<Self> {
@@ -199,9 +199,22 @@ impl<'a> Provider<'a> {
                     if let Some(binding) = seed.members.get(&input.0)
                         && !provider.inputs.contains_key(&input)
                     {
+                        let TypeDef::Reference {
+                            kind: RefKind::Members { interface },
+                        } = plan.types[plan.inputs[&input].ty.0 as usize]
+                        else {
+                            return Err("Expected member input".into());
+                        };
+                        let live_order =
+                            plan.interface
+                                .text_contracts
+                                .get(&interface)
+                                .is_some_and(|fields| {
+                                    fields.contains_key(&ExportFieldId(binding.order))
+                                });
                         let rows = project(
                             Id::from_bytes(binding.collection),
-                            FieldId(binding.order),
+                            (!live_order).then_some(FieldId(binding.order)),
                             classes,
                         )?;
                         provider.load_members(
@@ -291,6 +304,46 @@ impl<'a> Provider<'a> {
                 Ok(true)
             })?;
         }
+        // A live text contract replaces the packed key. Authorize the
+        // complete order before constructing any observable ordinal.
+        let order_field = ExportFieldId(order.0);
+        let mut live_order = BTreeMap::new();
+        if plan
+            .interface
+            .text_contracts
+            .get(&interface)
+            .is_some_and(|fields| fields.contains_key(&order_field))
+        {
+            for (id, row) in &entries {
+                let Some(InterfaceCell::Value(cell)) = row.fields.get(&order.0) else {
+                    return Err("Missing member order".into());
+                };
+                check(cell.label)?;
+                let class = labels.intern(portable_class(classes, cell.label)?)?;
+                let mut value = text(
+                    Member {
+                        instance: Id::from_bytes(row.instance),
+                        plan: PlanHash(row.plan),
+                    },
+                    interface,
+                    order_field,
+                    labels,
+                )
+                .ok_or("Member order unavailable")?;
+                value.label = labels.join_ids(&value.label, &class)?;
+                existence = labels.join_ids(&existence, &value.label)?;
+                if !labels.can_access_id(evaluator.session.clearance(), &existence)? {
+                    return Err("Member order unavailable".into());
+                }
+                let Value::Text(key) = &*value.value else {
+                    return Err("Invalid text order".into());
+                };
+                live_order.insert(*id, (key.index_key().to_vec(), value));
+            }
+            entries.sort_unstable_by(|(a, _), (b, _)| {
+                live_order[a].0.cmp(&live_order[b].0).then(a.cmp(b))
+            });
+        }
         for (id, row) in entries {
             let hash = PlanHash(row.plan);
             if let Some(asset) = self.assets.entries.get(&hash) {
@@ -322,6 +375,12 @@ impl<'a> Provider<'a> {
             let label = labels.intern(portable_class(classes, row.existence)?)?;
             let mut fields = BTreeMap::new();
             for (field, column) in &contract.outputs {
+                if *field == order_field
+                    && let Some((_, value)) = live_order.remove(&id)
+                {
+                    fields.insert(field.0, value);
+                    continue;
+                }
                 let mut withhold = || {
                     let leaf = Datum::new(Value::Reason(UnavailableReason::Refused), label.clone());
                     self.deferred.push((column.ty.ty, leaf.clone()));

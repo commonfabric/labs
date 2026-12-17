@@ -152,7 +152,7 @@ async fn setup_source(
             &[person],
         );
     }
-    let (lock, plan, hash) = board::seed(dir, 7, source, people);
+    let (lock, plan, hash) = board::seed_members(dir, 7, source, people, members);
     board::populate_members(dir, &plan, &lock, size, members).await;
     fs::write(
         dir.join("creation.json"),
@@ -399,7 +399,13 @@ fn check_restore(dir: &Path, backup: &Path) {
     assert!(store.members().entry(person(2)).is_none());
 }
 
-async fn scale(dir: &Path, size: u64, history: u8, members: u8) -> (u64, u64, usize, usize, usize) {
+async fn scale(
+    dir: &Path,
+    size: u64,
+    history: u8,
+    claims: u8,
+    members: u8,
+) -> (u64, u64, usize, usize, usize, usize) {
     let source = BOARD
         .replace(
             "cards:Members<Card>;",
@@ -456,6 +462,12 @@ async fn scale(dir: &Path, size: u64, history: u8, members: u8) -> (u64, u64, us
         drop(owner);
         setup.stop().await;
     }
+    // Keep periodic file collection outside the measured invocation.
+    fs::write(
+        dir.join("spaces/parking.json"),
+        r#"{"idle_ms":30000,"sweep_ms":60000}"#,
+    )
+    .unwrap();
     let server = Server::start(dir, 99).await;
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) = socket::subscription(
@@ -491,7 +503,7 @@ async fn scale(dir: &Path, size: u64, history: u8, members: u8) -> (u64, u64, us
     );
     // The first receipt installs the repair index. Check the first warm
     // append as readers refresh their schema, then compare steady-state work.
-    for n in 0..=history {
+    for n in 0..=claims {
         measure::start();
         let bytes = reviewed(
             &first,
@@ -589,7 +601,14 @@ async fn scale(dir: &Path, size: u64, history: u8, members: u8) -> (u64, u64, us
         reads.0 > 0 && reads.1 > 0 && total < 512,
         "{total} rows read"
     );
-    (reads.0, reads.1, journal_rows, space_rows, measured.1)
+    (
+        reads.0,
+        reads.1,
+        journal_rows,
+        space_rows,
+        measured.0,
+        measured.1,
+    )
 }
 #[tokio::test]
 async fn t_tgt_15_ordinary_and_reviewed_pairs() {
@@ -608,7 +627,7 @@ async fn t_tgt_15_reviewed_action_scaling_and_sync_counts() {
     let mut baseline = None;
     for size in [100, 1000, 10000] {
         let tmp = tempfile::tempdir().unwrap();
-        let reads = scale(tmp.path(), size, 0, 1).await;
+        let reads = scale(tmp.path(), size, 0, 0, 1).await;
         assert_eq!(reads, *baseline.get_or_insert(reads));
     }
 }
@@ -619,9 +638,17 @@ async fn streaming_journal_reads_are_constant_with_authority_and_claim_history()
         return;
     }
     let mut baseline = None;
-    for (history, members) in [(0, 1), (3, 1), (12, 1), (0, 8), (0, 32)] {
+    for (history, claims, members) in [
+        (0, 0, 1),
+        (0, 0, 8),
+        (3, 0, 1),
+        (12, 0, 1),
+        (0, 3, 1),
+        (0, 12, 1),
+        (0, 0, 32),
+    ] {
         let tmp = tempfile::tempdir().unwrap();
-        let reads = scale(tmp.path(), 100, history, members).await;
+        let reads = scale(tmp.path(), 100, history, claims, members).await;
         assert_eq!(reads, *baseline.get_or_insert(reads));
     }
 }
@@ -1988,6 +2015,10 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
     let instance = installed::root(dir, 7, &key(1), &plan);
     let journal =
         commonfabric_core_server::directory::sharded_path(&dir.join("spaces/restore"), id(7));
+    use std::sync::atomic::Ordering::Relaxed;
+    commonfabric_core_server::directory::measurement::INGRESS_BLOCK
+        .set(24.try_into()?)
+        .unwrap();
     let server = Server::start(dir, 99).await;
     let wal = journal.with_extension("entries-wal");
     let (browser, session) = signed_socket(&server).await;
@@ -1999,7 +2030,7 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
         lock.views.active["entry#default.[UI]"],
     )
     .await;
-    for nonce in 256..=276 {
+    for nonce in 256..=297 {
         let bytes = reviewed(&first, &session, instance, &plan, hash.0, nonce, None);
         measure::start();
         let reply = exchange(&mut browser, bytes).await;
@@ -2010,8 +2041,7 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
             "{frame:?}"
         );
         if nonce == 256 {
-            // Grow the journal independently of the space checkpointer. Cross two
-            // automatic checkpoint thresholds within one warm ingress block.
+            // Cross multiple checkpoint and reservation boundaries on the same socket.
             let log = rusqlite::Connection::open(journal.with_extension("entries"))?;
             let page_size: i64 = log.pragma_query_value(None, "page_size", |r| r.get(0))?;
             log.execute_batch(&format!(
@@ -2028,11 +2058,12 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
             );
         }
     }
-    let header = fs::read(&wal)?;
-    let page = u32::from_be_bytes(header[8..12].try_into()?) as usize;
-    let frames = (header.len() - 32) / (page + 24);
+    let frames = measure::FRAMES.load(Relaxed);
+    assert!(frames > 3000, "only {frames} frames maintained");
+    assert!(measure::REFILLS.load(Relaxed) >= 2);
+    assert!(measure::MAINTENANCE_SYNCS.load(Relaxed) > 0);
+    assert!(fs::metadata(&wal)?.len() < 4096 * 4096);
     drop(browser);
-    assert!(frames > 2000, "only {frames} frames");
     server.stop().await;
     Ok(())
 }
@@ -2079,6 +2110,12 @@ async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
     assert!(raw.len() < 8192, "{} inline bytes", raw.len());
+    let stored: (usize, usize) = db.query_row(
+        "SELECT count(*),sum(length(bytes)) FROM blobs WHERE instr(bytes,?)>0",
+        [b"large reviewed input".as_slice()],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    assert_eq!(stored, (1, "large reviewed input ".len() * 1024));
     assert!(!raw.windows(20).any(|w| w == b"large reviewed input"));
     drop(db);
     let mut store = Store::open(&file)?;
@@ -2090,6 +2127,50 @@ async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery(
         Ok((event, public))
     })?;
     assert!(event.arguments[0].value.len() > 30000);
+    let replay_path = dir.join("replay.sqlite");
+    fs::copy(&backup, &replay_path)?;
+    let mut replay = Store::open(&replay_path)?;
+    store.read(|s| {
+        use commonfabric_core_store::{
+            log::PriorRowState,
+            sequencer::{EventOverlay, Sequencer},
+        };
+        let generation = s.image_positions()?.generation;
+        let record = read_batch(s, generation, batch)?.unwrap();
+        let change = &record.prior_rows[0];
+        let PriorRowState::Existed(prior) = &change.prior else {
+            panic!()
+        };
+        let field = *prior.changed_fields.first_key_value().unwrap().0;
+        let mut ran = false;
+        Sequencer::open(&mut replay, Default::default())?.replay_batch(
+            s,
+            generation,
+            batch,
+            &mut |_, input, view| {
+                ran = true;
+                assert_eq!(input.evidence, event.evidence);
+                let args = commonfabric_core_abi::space::read_arguments(&input.arguments[0].value)
+                    .unwrap();
+                let call::Value::Record(detail) = &args[&0] else {
+                    panic!()
+                };
+                let mut row = view.get(change.relation, &change.id)?.unwrap();
+                row.fields.insert(field, detail[&0].clone());
+                let mut overlay = EventOverlay::new(event.outcome.clone());
+                overlay.upserts.push((change.relation, row));
+                Ok(overlay)
+            },
+            Default::default(),
+        )?;
+        assert!(ran);
+        assert_eq!(
+            replay.read(|s| read_batch(s, generation, batch))?,
+            Some(record)
+        );
+        Ok(())
+    })?;
+    replay.park()?;
     let bytes = event.evidence.unwrap();
     let bytes = bytes.strip_prefix(b"CFRE\x01").unwrap();
     let (payload, slice) = bytes[4..].split_at(u32::from_le_bytes(bytes[..4].try_into()?) as usize);
@@ -2276,5 +2357,152 @@ async fn configured_text_and_public_siblings_survive_private_columns_on_both_ima
     }
     drop(admin);
     server.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_text_order_requires_access_on_main_and_branch() -> HostResult<()> {
+    use commonfabric_core_ir::{
+        identity::Id,
+        plan::{FieldId, LineageId},
+    };
+    use commonfabric_core_store::{
+        instances::{InterfaceCell, InterfaceRow, Labeled},
+        labels::LabelStore,
+        schema::{Value, key::Kind},
+    };
+    for hidden in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let dir = temp.path();
+        let source = BOARD
+            .replace("type BlobRef", "type BlobRef,type Text")
+            .replace(
+                "interface Pin {",
+                r#"interface Pin { body:Default<Text,"Zulu">;"#,
+            )
+            .replace(r#"title: "Note","#, r#"title:s.body,name:"note","#)
+            .replace(r#"title: "Poll","#, r#"title:s.body,name:"poll","#)
+            .replace(
+                "interface Card { title: string;",
+                "interface Card { title:Text; name:string;",
+            )
+            .replace(
+                "s.cards.map(card=><span>{card.title}",
+                "s.cards.slice(0,1).map(card=><span>{card.name}",
+            );
+        let (lock, plan, _) = setup_source(dir, 0, &[1], 2, &source).await;
+        let mut db = Store::open(installed::path(dir, 7))?;
+        let instance = *db.read(|s| s.root_instance())?.unwrap().id.as_bytes();
+        let private = LabelStore::open(&db)?.intern_labels(
+            &mut db,
+            &[commonfabric_core_kernel::Label {
+                confidentiality: vec![vec![commonfabric_core_kernel::Atom::User(did(&id(3)))]],
+                ..Default::default()
+            }],
+        )?[0];
+        let contract = plan
+            .interface
+            .requires
+            .values()
+            .find(|c| c.outputs.len() == 2)
+            .unwrap();
+        // The packed keys put Zulu first. The live text puts Alpha first.
+        // Hiding Zulu must refuse even this one-element window.
+        for (n, packed, name) in [(10, "a", "last"), (11, "z", "first")] {
+            let lineage = LineageId([n; 32]);
+            let member = db.configured_instance(lineage)?;
+            let mut row = InterfaceRow {
+                instance: *member.as_bytes(),
+                plan: db.active_plan(lineage)?.unwrap().0,
+                existence: 0,
+                allow_skip: false,
+                fields: Default::default(),
+            };
+            let mut kinds = std::collections::BTreeMap::new();
+            for (&field, def) in &contract.outputs {
+                let v = if def.name.current.index_key() == b"title" {
+                    packed
+                } else {
+                    name
+                };
+                kinds.insert(FieldId(field.0), Kind::Text);
+                row.fields.insert(
+                    field.0,
+                    InterfaceCell::Value(Labeled {
+                        value: Value::text(&v.into()),
+                        label: 0,
+                    }),
+                );
+            }
+            db.write(|w| {
+                if hidden && n == 10 {
+                    w.label_instance(member, private)?;
+                }
+                w.put_interface(Id::from_bytes([8; 32]), member, &row, &kinds, &[])
+            })?;
+        }
+        let target = (
+            id(7),
+            *commonfabric_core_server::resolve::space_instance(&db)?.as_bytes(),
+        );
+        let position = db.reader()?.read(|s| Ok(s.image_positions()?.batch))?;
+        db.park()?;
+        let server = Server::start(dir, 99).await;
+        let mut admin = server.connect(1).await;
+        let fork = event(
+            target,
+            80,
+            SpaceVerbId::Branch,
+            arguments(&[(1, call::Value::Bytes(position.to_le_bytes().to_vec()))].into()).unwrap(),
+            None,
+        );
+        let frame = invoke(&mut admin, fork).await;
+        let Outcome::Receipt(r) = &frame.replies[0].kind else {
+            panic!("{frame:?}")
+        };
+        let Disposition::Committed {
+            result: Shown::Value(call::Value::Bytes(bytes)),
+            ..
+        } = &r.disposition
+        else {
+            panic!("{frame:?}")
+        };
+        let branch = Some(u64::from_le_bytes(bytes.as_slice().try_into()?));
+
+        for scope in [None, branch] {
+            let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
+            let request = ClientMessage::decode(&subscription(
+                id(7),
+                instance,
+                lock.views.active["entry#default.[UI]"],
+            ))?;
+            let reply = exchange(&mut tab, request.encode_scoped(scope)?).await;
+            match ServerMessage::decode(&reply)? {
+                ServerMessage::First(first) if !hidden => {
+                    use commonfabric_core_protocol::payload::{Edit, decode_projection};
+                    let values = decode_projection(&first.rows, false).unwrap();
+                    let includes = |v: &str| {
+                        values.values().flatten().any(|edit| {
+                            let Edit::Update { fields, .. } = edit else {
+                                return false;
+                            };
+                            fields
+                                .values()
+                                .flatten()
+                                .any(|f| f.value == Some(Value::text(&v.into())))
+                        })
+                    };
+                    assert!(
+                        includes("first") && !includes("last"),
+                        "{scope:?} {values:?}"
+                    );
+                }
+                ServerMessage::Refusal(_) if hidden => {}
+                other => panic!("{scope:?} hidden {hidden} {other:?}"),
+            }
+        }
+        drop(admin);
+        server.stop().await;
+    }
     Ok(())
 }

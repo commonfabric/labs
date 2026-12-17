@@ -19,6 +19,20 @@ pub fn seed(
     ExecutablePlan,
     PlanHash,
 ) {
+    seed_members(dir, n, source, people, 1)
+}
+
+pub fn seed_members(
+    dir: &Path,
+    n: u8,
+    source: &str,
+    people: &[u8],
+    count: u8,
+) -> (
+    commonfabric_core_compiler::PlanLock,
+    ExecutablePlan,
+    PlanHash,
+) {
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), source.into())].into(),
@@ -79,11 +93,30 @@ pub fn seed(
             .map(|link| decode_executable(&link.plan_bytes).unwrap())
             .find(|p| p.interface.provides.contains_key(&interface))
             .unwrap();
-        provider.header.lineage = LineageId([10; 32]);
-        let path = dir.join("note.plan");
-        fs::write(&path, encode_executable(&provider).unwrap()).unwrap();
-        if !paths.contains(&path) {
-            paths.push(path);
+        for i in 0..count {
+            provider.header.lineage = LineageId([10 + i; 32]);
+            // Give the live text ordering fixture two different defaults.
+            if i == 1 {
+                for constant in &mut provider.constants {
+                    if let Constant::Value {
+                        value: Literal::String { value },
+                        ..
+                    } = constant
+                        && value.index_key() == b"Zulu"
+                    {
+                        *value = "Alpha".into();
+                    }
+                }
+            }
+            let path = if i == 0 {
+                dir.join("note.plan")
+            } else {
+                dir.join(format!("note-{i}.plan"))
+            };
+            fs::write(&path, encode_executable(&provider).unwrap()).unwrap();
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
         }
         let collection = if compiled.updated_lock.fields[&r].active.get("archive") == Some(&f) {
             [9; 32]
@@ -136,13 +169,17 @@ fn project_card(
         schema::key::Kind,
     };
     let mut store = Store::open(installed::path(dir, 7)).unwrap();
-    let lineage = LineageId([10; 32]);
-    let member = Instance {
-        id: store.configured_instance(lineage).unwrap(),
-        plan: store.active_plan(lineage).unwrap().unwrap(),
-        owner: None,
-        lineage,
-    };
+    let members = (0..count)
+        .map(|i| {
+            let lineage = LineageId([10 + i; 32]);
+            Instance {
+                id: store.configured_instance(lineage).unwrap(),
+                plan: store.active_plan(lineage).unwrap().unwrap(),
+                owner: None,
+                lineage,
+            }
+        })
+        .collect::<Vec<_>>();
     let (relation, column) = lock
         .fields
         .iter()
@@ -187,7 +224,7 @@ fn project_card(
     {
         collections.push((Id::from_bytes([9; 32]), count));
     } else {
-        assert_eq!(count, 1);
+        collections[0].1 = count;
     }
     let config = AdmissionConfig::default();
     let block = IngressReservations::open(&mut store, config.block_size, 0, |_| Ok(()))
@@ -230,7 +267,12 @@ fn project_card(
         .map(|(id, n)| (id.as_bytes(), n))
         .collect::<Vec<_>>();
     let digest = commonfabric_core_ir::bundle::content_hash(
-        &rmp_serde::to_vec(&(inputs, member.id.as_bytes(), &binding)).unwrap(),
+        &rmp_serde::to_vec(&(
+            inputs,
+            members.iter().map(|m| m.id.as_bytes()).collect::<Vec<_>>(),
+            &binding,
+        ))
+        .unwrap(),
     );
     let event = SpaceEvent {
         admission: &admission,
@@ -255,16 +297,11 @@ fn project_card(
             BatchOptions::default(),
             |tx| {
                 for &(collection, count) in &collections {
-                    for i in 0..count {
-                        let occurrence = if i == 0 {
-                            member.id
-                        } else {
-                            Id::from_bytes([i; 32])
-                        };
+                    for member in &members[..count as usize] {
                         tx.writer.project_interface(
                             collection,
-                            occurrence,
-                            &member,
+                            member.id,
+                            member,
                             binding.clone(),
                             &[(field, Kind::Text)].into(),
                         )?;
@@ -289,7 +326,14 @@ fn project_card(
     for (collection, count) in collections {
         let rows = |db: &Store, batch| {
             db.read(|s| {
-                s.projected_interfaces(collection, field, Some(batch), &[], |k, id| s.get(k, id))
+                s.projected_interfaces(
+                    collection,
+                    Some(field),
+                    Some(batch),
+                    &[],
+                    |k, id| s.get(k, id),
+                    |_, _, _| panic!(),
+                )
             })
             .unwrap()
         };

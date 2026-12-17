@@ -164,6 +164,16 @@ impl SpaceInstance {
         self.metadata.deleted
     }
 
+    /// Lends the writer to an application batch. Resume with the same store
+    /// after row-only work. Administrative changes require a fresh open.
+    pub fn into_row_writer(self) -> Result<(Store, impl FnOnce(Store) -> Self)> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let store = self.store;
+        Ok((store, move |store| Self { store, ..self }))
+    }
+
     /// Releases the writer for parking or other exclusive host operations.
     /// Membership writes must go through the space instance for its lifetime.
     pub fn into_store(self) -> Result<Store> {

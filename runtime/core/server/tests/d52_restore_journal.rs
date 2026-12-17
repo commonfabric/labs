@@ -860,6 +860,46 @@ async fn failed_stream_append_cannot_certify_a_backup_after_writer_drop() -> Hos
 }
 
 #[tokio::test]
+async fn lost_admin_claim_with_receipt_requires_gap() -> HostResult<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("directory");
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let db = sharded_path(&root.join("data"), target.0).join("space.sqlite");
+    let backup = temp.path().join("backup");
+    rusqlite::Connection::open(&db)?.execute("VACUUM INTO ?", [backup.to_str().unwrap()])?;
+    commit(
+        &mut owner,
+        target,
+        61,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    drop(owner);
+    server.stop().await;
+    let journal = sharded_path(&root.join("restore"), target.0);
+    let log = rusqlite::Connection::open(journal.with_extension("entries"))?;
+    assert_eq!(log.execute("DELETE FROM consumed", [])?, 1);
+    assert_eq!(
+        log.query_row(
+            "SELECT count(*) FROM retries WHERE retry_key=?",
+            [[61u8; 32]],
+            |r| r.get::<_, usize>(0)
+        )?,
+        1
+    );
+    drop(log);
+    assert_eq!(
+        Directory::restore_backup(&root, target.0, &backup, false)
+            .unwrap_err()
+            .to_string(),
+        "Stale restore journal"
+    );
+    Directory::restore_backup(&root, target.0, &backup, true)?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn missing_initial_marker_prevents_the_space_commit() -> HostResult<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("directory");
@@ -901,6 +941,15 @@ async fn missing_initial_marker_prevents_the_space_commit() -> HostResult<()> {
 
 #[tokio::test]
 async fn failed_admin_capture_after_streaming_leave_stays_incomplete() -> HostResult<()> {
+    failed_admin_write(false).await
+}
+
+#[tokio::test]
+async fn failed_final_checkpoint_after_capture_stays_incomplete() -> HostResult<()> {
+    failed_admin_write(true).await
+}
+
+async fn failed_admin_write(checkpoint: bool) -> HostResult<()> {
     use rusqlite::Connection;
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("directory");
@@ -920,10 +969,14 @@ async fn failed_admin_capture_after_streaming_leave_stays_incomplete() -> HostRe
     Connection::open(&db)?.execute("VACUUM INTO ?", [backup.to_str().unwrap()])?;
     let mut reader = server.connect(2).await;
     commit(&mut reader, target, 55, SpaceVerb::Leave).await;
-    Connection::open(journal.with_extension("entries"))?.execute_batch(
+    Connection::open(journal.with_extension("entries"))?.execute_batch(if checkpoint {
+        "CREATE TRIGGER fail_checkpoint BEFORE INSERT ON bounds
+             WHEN EXISTS(SELECT 1 FROM statements WHERE kind='revocations')
+             BEGIN SELECT RAISE(ABORT,'injected checkpoint failure'); END;"
+    } else {
         "CREATE TRIGGER fail_revoke BEFORE INSERT ON statements WHEN NEW.kind='revocations' BEGIN
-         SELECT RAISE(ABORT,'injected revocation failure'); END;",
-    )?;
+         SELECT RAISE(ABORT,'injected revocation failure'); END;"
+    })?;
     let revocation = commonfabric_core_identity::Revocation::sign(
         &key(1),
         key(1).did().clone(),
@@ -942,6 +995,14 @@ async fn failed_admin_capture_after_streaming_leave_stays_incomplete() -> HostRe
     let _ = timeout(LIMIT, owner.next()).await?;
     drop((owner, reader));
     server.stop().await;
+    assert_eq!(
+        Connection::open(journal.with_extension("entries"))?.query_row(
+            "SELECT count(*) FROM statements WHERE kind='revocations'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )?,
+        usize::from(checkpoint)
+    );
     assert_eq!(
         Connection::open(&db)?.query_row("SELECT count(*) FROM revocations", [], |r| r
             .get::<_, usize>(0))?,

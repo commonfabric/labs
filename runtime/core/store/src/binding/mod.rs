@@ -820,6 +820,17 @@ impl Store {
             .pop())
     }
 
+    /// Identifies the durable head and changes from other connections
+    /// within this writer's lifetime.
+    pub fn plan_cache_position(&self) -> Result<(u64, u64, i64)> {
+        let version = self.db.query("PRAGMA data_version", [], |r| r.get(0))?[0];
+        Ok((
+            crate::log::meta(&self.db, "generation")?,
+            crate::log::meta(&self.db, "batch")?,
+            version,
+        ))
+    }
+
     /// Returns retained executables for adopting an installation without a descriptor.
     pub fn retained_plans(&self) -> Result<Vec<ExecutablePlan>> {
         self.retained_plan_bytes()?
@@ -1301,7 +1312,8 @@ impl Store {
         })
     }
 
-    pub(crate) fn backfill_wal_for_wake(&mut self) -> Result<()> {
+    /// Copies committed frames before an idle writer starts a new WAL cycle.
+    pub fn backfill_wal(&mut self) -> Result<()> {
         self.ensure_writable_connection()?;
         // Restore the backfill mark after SQLite rebuilds its WAL index.
         // A parked snapshot can keep reading older frames across the epoch.

@@ -19,7 +19,6 @@ pub(super) struct Declarations {
 impl Declarations {
     pub fn load(store: &Store, hash: PlanHash) -> HostResult<Self> {
         let bytes = store
-            .reader()?
             .read(|s| s.plan_bytes(hash))?
             .or_else(|| {
                 commonfabric_core_exec::space_instance::following::release_bytes(store, hash)

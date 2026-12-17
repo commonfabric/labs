@@ -27,6 +27,7 @@ pub(super) struct Restore {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     streaming: bool,
     plane_counts: std::collections::BTreeMap<String, u64>,
+    consumed_nonces: std::collections::BTreeSet<Vec<u8>>,
     retry_ingresses: std::collections::BTreeSet<i64>,
 }
 
@@ -218,7 +219,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 fn entries(path: &Path) -> HostResult<Connection> {
     let db = Connection::open(path.with_extension("entries"))?;
-    db.execute_batch("PRAGMA synchronous=FULL;
+    db.execute_batch("PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL;
         CREATE TABLE IF NOT EXISTS origin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS history(position INTEGER PRIMARY KEY,record BLOB NOT NULL);
         CREATE TABLE IF NOT EXISTS statements(kind TEXT,issuer BLOB,id BLOB,statement BLOB NOT NULL,
@@ -459,6 +460,9 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     if bound < state.ingress || gap < state.journal_gap_gen {
         return Ok(false);
     }
+    if !state.consumed_nonces.is_subset(&consumed_nonces(log)?) {
+        return Ok(false);
+    }
     for (table, _) in PLANE {
         let first = u64::from(matches!(table, "grants" | "policies"));
         let (count, min, max): (u64, Option<u64>, Option<u64>) = log.query_row(
@@ -537,7 +541,15 @@ fn retain_retries(log: &Connection, state: &mut Restore) -> HostResult<()> {
     Ok(())
 }
 
+fn consumed_nonces(log: &Connection) -> HostResult<std::collections::BTreeSet<Vec<u8>>> {
+    let mut stmt = log.prepare("SELECT nonce FROM consumed WHERE consumed IS NOT NULL")?;
+    Ok(stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
 fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
+    state.consumed_nonces.extend(consumed_nonces(log)?);
     retain_retries(log, state)?;
     for (table, _) in PLANE {
         let count: u64 =
@@ -602,6 +614,8 @@ pub(super) struct Journal {
     source: Connection,
     // A clean close can certify only the interval this writer observed.
     incomplete: bool,
+    frame_bytes: u64,
+    pub(super) pending: bool,
 }
 
 impl Journal {
@@ -624,6 +638,10 @@ impl Journal {
                 )?;
                 slot.insert(Self {
                     path,
+                    frame_bytes: log
+                        .pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?
+                        + 24,
+                    pending: false,
                     log,
                     source: reader(store.path())?,
                     incomplete,
@@ -635,6 +653,7 @@ impl Journal {
 
     pub(super) fn complete(slot: &mut Option<Self>, previous: bool) {
         if let Some(journal) = slot {
+            journal.pending = journal.frames().is_ok_and(|frames| frames >= 512);
             journal.incomplete = previous;
         }
     }
@@ -684,9 +703,37 @@ impl Journal {
         Ok(())
     }
 
+    fn frames(&self) -> HostResult<u64> {
+        let size = fs::metadata(self.path.with_extension("entries-wal"))?.len();
+        Ok(size.saturating_sub(32).div_ceil(self.frame_bytes))
+    }
+
+    /// The sweeper owns the space turn. SQLite checkpoints a whole WAL, so
+    /// reserve its full physical size before starting and never wait for a reader.
+    pub(super) fn maintain(&mut self, budget: u64) -> HostResult<()> {
+        self.pending = false;
+        let frames = self.frames()?;
+        if frames == 0 || frames > budget {
+            return Ok(());
+        }
+        self.log.busy_timeout(std::time::Duration::ZERO)?;
+        let result = self
+            .log
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                r.get::<_, i32>(0)
+            });
+        self.log.busy_timeout(std::time::Duration::from_secs(5))?;
+        if result? == 0 {
+            // Pay the new WAL header sync in the same maintenance turn.
+            self.log
+                .execute("INSERT OR REPLACE INTO origin SELECT * FROM origin", [])?;
+            #[cfg(feature = "measure")]
+            super::measurement::record(super::measurement::Observation::JournalFrames(frames));
+        }
+        Ok(())
+    }
+
     fn finish(&self) -> HostResult<()> {
-        // Keep checkpoint I/O outside the per-commit sync budget.
-        self.log.execute_batch("PRAGMA wal_checkpoint(PASSIVE)")?;
         if self.incomplete {
             return Ok(());
         }
@@ -1253,6 +1300,11 @@ impl super::Directory {
                 .map(TryInto::try_into)
                 .transpose()?,
         };
+        if let Some(readers) = self.shared.readers(space)
+            && let Some(lane) = readers.lock().unwrap().as_ref()
+        {
+            return Ok(lane.reader.predecessor_settled(actor, target, prior)?);
+        }
         Ok(reader(&file)?.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE principal=? AND target=? AND retry_key=? AND outcome IS NOT NULL)",
           params![actor.0,target.encode(),prior],|r|r.get(0))?)
     }
@@ -1318,6 +1370,7 @@ impl super::Directory {
         } else {
             state.ingress == 0
                 && state.plane_counts.values().all(|&n| n == 0)
+                && state.consumed_nonces.is_empty()
                 && state.retry_ingresses.is_empty()
                 && state.attempts.is_empty()
                 && state.revocations.is_empty()
@@ -1355,6 +1408,7 @@ impl super::Directory {
         }
         if !covered {
             state.retry_ingresses.clear();
+            state.consumed_nonces.clear();
             state.plane_counts.clear();
         }
         merge(&log, &mut state)?;
@@ -1563,6 +1617,40 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn restore_checkpoint_respects_the_frame_budget() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("restore");
+    let log = entries(&path)?;
+    log.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO origin VALUES(1,zeroblob(32));")?;
+    let other = entries(&path)?;
+    assert_eq!(
+        other.pragma_query_value(None, "wal_autocheckpoint", |r| r.get::<_, u32>(0))?,
+        0
+    );
+    other.execute("INSERT INTO history VALUES(1,zeroblob(65536))", [])?;
+    let mut journal = Journal {
+        frame_bytes: log.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))? + 24,
+        log,
+        path,
+        source: Connection::open_in_memory()?,
+        incomplete: true,
+        pending: true,
+    };
+    let frames = journal.frames()?;
+    assert!(frames > 1);
+    journal.maintain(frames - 1)?;
+    assert_eq!(journal.frames()?, frames);
+    journal.maintain(frames)?;
+    assert_eq!(journal.frames()?, 1);
+    assert_eq!(
+        other.query_row("SELECT length(record) FROM history", [], |r| r
+            .get::<_, u32>(0))?,
+        65536
+    );
+    Ok(())
 }
 
 #[test]

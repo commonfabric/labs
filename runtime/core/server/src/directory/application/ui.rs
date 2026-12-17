@@ -35,7 +35,7 @@ impl Ui {
             .ok()?
             .is_some_and(|root| root.id.as_bytes() == &instance);
         let inputs = if configured {
-            Some(install::bindings(store, plan).ok()?.inputs)
+            Some(install::local_bindings(store, plan).ok()?.inputs)
         } else {
             None
         };
@@ -381,7 +381,7 @@ pub(super) fn collection<'a>(
             .borrow()
             .snapshot_time()
             .unwrap_or_else(|| now() / 1000);
-        let seed = install::bindings(live.core.store(), &installed.plan).ok()?;
+        let seed = install::local_bindings(live.core.store(), &installed.plan).ok()?;
         let provider = crate::exec_core::Provider::configured(
             eval,
             assets,
@@ -390,35 +390,94 @@ pub(super) fn collection<'a>(
             labels,
             &seed,
             |collection, order, labels| {
-                live.reader.borrow_mut().read(|snapshot| {
+                let read = |snapshot: &commonfabric_core_store::binding::Snapshot| {
                     let batch = installed.branch.as_ref().map(|(view, _)| view.base_batch);
                     let removed = installed
                         .branch
                         .as_ref()
                         .map_or(&[][..], |(_, image)| image.removed.as_slice());
-                    snapshot.projected_interfaces(collection, order, batch, removed, |key, id| {
-                        if let Some((branch, contextual)) = branch {
-                            // Contextual edits live in the directory branch log. The
-                            // projection has already applied its current policy checks.
-                            if key.lineage == installed.plan.header.lineage
-                                && installed.plan.relations.contains_key(&key.relation)
-                                && context::contextual(&installed.plan, key.relation)
-                            {
-                                return Ok(contextual.get(&(key, *id)).cloned());
+                    snapshot.projected_interfaces(
+                        collection,
+                        order,
+                        batch,
+                        removed,
+                        |key, id| {
+                            if let Some((branch, contextual)) = branch {
+                                // Contextual edits live in the directory branch log. The
+                                // projection has already applied its current policy checks.
+                                if key.lineage == installed.plan.header.lineage
+                                    && installed.plan.relations.contains_key(&key.relation)
+                                    && context::contextual(&installed.plan, key.relation)
+                                {
+                                    return Ok(contextual.get(&(key, *id)).cloned());
+                                }
+                                let clearance =
+                                    crate::describe::clearance_at(principal, labels, time);
+                                branch
+                                    .member_source(store, principal, &clearance, key, id)
+                                    .map_err(|_| {
+                                        commonfabric_core_store::binding::Error::Format(
+                                            "Unreadable branch member",
+                                        )
+                                    })
+                            } else {
+                                snapshot.get(key, id)
                             }
-                            let clearance = crate::describe::clearance_at(principal, labels, time);
-                            branch
-                                .member_source(store, principal, &clearance, key, id)
-                                .map_err(|_| {
-                                    commonfabric_core_store::binding::Error::Format(
-                                        "Unreadable branch member",
-                                    )
-                                })
-                        } else {
-                            snapshot.get(key, id)
-                        }
-                    })
-                })
+                        },
+                        |view, columns, row| {
+                            use commonfabric_core_store::binding::Error;
+                            let unavailable = || Error::Format("Unavailable member export");
+                            let mut child = live
+                                .instance_plan(
+                                    peer,
+                                    row.instance,
+                                    installed.branch.as_ref().map(|(v, _)| v.branch_id),
+                                )
+                                .ok_or_else(unavailable)?;
+                            if child.hash.0 != row.plan || child.branch.is_none() {
+                                return Err(unavailable());
+                            }
+                            child.ui = Some(
+                                Ui::load(store, &child.plan, row.instance)
+                                    .ok_or_else(unavailable)?,
+                            );
+                            let mut data = live
+                                .execution()
+                                .project_for(principal, Some(peer), row.instance, &child, false)
+                                .ok_or_else(unavailable)?;
+                            let verified = commonfabric_core_verify::verify_plan(&child.plan)
+                                .map_err(|_| unavailable())?;
+                            let (session, _) = data
+                                .policy
+                                .session(&data.session, 0, &data.labels)
+                                .map_err(|_| unavailable())?;
+                            let bindings = Default::default();
+                            let authority = Default::default();
+                            let evaluator = Evaluator::new(
+                                &verified,
+                                &data.world,
+                                &session,
+                                &live.application.identity,
+                                &bindings,
+                                &authority,
+                            );
+                            commonfabric_core_exec::members::Projection::reproject(
+                                &evaluator,
+                                ViewId(view),
+                                &mut data.labels,
+                                classes,
+                                columns,
+                                row,
+                            )
+                        },
+                    )
+                };
+                // Evaluating a branch export borrows the live reader for its child.
+                if branch.is_some() {
+                    store.reader()?.read(read)
+                } else {
+                    live.reader.borrow_mut().read(read)
+                }
             },
             |classes, id| {
                 crate::exec_core::roots::check_local_labels(

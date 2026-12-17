@@ -80,6 +80,12 @@ pub(crate) struct RetainedPlans {
     assets: Arc<PlanAssets>,
 }
 
+impl RetainedPlans {
+    pub(crate) fn for_root(&self, root: PlanHash) -> Option<Arc<PlanAssets>> {
+        (self.root == root).then(|| self.assets.clone())
+    }
+}
+
 pub(crate) struct PlanAsset {
     pub(crate) bytes: Bytes,
     pub(crate) installed: InstalledPlan,

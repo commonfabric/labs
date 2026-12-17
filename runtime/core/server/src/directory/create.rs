@@ -309,6 +309,7 @@ type Slot = Arc<SpaceMutex<SpaceSlot>>;
 
 #[derive(Default)]
 struct Registry {
+    maintenance: BTreeSet<SpaceId>,
     slots: BTreeMap<SpaceId, Resident>,
     signal: Option<mpsc::SyncSender<()>>,
 }
@@ -326,6 +327,7 @@ struct Resident {
 /// Every queued caller owns a lease, including while waiting for the writer.
 /// The last lease drops after its guard, even on cancellation.
 struct Lease {
+    maintenance: bool,
     id: SpaceId,
     slot: Slot,
     registry: Arc<Mutex<Registry>>,
@@ -338,6 +340,11 @@ impl Drop for Lease {
         resident.callers -= 1;
         if resident.callers == 0 && !resident.open && !resident.fenced {
             registry.slots.remove(&self.id);
+        } else if self.maintenance
+            && registry.maintenance.insert(self.id)
+            && let Some(signal) = &registry.signal
+        {
+            let _ = signal.try_send(());
         }
     }
 }
@@ -380,6 +387,12 @@ impl Drop for Turn {
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         resident.fenced = matches!(self.slot.record, Registration::Fenced);
+        // The lease drops after the writer unlocks. Wake maintenance then.
+        self.lease.maintenance = self
+            .slot
+            .live
+            .as_ref()
+            .is_some_and(|live| live.application.needs_maintenance());
         if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }
@@ -436,6 +449,24 @@ impl Sweeper {
                     eprintln!("File collection failed: {error}");
                 }
                 while !shared.stop.is_cancelled() {
+                    let next = shared.registry.lock().unwrap().maintenance.pop_first();
+                    if let Some(id) = next
+                        && let Some(mut turn) = shared.available(id)
+                        && let Some(live) = turn.slot.live.as_mut()
+                    {
+                        #[cfg(feature = "measure")]
+                        super::measurement::record(
+                            super::measurement::Observation::JournalMaintenance(true),
+                        );
+                        if let Err(error) = live.application.maintain(&mut live.core) {
+                            eprintln!("Restore journal maintenance failed: {error}");
+                            turn.slot.fence();
+                        }
+                        #[cfg(feature = "measure")]
+                        super::measurement::record(
+                            super::measurement::Observation::JournalMaintenance(false),
+                        );
+                    }
                     if swept.elapsed() >= interval {
                         if let Err(error) = shared.collect_files() {
                             eprintln!("File collection failed: {error}");
@@ -451,6 +482,9 @@ impl Sweeper {
                             eprintln!("Idle projection failed: {error}");
                         }
                         swept = Instant::now();
+                    }
+                    if next.is_some() {
+                        continue;
                     }
                     // A socket's last strong reference wakes the sweeper.
                     // Until then a subscribed space cannot become idle.
@@ -1151,6 +1185,7 @@ impl Shared {
         });
         slot.callers += 1;
         Lease {
+            maintenance: false,
             id,
             slot: slot.slot.clone(),
             registry: self.registry.clone(),

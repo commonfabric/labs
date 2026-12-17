@@ -44,8 +44,12 @@ pub struct Work {
     pub parked_bytes: usize,
 }
 thread_local! {
+    static MAINTENANCE:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
     static APPENDING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+pub static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static REFILLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static MAINTENANCE_SYNCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static WORK: Mutex<Option<Work>> = Mutex::new(None);
 
 pub fn start() {
@@ -59,6 +63,12 @@ pub fn take() -> Work {
 }
 
 extern "C" fn io(path: *const c_char, read: i32, write: i32) {
+    if MAINTENANCE.get() {
+        if read == 0 && write == 0 {
+            MAINTENANCE_SYNCS.fetch_add(1, Relaxed);
+        }
+        return;
+    }
     let mut guard = WORK.lock().unwrap();
     let Some(w) = guard.as_mut() else { return };
     // The VFS retains each non-null SQLite filename through xClose.
@@ -160,6 +170,24 @@ pub fn child() -> bool {
     assert!(
         OBSERVER
             .set(|event| {
+                match event {
+                    Observation::JournalMaintenance(active) => {
+                        MAINTENANCE.set(active);
+                        return;
+                    }
+                    Observation::JournalFrames(n) => {
+                        FRAMES.fetch_add(n, Relaxed);
+                        return;
+                    }
+                    Observation::IngressReplenished => {
+                        REFILLS.fetch_add(1, Relaxed);
+                        return;
+                    }
+                    _ => {}
+                }
+                if MAINTENANCE.get() {
+                    return;
+                }
                 if let Observation::Arena(space, meter) = event {
                     static BOARD: std::sync::LazyLock<[u8; 32]> =
                         std::sync::LazyLock::new(|| super::id(7));
@@ -174,7 +202,10 @@ pub fn child() -> bool {
                         Observation::Message(kind) => w.messages.push(kind),
                         Observation::DisclosureChanged => w.changed += 1,
                         Observation::Rows(n) => w.materialized += n,
-                        Observation::Arena(..) => unreachable!(),
+                        Observation::Arena(..)
+                        | Observation::JournalMaintenance(_)
+                        | Observation::JournalFrames(_)
+                        | Observation::IngressReplenished => unreachable!(),
                         Observation::Wake(id) => w.wakes.push(id),
                         Observation::Refresh(id) => w.refreshes.push(id),
                         Observation::Checkpoint(bytes) => {

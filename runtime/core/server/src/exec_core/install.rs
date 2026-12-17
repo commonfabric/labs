@@ -95,6 +95,20 @@ fn installation(
     Ok((state, vec![]))
 }
 
+/// Reads the installation for one configured view under the live writer.
+pub(crate) fn local_bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Bootstrap> {
+    let Some(bytes) = store.installation(plan.header.lineage)? else {
+        return Ok(Bootstrap::default());
+    };
+    let state = installation(store, &bytes, plan)?.0;
+    Ok(Bootstrap {
+        inputs: state.bindings.into_iter().collect(),
+        members: state.members,
+        rows: state.rows,
+        ..Default::default()
+    })
+}
+
 /// Recovers the root bindings from the same durable installation as the plan.
 pub(crate) fn bindings(store: &Store, plan: &ExecutablePlan) -> HostResult<Bootstrap> {
     let lineage = plan.header.lineage;

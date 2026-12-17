@@ -389,11 +389,174 @@ mod durable {
         )
     }
 
+    fn branch_projection(
+        verified: &VerifiedPlan<'_>,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        columns: &BTreeMap<u32, u32>,
+        row: &mut commonfabric_core_store::instances::InterfaceRow,
+        titles: &[Stored],
+        ceiling: Label,
+        declared: Label,
+    ) -> Result<bool> {
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let session = Session::authenticated(
+            "reader".into(),
+            public.clone(),
+            viewer(&[Atom::User("reader".into()), Atom::User("team".into())]),
+            vec![],
+            vec![],
+            0,
+        );
+        let world = World {
+            existence: [(REL, public.clone())].into(),
+            existence_ceilings: [(REL, labels.intern(ceiling).unwrap())].into(),
+            field_labels: [((REL, KEY), labels.intern(declared).unwrap())].into(),
+            rows: titles
+                .iter()
+                .enumerate()
+                .map(|(n, title)| {
+                    let Stored::Text(bytes) = title else { panic!() };
+                    let value = Datum::new(
+                        Value::Text(Text::from_index_key(bytes).unwrap()),
+                        public.clone(),
+                    );
+                    (
+                        RowKey {
+                            relation: REL,
+                            id: id(n as u32 + 1),
+                        },
+                        Row {
+                            existence: public.clone(),
+                            fields: [(KEY, value)].into(),
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        Projection::reproject(
+            &Evaluator::new(
+                verified,
+                &world,
+                &session,
+                &commonfabric_core_ir::identity::SpaceIdentity::new(&[1; 32]),
+                &Default::default(),
+                &Default::default(),
+            ),
+            VIEW,
+            &mut labels,
+            classes,
+            columns,
+            row,
+        )
+    }
+
+    #[test]
+    fn branch_scan_preserves_membership_ceiling_and_declared_field_class() -> Result<()> {
+        use commonfabric_core_store::labels::LabelStore;
+        let dir = Directory::new();
+        let mut store = dir.open("strict");
+        let plan = plan(0);
+        store.install_plan(&plan)?;
+        let member = Member {
+            instance: id(1),
+            plan: executable_hash(&plan).unwrap(),
+        };
+        let mut plans = Plans::new(1, |_| Ok(Some(encode_executable(&plan).unwrap())));
+        let membership = Label {
+            confidentiality: vec![vec![Atom::User("team".into())]],
+            ..Default::default()
+        };
+        let declared = Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        };
+        let mut combined = membership.clone();
+        combined
+            .confidentiality
+            .extend(declared.confidentiality.clone());
+        let mut classes = LabelStore::open(&store).unwrap();
+        let ids = classes
+            .intern_labels(
+                &mut store,
+                &[
+                    Label::default(),
+                    membership.clone(),
+                    declared.clone(),
+                    combined,
+                ],
+            )
+            .unwrap();
+        interface().commit(&mut store, |interface, w| {
+            put(w, member.instance, 1)?;
+            Ok((
+                (),
+                interface.maintain(w, id(2), member, &mut plans, |verified, _, instance, _| {
+                    Ok(evaluate(verified, instance, text(1)))
+                })?,
+            ))
+        })?;
+        store.read(|snapshot| {
+            let rows = snapshot.projected_interfaces(
+                id(55),
+                Some(TITLE),
+                Some(snapshot.image_positions()?.batch),
+                &[],
+                |_, _| panic!("physical labels bypassed CFC"),
+                |_, columns, row| {
+                    branch_projection(
+                        &plans.load(member.plan)?.verified(),
+                        &classes,
+                        columns,
+                        row,
+                        &[text(2)],
+                        membership.clone(),
+                        declared.clone(),
+                    )
+                },
+            )?;
+            assert_eq!(rows[0].1.existence, ids[1]);
+            assert_eq!(rows[0].1.fields[&TITLE.0].label(), ids[3]);
+            Ok(())
+        })
+    }
+
     #[test]
     fn maintained_member_resolves_fork_edits_and_tombstones_before_ordering() -> Result<()> {
         let dir = Directory::new();
         let mut store = dir.open("members");
-        let plan = plan(0);
+        let mut plan = plan(0);
+        // The exported title belongs to the first row by title on this image.
+        plan.constants[0] = Constant::Value {
+            ty: INT,
+            value: Literal::Int { value: 1 },
+        };
+        let query = plan.queries.get_mut(&QUERY).unwrap();
+        query.nodes.push(QueryNode {
+            row_type: ROW,
+            operator: Operator::Window {
+                from: query.output.clone(),
+                spec: commonfabric_core_ir::plan::Window {
+                    order: vec![
+                        OrderKey {
+                            column: OrderColumn::Field { field: KEY },
+                            direction: Direction::Ascending,
+                        },
+                        OrderKey {
+                            column: OrderColumn::RowIdentity,
+                            direction: Direction::Ascending,
+                        },
+                    ],
+                    anchor: WindowAnchor::Start,
+                    direction: Direction::Ascending,
+                    offset: None,
+                    count: QueryArgument::Constant { id: ConstantId(0) },
+                },
+            },
+        });
+        query.output.node = NodeId(1);
+
         store.install_plan(&plan)?;
         let member = Member {
             instance: id(1),
@@ -472,19 +635,34 @@ mod durable {
         )?;
         assert_eq!(report.durable.batch, batch + 1);
         relation.publish(refresh.unwrap());
-        fork.fields.insert(KEY.0, text(2));
+        fork.fields.insert(KEY.0, text(4));
+        let mut classes = commonfabric_core_store::labels::LabelStore::open(&store).unwrap();
+        classes
+            .intern_labels(&mut store, &[Label::default()])
+            .unwrap();
         store.read(|s| {
             for (at, expected) in [(Some(batch), text(2)), (None, text(3))] {
-                let rows = s.projected_interfaces(id(55), TITLE, at, &[], |key, row| {
-                    assert_eq!(key, SOURCE);
-                    if at.is_some() {
-                        assert_eq!(row, member.instance.as_bytes());
-                        Ok(Some(fork.clone()))
-                    } else {
-                        assert_eq!(row, replacement.instance.as_bytes());
-                        s.get(key, row)
-                    }
-                })?;
+                let rows = s.projected_interfaces(
+                    id(55),
+                    Some(TITLE),
+                    at,
+                    &[],
+                    |_, _| panic!("raw row bypassed evaluator"),
+                    |view, columns, row| {
+                        assert_eq!(row.instance, *member.instance.as_bytes());
+                        assert_eq!(view, VIEW.0);
+                        assert_eq!(columns[&TITLE.0], KEY.0);
+                        branch_projection(
+                            &plans.load(member.plan)?.verified(),
+                            &classes,
+                            columns,
+                            row,
+                            &[fork.fields[&KEY.0].clone(), text(2)],
+                            Label::default(),
+                            Label::default(),
+                        )
+                    },
+                )?;
                 assert_eq!(
                     rows[0].1.fields[&TITLE.0],
                     commonfabric_core_store::instances::InterfaceCell::Value(Labeled {
@@ -496,10 +674,11 @@ mod durable {
             assert!(
                 s.projected_interfaces(
                     id(55),
-                    TITLE,
+                    Some(TITLE),
                     Some(batch),
                     &[*member.instance.as_bytes()],
-                    |_, _| panic!("removed member was read")
+                    |_, _| panic!("removed member was read"),
+                    |_, _, _| panic!("removed member was evaluated")
                 )?
                 .is_empty()
             );
@@ -855,7 +1034,6 @@ mod durable {
                             &mut plans,
                             |_, _, _, _| {
                                 Ok(Projection {
-                                    source: None,
                                     existence: 0,
                                     fields: [(KEY, value)].into(),
                                 })
@@ -1603,7 +1781,6 @@ mod durable {
                         &mut plans,
                         |_, _, _, _| {
                             Ok(Projection {
-                                source: None,
                                 existence: 0,
                                 fields: [(
                                     KEY,
@@ -1869,7 +2046,6 @@ mod durable {
                             &mut plans,
                             |_, _, _, _| {
                                 Ok(Projection {
-                                    source: None,
                                     existence: 0,
                                     fields: [(KEY, Ok(field))].into(),
                                 })

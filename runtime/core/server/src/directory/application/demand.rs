@@ -334,7 +334,7 @@ impl Live {
     ) -> HostResult<Self> {
         let target = call.site.target();
         let time = call.time;
-        self = self.with_ingress(settings)?;
+        self = self.with_ingress()?;
         let Some(Admission::New(entry)) =
             self.application
                 .reserved()?

@@ -74,6 +74,7 @@ pub(super) struct Worker {
     // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
+    asset_position: std::cell::Cell<Option<(u64, u64, i64)>>,
     executable: RefCell<BTreeMap<PlanHash, Executable>>,
     mounts: RefCell<ui::Mounts>,
     pub home: bool,
@@ -127,6 +128,7 @@ struct Executable {
 
 impl Worker {
     pub(super) fn clear_page(&mut self) {
+        self.asset_position.set(None);
         self.page.get_mut().take();
         self.changed = None;
     }
@@ -190,7 +192,20 @@ impl Worker {
         store: &Store,
         hash: PlanHash,
     ) -> HostResult<Arc<crate::http::PlanAssets>> {
-        crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())
+        let position = store.plan_cache_position()?;
+        if self.asset_position.get() == Some(position)
+            && let Some(assets) = self
+                .assets
+                .borrow()
+                .as_ref()
+                .and_then(|entry| entry.for_root(hash))
+        {
+            return Ok(assets);
+        }
+        let assets =
+            crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())?;
+        self.asset_position.set(Some(position));
+        Ok(assets)
     }
 
     pub(super) fn writer_turn(
@@ -247,6 +262,37 @@ impl Worker {
         Ok(())
     }
 
+    pub(super) fn needs_maintenance(&self) -> bool {
+        self.journal.as_ref().is_some_and(|j| {
+            j.pending
+                || self
+                    .admission
+                    .as_ref()
+                    .is_some_and(|a| a.remaining_ingress() <= 8)
+        })
+    }
+
+    pub(super) fn maintain(
+        &mut self,
+        core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
+    ) -> HostResult<()> {
+        if self
+            .admission
+            .as_ref()
+            .is_some_and(|a| a.remaining_ingress() <= 8)
+        {
+            self.admission = Some(core.reserve_application(admission_config())?);
+            #[cfg(feature = "measure")]
+            super::measurement::record(super::measurement::Observation::IngressReplenished);
+        }
+        if let Some(journal) = &mut self.journal
+            && journal.pending
+        {
+            journal.maintain(4096)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn engine(policy: &CreationPolicy) -> HostResult<ExecSpaceCore> {
         let mut core = ExecSpaceCore::new(Default::default(), vec![], Default::default());
         for (target, ceiling) in &policy.outcome_policies {
@@ -279,6 +325,7 @@ impl Worker {
             page: Default::default(),
             last_view: Default::default(),
             assets: Default::default(),
+            asset_position: Default::default(),
             executable: Default::default(),
             mounts: Default::default(),
             home: false,
@@ -469,15 +516,11 @@ impl Live {
 
     /// Reserves application ingress under the exclusive space turn when the
     /// next admission needs it.
-    fn with_ingress(mut self, settings: &CreationPolicy) -> HostResult<Self> {
+    fn with_ingress(mut self) -> HostResult<Self> {
         if self.application.needs_ingress(self.core.store())? {
-            let mut store = self.core.into_store()?;
+            let (mut store, resume) = self.core.into_row_writer()?;
             self.application.admission = Some(admission(&mut store)?);
-            self.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
-                store,
-                settings.sender_role,
-            )?;
-            settings.configure(&mut self.core);
+            self.core = resume(store);
         }
         Ok(self)
     }
@@ -1857,11 +1900,22 @@ pub(crate) fn bind_locked_inputs(
     (resolved == bindings.len()).then_some(())
 }
 
+fn admission_config() -> AdmissionConfig {
+    #[cfg(feature = "measure")]
+    if let Some(&block_size) = super::measurement::INGRESS_BLOCK.get() {
+        return AdmissionConfig {
+            block_size,
+            ..Default::default()
+        };
+    }
+    AdmissionConfig::default()
+}
+
 fn reservations(store: &mut Store) -> HostResult<(AdmissionConfig, IngressReservations<'static>)> {
     // Administration and application turns share the durable ingress bound.
     // Each reserves above it, and the worker gives up what is left of its
     // block once another turn has reserved (`Worker::needs_ingress`).
-    let config = AdmissionConfig::default();
+    let config = admission_config();
     let (bound, append) = journal(store)?;
     let reservations = IngressReservations::open(store, config.block_size, bound, append)?;
     Ok((config, reservations))

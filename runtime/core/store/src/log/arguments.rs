@@ -1,7 +1,7 @@
 //! Stores large admitted values under the same hashes as row fields.
 //! A log reference lives until trim, independently of the row's lifetime.
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use commonfabric_core_oplib::text::Text;
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ enum Piece {
     Inline(#[serde(with = "serde_bytes")] Vec<u8>),
     Bytes(#[serde(with = "serde_bytes")] [u8; 32]),
     Utf16(#[serde(with = "serde_bytes")] [u8; 32]),
+    JsonText(#[serde(with = "serde_bytes")] [u8; 32]),
 }
 
 // A UTF-16 code unit can occupy up to three bytes in a row.
@@ -172,7 +173,11 @@ fn retain(db: &Database, hash: &[u8; 32], bytes: &[u8]) -> Result<()> {
 }
 
 /// Shares large values with row fields under their canonical hashes.
-fn pieces(db: &Database, bytes: &[u8]) -> Result<Vec<Piece>> {
+fn pieces(
+    db: &Database,
+    bytes: &[u8],
+    mut strings: Option<&mut BTreeMap<Vec<u8>, [u8; 32]>>,
+) -> Result<Vec<Piece>> {
     let payloads = Packed::payloads(bytes).unwrap_or_default();
     // An opaque value can itself be a complete wire record. Prefer an
     // exact whole-value match with a row written in this transaction.
@@ -205,6 +210,12 @@ fn pieces(db: &Database, bytes: &[u8]) -> Result<Vec<Piece>> {
         if let Some(hash) = external_hash(stored) {
             retain(db, &hash, stored)?;
             append(db, &mut output, &bytes[start..range.start])?;
+            if utf16
+                && let Some(strings) = strings.as_deref_mut()
+                && let Ok(value) = std::str::from_utf8(stored)
+            {
+                strings.insert(serde_json::to_vec(value).map_err(|_| INVALID)?, hash);
+            }
             output.push(if utf16 {
                 Piece::Utf16(hash)
             } else {
@@ -212,6 +223,39 @@ fn pieces(db: &Database, bytes: &[u8]) -> Result<Vec<Piece>> {
             });
             start = range.end;
         }
+    }
+    append(db, &mut output, &bytes[start..])?;
+    Ok(output)
+}
+
+// The signed transcript includes JSON input strings. Share their argument
+// blobs only for byte-exact encodings, retaining the original signature even
+// when a client uses a different escape spelling.
+fn evidence_pieces(
+    db: &Database,
+    bytes: &[u8],
+    strings: &BTreeMap<Vec<u8>, [u8; 32]>,
+) -> Result<Vec<Piece>> {
+    let mut output = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte == b'"' && !escaped {
+            if let Some(begin) = quote
+                && let Some(hash) = strings.get(&bytes[begin..=i])
+            {
+                append(db, &mut output, &bytes[start..begin])?;
+                let data = fetch_blob(db, hash)?.ok_or(INVALID)?;
+                retain(db, hash, &data)?;
+                output.push(Piece::JsonText(*hash));
+                start = i + 1;
+                quote = None;
+            } else {
+                quote = Some(i);
+            }
+        }
+        escaped = byte == b'\\' && !escaped;
     }
     append(db, &mut output, &bytes[start..])?;
     Ok(output)
@@ -256,9 +300,23 @@ pub(crate) fn store(db: &Database, record: &mut BatchRecord) -> Result<Vec<u8>> 
         return Ok(record.encode()?);
     }
     let mut inputs = Vec::new();
-    for arg in values(record, evidence) {
-        let stored = rmp_serde::to_vec(&(arg.len(), pieces(db, arg)?)).map_err(|_| INVALID)?;
-        inputs.push(std::mem::replace(arg, stored));
+    for event in &mut record.events {
+        let mut strings = BTreeMap::new();
+        let reviewed = event
+            .evidence
+            .as_ref()
+            .is_some_and(|v| v.starts_with(b"CFRE\x01"));
+        for arg in &mut event.arguments {
+            let value = &mut arg.value;
+            let parts = pieces(db, value, reviewed.then_some(&mut strings))?;
+            let stored = rmp_serde::to_vec(&(value.len(), parts)).map_err(|_| INVALID)?;
+            inputs.push(std::mem::replace(value, stored));
+        }
+        if evidence && let Some(value) = &mut event.evidence {
+            let parts = evidence_pieces(db, value, &strings)?;
+            let stored = rmp_serde::to_vec(&(value.len(), parts)).map_err(|_| INVALID)?;
+            inputs.push(std::mem::replace(value, stored));
+        }
     }
     let encoded = codec::encode_external(record, evidence)?;
     for (arg, input) in values(record, evidence).zip(inputs) {
@@ -283,12 +341,15 @@ pub(super) fn restore(
         for piece in pieces {
             match piece {
                 Piece::Inline(data) => bytes.extend(data),
-                Piece::Bytes(hash) | Piece::Utf16(hash) => {
+                Piece::Bytes(hash) | Piece::Utf16(hash) | Piece::JsonText(hash) => {
                     hashes.push(hash);
                     // Trimming needs only the references, even for a large batch.
                     let Some(db) = db else { continue };
                     let data = fetch_blob(db, &hash)?.ok_or(INVALID)?;
-                    if matches!(piece, Piece::Utf16(_)) {
+                    if matches!(piece, Piece::JsonText(_)) {
+                        let text = std::str::from_utf8(&data).map_err(|_| INVALID)?;
+                        serde_json::to_writer(&mut bytes, text).map_err(|_| INVALID)?;
+                    } else if matches!(piece, Piece::Utf16(_)) {
                         let text = Text::from_index_key(&data).map_err(|_| INVALID)?;
                         bytes.extend(text.to_utf16().into_iter().flat_map(u16::to_le_bytes));
                     } else {

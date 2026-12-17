@@ -88,8 +88,6 @@ impl<F: FnMut(PlanHash) -> Result<Option<Vec<u8>>>> Plans<F> {
 
 /// A verified member's export at the writer's current position.
 pub struct Projection {
-    /// Physical source of a direct row projection, when the export preserves identity.
-    pub source: Option<(commonfabric_core_store::schema::RelationKey, Id)>,
     pub existence: u32,
     pub fields: BTreeMap<FieldId, ResultField>,
 }
@@ -248,24 +246,20 @@ impl Interface {
                 .map(|(&id, f)| (id, f.kind))
                 .collect();
             self.index(writer, occurrence, Some(&row))?;
-            let source = projection.source.map(|(key, id)| {
-                commonfabric_core_store::instances::InterfaceSource {
-                    lineage: key.lineage.0,
-                    relation: key.relation.0,
-                    row: *id.as_bytes(),
-                    columns: map
-                        .iter()
-                        .map(|(local, remote)| (local.0, remote.0))
-                        .collect(),
-                }
-            });
+            let binding = commonfabric_core_store::instances::InterfaceBinding::View {
+                view: self.view.0,
+                columns: map
+                    .iter()
+                    .map(|(local, remote)| (local.0, remote.0))
+                    .collect(),
+            };
             writer.write_interface(
                 self.collection,
                 occurrence,
                 &row,
                 &kinds,
                 &Vec::from_iter(inputs),
-                source,
+                (None, binding),
             )?;
             Ok(Refresh {
                 occurrence,
@@ -521,6 +515,79 @@ impl Projection {
         counters: &mut crate::eval::EvalCounters,
         mut class: impl FnMut(&TimedLabel) -> Result<u32>,
     ) -> Result<Self> {
+        Self::evaluate_with(
+            evaluator,
+            view,
+            labels,
+            budget,
+            counters,
+            false,
+            |_, label| class(label),
+        )?
+        .ok_or(Error::Format("Missing member projection"))
+    }
+
+    /// Recomputes the export with the same CFC checks as maintenance. Empty
+    /// results can disappear only when the caller may observe their absence.
+    pub fn reproject(
+        evaluator: &crate::eval::Evaluator<'_>,
+        view: ViewId,
+        labels: &mut LabelDictionary,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        columns: &BTreeMap<u32, u32>,
+        row: &mut InterfaceRow,
+    ) -> Result<bool> {
+        let unavailable = || Error::Format("Unavailable branch member");
+        let Some(mut current) = Self::evaluate_with(
+            evaluator,
+            view,
+            labels,
+            1_000_000,
+            &mut Default::default(),
+            true,
+            |dictionary, label| {
+                classes
+                    .find_class(dictionary.resolve(label).map_err(|_| unavailable())?)
+                    .ok_or_else(unavailable)
+            },
+        )?
+        else {
+            if classes.class_shape(row.existence) != labels.resolve(&labels.public()).ok() {
+                return Err(unavailable());
+            }
+            return Ok(false);
+        };
+        let join = |old, new| {
+            let a = classes.class_shape(old).ok_or_else(unavailable)?;
+            let b = classes.class_shape(new).ok_or_else(unavailable)?;
+            classes.find_class(&a.join(b)).ok_or_else(unavailable)
+        };
+        row.existence = join(row.existence, current.existence)?;
+        if columns.is_empty() || columns.keys().ne(row.fields.keys()) {
+            return Err(unavailable());
+        }
+        for (&local, &remote) in columns {
+            let cell = row.fields.get_mut(&local).ok_or_else(unavailable)?;
+            let mut value = current
+                .fields
+                .remove(&FieldId(remote))
+                .ok_or_else(unavailable)?
+                .map_err(|_| unavailable())?;
+            value.label = join(cell.label(), value.label)?;
+            *cell = InterfaceCell::Value(value);
+        }
+        Ok(true)
+    }
+
+    fn evaluate_with(
+        evaluator: &crate::eval::Evaluator<'_>,
+        view: ViewId,
+        labels: &mut LabelDictionary,
+        budget: u64,
+        counters: &mut crate::eval::EvalCounters,
+        branch: bool,
+        mut class: impl FnMut(&LabelDictionary, &TimedLabel) -> Result<u32>,
+    ) -> Result<Option<Self>> {
         let plan = evaluator.plan();
         let export = plan
             .interface
@@ -535,8 +602,10 @@ impl Projection {
                 .map_err(|_| Error::Format("Invalid member label"))
         };
         let (existence, row) = match output {
+            Err(_) if branch => return Err(Error::Format("Branch member query failed")),
             Err(reason) => (reason.label.clone(), Err(reason.reason)),
             Ok(mut output) => match output.rows.len() {
+                0 if branch && output.existence == labels.public() => return Ok(None),
                 0 => (output.existence, Err(Reason::Syncing)),
                 1 => {
                     let row = output.rows.pop().unwrap();
@@ -549,7 +618,7 @@ impl Projection {
         for column in export.fields.values() {
             let field = column.field;
             let result = match &row {
-                Err(reason) => Err((class(&existence)?, reason.clone())),
+                Err(reason) => Err((class(labels, &existence)?, reason.clone())),
                 Ok(row) => {
                     let value = row
                         .field(field)
@@ -560,7 +629,7 @@ impl Projection {
                         label = join(labels, &label, &part.label)?;
                         pending.extend(part.children());
                     }
-                    let label = class(&label)?;
+                    let label = class(labels, &label)?;
                     if let Some(reason) = Unavailable::from_datum(value) {
                         Err((label, reason.reason))
                     } else {
@@ -572,27 +641,9 @@ impl Projection {
             };
             fields.insert(field, result);
         }
-        Ok(Self {
-            source: match (plan.queries[&plan.views[&view].query].nodes.as_slice(), row) {
-                (
-                    [
-                        QueryNode {
-                            operator: Operator::Scan { relation },
-                            ..
-                        },
-                    ],
-                    Ok(row),
-                ) => Some((
-                    commonfabric_core_store::schema::RelationKey {
-                        lineage: plan.header.lineage,
-                        relation: *relation,
-                    },
-                    row.id,
-                )),
-                _ => None,
-            },
-            existence: class(&existence)?,
+        Ok(Some(Self {
+            existence: class(labels, &existence)?,
             fields,
-        })
+        }))
     }
 }

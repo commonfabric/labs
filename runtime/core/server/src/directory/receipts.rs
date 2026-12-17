@@ -398,25 +398,25 @@ impl Live {
         compiled: &super::source::Compilations,
         verb: SpaceVerbId,
         presented: Option<Presentation>,
-    ) -> HostResult<Outcome> {
+    ) -> HostResult<(Outcome, Option<bool>)> {
         if m.plan.is_some_and(|hash| hash != super::views::plan().0)
             || m.owning_row.is_some()
             || !m.dependencies.is_empty()
             || m.client_event_id.len() < 16
             || !matches!(m.session_values.as_slice(), [] | [0, 0, 0, 0])
         {
-            return Ok(rejected(ReasonClass::Invalid));
+            return Ok((rejected(ReasonClass::Invalid), None));
         }
         let actor = peer.session.principal;
         if let Some(id) = branch {
             if verb != SpaceVerbId::Remove || self.branch(peer, id).is_none() {
-                return Ok(rejected(ReasonClass::NotFound));
+                return Ok((rejected(ReasonClass::NotFound), None));
             }
             if let Some(r) = self
                 .branch_receipt(actor, id, &m.client_event_id)
                 .map_err(|_| "Cannot read branch receipt")?
             {
-                return Ok(Outcome::Receipt(Box::new(r)));
+                return Ok((Outcome::Receipt(Box::new(r)), None));
             }
         } else if verb != SpaceVerbId::Redeem
             && let Some(r) = self.core.store().space_receipt(
@@ -425,7 +425,7 @@ impl Live {
                 &m.client_event_id,
             )?
         {
-            return Ok(Outcome::Receipt(Box::new(r)));
+            return Ok((Outcome::Receipt(Box::new(r)), None));
         }
         let guarded = branch.is_none() && matches!(m.handler, 1..=8 | 19 | 20);
         let previous = guarded
@@ -433,74 +433,64 @@ impl Live {
                 super::restore::Journal::begin(&mut self.application.journal, self.core.store())
             })
             .transpose()?;
-        let outcome = (|| {
-            self.core.set_authenticated_call(
-                Call {
-                    instance: self.instance,
-                    key: m.client_event_id.clone(),
-                    digest: presented
-                        .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-                    created: m.created_at_ms as i64,
-                    provenance: peer.provenance(),
-                },
-                peer.verified.invocation_proof(m),
-            );
-            let result = self.execute_space(peer, m, branch, compiled, presented);
-            self.core.set_call(None);
-            let receipt = match result {
-                Ok(r) => r,
-                Err(
-                    AdminError::Store(e)
-                    | AdminError::History(commonfabric_core_store::history::Error::Store(e)),
-                ) => return Err(e.into()),
-                Err(e) => {
-                    let class = match e {
-                        AdminError::Refused(c) => c,
-                        AdminError::Save(r) => r.class(),
-                        _ => ReasonClass::Guard,
-                    };
-                    if branch.is_some()
-                        || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
-                    {
-                        return Ok(rejected(class));
-                    }
-                    self.core.set_authenticated_call(
-                        Call {
-                            instance: self.instance,
-                            key: m.client_event_id.clone(),
-                            digest: presented
-                                .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-                            created: m.created_at_ms as i64,
-                            provenance: peer.provenance(),
-                        },
-                        peer.verified.invocation_proof(m),
-                    );
-                    let refusal = self.core.refuse(actor, verb, class, now() as i64);
-                    self.core.set_call(None);
-                    refusal?
+        self.core.set_authenticated_call(
+            Call {
+                instance: self.instance,
+                key: m.client_event_id.clone(),
+                digest: presented.map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                created: m.created_at_ms as i64,
+                provenance: peer.provenance(),
+            },
+            peer.verified.invocation_proof(m),
+        );
+        let result = self.execute_space(peer, m, branch, compiled, presented);
+        self.core.set_call(None);
+        let receipt = match result {
+            Ok(r) => r,
+            Err(
+                AdminError::Store(e)
+                | AdminError::History(commonfabric_core_store::history::Error::Store(e)),
+            ) => return Err(e.into()),
+            Err(e) => {
+                let class = match e {
+                    AdminError::Refused(c) => c,
+                    AdminError::Save(r) => r.class(),
+                    _ => ReasonClass::Guard,
+                };
+                if branch.is_some() || matches!(class, ReasonClass::Invalid | ReasonClass::NotFound)
+                {
+                    return Ok((rejected(class), previous));
                 }
-            };
-            let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
-            if guarded && matches!(receipt.disposition, call::Disposition::Committed { .. }) {
-                if verb == SpaceVerbId::Leave {
-                    super::restore::Journal::append(
-                        &mut self.application.journal,
-                        self.core.store(),
-                        positions.batch,
-                    )?;
-                } else {
-                    super::restore::capture(self.core.store(), self.instance)?;
-                }
+                self.core.set_authenticated_call(
+                    Call {
+                        instance: self.instance,
+                        key: m.client_event_id.clone(),
+                        digest: presented
+                            .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                        created: m.created_at_ms as i64,
+                        provenance: peer.provenance(),
+                    },
+                    peer.verified.invocation_proof(m),
+                );
+                let refusal = self.core.refuse(actor, verb, class, now() as i64);
+                self.core.set_call(None);
+                refusal?
             }
-            self.position = positions.space_position + 1;
-            Ok(Outcome::Receipt(Box::new(receipt)))
-        })();
-        if outcome.is_ok()
-            && let Some(previous) = previous
-        {
-            super::restore::Journal::complete(&mut self.application.journal, previous);
+        };
+        let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
+        if guarded && matches!(receipt.disposition, call::Disposition::Committed { .. }) {
+            if verb == SpaceVerbId::Leave {
+                super::restore::Journal::append(
+                    &mut self.application.journal,
+                    self.core.store(),
+                    positions.batch,
+                )?;
+            } else {
+                super::restore::capture(self.core.store(), self.instance)?;
+            }
         }
-        outcome
+        self.position = positions.space_position + 1;
+        Ok((Outcome::Receipt(Box::new(receipt)), previous))
     }
 
     fn execute_space(
