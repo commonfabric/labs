@@ -1715,6 +1715,25 @@ export const rows = test("stored rows", t => {
 }
 
 #[test]
+fn mapped_records_keep_fields_after_an_undefined_value() {
+    let dir = scenario(
+        r#"import { pattern, type PatternState } from "@commonfabric/pattern-language";
+type State = { items: { b: string; c: string }[] };
+export default pattern((s: PatternState<State>) => ({
+  records: s.items.map(i => ({ a: undefined, b: i.b, c: i.c })),
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("mapped records", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [{ b: "B", c: "C" }] });
+  return [ada.sees(app.records, [{ a: undefined, b: "B", c: "C" }])];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
 fn reads_an_appended_row_with_typed_literals_and_a_default() {
     let dir = scenario(
         r#"import { BlobRef, Default, handler, pattern, PatternState } from "@commonfabric/pattern-language";

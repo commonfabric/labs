@@ -321,10 +321,20 @@ pub(super) fn project(plan: &ExecutablePlan, ty: TypeId, v: &Datum, shape: &Shap
                 return Err("expected a record export".into());
             };
             let mut record = serde_json::Map::new();
-            for ((name, shape), (id, field)) in fs.iter().zip(fields) {
+            let mut slots = fields.iter();
+            for (name, shape) in fs {
+                // Tests can name an inferred `undefined` field, but only
+                // fields with a payload occupy slots in the lowered record.
+                if matches!(shape, Shape::Undefined) {
+                    continue;
+                }
+                let (id, field) = slots.next().ok_or("missing record export slot")?;
                 if let Some(v) = vs.get(id) {
                     record.insert(name.clone(), project(plan, field.ty, v, shape)?);
                 }
+            }
+            if slots.next().is_some() {
+                return Err("unexpected record export slot".into());
             }
             Json::Object(record)
         }
