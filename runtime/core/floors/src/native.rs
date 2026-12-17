@@ -50,7 +50,11 @@ fn selects(key: &str, floor: &str) -> bool {
 
 impl Run<'_> {
     fn includes(&self, floor: &str) -> bool {
-        self.selectors.is_empty() || self.selectors.iter().any(|key| selects(key, floor))
+        if self.selectors.is_empty() {
+            // The default smoke report accepts timings. F42 measures bytes.
+            return floor != "F42";
+        }
+        self.selectors.iter().any(|key| selects(key, floor))
     }
 
     fn measure<T>(
@@ -643,20 +647,25 @@ pub(super) fn run() -> Result<()> {
 }
 
 #[cfg(test)]
-#[test]
-fn native_floors_agree_with_their_oracles() -> Result<()> {
+fn collect_floors(selectors: Vec<String>) -> Result<BTreeMap<String, serde_json::Value>> {
     use std::cell::RefCell;
 
     let records = RefCell::new(BTreeMap::new());
     run_selected(&Run {
         samples: 2,
-        selectors: Vec::new(),
+        selectors,
         emit: &|record| {
             let name = record["floor"].as_str().unwrap().to_owned();
             assert!(records.borrow_mut().insert(name, record).is_none());
         },
     })?;
-    let records = records.into_inner();
+    Ok(records.into_inner())
+}
+
+#[test]
+fn native_floors_agree_with_their_oracles() -> Result<()> {
+    let records = collect_floors(Vec::new())?;
+    assert!(!records.contains_key("F42"));
     for (floor, counter, count) in [
         ("F7", "rowsWritten", 100),
         ("F7-51", "rowsWritten", 51),
@@ -699,6 +708,13 @@ fn native_floors_agree_with_their_oracles() -> Result<()> {
             "{floor}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn explicit_f42_emits_only_the_viewer_memory_measurement() -> Result<()> {
+    let records = collect_floors(vec!["F42".into()])?;
+    assert_eq!(records.len(), 1);
     let memory = &records["F42"];
     assert_eq!(memory["count"], 1);
     assert!(memory.get("samples").is_none());
