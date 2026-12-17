@@ -189,6 +189,7 @@ impl Live {
 }
 
 pub(super) struct ReadLane {
+    pub receipts: crate::exec_core::Receipts,
     pub reader: commonfabric_core_store::binding::Reader,
     pub generation: u64,
     pub journal_gap_gen: u64,
@@ -356,6 +357,7 @@ impl Drop for Turn {
                 && let Ok(reader) = live.core.store().reader()
             {
                 *readers = Some(ReadLane {
+                    receipts: live.application.receipts.for_reader(),
                     reader,
                     generation: live.generation,
                     journal_gap_gen: live.journal_gap_gen,

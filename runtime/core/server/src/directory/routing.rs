@@ -353,47 +353,20 @@ struct ActiveEdit {
     key: BurstKey,
     writer: Weak<Peer>,
     role: Option<Role>,
-    opened: tokio::time::Instant,
+    setter: Option<super::application::Setter>,
     message: crate::protocol::EventMessage,
 }
 
 pub(super) struct Provisional {
     edits: Vec<ActiveEdit>,
-    previews: BTreeMap<Vec<BurstKey>, Option<Projection>>,
+    base: Option<Box<super::application::Preview>>,
     viewer_role: Option<Role>,
     window: Window,
 }
 
 impl Provisional {
-    // A verified setter replaces one statically bound field. The last step
-    // of each handler determines its contribution to the shared preview.
-    fn contributors<'a>(
-        edits: impl DoubleEndedIterator<Item = &'a ActiveEdit>,
-    ) -> Vec<&'a ActiveEdit> {
-        let mut handlers = BTreeSet::new();
-        let mut edits: Vec<_> = edits
-            .rev()
-            .filter(|edit| handlers.insert(edit.message.handler))
-            .collect();
-        edits.reverse();
-        edits
-    }
-
-    fn active<'a>(&'a self, live: &'a Live) -> impl DoubleEndedIterator<Item = &'a ActiveEdit> {
-        self.edits.iter().filter(|edit| {
-            edit.writer.upgrade().is_some_and(|writer| {
-                writer.direct()
-                    && writer.access(live) == edit.role
-                    && edit.role.is_some_and(Role::can_write)
-                    && writer.ids.lock().unwrap().permits(&edit.message)
-            })
-        })
-    }
-
-    // Cache only checked projections for this viewer and durable base.
-    // Each setter can survive a disconnect. For distinct handlers, also
-    // prepare their combined effects in deadline order. Expiry does no
-    // snapshot work, even when maintenance pauses admission (STORE-89).
+    // Refresh the checked base and independent replacements together on
+    // each edit and durable rebase. Expiration can remove any subset.
     fn project(
         &mut self,
         live: &Live,
@@ -401,74 +374,48 @@ impl Provisional {
         demand: &Demand,
         sub: u32,
     ) -> Option<Projection> {
+        self.base = demand
+            .application
+            .as_ref()?
+            .preview(live, viewer)
+            .map(Box::new);
         self.viewer_role = viewer.read_access(live);
+        let directory = live.application.directory.upgrade()?;
         for edit in &mut self.edits {
-            edit.role = edit.writer.upgrade().and_then(|writer| writer.access(live));
+            edit.setter = edit.writer.upgrade().and_then(|writer| {
+                edit.role = writer.access(live);
+                live.speculative_setter(&writer, &edit.message, &directory.policy)
+            });
         }
-        let mut previews = BTreeMap::new();
-        let mut prepare = |edits: &[&ActiveEdit]| {
-            let keys = edits.iter().map(|e| e.key).collect();
-            previews
-                .entry(keys)
-                .or_insert_with(|| Self::render(live, viewer, demand, sub, edits));
-        };
-        let mut remaining: Vec<_> = self.active(live).collect();
-        for &edit in &remaining {
-            prepare(&[edit]);
-        }
-        while let Some(first) = remaining.iter().min_by_key(|edit| edit.opened) {
-            let opened = first.opened;
-            let edits = Self::contributors(remaining.iter().copied());
-            if edits.len() <= 1 {
-                break;
-            }
-            prepare(&edits);
-            remaining.retain(|edit| edit.opened > opened);
-        }
-        self.previews = previews;
-        self.cached(live, viewer)
+        self.cached(live, viewer, demand, sub)
     }
 
-    fn cached(&self, live: &Live, viewer: &Peer) -> Option<Projection> {
+    fn cached(&self, live: &Live, viewer: &Peer, demand: &Demand, sub: u32) -> Option<Projection> {
         if !self.viewer_role?.can_read()
             || viewer.read_access(live) != self.viewer_role
             || viewer.verified.live(crate::lifecycle::now()).is_err()
         {
             return None;
         }
-        let keys: Vec<_> = Self::contributors(self.active(live))
-            .iter()
-            .map(|e| e.key)
-            .collect();
-        self.previews.get(&keys)?.clone()
-    }
-
-    fn render(
-        live: &Live,
-        viewer: &Peer,
-        demand: &Demand,
-        sub: u32,
-        edits: &[&ActiveEdit],
-    ) -> Option<Projection> {
-        let directory = live.application.directory.upgrade()?;
         let mut prefix = super::application::Prefix::new();
-        for edit in edits {
-            let Some(writer) = edit.writer.upgrade().filter(|w| w.active()) else {
-                continue;
-            };
-            if let Some((key, row)) =
-                live.speculative_setter(&writer, &edit.message, &directory.policy, &prefix)
+        for edit in &self.edits {
+            if let Some(setter) = &edit.setter
+                && let Some(writer) = edit.writer.upgrade()
+                && writer.direct()
+                && writer.access(live) == edit.role
+                && edit.role.is_some_and(Role::can_write)
+                && writer.ids.lock().unwrap().permits(&edit.message)
             {
-                prefix.insert((key, row.id), row);
+                setter.apply(&mut prefix);
             }
         }
         if prefix.is_empty() {
             return None;
         }
-        let rows = demand
-            .application
+        let rows = self
+            .base
             .as_ref()?
-            .preview(live, viewer, demand, sub, prefix)?;
+            .render(live, viewer, demand, sub, prefix)?;
         Some(Projection {
             rows,
             spans: vec![],
@@ -555,7 +502,7 @@ impl Shared {
             dependencies: vec![],
             session_values: vec![],
         };
-        live.speculative_setter(peer, &message, &self.policy, &Default::default())?;
+        live.speculative_setter(peer, &message, &self.policy)?;
         let mut subscribers = std::mem::take(&mut live.subscribers);
         for subscriber in subscribers.values_mut() {
             let Some(viewer) = subscriber.peer.upgrade() else {
@@ -581,7 +528,7 @@ impl Shared {
                     .take()
                     .unwrap_or_else(|| Provisional {
                         edits: vec![],
-                        previews: BTreeMap::new(),
+                        base: None,
                         viewer_role: None,
                         window: Window::new(
                             positions,
@@ -592,15 +539,10 @@ impl Shared {
                         ),
                     });
                 let key = (peer.id, o.burst_id);
-                let opened = overlay
-                    .edits
-                    .iter()
-                    .position(|e| e.key == key)
-                    .map(|i| overlay.edits.remove(i).opened)
-                    .unwrap_or_else(tokio::time::Instant::now);
+                overlay.edits.retain(|edit| edit.key != key);
                 overlay.edits.push(ActiveEdit {
                     key,
-                    opened,
+                    setter: None,
                     role: None,
                     writer: Arc::downgrade(peer),
                     message: message.clone(),
@@ -639,7 +581,7 @@ impl Shared {
                 let n = p.edits.len();
                 p.edits.retain(|e| e.key != (peer.id, burst));
                 if p.edits.len() != n {
-                    let preview = p.cached(live, &viewer);
+                    let preview = p.cached(live, &viewer, demand, sub);
                     changes.extend(p.update(preview).and_then(|c| Provisional::change(sub, c)));
                 }
                 if !p.edits.is_empty() {
@@ -2422,8 +2364,8 @@ impl Shared {
             return Ok(());
         }
         let access = membership.unwrap_or(Role::Sender);
-        // Branch receipts come from a private journal pinned by its open
-        // branch. Advancing ordinary retention would open another snapshot.
+        // A resolved branch query includes misses and denials. Advancing
+        // ordinary retention here could block burst expiration on a snapshot.
         if matches!(request, Request::View(ClientMessage::Event(_), _))
             || matches!(request, Request::Outcome(_)) && admission.branch_outcome.is_none()
         {

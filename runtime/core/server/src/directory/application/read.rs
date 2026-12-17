@@ -43,7 +43,6 @@ impl Pending {
 }
 
 pub(crate) struct Read {
-    preview: super::Prefix,
     pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) lease: crate::exec_core::WindowLease,
     // Hold the worker's verification cache entry for this subscription.
@@ -271,7 +270,6 @@ impl Read {
             return None;
         }
         Some(Self {
-            preview: Default::default(),
             overlay: None,
             lease: Default::default(),
             instance,
@@ -327,44 +325,69 @@ impl Read {
         self.deferred
     }
 
-    /// Run the same delivery and clearance checks against a private recipient.
-    /// The next confirmed delta must still compare against the durable image.
-    pub(in crate::directory) fn preview(
+    fn subscription(
         &self,
         live: &Live,
-        peer: &Peer,
         demand: &Demand,
         sub: u32,
-        rows: super::Prefix,
-    ) -> Option<Vec<u8>> {
-        if self.browser.is_some() || demand.branch.is_some() || !self.dependencies.is_empty() {
+    ) -> Option<client::BrowserSubscription> {
+        let ViewWindow { cursor, count } = &demand.window;
+        if *count > 65536 {
             return None;
         }
-        let mut shadow = Self {
-            preview: rows,
-            overlay: None,
-            lease: Default::default(),
-            instance: self.instance,
-            hash: self.hash,
-            _plan: self._plan.clone(),
-            session_independent: self.session_independent,
-            destinations: Default::default(),
-            grouped: Default::default(),
-            initial: None,
-            slot: self.slot,
-            browser: None,
-            delivery: self.delivery.clone(),
-            recipient: self.recipient.clone(),
-            positions: self.positions,
-            unchanged: false,
-            deferred: false,
-            upstream: Default::default(),
-            dependencies: Default::default(),
-            limit: None,
-        };
-        let bytes = shadow.release(live, peer, demand, sub, &mut Dictionaries::default(), true)?;
-        (shadow.positions == self.positions && !shadow.unchanged && shadow.dependencies.is_empty())
-            .then_some(bytes)
+        Some(client::BrowserSubscription {
+            id: sub,
+            space: live.core.space_id().to_vec(),
+            instance: self.instance.to_vec(),
+            plan: self.hash,
+            view: self.slot,
+            params: commonfabric_core_abi::view_parameters(&demand.parameters)?,
+            window: commonfabric_core_exec::subs::ViewWindow {
+                after: if cursor.is_empty() {
+                    None
+                } else {
+                    Some(Id::from_bytes(cursor.as_slice().try_into().ok()?))
+                },
+                count: Some(*count),
+            },
+        })
+    }
+
+    /// Captures the complete local input to the view. An indexed page can
+    /// omit rows that enter the window after a setter changes its ordering.
+    pub(in crate::directory) fn preview(&self, live: &Live, peer: &Peer) -> Option<Preview> {
+        use commonfabric_core_ir::plan::RowSetMode;
+        if self.browser.is_some() || self.delivery.is_none() || !self.dependencies.is_empty() {
+            return None;
+        }
+        let installed = self.current(live, peer, None)?;
+        let plan = &installed.plan;
+        let mut execution = live.execution();
+        execution.capture_provider = true;
+        let skip = plan.queries[&plan.views[&self.slot].query].row_set_mode == RowSetMode::Skip;
+        let mut base = execution.project_for(
+            peer.session.principal,
+            Some(peer),
+            self.instance,
+            &installed,
+            skip,
+        )?;
+        if !base.dependencies.is_empty()
+            || !base.seeks.is_empty()
+            || !base.borrowed.is_empty()
+            || !base.external_fields.is_empty()
+        {
+            return None;
+        }
+        let rows = base.provider_rows.take()?;
+        Some(Preview {
+            checked: live.application.checked(&installed)?,
+            classes: base.portable_classes(&rows)?,
+            rows,
+            policy: base.policy,
+            session: base.session,
+            positions: base.positions,
+        })
     }
 
     pub fn release(
@@ -444,26 +467,8 @@ impl Read {
             checked = live.application.checked(&installed)?;
             checked.verified()
         };
+        let request = self.subscription(live, demand, sub)?;
         let ViewWindow { cursor, count } = &demand.window;
-        if *count > 65536 {
-            return None;
-        }
-        let request = client::BrowserSubscription {
-            id: sub,
-            space: live.core.space_id().to_vec(),
-            instance: self.instance.to_vec(),
-            plan: installed.hash,
-            view: self.slot,
-            params: commonfabric_core_abi::view_parameters(&demand.parameters)?,
-            window: commonfabric_core_exec::subs::ViewWindow {
-                after: if cursor.is_empty() {
-                    None
-                } else {
-                    Some(Id::from_bytes(cursor.as_slice().try_into().ok()?))
-                },
-                count: Some(*count),
-            },
-        };
         let skip = self.browser.is_some()
             || plan.queries[&plan.views[&self.slot].query].row_set_mode
                 == commonfabric_core_ir::plan::RowSetMode::Skip;
@@ -496,30 +501,6 @@ impl Read {
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 let mut projection =
                     live.projection_of(peer, self.instance, &installed, skip, named, &windows)?;
-                if !self.preview.is_empty() {
-                    if !projection.seeks.is_empty()
-                        || !projection.borrowed.is_empty()
-                        || !projection.external_fields.is_empty()
-                    {
-                        return None;
-                    }
-                    client::update_rows(
-                        &mut projection.world,
-                        &projection.policy,
-                        plan,
-                        self.preview
-                            .iter()
-                            .map(|((key, _), row)| client::ConfirmedRow {
-                                relation: key.relation,
-                                row: row.clone().into(),
-                            })
-                            .collect(),
-                        &Default::default(),
-                        &projection.labels.public(),
-                        &Default::default(),
-                    )
-                    .ok()?;
-                }
                 if scan.is_some() {
                     projection.search = scan.take();
                 }
@@ -830,40 +811,16 @@ impl Read {
         let window = request.window.clone();
         let subscription = request;
         let (mut bytes, next, unchanged) = if delta {
-            let edits = views::diff(self.recipient.views(sub)?, &image);
-            let unchanged = edits.values().all(|changes| changes.is_empty());
-            let frame = client::Frame {
-                sequence: 1,
-                plans: vec![],
-                settlements: vec![],
-                deltas: vec![client::ConfirmedDelta {
-                    subscription: sub,
-                    request_id: Some(demand.request),
-                    window: Some(window),
-                    policy: Some(policy.clone()),
-                    space_position: positions.space,
-                    user_position: positions.user,
-                    edits: vec![],
-                }],
-            };
-            let checked = CheckedFrame::check_views(
-                &frame,
+            self.checked_delta(
+                peer,
+                sub,
+                demand.request,
+                window,
+                positions,
+                release,
                 &classes,
-                &self.recipient,
-                &[(sub, release)].into(),
-                [(sub, edits)].into(),
-            )
-            .ok()?;
-            let ServerMessage::Frame(mut f) = ServerMessage::decode(
-                &commonfabric_core_abi::encode_frame_for(&checked, &|label| {
-                    peer.verified.redact(label.clone())
-                })?,
-            )
-            .ok()?
-            else {
-                return None;
-            };
-            (f.deltas.pop()?.delta, checked.into_recipient(), unchanged)
+                &image,
+            )?
         } else {
             let first = client::First {
                 sequence: 1,
@@ -922,6 +879,54 @@ impl Read {
         self.positions = positions;
         self.recipient = next;
         Some(Released::Ready(bytes))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn checked_delta(
+        &self,
+        peer: &Peer,
+        sub: u32,
+        request: u32,
+        window: commonfabric_core_exec::subs::ViewWindow,
+        positions: Positions,
+        release: Release<'_>,
+        classes: &[(u32, commonfabric_core_kernel::Label)],
+        image: &views::Image,
+    ) -> Option<(Vec<u8>, Recipient, bool)> {
+        let edits = views::diff(self.recipient.views(sub)?, image);
+        let unchanged = edits.values().all(|changes| changes.is_empty());
+        let frame = client::Frame {
+            sequence: 1,
+            plans: vec![],
+            settlements: vec![],
+            deltas: vec![client::ConfirmedDelta {
+                subscription: sub,
+                request_id: Some(request),
+                window: Some(window),
+                policy: Some(release.policy.clone()),
+                space_position: positions.space,
+                user_position: positions.user,
+                edits: vec![],
+            }],
+        };
+        let checked = CheckedFrame::check_views(
+            &frame,
+            classes,
+            &self.recipient,
+            &[(sub, release)].into(),
+            [(sub, edits)].into(),
+        )
+        .ok()?;
+        let ServerMessage::Frame(mut f) = ServerMessage::decode(
+            &commonfabric_core_abi::encode_frame_for(&checked, &|label| {
+                peer.verified.redact(label.clone())
+            })?,
+        )
+        .ok()?
+        else {
+            return None;
+        };
+        Some((f.deltas.pop()?.delta, checked.into_recipient(), unchanged))
     }
 
     /// Evaluates the view over one projection and checks what the recipient
@@ -995,18 +1000,8 @@ impl Read {
             &mut image,
             dependencies,
         )?;
-        for packed in image.values() {
-            if !peer.verified.admits_label(&packed.existence)
-                || packed.rows.iter().chain(packed.support.values()).any(|r| {
-                    !peer.verified.admits_label(&r.label)
-                        || r.fields
-                            .values()
-                            .flat_map(|f| &f.labels)
-                            .any(|l| !peer.verified.admits_label(l))
-                })
-            {
-                return None;
-            }
+        if !admits_image(peer, &image) {
+            return None;
         }
         // Check direct editor copies against session defaults, as on a
         // browser mount. A row client receives no durable singleton state.
@@ -1034,6 +1029,141 @@ impl Read {
             plans: Default::default(),
             providers: Default::default(),
         })
+    }
+}
+
+fn admits_image(peer: &Peer, image: &views::Image) -> bool {
+    for packed in image.values() {
+        if !peer.verified.admits_label(&packed.existence)
+            || packed.rows.iter().chain(packed.support.values()).any(|r| {
+                !peer.verified.admits_label(&r.label)
+                    || r.fields
+                        .values()
+                        .flat_map(|f| &f.labels)
+                        .any(|l| !peer.verified.admits_label(l))
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+pub(in crate::directory) struct Preview {
+    checked: std::sync::Arc<commonfabric_core_verify::InstalledPlan>,
+    classes: BTreeMap<u32, commonfabric_core_kernel::Label>,
+    rows: Vec<client::ConfirmedRow>,
+    policy: client::BrowserPolicy,
+    session: BrowserSession,
+    positions: Positions,
+}
+
+impl Preview {
+    /// Evaluates the surviving replacements against the durable recipient.
+    /// Only a confirmed frame may advance that recipient.
+    pub(in crate::directory) fn render(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        rows: super::Prefix,
+    ) -> Option<Vec<u8>> {
+        let read = demand.application.as_ref()?;
+        let request = read.subscription(live, demand, sub)?;
+        let verified = self.checked.verified();
+        let plan = verified.executable();
+        let mut labels = commonfabric_core_kernel::LabelDictionary::new();
+        labels.advance_positions(self.policy.position).ok()?;
+        let classes = self
+            .classes
+            .iter()
+            .map(|(&id, shape)| Some((id, labels.intern(shape.clone()).ok()?)))
+            .collect::<Option<BTreeMap<_, _>>>()?;
+        let mut world = client::materialize(
+            &self.policy,
+            plan,
+            self.rows.iter().cloned(),
+            &mut labels,
+            &classes,
+        )
+        .ok()?;
+        world.issue_instance = Some(Id::from_bytes(read.instance));
+        super::inputs::attach(plan, &self.policy, &mut world)?;
+        crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
+        world.wishes.reset(live.core.space_id());
+        client::update_rows(
+            &mut world,
+            &self.policy,
+            plan,
+            rows.into_iter()
+                .map(|((key, _), row)| client::ConfirmedRow {
+                    relation: key.relation,
+                    row: row.into(),
+                })
+                .collect(),
+            &Default::default(),
+            &labels.public(),
+            &Default::default(),
+        )
+        .ok()?;
+        let (caller, display) = self.policy.session(&self.session, 0, &labels).ok()?;
+        let bindings = BTreeMap::new();
+        let authority = BTreeMap::new();
+        let eval = Evaluator::new(
+            &verified,
+            &world,
+            &caller,
+            &live.application.identity,
+            &bindings,
+            &authority,
+        );
+        let template = plan.views[&read.slot].template.is_some();
+        let mut image =
+            super::ui::view_image(plan, &request, &eval, &display, &mut labels, template).ok()?;
+        // A new internal destination needs a fresh authority lookup.
+        let mut needs_address = false;
+        views::release_links(
+            plan,
+            &mut image,
+            |_| {
+                needs_address = true;
+                None
+            },
+            super::outside_url,
+        );
+        if needs_address || !admits_image(peer, &image) {
+            return None;
+        }
+        // Speculative setters require per-space state and no policy bindings.
+        let mut policy = self.policy.clone();
+        policy.inputs.clear();
+        let release = Release {
+            plan: &verified,
+            session: &self.session,
+            policy: &policy,
+        };
+        let (mut bytes, _, unchanged) = read.checked_delta(
+            peer,
+            sub,
+            demand.request,
+            request.window,
+            self.positions,
+            release,
+            &[],
+            &image,
+        )?;
+        let mut positions = self.positions;
+        let mut delivery = read.delivery.clone()?;
+        delivery.count = demand.window.count;
+        delivery.release(
+            sub,
+            &mut positions,
+            &mut bytes,
+            true,
+            &mut Dictionaries::default(),
+        )?;
+        (positions == read.positions && !unchanged).then_some(bytes)
     }
 }
 

@@ -259,6 +259,19 @@ impl Program {
 }
 
 impl Projection {
+    pub(super) fn portable_classes(&self, rows: &[ConfirmedRow]) -> Option<BTreeMap<u32, Label>> {
+        rows.iter()
+            .flat_map(|r| {
+                r.row
+                    .field_labels
+                    .values()
+                    .chain([&r.row.labels.existence, &r.row.labels.derived])
+            })
+            .chain(self.policy.bindings.values())
+            .map(|&id| Some((id, ui::portable(reads::resolved_class(&self.classes, id)?)?)))
+            .collect()
+    }
+
     pub(super) fn frame(&mut self, hash: PlanHash) -> Option<Frame> {
         let (session, _) = self.policy.session(&self.session, 0, &self.labels).ok()?;
         Some(Frame::directory(
@@ -604,22 +617,7 @@ impl Live {
             && head.root.positions().space_position == nested.positions.space
         {
             let rows = nested.provider_rows.take().unwrap_or_default();
-            let classes = rows
-                .iter()
-                .flat_map(|r| {
-                    r.row
-                        .field_labels
-                        .values()
-                        .chain([&r.row.labels.existence, &r.row.labels.derived])
-                })
-                .chain(nested.policy.bindings.values())
-                .map(|&id| {
-                    Some((
-                        id,
-                        ui::portable(reads::resolved_class(&nested.classes, id)?)?,
-                    ))
-                })
-                .collect::<Option<BTreeMap<_, _>>>()?;
+            let classes = nested.portable_classes(&rows)?;
             let entries = if reader.reads_space_members() {
                 let mut current = live.core.store().members().snapshot()?;
                 current.sort_unstable_by_key(|entry| entry.member.changed_at);

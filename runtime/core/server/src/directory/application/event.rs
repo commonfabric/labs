@@ -57,6 +57,32 @@ pub(super) enum Input<'a> {
 
 pub(in crate::directory) type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
+pub(in crate::directory) struct Setter {
+    key: RelationKey,
+    row: Row,
+    field: u32,
+}
+
+impl Setter {
+    // Each checked row starts at the same durable base. Only the bound
+    // field replaces a preceding setter on the same singleton.
+    pub(in crate::directory) fn apply(&self, rows: &mut Prefix) {
+        let row = rows
+            .entry((self.key, self.row.id))
+            .or_insert_with(|| self.row.clone());
+        if let Some(value) = self.row.fields.get(&self.field) {
+            row.fields.insert(self.field, value.clone());
+        } else {
+            row.fields.remove(&self.field);
+        }
+        if let Some(&label) = self.row.field_labels.get(&self.field) {
+            row.field_labels.insert(self.field, label);
+        } else {
+            row.field_labels.remove(&self.field);
+        }
+    }
+}
+
 impl Live {
     fn local_setter_rows(
         &self,
@@ -115,8 +141,7 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         settings: &CreationPolicy,
-        prefix: &Prefix,
-    ) -> Option<(RelationKey, Row)> {
+    ) -> Option<Setter> {
         let (instance, installed, handler, role) = self.authorize(peer, m, None)?;
         let actor = peer.session.principal;
         let plan = &installed.plan;
@@ -197,7 +222,7 @@ impl Live {
                     &queued,
                     &self.application.effects,
                     true,
-                    Some(prefix),
+                    Some(&Prefix::new()),
                 )
             })
             .ok()?
@@ -207,7 +232,30 @@ impl Live {
         {
             return None;
         }
-        overlay.upserts.pop()
+        let (key, row) = overlay.upserts.pop()?;
+        let definition = &plan.handlers[&handler];
+        let body = &plan.functions[definition.function.0 as usize].body;
+        let field = body
+            .instructions
+            .iter()
+            .find_map(|inst| match inst.operation {
+                Operation::RowSet { field, .. } => Some(field),
+                Operation::FieldSet { reference, .. } => {
+                    let input = definition.state.get(&ParameterId(reference.0))?;
+                    match plan.types[plan.inputs[input].ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::Writable { field, .. },
+                        } => Some(field),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            })?;
+        Some(Setter {
+            key,
+            row,
+            field: field.0,
+        })
     }
 
     /// Installs the net row keys only after the sequencer has synced the batch.

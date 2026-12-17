@@ -3464,6 +3464,19 @@ impl Receipts {
         store.read(|s| Ok(self.query_snapshot(s, key, authority)))?
     }
 
+    /// Shares live authority and admissions with an independent history cursor.
+    pub(crate) fn for_reader(&self) -> Self {
+        Self {
+            roles: self.roles.clone(),
+            generation: self.generation,
+            index: ReceiptIndex::default(),
+            clock_lead_ms: self.clock_lead_ms,
+            pending: self.pending.clone(),
+            policies: self.policies.clone(),
+            reader: None,
+        }
+    }
+
     fn query_snapshot(
         &mut self,
         s: &binding::Snapshot<'_>,
@@ -3480,34 +3493,38 @@ impl Receipts {
             let EventOutcome::Invocation { mut receipt, .. } = event.outcome else {
                 return Err(binding::Error::Format("Missing invocation receipt").into());
             };
-            let instance = event
-                .target
-                .first_chunk()
-                .ok_or(binding::Error::Format("Invalid event target"))?;
-            let target = commonfabric_core_ir::bundle::content_hash(&event.target);
-            if event.target
-                == (commonfabric_core_store::events::EventTarget {
-                    instance: *instance,
-                    handler: EDIT,
-                    owning_row: None,
-                })
-                .encode()
-            {
-                hide_version(&mut receipt);
-            }
-            receipt.event = Some(key.event.to_vec());
-            return check_delivery(
-                s,
-                &self.roles,
-                authority,
-                *instance,
-                target,
-                &self.policies,
-                &mut receipt,
-            )
-            .map(|()| SettledState::Found(*receipt));
+            self.deliver_snapshot(s, key, authority, &event.target, &mut receipt)?;
+            return Ok(SettledState::Found(*receipt));
         }
-        let trimmed_before_ms = if self.index.floor <= 1 {
+        Ok(if pending {
+            SettledState::Admitted
+        } else {
+            SettledState::NotRecorded {
+                trimmed_before_ms: self.trimmed_before_ms(),
+            }
+        })
+    }
+
+    /// Distinguishes a miss from an ordinary invocation before searching private journals.
+    pub(crate) fn missing_before(
+        &mut self,
+        s: &binding::Snapshot<'_>,
+        key: Retry,
+    ) -> HostResult<Option<i64>> {
+        if self
+            .pending
+            .lock()
+            .expect("outcome admissions")
+            .contains_key(&key)
+            || self.index.lookup(s, self.generation, key)?.is_some()
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.trimmed_before_ms()))
+    }
+
+    fn trimmed_before_ms(&self) -> i64 {
+        if self.index.floor <= 1 {
             0
         } else {
             // CALL-18 speaks in client creation times, which may lead
@@ -3516,12 +3533,41 @@ impl Receipts {
                 .retained_from_ms
                 .saturating_add_unsigned(self.clock_lead_ms)
                 .saturating_add(1)
-        };
-        Ok(if pending {
-            SettledState::Admitted
-        } else {
-            SettledState::NotRecorded { trimmed_before_ms }
-        })
+        }
+    }
+
+    pub(crate) fn deliver_snapshot(
+        &self,
+        s: &binding::Snapshot<'_>,
+        key: Retry,
+        authority: &crate::lifecycle::chain::Verified,
+        target_bytes: &[u8],
+        receipt: &mut call::Outcome,
+    ) -> HostResult<()> {
+        let instance = target_bytes
+            .first_chunk()
+            .ok_or(binding::Error::Format("Invalid event target"))?;
+        let target = commonfabric_core_ir::bundle::content_hash(target_bytes);
+        if target_bytes
+            == (commonfabric_core_store::events::EventTarget {
+                instance: *instance,
+                handler: EDIT,
+                owning_row: None,
+            })
+            .encode()
+        {
+            hide_version(receipt);
+        }
+        receipt.event = Some(key.event.to_vec());
+        check_delivery(
+            s,
+            &self.roles,
+            authority,
+            *instance,
+            target,
+            &self.policies,
+            receipt,
+        )
     }
 
     pub(crate) fn deliver(
