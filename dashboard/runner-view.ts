@@ -961,7 +961,7 @@ export class RunnersView {
     if (slot.job !== null) return "running a job";
     if (slot.occupant === "vm") return "VM starting up";
     if (slot.occupant === "finishing") return "VM finishing";
-    if (slot.occupant === "unknown") return "VM running no job known";
+    if (slot.occupant === "unknown") return "job status unknown";
     if (slot.occupant === "requested") return "VM requested";
     return slot.place && slot.occupant === null ? "free" : "idle";
   }

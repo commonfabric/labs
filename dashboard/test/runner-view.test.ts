@@ -1171,7 +1171,7 @@ describe("runner-view", () => {
               "vm-c: VM finishing",
               "vm-a: idle",
               "vm-b: VM starting up",
-              "vm-d: VM running no job known",
+              "vm-d: job status unknown",
               "cf-spot place 5: VM requested",
               "cf-spot place 6: free",
             ]);
