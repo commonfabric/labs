@@ -71,10 +71,13 @@ agent's work
   difference refuses the restore (AH-INT-4, AH-ART-4).
 - **RUN-25.** When `serve` starts, and when `run` is given a session's
   identifier, each stored session concerned that has a run in flight is
-  restored, and its run is resumed as AGENT-47 says or, where
-  the configuration says a run is not to be resumed, fails with the class
-  `interrupted`. A session whose log cannot be read is marked failed and
-  is not resumed (AH-ART-5).
+  restored, and its run is resumed as AGENT-47 says or, where the configuration
+  says a run is not to be resumed, fails with the class `interrupted`. A session
+  whose log cannot be read is marked failed and is not resumed (AH-ART-5). A run
+  in flight whose session is refused a restore (RUN-5) fails with the class
+  `interrupted`, and the failure names what differs. A provider that cannot be
+  reached is no difference: the run stays in flight, and the next request that
+  names the session tries the restore again.
 
 ### The control protocol
 
@@ -126,15 +129,16 @@ agent's work
 - **RUN-10.** An event shows a caller what the model was shown, and never the
   raw record of a tool's output, an address, or the handle table (AH-CFC-19). An
   event's _label_ is the label of the prompt part or of the model view it holds,
-  and an event that holds neither has none. A caller that follows may state a
-  ceiling of its own, and an event whose label is above it is sent with its
-  content withheld. An event of a decision says what was decided and not what it
-  was decided on (AGENT-34). A terminal report as a caller is sent it names each
-  resource of TOOL-6 by its kind, how long it is kept, and how it is removed,
-  and not how it is found, and it holds a failure's class, boundary, and message
-  and not the operator's detail (AGENT-14). A session's state as `session.get`
-  returns it holds the session's ceiling, which the profile states, and no other
-  label. Raw records are reached by `export` alone.
+  and an event that holds neither has none of its own and is tested by the
+  conversation's label. A caller that follows may state a ceiling of its own,
+  and an event whose label is above it is sent with its content withheld. An
+  event of a decision says what was decided and not what it was decided on
+  (AGENT-34). A terminal report as a caller is sent it names each resource of
+  TOOL-6 by its kind, how long it is kept, and how it is removed, and not how it
+  is found, and it holds a failure's class, boundary, and message and not the
+  operator's detail (AGENT-14). A session's state as `session.get` returns it
+  holds the session's ceiling, which the profile states, and no other label. Raw
+  records are reached by `export` alone.
 - **RUN-11.** Opening a session may carry a _caller's record_: one JSON
   object of at most 16 KiB that the harness stores with the snapshot and
   never reads. A caller puts its own identifiers there. The
@@ -145,21 +149,29 @@ agent's work
 ### Who may connect
 
 - **RUN-12.** `serve` on a Unix socket creates the socket readable and writable
-  by its owner alone, and requires on every connection a secret it wrote to a
-  file beside the socket with the same mode, presented by `connect` (RUN-7). On
-  standard input and output the caller is the process that started the harness.
-  The console's WebSocket is served on a loopback address and requires the same
-  secret, presented the same way. A connection sees the sessions it opened and
-  those opened with a key it presents.
-- **RUN-26.** Holding the secret lets a caller open sessions. It does not
-  let a caller give a command authority. Evidence of a direct command is
-  accepted from a surface the configuration names, by the key the
-  configuration gives for it (AGENT-50). `cf-harness run` is such a
-  surface only where the configuration names it, and it then binds the
-  prompt it was given on its command line to the person whose key the
-  configuration names for it. A label a caller states for a prompt part is
-  joined with the default label the configuration gives the connection, so
-  a caller can raise a part's label and cannot lower it.
+  by its owner alone, and requires on every connection a secret, presented by
+  `connect` (RUN-7). The harness makes one secret for each connection entry of
+  its configuration (RUN-26) and writes each to a file of its own beside the
+  socket, with the same mode. On standard input and output the caller is the
+  process that started the harness. The console's WebSocket is served on a
+  loopback address and requires the secret of an entry, presented the same way.
+  A connection sees the sessions it opened those opened with a key it presents,
+  and the children of both.
+- **RUN-26.** Whether a caller may give a direct command is a property of its
+  connection. The process that starts the harness gives it the agent's key and
+  its configuration, so it is trusted: on standard input and output, and through
+  `cf-harness run`, evidence is accepted for each surface and subject the
+  configuration names. On the socket, a connection's secret (RUN-12) belongs to
+  an entry of the configuration, and the entry lists the surfaces and subjects
+  the connection may give commands for. The list is empty where the entry states
+  none, so a secret alone lets a caller open sessions and nothing more. The
+  entry also lists the owners whose stored model credentials its sessions may
+  use, none where it states none, and a session that names another owner is
+  refused when it is opened. Evidence for a surface or a subject the connection
+  may not speak for is not accepted, and its part is context (AGENT-50). A label
+  a caller states for a prompt part is joined with the default label the
+  configuration gives the connection, so a caller can raise a part's label and
+  cannot lower it.
 
 ### Profiles
 
@@ -170,17 +182,20 @@ agent's work
   directory, and the network posture; the skills; and what a run owes. `serve`
   reads named profiles from a file, and a connection that the configuration
   allows may send a profile with `session.open`, together with every child
-  profile it names that the file does not hold.
+  profile it names that the file does not hold. The snapshot holds those child
+  profiles, so a child started after a resume uses the profile the session was
+  opened with.
 - **RUN-14.** A profile is checked against its schema, every provider it names
   is opened and asked for its health, and every tool it allows is matched to a
   descriptor, before the session is accepted (AH-INV-4, TOOL-10). A profile that
   fails its schema, a working directory outside the mounts, a required provider
   that does not open or is not healthy, and an allowed tool no provider
-  describes each refuse the session with a class and the field at fault. A
-  provider the session does not require and that does not open is left out, with
-  its tools, and the snapshot says so. A provider that fails after the session
-  is accepted fails the run in flight (AGENT-14), and the next turn opens it
-  again.
+  describes each refuse the session with a class and the field at fault, which
+  is a member of the failure. A mount or a working directory whose path holds a
+  `..` component is outside every root. A provider the session does not require
+  and that does not open is left out, with its tools, and the snapshot says so.
+  A provider that fails after the session is accepted fails the run in flight
+  (AGENT-14), and the next turn opens it again.
 
 ### The worker
 
@@ -273,13 +288,17 @@ and this section is built on its proposal.
 
 ### The harness's home and its keys
 
-- **RUN-21.** The harness's home holds its configuration, its model
-  credentials in a file only its owner may read, and the skills it
-  acquired. The agent's key, the delegations, the deployment's identifier,
-  and the target are given by the settings
-  [the launch path](../../plans/compiled-row-runtime/launch-path.md#the-agent-harness)
-  names, with the same names. A credential is written under a lock and
-  never appears in a record.
+- **RUN-21.** The harness's home holds its configuration, its model credentials
+  in a file only its owner may read, and the skills it acquired. The agent's
+  key, the delegations, the deployment's identifier, and the target are given by
+  the settings [the launch
+  path](../../plans/compiled-row-runtime/launch-path.md#the-agent-harness)
+  names, with the same names. A gateway's entry may instead name an environment
+  variable that holds an API key. A credential is written under a lock and never
+  appears in a record. A model service's response that repeats the credential it
+  was sent fails its attempt, is not sent again, and is neither stored nor
+  shown. A credential shorter than 16 bytes is a placeholder and is not looked
+  for in a response.
 
 ### The console
 
