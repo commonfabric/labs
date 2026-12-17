@@ -22,6 +22,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod mounted;
+pub(super) use mounted::Mounted;
+
 pub type Export = (SpaceId, ExportKey);
 pub type Rows = BTreeMap<[u8; 32], Option<Row>>;
 
@@ -447,25 +450,38 @@ impl CatchupStep<'_> {
         deadline: Instant,
         idle: impl Fn() -> bool,
     ) -> HostResult<Option<CatchupWork>> {
-        let deadline = deadline.min(Instant::now() + IDLE_BUDGET);
-        if !idle() || Instant::now() >= deadline {
-            return Ok(None);
+        resume(
+            &self.permit,
+            &self.result,
+            &mut self.running,
+            deadline,
+            idle,
+        )
+    }
+}
+
+fn resume(
+    permit: &mpsc::Sender<Instant>,
+    result: &mpsc::Receiver<HostResult<Option<CatchupWork>>>,
+    running: &mut bool,
+    deadline: Instant,
+    idle: impl Fn() -> bool,
+) -> HostResult<Option<CatchupWork>> {
+    let deadline = deadline.min(Instant::now() + IDLE_BUDGET);
+    if !idle() || Instant::now() >= deadline {
+        return Ok(None);
+    }
+    if !*running {
+        permit.send(deadline)?;
+        *running = true;
+    }
+    match result.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(result) => {
+            *running = false;
+            result
         }
-        if !self.running {
-            self.permit.send(deadline)?;
-            self.running = true;
-        }
-        match self
-            .result
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        {
-            Ok(result) => {
-                self.running = false;
-                result
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err("Catch-up worker stopped".into()),
-        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Ok(None),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err("Catch-up worker stopped".into()),
     }
 }
 
@@ -1074,6 +1090,41 @@ mod tests {
             while job.resume(Instant::now() + IDLE_BUDGET, || true)?.is_none() {}
             Ok(())
         })
+    }
+
+    #[test]
+    fn directory_catches_up_a_bound_export_before_opening_its_writer() -> HostResult<()> {
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let ([source, hub], engine) = setup(root.path());
+        for node in [&source, &hub] {
+            let dir = crate::directory::sharded_path(&root.path().join("data"), node.id);
+            std::fs::create_dir_all(&dir)?;
+            std::fs::rename(&node.path, dir.join("space.sqlite"))?;
+        }
+        directory.bind_cold_projection(HUB, hub.inputs, engine)?;
+        let db =
+            crate::directory::sharded_path(&root.path().join("data"), HUB).join("space.sqlite");
+        assert!(
+            ParkedRead::open(&db)?
+                .snapshot()
+                .watermark(SOURCE, KEY)?
+                .is_none()
+        );
+        assert!(
+            directory
+                .dependency_catalog()
+                .parked_wakes(SOURCE)?
+                .is_empty()
+        );
+        directory.shared.catch_up(HUB)?;
+        let read = ParkedRead::open(db)?;
+        assert_eq!(
+            read.snapshot().watermark(SOURCE, KEY)?.unwrap().export_rev,
+            1
+        );
+        assert_eq!(directory.open_spaces(), 0);
+        Ok(())
     }
 
     #[test]

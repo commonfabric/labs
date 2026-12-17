@@ -263,6 +263,8 @@ struct Submission {
 /// Additional inputs and hooks for a single submission.
 #[derive(Default)]
 pub struct BatchOptions<'a> {
+    /// Verified invocation keys indexed by this submission's ingress IDs.
+    pub signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
     pub coarse_time_ms: i64,
     pub remote_basis: Vec<RemoteBasisEntry>,
     /// Owners of new user partitions when the acting principal is different.
@@ -611,6 +613,13 @@ impl<'a> Sequencer<'a> {
         if self.state.needs_reopen {
             return Err(Error::Format("Reopen the store after a failed batch write"));
         }
+        let signer_keys = if options.signer_keys.is_empty() {
+            signer_keys
+        } else if signer_keys.is_empty() && matches!(mode, BatchMode::Live) {
+            std::mem::take(&mut options.signer_keys)
+        } else {
+            return Err(Error::Format("Conflicting signer sources"));
+        };
         self.validate_inputs(&mut events, &mut options)?;
         if signer_keys
             .keys()

@@ -58,6 +58,157 @@ pub(super) enum Input<'a> {
 type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
 impl Live {
+    fn local_setter_rows(
+        &self,
+        instance: [u8; 32],
+        overlay: &EventOverlay,
+        requests: &[OutboxRequest],
+        effects: &Effects,
+    ) -> bool {
+        !(!requests.is_empty()
+            || !effects.same_changes(&Effects::default())
+            || !effects.external.is_empty()
+            || !effects.basis.is_empty()
+            || !effects.positions.is_empty()
+            || !overlay.version_guards.is_empty()
+            || !overlay.deletes.is_empty()
+            || !overlay.plane_records.is_empty()
+            || !overlay.commit_decision.applied()
+            || !overlay.outbox.is_empty()
+            || !overlay.rule_firings.is_empty()
+            || effects.progress.is_some()
+            || effects.issue_failure.is_some()
+            || effects.issue_result.is_some()
+            || !self.application.busy_sources.borrow().is_empty()
+            || overlay.upserts.iter().any(|(key, row)| {
+                row.occurrence.is_some()
+                    || row.partition != 0
+                    || row.expiry.is_some()
+                    || row.issuer.is_some()
+                    || row.owner != instance
+                    || !row.reference_labels.is_empty()
+                    || row
+                        .visibility
+                        .values()
+                        .any(|&id| id != self.application.public)
+                    || [
+                        row.labels.existence,
+                        row.labels.link,
+                        row.labels.integrity,
+                        row.labels.derived,
+                        row.labels.declared,
+                    ]
+                    .into_iter()
+                    .any(|id| id != self.application.public)
+                    || row
+                        .field_labels
+                        .values()
+                        .any(|&id| id != self.application.public)
+                    || row.id != *client::session_key(instance, key.relation, 0).id.as_bytes()
+            }))
+    }
+
+    /// An unsealed setter must be independent of every preceding step.
+    /// Check the verified handler and the actual effects before projecting.
+    pub(in crate::directory) fn speculative_setter(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        settings: &CreationPolicy,
+    ) -> Option<(RelationKey, Row)> {
+        let (instance, installed, handler, role) = self.authorize(peer, m, None)?;
+        let actor = peer.session.principal;
+        let plan = &installed.plan;
+        if !peer.direct()
+            || !peer.verified.unrestricted()
+            || peer.session.acts_for
+            || peer.access(self).is_none_or(|r| !r.can_write() || r < role)
+            || !self.core.admits_verb(actor, Some(role))
+            || !peer.ids.lock().ok()?.permits(m)
+            || installed.hash.0 != m.plan?
+            || m.owning_row.is_some()
+            || installed.ui.is_some()
+            || !plan.rules.is_empty()
+            || !plan.effects.is_empty()
+            || !plan.sub_plans.is_empty()
+            || !plan.policies.is_empty()
+            || !plan.interface.requires.is_empty()
+            || plan.inputs.values().any(|i| i.wish.is_some())
+            || plan.interface.reviewed_writers.contains(&handler)
+            || plan.interface.opened_handlers.contains(&handler)
+            || settings
+                .reviewed_actions
+                .iter()
+                .any(|s| s.matches(installed.hash, m.handler))
+            || plan
+                .relations
+                .values()
+                .any(|r| r.scope != Scope::PerSpace || r.allow_skip)
+            || self.application.effects.harness_target(instance).is_some()
+            || crate::directory::system::standalone(installed.hash)
+        {
+            return None;
+        }
+        if !self
+            .application
+            .checked(&installed)?
+            .verified()
+            .speculative_setter(handler)
+        {
+            return None;
+        }
+        let message = self.resolve_arguments(peer, m, &installed, handler).ok()?;
+        let time = now();
+        if m.created_at_ms > (time + settings.clock_lead_ms.unwrap_or(60_000)) as f64
+            || m.created_at_ms
+                < time.saturating_sub(
+                    commonfabric_core_store::events::AdmissionConfig::default().retry_window_ms,
+                ) as f64
+        {
+            return None;
+        }
+        let queued = QueuedEvent {
+            ingress: 0,
+            principal: actor.0,
+            target: EventTarget {
+                instance,
+                handler: m.handler,
+                owning_row: None,
+            }
+            .encode(),
+            retry_key: Some(m.client_event_id.clone()),
+            plan_hash: installed.hash.0,
+            arguments: vec![LoggedArgument {
+                value: message.arguments.clone(),
+                label: self.application.public,
+            }],
+            evidence: None,
+            admitted_at_ms: time as i64,
+            random_seed: [0; 32],
+        };
+        let (mut overlay, requests, effects) =
+            binding::Reader::with_snapshot(&self.reader, time / 1000, || {
+                self.execution().prepare(
+                    Input::Verb(peer, &message, role, Some(settings)),
+                    &installed,
+                    instance,
+                    handler,
+                    &queued,
+                    &self.application.effects,
+                    true,
+                    Some(&Prefix::new()),
+                )
+            })
+            .ok()?
+            .ok()?;
+        if overlay.upserts.len() != 1
+            || !self.local_setter_rows(instance, &overlay, &requests, &effects)
+        {
+            return None;
+        }
+        overlay.upserts.pop()
+    }
+
     /// Installs the net row keys only after the sequencer has synced the batch.
     pub(super) fn install_batch(
         engine: &mut Option<super::super::engine::Engine>,
@@ -143,6 +294,7 @@ impl Live {
         let mut ready = std::collections::BTreeSet::new();
         let mut entries = Vec::new();
         let mut events = Vec::new();
+        let mut signer_keys = BTreeMap::new();
         let mut overlays = Vec::new();
         let mut prefix = Prefix::new();
         let mut bytes = 0;
@@ -230,7 +382,7 @@ impl Live {
                     value: message.arguments.clone(),
                     label: self.application.public,
                 }],
-                evidence: None,
+                evidence: peer.verified.signed_bytes(m),
                 admitted_at_ms: time,
                 random_seed,
             };
@@ -253,47 +405,7 @@ impl Live {
                 break;
             };
             if bytes > BatchLimits::default().max_bytes
-                || !requests.is_empty()
-                || !effects.same_changes(&Effects::default())
-                || !effects.external.is_empty()
-                || !effects.basis.is_empty()
-                || !effects.positions.is_empty()
-                || !overlay.version_guards.is_empty()
-                || !overlay.deletes.is_empty()
-                || !overlay.plane_records.is_empty()
-                || !overlay.commit_decision.applied()
-                || !overlay.outbox.is_empty()
-                || !overlay.rule_firings.is_empty()
-                || effects.progress.is_some()
-                || effects.issue_failure.is_some()
-                || effects.issue_result.is_some()
-                || !self.application.busy_sources.borrow().is_empty()
-                || overlay.upserts.iter().any(|(key, row)| {
-                    row.occurrence.is_some()
-                        || row.partition != 0
-                        || row.expiry.is_some()
-                        || row.issuer.is_some()
-                        || row.owner != instance
-                        || !row.reference_labels.is_empty()
-                        || row
-                            .visibility
-                            .values()
-                            .any(|&id| id != self.application.public)
-                        || [
-                            row.labels.existence,
-                            row.labels.link,
-                            row.labels.integrity,
-                            row.labels.derived,
-                            row.labels.declared,
-                        ]
-                        .into_iter()
-                        .any(|id| id != self.application.public)
-                        || row
-                            .field_labels
-                            .values()
-                            .any(|&id| id != self.application.public)
-                        || row.id != *client::session_key(instance, key.relation, 0).id.as_bytes()
-                })
+                || !self.local_setter_rows(instance, &overlay, &requests, &effects)
             {
                 self.application.reserved()?.release(&entry);
                 break;
@@ -302,6 +414,9 @@ impl Live {
                 prefix.insert((*key, row.id), row.clone());
             }
             entries.push(entry);
+            if queued.evidence.is_some() {
+                signer_keys.insert(queued.ingress, Box::new(*peer.verified.public_key));
+            }
             events.push(queued);
             overlays.push(overlay);
         }
@@ -339,6 +454,7 @@ impl Live {
                 &mut seq,
                 events,
                 BatchOptions {
+                    signer_keys,
                     coarse_time_ms,
                     ..Default::default()
                 },
@@ -710,7 +826,11 @@ impl Live {
                 // batch bound cannot settle. It is rejected before it runs,
                 // and its identifier stays unused.
                 let limits = BatchLimits::default();
-                if entry.queued_len(&arguments, message.evidence.as_deref()) > limits.max_bytes {
+                let evidence = peer
+                    .verified
+                    .signed_bytes(message)
+                    .or_else(|| message.evidence.clone());
+                if entry.queued_len(&arguments, evidence.as_deref()) > limits.max_bytes {
                     self.application.reserved()?.release(&entry);
                     let reason = call::Reason::detailed(call::Detail::Limit {
                         limit: call::Limit::EventBytes,
@@ -718,13 +838,7 @@ impl Live {
                     });
                     return Ok((self, Outcome::Rejected { reason }, None));
                 }
-                let queued = entry.queue(
-                    installed.hash.0,
-                    arguments,
-                    message.evidence.clone(),
-                    time,
-                    seed,
-                );
+                let queued = entry.queue(installed.hash.0, arguments, evidence, time, seed);
                 let limits = BatchLimits::default();
                 let missing_evidence = message.evidence.is_none()
                     && (installed.plan.interface.reviewed_writers.contains(&handler)
@@ -2157,6 +2271,23 @@ impl Execution<'_> {
                 });
             }
         }
+        if !basis.is_empty()
+            && let Some(core) = self.core
+            && let Some(host) = self.application.directory.upgrade()
+        {
+            for (&space, cut) in &basis {
+                if let Some(fence) = host
+                    .federation
+                    .fence(core.space_id(), actor.0, space)
+                    .map_err(|_| ReasonClass::Unavailable)?
+                {
+                    if !fence.check().is_some_and(|confirmed| confirmed == *cut) {
+                        return Err(ReasonClass::Unavailable);
+                    }
+                    effects.membership.push(fence);
+                }
+            }
+        }
         effects.basis = basis.into_values().collect();
         let plan = &installed.plan;
         let writes = run
@@ -3350,6 +3481,15 @@ fn commit(
         &mut sequencer,
         vec![queued],
         BatchOptions {
+            signer_keys: caller
+                .and_then(|(peer, message, _)| {
+                    Some((
+                        ingress,
+                        Box::new(peer.verified.invocation_signer(message?)?),
+                    ))
+                })
+                .into_iter()
+                .collect(),
             remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
@@ -3363,6 +3503,15 @@ fn commit(
                     labels
                         .consume_in_batch(writer, ConsumedClaim { class: 0, id: *id })
                         .map_err(|_| binding::Error::Format("Cannot consume review nonce"))?;
+                }
+                if effects
+                    .membership
+                    .iter()
+                    .any(|basis| basis.check().is_none())
+                {
+                    return Err(binding::Error::Format(
+                        "Remote membership changed during commit",
+                    ));
                 }
                 if let Some(proof) = proof {
                     writer.record_provenance(ingress, &proof)?;
@@ -3382,7 +3531,15 @@ fn commit(
         },
         |_, view| {
             if let Some((peer, message, generation)) = caller
-                && (!peer.active() || peer.verified.live(now().max(time as u64)).is_err())
+                && (!peer.active()
+                    || peer.verified.live(now().max(time as u64)).is_err()
+                    // Only signed template invocations carry a render sequence.
+                    // A legacy challenge already consumed its nonce at review.
+                    || (claims.is_some()
+                        && message.is_some_and(|m| {
+                            peer.verified.invocation_signer(m).is_some()
+                                && crate::directory::gesture::challenge(peer, m).is_none()
+                        })))
             {
                 let Some(message) = message else {
                     return Ok((

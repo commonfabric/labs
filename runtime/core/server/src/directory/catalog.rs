@@ -70,7 +70,17 @@ impl Catalog {
             tx.commit()?;
             fs::File::open(root)?.sync_all()?;
         }
-        db.execute_batch("
+        let migrate = !db
+            .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='mounted_sources'")?
+            .exists([])?;
+        let tx = db.transaction()?;
+        tx.execute_batch("
+            CREATE TABLE IF NOT EXISTS view_sources (
+                consumer BLOB, source_space BLOB, kind INTEGER,
+                PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
+            CREATE TABLE IF NOT EXISTS mounted_sources (
+                consumer BLOB, source_space BLOB, kind INTEGER,
+                PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
             CREATE TABLE IF NOT EXISTS dep_edges (
                 consumer BLOB, source_space BLOB, kind INTEGER, rule_backed INTEGER NOT NULL DEFAULT 0,
                 PRIMARY KEY(consumer,source_space,kind)) WITHOUT ROWID;
@@ -85,6 +95,15 @@ impl Catalog {
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS watched_sources ON rule_watches(source_space);
         ")?;
+        if migrate {
+            tx.execute_batch(
+                "INSERT INTO mounted_sources SELECT consumer,source_space,kind FROM dep_edges;
+                INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
+                SELECT space_id,source_space,0 FROM follows;",
+            )?;
+            mark_backed(&tx)?;
+        }
+        tx.commit()?;
         Ok(Self(Mutex::new(db)))
     }
 
@@ -167,6 +186,14 @@ impl Catalog {
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM export_consumers WHERE consumer=?1 OR source_space=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM view_sources WHERE consumer=?1 OR source_space=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM mounted_sources WHERE consumer=?1 OR source_space=?1",
             [id],
         )?;
         tx.execute("DELETE FROM next_due WHERE space_id=?", [id])?;
@@ -261,6 +288,7 @@ impl Catalog {
                 [id, f.source_space, f.lineage.0, f.publisher],
             )?;
         }
+        rebuild_edges(&tx, id)?;
         tx.commit()?;
         Ok(())
     }
@@ -456,7 +484,41 @@ fn mark_backed(db: &Connection) -> HostResult<()> {
     Ok(())
 }
 
+// Keep subscriptions and release follows independent. Removing a follow
+// cannot remove a projection of the same source or turn it into a rule.
+fn rebuild_edges(db: &Connection, id: SpaceId) -> HostResult<()> {
+    db.execute("DELETE FROM dep_edges WHERE consumer=?", [id])?;
+    db.execute(
+        "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind)
+        SELECT consumer,source_space,kind FROM mounted_sources WHERE consumer=?1
+        UNION ALL SELECT consumer,source_space,kind FROM view_sources WHERE consumer=?1
+        UNION ALL SELECT consumer,source_space,0 FROM export_consumers WHERE consumer=?1
+        UNION ALL SELECT space_id,source_space,0 FROM follows WHERE space_id=?1",
+        [id],
+    )?;
+    mark_backed(db)
+}
+
 impl Catalog {
+    pub(super) fn replace_views(
+        &self,
+        consumer: SpaceId,
+        edges: &std::collections::BTreeMap<SpaceId, EdgeKind>,
+    ) -> HostResult<()> {
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        tx.execute("DELETE FROM view_sources WHERE consumer=?", [consumer])?;
+        for (&source, &kind) in edges {
+            tx.execute(
+                "INSERT INTO view_sources VALUES(?,?,?)",
+                params![consumer, source, kind as u8],
+            )?;
+        }
+        rebuild_edges(&tx, consumer)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn replace_edges(
         &self,
         consumer: SpaceId,
@@ -482,27 +544,27 @@ impl Catalog {
     ) -> HostResult<()> {
         let mut db = self.db();
         let tx = db.transaction()?;
-        tx.execute("DELETE FROM dep_edges WHERE consumer=?", [consumer])?;
+        tx.execute("DELETE FROM mounted_sources WHERE consumer=?", [consumer])?;
         tx.execute("DELETE FROM export_consumers WHERE consumer=?", [consumer])?;
         for &(source, key) in exports {
             tx.execute(
                 "INSERT OR IGNORE INTO export_consumers VALUES(?,?,?)",
                 params![source, rmp_serde::to_vec(&key)?, consumer],
             )?;
-            tx.execute(
-                "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind) VALUES(?,?,0)",
-                [consumer, source],
-            )?;
         }
         for &(source, kind) in edges {
             tx.execute(
-                "INSERT OR IGNORE INTO dep_edges(consumer,source_space,kind) VALUES(?,?,?)",
+                "INSERT OR IGNORE INTO mounted_sources(consumer,source_space,kind) VALUES(?,?,?)",
                 params![consumer, source, kind as u8],
             )?;
         }
-        mark_backed(&tx)?;
+        rebuild_edges(&tx, consumer)?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub(super) fn parked_downstream(&self, source: SpaceId) -> HostResult<usize> {
+        Ok(self.db().query_row("SELECT count(DISTINCT consumer) FROM dep_edges WHERE source_space=? AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)",[source],|r|r.get(0))?)
     }
 
     pub fn parked_wakes(&self, source: SpaceId) -> HostResult<Vec<SpaceId>> {

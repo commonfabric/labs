@@ -767,7 +767,7 @@ impl SpaceInstance {
         request: SaveRequest<'_>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
-        self.save_as(session.principal, request, compile)
+        self.save_as(session.principal, request, None, compile)
     }
 
     /// Drains a queue turn under one exclusive borrow. The store requires
@@ -786,10 +786,22 @@ impl SpaceInstance {
             .collect()
     }
 
+    /// The socket has verified the signature over this installation request.
+    pub fn save_authenticated<'a>(
+        &mut self,
+        session: Session,
+        request: SaveRequest<'_>,
+        signer: Option<commonfabric_core_identity::PublicKey>,
+        compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
+    ) -> Result<SaveResult> {
+        self.save_as(session.principal, request, signer.map(Box::new), compile)
+    }
+
     fn save_as<'a>(
         &mut self,
         actor: PrincipalId,
         request: SaveRequest<'_>,
+        signer: Option<Box<commonfabric_core_identity::PublicKey>>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
         self.owner(actor)?;
@@ -985,8 +997,9 @@ impl SpaceInstance {
         }
         if let Some(reason) = refusal {
             if !matches && branch.is_none() {
-                let call =
+                let mut call =
                     self.handler_invocation(actor, SAVE_HANDLER, None, key, request.now_ms)?;
+                call.signer = signer;
                 let p = Pending {
                     actor,
                     batch: self.next_batch()?,
@@ -1070,7 +1083,7 @@ impl SpaceInstance {
             let time = request.now_ms.max(sequencer.coarse_time_ms());
             let install =
                 SourceInstall::new(admission, time, compiled.plans, &source, compiled.files)?;
-            sequencer.save_source(install, None)?;
+            sequencer.save_source(install.with_signer(signer), None)?;
         }
         self.admin.apply(pending)?;
         Ok(SaveResult::Saved(
@@ -2207,7 +2220,7 @@ impl ReplaySave<'_> {
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<EventOutcome> {
         let hash = self.bundle.hash().map_err(Error::from)?.0;
-        let result = self.space.save_as(self.actor, self.request, || {
+        let result = self.space.save_as(self.actor, self.request, None, || {
             let compiled = compile()?;
             if compiled
                 .files

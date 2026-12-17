@@ -119,6 +119,7 @@ pub(super) struct Live {
     pub reader: std::cell::RefCell<commonfabric_core_store::binding::Reader>,
     pub instance: SpaceId,
     pub generation: u64,
+    pub journal_gap_gen: u64,
     pub position: u64,
     pub subscribers: BTreeMap<SpaceId, Subscriber>,
 }
@@ -163,6 +164,7 @@ impl Live {
             reader: std::cell::RefCell::new(reader),
             instance,
             generation,
+            journal_gap_gen: 0,
             stages: Default::default(),
             consumers: vec![],
             engine: None,
@@ -188,6 +190,7 @@ impl Live {
 pub(super) struct ReadLane {
     pub reader: commonfabric_core_store::binding::Reader,
     pub generation: u64,
+    pub journal_gap_gen: u64,
     pub instance: SpaceId,
 }
 
@@ -269,7 +272,7 @@ impl SpaceSlot {
         })
     }
 
-    fn park_idle(
+    pub(super) fn park_idle(
         &mut self,
         idle_after: Duration,
         catalog: &Catalog,
@@ -354,6 +357,7 @@ impl Drop for Turn {
                 *readers = Some(ReadLane {
                     reader,
                     generation: live.generation,
+                    journal_gap_gen: live.journal_gap_gen,
                     instance: live.instance,
                 });
             }
@@ -439,6 +443,9 @@ impl Sweeper {
                         shared.collected.notify_one();
                         if let Err(error) = shared.sweep(idle) {
                             eprintln!("Directory parking failed: {error}");
+                        }
+                        if let Err(error) = shared.cold.lock().unwrap().idle(&shared) {
+                            eprintln!("Idle projection failed: {error}");
                         }
                         swept = Instant::now();
                     }
@@ -552,6 +559,9 @@ pub(crate) struct Shared {
     pub(super) collected: tokio::sync::Notify,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
+    pub(super) cold: Mutex<super::catchup::Mounted>,
+    pub(super) federation: super::federation::Federation,
+    pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
     effects: Registries,
@@ -705,6 +715,7 @@ impl Directory {
         let resume = reconcile(&root, &policy, &effects, &catalog)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
+        let cold = Mutex::new(super::catchup::Mounted::new()?);
         let shared = Arc::new_cyclic(|weak| Shared {
             weak: weak.clone(),
             file_deadlines: Default::default(),
@@ -712,6 +723,9 @@ impl Directory {
             collected: Default::default(),
             heads: homes.heads.clone(),
             homes,
+            cold,
+            federation: Default::default(),
+            published: Default::default(),
             watchers: Default::default(),
             authority: Default::default(),
             effects,
@@ -957,6 +971,7 @@ impl SpaceSlot {
         let journal = layout::locate(&root.join("restore"), id)?;
         let Restore {
             authority: records,
+            journal_gap_gen,
             ingress,
             follows,
             ..
@@ -1004,6 +1019,7 @@ impl SpaceSlot {
             return Ok(None);
         }
         let mut live = Live::new(core, application, reader, instance, generation);
+        live.journal_gap_gen = journal_gap_gen;
         live.position = live
             .core
             .store()
@@ -1027,6 +1043,7 @@ impl SpaceSlot {
                 Registration::Deleted | Registration::Unknown => return Ok(()),
                 Registration::Fenced => return Err("Space needs recovery".into()),
             }
+            directory.catch_up(id)?;
             if let Some(live) =
                 self.open(&directory.root, &directory.policy, id, &directory.effects)?
             {
@@ -1152,6 +1169,10 @@ impl Shared {
             });
             !targets.is_empty()
         });
+        self.published
+            .lock()
+            .unwrap()
+            .retain(|id, _| registry.slots.contains_key(id));
         self.heads.retain(|id| registry.slots.contains_key(id));
         self.homes
             .retain(|id| registry.slots.contains_key(id) || watchers.contains_key(id));
@@ -1189,6 +1210,13 @@ impl Shared {
         live.application.homes = self.homes.clone();
         live.application.home = home;
         live.attach_head(self)?;
+        if let Some(head) = self.heads.get(id) {
+            let p = head.root.positions();
+            self.published
+                .lock()
+                .unwrap()
+                .insert(id, (p.generation, p.space_position));
+        }
         self.ingress
             .lock()
             .unwrap()

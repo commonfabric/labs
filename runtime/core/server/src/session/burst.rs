@@ -29,6 +29,14 @@ struct Chain {
 pub struct Bursts(BTreeMap<u16, Chain>);
 
 impl Bursts {
+    pub(crate) fn opening(&self, slot: u16) -> Option<&Opening> {
+        self.0.get(&slot).map(|c| &c.opening)
+    }
+
+    pub(crate) fn committed(&mut self, slot: u16) {
+        self.0.remove(&slot);
+    }
+
     /// Returns false for an authenticated duplicate. Rejection leaves the head unchanged.
     pub fn micro(
         &mut self,
@@ -110,6 +118,22 @@ impl Bursts {
         now: Instant,
         admit: impl FnOnce(&Opening, &[Vec<u8>]) -> Result<(), Error>,
     ) -> Result<(), Error> {
+        self.check_seal(session, key, signed, now, admit)?;
+        let Body::Seal { burst, .. } = &signed.body else {
+            return Err(Error::Invalid);
+        };
+        self.committed(burst.burst_slot);
+        Ok(())
+    }
+
+    pub(crate) fn check_seal(
+        &self,
+        session: &Session,
+        key: &PublicKey,
+        signed: &Signed,
+        now: Instant,
+        admit: impl FnOnce(&Opening, &[Vec<u8>]) -> Result<(), Error>,
+    ) -> Result<(), Error> {
         let Body::Seal { burst: b, .. } = &signed.body else {
             return Err(Error::Invalid);
         };
@@ -144,9 +168,7 @@ impl Bursts {
         }) {
             return Err(Error::Busy);
         }
-        admit(o, &chain.steps)?;
-        self.0.remove(&b.burst_slot);
-        Ok(())
+        admit(o, &chain.steps)
     }
 
     /// Waits for the earliest deadline. Cancellation before the deadline preserves every slot.

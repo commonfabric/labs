@@ -442,13 +442,26 @@ impl Read<'_> {
             );
             views::check(evaluator, request, display, &result, dictionary)
                 .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
-            demand.links.release(
-                plan,
-                self.actor,
-                self.host.links.as_deref(),
-                &mut result,
-                &mut demand.targets_read,
-            );
+            if let Some(resolver) = self.host.directory_links.get(&self.actor.id) {
+                demand.links.release_checked(
+                    plan,
+                    self.actor,
+                    Some((
+                        |handle| resolver.inside(self.store, handle),
+                        |url: &str| resolver.outside(url),
+                    )),
+                    &mut result,
+                    &mut demand.targets_read,
+                );
+            } else {
+                demand.links.release(
+                    plan,
+                    self.actor,
+                    self.host.links.as_deref(),
+                    &mut result,
+                    &mut demand.targets_read,
+                );
+            }
             // The browser overlays its local drafts on direct editor copies.
             // Release reconstructs session singletons at their declared defaults.
             // After checking the live sinks, send that baseline for private

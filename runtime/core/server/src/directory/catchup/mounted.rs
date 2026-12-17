@@ -1,0 +1,219 @@
+//! A mounted projection owns its verified ranges and translation state.
+//! The directory supplies paths and arbitrates cold work with writer turns.
+
+use super::*;
+use crate::directory::{Directory, catalog::Catalog, create::Shared};
+use std::sync::{Arc, Mutex};
+
+trait Bound: Send {
+    fn refresh(&mut self) -> HostResult<()>;
+    fn start(&mut self) -> HostResult<Pending>;
+}
+
+struct Projection<E> {
+    nodes: Arc<Vec<Node>>,
+    state: Arc<Mutex<(ColdCatchup, E)>>,
+}
+
+impl<E: ColdEngine + Send + 'static> Bound for Projection<E> {
+    fn refresh(&mut self) -> HostResult<()> {
+        let mut state = self.state.lock().unwrap();
+        let (cold, engine) = &mut *state;
+        cold.run(
+            &self.nodes,
+            Demand::Sustained,
+            crate::lifecycle::now(),
+            engine,
+        )?;
+        Ok(())
+    }
+
+    fn start(&mut self) -> HostResult<Pending> {
+        let state = self.state.clone();
+        let nodes = self.nodes.clone();
+        let (permit, permits) = mpsc::channel();
+        let (results, result) = mpsc::channel();
+        let turns = Turns { permits, results };
+        let worker = thread::Builder::new()
+            .name("parked-projection".into())
+            .spawn(move || {
+                if turns.wait().is_ok() {
+                    let mut state = state.lock().unwrap();
+                    let (cold, engine) = &mut *state;
+                    let work = cold.execute(
+                        &nodes,
+                        Demand::Sustained,
+                        crate::lifecycle::now(),
+                        engine,
+                        Some(&turns),
+                    );
+                    let _ = turns.results.send(work.map(Some));
+                }
+            })?;
+        Ok(Pending {
+            worker: Some(worker),
+            permit: Some(permit),
+            result,
+            running: false,
+        })
+    }
+}
+
+struct Pending {
+    worker: Option<thread::JoinHandle<()>>,
+    permit: Option<mpsc::Sender<Instant>>,
+    result: mpsc::Receiver<HostResult<Option<CatchupWork>>>,
+    running: bool,
+}
+impl Drop for Pending {
+    fn drop(&mut self) {
+        self.permit.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Hub {
+    bound: Box<dyn Bound>,
+    pending: Option<Pending>,
+    metrics: ExportMetrics,
+}
+
+pub(in crate::directory) struct Mounted {
+    sweep: IdleSweep,
+    downstream: BTreeMap<SpaceId, BTreeSet<SpaceId>>,
+    hubs: BTreeMap<SpaceId, Arc<Mutex<Hub>>>,
+}
+impl Mounted {
+    pub(in crate::directory) fn new() -> HostResult<Self> {
+        Ok(Self {
+            sweep: IdleSweep::configured(1, 1)?,
+            downstream: Default::default(),
+            hubs: Default::default(),
+        })
+    }
+
+    pub(in crate::directory) fn advanced(
+        &mut self,
+        source: SpaceId,
+        catalog: &Catalog,
+    ) -> HostResult<()> {
+        for &id in self.downstream.get(&source).into_iter().flatten() {
+            let mut hub = self.hubs[&id].lock().unwrap();
+            hub.metrics.parked = catalog.parked_downstream(id)?;
+            self.sweep.advanced(id, &mut hub.metrics, 1);
+        }
+        Ok(())
+    }
+
+    pub(in crate::directory) fn idle(&mut self, host: &Shared) -> HostResult<()> {
+        let idle = || !host.stop.is_cancelled() && host.pending.lock().unwrap().is_empty();
+        self.sweep.turn(idle, |id, deadline| {
+            let Some(hub) = self.hubs.get(&id) else {
+                return Ok(true);
+            };
+            let Some(turn) = host.available(id) else {
+                return Ok(false);
+            };
+            let mut hub = hub.lock().unwrap();
+            if turn.slot.live.is_some() {
+                hub.pending = None;
+                return Ok(true);
+            }
+            if hub.pending.is_none() {
+                hub.pending = Some(hub.bound.start()?);
+            }
+            let step = hub.pending.as_mut().unwrap();
+            let result = resume(
+                step.permit.as_ref().unwrap(),
+                &step.result,
+                &mut step.running,
+                deadline,
+                idle,
+            );
+            if !matches!(result, Ok(None)) {
+                hub.pending = None;
+            }
+            Ok(result?.is_some())
+        })
+    }
+}
+
+impl Shared {
+    pub(in crate::directory) fn catch_up(&self, id: SpaceId) -> HostResult<()> {
+        let hub = self.cold.lock().unwrap().hubs.get(&id).cloned();
+        if let Some(hub) = hub {
+            let mut hub = hub.lock().unwrap();
+            // Dropping the permit interrupts a paused worker. The state
+            // mutex serializes the foreground read behind any in-flight unit.
+            hub.pending = None;
+            hub.metrics.wakes += 1;
+            hub.bound.refresh()?;
+        }
+        Ok(())
+    }
+}
+
+impl Directory {
+    /// Bind the verified range plan of a maintained export. A wake absorbs
+    /// all inputs before publishing the space, even after an idle interruption.
+    pub fn bind_cold_projection(
+        &self,
+        id: SpaceId,
+        inputs: Vec<Input>,
+        engine: impl ColdEngine + Send + 'static,
+    ) -> HostResult<()> {
+        let _turn = self.shared.available(id).ok_or("Projection writer busy")?;
+        let sources = inputs.iter().map(|i| i.source.0).collect::<BTreeSet<_>>();
+        if sources.is_empty() || sources.contains(&id) {
+            return Err("Invalid cold inputs".into());
+        }
+        let exports = inputs.iter().map(|i| i.source).collect::<Vec<_>>();
+        let path = |space| -> HostResult<PathBuf> {
+            Ok(
+                crate::directory::layout::locate(&self.shared.root.join("data"), space)?
+                    .join("space.sqlite"),
+            )
+        };
+        let mut nodes = Vec::new();
+        for &source in &sources {
+            nodes.push(Node {
+                id: source,
+                path: path(source)?,
+                inputs: Vec::new(),
+            });
+        }
+        nodes.push(Node {
+            id,
+            path: path(id)?,
+            inputs,
+        });
+        let bound = Box::new(Projection {
+            nodes: Arc::new(nodes),
+            state: Arc::new(Mutex::new((ColdCatchup::default(), engine))),
+        });
+        self.shared
+            .catalog
+            .replace_dependencies(id, &[], &exports)?;
+        let mut cold = self.shared.cold.lock().unwrap();
+        if cold.hubs.contains_key(&id) {
+            cold.downstream.retain(|_, ids| {
+                ids.remove(&id);
+                !ids.is_empty()
+            });
+        }
+        for source in sources {
+            cold.downstream.entry(source).or_default().insert(id);
+        }
+        cold.hubs.insert(
+            id,
+            Arc::new(Mutex::new(Hub {
+                bound,
+                pending: None,
+                metrics: Default::default(),
+            })),
+        );
+        Ok(())
+    }
+}

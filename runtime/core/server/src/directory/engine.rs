@@ -14,7 +14,7 @@ use crate::{
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
-use commonfabric_core_ir::plan::{ExecutablePlan, Scope, SinkClass, TemplateNode};
+use commonfabric_core_ir::plan::{ExecutablePlan, Scope, TemplateNode};
 use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
@@ -209,6 +209,7 @@ impl Drop for EngineWorlds {
 
 pub(super) struct Engine {
     id: SpaceId,
+    journal_gap_gen: u64,
     root: commonfabric_core_store::instances::Instance,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
@@ -313,35 +314,105 @@ fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
     })
 }
 
-// The directory resolves link targets and checks URL provenance before
-// the browser can receive a destination, including in linked templates.
-fn needs_link_projection(live: &Live, installed: &super::views::InstancePlan) -> bool {
-    fn needs(plan: &ExecutablePlan) -> bool {
-        !plan.interface.opened_handlers.is_empty()
-            || plan
-                .templates
-                .values()
-                .flat_map(|template| template.holes.values())
-                .any(|hole| {
-                    matches!(
-                        hole.sink,
-                        SinkClass::InsideLink | SinkClass::OutsideLink | SinkClass::Title
-                    )
-                })
+/// Resolves a link under the receiving session and the writer's current cut.
+struct Destinations {
+    space: SpaceId,
+    directory: Weak<Shared>,
+    peer: Weak<Peer>,
+}
+
+impl crate::exec_core::DirectoryLinks for Destinations {
+    fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
+        use commonfabric_core_address::{Address, Entity};
+        use commonfabric_core_ir::identity::Id;
+        let peer = self.peer.upgrade()?;
+        if !peer.active() || !peer.verified.covers(&self.space) {
+            return None;
+        }
+        peer.verified.live(crate::lifecycle::now()).ok()?;
+        if let Some(target) = store
+            .read(|s| s.external_instance(Id::from_bytes(handle)))
+            .ok()?
+        {
+            if target.space == self.space || !peer.verified.covers(&target.space) {
+                return None;
+            }
+            let directory = self.directory.upgrade()?;
+            let mut turn = directory.available(target.space)?;
+            turn.slot.wake(&directory, target.space).ok()?;
+            let live = turn.slot.live.as_ref()?;
+            let role = peer.access(live).filter(|r| r.can_read())?;
+            let address = Address::new(
+                peer.authority.clone(),
+                Some(crate::auth::did(&target.space)),
+                Some(Entity::Row(*target.instance.as_bytes())),
+                vec![],
+            )
+            .ok()?;
+            return match live.resolve(role, &address, &peer, None)? {
+                commonfabric_core_abi::resolve::Resolved::Found { canonical, .. } => {
+                    Some(canonical)
+                }
+                _ => None,
+            };
+        }
+        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+        let resolver = crate::resolve::Resolver {
+            verified: Some(&peer.verified),
+            authority: &peer.authority,
+            space: self.space,
+            actor: peer.session.principal,
+            roles: &roles,
+        };
+        if !resolver.access(store)?.can_read() {
+            return None;
+        }
+        let address = Address::new(
+            peer.authority.clone(),
+            Some(crate::auth::did(&self.space)),
+            Some(Entity::Row(handle)),
+            vec![],
+        )
+        .ok()?;
+        match resolver.resolve(store, &address.to_string()) {
+            commonfabric_core_abi::resolve::Resolved::Found { canonical, .. } => Some(canonical),
+            _ => None,
+        }
     }
-    if needs(&installed.plan) {
-        return true;
+
+    fn outside(&self, url: &str) -> bool {
+        super::application::outside_url(url)
     }
+}
+
+// Nested templates have their own hole and field namespaces. Only the
+// directory's composed mount currently resolves their destinations.
+fn linked_child(live: &Live, installed: &super::views::InstancePlan) -> bool {
+    use commonfabric_core_ir::plan::SinkClass;
     if installed.plan.sub_plans.is_empty() {
         return false;
     }
     let Ok(assets) = live.application.assets(live.core.store(), installed.hash) else {
         return true;
     };
-    assets
-        .entries
-        .values()
-        .any(|entry| needs(&entry.installed.verified()))
+    assets.entries.iter().any(|(hash, entry)| {
+        let child = entry.installed.verified();
+        *hash != installed.hash
+            && (!child.interface.opened_handlers.is_empty()
+                || child
+                    .templates
+                    .values()
+                    .flat_map(|t| t.holes.values())
+                    .any(|h| {
+                        matches!(
+                            h.sink,
+                            SinkClass::InsideLink
+                                | SinkClass::OutsideLink
+                                | SinkClass::BlobSource
+                                | SinkClass::Title
+                        )
+                    }))
+    })
 }
 
 pub(super) fn handles(
@@ -373,9 +444,17 @@ pub(super) fn handles(
         // A reviewed write needs the directory mount from the subscription,
         // including when the instance is the configured root.
         && (!plan.plan.interface.reviewed_writers.is_empty()
+        || linked_child(live,&plan)
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
-        || needs_link_projection(live,&plan)
-        || plan.plan.types.iter().any(|ty| matches!(ty, commonfabric_core_ir::plan::TypeDef::Blob))
+        // An indexed page of plain scalar rows carries confirmed storage
+        // keys for prediction and the directory's scan-limit disclosure.
+        || (plan.plan.relations.len() == 1
+            && plan.plan.relations.values().all(|r| !r.indexes.is_empty())
+            && plan.plan.templates.values().flat_map(|t|t.holes.values()).all(|h| !matches!(h.sink, commonfabric_core_ir::plan::SinkClass::InsideLink | commonfabric_core_ir::plan::SinkClass::BlobSource))
+            && !super::application::projected_windows(&plan.plan).is_empty())
+        // An opened result is a recipient-specific address on both first
+        // delivery and retry. The directory releases the receipt.
+        || matches!(message, ClientMessage::Event(m) if plan.plan.interface.opened_handlers.contains(&commonfabric_core_ir::plan::HandlerId(m.handler)))
         // A room must be evaluated against the browser's live session image.
         // For that combination the engine carries the reader's members there.
         || (plan.plan.reads_membership()
@@ -547,7 +626,7 @@ impl Live {
                 .directory
                 .upgrade()
                 .ok_or("Directory stopped")?;
-            let (engine, writer) = Engine::open(
+            let (mut engine, writer) = Engine::open(
                 store,
                 &directory,
                 root,
@@ -556,6 +635,7 @@ impl Live {
                 self.generation,
                 self.application.space.get_mut().take(),
             )?;
+            engine.journal_gap_gen = self.journal_gap_gen;
             store = writer;
             self.engine = Some(engine);
         }
@@ -583,6 +663,11 @@ impl Live {
                     .get_mut()
                     .authorities()
                     .remove(&c.session.acting.id);
+                engine
+                    .core
+                    .get_mut()
+                    .directory_links()
+                    .remove(&c.session.acting.id);
                 queue.disconnect(&c.session);
             }
             live
@@ -608,6 +693,14 @@ impl Live {
                 .get_mut()
                 .authorities()
                 .insert(session.acting.id, peer.verified.clone());
+            engine.core.get_mut().directory_links().insert(
+                session.acting.id,
+                Box::new(Destinations {
+                    peer: Arc::downgrade(peer),
+                    space: id,
+                    directory: self.application.directory.clone(),
+                }),
+            );
             slot.insert(Client {
                 peer: Arc::downgrade(peer),
                 session,
@@ -640,22 +733,32 @@ impl Live {
 
     pub(super) fn refresh_home(
         mut self,
-        home: SpaceId,
+        homes: std::collections::BTreeSet<SpaceId>,
         policy: &CreationPolicy,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
             for c in engine.clients.values() {
-                if c.peer
-                    .upgrade()
-                    .is_some_and(|p| p.active() && p.uses_home(home))
-                {
+                if c.peer.upgrade().is_some_and(|p| {
+                    p.active()
+                        && (homes.iter().any(|&home| p.uses_home(home))
+                            || engine
+                                .core
+                                .borrow()
+                                .session_targets(c.session.acting.id)
+                                .any(|t| {
+                                    self.application
+                                        .leases
+                                        .get(t)
+                                        .is_some_and(|s| homes.contains(s))
+                                }))
+                }) {
                     engine.queue.source_changed(c.session.acting.id);
                 }
             }
             let store = self.core.into_store()?;
             self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
         }
-        self.publish_home(home)?;
+        self.publish_home(homes)?;
         Ok(self)
     }
 
@@ -746,6 +849,7 @@ impl Engine {
         }
         Ok((
             Engine {
+                journal_gap_gen: 0,
                 id,
                 root,
                 queue,
@@ -948,13 +1052,22 @@ impl Engine {
                         {
                             peer.send(bytes);
                         } else {
-                            let delta = match message {
+                            let delta = match &message {
                                 Ok(ServerMessage::Frame(frame)) => !frame.deltas.is_empty(),
                                 Err(_) => crate::protocol::FrameMessage::decode_batch(&bytes)
                                     .is_ok_and(|(frame, _)| !frame.deltas.is_empty()),
                                 _ => false,
                             };
-                            peer.enqueue(with_generation(bytes, generation)?, delta);
+                            let bytes = if matches!(message, Ok(ServerMessage::First(_))) {
+                                crate::protocol::with_restore(
+                                    bytes,
+                                    generation,
+                                    self.journal_gap_gen,
+                                )?
+                            } else {
+                                with_generation(bytes, generation)?
+                            };
+                            peer.enqueue(bytes, delta);
                         }
                     }
                 }
@@ -1132,6 +1245,11 @@ impl Live {
                 .core
                 .get_mut()
                 .authorities()
+                .remove(&client.session.acting.id);
+            engine
+                .core
+                .get_mut()
+                .directory_links()
                 .remove(&client.session.acting.id);
             engine.queue.disconnect(&client.session);
             self.core = Self::pump(
@@ -1375,6 +1493,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let id = store.configured_instance(lineage)?;
     let pool = WorldPool::new(1)?;
     let mut engine = Engine {
+        journal_gap_gen: 0,
         id: [1; 32],
         root: Instance {
             id,
@@ -1472,7 +1591,13 @@ mod recovery {
         exercise(Case::TwoBatches)
     }
 
+    #[test]
+    fn link_and_blob_mount_stays_on_the_engine_for_peer_edits() -> HostResult<()> {
+        exercise(Case::Links)
+    }
+
     enum Case {
+        Links,
         TwoBatches,
         Harness,
         Automatic,
@@ -1482,11 +1607,25 @@ mod recovery {
         Publication,
     }
 
-    fn note() -> ExecutablePlan {
+    fn note(links: bool) -> ExecutablePlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        let source = r#"
+        let source = if links {
+            r#"
+            import {pattern, handler, UI, TITLE, type BlobRef, type Default, type PatternState} from "@commonfabric/pattern-language";
+            type State = { entries: Default<{name: string}[], []>, files: Default<{file:BlobRef}[],[]> };
+            const add = handler<void, State>((_,s)=>{s.entries.push({name:"Added"});});
+            export const Feed=pattern((s: PatternState<State>)=>({
+                [TITLE]:"Feed", [UI]:<div><a href="https://example.com">Outside</a>
+                  <button onClick={add(s)}>Add</button>
+                  {s.entries.map(item=><a href={item}>{item.name}</a>)}
+                  {s.files.map(item=><img src={item.file} alt="file"/>)}
+                </div>
+            }));
+        "#
+        } else {
+            r#"
             import {type Text, type Default, type PatternState, handler, pattern, UI} from "@commonfabric/pattern-language";
             interface Note { body: Default<Text,"abc"> }
             const stamp = handler<void, Note>((_, s) => {
@@ -1495,7 +1634,8 @@ mod recovery {
             export default pattern((s: PatternState<Note>) => ({
                 body:s.body, stamp:stamp(s), [UI]:<cf-code-editor $value={s.body}/>
             }));
-        "#;
+        "#
+        };
         let response = compile_in_process(&CompileRequest {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
@@ -1609,8 +1749,9 @@ mod recovery {
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
         let principal = PrincipalId(id);
-        let plan = if matches!(case, Case::Edits) {
-            note()
+        let links = matches!(case, Case::Links);
+        let plan = if links || matches!(case, Case::Edits) {
+            note(links)
         } else {
             let mut plan = fixture();
             scan_template(&mut plan, REL, ROW);
@@ -1765,7 +1906,11 @@ mod recovery {
                 request_id: 1,
                 space: id.to_vec(),
                 instance: root.id.as_bytes().to_vec(),
-                view: editor.map_or(VIEW.0, |e| e.view),
+                view: if links {
+                    crate::http::root_view(&plan).unwrap().0
+                } else {
+                    editor.map_or(VIEW.0, |e| e.view)
+                },
                 parameters: vec![],
                 window: ViewWindow {
                     cursor: vec![],
@@ -1784,7 +1929,7 @@ mod recovery {
                     space: id.to_vec(),
                     instance: root.id.as_bytes().to_vec(),
                     plan: hash,
-                    handler: if editor.is_some() {
+                    handler: if links || editor.is_some() {
                         *plan.handlers.keys().next().unwrap()
                     } else {
                         HANDLER
@@ -1794,7 +1939,7 @@ mod recovery {
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
-                    arguments: if editor.is_some() {
+                    arguments: if links || editor.is_some() {
                         Default::default()
                     } else {
                         [(
@@ -1853,6 +1998,45 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if links {
+            use commonfabric_core_ir::plan::{SinkClass, TypeDef};
+            assert!(plan.types.iter().any(|t| matches!(t, TypeDef::Blob)));
+            for sink in [
+                SinkClass::InsideLink,
+                SinkClass::OutsideLink,
+                SinkClass::Title,
+                SinkClass::BlobSource,
+            ] {
+                assert!(
+                    plan.templates
+                        .values()
+                        .flat_map(|t| t.holes.values())
+                        .any(|h| h.sink == sink),
+                    "Missing {sink:?}"
+                );
+            }
+            let queue = {
+                let turn = shared.available(id).unwrap();
+                let live = turn.slot.live.as_ref().unwrap();
+                assert!(handles(live, &writer, &subscribe(), &shared.policy));
+                assert!(handles(live, &writer, &event(1), &shared.policy));
+                assert!(live.subscribers.is_empty());
+                live.engine.as_ref().unwrap().queue.clone()
+            };
+            for n in 1..=2 {
+                dispatch(&writer, event(n))?;
+                let ServerMessage::Frame(frame) = ServerMessage::decode(&second.try_recv()?.0)?
+                else {
+                    panic!("Expected incremental reader frame")
+                };
+                assert_eq!(frame.deltas.len(), 1);
+                let turn = shared.available(id).unwrap();
+                let live = turn.slot.live.as_ref().unwrap();
+                assert!(Arc::ptr_eq(&queue, &live.engine.as_ref().unwrap().queue));
+                assert!(live.subscribers.is_empty());
+            }
+            return Ok(());
         }
         if matches!(case, Case::Harness | Case::TwoBatches) {
             let mut turn = shared.available(id).unwrap();

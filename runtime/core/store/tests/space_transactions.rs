@@ -71,6 +71,7 @@ fn fresh(store: &mut Store, actor: PrincipalId, verb: u32, key: u8) -> AdmittedE
 
 fn event(admission: &AdmittedEvent) -> SpaceEvent<'_> {
     SpaceEvent {
+        signer: None,
         admission,
         space: SPACE,
         arguments_digest: [6; 32],

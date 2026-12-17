@@ -342,11 +342,24 @@ impl RoleCache {
         q: &RoleCheck,
         now: impl Fn() -> u64,
     ) -> Outcome<MembershipBasis> {
-        let old = self
-            .current(q.point(), now())
+        self.current(q.point(), now())
             .filter(|f| f.reader_or_higher)
             .ok_or(Refusal)?;
-        let confirmation = peer.role_check(q)?;
+        self.confirm(q, peer.role_check(q)?, now())
+    }
+
+    /// Join an authenticated reply to the still-live display lease. The
+    /// directory releases its cache lock during the network round trip.
+    pub(crate) fn confirm(
+        &mut self,
+        q: &RoleCheck,
+        confirmation: RoleLease,
+        now: u64,
+    ) -> Outcome<MembershipBasis> {
+        let old = self
+            .current(q.point(), now)
+            .filter(|f| f.reader_or_higher)
+            .ok_or(Refusal)?;
         if !confirmation.fact.reader_or_higher
             || confirmation.fact.positions() != old.positions()
             || confirmation.fact.confirmed_batch < old.confirmed_batch
@@ -358,7 +371,7 @@ impl RoleCache {
             confirmation,
             admission_nonce: old.proof.nonce,
         };
-        basis.recheck(self, now())?;
+        basis.recheck(self, now)?;
         Ok(basis)
     }
 }

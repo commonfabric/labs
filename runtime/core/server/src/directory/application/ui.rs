@@ -254,7 +254,7 @@ fn project_windows(
 }
 
 /// Validates a CLIENT-110 destination without contacting it.
-fn outside_url(url: &str) -> bool {
+pub(in crate::directory) fn outside_url(url: &str) -> bool {
     if url
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || c == '\\')

@@ -115,7 +115,9 @@ pub struct Event<'a> {
 /// RULING-PENDING(IDENT-12) No serialization or diagnostic dump of the chain.
 #[derive(Clone)]
 pub struct Verified {
+    pub(crate) invocation: Arc<std::sync::Mutex<Option<super::interaction::Evidence>>>,
     pub(crate) renders: Arc<std::sync::Mutex<super::interaction::Renders>>,
+    pub(crate) live_edits: bool,
     pub(crate) validity: u64,
     pub(crate) interaction: Option<(u16, [u8; 32])>,
     pub(crate) public_key: Arc<commonfabric_core_identity::PublicKey>,
@@ -200,7 +202,9 @@ pub(super) fn verify_session(
         })
         .transpose()?;
     Ok(Verified {
+        invocation: Default::default(),
         renders: Default::default(),
+        live_edits: false,
         validity: 0,
         interaction: None,
         public_key: Arc::new(public_key),

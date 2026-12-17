@@ -69,6 +69,20 @@ impl Drop for Link {
 #[derive(Clone)]
 pub struct Peer(Arc<Link>);
 
+pub(crate) struct WeakPeer(Weak<Link>);
+
+impl Peer {
+    pub(crate) fn downgrade(&self) -> WeakPeer {
+        WeakPeer(Arc::downgrade(&self.0))
+    }
+}
+
+impl WeakPeer {
+    pub(crate) fn upgrade(&self) -> Option<Peer> {
+        self.0.upgrade().map(Peer)
+    }
+}
+
 /// An in-flight call. Dropping the handle abandons delivery of the result.
 pub struct Pending {
     peer: Peer,

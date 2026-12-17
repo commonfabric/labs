@@ -1,6 +1,20 @@
 //! Runs compiled-row spaces with operator-configured public assets.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
+
+/// Limits per-thread arena retention before any runtime workers start.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+fn configure_allocator() {
+    use commonfabric_core_store::allocator as libc;
+    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
+        // SAFETY: glibc receives a supported option and a positive arena count
+        // while the process is still single-threaded.
+        unsafe {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+        }
+    }
+}
 
 #[cfg(target_arch = "wasm32")]
 fn main() {}
@@ -63,13 +77,11 @@ mod native {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::main]
-async fn main() -> std::process::ExitCode {
-    match native::run().await {
-        Ok(()) => std::process::ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("{error}");
-            std::process::ExitCode::FAILURE
-        }
-    }
+fn main() -> commonfabric_core_server::HostResult<()> {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    configure_allocator();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(native::run())
 }

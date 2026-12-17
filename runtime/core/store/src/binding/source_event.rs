@@ -49,6 +49,7 @@ impl BatchRecord {
 
 /// A checked save whose exact log input can be bounded before submission.
 pub struct SourceInstall<'a> {
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     event: QueuedEvent,
     plans: &'a [SourcePlan<'a>],
     checked: source::CheckedBundle<'a>,
@@ -104,10 +105,19 @@ impl<'a> SourceInstall<'a> {
         );
         event.target = TARGET.to_vec();
         Ok(Self {
+            signer: None,
             event,
             plans,
             checked: record.validate(plans, Some(files))?,
         })
+    }
+
+    pub fn with_signer(
+        mut self,
+        signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    ) -> Self {
+        self.signer = signer;
+        self
     }
 
     pub fn byte_len(&self) -> usize {
@@ -162,6 +172,12 @@ impl Sequencer<'_> {
                 .collect::<std::result::Result<_, _>>()?,
             lock: bundle.lock.ok_or_else(invalid)?,
         };
+        let signer = match event.signer_id {
+            Some(id) => Some(Box::new(
+                crate::signers::by_id(source, id)?.ok_or_else(invalid)?,
+            )),
+            None => None,
+        };
         let source = files.record(saved.compiler_version)?;
         let decoded = saved
             .plans
@@ -183,6 +199,7 @@ impl Sequencer<'_> {
             .collect::<Vec<_>>();
         self.commit_source(
             SourceInstall {
+                signer,
                 event: QueuedEvent {
                     ingress: event.ingress,
                     principal: event.principal,
@@ -225,6 +242,7 @@ impl Sequencer<'_> {
         image: Option<&mut MemoryImage>,
     ) -> Result<BatchReport> {
         let SourceInstall {
+            signer,
             event,
             plans,
             checked,
@@ -234,6 +252,7 @@ impl Sequencer<'_> {
             .ok_or(Error::Format("Missing save root"))?;
         let ingress = event.ingress;
         let options = BatchOptions {
+            signer_keys: signer.into_iter().map(|key| (ingress, key)).collect(),
             coarse_time_ms: event.admitted_at_ms,
             write_plane: Some(Box::new(|writer, _| {
                 // A replay destination can begin without any reservations.

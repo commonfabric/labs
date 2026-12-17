@@ -13,11 +13,12 @@ mod member;
 pub(super) use member::Members;
 mod read;
 mod reads;
+pub(super) use reads::projected_windows;
 mod ui;
 mod windows;
 pub(super) use windows::Action as TemplateAction;
 
-pub(super) use ui::Ui;
+pub(super) use ui::{Ui, outside_url};
 
 use super::{CreationPolicy, Peer, create::Live, views::InstancePlan};
 use crate::queue::journal;
@@ -70,6 +71,7 @@ pub(super) struct Worker {
     pub observed: RefCell<BTreeMap<super::SpaceId, compose::Observation>>,
     pub foreign: RefCell<compose::ForeignReads>,
     pub leases: BTreeMap<crate::exec_core::Target, super::SpaceId>,
+    pub catalog_edges: BTreeMap<super::SpaceId, super::catalog::EdgeKind>,
     pub watching: std::collections::BTreeSet<super::SpaceId>,
     pub remote_dependencies: RefCell<std::collections::BTreeSet<super::SpaceId>>,
     pub busy_sources: RefCell<std::collections::BTreeSet<super::SpaceId>>,
@@ -246,6 +248,7 @@ impl Worker {
             observed: Default::default(),
             foreign: Default::default(),
             leases: Default::default(),
+            catalog_edges: Default::default(),
             watching: Default::default(),
             remote_dependencies: Default::default(),
             busy_sources: Default::default(),
@@ -583,7 +586,9 @@ impl Execution<'_> {
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
                 })?;
-            snapshot.add_work(work);
+            // The relation loader populates the shared writer image. Account
+            // its auxiliary reads alongside other engine promotions.
+            live.core.store().add_work(work);
             let source =
                 root.relation(key)
                     .ok_or(commonfabric_core_store::binding::Error::Format(

@@ -80,6 +80,7 @@ pub struct VerifiedReview {
 /// Admission and digest of the sanitized arguments. Only digests enter the
 /// log for space-instance calls. The host keeps raw secrets out of admission.
 pub struct SpaceEvent<'a> {
+    pub signer: Option<&'a commonfabric_core_identity::PublicKey>,
     pub admission: &'a AdmittedEvent,
     pub space: SpaceId,
     pub arguments_digest: [u8; 32],
@@ -126,6 +127,14 @@ impl Sequencer<'_> {
         apply: impl FnOnce(&SpaceTransaction<'_, '_>) -> Result<SpaceResult>,
     ) -> Result<BatchReport> {
         let admission = event.admission;
+        if let Some(key) = event.signer
+            && options
+                .signer_keys
+                .insert(admission.ingress(), Box::new(*key))
+                .is_some()
+        {
+            return Err(Error::Format("Duplicate space invocation signer"));
+        }
         let key = admission
             .retry_key
             .as_ref()

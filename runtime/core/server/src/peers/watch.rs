@@ -176,7 +176,7 @@ impl RuleWatch {
         Ok(self.clone())
     }
 
-    fn same_watch(&self, other: &Self) -> bool {
+    pub(crate) fn same_watch(&self, other: &Self) -> bool {
         self.source_space == other.source_space
             && self.consumer == other.consumer
             && self.watch == other.watch

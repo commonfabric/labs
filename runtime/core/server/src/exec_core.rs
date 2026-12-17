@@ -29,6 +29,10 @@ pub use install::{
     Offer as UpgradeOffer, PatternSpace, UpgradeAuthority, authorize_pattern_upgrade,
 };
 mod links;
+pub(crate) trait DirectoryLinks: Send + Sync {
+    fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
+    fn outside(&self, url: &str) -> bool;
+}
 pub use links::{LinkResolver, LinkWindow};
 mod projection;
 pub(crate) use projection::restore_editor;
@@ -150,6 +154,7 @@ struct Peer {
 pub struct BrowserBindings {
     directory_image: Option<MemoryImage>,
     links: Option<Arc<dyn LinkResolver>>,
+    directory_links: BTreeMap<SessionId, Box<dyn DirectoryLinks>>,
     publication: engine::Publication,
     roots: roots::Roots,
     admission: Arc<std::sync::RwLock<Arc<PlanAssets>>>,
@@ -388,6 +393,7 @@ impl BrowserBindings {
             seed,
             directory_image: None,
             links: None,
+            directory_links: BTreeMap::new(),
             publication: Default::default(),
             roots: Default::default(),
             principals,
@@ -1230,6 +1236,14 @@ impl BrowserBindings {
         demand: &Demand,
         members: &BTreeMap<Id, PlanHash>,
     ) -> HostResult<()> {
+        if demand.projected_only {
+            let plan = self.assets.entries[&demand.subscription.plan]
+                .installed
+                .verified();
+            policy
+                .inputs
+                .retain(|_, f| plan.relations[&f.relation].scope == Scope::PerSession);
+        }
         policy.members.clone_from(members);
         let children = self
             .assets
@@ -1605,6 +1619,9 @@ impl BrowserBindings {
                 let role_changed = demand.viewer_role != policy.viewer_role
                     || (plan.reads_space_members()
                         && demand.role_revision != self.publication.role_revision);
+                if demand.targets_read.iter().any(|target| matches!(target, Target::Handle(handle) if changed.iter().any(|(_,id)|id==handle))) {
+                    demand.links = Default::default();
+                }
                 if role_changed {
                     demand.links = Default::default();
                     demand.cache.park();
@@ -1665,11 +1682,17 @@ impl BrowserBindings {
                 let policy_changed =
                     role_changed || peer.recipient.policy_position(sub) != Some(policy.position);
                 presence_dirty |= policy_changed;
+                let settling_projection = demand.projected_only
+                    && frame
+                        .settlements
+                        .iter()
+                        .any(|s| peer.recipient.pending_subscription(&s.id) == Some(sub));
                 if request.is_none()
                     && !refused
                     && !policy_changed
                     && edits.is_empty()
                     && !projections.contains_key(&sub)
+                    && !settling_projection
                     && demand.applied == policy.members
                 {
                     continue;
@@ -2038,7 +2061,7 @@ impl Bindings for BrowserBindings {
             image,
             store,
             plan,
-            demand.relations,
+            policy.inputs.values().map(|f| f.relation).collect(),
         )
     }
 
@@ -2494,6 +2517,7 @@ impl BrowserBindings {
                             .values_mut()
                             .filter(|d| d.subscription.instance == request.target.instance)
                         {
+                            demand.cache.park();
                             for (key, value) in &edits {
                                 demand
                                     .controls
@@ -2822,6 +2846,10 @@ impl ExecSpaceCore {
         self.bindings.retry = Some(subscriptions);
     }
 
+    pub(crate) fn directory_links(&mut self) -> &mut BTreeMap<SessionId, Box<dyn DirectoryLinks>> {
+        &mut self.bindings.directory_links
+    }
+
     pub(crate) fn authorities(
         &mut self,
     ) -> &mut BTreeMap<SessionId, crate::lifecycle::chain::Verified> {
@@ -3110,6 +3138,11 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             .map(AdmittedRequest::queued)
             .collect();
         let mut options = BatchOptions {
+            signer_keys: events
+                .iter()
+                .filter(|e| !rejected.contains_key(&e.ingress()))
+                .filter_map(|e| Some((e.ingress(), e.signer.clone()?)))
+                .collect(),
             coarse_time_ms: events.last().ok_or("Empty turn")?.admitted_at_ms(),
             ..Default::default()
         };

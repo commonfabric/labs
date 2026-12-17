@@ -427,13 +427,16 @@ impl Live {
         {
             return Ok(Outcome::Receipt(Box::new(r)));
         }
-        self.core.set_call(Some(Call {
-            instance: self.instance,
-            key: m.client_event_id.clone(),
-            digest: presented.map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-            created: m.created_at_ms as i64,
-            provenance: peer.provenance(),
-        }));
+        self.core.set_authenticated_call(
+            Call {
+                instance: self.instance,
+                key: m.client_event_id.clone(),
+                digest: presented.map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                created: m.created_at_ms as i64,
+                provenance: peer.provenance(),
+            },
+            peer.verified.invocation_signer(m),
+        );
         let result = self.execute_space(peer, m, branch, compiled, presented);
         self.core.set_call(None);
         let receipt = match result {
@@ -452,14 +455,17 @@ impl Live {
                 {
                     return Ok(rejected(class));
                 }
-                self.core.set_call(Some(Call {
-                    instance: self.instance,
-                    key: m.client_event_id.clone(),
-                    digest: presented
-                        .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
-                    created: m.created_at_ms as i64,
-                    provenance: peer.provenance(),
-                }));
+                self.core.set_authenticated_call(
+                    Call {
+                        instance: self.instance,
+                        key: m.client_event_id.clone(),
+                        digest: presented
+                            .map_or_else(|| content_hash(&m.arguments), Presentation::digest),
+                        created: m.created_at_ms as i64,
+                        provenance: peer.provenance(),
+                    },
+                    peer.verified.invocation_signer(m),
+                );
                 let refusal = self.core.refuse(actor, verb, class, now() as i64);
                 self.core.set_call(None);
                 refusal?

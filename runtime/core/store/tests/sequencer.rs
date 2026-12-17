@@ -2292,6 +2292,7 @@ fn save_source_fixture(
     store: Store,
     root: &ExecutablePlan,
     text: &str,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
 ) -> (Store, Result<BatchReport>) {
     use commonfabric_core_store::{
         binding::{SourceFiles, SourceInstall, SourcePlan},
@@ -2324,7 +2325,7 @@ fn save_source_fixture(
     }];
     let record = files.record("build-17").unwrap();
     let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
-    let result = sequencer.save_source(install, None);
+    let result = sequencer.save_source(install.with_signer(signer), None);
     (store, result)
 }
 
@@ -2403,7 +2404,8 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
             .unwrap();
         store
     };
-    let (store, result) = save_source_fixture(seed(&path), &root, "indexed");
+    let key = [9; 1952];
+    let (store, result) = save_source_fixture(seed(&path), &root, "indexed", Some(Box::new(key)));
     let pos = result.unwrap().durable;
     let mut copy = seed(&replica);
     store
@@ -2416,6 +2418,15 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
             Ok(())
         })
         .unwrap();
+    for db in [&store, &copy] {
+        let batch = record(db, pos.generation, pos.batch);
+        let id = batch.events[0].signer_id.unwrap();
+        assert_eq!(
+            db.read(|snapshot| commonfabric_core_store::signers::by_id(snapshot, id))
+                .unwrap(),
+            Some(key)
+        );
+    }
     drop(store);
     drop(copy);
     for path in [&path, &replica] {
@@ -2473,7 +2484,7 @@ fn source_events_replay_the_original_files_and_roll_back_with_the_log() {
     let open = || Store::open(&path).unwrap();
     let root = plan();
     let hash = executable_hash(&root).unwrap();
-    let save = |store, text: &str| save_source_fixture(store, &root, text);
+    let save = |store, text: &str| save_source_fixture(store, &root, text, None);
     let store = open();
     let db = Connection::open(&path).unwrap();
     db.execute_batch("CREATE TRIGGER fail_log BEFORE INSERT ON batch_log BEGIN SELECT RAISE(ABORT, 'fail log'); END;").unwrap();

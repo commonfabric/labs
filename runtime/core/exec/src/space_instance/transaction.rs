@@ -54,6 +54,7 @@ impl SpaceInstance {
 pub(super) struct Invocation {
     pub entry: AdmittedEvent,
     call: Call,
+    pub(super) signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     space: [u8; 32],
     time: i64,
     admission: ReadAdmission,
@@ -63,6 +64,7 @@ impl Invocation {
     pub fn event(&self, review: Option<VerifiedReview>) -> SpaceEvent<'_> {
         SpaceEvent {
             admission: &self.entry,
+            signer: self.signer.as_deref(),
             space: self.space,
             now_ms: self.time,
             arguments_digest: self.call.digest,
@@ -105,6 +107,18 @@ impl SpaceInstance {
     /// The directory installs the authenticated call while dispatching a verb.
     pub fn set_call(&mut self, call: Option<Call>) {
         self.call = call;
+        self.signer = None;
+    }
+
+    /// Associate a verified session key only with this dispatch. Internal
+    /// invocations without a call do not inherit the outer signer.
+    pub fn set_authenticated_call(
+        &mut self,
+        call: Call,
+        signer: Option<commonfabric_core_identity::PublicKey>,
+    ) {
+        self.call = Some(call);
+        self.signer = signer.map(Box::new);
     }
 
     pub(super) fn invocation(
@@ -153,6 +167,7 @@ impl SpaceInstance {
             return Err(Error::Format("Space event already settled or expired"));
         };
         Ok(Invocation {
+            signer: self.call.as_ref().and(self.signer.as_ref()).cloned(),
             entry,
             call,
             time,

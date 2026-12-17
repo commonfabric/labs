@@ -86,6 +86,7 @@ pub struct SpaceInstance {
     changes: Vec<MembershipChange>,
     subjects: BTreeSet<Subject>,
     call: Option<Call>,
+    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     fenced: bool,
 }
 
@@ -129,6 +130,7 @@ impl SpaceInstance {
             subjects: Default::default(),
             changes: vec![],
             call: None,
+            signer: None,
             fenced: false,
         };
         space.refresh_members()?;

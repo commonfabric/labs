@@ -42,7 +42,14 @@ impl Pending {
     }
 }
 
+type PreviewRow = (
+    commonfabric_core_store::schema::RelationKey,
+    commonfabric_core_store::binding::Row,
+);
+
 pub(crate) struct Read {
+    preview: Option<PreviewRow>,
+    pub(in crate::directory) overlay: Option<super::super::routing::Provisional>,
     pub(in crate::directory) lease: crate::exec_core::WindowLease,
     // Hold the worker's verification cache entry for this subscription.
     _plan: std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
@@ -59,6 +66,7 @@ pub(crate) struct Read {
     pub positions: Positions,
     pub(in crate::directory) unchanged: bool,
     pub(in crate::directory) deferred: bool,
+    pub(in crate::directory) upstream: BTreeSet<[u8; 32]>,
     pub(in crate::directory) dependencies: std::collections::BTreeSet<[u8; 32]>,
     /// The bound the last refused release reached, where this session may
     /// be told it.
@@ -112,6 +120,15 @@ fn occurrence<'a>(
 }
 
 impl Read {
+    pub(in crate::directory) fn change_trigger(&self) -> bool {
+        self._plan.views.get(&self.slot).is_some_and(|v| {
+            self._plan.rules.values().any(|r| {
+                r.query == v.query
+                    && matches!(r.trigger, commonfabric_core_ir::plan::RuleTrigger::Change)
+            })
+        })
+    }
+
     /// The browser can echo controls used by a nested view it received
     /// under this exact mount, including conditional list controllers.
     pub(super) fn controllers(
@@ -247,6 +264,8 @@ impl Read {
             return None;
         }
         Some(Self {
+            preview: None,
+            overlay: None,
             lease: Default::default(),
             instance,
             hash: plan.hash,
@@ -265,6 +284,7 @@ impl Read {
             positions: Positions::default(),
             unchanged: false,
             deferred: false,
+            upstream: Default::default(),
             dependencies: Default::default(),
             limit: None,
         })
@@ -298,6 +318,46 @@ impl Read {
             self.dependencies.extend(dependencies);
         }
         self.deferred
+    }
+
+    /// Run the same delivery and clearance checks against a private recipient.
+    /// The next confirmed delta must still compare against the durable image.
+    pub(in crate::directory) fn preview(
+        &self,
+        live: &Live,
+        peer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        row: &PreviewRow,
+    ) -> Option<Vec<u8>> {
+        if self.browser.is_some() || demand.branch.is_some() || !self.dependencies.is_empty() {
+            return None;
+        }
+        let mut shadow = Self {
+            preview: Some(row.clone()),
+            overlay: None,
+            lease: Default::default(),
+            instance: self.instance,
+            hash: self.hash,
+            _plan: self._plan.clone(),
+            session_independent: self.session_independent,
+            destinations: Default::default(),
+            grouped: Default::default(),
+            initial: None,
+            slot: self.slot,
+            browser: None,
+            delivery: self.delivery.clone(),
+            recipient: self.recipient.clone(),
+            positions: self.positions,
+            unchanged: false,
+            deferred: false,
+            upstream: Default::default(),
+            dependencies: Default::default(),
+            limit: None,
+        };
+        let bytes = shadow.release(live, peer, demand, sub, &mut Dictionaries::default(), true)?;
+        (shadow.positions == self.positions && !shadow.unchanged && shadow.dependencies.is_empty())
+            .then_some(bytes)
     }
 
     pub fn release(
@@ -426,6 +486,27 @@ impl Read {
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
                 let mut projection =
                     live.projection_of(peer, self.instance, &installed, skip, named, &windows)?;
+                if let Some((key, row)) = &self.preview {
+                    if !projection.seeks.is_empty()
+                        || !projection.borrowed.is_empty()
+                        || !projection.external_fields.is_empty()
+                    {
+                        return None;
+                    }
+                    client::update_rows(
+                        &mut projection.world,
+                        &projection.policy,
+                        plan,
+                        vec![client::ConfirmedRow {
+                            relation: key.relation,
+                            row: row.clone().into(),
+                        }],
+                        &Default::default(),
+                        &projection.labels.public(),
+                        &Default::default(),
+                    )
+                    .ok()?;
+                }
                 if scan.is_some() {
                     projection.search = scan.take();
                 }
@@ -609,6 +690,18 @@ impl Read {
             }
         });
         let rendered = rendered?;
+        // A provider may have no subscribers of its own. Keep its upstream
+        // cuts on this demand so a leaf commit reaches the final reader.
+        self.upstream.clear();
+        for (&(recipient, space, instance, ..), provider) in
+            live.application.foreign.borrow().iter()
+        {
+            let handle =
+                commonfabric_core_store::instances::ExternalInstance { space, instance }.handle();
+            if recipient == peer.id && dependencies.contains(handle.as_bytes()) {
+                self.upstream.extend(provider.upstream());
+            }
+        }
         use crate::exec_core::Target;
         let mut targets = BTreeSet::new();
         if !dependencies.is_disjoint(&live.application.remote_dependencies.borrow()) {

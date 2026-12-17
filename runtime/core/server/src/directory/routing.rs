@@ -342,6 +342,175 @@ fn frame() -> FrameMessage {
     }
 }
 
+use crate::lifecycle::live_root::{Change, Projection, Window};
+use crate::protocol::{LiveChange, LiveKind};
+use commonfabric_core_protocol::interaction::Opening;
+
+pub(super) struct Provisional {
+    writer: SpaceId,
+    burst: [u8; 16],
+    window: Window,
+}
+
+impl Provisional {
+    fn change(sub_id: u32, change: Change) -> Option<LiveChange> {
+        let (kind, positions, revision, delta) = match change {
+            Change::Provisional(o) => (
+                LiveKind::Provisional,
+                o.base_positions,
+                o.provisional_rev,
+                o.projection.rows,
+            ),
+            Change::Sealed {
+                positions,
+                promoted_provisional_rev,
+            } => (
+                LiveKind::Sealed,
+                positions,
+                promoted_provisional_rev,
+                vec![],
+            ),
+            Change::Reverted {
+                base_positions,
+                provisional_rev,
+                ..
+            } => (LiveKind::Reverted, base_positions, provisional_rev, vec![]),
+            Change::Confirmed { .. } => return None,
+        };
+        Some(LiveChange {
+            sub_id,
+            kind,
+            positions,
+            revision,
+            delta,
+        })
+    }
+}
+
+impl Peer {
+    pub(crate) fn mounted_spaces(&self) -> BTreeSet<SpaceId> {
+        self.subs
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(|s| s.as_slice().try_into().ok())
+            .collect()
+    }
+}
+
+impl Shared {
+    /// Holds the same space turn as a durable invocation. The staged row
+    /// enters only a subscriber's private projection, never the store.
+    pub(crate) fn micro(
+        &self,
+        mut turn: Turn,
+        peer: &Peer,
+        o: &Opening,
+        step: &[u8],
+    ) -> Option<crate::protocol::EventMessage> {
+        let space = turn.id;
+        let live = turn.slot.live.as_mut()?;
+        if o.target.instance == live.instance || o.created_at_ms > (1 << 53) - 1 || !peer.active() {
+            return None;
+        }
+        let message = crate::protocol::EventMessage {
+            space: space.to_vec(),
+            instance: o.target.instance.to_vec(),
+            handler: o.target.handler,
+            owning_row: o.target.owning_row.map(|r| r.to_vec()),
+            arguments: step.to_vec(),
+            plan: Some(o.plan_hash),
+            client_event_id: o.burst_id.to_vec(),
+            created_at_ms: o.created_at_ms as f64,
+            evidence: None,
+            dependencies: vec![],
+            session_values: vec![],
+        };
+        let row = live.speculative_setter(peer, &message, &self.policy)?;
+        let mut subscribers = std::mem::take(&mut live.subscribers);
+        for subscriber in subscribers.values_mut() {
+            let Some(viewer) = subscriber.peer.upgrade() else {
+                continue;
+            };
+            if !viewer.active() || !viewer.verified.live_edits {
+                continue;
+            }
+            let mut changes = vec![];
+            for (&sub, demand) in &mut subscriber.demands {
+                let Some(read) = demand.application.as_ref() else {
+                    continue;
+                };
+                if read.instance() != o.target.instance
+                    || demand.branch.is_some()
+                    || read
+                        .overlay
+                        .as_ref()
+                        .is_some_and(|p| p.writer != peer.id || p.burst != o.burst_id)
+                {
+                    continue;
+                }
+                let preview = read.preview(live, &viewer, demand, sub, &row);
+                let read = demand.application.as_mut().unwrap();
+                let overlay = read.overlay.get_or_insert_with(|| Provisional {
+                    writer: peer.id,
+                    burst: o.burst_id,
+                    window: Window::new(
+                        read.positions,
+                        Projection {
+                            rows: vec![],
+                            spans: vec![],
+                        },
+                    ),
+                });
+                let change = match preview {
+                    Some(rows) => overlay.window.apply_provisional(Some(Projection {
+                        rows,
+                        spans: vec![],
+                    })),
+                    None => overlay.window.revert(None),
+                };
+                changes.extend(change.and_then(|c| Provisional::change(sub, c)));
+            }
+            if !changes.is_empty() {
+                match frame().encode_live(live.generation, &[], &changes) {
+                    Ok(bytes) => viewer.enqueue(bytes, true),
+                    Err(_) => viewer.closed.cancel(),
+                }
+            }
+        }
+        live.subscribers = subscribers;
+        Some(message)
+    }
+
+    pub(crate) async fn clear_micro(&self, space: SpaceId, peer: &Peer, burst: [u8; 16]) {
+        let mut turn = self.turn(space).await;
+        let Some(live) = turn.slot.live.as_mut() else {
+            return;
+        };
+        for subscriber in live.subscribers.values_mut() {
+            let Some(viewer) = subscriber.peer.upgrade() else {
+                continue;
+            };
+            let mut changes = vec![];
+            for (&sub, demand) in &mut subscriber.demands {
+                if let Some(read) = demand.application.as_mut()
+                    && let Some(mut p) = read
+                        .overlay
+                        .take_if(|p| p.writer == peer.id && p.burst == burst)
+                    && let Some(change) = p.window.revert(None)
+                {
+                    changes.extend(Provisional::change(sub, change));
+                }
+            }
+            if !changes.is_empty()
+                && let Ok(bytes) = frame().encode_live(live.generation, &[], &changes)
+            {
+                viewer.enqueue(bytes, true);
+            }
+        }
+    }
+}
+
 struct Waiting {
     admission: Admission,
     peer: Arc<Peer>,
@@ -654,7 +823,12 @@ impl Shared {
                     support_rows: vec![],
                     changes: None,
                 });
-                let bytes = with_generation(first.encode().ok()?, lane.generation).ok()?;
+                let bytes = crate::protocol::with_restore(
+                    first.encode().ok()?,
+                    lane.generation,
+                    lane.journal_gap_gen,
+                )
+                .ok()?;
                 if let ServerMessage::First(m) = &first {
                     peer.ids.lock().ok()?.once(id, m);
                 }
@@ -805,12 +979,16 @@ impl Shared {
         {
             return Ok(None);
         }
-        if !options.check && options.branch.is_none() {
+        if !options.check {
             let key = commonfabric_core_ir::bundle::content_hash(
                 &[peer.id.as_slice(), &request_id.to_le_bytes()].concat(),
             );
             let event = options.client_event_id.as_deref().unwrap_or(&key);
-            if !matches!(
+            if let Some(branch) = options.branch {
+                if live.branch_install(peer, branch, event)?.is_some() {
+                    return Ok(None);
+                }
+            } else if !matches!(
                 live.core.saved_receipt(peer.session.principal, event),
                 Ok(None)
             ) {
@@ -1097,20 +1275,41 @@ impl Shared {
         if let Some(engine) = &live.engine {
             engine.watches(leases, id, &mut next);
         }
+        use super::catalog::EdgeKind;
+        let mut edges: BTreeMap<_, _> = next
+            .keys()
+            .map(|&id| (id, EdgeKind::DerivedExport))
+            .collect();
         for (&peer, sub) in &live.subscribers {
-            for read in sub.demands.values().filter_map(|d| d.application.as_ref()) {
+            for demand in sub.demands.values() {
+                let Some(read) = demand.application.as_ref() else {
+                    continue;
+                };
+                let trigger = demand.branch.is_none() && read.change_trigger();
                 for &source in read
                     .lease
                     .targets()
                     .iter()
                     .filter_map(|t| leases.get(t))
+                    .chain(&read.upstream)
                     .chain(read.dependencies.intersection(&busy))
                 {
+                    if trigger {
+                        edges.insert(source, EdgeKind::RuleTrigger);
+                    } else if demand.branch.is_none() {
+                        edges.entry(source).or_insert(EdgeKind::DerivedExport);
+                    }
                     next.entry(source)
                         .or_default()
                         .insert((id, peer), sub.peer.clone());
                 }
             }
+        }
+        // An idle mount keeps its last verified inputs until remount.
+        // Do not replace that cut with a partial result on a busy retry.
+        if busy.is_empty() && !edges.is_empty() && edges != live.application.catalog_edges {
+            self.catalog.replace_views(id, &edges)?;
+            live.application.catalog_edges = edges;
         }
         let mut retry = BTreeSet::new();
         live.application
@@ -1156,30 +1355,67 @@ impl Shared {
         }
         drop(watchers);
         for source in retry {
-            self.refresh_sources(id, source, dependencies.clone());
+            drop(self.refresh_sources(id, [source].into(), dependencies.clone(), false));
         }
         Ok(())
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
-        let targets = {
-            let mut watchers = self.watchers.lock().unwrap();
-            let Some(entries) = watchers.get_mut(&home) else {
-                return;
-            };
-            entries.retain(|(space, _), weak| {
-                weak.upgrade().is_some_and(|p| {
-                    p.active() && p.subs.lock().unwrap().values().any(|v| v == space)
-                })
-            });
-            entries
-                .keys()
-                .map(|(space, _)| *space)
-                .collect::<std::collections::BTreeSet<_>>()
-        };
-        for id in targets {
-            self.refresh_sources(id, home, BTreeSet::new());
+        let mut parked = BTreeSet::new();
+        if let Some(head) = self.heads.get(home) {
+            let p = head.root.positions();
+            let cut = (p.generation, p.space_position);
+            let advanced = self.published.lock().unwrap().insert(home, cut) != Some(cut);
+            if advanced {
+                self.push_watches(home);
+                if let Err(error) = self.cold.lock().unwrap().advanced(home, &self.catalog) {
+                    eprintln!("Cannot schedule cold catch-up: {error}");
+                }
+                match self.catalog.parked_wakes(home) {
+                    Ok(ids) => parked.extend(ids),
+                    Err(e) => eprintln!("Cannot read parked dependencies: {e}"),
+                }
+            }
         }
+        let ranks = {
+            let mut watchers = self.watchers.lock().unwrap();
+            if !watchers.contains_key(&home) && parked.is_empty() {
+                return;
+            }
+            super::wave::WaveCoordinator::delivery_ranks(home, |source| {
+                let mut targets = if source == home {
+                    parked.clone()
+                } else {
+                    BTreeSet::new()
+                };
+                let Some(entries) = watchers.get_mut(&source) else {
+                    return targets;
+                };
+                entries.retain(|(space, _), weak| {
+                    weak.upgrade().is_some_and(|p| {
+                        p.active() && p.subs.lock().unwrap().values().any(|v| v == space)
+                    })
+                });
+                targets.extend(entries.keys().map(|(space, _)| *space));
+                targets
+            })
+        };
+        let directory = self.clone();
+        self.tasks.spawn(async move {
+            for group in ranks {
+                let turns = group
+                    .into_iter()
+                    .map(|(id, inputs)| {
+                        directory.refresh_sources(id, inputs, BTreeSet::new(), parked.contains(&id))
+                    })
+                    .collect::<Vec<_>>();
+                for turn in turns {
+                    if turn.await.is_err() {
+                        return;
+                    }
+                }
+            }
+        });
     }
 
     // Home projections pin the published cut. Only a deferred instance
@@ -1187,9 +1423,10 @@ impl Shared {
     fn refresh_sources(
         self: &Arc<Self>,
         id: SpaceId,
-        home: SpaceId,
+        homes: BTreeSet<SpaceId>,
         mut spaces: BTreeSet<SpaceId>,
-    ) {
+        wake: bool,
+    ) -> tokio::task::JoinHandle<()> {
         let directory = self.clone();
         self.tasks.spawn(async move {
             spaces.insert(id);
@@ -1208,10 +1445,14 @@ impl Shared {
             };
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
+                if wake && let Err(e) = turn.slot.wake(&directory, id) {
+                    eprintln!("Cannot wake dependent space: {e}");
+                    return;
+                }
                 if turn.slot.live.is_some()
                     && let Err(e) = turn.slot.update(|mut live| {
                         *live.application.sources.get_mut() = turns;
-                        let mut live = live.refresh_home(home, &directory.policy)?;
+                        let mut live = live.refresh_home(homes, &directory.policy)?;
                         directory.finish_sources(&mut live)?;
                         Ok(live)
                     })
@@ -1219,7 +1460,7 @@ impl Shared {
                     eprintln!("Home refresh failed: {e}");
                 }
             }).await.ok();
-        });
+        })
     }
 
     // One dispatcher owns the live reservations even between writer turns.
@@ -1831,7 +2072,11 @@ impl Shared {
                         support_rows: vec![],
                         changes: demand.application.as_mut().and_then(|app| app.paint()),
                     });
-                    let bytes = with_generation(first.encode()?, live.generation)?;
+                    let bytes = crate::protocol::with_restore(
+                        first.encode()?,
+                        live.generation,
+                        live.journal_gap_gen,
+                    )?;
                     {
                         let mut ids = peer.ids.lock().unwrap();
                         if options.once {
@@ -2311,7 +2556,7 @@ impl Shared {
 
 pub(super) enum Publication {
     Releases,
-    Home(SpaceId),
+    Home(BTreeSet<SpaceId>),
     Merge,
     Space,
     Private,
@@ -2352,7 +2597,7 @@ impl Live {
         pos
     }
 
-    pub(super) fn publish_home(&mut self, id: SpaceId) -> HostResult<()> {
+    pub(super) fn publish_home(&mut self, id: BTreeSet<SpaceId>) -> HostResult<()> {
         self.release(None, true, None, Publication::Home(id))
     }
 
@@ -2448,9 +2693,10 @@ impl Live {
                     // without changing any of its rows.
                     match (&demand.application, &publication) {
                         (Some(read), Publication::Home(home))
-                            if read.dependencies.contains(home) => {}
+                            if !read.dependencies.is_disjoint(home)
+                                || !read.upstream.is_disjoint(home) => {}
                         (Some(read), Publication::Home(home))
-                            if peer.uses_home(*home)
+                            if home.iter().any(|&id| peer.uses_home(id))
                                 && read.current(self, &peer, demand.branch).is_some_and(|p| {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
@@ -2637,10 +2883,41 @@ impl Live {
         batch: FrameMessage,
         ended: &[(u32, u32)],
         policies: &[std::ops::Range<usize>],
-        subscriber: Option<&mut Subscriber>,
+        mut subscriber: Option<&mut Subscriber>,
     ) -> HostResult<()> {
         let mut message = ServerMessage::Frame(batch);
-        let bytes = if ended.is_empty() {
+        let mut changes = vec![];
+        if let (Some(subscriber), ServerMessage::Frame(frame)) =
+            (subscriber.as_deref_mut(), &message)
+        {
+            for delta in &frame.deltas {
+                if let Some(mut preview) = subscriber
+                    .demands
+                    .get_mut(&delta.sub_id)
+                    .and_then(|d| d.application.as_mut())
+                    .and_then(|r| r.overlay.take())
+                {
+                    let change = preview.window.seal(
+                        delta.positions,
+                        Projection {
+                            rows: delta.delta.clone(),
+                            spans: vec![],
+                        },
+                        None,
+                    );
+                    changes.extend(Provisional::change(delta.sub_id, change));
+                }
+            }
+        }
+        let bytes = if !changes.is_empty() {
+            let ServerMessage::Frame(mut confirmed) = message.clone() else {
+                unreachable!()
+            };
+            confirmed
+                .deltas
+                .retain(|d| !changes.iter().any(|c| c.sub_id == d.sub_id));
+            confirmed.encode_live(self.generation, ended, &changes)?
+        } else if ended.is_empty() {
             with_generation(message.encode()?, self.generation)?
         } else {
             let ServerMessage::Frame(batch) = &message else {
@@ -2990,7 +3267,7 @@ mod tests {
         let waiting = shared.wait_delivery(id, &signal, crate::lifecycle::now() as i64 + 60_000);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        shared.refresh_sources(id, [7; 32], BTreeSet::new());
+        drop(shared.refresh_sources(id, [[7; 32]].into(), BTreeSet::new(), false));
         shared.tasks.close();
         tokio::time::timeout(Duration::from_secs(10), shared.tasks.wait()).await?;
         signal.notify_one();
@@ -3168,6 +3445,111 @@ mod tests {
         drop(held);
         assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
         assert!(shared.read_metadata(&peer, &describe(3)).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn duplicate_branch_installation_skips_compiler_admission() -> HostResult<()> {
+        use commonfabric_core_abi::{
+            administration::Condition,
+            source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+        };
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let image = super::super::branch::Image::fork(live, peer.session.principal).unwrap();
+        let base = live.core.store().read(|s| s.image_positions())?.batch;
+        let branch = live
+            .core
+            .fork(
+                peer.session,
+                base,
+                crate::persistence::encode(&image)?,
+                crate::lifecycle::now() as i64,
+            )
+            .unwrap();
+        let request = Request::Source(SourceMessage::SavePattern {
+            request_id: 1,
+            space: id.to_vec(),
+            bundle: SourceBundle {
+                entry: "main.tsx".into(),
+                modules: [(
+                    "main.tsx".into(),
+                    r#"import {pattern, type PatternState} from "@commonfabric/pattern-language";
+                export const Draft=pattern((s:PatternState<{}>)=>({title:"Draft"}));"#
+                        .into(),
+                )]
+                .into(),
+                lock: None,
+            },
+            lock_mode: LockMode::Init,
+            expected_plan_hash: None,
+        });
+        let options = Options {
+            branch: Some(branch),
+            condition: Some(Condition::First),
+            client_event_id: Some(vec![73; 32]),
+            ..Default::default()
+        };
+        let pool = CompilePool::new(crate::compile::CompileConfig {
+            mode: crate::compile::CompileMode::InProcess,
+            ..Default::default()
+        })?;
+        let work = shared
+            .prepare_source(turn, &peer, &request, &options, &pool)?
+            .expect("new installation");
+        let compiled = work.finish(&pool, &peer).await;
+        let Request::Source(message) = &request else {
+            unreachable!()
+        };
+        let save = |compiled| -> HostResult<_> {
+            let mut turn = shared.available(id).unwrap();
+            Ok(turn
+                .slot
+                .live
+                .as_mut()
+                .unwrap()
+                .source_request(&peer, message, &options, compiled)?
+                .0
+                .unwrap())
+        };
+        let first = save(compiled.save)?;
+        assert!(matches!(
+            SourceMessage::decode(&first),
+            Some(SourceMessage::SavePatternResult {
+                result: SaveResult::Accepted { .. },
+                ..
+            })
+        ));
+        assert!(
+            shared
+                .prepare_source(
+                    shared.available(id).unwrap(),
+                    &peer,
+                    &request,
+                    &options,
+                    &pool
+                )?
+                .is_none()
+        );
+        // Only the first rehearsal includes a schema change report.
+        // The durable installation supplies both the accepted result and outcome.
+        assert_eq!(
+            SourceMessage::decode(&first),
+            SourceMessage::decode(&save(None)?)
+        );
         Ok(())
     }
 
@@ -3397,6 +3779,7 @@ export const Form=pattern((s:PatternState<State>)=>({
         )
         .unwrap();
         let mut live = Live {
+            journal_gap_gen: 0,
             core,
             application,
             reader: reader.into(),

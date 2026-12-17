@@ -493,8 +493,15 @@ impl Queue {
                         return Ok(Some(rejected(class)));
                     }
                 };
-                let request =
+                let mut request =
                     AdmittedRequest::new(session.acting, event, entry, admitted_at_ms, input)?;
+                if let Some((authority, _)) = session.delivery.get()
+                    && let Some(bytes) = authority.signed_bytes(&request.message)
+                {
+                    request.queued.evidence = Some(bytes);
+                    request.signer = Some(Box::new(*authority.public_key));
+                    request.byte_len = request.queued.byte_len();
+                }
                 let size = wire_size.saturating_add(request.byte_len());
                 if let Some(outcome) = self.admission_refusal(state, session, &request, size) {
                     state

@@ -1,5 +1,4 @@
-//! Mutually pinned server links carry only publication snapshots and
-//! hash-addressed material. The source authorizes each read independently.
+//! Mutually pinned server links. The source authorizes each read independently.
 
 use super::*;
 use crate::{
@@ -7,7 +6,6 @@ use crate::{
     peers::{Peer, Reply, Request},
 };
 use commonfabric_core_abi::material::{MaterialRequest, MaterialResponse};
-use commonfabric_core_exec::remote::Failure::Refusal;
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use serde::Deserialize;
 use std::net::{SocketAddr, TcpStream};
@@ -137,7 +135,16 @@ impl Config {
                                 break;
                             };
                             if call
-                                .handle(|peer, request| serve(&dir, peer, request).ok_or(Refusal))
+                                .handle_chained(|peer, request| match request {
+                                    Request::Control(crate::peers::Control::PathUpdate(path)) => {
+                                        dir.federation.path(peer, path, true)
+                                    }
+                                    Request::Control(crate::peers::Control::PathRelease(path)) => {
+                                        dir.federation.path(peer, path, false)
+                                    }
+                                    other => serve(&dir, peer, other)
+                                        .ok_or(crate::peers::PeerError::Refusal),
+                                })
                                 .is_err()
                             {
                                 break;
@@ -188,7 +195,59 @@ pub(super) fn source_address(text: &str, source: Hash) -> bool {
 }
 
 fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
+    use crate::peers::Control;
     match request {
+        Request::Release {
+            space,
+            generation,
+            lease,
+        } => dir.federation.release(peer, space, generation, lease),
+        Request::Notice(notice @ crate::peers::Notice::Revoke { .. }) => {
+            dir.federation.notice(peer, &notice);
+            Some(Reply::Ack)
+        }
+        Request::Control(Control::RoleCheck(check)) => {
+            let source = check.point().space;
+            let mut turn = local_turn(dir, source, None)?;
+            turn.slot.wake(dir, source).ok()?;
+            let core = &turn.slot.live.as_ref()?.core;
+            check
+                .issue(
+                    peer,
+                    core.space_id(),
+                    core.store(),
+                    crate::lifecycle::now(),
+                    TIMEOUT.as_millis() as u64,
+                )
+                .ok()
+                .map(Reply::RoleLease)
+        }
+        Request::Control(Control::RuleWake(wake)) => dir.accept_wake(peer, wake).ok(),
+        Request::Control(Control::RuleWatch(w)) => {
+            // Only an existing source-side registration can authorize a
+            // renewal. The peer cannot select a new stream or rewind it.
+            let remote = peer.remote().digest();
+            if !dir
+                .catalog
+                .source_watches(w.source_space)
+                .ok()?
+                .iter()
+                .any(|(id, old)| *id == remote && old.same_watch(&w))
+            {
+                return None;
+            }
+            let mut turn = local_turn(dir, w.source_space, None)?;
+            turn.slot.wake(dir, w.source_space).ok()?;
+            let core = &turn.slot.live.as_ref()?.core;
+            let wake = core
+                .store()
+                .read(|snapshot| Ok(w.renew(snapshot)))
+                .ok()?
+                .ok()?;
+            dir.catalog.acknowledge_watch(remote, &w).ok()?;
+            dir.track_watch(w.source_space, peer);
+            Some(Reply::RuleWake(wake))
+        }
         Request::Releases {
             source,
             lineage,

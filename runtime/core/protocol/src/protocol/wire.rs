@@ -10,6 +10,10 @@ pub(super) type Result<T> = std::result::Result<T, CodecError>;
 pub(super) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
+    pub fn payload(bytes: &'a [u8]) -> Self {
+        Self(bytes)
+    }
+
     pub fn new(bytes: &'a [u8]) -> Result<Self> {
         if bytes.len() > MAX_FRAME_BYTES {
             return Err(CodecError("Oversized frame"));
@@ -107,6 +111,10 @@ impl<'a> Reader<'a> {
 pub(super) struct Writer(Vec<u8>);
 
 impl Writer {
+    pub fn payload() -> Self {
+        Self(Vec::new())
+    }
+
     pub fn new() -> Self {
         Self(HEADER.to_vec())
     }
