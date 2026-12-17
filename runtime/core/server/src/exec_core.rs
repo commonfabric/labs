@@ -904,7 +904,7 @@ impl BrowserBindings {
             }
         }
         let policy = self.policy(plan, labels, actor, request.admitted_at_ms())?;
-        let projection = worlds.project(
+        let projection = &mut *worlds.project(
             &verified,
             actor.principal,
             &policy,
@@ -1270,6 +1270,7 @@ impl BrowserBindings {
         let mut policy = self.policy(plan, read.labels, actor, policy_time(read.sequencer)?)?;
         let subscription = subscription(request, row)?;
         let mut demand = Demand::new(&self.assets, plan, subscription.clone(), &policy)?;
+        demand.request_id = request.request_id;
         demand.role_revision = self.publication.role_revision;
         if let Some(peer) = self.peers.get(&actor.id) {
             for other in peer
@@ -1400,7 +1401,7 @@ impl BrowserBindings {
             session: &peer.session,
             policy: &policy,
         };
-        let checked_first = with_release_reader(reader, || {
+        let checked_first = with_release_reader(reader.clone(), || {
             release.first_views(
                 &first,
                 &support,
@@ -1412,7 +1413,7 @@ impl BrowserBindings {
         .map_err(|error| Failure::new("first_views", error))?;
         let bytes = commonfabric_core_abi::encode_first_for(
             &checked_first,
-            &self.roots.projection(peer.actor, &peer.session.principal)?,
+            &Self::delivery_labels(&self.roots, &self.assets, peer, reader)?,
         )
         .ok_or("Invalid first encoding")?;
         let ServerMessage::First(reply) = ServerMessage::decode(&bytes)? else {
@@ -1436,18 +1437,62 @@ impl BrowserBindings {
         Ok(reply)
     }
 
+    /// Preserves the viewer's checked reader alternative when the private
+    /// module reference itself becomes opaque on the wire.
+    fn delivery_labels<'a>(
+        roots: &'a roots::Roots,
+        assets: &PlanAssets,
+        peer: &'a Peer,
+        reader: Option<Atom>,
+    ) -> HostResult<impl Fn(&Label) -> Label + 'a> {
+        let expose = roots.projection(peer.actor, &peer.session.principal)?;
+        let mut records = BTreeMap::new();
+        if reader.is_some() {
+            for (_, asset) in assets.installed_plans() {
+                for record in checked(commonfabric_core_exec::cfc::exchange_records(
+                    asset.installed.verified().executable(),
+                    Some(roots.space),
+                ))? {
+                    records.insert(record.reference.clone(), record);
+                }
+            }
+        }
+        let records = records.into_values().collect::<Vec<_>>();
+        Ok(move |label: &Label| {
+            if !records.is_empty()
+                && label
+                    .confidentiality
+                    .iter()
+                    .flatten()
+                    .any(|a| matches!(a, Atom::ModulePolicy(_)))
+                && let Ok(resolved) =
+                    commonfabric_core_kernel::decisions::exchange::evaluate_exchange_rules(
+                        label,
+                        reader.as_slice(),
+                        &records,
+                        commonfabric_core_kernel::DEFAULT_EXCHANGE_FUEL,
+                    )
+            {
+                return expose(&resolved);
+            }
+            expose(label)
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn refresh(
         &mut self,
         id: SessionId,
         seq: &Sequencer,
-        labels: &LabelStore,
+        labels: &mut LabelStore,
         delivery_time: i64,
         request: Option<&WindowMessage>,
         settlements: Vec<client::Settlement>,
         changed: &[commonfabric_core_store::sequencer::RowKey],
         worlds: &mut Worlds,
+        refusals: &mut Vec<(SessionId, u32, u32)>,
     ) -> HostResult<FrameDelivery> {
+        let mut ended = Vec::new();
         let mut projections = views::Frames::new();
         let mut presence_dirty = request.is_some();
         let mut peer = self.peers.remove(&id).ok_or("Missing session")?;
@@ -1562,7 +1607,7 @@ impl BrowserBindings {
                     demand.cache.park();
                 }
                 if !demand.remote.is_empty() {
-                    let (current, applied) = projection::Read {
+                    let projected = projection::Read {
                         roots: &self.roots,
                         sites: &self.sites,
                         assets: &self.assets,
@@ -1576,7 +1621,14 @@ impl BrowserBindings {
                         revisions: &self.revisions,
                         store: seq.store(),
                     }
-                    .project(&verified, demand, worlds)?;
+                    .project(&verified, demand, worlds);
+                    let (current, applied) = match projected {
+                        Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
+                            ended.push((sub, demand.request_id));
+                            continue;
+                        }
+                        result => result?,
+                    };
                     let predicted = demand.prediction(
                         seq.store(),
                         root,
@@ -1682,13 +1734,13 @@ impl BrowserBindings {
                 })
                 .collect();
             let classes = classes.into_iter().collect::<Vec<_>>();
-            let delivery = with_release_reader(reader, || {
+            let delivery = with_release_reader(reader.clone(), || {
                 CheckedFrame::check_views(&frame, &classes, &peer.recipient, &releases, projections)
             })
             .map_err(|error| Failure::new("check_views", error))?;
             let bytes = commonfabric_core_abi::encode_frame_for(
                 &delivery,
-                &self.roots.projection(peer.actor, &peer.session.principal)?,
+                &Self::delivery_labels(&self.roots, &self.assets, &peer, reader)?,
             )
             .ok_or("Invalid frame encoding")?;
             let ServerMessage::Frame(reply) = ServerMessage::decode(&bytes)? else {
@@ -1744,7 +1796,22 @@ impl BrowserBindings {
                 );
             }
         }
+        let actor = peer.actor;
         self.peers.insert(id, peer);
+        if result.is_ok() {
+            for (sub, request) in ended {
+                self.unsubscribe(
+                    CoreRead {
+                        sequencer: seq,
+                        labels,
+                        worlds,
+                    },
+                    actor,
+                    sub,
+                );
+                refusals.push((id, sub, request));
+            }
+        }
         result
     }
 }
@@ -1807,21 +1874,7 @@ impl Bindings for BrowserBindings {
             return Ok(false);
         }
         if self.root_required() {
-            if let Some(root) = store.read(|s| s.root_instance())? {
-                let plan = self
-                    .assets
-                    .root(root.plan)
-                    .ok_or("Unknown root")?
-                    .installed
-                    .verified();
-                world::promote(
-                    &self.publication.dependencies,
-                    image,
-                    store,
-                    &plan,
-                    plan.relations.keys().copied().collect(),
-                )?;
-            }
+            self.prepare_exports(store, image)?;
             self.publish_roots(store, labels, image.sequenced(), None)?;
         }
         Ok(true)
@@ -1858,6 +1911,7 @@ impl Bindings for BrowserBindings {
             vec![],
             &[],
             read.worlds,
+            &mut delivery.refusals,
         ) {
             Ok(frame) => {
                 if !frame.deltas.is_empty() {
@@ -1894,22 +1948,8 @@ impl Bindings for BrowserBindings {
                 .ok_or("Unavailable role snapshot")?;
         self.publication.position = LabelStore::open(store)?.position();
         let mut image = world::load(store)?;
-        if self.root_required()
-            && let Some(root) = store.read(|s| s.root_instance())?
-        {
-            let verified = self
-                .assets
-                .root(root.plan)
-                .ok_or("Unknown root")?
-                .installed
-                .verified();
-            world::promote(
-                &self.publication.dependencies,
-                &mut image,
-                store,
-                &verified,
-                verified.relations.keys().copied().collect(),
-            )?;
+        if self.root_required() {
+            self.prepare_exports(store, &mut image)?;
             self.publish_roots(store, &LabelStore::open(store)?, image.sequenced(), None)?;
         }
         Ok(Some(image))
@@ -2111,7 +2151,7 @@ impl Bindings for BrowserBindings {
         )?;
         let actor = request.session;
         let policy = self.policy(plan, read.labels, actor, request.admitted_at_ms())?;
-        let projection = read.worlds.project(
+        let projection = &mut *read.worlds.project(
             &verified,
             actor.principal,
             &policy,
@@ -2148,7 +2188,7 @@ impl Bindings for BrowserBindings {
 
     fn publish(&mut self, root: &image::Root) {
         self.root = Some(root.clone());
-        self.publication.publish(self.roots.space, root);
+        self.publication.publish(&self.roots, root);
     }
 
     fn open(&mut self, store: &mut Store) -> HostResult<()> {
@@ -2299,17 +2339,19 @@ impl Bindings for BrowserBindings {
             vec![],
             &[],
             read.worlds,
+            &mut Vec::new(),
         ) else {
             return Ok(ViewReply::Refusal(Refusal::Refused));
         };
-        self.peers
+        let demand = self
+            .peers
             .get_mut(&actor.id)
             .unwrap()
             .demand
             .get_mut(&request.sub_id)
-            .unwrap()
-            .subscription
-            .window = value;
+            .unwrap();
+        demand.subscription.window = value;
+        demand.request_id = request.request_id;
         Ok(ViewReply::Delivery(delivery))
     }
     fn unsubscribe(&mut self, read: CoreRead, actor: ActingSession, sub: u32) {
@@ -2377,7 +2419,7 @@ impl Bindings for BrowserBindings {
             )?;
         }
         self.publication
-            .publish(self.roots.space, self.root.as_ref().ok_or("Missing image")?);
+            .publish(&self.roots, self.root.as_ref().ok_or("Missing image")?);
         let mut session_edits = std::mem::take(&mut self.session_edits);
         let mut replies = BTreeMap::<SessionId, Vec<client::Settlement>>::new();
         let mut submitted = events.iter();
@@ -2467,6 +2509,7 @@ impl Bindings for BrowserBindings {
                 replies.remove(&id).unwrap_or_default(),
                 &report.changed,
                 resources.worlds,
+                &mut delivery.refusals,
             ) {
                 Ok(frame) => {
                     if !frame.deltas.is_empty() {

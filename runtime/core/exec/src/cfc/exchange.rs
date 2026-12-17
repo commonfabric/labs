@@ -31,7 +31,7 @@ pub(super) fn reference(
     })))
 }
 
-pub(super) fn records(
+pub fn records(
     plan: &ir::ExecutablePlan,
     space: Option<[u8; 32]>,
 ) -> Result<Vec<ModulePolicy>, Refusal> {
@@ -77,16 +77,34 @@ pub(super) fn records(
     Ok(records)
 }
 
+impl crate::client::BrowserPolicy {
+    /// Binds a decoded delivery to its authenticated subscription. A frame
+    /// inherits the space, but its membership evidence replaces the old role.
+    pub(crate) fn bind_space(&mut self, space: &[u8], viewer: &str) -> Result<(), Refusal> {
+        let space = space.try_into().map_err(|_| Refusal::Refused)?;
+        if let Some(bound) = self.policy_space {
+            return (bound == space).then_some(()).ok_or(Refusal::Refused);
+        }
+        self.policy_space = Some(space);
+        if let Some(fact) = reader_fact(space, viewer, self.viewer_role) {
+            self.access.facts.push(fact.clone());
+            self.access.display.push(fact);
+        }
+        Ok(())
+    }
+}
+
 /// Resolves one authenticated subject's HasRole facts (LABEL-110, §4.9.3,
 /// §18.4.5). The kernel applies the installed rules to each alternative.
 /// Facts belong to the clearance and never enter the stored label.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn reader_fact(
     space: [u8; 32],
     principal: &str,
     role: Option<commonfabric_core_store::schema::Role>,
 ) -> Option<Atom> {
-    (role.is_some_and(|r| r.can_read()) && !principal.is_empty()).then(|| Atom::SpaceReader {
+    (role.is_some_and(|r| r >= commonfabric_core_store::schema::Role::Reader)
+        && !principal.is_empty())
+    .then(|| Atom::SpaceReader {
         space,
         principal: principal.to_owned(),
     })

@@ -7,6 +7,8 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
+const MAX_CACHED_PROJECTION_ROWS: usize = 4096;
+const MAX_CACHED_PROJECTIONS: usize = 8;
 
 type Viewer = (LineageId, [u8; 32], [u8; 32]);
 
@@ -14,12 +16,14 @@ type Viewer = (LineageId, [u8; 32], [u8; 32]);
 pub struct Worlds {
     pub(super) batch: collaborative::Batch,
     pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
-    entries: BTreeMap<Viewer, Projection>,
+    entries: BTreeMap<Viewer, Box<Projection>>,
+    clock: u64,
     touched: BTreeSet<StoredKey>,
 }
 
 #[derive(Default)]
 pub(super) struct Projection {
+    last_use: u64,
     pub history: collaborative::History,
     pub world: World,
     pub dictionary: LabelDictionary,
@@ -140,10 +144,9 @@ pub(super) fn promote_with(
         }
         if let (Some((projection, output)), Some(h)) = (prepared, hydration.as_mut()) {
             let p = h.query.actor.principal;
-            h.worlds.make_room(plan, p, h.query.policy.instance);
-            h.worlds.entries.insert(
+            h.worlds.retain_projection(
                 (plan.header.lineage, h.query.policy.instance, p.0),
-                projection,
+                Box::new(projection),
             );
             return Ok(Some(output));
         }
@@ -275,19 +278,58 @@ pub(super) fn rows(
     Ok(rows)
 }
 
-impl Worlds {
-    fn make_room(&mut self, plan: &ExecutablePlan, p: PrincipalId, instance: [u8; 32]) {
-        let cache_key = (plan.header.lineage, instance, p.0);
-        if self.entries.len() >= 8
-            && !self.entries.contains_key(&cache_key)
-            && let Some(key) = self
-                .entries
-                .keys()
-                .find(|key| !self.active.values().any(|v| v == *key))
-                .copied()
-        {
-            self.entries.remove(&key);
+/// Oversized projections live only for the duration of the caller's read.
+pub(super) enum Projected<'a> {
+    Cached(&'a mut Projection),
+    Temporary(Box<Projection>),
+}
+
+impl std::ops::Deref for Projected<'_> {
+    type Target = Projection;
+
+    fn deref(&self) -> &Projection {
+        match self {
+            Self::Cached(p) => p,
+            Self::Temporary(p) => p,
         }
+    }
+}
+
+impl std::ops::DerefMut for Projected<'_> {
+    fn deref_mut(&mut self) -> &mut Projection {
+        match self {
+            Self::Cached(p) => p,
+            Self::Temporary(p) => p,
+        }
+    }
+}
+
+impl Worlds {
+    /// Applies both limits after hydration or incremental edits, including
+    /// when every viewer has an active subscription.
+    fn retain_projection(&mut self, key: Viewer, mut projection: Box<Projection>) -> Projected<'_> {
+        self.entries.remove(&key);
+        let rows = projection.world.rows.len();
+        if rows > MAX_CACHED_PROJECTION_ROWS {
+            return Projected::Temporary(projection);
+        }
+        let mut total = rows
+            + self
+                .entries
+                .values()
+                .map(|p| p.world.rows.len())
+                .sum::<usize>();
+        while self.entries.len() >= MAX_CACHED_PROJECTIONS || total > MAX_CACHED_PROJECTION_ROWS {
+            let (&oldest, _) = self
+                .entries
+                .iter()
+                .min_by_key(|(key, p)| (self.active.values().any(|v| v == *key), p.last_use))
+                .expect("cache over budget");
+            total -= self.entries.remove(&oldest).unwrap().world.rows.len();
+        }
+        self.clock += 1;
+        projection.last_use = self.clock;
+        Projected::Cached(self.entries.entry(key).or_insert(projection))
     }
 
     pub(super) fn observe(&mut self, result: &EventOverlay) {
@@ -338,17 +380,15 @@ impl Worlds {
         labels: &LabelStore,
         root: &image::Root,
         overlay: Option<&OverlayView>,
-    ) -> HostResult<&mut Projection> {
+    ) -> HostResult<Projected<'_>> {
         let plan = verified.executable();
         let loaded = loaded_relations(plan, root);
-        self.make_room(plan, p, policy.instance);
-        let entry = self
-            .entries
-            .entry((plan.header.lineage, policy.instance, p.0))
-            .or_default();
+        let viewer = (plan.header.lineage, policy.instance, p.0);
+        // A failed update drops the incomplete projection.
+        let mut projection = self.entries.remove(&viewer).unwrap_or_default();
+        let entry = &mut *projection;
         let head = (root.positions().generation, root.positions().batch);
-        // Mark the entry invalid until all fallible updates have succeeded.
-        let position = entry.position.take();
+        let position = entry.position;
         let mut rebuild = entry.head != head
             || entry.loaded != loaded
             || entry.plan != Some(verified.hash())
@@ -422,7 +462,7 @@ impl Worlds {
         if overlay.is_some() && collaborative::enabled(plan) {
             self.batch.project(entry, plan, labels)?;
         }
-        Ok(entry)
+        Ok(self.retain_projection(viewer, projection))
     }
 }
 
@@ -613,7 +653,7 @@ mod tests {
                     .accounting()
                     .build_relation(key(&source, fixture::REL), &columns, [row])?;
             image.install_relation(relation, &positions, &[])?;
-            let projection = self.project(
+            let projection = &mut *self.project(
                 &plan,
                 PrincipalId([9; 32]),
                 &policy,
@@ -684,7 +724,7 @@ mod tests {
             policy.time = time;
             policy.access.facts = granted.then(|| fact.clone()).into_iter().collect();
             let read = |cache: &mut Worlds| -> HostResult<bool> {
-                let projection = cache.project(
+                let projection = &mut *cache.project(
                     &plan,
                     PrincipalId([9; 32]),
                     &policy,
@@ -746,7 +786,7 @@ mod tests {
                     .accounting()
                     .build_relation(relation, &columns, [row.clone().into()])?;
             image.install_relation(data, &head, &[])?;
-            let projection = worlds.project(
+            let projection = &mut *worlds.project(
                 &plan,
                 PrincipalId([9; 32]),
                 &policy,
@@ -944,7 +984,7 @@ mod tests {
         };
         for (time, expected) in [(9, 1), (10, 1), (11, 0), (9, 1)] {
             policy.time = time;
-            let projection = cache
+            let projection = &mut *cache
                 .project(&plan, principal, &policy, &labels, image.sequenced(), None)
                 .unwrap();
             assert_eq!(projection.world.rows.len(), expected);
@@ -962,6 +1002,58 @@ mod tests {
             .project(&plan, principal, &policy, &labels, image.sequenced(), None)
             .unwrap();
         assert_eq!(retry.world.rows.len(), 1);
+    }
+
+    #[test]
+    fn projection_cache_bounds_total_rows_and_skips_oversized_worlds() -> HostResult<()> {
+        let source = fixture::fixture();
+        let plan = commonfabric_core_verify::verify_plan(&source).unwrap();
+        let labels = LabelStore::default();
+        let policy = BrowserPolicy {
+            position: labels.position(),
+            ..Default::default()
+        };
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let mut cache = Worlds::default();
+        for (viewer, count) in [(1, 2048usize), (2, 2048), (3, 1), (4, 10000)] {
+            let mut image = MemoryImage::new(Default::default());
+            let rows = (0..count).map(|n| {
+                let mut row = fixture::confirmed(viewer, 1).row;
+                row.id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+                row
+            });
+            let relation =
+                image
+                    .accounting()
+                    .build_relation(key(&source, fixture::REL), &columns, rows)?;
+            image.install_relation(relation, &Default::default(), &[])?;
+            let p = PrincipalId([viewer; 32]);
+            cache.active.insert(
+                (SessionId(viewer.into()), 1),
+                (source.header.lineage, policy.instance, p.0),
+            );
+            assert_eq!(
+                cache
+                    .project(&plan, p, &policy, &labels, image.sequenced(), None)?
+                    .world
+                    .rows
+                    .len(),
+                count
+            );
+            assert!(
+                cache
+                    .entries
+                    .values()
+                    .map(|e| e.world.rows.len())
+                    .sum::<usize>()
+                    <= 4096
+            );
+        }
+        assert_eq!(
+            cache.entries.keys().map(|key| key.2[0]).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        Ok(())
     }
 
     #[test]
@@ -1085,7 +1177,7 @@ mod tests {
             })
         };
         let p = PrincipalId([9; 32]);
-        let first = cache
+        let first = &mut *cache
             .project(&plan, p, &policy, &labels, at(1).sequenced(), None)
             .unwrap();
         first.classes.insert(42, first.dictionary.public());
@@ -1094,7 +1186,7 @@ mod tests {
             .project(&plan, p, &policy, &labels, at(2).sequenced(), None)
             .unwrap();
         assert!(next.classes.contains_key(&42));
-        let after_gap = cache
+        let after_gap = &mut *cache
             .project(&plan, p, &policy, &labels, at(4).sequenced(), None)
             .unwrap();
         assert!(!after_gap.classes.contains_key(&42));

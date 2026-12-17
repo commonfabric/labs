@@ -239,6 +239,7 @@ impl SpaceCore for StoreBackedTestCore {
         })?;
         Ok(BatchDelivery {
             disconnect: vec![],
+            refusals: vec![],
             outcomes,
             frames,
             streams: vec![],

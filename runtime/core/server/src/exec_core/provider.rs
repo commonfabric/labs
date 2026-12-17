@@ -57,7 +57,7 @@ impl projection::Read<'_> {
         {
             return Err("Member unavailable".into());
         }
-        let projection = worlds.project(
+        let projection = &mut *worlds.project(
             &provider,
             self.actor.principal,
             &policy,

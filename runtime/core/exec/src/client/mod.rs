@@ -459,6 +459,11 @@ impl BrowserCore {
             return Err(Refusal::Limit);
         }
         let plan = plans.get(&request.plan).ok_or(Refusal::Missing)?.verified();
+        if !plan.interface.module_policies.is_empty() {
+            first
+                .policy
+                .bind_space(&request.space, &first.session.principal)?;
+        }
         let support_ids = support.iter().map(|r| image::parse_id(&r.row.id)).collect();
         first.rows.append(&mut support);
         if !plan.executable().views.contains_key(&request.view) || first.rows.len() > MAX_ROWS {
@@ -550,6 +555,12 @@ impl BrowserCore {
             }
             if let Some(policy) = &mut delta.policy {
                 policy.instance = snapshot.policy.instance;
+                if !plan.interface.module_policies.is_empty() {
+                    policy.bind_space(
+                        &snapshot.request.space,
+                        &self.session.as_ref().ok_or(Refusal::Missing)?.principal,
+                    )?;
+                }
             }
             let policy = delta.policy.as_ref().unwrap_or(&snapshot.policy);
             if !policy.succeeds(&snapshot.policy) {

@@ -30,7 +30,7 @@ impl Homes {
             Some(Home::Published(reader)) => {
                 let head = reader.load()?;
                 (head.space == id && head.roles.role(PrincipalId(id)) == Some(Role::Owner))
-                    .then(|| head.home.clone())
+                    .then(|| head.home().cloned())
                     .flatten()
             }
             Some(Home::Ready(snapshot)) => Some(snapshot.clone()),
@@ -300,6 +300,17 @@ fn optional_home(plan: &ExecutablePlan, def: &InputDef) -> bool {
         && matches!(plan.types[def.ty.0 as usize], TypeDef::Optional { .. })
 }
 
+#[derive(Debug)]
+pub(super) struct WishRefused;
+
+impl std::fmt::Display for WishRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unavailable published export")
+    }
+}
+
+impl std::error::Error for WishRefused {}
+
 impl WishInputs {
     /// Uses exactly the roots pinned during attachment, including a profile
     /// override of a delegated home. An explicit binding shadows the wish.
@@ -394,7 +405,7 @@ impl WishInputs {
             if !world.inputs.contains_key(input)
                 && supplier.is_some_and(|s| s.refused.contains(&wish.name))
             {
-                return Err("Unavailable published export".into());
+                return Err(WishRefused.into());
             }
         }
         let mut values = BTreeMap::new();
@@ -416,11 +427,7 @@ impl WishInputs {
                     && !world.inputs.contains_key(&input)
                     && profile.exports(&wish.name)
                 {
-                    values.insert(
-                        input,
-                        eval.wish(input, labels)
-                            .map_err(|_| "Unavailable profile export")?,
-                    );
+                    values.insert(input, eval.wish(input, labels).map_err(|_| WishRefused)?);
                 }
             }
         } else {
@@ -450,7 +457,7 @@ pub(super) struct Roots {
     pub homes: Homes,
     pub sessions: BTreeMap<SessionId, Verified>,
     pub standalone_redaction: Option<[u8; 32]>,
-    pub(super) local: BTreeMap<[u8; 32], Arc<Snapshot>>,
+    pub(super) local: Arc<BTreeMap<[u8; 32], Arc<Snapshot>>>,
 }
 
 enum SnapshotRows {
@@ -562,6 +569,10 @@ impl Snapshot {
 }
 
 impl wish::Root for Snapshot {
+    fn refused(&self, name: &Text) -> bool {
+        self.refused.contains(name)
+    }
+
     fn plan(&self) -> VerifiedPlan<'_> {
         self.assets.entries[&self.hash].installed.verified()
     }
@@ -775,7 +786,8 @@ impl BrowserBindings {
     }
 
     pub(super) fn root_required(&self) -> bool {
-        self.principals.contains(&PrincipalId(self.roots.space))
+        self.publication.tracks_exports()
+            || self.principals.contains(&PrincipalId(self.roots.space))
             || self.assets.installed_plans().any(|(_, asset)| {
                 asset.installed.verified().inputs.values().any(|i| {
                     i.wish
@@ -783,6 +795,61 @@ impl BrowserBindings {
                         .is_some_and(|w| w.source == WishSource::Space)
                 })
             })
+    }
+
+    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+        let inputs = &plan.views[&id].inputs;
+        let mut reads = demand::collections(plan, inputs.iter().cloned());
+        for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+            if let ViewInput::Binding { input } = dependency
+                && let Some(field) = self.installations[&plan.header.lineage].inputs.get(&input)
+            {
+                reads.insert(field.relation);
+            }
+        }
+        demand::include_targets(plan, &mut reads);
+        reads
+    }
+
+    fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
+        reads
+            .iter()
+            .filter_map(|&r| self.revisions.get(&key(plan, r)))
+            .copied()
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Loads a producer's export inputs when its first artifact arrives.
+    pub(super) fn prepare_exports(&self, store: &Store, image: &mut MemoryImage) -> HostResult<()> {
+        let Some(root) = store.read(|s| s.root_instance())? else {
+            return Ok(());
+        };
+        let plan = self
+            .assets
+            .root(root.plan)
+            .ok_or("Unknown root")?
+            .installed
+            .verified();
+        let mut relations = plan
+            .interface
+            .outputs
+            .keys()
+            .flat_map(|&id| self.export_reads(&plan, id))
+            .collect::<BTreeSet<_>>();
+        relations.extend(
+            self.installations[&plan.header.lineage]
+                .inputs
+                .values()
+                .map(|f| f.relation),
+        );
+        world::promote(
+            &self.publication.dependencies,
+            image,
+            store,
+            &plan,
+            relations,
+        )
     }
 
     pub(super) fn publish_roots(
@@ -796,9 +863,23 @@ impl BrowserBindings {
             return Ok(());
         }
         let previous = std::mem::take(&mut self.roots.local);
-        self.publication.home = None;
         let home = self.principals.contains(&PrincipalId(self.roots.space));
         let Some(instance) = store.read(|s| s.root_instance())? else {
+            // A row producer can publish before a local root is designated.
+            // Invalidate its artifacts even when there is no root to attach.
+            if self.publication.tracks_exports() {
+                for (_, asset) in self.assets.installed_plans() {
+                    let plan = asset.installed.verified();
+                    for (&id, output) in &plan.interface.outputs {
+                        let name = &output.name.current;
+                        if self.publication.tracks_export(name) {
+                            let reads = self.export_reads(&plan, id);
+                            let latest = self.latest_write(&plan, &reads);
+                            self.publication.export_revision(name, latest)?;
+                        }
+                    }
+                }
+            }
             if home {
                 self.roots.homes.remove(self.roots.space);
             }
@@ -817,22 +898,8 @@ impl BrowserBindings {
         let mut revisions = BTreeMap::new();
         let mut refused = BTreeSet::new();
         for (&id, output) in &plan.interface.outputs {
-            let inputs = &plan.views[&id].inputs;
-            let mut reads = demand::collections(plan, inputs.iter().cloned());
-            for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
-                if let ViewInput::Binding { input } = dependency
-                    && let Some(field) = self.installations[&plan.header.lineage].inputs.get(&input)
-                {
-                    reads.insert(field.relation);
-                }
-            }
-            demand::include_targets(plan, &mut reads);
-            let latest = reads
-                .iter()
-                .filter_map(|&r| self.revisions.get(&key(plan, r)))
-                .copied()
-                .max()
-                .unwrap_or_default();
+            let reads = self.export_reads(plan, id);
+            let latest = self.latest_write(plan, &reads);
             let name = &output.name.current;
             let revision = self.publication.export_revision(name, latest)?;
             if self
@@ -900,14 +967,13 @@ impl BrowserBindings {
                 policy,
                 rows,
             });
-            self.roots.local.insert(principal.0, snapshot.clone());
+            Arc::make_mut(&mut self.roots.local).insert(principal.0, snapshot.clone());
             if principal.0 == self.roots.space
                 && role(principal, &self.roots.roles) == Some(Role::Owner)
             {
                 published = Some(snapshot);
             }
         }
-        self.publication.home = published.clone();
         if let Some(root) = published {
             self.roots
                 .homes

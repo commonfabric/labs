@@ -13,6 +13,12 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
 pub trait Root {
     fn plan(&self) -> VerifiedPlan<'_>;
     fn identity(&self) -> &SpaceIdentity;
+    /// Checks the supplier decision at this snapshot, independently of
+    /// the plan's cached structural match.
+    fn refused(&self, _name: &Text) -> bool {
+        false
+    }
+
     fn materialize(&self, time: u64, labels: &mut LabelDictionary) -> Result<World, Refusal>;
 }
 
@@ -124,6 +130,9 @@ impl Evaluator<'_> {
             .ok_or(Unavailable::Space)?
             .as_ref()
             .ok_or(Unavailable::Root)?;
+        if root.refused(&spec.name) {
+            return Err(Unavailable::Refused);
+        }
         let provider = root.plan();
         let shape = *sources
             .matches

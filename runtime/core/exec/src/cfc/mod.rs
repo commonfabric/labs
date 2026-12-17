@@ -725,7 +725,7 @@ pub use diagnostics::{Cause, SinkKind, diagnose};
 
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
-pub use exchange::{reader_fact, with_release_reader};
+pub use exchange::{reader_fact, records as exchange_records, with_release_reader};
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;

@@ -456,7 +456,7 @@ impl Transaction<'_, '_> {
                 self.request.admitted_at_ms(),
             )?;
             if let std::collections::btree_map::Entry::Vacant(slot) = participants.entry(plan) {
-                let projection = worlds.project(
+                let projection = &mut *worlds.project(
                     &provider,
                     actor.principal,
                     &policy,
@@ -684,7 +684,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
                         principal: PrincipalId(event.principal),
                     };
                     let policy = host.policy(plan, &labels, actor, 0).unwrap();
-                    let projection = worlds
+                    let projection = &mut *worlds
                         .project(
                             &verified,
                             actor.principal,
@@ -799,7 +799,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         )
         .unwrap();
         let mut worlds = Worlds::default();
-        let projection = worlds
+        let projection = &mut *worlds
             .project(&verified, bob, &policy, &labels, reopened.sequenced(), None)
             .unwrap();
         store

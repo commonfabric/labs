@@ -240,7 +240,7 @@ impl Activation {
         let demand = peer.demand.get(&self.sub).ok_or("Missing demand")?;
         let policy = host.policy(plan, context.labels, self.actor, time)?;
         let mut worlds = Worlds::default();
-        let source = worlds.project(
+        let source = &mut *worlds.project(
             verified,
             self.actor.principal,
             &policy,
@@ -373,7 +373,7 @@ impl Invocation<'_> {
         }
         let policy = host.policy(plan, labels, self.actor, event.admitted_at_ms)?;
         let mut worlds = Worlds::default();
-        let projection = worlds.project(
+        let projection = &mut *worlds.project(
             verified,
             self.actor.principal,
             &policy,

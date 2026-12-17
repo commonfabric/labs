@@ -142,7 +142,7 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
-        let projection = worlds.project(
+        let projection = &mut *worlds.project(
             verified,
             self.actor.principal,
             self.policy,
@@ -515,7 +515,7 @@ pub(super) fn indexed(
         return Ok(false);
     }
     let mut worlds = Worlds::default();
-    let projection = worlds.project(verified, actor.principal, policy, labels, root, None)?;
+    let projection = &mut *worlds.project(verified, actor.principal, policy, labels, root, None)?;
     projection.classes.insert(0, projection.dictionary.public());
     let (reader, _) = checked(policy.session(session, 0, &projection.dictionary))?;
     let bindings = BTreeMap::new();
@@ -628,7 +628,7 @@ fn retained_image(
 impl ExecSpaceCore {
     /// Computes a catch-up frame against the newly admitted, checked window.
     /// The historical read has private demand and cannot advance the live peer.
-    pub(crate) fn resume(
+    pub fn resume(
         &self,
         read: CoreRead,
         actor: ActingSession,
@@ -636,8 +636,12 @@ impl ExecSpaceCore {
         requested: crate::protocol::Positions,
     ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
-        let peer = &host.peers[&actor.id];
-        let current = &peer.demand[&sub];
+        let peer = host
+            .peers
+            .get(&actor.id)
+            .filter(|peer| peer.actor == actor && host.roots.can_read(actor))
+            .ok_or("Unknown session")?;
+        let current = peer.demand.get(&sub).ok_or("Unknown subscription")?;
         let subscription = current.subscription.clone();
         let verified = host.assets.entries[&subscription.plan].installed.verified();
         let plan = verified.executable();
@@ -678,6 +682,7 @@ impl ExecSpaceCore {
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         let classes = classes.into_iter().collect::<Vec<_>>();
+        let reader = take_reader(&mut policy);
         let baseline = client::First {
             policy: policy.clone(),
             session: peer.session.clone(),
@@ -694,7 +699,9 @@ impl ExecSpaceCore {
             session: &peer.session,
             policy: &policy,
         };
-        let first = checked(release.first_views(&baseline, &support, &classes, false, views))?;
+        let first = checked(with_release_reader(reader.clone(), || {
+            release.first_views(&baseline, &support, &classes, false, views)
+        }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;
         let next_views = peer.recipient.views(sub).ok_or("Missing current window")?;
@@ -771,16 +778,18 @@ impl ExecSpaceCore {
             classes.extend(table(read.labels, &policy, std::slice::from_ref(row))?);
         }
         let classes = classes.into_iter().collect::<Vec<_>>();
-        let delivery = checked(CheckedFrame::check_views(
-            &frame,
-            &classes,
-            &prior,
-            &[(sub, release)].into(),
-            projections,
-        ))?;
+        let delivery = checked(with_release_reader(reader.clone(), || {
+            CheckedFrame::check_views(
+                &frame,
+                &classes,
+                &prior,
+                &[(sub, release)].into(),
+                projections,
+            )
+        }))?;
         let bytes = commonfabric_core_abi::encode_frame_for(
             &delivery,
-            &host.roots.projection(actor, &peer.session.principal)?,
+            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
         )
         .ok_or("Invalid resume frame")?;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {

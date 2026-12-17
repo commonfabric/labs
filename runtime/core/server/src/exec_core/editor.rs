@@ -101,7 +101,7 @@ impl ExecSpaceCore {
         {
             return Err("Text unavailable".into());
         }
-        let projection = read.worlds.project(
+        let projection = &mut *read.worlds.project(
             &verified,
             actor.principal,
             &policy,

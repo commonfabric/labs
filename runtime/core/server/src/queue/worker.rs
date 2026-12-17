@@ -84,6 +84,8 @@ pub struct FrameDelivery {
 pub struct BatchDelivery {
     /// Recipients whose next image could not be released safely.
     pub disconnect: Vec<SessionId>,
+    /// Subscriptions ended by a supplier refusal, with the last request ID.
+    pub refusals: Vec<(SessionId, u32, u32)>,
     pub outcomes: Vec<Outcome>,
     pub frames: BTreeMap<SessionId, FrameDelivery>,
     pub streams: Vec<(SessionId, StreamMessage)>,
@@ -1034,7 +1036,7 @@ impl Subscriptions {
 
     /// Publishes checked deltas and completes only the submitted client events.
     fn deliver(
-        &self,
+        &mut self,
         queue: &Queue,
         delivery: BatchDelivery,
         sessions: &[Arc<Session>],
@@ -1042,6 +1044,7 @@ impl Subscriptions {
     ) -> HostResult<()> {
         let BatchDelivery {
             disconnect,
+            refusals,
             outcomes,
             frames,
             streams,
@@ -1112,6 +1115,20 @@ impl Subscriptions {
                 session.send(ServerMessage::Stream(stream));
             }
         }
+        for (id, sub, request) in refusals {
+            if let Some((_, subscriptions)) = self.sessions.get_mut(&id)
+                && subscriptions.remove(&sub)
+            {
+                self.editors.forget(id, Some(sub));
+                self.demand_changed = true;
+                if let Some(session) = active.get(&id) {
+                    session.unsubscribed(sub);
+                    // This unsolicited reply consumes no pending client request.
+                    session.expect_reply();
+                    session.send(refusal(sub, request, Refusal::Refused));
+                }
+            }
+        }
         for (event, outcome) in events.iter().zip(&outcomes) {
             queue.complete(event, outcome);
         }
@@ -1173,6 +1190,82 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+#[test]
+fn supplier_refusal_ends_only_its_subscription_on_the_connection() -> HostResult<()> {
+    use commonfabric_core_store::events::PrincipalId;
+    let dir = tempfile::tempdir()?;
+    let queue = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("space.sqlite"),
+        limits: Default::default(),
+    }
+    .queue(true)?;
+    let actor = PrincipalId([2; 32]);
+    let (session, mut output) = queue.connect(actor, actor).unwrap();
+    let id = session.acting.id;
+    let mut subscriptions = Subscriptions::default();
+    subscriptions
+        .sessions
+        .insert(id, (session.acting, [1, 2].into()));
+    subscriptions.deliver(
+        &queue,
+        BatchDelivery {
+            refusals: vec![(id, 1, 7)],
+            ..Default::default()
+        },
+        &[],
+        &[],
+    )?;
+    let mut receive = || {
+        let packet = session
+            .next_write(Some(output.try_recv().unwrap()))
+            .unwrap();
+        ServerMessage::decode(&packet).unwrap()
+    };
+    assert_eq!(
+        receive(),
+        ServerMessage::Refusal(RefusalMessage {
+            seq: 1,
+            sub_id: 1,
+            request_id: 7,
+            reason: Refusal::Refused
+        })
+    );
+    assert!(!subscriptions.is_subscribed(id, 1));
+    let delta = SubscriptionDelta {
+        sub_id: 2,
+        request_id: None,
+        positions: crate::protocol::Positions {
+            space: 1,
+            user: None,
+        },
+        delta: vec![42],
+    };
+    subscriptions.deliver(
+        &queue,
+        BatchDelivery {
+            frames: [(
+                id,
+                FrameDelivery {
+                    deltas: vec![delta.clone()],
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        },
+        &[],
+        &[],
+    )?;
+    let ServerMessage::Frame(frame) = receive() else {
+        panic!("expected a surviving subscription")
+    };
+    assert_eq!(frame.seq, 2);
+    assert_eq!(frame.deltas, [delta]);
+    assert!(!session.closed.is_cancelled());
+    Ok(())
 }
 
 #[test]

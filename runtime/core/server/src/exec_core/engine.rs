@@ -43,7 +43,8 @@ pub struct PublishedSpaceHead {
     pub position: MemoPosition,
     pub roles: PublishedRoles,
     pub role_revision: u64,
-    pub(super) home: Option<Arc<roots::Snapshot>>,
+    local: Arc<BTreeMap<[u8; 32], Arc<roots::Snapshot>>>,
+    export_positions: Arc<BTreeMap<Text, ExportPosition>>,
     pub exports: Arc<BTreeMap<Text, PublishedExport>>,
 }
 
@@ -56,13 +57,33 @@ pub struct PublishedExport {
 }
 
 impl PublishedSpaceHead {
-    /// The durable export counter takes precedence over the last relevant
-    /// local write for a resident home without a stored artifact.
+    pub(super) fn home(&self) -> Option<&Arc<roots::Snapshot>> {
+        self.local.get(&self.space)
+    }
+
+    /// Every reader of this root shares the same per-export revision.
     pub fn export_revision(&self, name: &Text) -> Option<u64> {
-        self.exports
+        self.export_positions
             .get(name)
-            .map(|export| export.export_rev)
-            .or_else(|| self.home.as_ref()?.revisions.get(name).copied())
+            .map(|position| position.revision)
+    }
+
+    /// Pins the current local root for a reader of this space.
+    pub fn attach_space(
+        &self,
+        principal: PrincipalId,
+        world: &mut commonfabric_core_exec::World,
+    ) -> bool {
+        world.wishes.reset(self.space);
+        if self.roles.role(principal).is_some_and(Role::can_read)
+            && let Some(root) = self.local.get(&principal.0)
+        {
+            world.wishes.designate(self.space, root.clone());
+            true
+        } else {
+            world.wishes.no_root(self.space);
+            false
+        }
     }
 
     /// Attaches a home only for the principal who still owns it. A miss
@@ -75,8 +96,7 @@ impl PublishedSpaceHead {
         let address = roots::address(principal);
         if self.space == principal.0
             && self.roles.role(principal) == Some(Role::Owner)
-            && let Some(home) = &self.home
-            && home.refused.is_empty()
+            && let Some(home) = self.home()
         {
             world.wishes.designate(address, home.clone());
             true
@@ -124,7 +144,7 @@ impl HeadReader {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ExportPosition {
     batch: u64,
     revision: u64,
@@ -137,9 +157,9 @@ pub(super) struct Publication {
     pub roles: PublishedRoles,
     pub role_revision: u64,
     pub position: MemoPosition,
-    pub(super) home: Option<Arc<roots::Snapshot>>,
+
     pub exports: Arc<BTreeMap<Text, PublishedExport>>,
-    export_positions: BTreeMap<Text, ExportPosition>,
+    export_positions: Arc<BTreeMap<Text, ExportPosition>>,
     pub dependencies: Dependencies,
     pub instances: BTreeMap<Id, Arc<LoadedInstance>>,
 }
@@ -151,11 +171,26 @@ impl Drop for Publication {
 }
 
 impl Publication {
+    pub fn tracks_exports(&self) -> bool {
+        !self.export_positions.is_empty()
+    }
+
+    pub fn tracks_export(&self, name: &Text) -> bool {
+        self.export_positions.contains_key(name)
+    }
+
     // The durable counter and local batch numbers advance independently.
     // Retire a success when its inputs move, but only an explicit supplier
     // decision can lift a refusal.
     pub fn export_revision(&mut self, name: &Text, latest: u64) -> HostResult<u64> {
-        let position = self.export_positions.entry(name.clone()).or_default();
+        if let Some(position) = self.export_positions.get(name)
+            && latest <= position.batch
+        {
+            return Ok(position.revision);
+        }
+        let position = Arc::make_mut(&mut self.export_positions)
+            .entry(name.clone())
+            .or_default();
         if latest > position.batch && self.exports.get(name).is_none_or(|e| e.output.is_ok()) {
             position.revision = latest.max(
                 position
@@ -174,7 +209,6 @@ impl Publication {
     fn invalidate(&mut self) {
         self.authority_unavailable = true;
         self.reader.publish(None);
-        self.home = None;
         self.roles = PublishedRoles::default();
     }
 
@@ -217,17 +251,18 @@ impl Publication {
         }
     }
 
-    pub fn publish(&self, space: [u8; 32], root: &image::Root) {
+    pub fn publish(&self, roots: &roots::Roots, root: &image::Root) {
         if self.authority_unavailable {
             return;
         }
         self.reader.publish(Some(PublishedSpaceHead {
-            space,
+            space: roots.space,
             root: Arc::new(root.clone()),
             position: self.position,
             roles: self.roles.clone(),
             role_revision: self.role_revision,
-            home: self.home.clone(),
+            local: roots.local.clone(),
+            export_positions: self.export_positions.clone(),
             exports: self.exports.clone(),
         }));
     }
@@ -383,7 +418,7 @@ impl ExecSpaceCore {
         let result = self.rebuild_authority(store, labels, changed);
         if result.is_err() {
             self.bindings.publication.invalidate();
-            self.bindings.roots.local.clear();
+            self.bindings.roots.local = Default::default();
             if self
                 .bindings
                 .principals
@@ -428,7 +463,7 @@ impl ExecSpaceCore {
         self.bindings.publication.authority_unavailable = false;
         self.bindings
             .publication
-            .publish(self.bindings.roots.space, image.sequenced());
+            .publish(&self.bindings.roots, image.sequenced());
         Ok(())
     }
 
@@ -524,7 +559,8 @@ impl ExecSpaceCore {
         {
             return Err("Noncontiguous row batch".into());
         }
-        let state = &mut self.bindings.publication;
+        let prepare = !exports.is_empty() && !self.bindings.root_required();
+        let state = &self.bindings.publication;
         for (key, next) in &exports {
             if state
                 .export_positions
@@ -541,9 +577,14 @@ impl ExecSpaceCore {
             }
         }
         install_report(image, resources.sequencer, report)?;
+        if prepare {
+            self.bindings
+                .prepare_exports(resources.sequencer.store(), image)?;
+        }
         if !exports.is_empty() {
+            let state = &mut self.bindings.publication;
             for (name, export) in &exports {
-                state.export_positions.insert(
+                Arc::make_mut(&mut state.export_positions).insert(
                     name.clone(),
                     ExportPosition {
                         batch: head.batch,
