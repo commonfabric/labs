@@ -561,6 +561,7 @@ impl ExecSpaceCore {
         }
         let prepare = !exports.is_empty() && !self.bindings.root_required();
         let state = &self.bindings.publication;
+        let mut exports_changed = false;
         for (key, next) in &exports {
             if state
                 .export_positions
@@ -571,9 +572,12 @@ impl ExecSpaceCore {
             }
             if let Some(old) = state.exports.get(key)
                 && old.export_rev == next.export_rev
-                && old.output != next.output
             {
-                return Err("Stale export revision".into());
+                if old.output != next.output {
+                    return Err("Stale export revision".into());
+                }
+            } else {
+                exports_changed = true;
             }
         }
         install_report(image, resources.sequencer, report)?;
@@ -601,7 +605,7 @@ impl ExecSpaceCore {
             resources.worlds.committed(head.generation, head.batch);
         }
         self.bindings.root = Some(image.sequenced().clone());
-        self.bindings.release(
+        self.bindings.release_batch(
             resources,
             &[],
             BatchReport {
@@ -613,6 +617,7 @@ impl ExecSpaceCore {
                 },
                 ..Default::default()
             },
+            exports_changed,
         )
     }
 }

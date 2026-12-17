@@ -1624,8 +1624,11 @@ impl BrowserBindings {
                     .project(&verified, demand, worlds);
                     let (current, applied) = match projected {
                         Err(error) if request.is_none() && error.is::<roots::WishRefused>() => {
+                            // Clear the rendered projection on the browser's checked
+                            // delta path before retiring this subscription.
                             ended.push((sub, demand.request_id));
-                            continue;
+                            edits.clear();
+                            (Default::default(), Default::default())
                         }
                         result => result?,
                     };
@@ -2400,6 +2403,18 @@ impl Bindings for BrowserBindings {
         events: &[AdmittedRequest],
         report: BatchReport,
     ) -> HostResult<BatchDelivery> {
+        self.release_batch(resources, events, report, false)
+    }
+}
+
+impl BrowserBindings {
+    fn release_batch(
+        &mut self,
+        resources: SpaceResources,
+        events: &[AdmittedRequest],
+        report: BatchReport,
+        exports_changed: bool,
+    ) -> HostResult<BatchDelivery> {
         let mut delivery = BatchDelivery::default();
         let root = self.root.as_ref().ok_or("Missing image")?;
         self.publication.changed(root, &report.changed);
@@ -2493,8 +2508,9 @@ impl Bindings for BrowserBindings {
         }
         let delivery_time = policy_time(resources.sequencer)?;
         for id in self.peers.keys().copied().collect::<Vec<_>>() {
-            // A session-only write has no effects on another viewer.
-            if report.changed.is_empty()
+            // A local wish can lose its supplier without a row write.
+            if !exports_changed
+                && report.changed.is_empty()
                 && !replies.contains_key(&id)
                 && events.iter().all(|event| is_refresh(&event.message))
             {

@@ -91,6 +91,27 @@ pub struct BatchDelivery {
     pub streams: Vec<(SessionId, StreamMessage)>,
 }
 
+impl BatchDelivery {
+    /// Groups active subscription ends into one sequenced frame per session.
+    pub fn subscription_ends(&self, generation: u64) -> HostResult<BTreeMap<SessionId, Vec<u8>>> {
+        let mut sessions = BTreeMap::<_, Vec<_>>::new();
+        for &(id, sub, request) in &self.refusals {
+            sessions.entry(id).or_default().push((sub, request));
+        }
+        sessions
+            .into_iter()
+            .map(|(id, ended)| {
+                // The socket assigns the delivery ordinal when it takes the packet.
+                let frame = FrameMessage {
+                    seq: 1,
+                    ..Default::default()
+                };
+                Ok((id, frame.encode_batch(generation, &ended)?))
+            })
+            .collect()
+    }
+}
+
 /// A trusted compiled-row execution adapter for one space.
 pub trait SpaceCore {
     /// Supplies the verified installation and trusted runtime for a bound space.
@@ -1115,7 +1136,7 @@ impl Subscriptions {
                 session.send(ServerMessage::Stream(stream));
             }
         }
-        for (id, sub, request) in refusals {
+        for (id, sub, _) in refusals {
             if let Some((_, subscriptions)) = self.sessions.get_mut(&id)
                 && subscriptions.remove(&sub)
             {
@@ -1123,9 +1144,6 @@ impl Subscriptions {
                 self.demand_changed = true;
                 if let Some(session) = active.get(&id) {
                     session.unsubscribed(sub);
-                    // This unsolicited reply consumes no pending client request.
-                    session.expect_reply();
-                    session.send(refusal(sub, request, Refusal::Refused));
                 }
             }
         }
@@ -1209,61 +1227,44 @@ fn supplier_refusal_ends_only_its_subscription_on_the_connection() -> HostResult
     subscriptions
         .sessions
         .insert(id, (session.acting, [1, 2].into()));
-    subscriptions.deliver(
-        &queue,
-        BatchDelivery {
-            refusals: vec![(id, 1, 7)],
-            ..Default::default()
-        },
-        &[],
-        &[],
-    )?;
-    let mut receive = || {
-        let packet = session
-            .next_write(Some(output.try_recv().unwrap()))
-            .unwrap();
-        ServerMessage::decode(&packet).unwrap()
+    let mut send = |sub_id, refusals| -> HostResult<()> {
+        let delta = SubscriptionDelta {
+            sub_id,
+            request_id: None,
+            positions: crate::protocol::Positions {
+                space: u64::from(sub_id),
+                user: None,
+            },
+            delta: vec![42],
+        };
+        subscriptions.deliver(
+            &queue,
+            BatchDelivery {
+                refusals,
+                frames: [(
+                    id,
+                    FrameDelivery {
+                        deltas: vec![delta.clone()],
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            },
+            &[],
+            &[],
+        )?;
+        let packet = session.next_write(Some(output.try_recv()?)).unwrap();
+        let (frame, _) = FrameMessage::decode_batch(&packet)?;
+        assert_eq!(frame.seq, u64::from(sub_id));
+        assert_eq!(frame.deltas, [delta]);
+        assert!(session.next_write(None).is_none());
+        Ok(())
     };
-    assert_eq!(
-        receive(),
-        ServerMessage::Refusal(RefusalMessage {
-            seq: 1,
-            sub_id: 1,
-            request_id: 7,
-            reason: Refusal::Refused
-        })
-    );
+    send(1, vec![(id, 1, 7)])?;
+    send(2, vec![])?;
     assert!(!subscriptions.is_subscribed(id, 1));
-    let delta = SubscriptionDelta {
-        sub_id: 2,
-        request_id: None,
-        positions: crate::protocol::Positions {
-            space: 1,
-            user: None,
-        },
-        delta: vec![42],
-    };
-    subscriptions.deliver(
-        &queue,
-        BatchDelivery {
-            frames: [(
-                id,
-                FrameDelivery {
-                    deltas: vec![delta.clone()],
-                    ..Default::default()
-                },
-            )]
-            .into(),
-            ..Default::default()
-        },
-        &[],
-        &[],
-    )?;
-    let ServerMessage::Frame(frame) = receive() else {
-        panic!("expected a surviving subscription")
-    };
-    assert_eq!(frame.seq, 2);
-    assert_eq!(frame.deltas, [delta]);
+    assert!(subscriptions.is_subscribed(id, 2));
     assert!(!session.closed.is_cancelled());
     Ok(())
 }
