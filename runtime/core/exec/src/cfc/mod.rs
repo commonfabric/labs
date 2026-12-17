@@ -465,6 +465,31 @@ pub fn resolve_readers(
     principal: &str,
     roles: &ir::PlanTable<ir::InputId, Vec<String>>,
 ) -> Result<Vec<Vec<Atom>>, Refusal> {
+    readers(policy, principal, roles, None)
+}
+
+/// Binds a module policy to its verified declaring space. A role input
+/// naming a literal list of users keeps its distinct plan semantics.
+pub fn space_readers(
+    plan: &ir::ExecutablePlan,
+    policy: &ir::Confidentiality,
+    principal: &str,
+    space: [u8; 32],
+) -> Result<Vec<Vec<Atom>>, Refusal> {
+    readers(
+        policy,
+        principal,
+        &ir::PlanTable::new(),
+        Some((plan, space)),
+    )
+}
+
+fn readers(
+    policy: &ir::Confidentiality,
+    principal: &str,
+    roles: &ir::PlanTable<ir::InputId, Vec<String>>,
+    source: Option<(&ir::ExecutablePlan, [u8; 32])>,
+) -> Result<Vec<Vec<Atom>>, Refusal> {
     let mut result = Vec::new();
     for clause in &policy.clauses {
         let mut alternatives = Vec::new();
@@ -473,6 +498,10 @@ pub fn resolve_readers(
                 return Err(Refusal::Refused);
             }
             match (atom.kind, atom.parameters.as_slice()) {
+                (atom_kind::MODULE_POLICY, _) => {
+                    let (plan, space) = source.ok_or(Refusal::Refused)?;
+                    alternatives.push(exchange::reference(plan, atom, Some(space))?);
+                }
                 (atom_kind::USER, [AtomParameter::Input { input }]) => {
                     let readers = roles.get(input).ok_or(Refusal::Refused)?;
                     if readers.is_empty() || readers.iter().any(String::is_empty) {
@@ -688,6 +717,8 @@ mod diagnostics;
 pub use diagnostics::{Cause, SinkKind, diagnose};
 
 mod exchange;
+#[cfg(not(target_arch = "wasm32"))]
+pub use exchange::reader_fact;
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;

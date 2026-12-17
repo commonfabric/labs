@@ -8,10 +8,13 @@ use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
 
+type Viewer = (LineageId, [u8; 32], [u8; 32]);
+
 #[derive(Default)]
 pub struct Worlds {
     pub(super) batch: collaborative::Batch,
-    entries: BTreeMap<(LineageId, [u8; 32], [u8; 32]), Projection>,
+    pub(super) active: BTreeMap<(SessionId, u32), Viewer>,
+    entries: BTreeMap<Viewer, Projection>,
     touched: BTreeSet<StoredKey>,
 }
 
@@ -39,12 +42,13 @@ pub(super) fn load(store: &Store) -> HostResult<MemoryImage> {
 
 /// Promotes only relations required by the verified read or write set.
 pub(super) fn promote(
+    dependencies: &engine::Dependencies,
     image: &mut MemoryImage,
     store: &Store,
     plan: &ExecutablePlan,
     relations: BTreeSet<RelationId>,
 ) -> HostResult<()> {
-    promote_with(image, store, plan, relations, None).map(|_| ())
+    promote_with(dependencies, image, store, plan, relations, None).map(|_| ())
 }
 
 pub(super) type Output = (views::Image, BTreeMap<Id, PlanHash>);
@@ -57,6 +61,7 @@ pub(super) struct Hydration<'a, 'plan> {
 }
 
 pub(super) fn promote_with(
+    dependencies: &engine::Dependencies,
     image: &mut MemoryImage,
     store: &Store,
     plan: &ExecutablePlan,
@@ -91,14 +96,27 @@ pub(super) fn promote_with(
                 let arena = &arena;
                 let visibility = plan.relations[&r].scope;
                 tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let Some(p) = principal else {
-                        return reader
-                            .read(|s| arena.load_relation_from_snapshot(s, relation, &columns));
-                    };
-                    reader.load_relation(arena, relation, &columns, |batch| {
-                        let message = Batch::visible(r, visibility, p, batch);
-                        let _ = tx.send(message);
-                    })
+                    let refs = std::sync::Mutex::new(Vec::new());
+                    let loaded = reader.load_relation(arena, relation, &columns, |batch| {
+                        if let binding::ScanBatch::Rows(rows) = &batch {
+                            let mut refs = refs.lock().expect("load handles");
+                            for row in *rows {
+                                let targets = engine::targets(&row.fields);
+                                if !targets.is_empty() {
+                                    refs.push((row.id, targets));
+                                }
+                            }
+                        }
+                        if let Some(p) = principal {
+                            let message = Batch::visible(r, visibility, p, batch);
+                            let _ = tx.send(message);
+                        }
+                    })?;
+                    Ok::<_, binding::Error>((
+                        relation,
+                        loaded,
+                        refs.into_inner().expect("load handles"),
+                    ))
                 })?);
             }
             drop(tx);
@@ -113,8 +131,12 @@ pub(super) fn promote_with(
         })?;
         // Only publish the projection after ordered installation validates
         // every reader against the sequenced position.
-        for relation in loaded {
+        for (key, relation, refs) in loaded {
             image.install_loaded_relation(relation, &[])?;
+            let mut handles = dependencies.lock().expect("handle table");
+            for (id, targets) in refs {
+                handles.replace(engine::Owner::Row((key, id)), targets);
+            }
         }
         if let (Some((projection, output)), Some(h)) = (prepared, hydration.as_mut()) {
             let p = h.query.actor.principal;
@@ -256,19 +278,31 @@ pub(super) fn rows(
 impl Worlds {
     fn make_room(&mut self, plan: &ExecutablePlan, p: PrincipalId, instance: [u8; 32]) {
         let cache_key = (plan.header.lineage, instance, p.0);
-        if self.entries.len() >= 8 && !self.entries.contains_key(&cache_key) {
-            self.entries.pop_first();
+        if self.entries.len() >= 8
+            && !self.entries.contains_key(&cache_key)
+            && let Some(key) = self
+                .entries
+                .keys()
+                .find(|key| !self.active.values().any(|v| v == *key))
+                .copied()
+        {
+            self.entries.remove(&key);
         }
     }
 
     pub(super) fn observe(&mut self, result: &EventOverlay) {
         self.batch.decide(result.commit_decision.applied());
-        for k in result
-            .upserts
-            .iter()
-            .map(|(r, row)| (*r, row.id))
-            .chain(result.deletes.iter().copied())
-        {
+        self.mark_changed(
+            result
+                .upserts
+                .iter()
+                .map(|(r, row)| (*r, row.id))
+                .chain(result.deletes.iter().copied()),
+        );
+    }
+
+    pub(super) fn mark_changed(&mut self, rows: impl Iterator<Item = StoredKey>) {
+        for k in rows {
             self.touched.insert(k);
             self.entries.retain(|(lineage, _, _), entry| {
                 if *lineage == k.0.lineage {

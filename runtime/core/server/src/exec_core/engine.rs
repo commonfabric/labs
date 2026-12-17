@@ -1,0 +1,490 @@
+//! Shared writer turns, foreign demand, and publication after sync (SERVER-60).
+
+use super::*;
+use commonfabric_core_exec::{
+    cfc, roles::Subject, space_instance::PublishedRoles, subs::handles::Handles,
+};
+use commonfabric_core_kernel::MemoPosition;
+use commonfabric_core_store::{instances, sequencer::RowKey};
+use std::sync::{
+    Mutex, RwLock,
+    atomic::{AtomicUsize, Ordering},
+};
+
+/// Both client kinds use the same installed plans, sequencer and subscriptions.
+pub type SpaceEngine = ExecSpaceCore<BrowserBindings>;
+
+/// The directory resolves stored handles at the source boundary. A wished
+/// export is identified by its actual supplier, including delegated homes.
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Target {
+    Handle([u8; 32]),
+    Wish {
+        space: [u8; 32],
+        instance: Option<[u8; 32]>,
+        name: Text,
+    },
+}
+
+#[derive(Clone, Ord, PartialOrd, Eq, PartialEq)]
+pub(super) enum Owner {
+    Row(RowKey),
+    Instance(Id),
+    Subscription(SessionId, u32),
+}
+
+pub(super) type Dependencies = Mutex<Handles<Owner, Target>>;
+
+/// A single immutable cut. The root includes generation, batch, space and
+/// user positions. Readers can retain this cut across subsequent commits.
+pub struct PublishedSpaceHead {
+    pub space: [u8; 32],
+    pub root: Arc<image::Root>,
+    pub position: MemoPosition,
+    pub roles: PublishedRoles,
+    pub role_revision: u64,
+    pub(super) home: Option<Arc<roots::Snapshot>>,
+    pub exports: Arc<BTreeMap<Text, PublishedExport>>,
+}
+
+/// The store supplies the monotone revision together with the artifact.
+/// A refusal is a versioned result, including when no row changed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishedExport {
+    pub export_rev: u64,
+    pub output: Result<Arc<views::Output>, UnavailableReason>,
+}
+
+impl PublishedSpaceHead {
+    /// The durable export counter takes precedence over the last relevant
+    /// local write for a resident home without a stored artifact.
+    pub fn export_revision(&self, name: &Text) -> Option<u64> {
+        self.exports
+            .get(name)
+            .map(|export| export.export_rev)
+            .or_else(|| self.home.as_ref()?.revisions.get(name).copied())
+    }
+
+    /// Attaches a home only for the principal who still owns it. A miss
+    /// clears any earlier designation before the next evaluation.
+    pub fn attach_home(
+        &self,
+        principal: PrincipalId,
+        world: &mut commonfabric_core_exec::World,
+    ) -> bool {
+        let address = roots::address(principal);
+        if self.space == principal.0
+            && self.roles.role(principal) == Some(Role::Owner)
+            && let Some(home) = &self.home
+            && home.refused.is_empty()
+        {
+            world.wishes.designate(address, home.clone());
+            true
+        } else {
+            world.wishes.no_root(address);
+            false
+        }
+    }
+
+    /// Builds execution and display evidence for the same authenticated reader.
+    pub fn reader_fact(&self, principal: PrincipalId) -> Option<Atom> {
+        cfc::reader_fact(self.space, &subject(principal), self.roles.role(principal))
+    }
+}
+
+/// Only the sequencer writes, always into the inactive slot. A reader
+/// retries only if publication overtook it, and holds a guard just long
+/// enough to pin the immutable head. No reader waits on a writer lock.
+#[derive(Default)]
+struct Slots {
+    current: AtomicUsize,
+    heads: [RwLock<Option<Arc<PublishedSpaceHead>>>; 2],
+}
+
+#[derive(Clone, Default)]
+pub struct HeadReader(Arc<Slots>);
+
+impl HeadReader {
+    /// Pins the latest complete head without entering the space turn.
+    pub fn load(&self) -> Option<Arc<PublishedSpaceHead>> {
+        loop {
+            let index = self.0.current.load(Ordering::Acquire);
+            if let Ok(head) = self.0.heads[index].try_read()
+                && index == self.0.current.load(Ordering::Acquire)
+            {
+                return head.clone();
+            }
+        }
+    }
+
+    fn publish(&self, head: PublishedSpaceHead) {
+        let next = self.0.current.load(Ordering::Relaxed) ^ 1;
+        *self.0.heads[next].write().expect("inactive head") = Some(Arc::new(head));
+        self.0.current.store(next, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Publication {
+    reader: HeadReader,
+    pub roles: PublishedRoles,
+    pub role_revision: u64,
+    pub position: MemoPosition,
+    pub(super) home: Option<Arc<roots::Snapshot>>,
+    pub exports: Arc<BTreeMap<Text, PublishedExport>>,
+    pub dependencies: Dependencies,
+    pub instances: BTreeMap<Id, Arc<LoadedInstance>>,
+}
+
+impl Publication {
+    pub fn publish(&self, space: [u8; 32], root: &image::Root) {
+        self.reader.publish(PublishedSpaceHead {
+            space,
+            root: Arc::new(root.clone()),
+            position: self.position,
+            roles: self.roles.clone(),
+            role_revision: self.role_revision,
+            home: self.home.clone(),
+            exports: self.exports.clone(),
+        });
+    }
+
+    /// Net keys come from the sequencer, including derived writes.
+    pub fn changed(&mut self, root: &image::Root, changed: &[RowKey]) {
+        let handles = self.dependencies.get_mut().expect("handle table");
+        for &(key, id) in changed {
+            let Some(source) = root.relation(key) else {
+                continue;
+            };
+            let next = source
+                .slot(&id)
+                .and_then(|slot| source.unindexed_row(slot))
+                .map(|row| targets(&row.fields))
+                .unwrap_or_default();
+            handles.replace(Owner::Row((key, id)), next);
+        }
+    }
+}
+
+pub(super) fn targets(fields: &BTreeMap<u32, Stored>) -> BTreeSet<Target> {
+    let mut ids = BTreeSet::new();
+    for value in fields.values() {
+        demand::collect(value, &mut ids);
+    }
+    ids.into_iter().map(Target::Handle).collect()
+}
+
+/// Durable bindings for one configured, child or dynamic instance. The
+/// verified executable is shared by plan hash in the engine's asset table.
+pub struct LoadedInstance {
+    pub instance: instances::Instance,
+    pub bindings: BTreeMap<InputId, instances::Binding>,
+}
+
+impl LoadedInstance {
+    fn targets(&self) -> BTreeSet<Target> {
+        use instances::Source;
+        let mut ids = BTreeSet::new();
+        for binding in self.bindings.values() {
+            match &binding.source {
+                Source::Value(value) => demand::collect(&value.value, &mut ids),
+                Source::Reference(link) => ids.extend([link.instance, link.row]),
+                Source::Instance(source) => {
+                    ids.insert(source.instance);
+                }
+                Source::Verb(verb) => {
+                    ids.insert(verb.target.instance);
+                }
+                Source::Query {
+                    target_instance,
+                    parameters,
+                    ..
+                } => {
+                    ids.insert(*target_instance);
+                    for value in parameters.values() {
+                        demand::collect(&value.value, &mut ids);
+                    }
+                }
+            }
+        }
+        ids.into_iter().map(Target::Handle).collect()
+    }
+}
+
+impl ExecSpaceCore {
+    /// Loads the authenticated bindings once per demanded instance. A root
+    /// lookup follows the current designation. The caller still authorizes
+    /// each use, including the live check for a one-shot verb.
+    pub fn load_instance(
+        &mut self,
+        store: &Store,
+        id: Option<Id>,
+    ) -> HostResult<Arc<LoadedInstance>> {
+        let id = match id {
+            Some(id) => id,
+            None => store.read(|s| s.root_instance())?.ok_or("Missing root")?.id,
+        };
+        let state = &mut self.bindings.publication;
+        if let Some(loaded) = state.instances.get(&id) {
+            return Ok(loaded.clone());
+        }
+        let loaded = store.read(|s| {
+            let instance = s
+                .instance(id)?
+                .ok_or(binding::Error::Format("Missing instance"))?;
+            let bindings = s.authenticated_bindings(instance)?;
+            Ok(Arc::new(LoadedInstance { instance, bindings }))
+        })?;
+        let plan = self
+            .assets
+            .entries
+            .get(&loaded.instance.plan)
+            .ok_or("Missing instance plan")?
+            .installed
+            .verified();
+        if plan.header.lineage != loaded.instance.lineage
+            || !loaded
+                .bindings
+                .keys()
+                .all(|id| plan.inputs.contains_key(id))
+        {
+            return Err("Invalid instance bindings".into());
+        }
+        state
+            .dependencies
+            .get_mut()
+            .expect("handle table")
+            .replace(Owner::Instance(id), loaded.targets());
+        state.instances.insert(id, loaded.clone());
+        Ok(loaded)
+    }
+
+    /// Retires an instance after its final demand or before reloading a
+    /// committed rebind. The next load coalesces unchanged target leases.
+    pub fn unload_instance(&mut self, id: Id) {
+        let state = &mut self.bindings.publication;
+        state.instances.remove(&id);
+        state
+            .dependencies
+            .get_mut()
+            .expect("handle table")
+            .replace(Owner::Instance(id), BTreeSet::new());
+    }
+
+    /// Selects the authority used by local policy atoms before opening.
+    pub fn with_space(mut self, space: [u8; 32]) -> Self {
+        self.bindings.roots.space = space;
+        self
+    }
+
+    /// Binds a home address to a directory entry. The source identity
+    /// and ownership are checked on each attachment.
+    pub fn mount_home(&mut self, principal: PrincipalId, reader: HeadReader) {
+        self.bindings.roots.homes.mount(principal.0, reader);
+    }
+
+    /// A cloneable directory entry that stays live across writer turns.
+    pub fn head_reader(&self) -> HeadReader {
+        self.bindings.publication.reader.clone()
+    }
+
+    /// Applies synced authority deltas under the space turn. The caller
+    /// supplies every changed subject, including the Everyone grant.
+    pub fn publish_authority(
+        &mut self,
+        store: &Store,
+        labels: &LabelStore,
+        changed: &[Subject],
+    ) -> HostResult<()> {
+        let image = self.image.as_ref().ok_or("Missing image")?;
+        let state = &mut self.bindings.publication;
+        let position = labels.position();
+        if position.policy < state.position.policy || position.grants < state.position.grants {
+            return Err("Stale authority position".into());
+        }
+        for &key in changed {
+            state
+                .roles
+                .update(key, store.members().get(key).map(|m| m.role));
+        }
+        if !changed.is_empty() {
+            state.role_revision = state
+                .role_revision
+                .checked_add(1)
+                .ok_or("Role revision exhausted")?;
+        }
+        state.position = position;
+        self.bindings
+            .publish_roots(store, labels, image.sequenced(), Some(&[]))?;
+        self.bindings
+            .publication
+            .publish(self.bindings.roots.space, image.sequenced());
+        Ok(())
+    }
+
+    /// Drains coalesced first-acquire and last-release transitions for the directory.
+    pub fn take_dependency_changes(&mut self) -> BTreeMap<Target, bool> {
+        self.bindings
+            .publication
+            .dependencies
+            .get_mut()
+            .expect("handle table")
+            .take_changes()
+    }
+
+    /// Returns the number of loaded owners of one target.
+    pub fn reference_count(&self, target: &Target) -> usize {
+        self.bindings
+            .publication
+            .dependencies
+            .lock()
+            .expect("handle table")
+            .count(target)
+    }
+
+    /// Loads a verified row client's working set into the shared image.
+    pub fn load_relations(
+        &mut self,
+        store: &Store,
+        plan: PlanHash,
+        relations: BTreeSet<RelationId>,
+    ) -> HostResult<()> {
+        let plan = self
+            .assets
+            .installed_plan(plan)
+            .ok_or("Unknown plan")?
+            .installed
+            .verified();
+        if !relations.iter().all(|r| plan.relations.contains_key(r)) {
+            return Err("Unknown relation".into());
+        }
+        let image = self.image.as_mut().ok_or("Missing image")?;
+        world::promote(
+            &self.bindings.publication.dependencies,
+            image,
+            store,
+            &plan,
+            relations,
+        )?;
+        self.bindings.publish(image.sequenced());
+        Ok(())
+    }
+
+    /// Runs the directory's authenticated handler, including the commit
+    /// checker and plane writer for reviewed claims, on the open image.
+    /// Callers retain the original signed inputs and row-client outcomes.
+    pub fn row_batch(
+        &mut self,
+        resources: SpaceResources,
+        events: Vec<QueuedEvent>,
+        handler: &mut impl commonfabric_core_store::sequencer::BatchHandler,
+        options: BatchOptions<'_>,
+    ) -> HostResult<(BatchReport, BatchDelivery)> {
+        let image = self.image.as_mut().ok_or("Missing image")?;
+        let report = resources
+            .sequencer
+            .submit_with_image(events, handler, options, image)?;
+        let delivery = self.row_committed(resources, &report, Default::default())?;
+        Ok((report, delivery))
+    }
+
+    /// Accepts the report of an authenticated row-client turn on this
+    /// sequencer. Its caller retains the row protocol outcomes. Browser
+    /// recipients advance through the ordinary incremental release path.
+    pub fn row_committed(
+        &mut self,
+        resources: SpaceResources,
+        report: &BatchReport,
+        exports: BTreeMap<Text, PublishedExport>,
+    ) -> HostResult<BatchDelivery> {
+        let image = self.image.as_mut().ok_or("Missing image")?;
+        let head = &report.durable;
+        if head != resources.sequencer.durable() {
+            return Err("Row batch does not match the durable head".into());
+        }
+        let previous = self
+            .bindings
+            .root
+            .as_ref()
+            .ok_or("Missing root")?
+            .positions();
+        let advance = previous.batch != head.batch;
+        if previous.generation != head.generation
+            || (advance && previous.batch.checked_add(1) != Some(head.batch))
+        {
+            return Err("Noncontiguous row batch".into());
+        }
+        let state = &mut self.bindings.publication;
+        for (key, next) in &exports {
+            if let Some(old) = state.exports.get(key)
+                && (old.export_rev > next.export_rev
+                    || (old.export_rev == next.export_rev && old.output != next.output))
+            {
+                return Err("Stale export revision".into());
+            }
+        }
+        install_report(image, resources.sequencer, report)?;
+        if !exports.is_empty() {
+            Arc::make_mut(&mut state.exports).extend(exports);
+        }
+        if advance {
+            resources
+                .worlds
+                .mark_changed(report.changed.iter().copied());
+            resources.worlds.committed(head.generation, head.batch);
+        }
+        self.bindings.root = Some(image.sequenced().clone());
+        self.bindings.release(
+            resources,
+            &[],
+            BatchReport {
+                durable: head.clone(),
+                changed: report.changed.clone(),
+                ..Default::default()
+            },
+        )
+    }
+}
+
+/// Applies a post-sync report from a writer that committed through the
+/// sequencer without staging its changes in the open image.
+pub(super) fn install_report(
+    image: &mut MemoryImage,
+    sequencer: &Sequencer,
+    report: &BatchReport,
+) -> HostResult<()> {
+    let head = &report.durable;
+    if head.generation != image.sequenced().positions().generation {
+        return Err("Report belongs to another generation".into());
+    }
+    if image.sequenced().positions().batch != head.batch {
+        let changes = sequencer.store().reader()?.read(|snapshot| {
+            report
+                .changed
+                .iter()
+                .filter(|(k, _)| image.sequenced().relation(*k).is_some())
+                .map(|&(relation, id)| {
+                    Ok(match snapshot.get(relation, &id)? {
+                        Some(row) => image::RowChange::Upsert {
+                            relation,
+                            row: Box::new(row.into()),
+                        },
+                        None => image::RowChange::Delete { relation, id },
+                    })
+                })
+                .collect::<binding::Result<Vec<_>>>()
+        })?;
+        image.sequence(image::DeltaBatch {
+            positions: image::PositionDelta {
+                generation: head.generation,
+                batch: head.batch,
+                space_position: head.space_position,
+                partitions: head.partition_positions.clone(),
+            },
+            changes,
+        })?;
+        image.publish_durable();
+    }
+
+    Ok(())
+}

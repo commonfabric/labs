@@ -76,3 +76,18 @@ pub(super) fn records(
     }
     Ok(records)
 }
+
+/// Resolves one authenticated subject's HasRole facts (LABEL-110, §4.9.3,
+/// §18.4.5). The kernel applies the installed rules to each alternative.
+/// Facts belong to the clearance and never enter the stored label.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn reader_fact(
+    space: [u8; 32],
+    principal: &str,
+    role: Option<commonfabric_core_store::schema::Role>,
+) -> Option<Atom> {
+    (role.is_some_and(|r| r.can_read()) && !principal.is_empty()).then(|| Atom::SpaceReader {
+        space,
+        principal: principal.to_owned(),
+    })
+}

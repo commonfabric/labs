@@ -649,6 +649,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         let labels = LabelStore::open(&store).unwrap();
         let image = core.image.as_mut().unwrap();
         world::promote(
+            &Default::default(),
             image,
             &store,
             plan,
@@ -790,6 +791,7 @@ export default pattern((s:PatternState<Note>)=>({body:s.body,[UI]:<cf-code-edito
         let policy = host.policy(plan, &labels, actor, 0).unwrap();
         let mut reopened = world::load(&store).unwrap();
         world::promote(
+            &Default::default(),
             &mut reopened,
             &store,
             plan,

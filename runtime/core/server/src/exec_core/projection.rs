@@ -81,13 +81,20 @@ impl Read<'_> {
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
         let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
-        let inputs = plan.views[&view]
-            .inputs
+        let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
             .map(|input| {
                 let version = match input {
                     ViewInput::Relation { relation }
                     | ViewInput::BindingRelation { relation, .. } => revision(*relation),
+                    ViewInput::Binding { input } | ViewInput::MirrorPosition { input }
+                        if plan.inputs[input].wish.is_some()
+                            && !self.policy.inputs.contains_key(input) =>
+                    {
+                        demand.bindings.position(*input)
+                    }
+                    ViewInput::PolicyPosition => self.policy.position.policy,
+                    ViewInput::GrantPosition => self.policy.position.grants,
                     ViewInput::Binding { input } => {
                         self.policy.inputs.get(input).map_or(pos.batch, |field| {
                             demand
@@ -99,7 +106,8 @@ impl Read<'_> {
                     ViewInput::ThroughField { field, target } => {
                         revision(field.relation).max(revision(*target))
                     }
-                    ViewInput::NextExpiry { .. } | ViewInput::Viewer => 0,
+                    ViewInput::Override { field } => revision(field.relation),
+                    ViewInput::NextExpiry { .. } | ViewInput::Viewer | ViewInput::View { .. } => 0,
                     _ => pos.batch,
                 };
                 (input.clone(), version)
@@ -164,6 +172,7 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         if demand.position != self.policy.position {
             demand.cache.park();
+            demand.links = Default::default();
             demand.position = self.policy.position;
         }
         let plan = verified.executable();
@@ -182,9 +191,8 @@ impl Read<'_> {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
-        if !plan.interface.text_contracts.is_empty()
-            || plan.inputs.values().any(|input| input.wish.is_some())
-        {
+        homes.track(self.roots, self.actor, plan, self.policy, demand);
+        if !plan.interface.text_contracts.is_empty() {
             demand.cache.park();
         }
         let result = (|| {
@@ -350,12 +358,12 @@ impl Read<'_> {
                     };
                     let rows = if demand.remote.contains(&id) {
                         let mut current = self.positions(plan, demand, id);
-                        for input in &view.inputs {
+                        for input in current.inputs.keys().cloned().collect::<Vec<_>>() {
                             if let ViewInput::NextExpiry { relation } = input {
                                 current
                                     .schedule_expiry(
                                         snapshot,
-                                        key(plan, *relation),
+                                        key(plan, relation),
                                         self.policy.time as i64,
                                     )
                                     .map_err(|_| Refusal::Missing)?;
@@ -427,6 +435,13 @@ impl Read<'_> {
             );
             views::check(evaluator, request, display, &result, dictionary)
                 .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+            demand.links.release(
+                plan,
+                self.actor,
+                self.host.links.as_deref(),
+                &mut result,
+                &mut demand.targets_read,
+            );
             // The browser overlays its local drafts on direct editor copies.
             // Release reconstructs session singletons at their declared defaults.
             // After checking the live sinks, send that baseline for private
