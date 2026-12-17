@@ -43,6 +43,9 @@ pub struct CompositionPolicy {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CreationPolicy {
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) before_invoke: Option<crate::exec_core::BeforeInvoke>,
     #[serde(skip)]
     pub composition: CompositionPolicy,
     #[serde(default)]
@@ -214,13 +217,17 @@ impl SpaceSlot {
     ) -> HostResult<()> {
         let record = std::mem::replace(&mut self.record, Registration::Fenced);
         let live = self.live.take().expect("live directory entry");
+        let directory = live.application.directory.clone();
+        let id = live.core.space_id();
         match apply(*live) {
             Ok(live) => self.live = Some(Box::new(live)),
-            Err(error) => {
-                // A caught engine panic discarded the writer and its projection.
-                // Reopen from the store on wake. Storage failures stay fenced.
-                if error.is::<super::engine::EnginePanic>() {
+            Err(mut error) => {
+                if let Some(panic) = error.downcast_mut::<super::engine::EnginePanic>() {
                     self.record = record;
+                    if let Err(error) = panic.recover(self, directory, id) {
+                        self.fence();
+                        return Err(error);
+                    }
                 }
                 return Err(error);
             }

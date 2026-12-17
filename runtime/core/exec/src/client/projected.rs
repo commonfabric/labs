@@ -121,17 +121,19 @@ pub fn owners(
 }
 
 // A filtered selector removes its region even though the delivery still
-// contains the slots below it. Only follow region edges on this same row.
+// contains the slots below it. Regions inherit their row, while lists
+// switch to the rows of their own delivered window.
 fn hidden_region(
     plan: &ExecutablePlan,
     template: TemplateId,
     row: &crate::eval::OutputRow,
-    target: TemplateId,
+    target: &views::Mount,
+    image: &views::Image,
 ) -> Result<bool, Refusal> {
-    let mut pending = vec![template];
+    let mut pending = vec![(template, row.id == target.row)];
     let mut seen = PlanKeys::new();
-    while let Some(id) = pending.pop() {
-        if !seen.insert(id) {
+    while let Some((id, owns_row)) = pending.pop() {
+        if !seen.insert((id, owns_row)) {
             continue;
         }
         let def = &plan.templates[&id];
@@ -149,10 +151,24 @@ fn hidden_region(
                     || !row.fields()?.contains_key(&def.holes[selector].field.0) =>
                 {
                     for &arm in arms.values().chain(default) {
-                        if arm == target {
+                        if arm == target.template && owns_row {
                             return Ok(true);
                         }
-                        pending.push(arm);
+                        pending.push((arm, owns_row));
+                    }
+                }
+                TemplateNode::List {
+                    view, window, item, ..
+                } if id != template => {
+                    let slot = (*view, views::window_id(plan, window)?);
+                    if let Some(output) = image.get(&slot).or_else(|| image.get(&(*view, 0)))
+                        && !output.rows.is_empty()
+                    {
+                        let owns_row = output.rows.iter().any(|r| r.id == target.row);
+                        if *item == target.template && owns_row {
+                            return Ok(true);
+                        }
+                        pending.push((*item, owns_row));
                     }
                 }
                 _ => {}
@@ -240,6 +256,7 @@ impl Windows {
         root: &Subscription,
         plans: &PlanMap<PlanHash, Rc<InstalledPlan>>,
         mounts: &[views::Mount],
+        views: &views::Image,
         roots: &mut RenderBatch,
         labels: &mut LabelDictionary,
         counters: &mut EvalCounters,
@@ -263,6 +280,7 @@ impl Windows {
         }
         // Parent ordinals index the delivered mounts, including omitted subtrees
         // and scalar slots. Only rendered views have an entry for gesture routing.
+        let mut owner_images = PlanTable::new();
         let mut rendered: Vec<Option<usize>> = vec![None; mounts.len()];
         'mount: for (index, m) in mounts.iter().enumerate() {
             let owner_entry = if m.parent == 0 {
@@ -292,14 +310,15 @@ impl Windows {
                 }
                 let (k, node) = tree.mounted(addr)?;
                 let row = node.row.as_ref()?;
-                (k == owner_id && row.id == m.row).then_some((addr, node, row))
+                (k == owner_id).then_some((addr, node, row))
             });
             let Some((owner, template, row)) = owners
                 .clone()
-                .find(|(_, node, _)| node.template == m.template)
+                .find(|(_, node, row)| node.template == m.template && row.id == m.row)
             else {
+                let delivered = owner_images.get(&m.parent).unwrap_or(views);
                 for (_, node, row) in owners {
-                    if hidden_region(&host, node.template, row, m.template)? {
+                    if hidden_region(&host, node.template, row, m, delivered)? {
                         continue 'mount;
                     }
                 }
@@ -480,6 +499,8 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
+            // Several hidden slots can share the same list window.
+            owner_images.insert(index as u32 + 1, image);
             rendered[index] = Some(self.entries.len());
             self.entries.push(Entry {
                 id: local,

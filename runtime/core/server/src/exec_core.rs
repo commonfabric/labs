@@ -590,6 +590,37 @@ fn receipt(request: &AdmittedRequest, generation: u64, disposition: Disposition)
     }
 }
 
+/// Settle the poisoned retry key without invoking its handler again.
+pub(crate) fn record_fault(
+    store: &mut Store,
+    request: &AdmittedRequest,
+    limits: &crate::queue::Limits,
+) -> HostResult<()> {
+    let mut sequencer = Sequencer::open(
+        store,
+        commonfabric_core_store::sequencer::BatchLimits {
+            max_events: 1,
+            max_bytes: limits.batch_bytes(),
+        },
+    )?;
+    let generation = sequencer.durable().generation;
+    let mut fault = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        Ok(EventOverlay::new(EventOutcome::Invocation {
+            receipt: Box::new(receipt(request, generation, Disposition::Fault)),
+            applied: false,
+        }))
+    };
+    sequencer.submit(
+        vec![request.queued()],
+        &mut fault,
+        BatchOptions {
+            coarse_time_ms: request.admitted_at_ms(),
+            ..Default::default()
+        },
+    )?;
+    Ok(())
+}
+
 fn refused(class: ReasonClass) -> Disposition {
     Disposition::Refused {
         reason: Reason::new(class),
@@ -2374,6 +2405,9 @@ pub trait Bindings {
     }
 }
 
+#[cfg(test)]
+pub(crate) type BeforeInvoke = Arc<dyn Fn(usize, &AdmittedRequest) + Send + Sync>;
+
 /// A single writer with verified assets and recipient-specific delivery.
 pub struct ExecSpaceCore<B = BrowserBindings> {
     assets: Arc<PlanAssets>,
@@ -2383,6 +2417,8 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
     image: Option<MemoryImage>,
     members: Option<crate::plans::ReaderPlans>,
     observer: Option<Box<dyn Fn(usize, binding::Work) + Send>>,
+    #[cfg(test)]
+    pub(crate) before_invoke: Option<BeforeInvoke>,
 }
 
 impl ExecSpaceCore {
@@ -2552,6 +2588,8 @@ impl<B: Bindings> ExecSpaceCore<B> {
             image: None,
             members: None,
             observer: None,
+            #[cfg(test)]
+            before_invoke: None,
         }
     }
 }
@@ -2727,6 +2765,10 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         let generation = resources.sequencer.durable().generation;
         let mut run = |queued: &QueuedEvent, overlay: &mut OverlayView<'_>| {
             let request = requests[&queued.ingress];
+            #[cfg(test)]
+            if let Some(hook) = &self.before_invoke {
+                hook(events.len(), request);
+            }
             // An upgrade can commit after admission but before this batch.
             if !self
                 .bindings

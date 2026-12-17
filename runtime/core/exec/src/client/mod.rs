@@ -935,7 +935,7 @@ impl BrowserCore {
                 let snapshot = &self.snapshots[&child.id];
                 let now = time
                     .max(i64::try_from(snapshot.policy.time).map_err(|_| Refusal::InvalidInput)?);
-                if child.projected.is_some() && snapshot.deadlines.needs_refresh(now) {
+                if snapshot.deadlines.needs_refresh(now) {
                     // Resolve the same mount through its current ancestors. Keep
                     // the repaint unpublished until the submission succeeds.
                     let (_, trees, _) = self.prepare_tick(time, Some(child.id))?;
@@ -1746,6 +1746,7 @@ impl BrowserCore {
                         &sub,
                         &self.plans,
                         mounts,
+                        views,
                         &mut roots,
                         &mut batch.children,
                         &mut labels,

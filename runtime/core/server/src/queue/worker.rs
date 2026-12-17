@@ -351,6 +351,35 @@ impl Paused {
 }
 
 impl Running {
+    pub(crate) fn durable_batch(&mut self) -> HostResult<u64> {
+        Ok(
+            Sequencer::resume(self.writer.store_mut()?, &mut self.sequencing)
+                .durable()
+                .batch,
+        )
+    }
+
+    pub(crate) fn retry(
+        &mut self,
+        core: &mut ExecSpaceCore,
+        worlds: &mut crate::exec_core::Worlds,
+        request: &AdmittedRequest,
+    ) -> HostResult<()> {
+        let store = self.writer.store_mut()?;
+        core.prepare_writer(store, &mut self.labels, request.session.principal)?;
+        let mut sequencer = Sequencer::resume(store, &mut self.sequencing);
+        core.batch(
+            SpaceResources {
+                sequencer: &mut sequencer,
+                labels: &mut self.labels,
+                admission_work: Default::default(),
+                worlds,
+            },
+            std::slice::from_ref(request),
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn policy_position(&self) -> commonfabric_core_kernel::MemoPosition {
         self.labels.position()
     }
@@ -513,7 +542,7 @@ impl Running {
             self.labels = LabelStore::open(effects.store())?;
             *worlds = Default::default();
             for delivery in deliveries {
-                self.subscribed.deliver(queue, delivery, vec![], &[])?;
+                self.subscribed.deliver(queue, delivery, &[], &[])?;
             }
         }
         Ok(deadline)
@@ -685,7 +714,7 @@ impl Running {
                         },
                         id,
                     )?;
-                    worker.subscribed.deliver(queue, delivery, vec![], &[])?;
+                    worker.subscribed.deliver(queue, delivery, &[], &[])?;
                 }
             }
             Turn::Closed(closed) => {
@@ -693,9 +722,8 @@ impl Running {
                     worker.release(session.acting.id);
                 }
             }
-            Turn::Events(requests, work) => {
-                let (sessions, admitted) = requests.into_iter().unzip();
-                worker.events(queue, sessions, admitted, work)?;
+            Turn::Events(batch, work) => {
+                worker.events(queue, &batch.sessions, &batch.events, work)?;
                 return Ok(true);
             }
 
@@ -950,8 +978,8 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
     fn events(
         &mut self,
         queue: &Queue,
-        sessions: Vec<Arc<Session>>,
-        admitted: Vec<AdmittedRequest>,
+        sessions: &[Arc<Session>],
+        admitted: &[AdmittedRequest],
         admission_work: Work,
     ) -> HostResult<()> {
         let prior = self.sequencer.durable().batch;
@@ -961,7 +989,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
             admission_work,
             worlds: self.worlds,
         };
-        let mut delivery = self.core.batch(resources, &admitted)?;
+        let mut delivery = self.core.batch(resources, admitted)?;
         // Rejected requests never enter the sequencer or consume a retry key.
         let settled = delivery
             .outcomes
@@ -978,7 +1006,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
         {
             return Err("The core returned invalid durable outcomes".into());
         }
-        self.refresh_editors(&admitted, &delivery.outcomes);
+        self.refresh_editors(admitted, &delivery.outcomes);
         for (event, outcome) in admitted.iter().zip(&mut delivery.outcomes) {
             if event.message.handler == commonfabric_core_abi::collaborative::EDIT
                 && let Outcome::Receipt(receipt) = outcome
@@ -986,8 +1014,7 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                 crate::exec_core::hide_version(receipt);
             }
         }
-        self.subscribed
-            .deliver(queue, delivery, sessions, &admitted)
+        self.subscribed.deliver(queue, delivery, sessions, admitted)
     }
 }
 
@@ -1010,7 +1037,7 @@ impl Subscriptions {
         &self,
         queue: &Queue,
         delivery: BatchDelivery,
-        sessions: Vec<Arc<Session>>,
+        sessions: &[Arc<Session>],
         events: &[AdmittedRequest],
     ) -> HostResult<()> {
         let BatchDelivery {
@@ -1046,7 +1073,7 @@ impl Subscriptions {
 
         let mut overflow = Vec::new();
         let mut seen = HashMap::<_, HashSet<_>>::new();
-        for ((session, event), kind) in sessions.into_iter().zip(events).zip(&outcomes) {
+        for ((session, event), kind) in sessions.iter().zip(events).zip(&outcomes) {
             let id = &event.message.client_event_id;
             let first = seen.entry(session.acting.id).or_default().insert(id);
             let outcome = EventOutcome {

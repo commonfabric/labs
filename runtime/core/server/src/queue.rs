@@ -199,7 +199,7 @@ pub(crate) struct Queue {
     pooled: bool,
 
     pub id: Identifier,
-    limits: Limits,
+    pub(crate) limits: Limits,
     slots: Arc<Semaphore>,
     origin: Instant,
     state: Mutex<State>,
@@ -239,7 +239,7 @@ enum Pending {
 enum Turn {
     Pattern(PatternCommand),
 
-    Events(Vec<(Arc<Session>, AdmittedRequest)>, Work),
+    Events(Arc<EventBatch>, Work),
     View(Request<ClientMessage>),
     Closed(Vec<Arc<Session>>),
     SourceChanged(SessionId),
@@ -249,6 +249,20 @@ enum Turn {
 
 /// A fixed prefix of a browser queue, including any ingress reservation.
 pub(crate) struct Step(Turn, bool);
+
+pub(crate) struct EventBatch {
+    pub sessions: Vec<Arc<Session>>,
+    pub events: Vec<AdmittedRequest>,
+}
+
+impl Step {
+    pub(crate) fn batch(&self) -> Option<Arc<EventBatch>> {
+        match &self.0 {
+            Turn::Events(batch, _) => Some(batch.clone()),
+            _ => None,
+        }
+    }
+}
 
 struct CloseOnExit<'a>(&'a Queue);
 
@@ -626,11 +640,12 @@ impl Queue {
     fn next_batch(&self, state: &mut State) -> Turn {
         let mut bytes_left = self.limits.batch_bytes();
         let mut fuel_left = self.limits.max_batch_fuel;
-        let mut requests = Vec::new();
+        let mut events = Vec::new();
+        let mut sessions = Vec::new();
         while let Some(Pending::Event(request)) = state.pending.front() {
             let bytes = request.message.byte_len();
             let fuel = request.message.fuel();
-            if requests.len() == self.limits.max_batch_events
+            if events.len() == self.limits.max_batch_events
                 || bytes > bytes_left
                 || fuel > fuel_left
             {
@@ -642,7 +657,8 @@ impl Queue {
                 unreachable!()
             };
             state.queued_bytes -= request.size;
-            requests.push((request.session, *request.message));
+            sessions.push(request.session);
+            events.push(*request.message);
         }
         let work = state
             .admission
@@ -650,7 +666,7 @@ impl Queue {
             .expect("active admission")
             .events
             .take_work();
-        Turn::Events(requests, work)
+        Turn::Events(Arc::new(EventBatch { sessions, events }), work)
     }
 
     fn complete(&self, event: &AdmittedRequest, outcome: &Outcome) {

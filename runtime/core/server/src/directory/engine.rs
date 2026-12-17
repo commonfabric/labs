@@ -3,18 +3,19 @@
 
 use super::{
     Peer, SpaceId,
-    create::{CreationPolicy, Live},
+    create::{CreationPolicy, Live, Shared, SpaceSlot},
 };
 use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, Worlds, install},
     http::PlanAssets,
     protocol::{ClientMessage, ServerMessage, with_generation},
-    queue::{Paused, Queue, Running, SpaceConfig},
+    queue::{EventBatch, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
 use commonfabric_core_ir::plan::{ExecutablePlan, Scope, SinkClass, TemplateNode};
+use commonfabric_core_store::{binding::Store, instances::Instance};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Weak},
@@ -105,8 +106,20 @@ impl Drop for WorldPool {
     }
 }
 
-#[derive(Debug)]
-pub(super) struct EnginePanic;
+struct Interrupted {
+    prior: u64,
+    batch: Arc<EventBatch>,
+    limits: Limits,
+    retry: Option<usize>,
+}
+
+pub(super) struct EnginePanic(Option<Interrupted>);
+
+impl std::fmt::Debug for EnginePanic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
+}
 
 impl std::fmt::Display for EnginePanic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -123,9 +136,17 @@ struct EngineWorlds {
 }
 
 impl EngineWorlds {
+    #[cfg(test)]
     fn run<T: Send + 'static>(
         &self,
         step: impl FnOnce(&mut Worlds) -> HostResult<T> + Send + 'static,
+    ) -> HostResult<T> {
+        self.run_tracked(move |worlds, _| step(worlds))
+    }
+
+    fn run_tracked<T: Send + 'static>(
+        &self,
+        step: impl FnOnce(&mut Worlds, &mut Option<Interrupted>) -> HostResult<T> + Send + 'static,
     ) -> HostResult<T> {
         let id = self.id;
         let runtime = tokio::runtime::Handle::try_current().ok();
@@ -135,14 +156,15 @@ impl EngineWorlds {
             .ok_or("Engine pool stopped")?
             .send(Box::new(move |spaces| {
                 let _guard = runtime.as_ref().map(|handle| handle.enter());
+                let mut interrupted = None;
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    step(spaces.entry(id).or_default())
+                    step(spaces.entry(id).or_default(), &mut interrupted)
                 }))
                 .unwrap_or_else(|_| {
                     // The step owns the engine and writer. Discard its projection
                     // before returning the fault to the directory turn.
                     spaces.remove(&id);
-                    Err(EnginePanic.into())
+                    Err(EnginePanic(interrupted).into())
                 });
                 let _ = send.send(result);
             }))
@@ -187,14 +209,19 @@ impl Engine {
     ) -> Option<&commonfabric_core_ir::plan::ExecutablePlan> {
         self.core.matching_plan(hash, bytes)
     }
+}
 
-    pub(super) fn retire(self) {
-        for client in self.clients.into_values() {
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for client in self.clients.values() {
             if let Some(peer) = client.peer.upgrade() {
                 peer.closed.cancel();
             }
         }
     }
+}
+
+impl Engine {
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
         use crate::queue::SpaceCore;
         self.clients.get(&peer.id).is_some_and(|client| {
@@ -359,9 +386,7 @@ pub(super) fn handles(
 
 impl Live {
     pub(super) fn retire_engine(&mut self) {
-        if let Some(engine) = self.engine.take() {
-            engine.retire();
-        }
+        self.engine = None;
     }
 
     pub(super) fn engine_turn(
@@ -409,65 +434,21 @@ impl Live {
         }
         let mut store = self.core.into_store()?;
         if self.engine.is_none() {
-            let assets = PlanAssets::from_store(&store, root.plan)?;
-            let seed = install::bindings(
-                &store,
-                assets.entries[&root.plan].installed.verified().executable(),
-            )?;
-            let founder = store.root_founder()?.unwrap_or(actor);
-            let space = SpaceInstance::open(store, policy.sender_role)?;
-            let mut principals: Vec<_> = space
-                .members(founder)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|m| match m.subject {
-                    Subject::Principal(p) => Some(p),
-                    _ => None,
-                })
-                .collect();
-            if !principals.contains(&actor) {
-                principals.push(actor);
-            }
-            store = space.into_store()?;
-            let config = SpaceConfig {
-                id: id.to_vec(),
-                database: Default::default(),
-                limits: peer.limits.clone(),
-            };
-            let queue = config.queue(true)?;
-            let members = super::application::Members::new(&store, &assets, &seed)?;
-            let mut core = ExecSpaceCore::new(assets, principals, seed);
-            for (target, ceiling) in &policy.outcome_policies {
-                core.set_outcome_policy(
-                    crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
-                    *ceiling,
-                );
-            }
-            core.route_roots(
-                id,
-                commonfabric_core_exec::roles::SpaceRoles::new(store.members()),
-                self.application.homes.clone(),
-            );
-            let running =
-                Running::from_store(store, &config, &mut core, &queue, Some(self.generation))?;
-            let (writer, paused) = running.pause()?;
-            store = writer;
-            self.engine = Some(Engine {
-                id,
+            let directory = self
+                .application
+                .directory
+                .upgrade()
+                .ok_or("Directory stopped")?;
+            let (engine, writer) = Engine::open(
+                store,
+                &directory,
                 root,
-                queue,
-                core,
-                worlds: self
-                    .application
-                    .directory
-                    .upgrade()
-                    .ok_or("Directory stopped")?
-                    .worlds
-                    .attach(id)?,
-                members,
-                paused: Some(paused),
-                clients: BTreeMap::new(),
-            });
+                actor,
+                peer.limits.clone(),
+                self.generation,
+            )?;
+            store = writer;
+            self.engine = Some(engine);
         }
         let engine = self.engine.as_mut().unwrap();
 
@@ -577,13 +558,83 @@ impl Live {
 }
 
 impl Engine {
+    fn open(
+        mut store: Store,
+        directory: &Shared,
+        root: Instance,
+        actor: PrincipalId,
+        limits: Limits,
+        generation: u64,
+    ) -> HostResult<(Self, Store)> {
+        let policy = &directory.policy;
+        let assets = PlanAssets::from_store(&store, root.plan)?;
+        let seed = install::bindings(
+            &store,
+            assets.entries[&root.plan].installed.verified().executable(),
+        )?;
+        let founder = store.root_founder()?.unwrap_or(actor);
+        let space = SpaceInstance::open(store, policy.sender_role)?;
+        let id = space.space_id();
+        let mut principals: Vec<_> = space
+            .members(founder)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|m| match m.subject {
+                Subject::Principal(p) => Some(p),
+                _ => None,
+            })
+            .collect();
+        if !principals.contains(&actor) {
+            principals.push(actor);
+        }
+        store = space.into_store()?;
+        let config = SpaceConfig {
+            id: id.to_vec(),
+            database: Default::default(),
+            limits,
+        };
+        let queue = config.queue(true)?;
+        let members = super::application::Members::new(&store, &assets, &seed)?;
+        let mut core = ExecSpaceCore::new(assets, principals, seed);
+        #[cfg(test)]
+        {
+            core.before_invoke = policy.before_invoke.clone();
+        }
+        for (target, ceiling) in &policy.outcome_policies {
+            core.set_outcome_policy(
+                crate::auth::decode_hex(target).ok_or("Invalid outcome target")?,
+                *ceiling,
+            );
+        }
+        core.route_roots(
+            id,
+            commonfabric_core_exec::roles::SpaceRoles::new(store.members()),
+            directory.homes.clone(),
+        );
+        let running = Running::from_store(store, &config, &mut core, &queue, Some(generation))?;
+        let (writer, paused) = running.pause()?;
+        Ok((
+            Engine {
+                id,
+                root,
+                queue,
+                core,
+                worlds: directory.worlds.attach(id)?,
+                members,
+                paused: Some(paused),
+                clients: BTreeMap::new(),
+            },
+            writer,
+        ))
+    }
+
     fn pump(
         mut self,
         store: commonfabric_core_store::binding::Store,
         generation: u64,
     ) -> HostResult<(Self, commonfabric_core_store::binding::Store)> {
-        self.worlds.clone().run(move |worlds| {
-            let store = self.drain(store, worlds, generation)?;
+        self.worlds.clone().run_tracked(move |worlds, interrupted| {
+            let store = self.drain(store, worlds, generation, interrupted)?;
             Ok((self, store))
         })
     }
@@ -593,11 +644,20 @@ impl Engine {
         store: commonfabric_core_store::binding::Store,
         worlds: &mut Worlds,
         generation: u64,
+        interrupted: &mut Option<Interrupted>,
     ) -> HostResult<commonfabric_core_store::binding::Store> {
         let queue = &self.queue;
         let mut running = self.paused.take().unwrap().resume(store);
         loop {
             while let Some(step) = queue.take_step() {
+                if let Some(batch) = step.batch() {
+                    *interrupted = Some(Interrupted {
+                        prior: running.durable_batch()?,
+                        batch,
+                        limits: queue.limits.clone(),
+                        retry: None,
+                    });
+                }
                 let source = self
                     .members
                     .as_ref()
@@ -609,6 +669,7 @@ impl Engine {
                 } else {
                     run()?;
                 }
+                *interrupted = None;
             }
             let mut resync = false;
             for client in self.clients.values_mut() {
@@ -663,6 +724,118 @@ impl Engine {
         let (store, paused) = running.pause()?;
         self.paused = Some(paused);
         Ok(store)
+    }
+}
+
+impl EnginePanic {
+    pub(super) fn recover(
+        &mut self,
+        slot: &mut SpaceSlot,
+        directory: Weak<Shared>,
+        id: SpaceId,
+    ) -> HostResult<()> {
+        let Some(mut interrupted) = self.0.take() else {
+            return Ok(());
+        };
+        let directory = directory.upgrade().ok_or("Directory stopped")?;
+        loop {
+            slot.wake(&directory, id)?;
+            let live = slot.live.as_ref().ok_or("Missing space")?;
+            // A panic during publication can follow a successful commit.
+            // The space turn excludes other writers between these two heads.
+            let head = live.core.store().read(|s| s.image_positions())?.batch;
+            let committed = match head.checked_sub(interrupted.prior) {
+                Some(0) => false,
+                Some(1) => true,
+                _ => return Err("Unexpected batch during panic recovery".into()),
+            };
+            let start = match interrupted.retry {
+                None if committed => return Ok(()),
+                None => 0,
+                Some(index) => index + 1,
+            };
+            let generation = live.generation;
+            let mut store = slot.live.take().unwrap().core.into_store()?;
+            if !committed && let Some(index) = interrupted.retry {
+                crate::exec_core::record_fault(
+                    &mut store,
+                    &interrupted.batch.events[index],
+                    &interrupted.limits,
+                )?;
+            }
+            if start == interrupted.batch.events.len() {
+                drop(store);
+                return slot.wake(&directory, id);
+            }
+            match interrupted.retry_from(store, &directory, generation, start) {
+                Ok(()) => return slot.wake(&directory, id),
+                Err(mut error) => {
+                    let Some(next) = error.downcast_mut::<EnginePanic>().and_then(|e| e.0.take())
+                    else {
+                        return Err(error);
+                    };
+                    interrupted = next;
+                }
+            }
+        }
+    }
+}
+
+impl Interrupted {
+    // Keep the admitted inputs, including ingress, time and randomness. A
+    // healthy replacement engine can sequence the rest one event at a time.
+    fn retry_from(
+        self,
+        store: Store,
+        directory: &Shared,
+        generation: u64,
+        start: usize,
+    ) -> HostResult<()> {
+        let root = store.read(|s| s.root_instance())?.ok_or("Missing root")?;
+        let (mut engine, store) = Engine::open(
+            store,
+            directory,
+            root,
+            self.batch.events[start].session.principal,
+            self.limits.clone(),
+            generation,
+        )?;
+        engine
+            .worlds
+            .clone()
+            .run_tracked(move |worlds, interrupted| {
+                let mut running = engine.paused.take().unwrap().resume(store);
+                for index in start..self.batch.events.len() {
+                    let event = &self.batch.events[index];
+                    let (authority, _) = self.batch.sessions[index]
+                        .delivery
+                        .get()
+                        .ok_or("Missing session authority")?;
+                    engine
+                        .core
+                        .authorities()
+                        .insert(event.session.id, authority.clone());
+                    *interrupted = Some(Interrupted {
+                        prior: running.durable_batch()?,
+                        batch: self.batch.clone(),
+                        limits: self.limits.clone(),
+                        retry: Some(index),
+                    });
+                    let source = engine
+                        .members
+                        .as_ref()
+                        .map(|m| m.source(running.store()))
+                        .transpose()?;
+                    let mut run = || running.retry(&mut engine.core, worlds, event);
+                    if let Some(source) = source {
+                        commonfabric_core_exec::client::member::with_source(source, run)?;
+                    } else {
+                        run()?;
+                    }
+                    *interrupted = None;
+                }
+                Ok(())
+            })
     }
 }
 
@@ -981,4 +1154,297 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod recovery {
+    use super::*;
+    use crate::{
+        exec_core::fixture::*,
+        protocol::{Disposition, SubscribeMessage, ViewWindow},
+    };
+    use commonfabric_core_abi::{
+        Core,
+        session::{ClientKind, Open},
+        space::{CreateResult, Genesis},
+    };
+    use commonfabric_core_exec::{
+        Datum, Value, client::Event, space_instance::Session as SpaceSession,
+    };
+    use commonfabric_core_identity::SigningKey;
+    use commonfabric_core_ir::plan::executable_hash;
+    use commonfabric_core_store::{binding::Store, instances::Instance, log};
+    use std::sync::Mutex;
+
+    #[test]
+    fn interrupted_batch_retries_each_event_and_records_the_repeat_panic() -> HostResult<()> {
+        exercise(true)
+    }
+
+    #[test]
+    fn panic_restarts_both_readers_and_a_reconnected_reader_gets_updates() -> HostResult<()> {
+        exercise(false)
+    }
+
+    fn exercise(batch: bool) -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let key = SigningKey::from_seed(&[1; 32]);
+        let id = key.did().digest();
+        let principal = PrincipalId(id);
+        let mut plan = fixture();
+        scan_template(&mut plan, REL, ROW);
+        let hash = executable_hash(&plan).unwrap();
+        let lineage = plan.header.lineage;
+        let attempts = Arc::new(Mutex::new(Vec::new()));
+        let trace = attempts.clone();
+        let hook: crate::exec_core::BeforeInvoke = Arc::new(move |size, event| {
+            let ordinal = event.message.client_event_id[0];
+            trace.lock().unwrap().push((size, ordinal));
+            if ordinal == 2 {
+                panic!("injected handler panic");
+            }
+        });
+        let directory = super::super::Directory::open(
+            dir.path(),
+            CreationPolicy {
+                default: Some(1),
+                before_invoke: batch.then_some(hook),
+                ..Default::default()
+            },
+        )?;
+        let mut genesis = Genesis {
+            space_id: id,
+            first_owner: id,
+            root: Some(lineage),
+            created_at_ms: 7,
+            signature: vec![],
+        };
+        genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+        assert!(matches!(
+            directory.create(principal, &genesis)?,
+            CreateResult::Created { .. }
+        ));
+        directory.park_idle(std::time::Duration::ZERO)?;
+        let mut store = Store::open(
+            super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite"),
+        )?;
+        store.install_plan(&plan)?;
+        let root = Instance {
+            id: store.configured_instance(lineage)?,
+            lineage,
+            plan: hash,
+            owner: None,
+        };
+        store.write(|w| {
+            w.initialize_root(Some(principal))?;
+            w.install_root_candidate(root)?;
+            w.set_root(Some(root.id))
+        })?;
+        store.park()?;
+        let shared = &directory.shared;
+        let dispatch = |peer: &Arc<Peer>, message| {
+            shared.dispatch(
+                shared.available(id),
+                Default::default(),
+                peer,
+                crate::http::socket::Request::View(message, Default::default()),
+                Default::default(),
+                Default::default(),
+            )
+        };
+        let auth = crate::auth::Auth::new(SigningKey::from_seed(&[99; 32]), Default::default())?;
+        let connect = || {
+            let nonce = [1; 16];
+            let authority = "example.com";
+            let open = Open {
+                kind: ClientKind::Row,
+                understands: vec!["base".into()],
+                requires: vec![],
+                client_nonce: nonce,
+                signing_key: key.did().to_string(),
+                signature: key
+                    .try_sign(&crate::lifecycle::open_bytes(
+                        &nonce,
+                        auth.identity(),
+                        authority,
+                    ))
+                    .unwrap()
+                    .to_vec(),
+                chain: vec![],
+                scope: None,
+                client: None,
+            };
+            let (lease, _) = auth.deployment.open(&nonce, authority, open, None).unwrap();
+            let (peer, output) = Peer::channel(
+                (
+                    lease.public_id,
+                    commonfabric_core_address::parse_strict("cf://example.com")
+                        .unwrap()
+                        .authority()
+                        .clone(),
+                ),
+                true,
+                Default::default(),
+                SpaceSession {
+                    principal,
+                    session_signing_key: id,
+                    acts_for: false,
+                },
+                lease.verified().unwrap(),
+                auth.sessions(),
+                lease.token,
+            );
+            (lease, peer, output)
+        };
+        let subscribe = || {
+            ClientMessage::Subscribe(SubscribeMessage {
+                sub_id: 1,
+                request_id: 1,
+                space: id.to_vec(),
+                instance: root.id.as_bytes().to_vec(),
+                view: VIEW.0,
+                parameters: vec![],
+                window: ViewWindow {
+                    cursor: vec![],
+                    count: 10,
+                },
+                held_plan_hashes: vec![],
+                positions: None,
+                include_changes: false,
+            })
+        };
+        let event = |n| {
+            ClientMessage::decode(
+                &Core::encode_event(&Event {
+                    subscription: 1,
+                    id: vec![n; 32],
+                    space: id.to_vec(),
+                    instance: root.id.as_bytes().to_vec(),
+                    plan: hash,
+                    handler: HANDLER,
+                    target: None,
+                    causes: Default::default(),
+                    session_values: Default::default(),
+                    created_at: crate::lifecycle::now() as f64,
+                    owning_row: None,
+                    arguments: [(
+                        KEY.0,
+                        Datum::new(
+                            Value::Int(7),
+                            commonfabric_core_kernel::LabelDictionary::new().public(),
+                        ),
+                    )]
+                    .into(),
+                    dependencies: vec![],
+                })
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let (_a, writer, mut first) = connect();
+        let (_b, reader, mut second) = connect();
+        for (peer, output) in [(&writer, &mut first), (&reader, &mut second)] {
+            dispatch(peer, subscribe())?;
+            assert!(matches!(
+                ServerMessage::decode(&output.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
+        }
+        let (_space_lease, space_reader, mut space_output) = connect();
+        let turn = shared.available(id).unwrap();
+        let ClientMessage::Subscribe(mut space_view) = subscribe() else {
+            unreachable!()
+        };
+        space_view.instance = turn.slot.live.as_ref().unwrap().instance.to_vec();
+        space_view.view = 1;
+        drop(turn);
+        dispatch(&space_reader, ClientMessage::Subscribe(space_view))?;
+        assert!(matches!(
+            ServerMessage::decode(&space_output.try_recv()?.0)?,
+            ServerMessage::First(_)
+        ));
+        let mut turn = shared.available(id).unwrap();
+        let live = turn.slot.live.as_mut().unwrap();
+        let prior = live.reader.borrow_mut().read(|s| s.image_positions())?;
+        let engine = live.engine.as_mut().unwrap();
+        if batch {
+            let session = &engine.clients[&writer.id].session;
+            for n in [1, 2] {
+                session.expect_reply();
+                engine.queue.request(session.clone(), event(n), 1)?;
+            }
+        } else {
+            engine
+                .core
+                .observe_commits(|_, _| panic!("injected publication panic"));
+        }
+        drop(turn);
+        let error = dispatch(&writer, event(3)).unwrap_err();
+        assert!(error.is::<EnginePanic>(), "{error}");
+        let mut turn = shared.available(id).unwrap();
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let mut db = live.reader.borrow_mut();
+        let head = db.read(|s| s.image_positions())?;
+        if batch {
+            assert_eq!(
+                *attempts.lock().unwrap(),
+                [(3, 1), (3, 2), (1, 1), (1, 2), (1, 3)]
+            );
+            assert_eq!(head.batch, prior.batch + 3);
+            for n in 1..=3 {
+                let record = db
+                    .read(|s| log::read_batch(s, head.generation, prior.batch + n))?
+                    .unwrap();
+                let [event] = record.events.as_slice() else {
+                    panic!("expected one retry")
+                };
+                let log::EventOutcome::Invocation { receipt, applied } = &event.outcome else {
+                    panic!("missing receipt")
+                };
+                assert_eq!(receipt.event, Some(vec![n as u8; 32]));
+                assert_eq!(*applied, n != 2);
+                if n == 2 {
+                    assert_eq!(receipt.disposition, Disposition::Fault);
+                } else {
+                    assert!(matches!(receipt.disposition, Disposition::Committed { .. }));
+                }
+            }
+            drop(db);
+            drop(turn);
+            let (_lease, retry, mut output) = connect();
+            dispatch(&retry, event(2))?;
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&output.try_recv()?.0)? else {
+                panic!("missing fault on redelivery")
+            };
+            let [outcome] = frame.outcomes.as_slice() else {
+                panic!("expected one outcome")
+            };
+            assert_eq!(outcome.client_event_id, [2; 32]);
+            assert!(matches!(
+                outcome.summary().kind,
+                crate::protocol::Outcome::Fault
+            ));
+        } else {
+            drop(db);
+            drop(turn);
+            assert!(space_reader.closed.is_cancelled());
+            assert!(reader.closed.is_cancelled());
+            assert!(writer.closed.is_cancelled());
+            assert_eq!(head.batch, prior.batch + 1);
+            let (_c, reader, mut output) = connect();
+            let (_d, writer, _out) = connect();
+            dispatch(&reader, subscribe())?;
+            assert!(matches!(
+                ServerMessage::decode(&output.try_recv()?.0)?,
+                ServerMessage::First(_)
+            ));
+            dispatch(&writer, event(4))?;
+            let ServerMessage::Frame(frame) = ServerMessage::decode(&output.try_recv()?.0)? else {
+                panic!("missing frame")
+            };
+            assert!(!frame.deltas.is_empty());
+        }
+        Ok(())
+    }
 }

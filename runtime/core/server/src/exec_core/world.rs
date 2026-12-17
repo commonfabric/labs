@@ -943,35 +943,66 @@ mod tests {
         let mut cache = Worlds::default();
         let reader = PrincipalId([1; 32]);
         let writer = PrincipalId([2; 32]);
-        let at = |batch| {
-            MemoryImage::new(image::Positions {
+        let columns = client::storage_columns(&source, fixture::REL).unwrap();
+        let row = |id| Row {
+            id,
+            partition: 0,
+            owner: writer.0,
+            issuer: None,
+            labels: Default::default(),
+            expiry: None,
+            version: 1,
+            occurrence: None,
+            fields: [(fixture::KEY.0, Stored::Int(7))].into(),
+            field_labels: Default::default(),
+            reference_labels: Default::default(),
+            visibility: Default::default(),
+        };
+        let mut changed = row([255; 32]);
+        changed.version = 2;
+        changed.fields.insert(fixture::KEY.0, Stored::Int(42));
+        let at = |batch| -> HostResult<_> {
+            let head = image::Positions {
                 batch,
                 ..Default::default()
-            })
+            };
+            let mut image = MemoryImage::new(head.clone());
+            let visible = if batch == 0 {
+                row(changed.id)
+            } else {
+                changed.clone()
+            };
+            let data = image
+                .accounting()
+                .build_relation(relation, &columns, [visible.into()])?;
+            image.install_relation(data, &head, &[])?;
+            Ok(image)
         };
-        cache.project(&plan, reader, &policy, &labels, at(0).sequenced(), None)?;
+        let key = RowKey {
+            relation: fixture::REL,
+            id: Id::from_bytes(changed.id),
+        };
+        let initial = cache.project(&plan, reader, &policy, &labels, at(0)?.sequenced(), None)?;
+        assert_eq!(
+            *initial.world.rows[&key].fields[&fixture::KEY].value,
+            commonfabric_core_exec::Value::Int(7)
+        );
         for n in 0..2048u64 {
-            cache.project(&plan, writer, &policy, &labels, at(2 * n).sequenced(), None)?;
+            cache.project(
+                &plan,
+                writer,
+                &policy,
+                &labels,
+                at(2 * n)?.sequenced(),
+                None,
+            )?;
             let mut id = [0; 32];
             id[..8].copy_from_slice(&n.to_le_bytes());
             let mut create = EventOverlay::new(EventOutcome::Accepted(vec![]));
-            create.upserts.push((
-                relation,
-                Row {
-                    id,
-                    partition: 0,
-                    owner: writer.0,
-                    issuer: None,
-                    labels: Default::default(),
-                    expiry: None,
-                    version: 1,
-                    occurrence: None,
-                    fields: [(fixture::KEY.0, Stored::Int(7))].into(),
-                    field_labels: Default::default(),
-                    reference_labels: Default::default(),
-                    visibility: Default::default(),
-                },
-            ));
+            create.upserts.push((relation, row(id)));
+            if n == 0 {
+                create.upserts.push((relation, changed.clone()));
+            }
             cache.observe(&create);
             cache.committed(0, 2 * n + 1);
             let mut delete = EventOverlay::new(EventOutcome::Accepted(vec![]));
@@ -986,11 +1017,16 @@ mod tests {
             );
         }
         assert!(
-            cache
-                .project(&plan, reader, &policy, &labels, at(4096).sequenced(), None)?
-                .world
-                .rows
-                .is_empty()
+            !cache
+                .entries
+                .contains_key(&(source.header.lineage, policy.instance, reader.0))
+        );
+        let rebuilt =
+            cache.project(&plan, reader, &policy, &labels, at(4096)?.sequenced(), None)?;
+        assert_eq!(rebuilt.world.rows.len(), 1);
+        assert_eq!(
+            *rebuilt.world.rows[&key].fields[&fixture::KEY].value,
+            commonfabric_core_exec::Value::Int(42)
         );
         Ok(())
     }

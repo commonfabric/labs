@@ -721,6 +721,94 @@ fn confirmed_child_gestures_address_the_library_and_settle_on_the_parent_subscri
 }
 
 #[test]
+fn local_child_gesture_checks_the_ancestor_selector_before_repaint() {
+    let mut child = fixture();
+    child.header.lineage = LineageId([7; 32]);
+    scan_template(&mut child, REL, ROW).prediction = Prediction::ConfirmedOnly;
+    let hash = executable_hash(&child).unwrap();
+    let mut parent = parent();
+    parent.types[MEMBER.0 as usize] = TypeDef::Bool;
+    let root = parent.templates.remove(&TemplateId(1)).unwrap();
+    parent.templates.insert(TemplateId(0), root);
+    parent.templates.insert(
+        TemplateId(2),
+        TemplateDef {
+            view: VIEW,
+            root: TemplateNode::Fragment { children: vec![] },
+            holes: Default::default(),
+        },
+    );
+    let nested = application(&mut parent, hash);
+    let sibling = application(&mut parent, hash);
+    parent.templates.insert(
+        TemplateId(1),
+        TemplateDef {
+            view: VIEW,
+            root: nested,
+            holes: Default::default(),
+        },
+    );
+    parent.templates.get_mut(&TemplateId(0)).unwrap().root = TemplateNode::Fragment {
+        children: vec![
+            TemplateNode::Region {
+                selector: HoleId(0),
+                arms: [(1, TemplateId(1)), (0, TemplateId(2))].into(),
+                default: None,
+            },
+            sibling,
+        ],
+    };
+    let mut first = baseline(&parent);
+    first.rows[0].relation = ITEMS;
+    first.rows[0]
+        .row
+        .fields
+        .insert(KEY.0, commonfabric_core_store::schema::Value::Bool(true));
+    first.rows[0].row.field_labels.insert(KEY.0, 1);
+    first
+        .policy
+        .targets
+        .insert(hash, Id::from_bytes([0x57; 32]));
+    first.plans.push(PlanBytes {
+        hash,
+        bytes: encode_executable(&child).unwrap(),
+    });
+    let mut core = BrowserCore::default();
+    core.first_with_labels(
+        first,
+        vec![(
+            1,
+            Label {
+                confidentiality: vec![vec![Atom::Expires(2)]],
+                ..Default::default()
+            },
+        )],
+    )
+    .unwrap();
+    let before = core.tick_composed(2000.).unwrap();
+    let mut instances = [None; 2];
+    for command in before.children {
+        if let Command::MountSlot {
+            instance, parent, ..
+        } = command
+        {
+            instances[usize::from(matches!(parent.instance, InstanceRef::Region(..)))] =
+                Some(instance);
+        }
+    }
+    let [sibling, nested] = instances.map(Option::unwrap);
+    assert!(matches!(
+        core.submit_with(click(nested), 3000., |_| -> Result<(), Refusal> {
+            panic!("published an expired gesture")
+        }),
+        Err(Refusal::Refused)
+    ));
+    let event = core.submit(click(sibling), 3000.).unwrap().event.unwrap();
+    assert_eq!(event.plan, hash);
+    assert_eq!(*event.arguments[&KEY.0].value, Value::Int(7));
+}
+
+#[test]
 fn members_binding_mounts_heterogeneous_instances_and_a_minimum() {
     let mut plan = parent();
     let ty = plan_type(
@@ -985,6 +1073,7 @@ fn member_send_resolves_the_bound_provider_export_across_distinct_verb_ids() {
 #[derive(Clone, Copy)]
 enum Selection {
     Region,
+    RegionList,
     Member,
     Forwarded,
     Dynamic,
@@ -1060,7 +1149,7 @@ fn nested_delivery(selection: Selection) -> First {
     let mut owner = TemplateId(0);
     let value = match selection {
         Selection::Member => Stored::Ref([4; 32]),
-        Selection::Region => {
+        Selection::Region | Selection::RegionList => {
             host.types[MEMBER.0 as usize] = TypeDef::Bool;
             owner = TemplateId(1);
             let root = application(&mut host, executable_hash(&leaf).unwrap());
@@ -1085,6 +1174,24 @@ fn nested_delivery(selection: Selection) -> First {
                 arms: [(1, owner), (0, TemplateId(2))].into(),
                 default: None,
             };
+            if matches!(selection, Selection::RegionList) {
+                let mut list = host.templates[&TemplateId(0)].root.clone();
+                let TemplateNode::List { item, .. } = &mut list else {
+                    unreachable!()
+                };
+                *item = TemplateId(3);
+                let application =
+                    std::mem::replace(&mut host.templates.get_mut(&owner).unwrap().root, list);
+                owner = TemplateId(3);
+                host.templates.insert(
+                    owner,
+                    TemplateDef {
+                        view: VIEW,
+                        root: application,
+                        holes: Default::default(),
+                    },
+                );
+            }
             Stored::Bool(true)
         }
         Selection::Forwarded => {
@@ -1221,6 +1328,11 @@ fn nested_delivery(selection: Selection) -> First {
             )]
             .into(),
         });
+        let mut image: views::Image = [((VIEW, 0), output.clone())].into();
+        if matches!(selection, Selection::RegionList) && plan == host_hash {
+            output.rows[0].id = Id::from_bytes([5; 32]);
+            image.insert((VIEW, 1), output);
+        }
         views::Mount {
             parent,
             template,
@@ -1229,7 +1341,7 @@ fn nested_delivery(selection: Selection) -> First {
             instance: Id::from_bytes([4; 32]),
             plan,
             view: VIEW,
-            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+            changes: views::diff(&Default::default(), &image),
         }
     };
     let expires = Label {
@@ -1253,6 +1365,9 @@ fn nested_delivery(selection: Selection) -> First {
     ];
     if matches!(selection, Selection::Dynamic) {
         mounts.push(public(1, owner, 1));
+    }
+    if matches!(selection, Selection::RegionList) {
+        mounts[1].row = Id::from_bytes([5; 32]);
     }
     first.policy.mounts = Some(mounts);
     first
@@ -1290,6 +1405,7 @@ fn removing_a_provider_also_disposes_its_scalar_slots() {
 fn malformed_nested_mounts_are_refused() {
     for (selection, expected) in [
         (Selection::Region, Refusal::Missing),
+        (Selection::RegionList, Refusal::Missing),
         (Selection::Member, Refusal::Refused),
         (Selection::Forwarded, Refusal::Missing),
         (Selection::Dynamic, Refusal::Missing),
@@ -1297,14 +1413,19 @@ fn malformed_nested_mounts_are_refused() {
         let mut first = nested_delivery(selection);
         let mount = &mut first.policy.mounts.as_mut().unwrap()[1];
         match selection {
-            Selection::Region => mount.row = Id::from_bytes([9; 32]),
+            Selection::Region | Selection::RegionList => mount.row = Id::from_bytes([9; 32]),
             Selection::Member => mount.instance = Id::from_bytes([9; 32]),
             Selection::Forwarded => mount.parent = 2,
             Selection::Dynamic => mount.slot = 2,
         }
         let mut core = BrowserCore::default();
         core.first(first).unwrap();
-        assert_eq!(core.tick_composed(2000.).err(), Some(expected));
+        let now = if matches!(selection, Selection::RegionList) {
+            3000.
+        } else {
+            2000.
+        };
+        assert_eq!(core.tick_composed(now).err(), Some(expected));
     }
 }
 
@@ -1325,15 +1446,15 @@ fn nested_expiry(selection: Selection) {
     let [nested, sibling] = mounted[..] else {
         panic!("{mounted:?}")
     };
-    assert!(matches!(
-        core.submit(click(nested), 3000.),
-        Err(Refusal::Refused)
-    ));
+    assert_eq!(
+        core.submit(click(nested), 3000.).err(),
+        Some(Refusal::Refused)
+    );
     let after = core.submit(click(sibling), 3000.).unwrap();
     assert_eq!(after.event.unwrap().subscription, 1);
     assert!(after.children.iter().any(|c| match selection {
         // Clearing the region also unmounts all its slots.
-        Selection::Region => matches!(c, Command::Render(Change::SetRegion {arm: None, ..})),
+        Selection::Region | Selection::RegionList => matches!(c, Command::Render(Change::SetRegion {arm: None, ..})),
         _ => matches!(c, Command::Render(Change::Unmount {instance:InstanceRef::Explicit(id)}) if *id==nested),
     }));
     if matches!(selection, Selection::Dynamic) {
@@ -1357,6 +1478,11 @@ fn nested_expiry(selection: Selection) {
 #[test]
 fn nested_expiry_of_region_selector() {
     nested_expiry(Selection::Region);
+}
+
+#[test]
+fn nested_expiry_across_list_items() {
+    nested_expiry(Selection::RegionList);
 }
 
 #[test]

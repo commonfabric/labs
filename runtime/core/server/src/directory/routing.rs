@@ -241,6 +241,17 @@ pub(super) struct Subscriber {
     pub(super) demands: BTreeMap<u32, Demand>,
 }
 
+impl Drop for Subscriber {
+    fn drop(&mut self) {
+        // Losing a live demand requires the socket to subscribe again.
+        if !self.demands.is_empty()
+            && let Some(peer) = self.peer.upgrade()
+        {
+            peer.closed.cancel();
+        }
+    }
+}
+
 fn frame() -> FrameMessage {
     FrameMessage {
         seq: 1,
@@ -1271,10 +1282,8 @@ impl Shared {
                             slot.fence();
                             return Err(error);
                         }
-                        if m.handler == 27
-                            && let Some(engine) = live.engine.take()
-                        {
-                            engine.retire();
+                        if m.handler == 27 {
+                            live.retire_engine();
                         }
                         if m.handler <= 24 {
                             self.following.changed(id);
@@ -1435,9 +1444,8 @@ impl Shared {
                         SpaceVerbId::RecordDelegation | SpaceVerbId::RevokeDelegation
                     )
                     && branch.is_none()
-                    && let Some(engine) = live.engine.take()
                 {
-                    engine.retire();
+                    live.retire_engine();
                 }
                 if committed
                     && changed
@@ -1531,11 +1539,8 @@ impl Shared {
                         client_event_id: m.client_event_id.clone(),
                         kind,
                     };
-                    if changed
-                        && branch.is_none()
-                        && let Some(engine) = live.engine.take()
-                    {
-                        engine.retire();
+                    if changed && branch.is_none() {
+                        live.retire_engine();
                     }
                     live.publish(
                         peer,
@@ -1626,8 +1631,8 @@ impl Live {
     }
 
     pub(super) fn publication_changed(&mut self, installed: bool) -> HostResult<()> {
-        if installed && let Some(engine) = self.engine.take() {
-            engine.retire();
+        if installed {
+            self.retire_engine();
         }
         self.release(
             None,
