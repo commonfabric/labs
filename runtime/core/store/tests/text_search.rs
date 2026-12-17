@@ -14,10 +14,12 @@ use commonfabric_core_kernel::{Atom, FactoredLabel, Label, LabelDictionary, Time
 use commonfabric_core_oplib::{Fuel, search as reference, text::Text};
 use commonfabric_core_store::{
     binding::{self, Reader, Row, RowLabels, Snapshot, Store, Writer},
+    log::EventOutcome,
     schema::{RelationKey, Value},
     search::{
         self, Access, Document, Index, Results, RowKey, RowMode, SearchError, Source, Window,
     },
+    sequencer::{BatchLimits, BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
 };
 use rusqlite::Connection;
 
@@ -150,34 +152,35 @@ impl Note {
     }
 
     fn write(&self, writer: &Writer<'_>) -> binding::Result<()> {
-        writer.upsert(
-            self.relation(),
-            &Row {
-                id: self.key.id.as_slice().try_into().unwrap(),
-                partition: 0,
-                owner: [0; 32],
-                issuer: None,
-                labels: RowLabels {
-                    existence: self.existence,
-                    ..RowLabels::default()
-                },
-                expiry: None,
-                version: 0,
-                occurrence: None,
-                fields: self
-                    .fields
-                    .iter()
-                    .enumerate()
-                    .map(|(number, text)| (number as u32, Value::text(text)))
-                    .collect(),
-                field_labels: BTreeMap::new(),
-                reference_labels: BTreeMap::new(),
-                visibility: BTreeMap::from([(
-                    commonfabric_core_store::schema::Index::Owner,
-                    self.existence,
-                )]),
+        writer.upsert(self.relation(), &self.row())
+    }
+
+    fn row(&self) -> Row {
+        Row {
+            id: self.key.id.as_slice().try_into().unwrap(),
+            partition: 0,
+            owner: [0; 32],
+            issuer: None,
+            labels: RowLabels {
+                existence: self.existence,
+                ..RowLabels::default()
             },
-        )
+            expiry: None,
+            version: 0,
+            occurrence: None,
+            fields: self
+                .fields
+                .iter()
+                .enumerate()
+                .map(|(number, text)| (number as u32, Value::text(text)))
+                .collect(),
+            field_labels: BTreeMap::new(),
+            reference_labels: BTreeMap::new(),
+            visibility: BTreeMap::from([(
+                commonfabric_core_store::schema::Index::Owner,
+                self.existence,
+            )]),
+        }
     }
 }
 
@@ -462,6 +465,471 @@ fn indexed_windows_agree_with_reference_and_keep_cursor_order() {
     }
 }
 
+fn segments(db: &Connection) -> usize {
+    db.query_row(
+        "SELECT count(DISTINCT segid) FROM search_00000001_idx",
+        [],
+        |row| row.get(0),
+    )
+    .unwrap()
+}
+
+#[test]
+fn text_merge_skips_small_indexes_and_position_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let note = Note::new(1, "message", "body");
+    seed(&mut store, FIRST, std::slice::from_ref(&note));
+    store.take_work();
+    let moved = Note {
+        position: 2,
+        ..note.clone()
+    };
+    store
+        .write(|w| change(w, FIRST, Some(&note), Some(&moved)))
+        .unwrap();
+    store.write(|_| Ok(())).unwrap();
+    assert_eq!(store.take_work().transactions, 2);
+}
+
+#[test]
+fn text_merge_limits_synchronous_work_at_multiple_levels_and_under_pressure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    store.write(|w| w.begin_text_rebuild(FIRST)).unwrap();
+    let db = Connection::open(&path).unwrap();
+    let suffix = "x".repeat(3000);
+    let note = |id| {
+        let body = (0..12)
+            .map(|n| format!("t{id}x{n}{suffix} "))
+            .collect::<String>();
+        Note::new(id, "message", &body)
+    };
+    // Only published indexes recover their queue on open. Reopening
+    // during a rebuild lets the test accumulate a multi-level backlog.
+    for id in 0..=140 {
+        if id != 0 {
+            drop(store);
+            store = Store::open(&path).unwrap();
+        }
+        seed(&mut store, FIRST, &[note(id)]);
+        if id == 15 {
+            store.merge_text_index(FIRST).unwrap();
+        }
+        if id == 54 || id == 140 {
+            let count = segments(&db);
+            if id == 54 {
+                assert!((40..=60).contains(&count), "{count}");
+            } else {
+                assert!(count >= 128, "{count}");
+            }
+            store.take_work();
+            let original = note(id);
+            let moved = Note {
+                position: id + 1,
+                ..original.clone()
+            };
+            store
+                .write(|w| change(w, FIRST, Some(&original), Some(&moved)))
+                .unwrap();
+            let merges = store.take_work().transactions - 1;
+            let attempts = merges + store.wal_budget_rollbacks();
+            assert!(
+                merges > 0 && attempts <= 4,
+                "{attempts} attempts at {count} segments"
+            );
+            if count < 128 {
+                assert_eq!(merges, 1);
+            }
+            let rollbacks = store.wal_budget_rollbacks();
+            store.write(|_| Ok(())).unwrap();
+            let retries =
+                store.take_work().transactions - 1 + (store.wal_budget_rollbacks() - rollbacks);
+            if count < 128 {
+                assert_eq!(retries, 0);
+            } else {
+                // The last attempt under pressure exhausted its frame budget.
+                assert!((1..=4).contains(&retries), "{retries} retries");
+            }
+        }
+    }
+}
+
+#[test]
+fn park_merges_an_idle_site_deferred_by_the_shared_attempt_limit() {
+    park_with_five_sites(true);
+}
+
+#[test]
+fn direct_park_recovers_the_fifth_text_merge_on_reopen() {
+    park_with_five_sites(false);
+}
+
+fn park_with_five_sites(write_before_park: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    if write_before_park {
+        store.take_work();
+        store.write(|_| Ok(())).unwrap();
+        assert_eq!(store.take_work().transactions, 5);
+    }
+    let db = Connection::open(&path).unwrap();
+    let pending = || {
+        db.query_row(
+            "SELECT count(DISTINCT segid) FROM search_00000005_idx",
+            [],
+            |row| row.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(pending(), 16);
+    store.park().unwrap();
+    if !write_before_park {
+        assert_eq!(segments(&db), 1);
+        assert_eq!(pending(), 16);
+        let mut reopened = Store::open(&path).unwrap();
+        reopened.write(|_| Ok(())).unwrap();
+    }
+    assert_eq!(pending(), 1);
+}
+
+fn descending_batch(store: &mut Store, count: u64) {
+    create(store, SECOND);
+    let notes = (0..count)
+        .map(|id| Note::new(id, "message", "body"))
+        .collect::<Vec<_>>();
+    // Shared row numbers force a new FTS5 segment for each descending insert.
+    seed(store, SECOND, &notes);
+    store
+        .write(|w| {
+            for note in notes.iter().rev() {
+                w.change_text_index(FIRST, None, note.project().as_ref())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn text_maintenance_retires_at_the_segment_limit_without_a_wal_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    descending_batch(&mut store, 1792);
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(segments(&db), 1792);
+    store.merge_text_index(FIRST).unwrap();
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert_eq!(segments(&db), 1792);
+    let ready: i64 = db
+        .query_row("SELECT ready FROM search_formats WHERE idx=1", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(ready, -1);
+}
+
+#[test]
+fn descending_text_batch_retires_before_exhausting_segment_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    store.write(|w| w.begin_text_rebuild(FIRST)).unwrap();
+    descending_batch(&mut store, 2050);
+    let db = Connection::open(&path).unwrap();
+    let count = segments(&db);
+    assert!((1792..2000).contains(&count), "{count}");
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert!(matches!(
+        store.write(|w| w.finish_text_rebuild(FIRST)),
+        Err(binding::Error::TextIndexRetired)
+    ));
+    drop(store);
+    let mut reopened = Store::open(&path).unwrap();
+    let extra = Note::new(2050, "later", "body");
+    reopened
+        .write(|w| change(w, FIRST, None, Some(&extra)))
+        .unwrap();
+    assert_eq!(segments(&db), count);
+    assert!(matches!(
+        reopened.write(|w| w.finish_text_rebuild(FIRST)),
+        Err(binding::Error::TextIndexRetired)
+    ));
+    reopened
+        .write(|w| {
+            w.begin_text_rebuild(FIRST)?;
+            w.change_text_index(FIRST, None, extra.project().as_ref())?;
+            w.finish_text_rebuild(FIRST)
+        })
+        .unwrap();
+    assert_eq!(ranked(&reopened, "later", false, 0, 1).hits.len(), 1);
+}
+
+#[test]
+fn text_merge_survives_more_than_the_segment_limit_after_an_oversized_posting_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let others = [
+        SECOND,
+        Index { id: 3, fields: 2 },
+        Index { id: 4, fields: 2 },
+    ];
+    for index in others {
+        create(&mut store, index);
+    }
+    let small = |w: &Writer, id| {
+        let note = Note::new(id, "small", "body");
+        others
+            .iter()
+            .try_for_each(|&index| w.change_text_index(index, None, note.project().as_ref()))
+    };
+    for id in 0..15 {
+        store.write(|w| small(w, id)).unwrap();
+    }
+    let body = "a ".repeat(180_000);
+    let mut notes = (0..16)
+        .map(|id| Note::new(id, if id == 0 { "last" } else { "" }, &body))
+        .collect::<Vec<_>>();
+    for note in &notes[..15] {
+        seed(&mut store, FIRST, std::slice::from_ref(note));
+    }
+    // The next turn starts just after FIRST. Three small merges leave
+    // one attempt for the large site before its page target must carry over.
+    store
+        .write(|w| {
+            small(w, 15)?;
+            change(w, FIRST, None, Some(&notes[15]))
+        })
+        .unwrap();
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    store.take_work();
+    let marker = Note::new(16, "message", "body");
+    seed(&mut store, FIRST, std::slice::from_ref(&marker));
+    notes.push(marker);
+    assert_eq!(store.take_work().transactions, 4);
+    assert_eq!(store.wal_budget_rollbacks(), 1);
+
+    // The 8, 2 and 1 page steps all have to finish the common term.
+    // The fourth attempt can use the commit ceiling for that term.
+    store.write(|_| Ok(())).unwrap();
+    assert_eq!(store.wal_budget_rollbacks(), 4);
+    assert_eq!(store.take_work().transactions, 2);
+    for id in 17..=2072 {
+        let note = Note::new(id, if id >= 2069 { "last" } else { "message" }, "body");
+        store
+            .write(|w| change(w, FIRST, None, Some(&note)))
+            .unwrap_or_else(|error| panic!("append {id}: {error:?}"));
+        notes.push(note);
+    }
+    assert!(segments(&Connection::open(&path).unwrap()) < 128);
+    drop(store);
+    let reopened = Store::open(&path).unwrap();
+    for term in ["last", "a"] {
+        let result = ranked(&reopened, term, false, 0, 5);
+        assert_eq!(result.hits.len(), 5);
+        assert_reference(
+            &result,
+            &notes.iter().collect::<Vec<_>>(),
+            term,
+            &Default::default(),
+            0,
+            5,
+        );
+    }
+}
+
+#[test]
+fn sustained_text_appends_survive_a_backlog_of_small_segments() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let db = Connection::open(&path).unwrap();
+    let mut seq = Sequencer::open(&mut store, BatchLimits::default()).unwrap();
+    let large = "word ".repeat(1024);
+    for ingress in 1..=2500 {
+        let notes = [
+            Note::new(
+                2 * ingress,
+                "message",
+                if ingress <= 16 { &large } else { "body" },
+            ),
+            Note::new(
+                2 * ingress + 1,
+                if ingress == 2500 { "last" } else { "message" },
+                "body",
+            ),
+        ];
+        let event = QueuedEvent {
+            ingress,
+            principal: [3; 32],
+            target: b"append".to_vec(),
+            retry_key: None,
+            plan_hash: [2; 32],
+            arguments: Vec::new(),
+            evidence: None,
+            admitted_at_ms: 0,
+            random_seed: [4; 32],
+        };
+        let report = seq
+            .submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                    overlay
+                        .upserts
+                        .extend(notes.iter().map(|note| (NOTES, note.row())));
+                    Ok(overlay)
+                },
+                BatchOptions {
+                    write_plane: Some(Box::new(|w, _| {
+                        for note in &notes {
+                            w.change_text_index(FIRST, None, note.project().as_ref())?;
+                        }
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )
+            .unwrap_or_else(|error| panic!("append {ingress}: {error:?}"));
+        assert_eq!(report.accepted, 1);
+        if ingress % 100 == 0 {
+            let count = segments(&db);
+            assert!(count < 128, "{count} segments at append {ingress}");
+        }
+    }
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert_eq!(ranked(&store, "last", false, 0, 1).hits.len(), 1);
+}
+
+#[test]
+fn file_backed_backfill_stays_within_the_wal_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    // Wide tokens cross multiple 64-leaf boundaries in a single flush.
+    let suffix = "a".repeat(3800);
+    let notes = (0..320)
+        .map(|id| {
+            let body = (0..12)
+                .map(|n| format!("t{id}x{n}{suffix} "))
+                .collect::<String>();
+            Note::new(id, if id == 319 { "last" } else { "message" }, &body)
+        })
+        .collect::<Vec<_>>();
+    for batch in notes.chunks(8) {
+        store
+            .write(|w| batch.iter().try_for_each(|note| note.write(w)))
+            .unwrap();
+    }
+    store.write(|w| w.begin_text_rebuild(FIRST)).unwrap();
+    for (chunk, batch) in notes.chunks(8).enumerate() {
+        store
+            .write(|w| {
+                batch
+                    .iter()
+                    .try_for_each(|note| w.change_text_index(FIRST, None, note.project().as_ref()))
+            })
+            .unwrap_or_else(|error| panic!("backfill chunk {chunk}: {error:?}"));
+    }
+    store.write(|w| w.finish_text_rebuild(FIRST)).unwrap();
+    let db = Connection::open(&path).unwrap();
+    // Wide batches can add more leaves than a single merge step consumes.
+    // Explicit maintenance must still be able to compact the backlog.
+    assert!(segments(&db) < 128);
+    for _ in 0..64 {
+        if segments(&db) < 32 {
+            break;
+        }
+        store.merge_text_index(FIRST).unwrap();
+    }
+    assert!(segments(&db) < 32);
+    assert_eq!(store.wal_budget_rollbacks(), 0);
+    assert_eq!(ranked(&store, "last", false, 0, 1).hits.len(), 1);
+}
+
+#[test]
+fn long_words_preserve_prefixes_exact_matches_and_field_lengths() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = store(&dir.path().join("text.sqlite"));
+    create(&mut store, FIRST);
+    let boundary = "a".repeat(reference::MAX_TERM_BYTES);
+    // The extra posting byte falls inside the two-byte Cyrillic letter.
+    let notes = [
+        Note::new(1, "first", &format!("{boundary}жmore tail")),
+        Note::new(2, "second", &boundary),
+    ];
+    seed(&mut store, FIRST, &notes);
+    let mut viewer = Viewer::new(&[0]);
+    let mut reader = store.reader().unwrap();
+    for (query, prefix) in [
+        ("aaa", true),
+        ("tail", false),
+        (&boundary, false),
+        (&boundary, true),
+    ] {
+        let options = reference::Options {
+            prefix,
+            ..Default::default()
+        };
+        let indexed = search(
+            &mut reader,
+            &source(FIRST),
+            &mut viewer,
+            query,
+            &options,
+            window(10),
+            RowMode::Strict,
+        )
+        .unwrap();
+        assert_reference(&indexed, &[&notes[0], &notes[1]], query, &options, 0, 10);
+    }
+    let oversized = format!("{boundary}x");
+    for prefix in [false, true] {
+        let mixed = format!("tail {oversized}");
+        for (query, any) in [(&oversized, false), (&mixed, false), (&mixed, true)] {
+            let result = search(
+                &mut reader,
+                &source(FIRST),
+                &mut viewer,
+                query,
+                &reference::Options {
+                    any,
+                    prefix,
+                    ..Default::default()
+                },
+                window(10),
+                RowMode::Strict,
+            );
+            assert!(matches!(result, Err(SearchError::NeedsRebuild)));
+        }
+    }
+    store
+        .write(|writer| change(writer, FIRST, Some(&notes[0]), None))
+        .unwrap();
+    let options = reference::Options {
+        prefix: true,
+        ..Default::default()
+    };
+    let indexed = search(
+        &mut reader,
+        &source(FIRST),
+        &mut viewer,
+        "aaa",
+        &options,
+        window(10),
+        RowMode::Strict,
+    )
+    .unwrap();
+    assert_reference(&indexed, &[&notes[1]], "aaa", &options, 0, 10);
+}
+
 #[test]
 fn query_punctuation_is_never_fts_syntax() {
     let dir = tempfile::tempdir().unwrap();
@@ -559,9 +1027,7 @@ fn withheld_part_postings_and_rows_are_never_read() {
             })
             .collect::<Vec<_>>();
         seed(&mut store, FIRST, &hidden);
-        store
-            .write(|writer| writer.merge_text_index(FIRST))
-            .unwrap();
+        store.merge_text_index(FIRST).unwrap();
     }
     let after = run(&store, &mut viewer);
     assert_eq!(result_bits(&baseline), result_bits(&after));
@@ -854,7 +1320,8 @@ fn removal_erases_old_tokens_from_database_and_wal() {
     const FIRST_TOKEN: &str = "orchidplainswoodpeckerjanuary";
     const NEXT_TOKEN: &str = "basaltmountainsalamanderseptember";
     let first = Note::new(1, FIRST_TOKEN, "");
-    let second = Note::new(1, NEXT_TOKEN, "");
+    let oversized = format!("{NEXT_TOKEN}{}", "z".repeat(reference::MAX_TERM_BYTES));
+    let second = Note::new(1, &oversized, "");
     store
         .write(|writer| change(writer, FIRST, None, Some(&first)))
         .unwrap();
@@ -1126,9 +1593,7 @@ fn benchmark_10_000_topics() {
             .collect::<Vec<_>>();
         seed(&mut store, FIRST, &notes);
         if low % (32 * 8) == 0 {
-            store
-                .write(|writer| writer.merge_text_index(FIRST))
-                .unwrap();
+            store.merge_text_index(FIRST).unwrap();
         }
     }
     let mut viewer = Viewer::new(&[0]);
@@ -1234,7 +1699,6 @@ fn check_text_reads(large: u64) {
     create(&mut store, FIRST);
     let mut start = 0;
     let mut pages = vec![];
-    let mut compact = true;
     for size in [1_000, large] {
         for low in (start..size).step_by(256) {
             let notes = (low..size.min(low + 256))
@@ -1253,14 +1717,6 @@ fn check_text_reads(large: u64) {
                 })
                 .collect::<Vec<_>>();
             seed(&mut store, FIRST, &notes);
-            // Backfill defers optional segment compaction when the store
-            // rolls it back. Every row and posting must still commit.
-            if compact && low % 2048 == start % 2048 {
-                match store.write(|w| w.merge_text_index(FIRST)) {
-                    Err(binding::Error::WalBudgetExceeded) => compact = false,
-                    result => result.unwrap(),
-                }
-            }
         }
         start = size;
         let mut reader = store.reader().unwrap();
@@ -1486,4 +1942,329 @@ fn mounted_authors_share_the_collection_candidate_limit() {
         .unwrap();
     assert_eq!(ranked.output.work.rows_scored, 10_000);
     assert_eq!(ranked.output.hits[0].cursor.position, 1);
+}
+
+fn five_sites(path: &Path, body: &str) -> Store {
+    let mut store = store(path);
+    let indexes = (1..=5)
+        .map(|id| Index { id, fields: 2 })
+        .collect::<Vec<_>>();
+    for &index in &indexes {
+        create(&mut store, index);
+    }
+    for id in 0..16 {
+        let note = Note::new(id, "message", "body");
+        let first = Note::new(id, "message", body);
+        store
+            .write(|w| {
+                for &index in &indexes {
+                    w.change_text_index(
+                        index,
+                        None,
+                        if index == FIRST { &first } else { &note }
+                            .project()
+                            .as_ref(),
+                    )?;
+                }
+                note.write(w)
+            })
+            .unwrap();
+    }
+    store
+}
+
+#[test]
+fn empty_rebuild_replaces_deferred_text_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    let replacement = Index { id: 5, fields: 1 };
+    store
+        .write(|w| {
+            w.begin_text_rebuild(replacement)?;
+            w.finish_text_rebuild(replacement)
+        })
+        .unwrap();
+    store.write(|_| Ok(())).unwrap();
+    store.park().unwrap();
+}
+
+#[test]
+fn short_leases_finish_indivisible_and_deferred_text_merges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    drop(five_sites(&path, &"a ".repeat(180_000)));
+    let db = Connection::open(&path).unwrap();
+    let counts = || {
+        (1..=5)
+            .map(|id| {
+                db.query_row(
+                    &format!("SELECT count(DISTINCT segid) FROM search_{id:08}_idx"),
+                    [],
+                    |r| r.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(), [16; 5]);
+    for _ in 0..3 {
+        Store::open(&path).unwrap().park().unwrap();
+    }
+    assert_eq!(counts(), [1; 5]);
+}
+
+#[test]
+fn retired_text_cleanup_releases_only_orphaned_entry_numbers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    create(&mut store, SECOND);
+    let notes = (0..300)
+        .map(|id| Note::new(id, "alpha", ""))
+        .collect::<Vec<_>>();
+    seed(&mut store, FIRST, &notes);
+    seed(&mut store, SECOND, &notes[1..2]);
+    let number = |store: &Store, i: usize| {
+        store
+            .read(|s| {
+                s.text_number(
+                    NOTES.relation.0,
+                    notes[i].key.id.as_slice().try_into().unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    let before = [0, 1, 2].map(|i| number(&store, i).unwrap());
+    store
+        .write(|w| {
+            w.unpublish_text_site(FIRST)?;
+            // Reproduce a source deletion that bypassed text maintenance.
+            for note in &notes[..2] {
+                w.delete(NOTES, note.key.id.as_slice().try_into().unwrap())?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(number(&store, 0), Some(before[0]));
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    for _ in 0..32 {
+        let progress = store
+            .retain_and_reclaim(binding::Retention {
+                keep_from: 0,
+                now_ms: 0,
+                retry_window_ms: 0,
+                vacuum_pages: 64,
+            })
+            .unwrap();
+        if !progress.cleanup_pending {
+            break;
+        }
+    }
+    assert_eq!(number(&store, 0), None);
+    assert_eq!(number(&store, 1), Some(before[1]));
+    assert_eq!(number(&store, 2), Some(before[2]));
+    seed(&mut store, FIRST, &notes[..1]);
+    assert!(number(&store, 0).unwrap() > before[2]);
+}
+
+#[test]
+fn retired_text_recovers_numbers_after_table_drop() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    store.write(|w| w.unpublish_text_site(FIRST)).unwrap();
+    store.park().unwrap();
+
+    // A retired database can have entry numbers left over from a purge
+    // that dropped the table without recording a reconciliation cursor.
+    let note = Note::new(1, "alpha", "");
+    let db = Connection::open(&path).unwrap();
+    assert!(
+        db.query_row(
+            "SELECT ready=-1 AND NOT EXISTS (
+                SELECT 1 FROM sqlite_schema WHERE name='search_00000001')
+             FROM search_formats WHERE idx=1",
+            [],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    db.execute("DELETE FROM meta WHERE k='text_cleanup/1'", [])
+        .unwrap();
+    db.execute(
+        "INSERT INTO search_rows(relation,id) VALUES (?,?)",
+        rusqlite::params![note.key.relation, note.key.id],
+    )
+    .unwrap();
+    let before = db.last_insert_rowid() as u64;
+    drop(db);
+
+    let number = |store: &Store| {
+        store
+            .read(|s| {
+                s.text_number(
+                    note.key.relation,
+                    note.key.id.as_slice().try_into().unwrap(),
+                )
+            })
+            .unwrap()
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(number(&store), Some(before));
+    store.park().unwrap();
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(number(&store), None);
+    seed(&mut store, FIRST, std::slice::from_ref(&note));
+    assert!(number(&store).unwrap() > before);
+}
+
+#[test]
+fn retired_text_cleanup_erases_deleted_tokens_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let token = "retiredorchidplainswoodpeckerjanuary";
+    let note = Note::new(1, token, "body");
+    seed(&mut store, FIRST, std::slice::from_ref(&note));
+    store.write(|w| w.unpublish_text_site(FIRST)).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    store
+        .write(|w| change(w, FIRST, Some(&note), None))
+        .unwrap();
+    store
+        .retain_and_reclaim(binding::Retention {
+            keep_from: 0,
+            now_ms: 0,
+            retry_window_ms: 0,
+            vacuum_pages: 64,
+        })
+        .unwrap();
+    store.park().unwrap();
+    let store = Store::open(&path).unwrap();
+    assert!(store.read(|s| s.text_site_retired(FIRST.id)).unwrap());
+    store.park().unwrap();
+    let db = Connection::open(&path).unwrap();
+    for table in ["search_term_stats", "search_members", "search_rows"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'search_00000001*'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert!(
+        !std::fs::read(&path)
+            .unwrap()
+            .windows(token.len())
+            .any(|w| w == token.as_bytes())
+    );
+}
+
+#[test]
+fn aborted_empty_rebuild_preserves_deferred_text_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    let result = store.write(|w| {
+        w.begin_text_rebuild(Index { id: 5, fields: 1 })?;
+        Err::<(), _>(binding::Error::Format("Abort rebuild"))
+    });
+    assert!(matches!(
+        result,
+        Err(binding::Error::Format("Abort rebuild"))
+    ));
+    store.park().unwrap();
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(DISTINCT segid) FROM search_00000005_idx",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn short_leases_rotate_cleanup_and_retention_finishes_all_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    store
+        .write(|w| {
+            for id in 1..=5 {
+                w.unpublish_text_site(Index { id, fields: 2 })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    let leaves = || {
+        db.query_row(
+            "SELECT count(*) FROM search_00000005_data WHERE id>10",
+            [],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
+    Store::open(&path).unwrap().park().unwrap();
+    assert_eq!(leaves(), 16);
+    Store::open(&path).unwrap().park().unwrap();
+    assert_eq!(leaves(), 0);
+    let mut store = Store::open(&path).unwrap();
+    for _ in 0..10 {
+        let progress = store
+            .retain_and_reclaim(binding::Retention {
+                keep_from: 0,
+                now_ms: 0,
+                retry_window_ms: 0,
+                vacuum_pages: 64,
+            })
+            .unwrap();
+        if !progress.cleanup_pending {
+            break;
+        }
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM search_formats WHERE ready=-1",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        5
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'search_0000000?_data'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM search_rows", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        16
+    );
 }

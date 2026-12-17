@@ -222,9 +222,7 @@ impl Fixture {
         self.park();
         let mut store = Store::open(&self.path).unwrap();
         for _ in 0..8 {
-            store
-                .write(|writer| writer.merge_text_index(fts_index()))
-                .unwrap();
+            store.merge_text_index(fts_index()).unwrap();
         }
         store.park().unwrap();
     }

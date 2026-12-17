@@ -92,6 +92,7 @@ pub enum Error {
     MissingContribution(RelationKey),
     WritePoisoned,
     WalBudgetExceeded,
+    TextIndexRetired,
 
     /// A failed commit may be recovered because WAL cleanup was unconfirmed.
     CommitOutcomeIndeterminate,
@@ -131,6 +132,9 @@ impl fmt::Display for Error {
             }
             Self::WalBudgetExceeded => {
                 formatter.write_str("A write transaction exceeded its WAL frame budget")
+            }
+            Self::TextIndexRetired => {
+                formatter.write_str("Text search index retired during rebuild")
             }
             Self::CommitOutcomeIndeterminate => {
                 formatter.write_str("The commit outcome is indeterminate after WAL cleanup failed")
@@ -340,6 +344,77 @@ enum OpenMode {
     Read(ReadConnection),
 }
 
+// Includes rolled-back attempts and is shared across all sites in a write.
+const TEXT_MERGE_STEPS: usize = 4;
+
+pub(crate) enum TextMaintenance {
+    Idle,
+    Merge,
+    Retire,
+    Cleanup,
+}
+
+#[derive(Clone, Copy)]
+enum MergeStep {
+    Pages(i32),
+    SingleTerm,
+    Retire,
+    Cleanup(usize),
+}
+
+struct TextPass {
+    remaining: usize,
+    save_rotation: bool,
+}
+
+impl TextPass {
+    fn new(save_rotation: bool) -> Self {
+        Self {
+            remaining: TEXT_MERGE_STEPS,
+            save_rotation,
+        }
+    }
+}
+
+#[derive(Default)]
+struct TextMerges {
+    pending: BTreeMap<u32, (crate::search::Index, MergeStep)>,
+    next: u32,
+}
+
+impl TextMerges {
+    /// Recovers work from FTS5 directories and retired entry-number cursors.
+    /// Unfinished builds and incompatible formats wait for reset.
+    fn recover(db: &Database) -> Result<Self> {
+        let mut merges = Self::default();
+        if !has_search_formats(db)? {
+            return Ok(merges);
+        }
+        let indexes = db.query(
+            "SELECT idx, fields FROM search_formats WHERE ready=-1 OR (ready=1 AND format=? AND sqlite=?)",
+            params![crate::search::FORMAT, crate::search::sqlite_version()],
+            |r| {
+                Ok(crate::search::Index {
+                    id: r.get(0)?,
+                    fields: r.get(1)?,
+                })
+            },
+        )?;
+        merges.next = crate::log::meta(db, "text_maintenance_next")? as u32;
+        for index in indexes {
+            // Start recovered work at the smallest ordinary step. Even a
+            // one-turn lease can then finish an indivisible posting list.
+            let step = match db.run(|c| index.maintenance(c, false))? {
+                TextMaintenance::Idle => continue,
+                TextMaintenance::Cleanup => MergeStep::Cleanup(16),
+                _ => MergeStep::Pages(1),
+            };
+            merges.pending.insert(index.id, (index, step));
+        }
+        Ok(merges)
+    }
+}
+
 /// A locked space with one primary connection and a separate checkpointer for writes.
 pub struct Store {
     pub(crate) members: crate::members::Members,
@@ -351,6 +426,8 @@ pub struct Store {
     readers: Arc<ReadGate>,
     idle_reader: RefCell<Option<Reader>>,
     pub(crate) reference_publisher: Option<Arc<crate::space::follow::ReferencePublisher>>,
+    text_merges: TextMerges,
+    wal_budget_rollbacks: u64,
     // Weak leases distinguish live staging work from crash leftovers.
     release_jobs: BTreeMap<LineageId, Vec<std::sync::Weak<()>>>,
     pub(crate) retry_limits: crate::events::RetryLimits,
@@ -420,6 +497,8 @@ impl Store {
             idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
+            text_merges: TextMerges::default(),
+            wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: None,
         };
@@ -517,6 +596,7 @@ impl Store {
         #[cfg(all(test, unix))]
         crate::park::fault::wake("catalog")?;
         let catalog = Catalog::load(&db)?;
+        let text_merges = TextMerges::recover(&db)?;
         let mut store = Self {
             members: Default::default(),
             db,
@@ -528,6 +608,8 @@ impl Store {
             idle_reader: RefCell::default(),
             retry_limits: Default::default(),
             release_jobs: Default::default(),
+            text_merges,
+            wal_budget_rollbacks: 0,
             reference_publisher: None,
             lock: Some(lock),
         };
@@ -823,6 +905,155 @@ impl Store {
         })
     }
 
+    /// Explicit resets drain the same bounded batches as background cleanup.
+    pub(crate) fn purge_retired_text(&mut self, index: crate::search::Index) -> Result<()> {
+        let mut limit = 256;
+        loop {
+            match self.transact(|db, catalog| db.run(|c| index.purge(c, limit, &catalog.schemas))) {
+                Err(Error::WalBudgetExceeded) if limit > 1 => limit /= 4,
+                Ok(false) => continue,
+                result => return result.map(|_| ()),
+            }
+        }
+    }
+
+    /// Advances incremental merges in independent, WAL-bounded transactions.
+    pub fn merge_text_index(&mut self, index: crate::search::Index) -> Result<()> {
+        if self
+            .text_merges
+            .pending
+            .get(&index.id)
+            .is_some_and(|(current, _)| *current != index)
+        {
+            return Ok(());
+        }
+        self.advance_text_merge(index, &mut TextPass::new(false))
+    }
+
+    // Save the rotation in the first committed maintenance step of a park.
+    // Each lease gives a different site the full retry budget, even when
+    // the previous lease ended on a rollback.
+    fn text_transaction<T>(
+        &mut self,
+        pass: &mut TextPass,
+        frames: i32,
+        f: impl FnOnce(&Database, &Catalog) -> Result<T>,
+    ) -> Result<T> {
+        pass.remaining -= 1;
+        let next = u64::from(self.text_merges.next).to_le_bytes();
+        let result = self.transact_bounded(frames, |db, catalog| {
+            if pass.save_rotation {
+                db.execute(
+                    "INSERT OR REPLACE INTO meta(k,v) VALUES ('text_maintenance_next',?)",
+                    [next],
+                )?;
+            }
+            f(db, catalog)
+        })?;
+        pass.save_rotation = false;
+        Ok(result)
+    }
+
+    fn advance_text_merge(
+        &mut self,
+        index: crate::search::Index,
+        pass: &mut TextPass,
+    ) -> Result<()> {
+        let mut step = self
+            .text_merges
+            .pending
+            .get(&index.id)
+            .map_or(MergeStep::Pages(32), |&(_, step)| step);
+        let mut progressed = false;
+        while pass.remaining > 0 {
+            let work = self.db.run(|db| index.maintenance(db, progressed))?;
+            match work {
+                TextMaintenance::Idle => {
+                    self.text_merges.pending.remove(&index.id);
+                    return Ok(());
+                }
+                TextMaintenance::Cleanup => {
+                    let limit = match step {
+                        MergeStep::Cleanup(limit) => limit,
+                        _ => 64,
+                    };
+                    match self.text_transaction(pass, WAL_BATCH_FRAMES, |db, catalog| {
+                        db.run(|c| index.purge(c, limit, &catalog.schemas))
+                    }) {
+                        Ok(true) => {
+                            self.text_merges.pending.remove(&index.id);
+                            return Ok(());
+                        }
+                        Ok(false) => {
+                            step = MergeStep::Cleanup(limit);
+                            break;
+                        }
+                        Err(Error::WalBudgetExceeded) if limit > 1 => {
+                            step = MergeStep::Cleanup(limit / 4);
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                TextMaintenance::Retire => step = MergeStep::Retire,
+                TextMaintenance::Merge => {}
+            }
+            let (pages, frames) = match step {
+                MergeStep::Retire => {
+                    self.text_transaction(pass, WAL_BATCH_FRAMES, |db, _| {
+                        unpublish_text_site(db, index.id)
+                    })?;
+                    step = MergeStep::Cleanup(64);
+                    break;
+                }
+                MergeStep::Pages(pages) => (pages, WAL_BATCH_FRAMES),
+                MergeStep::SingleTerm => (1, COMMIT_PAGES),
+                MergeStep::Cleanup(_) => (1, WAL_BATCH_FRAMES),
+            };
+            match self.text_transaction(pass, frames, |db, _| db.run(|c| index.merge(c, pages))) {
+                Ok(true) => {
+                    progressed = true;
+                    step = MergeStep::Pages(pages);
+                }
+                Ok(false) => {
+                    self.text_merges.pending.remove(&index.id);
+                    return Ok(());
+                }
+                // FTS5 checks its target between terms. Only a failed
+                // one-page step earns a retry under the commit ceiling.
+                Err(Error::WalBudgetExceeded) => {
+                    step = if frames == COMMIT_PAGES {
+                        MergeStep::Retire
+                    } else if pages == 1 {
+                        MergeStep::SingleTerm
+                    } else {
+                        MergeStep::Pages((pages / 4).max(1))
+                    };
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        self.text_merges.pending.insert(index.id, (index, step));
+        Ok(())
+    }
+
+    fn merge_pending_text_indexes(&mut self, parking: bool) -> Result<()> {
+        let mut pass = TextPass::new(parking && self.text_merges.pending.len() > 1);
+        while pass.remaining > 0 {
+            let pending = &self.text_merges.pending;
+            let Some((&id, &(index, _))) = pending
+                .range(self.text_merges.next..)
+                .next()
+                .or_else(|| pending.first_key_value())
+            else {
+                break;
+            };
+            self.text_merges.next = id.wrapping_add(1);
+            self.advance_text_merge(index, &mut pass)?;
+        }
+        Ok(())
+    }
+
     /// Commits a batch of relation writes atomically.
     pub fn write<T>(&mut self, write: impl FnOnce(&Writer<'_>) -> Result<T>) -> Result<T> {
         self.write_bounded(WAL_BATCH_FRAMES, write)
@@ -841,6 +1072,7 @@ impl Store {
         frames: i32,
         write: impl FnOnce(&Writer<'_>) -> Result<T>,
     ) -> Result<T> {
+        self.merge_pending_text_indexes(false)?;
         let reference_publisher = self.reference_publisher.clone();
         let members = self.members.clone();
         let mut publication = None;
@@ -850,6 +1082,8 @@ impl Store {
                 catalog,
                 installed: OnceCell::new(),
                 text_appends: RefCell::default(),
+                text_merges: RefCell::default(),
+                text_resets: RefCell::default(),
                 membership: RefCell::default(),
                 failed: Cell::new(false),
                 release: Cell::new(None),
@@ -865,7 +1099,12 @@ impl Store {
             if !changes.is_empty() {
                 publication = Some(members.stage(changes)?);
             }
-            Ok((value, writer.installed.into_inner()))
+            Ok((
+                value,
+                writer.installed.into_inner(),
+                writer.text_merges.into_inner(),
+                writer.text_resets.into_inner(),
+            ))
         });
         if let Some(publication) = publication {
             publication.finish(&result);
@@ -873,7 +1112,27 @@ impl Store {
         if let Err(Error::MissingContribution(key)) = &result {
             self.rebuild_aggregate(*key)?;
         }
-        let (value, installed) = result?;
+        let (value, installed, merges, resets) = result?;
+        // A rebuild invalidates even a same-shape retry. A retirement
+        // replaces it with cleanup only once the marker has committed.
+        for (id, retired) in resets {
+            self.text_merges.pending.remove(&id);
+            if let Some(index) = retired {
+                self.text_merges
+                    .pending
+                    .insert(id, (index, MergeStep::Cleanup(64)));
+            }
+        }
+        for (id, index) in merges {
+            let entry = self
+                .text_merges
+                .pending
+                .entry(id)
+                .or_insert((index, MergeStep::Pages(32)));
+            if entry.0 != index {
+                *entry = (index, MergeStep::Pages(32));
+            }
+        }
         if let Some(catalog) = installed {
             self.catalog = catalog;
         }
@@ -931,14 +1190,21 @@ impl Store {
         }
     }
 
+    /// Counts writer batches rolled back for exceeding the WAL budget since
+    /// this store opened, including maintenance steps retried at a smaller size.
+    pub fn wal_budget_rollbacks(&self) -> u64 {
+        self.wal_budget_rollbacks
+    }
+
     /// Returns the WAL test bound in bytes for this file's SQLite page size.
     pub fn wal_bound_bytes(&self) -> u64 {
         wal_bound_bytes(self.page_size)
     }
 
     /// Parks the space after checkpointing its WAL. All readers must be dropped first.
-    pub fn park(self) -> Result<()> {
+    pub fn park(mut self) -> Result<()> {
         self.require_closed_readers()?;
+        self.merge_pending_text_indexes(true)?;
         self.truncate_wal()
     }
 
@@ -956,6 +1222,7 @@ impl Store {
     /// Even a lease with no writes may have recovered an uncheckpointed WAL.
     pub(crate) fn park_lease(&mut self) -> Result<()> {
         self.ensure_writable_connection()?;
+        self.merge_pending_text_indexes(true)?;
         self.checkpoint_for_park()
     }
 
@@ -1084,6 +1351,9 @@ impl Store {
         let result =
             bounded_transaction(&self.db, self.page_size, frames, |db| f(db, &self.catalog));
         combined.finish(&self.db);
+        if matches!(result, Err(Error::WalBudgetExceeded)) {
+            self.wal_budget_rollbacks += 1;
+        }
         if probe::take_wal_frames() >= checkpoint {
             self.checkpointer
                 .as_mut()
@@ -1100,6 +1370,33 @@ impl Drop for Store {
         self.idle_reader.take();
         self.readers.close();
     }
+}
+
+fn has_search_formats(db: &Database) -> Result<bool> {
+    Ok(!db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_formats'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty())
+}
+
+fn unpublish_text_site(db: &Database, id: u32) -> Result<()> {
+    if !db
+        .query(
+            "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
+            [],
+            |_| Ok(()),
+        )?
+        .is_empty()
+    {
+        db.execute("DELETE FROM text_sites WHERE idx=?", [id])?;
+    }
+    if has_search_formats(db)? {
+        db.execute("UPDATE search_formats SET ready=-1 WHERE idx=?", [id])?;
+    }
+    Ok(())
 }
 
 fn page_size(db: &Database) -> Result<u64> {
@@ -1173,6 +1470,8 @@ pub struct Writer<'a> {
     catalog: &'a Catalog,
     // A schema change becomes visible only after its transaction commits.
     installed: OnceCell<Catalog>,
+    text_resets: RefCell<BTreeMap<u32, Option<crate::search::Index>>>,
+    pub(crate) text_merges: RefCell<BTreeMap<u32, crate::search::Index>>,
     pub(crate) text_appends: RefCell<Option<BTreeMap<u32, crate::search::Index>>>,
     pub(crate) membership: RefCell<Vec<crate::members::Change>>,
     failed: Cell<bool>,
@@ -1735,45 +2034,26 @@ impl Writer<'_> {
 
     /// Makes a site unavailable before its bounded teardown starts.
     pub fn unpublish_text_site(&self, index: crate::search::Index) -> Result<()> {
-        self.write_op(|db| {
-            if !db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_sites'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
-                db.execute("DELETE FROM text_sites WHERE idx=?", [index.id])?;
-            }
-            if !db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='search_formats'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
-                db.execute("UPDATE search_formats SET ready=0 WHERE idx=?", [index.id])?;
-            }
-            Ok(())
-        })
+        self.finish_text_appends()?;
+        self.write_op(|db| unpublish_text_site(db, index.id))?;
+        self.reset_text_merge(index.id, Some(index));
+        Ok(())
     }
 
-    /// Clears stale class mappings during teardown.
-    pub fn clear_text_classes(&self, index: crate::search::Index) -> Result<()> {
+    pub(crate) fn reset_text_merge(&self, id: u32, retired: Option<crate::search::Index>) {
+        self.text_resets.borrow_mut().insert(id, retired);
+        self.text_merges.borrow_mut().remove(&id);
+    }
+
+    /// A cached projection can retire during the maintenance turn that
+    /// precedes this write. Check before allocating any new class mappings.
+    pub fn text_site_retired(&self, id: u32) -> Result<bool> {
         self.write_op(|db| {
-            if !db
-                .query(
-                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='text_classes'",
-                    [],
-                    |_| Ok(()),
-                )?
-                .is_empty()
-            {
-                db.execute("DELETE FROM text_classes WHERE idx=?", [index.id])?;
-            }
-            Ok(())
+            Ok(db.query(
+                "SELECT ready=-1 FROM search_formats WHERE idx=?",
+                [id],
+                |r| r.get::<_, bool>(0),
+            )? == [true])
         })
     }
 
@@ -1784,6 +2064,9 @@ impl Writer<'_> {
         index: crate::search::Index,
         definition: &[u8],
     ) -> Result<bool> {
+        if self.write_op(has_search_formats)? && self.text_site_retired(index.id)? {
+            return Err(Error::TextIndexRetired);
+        }
         let ready = self.write_op(|db| {
             db.batch("CREATE TABLE IF NOT EXISTS text_sites (idx INTEGER PRIMARY KEY, definition BLOB NOT NULL);
                       CREATE TABLE IF NOT EXISTS text_classes (n INTEGER PRIMARY KEY, idx INTEGER NOT NULL, components BLOB NOT NULL, UNIQUE(idx,components))")?;
@@ -1793,7 +2076,7 @@ impl Writer<'_> {
                 |r| r.get::<_, Vec<u8>>(0),
             )?;
             if existing.first().is_some_and(|d| d == definition)
-                && db.query("SELECT ready FROM search_formats WHERE idx=?", [index.id], |r| r.get::<_, bool>(0))? == [true]
+                && db.query("SELECT ready=1 FROM search_formats WHERE idx=?", [index.id], |r| r.get::<_, bool>(0))? == [true]
             {
                 return Ok(true);
             }
@@ -1839,33 +2122,72 @@ impl Writer<'_> {
 }
 
 impl Snapshot<'_> {
-    /// Finds interrupted builds and retirements even when the current plan
-    /// no longer uses those directory ordinals.
-    pub fn unfinished_directory_text_sites(&self, lineage: &[u8; 32]) -> Result<Vec<u32>> {
-        if self.db.query(
+    /// A retired ordinal stays scan-only until an explicit reset.
+    pub fn text_site_retired(&self, id: u32) -> Result<bool> {
+        Ok(has_search_formats(self.db)?
+            && !self
+                .db
+                .query(
+                    "SELECT 1 FROM search_formats WHERE idx=? AND ready=-1",
+                    [id],
+                    |_| Ok(()),
+                )?
+                .is_empty())
+    }
+
+    /// Resolves retirement by the complete directory definition. A changed
+    /// executable or storage format receives its own ordinal.
+    pub fn retired_directory_text_site(&self, definition: &[u8]) -> Result<Option<u32>> {
+        if !self.has_directory_text_sites()? {
+            return Ok(None);
+        }
+        Ok(self
+            .db
+            .query(
+                "SELECT idx FROM search_formats JOIN directory_text_sites USING(idx)
+             WHERE ready=-1 AND definition=?",
+                [definition],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    fn has_directory_text_sites(&self) -> Result<bool> {
+        Ok(self.db.query(
             "SELECT count(*) FROM sqlite_schema WHERE name IN ('directory_text_sites','search_formats')",
             [],
             |r| r.get::<_, usize>(0),
-        )? != [2] {
+        )? == [2])
+    }
+
+    /// Finds interrupted builds and retirements even when the current plan
+    /// no longer uses those directory ordinals.
+    pub fn unfinished_directory_text_sites(&self, lineage: &[u8; 32]) -> Result<Vec<u32>> {
+        if !self.has_directory_text_sites()? {
             return Ok(Vec::new());
         }
         self.db.query(
             "SELECT idx FROM search_formats JOIN directory_text_sites USING(idx)
-             WHERE ready=0 AND substr(definition,1,32)=?",
+             WHERE ready!=1 AND substr(definition,1,32)=?",
             [lineage],
             |r| r.get(0),
         )
     }
 
-    /// A partial build or the same plan's pre-lineage publication can
-    /// be torn down in batches before publishing its replacement.
+    /// Allows bounded teardown for partial builds, incompatible indexes
+    /// and the same plan's pre-lineage publication.
     pub fn can_reset_text_site(&self, id: u32, definition: &[u8]) -> Result<bool> {
         Ok(!self
             .db
             .query(
                 "SELECT 1 FROM search_formats LEFT JOIN text_sites USING(idx)
-             WHERE idx=? AND (ready=0 OR definition=?)",
-                params![id, definition.get(32..)],
+                 WHERE idx=? AND (ready!=1 OR format!=? OR sqlite!=? OR definition=?)",
+                params![
+                    id,
+                    crate::search::FORMAT,
+                    crate::search::sqlite_version(),
+                    definition.get(32..)
+                ],
                 |_| Ok(()),
             )?
             .is_empty())
@@ -1919,6 +2241,18 @@ impl Snapshot<'_> {
                 "SELECT idx FROM text_sites JOIN search_formats USING(idx)
                  WHERE ready=1 AND definition=?",
                 [definition],
+                |r| r.get(0),
+            )?
+            .pop())
+    }
+
+    /// Looks up a live row's durable entry order independently of postings.
+    pub fn text_number(&self, relation: u32, id: &[u8; 32]) -> Result<Option<u64>> {
+        Ok(self
+            .db
+            .query(
+                "SELECT n FROM search_rows WHERE relation=? AND id=?",
+                params![relation, id],
                 |r| r.get(0),
             )?
             .pop())

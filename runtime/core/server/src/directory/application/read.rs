@@ -358,29 +358,40 @@ impl Read {
         let compute = |named| {
             let mut failure = None;
             let mut deferred = None;
-            let computed = live
-                .projection_of(peer, self.instance, &installed, skip, named)
-                .and_then(|projection| {
-                    if delta
-                        && !projection
-                            .dependencies
-                            .is_disjoint(&live.application.busy_sources.borrow())
-                    {
-                        deferred = Some(projection.dependencies);
-                        return None;
-                    }
-                    self.compute(
-                        live,
-                        peer,
-                        demand,
-                        sub,
-                        &installed,
-                        &verified,
-                        projection,
-                        delta,
-                        &mut failure,
-                    )
-                });
+            let mut scan = None;
+            let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
+                let mut projection =
+                    live.projection_of(peer, self.instance, &installed, skip, named)?;
+                if scan.is_some() {
+                    projection.search = scan.take();
+                }
+                if delta
+                    && !projection
+                        .dependencies
+                        .is_disjoint(&live.application.busy_sources.borrow())
+                {
+                    deferred = Some(projection.dependencies);
+                    return None;
+                }
+                self.compute(
+                    live,
+                    peer,
+                    demand,
+                    sub,
+                    &installed,
+                    &verified,
+                    projection,
+                    delta,
+                    &mut failure,
+                    scan,
+                )
+            };
+            let mut computed = evaluate(named, &mut scan);
+            if scan.is_some() {
+                // A posting list cannot represent this query. Load all
+                // contributors under the same snapshot and policy.
+                computed = evaluate(None, &mut scan);
+            }
             (computed, failure, deferred)
         };
         let params = commonfabric_core_abi::view_parameters(&demand.parameters)?;
@@ -507,6 +518,7 @@ impl Read {
         projection: Projection,
         delta: bool,
         failure: &mut Option<(super::ui::ReadFailure, bool)>,
+        scan: &mut Option<super::TextRead>,
     ) -> Option<Computed> {
         let Projection {
             mut policy,
@@ -583,7 +595,7 @@ impl Read {
                 &query_bindings,
                 &authority,
             );
-            let mut result = live
+            let result = live
                 .reader
                 .borrow_mut()
                 .read(|snapshot| {
@@ -611,6 +623,15 @@ impl Read {
                     *failure = Some((super::ui::ReadFailure { cause, bound: None }, false));
                 })
                 .ok()?;
+            let Some(mut result) = result else {
+                let mut site = sites[&query].clone();
+                site.scan_only = true;
+                *scan = Some(super::TextRead {
+                    site,
+                    classes: Default::default(),
+                });
+                return None;
+            };
             let mut resolved = search.classes;
             let mut selected = Vec::new();
             for row in result.rows.drain(..) {

@@ -24,6 +24,18 @@ const detail = (value: string): ResultValue => ({
   fields: new Map([[0, text(value)]]),
 });
 
+/** Times the reply to the sole outstanding request, excluding follow traffic. */
+export async function wireReply(next: () => Promise<Bytes>) {
+  for (;;) {
+    const reply = await next();
+    const end = performance.now();
+    const result = decodeServerMessage(reply);
+    // Closing a peer can publish a delta before this socket's receipt.
+    if (result.kind === "frame" && !result.outcomes.length) continue;
+    return { reply, end, result };
+  }
+}
+
 /** Reads the root twice, then submits the pattern's own handler with its compiled field order. */
 export async function wire(
   demo: Demo,
@@ -59,12 +71,11 @@ export async function wire(
       connection = socket,
     ) => {
       const bytes = encodeMessage(request);
-      const response = receive(connection);
+      const response = wireReply(() => receive(connection));
       const start = performance.now();
       connection.send(bytes);
-      const reply = await response;
-      const ms = performance.now() - start;
-      const result = decodeServerMessage(reply);
+      const { reply, end, result } = await response;
+      const ms = end - start;
       if (request.kind === "subscribe") {
         if (
           result.kind !== "first" || result.subId !== request.subId ||

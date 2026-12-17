@@ -4,7 +4,11 @@ import { resolve } from "@std/path";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import { describe, it } from "@commonfabric/test-support/test";
 
-import { type FrameMessage, FrameWriter } from "../src/protocol/mod.ts";
+import {
+  encodeMessage,
+  type FrameMessage,
+  FrameWriter,
+} from "../src/protocol/mod.ts";
 import { chatLayout, messages, roomRows } from "./bench-chat.ts";
 import {
   directorySizes,
@@ -24,11 +28,46 @@ import {
   targetFor,
 } from "./bench-stats.ts";
 import { checkTopic, referenceLimit } from "./bench-topics.ts";
+import { wireReply } from "./bench-wire.ts";
 
 const canWrite = (await Deno.permissions.query({ name: "write" })).state ===
   "granted";
 
 describe("bench-demos", () => {
+  describe("wireReply()", () => {
+    it("waits through a peer follow frame for the selection receipt", async () => {
+      const frame: FrameMessage = {
+        kind: "frame",
+        seq: 1n,
+        plans: new Uint8Array(),
+        identifiers: new Uint8Array(),
+        labels: new Uint8Array(),
+        deltas: [{
+          subId: 1,
+          positions: { space: 1n },
+          delta: Uint8Array.of(7),
+        }],
+        outcomes: [],
+      };
+      const receipt = encodeMessage({
+        ...frame,
+        seq: 2n,
+        deltas: [],
+        outcomes: [{
+          clientEventId: "ab",
+          kind: "committed",
+          generation: 1n,
+          positions: { space: 1n },
+          result: { kind: "value", value: { kind: "unit" } },
+          minted: [],
+        }],
+      });
+      const replies = [encodeMessage(frame), receipt];
+      const response = await wireReply(() => Promise.resolve(replies.shift()!));
+      expect(response.reply).toEqual(receipt);
+    });
+  });
+
   describe("roomRows()", () => {
     it("seeds one conversation and no fabricated provider instances", () => {
       const catalog = roomRows(false);

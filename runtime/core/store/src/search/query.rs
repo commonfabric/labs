@@ -124,6 +124,9 @@ impl Query<'_> {
     fn rank(&self, db: &Connection, access: &mut Access<'_>) -> Result<Ranked, SearchError> {
         let mut fuel = Fuel::new(u64::MAX);
         let terms = search::query_terms(self.query, self.options.prefix, &mut fuel)?;
+        let oversized = terms
+            .iter()
+            .any(|term| term.text.len() > search::MAX_TERM_BYTES);
         let fields = self.sources.first().map_or(0, |source| source.index.fields);
         let mut output = Results {
             hits: Vec::new(),
@@ -154,7 +157,7 @@ impl Query<'_> {
         }
         for source in self.sources {
             source.index.validate()?;
-            if source.index.format(db)? != Some(true) {
+            if source.index.format(db)? != Some(super::index::State::Ready) {
                 return Err(SearchError::NeedsRebuild);
             }
             if access.mode == RowMode::Strict {
@@ -201,6 +204,14 @@ impl Query<'_> {
                         population = population.checked_add(row.get(1)?).ok_or(Fault::Range)?;
                     }
                 }
+                // A truncated posting cannot decide equality or a longer prefix.
+                // Preserve every operand and score the whole query by scan.
+                if oversized {
+                    if population != 0 {
+                        return Err(SearchError::NeedsRebuild);
+                    }
+                    continue;
+                }
                 let mut counts = Vec::with_capacity(terms.len());
                 for (i, term) in terms.iter().enumerate() {
                     let count = if term.prefix {
@@ -209,7 +220,7 @@ impl Query<'_> {
                             "SELECT count(*) FROM {}(?)",
                             source.index.table()
                         ))?
-                        .query_row([phrase(part, term)?], |r| r.get(0))?
+                        .query_row([phrase(part, term)], |r| r.get(0))?
                     } else {
                         db.prepare_cached(
                             "SELECT df FROM search_term_stats WHERE part=? AND term=?",
@@ -242,9 +253,7 @@ impl Query<'_> {
         if population != 0 && !terms.is_empty() {
             let defaults = vec![1.0; fields];
             let weights = self.options.weights.as_deref().unwrap_or(&defaults);
-            if weights.len() != fields || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
-                return Err(Fault::Range.into());
-            }
+            self.options.validate_weights(fields)?;
             let averages = totals
                 .iter()
                 .map(|total| *total as f64 / population as f64)
@@ -377,7 +386,7 @@ impl Branch<'_> {
         );
         let mut statements = Vec::new();
         for part in &self.parts {
-            let Some(expr) = mode.expression(part, ranking.terms, order)? else {
+            let Some(expr) = mode.expression(part, ranking.terms, order) else {
                 continue;
             };
             let mut stmt = db.prepare_cached(&sql)?;
@@ -438,15 +447,10 @@ enum Mode<'a> {
 }
 
 impl Mode<'_> {
-    fn expression(
-        &self,
-        part: &Part,
-        terms: &[Term],
-        order: &[usize],
-    ) -> Result<Option<String>, Fault> {
+    fn expression(&self, part: &Part, terms: &[Term], order: &[usize]) -> Option<String> {
         match self {
-            Self::All if part.counts.contains(&0) => return Ok(None),
-            Self::Rare(i, _) if part.counts[*i] == 0 => return Ok(None),
+            Self::All if part.counts.contains(&0) => return None,
+            Self::Rare(i, _) if part.counts[*i] == 0 => return None,
             Self::Common(remaining)
                 if !part
                     .counts
@@ -454,25 +458,25 @@ impl Mode<'_> {
                     .zip(*remaining)
                     .any(|(&df, &keep)| df > 0 && keep) =>
             {
-                return Ok(None);
+                return None;
             }
             _ => {}
         }
         let words = order
             .iter()
             .map(|&i| phrase(part.id, &terms[i]))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(Some(match self {
+            .collect::<Vec<_>>();
+        Some(match self {
             Self::All => words.join(" AND "),
             // The leading conjunct drives the seek. The OR supplies every
             // word's frequencies at that row, including the driver itself.
             Self::Rare(i, _) => format!(
                 "{} AND ({})",
-                phrase(part.id, &terms[*i])?,
+                phrase(part.id, &terms[*i]),
                 words.join(" OR ")
             ),
             Self::Common(_) => words.join(" OR "),
-        }))
+        })
     }
 }
 
@@ -560,16 +564,13 @@ impl Ranking<'_> {
     }
 }
 
-fn phrase(part: i64, term: &Term) -> Result<String, Fault> {
-    if term.text.len() > fts5::MAX_TERM_BYTES {
-        return Err(Fault::Range);
-    }
-    Ok(format!(
+fn phrase(part: i64, term: &Term) -> String {
+    format!(
         "\"{}{}\"{}",
         fts5::header(part),
         term.text.replace('"', "\"\""),
         if term.prefix { "*" } else { "" }
-    ))
+    )
 }
 
 fn compare(left: &Cursor, right: &Cursor) -> Ordering {
@@ -581,7 +582,8 @@ fn compare(left: &Cursor, right: &Cursor) -> Ordering {
         .then_with(|| left.row.cmp(&right.row))
 }
 
-struct RankedCursor(Cursor);
+/// Orders the bounded winner heap by score, occurrence and identity.
+pub struct RankedCursor(pub Cursor);
 
 impl Eq for RankedCursor {}
 

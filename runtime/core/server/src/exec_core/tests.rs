@@ -327,7 +327,7 @@ fn certification_floors_require_one_named_policy() {
     }
 }
 
-fn scan_request(instance: Id) -> SubscribeMessage {
+pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
     SubscribeMessage {
         sub_id: 1,
         request_id: 1,

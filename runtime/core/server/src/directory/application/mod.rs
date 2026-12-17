@@ -741,6 +741,11 @@ impl Execution<'_> {
                                     .next_expiry(key, i64::MIN)?
                                     .is_none_or(|end| end >= time as i64)
                                 {
+                                    if site.scan_only {
+                                        for row in snapshot.scan_relation(key)? {
+                                            collect(key, row);
+                                        }
+                                    }
                                     pending_search = Some(site);
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
@@ -1050,7 +1055,9 @@ impl Execution<'_> {
                     return None;
                 }
             }
-            if let Some(site) = &pending_search {
+            if let Some(site) = &pending_search
+                && !site.scan_only
+            {
                 for (_, components) in reader
                     .read(|s| s.text_classes_for(site.index, &instance))
                     .ok()?
