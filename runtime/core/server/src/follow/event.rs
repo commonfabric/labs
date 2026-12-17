@@ -136,19 +136,15 @@ impl Shared {
         let session = commonfabric_core_exec::space_instance::Session {
             principal: PrincipalId(input.principal),
             session_signing_key: signer,
-            acts_for: match delegation.value.as_slice() {
-                [0] => false,
-                [1] => true,
-                _ => return Err(ReasonClass::Invalid.into()),
-            },
+            acts_for: input.provenance.is_some(),
         };
+        // A delegated rehearsal without its chain cannot be attributed.
+        if delegation.value.as_slice() != [u8::from(session.acts_for)] {
+            return Err(ReasonClass::Evidence.into());
+        }
         if !peer.active()
             || peer.verified.live(now()).is_err()
             || !peer.permits_follow("apply", Verb::Apply)
-            || session.acts_for
-                && (!peer.session.acts_for
-                    || peer.session.principal != session.principal
-                    || peer.session.session_signing_key != signer)
         {
             return Err(ReasonClass::Policy.into());
         }
@@ -160,11 +156,7 @@ impl Shared {
                 key: key.clone(),
                 digest: content_hash(&arguments.value),
                 created: time,
-                provenance: if session.acts_for {
-                    peer.provenance()
-                } else {
-                    None
-                },
+                provenance: input.provenance.clone(),
             },
             Some(proof),
         );

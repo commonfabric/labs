@@ -655,6 +655,7 @@ impl Live {
                     expected_plan_hash: expected_plan_hash.map(PlanHash),
                 },
                 peer.verified.save_signer(event),
+                peer.provenance(),
                 || {
                     Ok(CompiledSave {
                         plans: &plans,

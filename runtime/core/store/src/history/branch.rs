@@ -19,6 +19,7 @@ use crate::{
     members::Role,
     schema::{RelationKey, outcome::ReasonClass},
     sequencer::{EventOverlay, QueuedEvent, RowId},
+    space::Provenance,
 };
 
 use super::{
@@ -27,8 +28,20 @@ use super::{
     role,
 };
 
-/// Replay receives only the original input and branch verdict.
-pub type BranchEvent = LoggedEvent;
+/// A private input and its verdict, with the authenticated writer's attribution.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BranchEvent {
+    pub logged: LoggedEvent,
+    pub provenance: Option<Provenance>,
+}
+
+impl std::ops::Deref for BranchEvent {
+    type Target = LoggedEvent;
+
+    fn deref(&self) -> &LoggedEvent {
+        &self.logged
+    }
+}
 
 /// Overrides indexed by the same lineage and permanent policy ID as main.
 pub type BranchPolicyOverrides = PolicySet;
@@ -53,11 +66,13 @@ enum Entry {
     },
     Policy(Vec<u8>),
     Event {
-        event: Box<BranchEvent>,
+        event: Box<LoggedEvent>,
         changes: Vec<PriorRowChange>,
         effects: Vec<RecordedBranchEffect>,
         #[serde(default)]
         external: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provenance: Option<Provenance>,
     },
 }
 
@@ -303,6 +318,7 @@ impl Branch {
                 changes,
                 effects,
                 external,
+                provenance,
             } => {
                 store.reader()?.read(|s| {
                     if external {
@@ -322,7 +338,10 @@ impl Branch {
                     }
                     Ok(())
                 })?;
-                self.events.push(*event);
+                self.events.push(BranchEvent {
+                    logged: *event,
+                    provenance,
+                });
                 self.effects.extend(effects);
             }
         }
@@ -438,7 +457,7 @@ impl Branch {
         event: QueuedEvent,
         overlay: EventOverlay,
     ) -> Result<()> {
-        self.record_with_signer(store, event, overlay, None)
+        self.record_with_signer(store, event, overlay, None, None)
     }
 
     /// Interns the verified key in the same transaction as the private input.
@@ -448,6 +467,7 @@ impl Branch {
         event: QueuedEvent,
         mut overlay: EventOverlay,
         signed: Option<crate::signers::SignedBy>,
+        provenance: Option<Provenance>,
     ) -> Result<()> {
         let actor = PrincipalId(event.principal);
         authorize(store, actor, Role::Writer)?;
@@ -522,6 +542,7 @@ impl Branch {
                     .is_some();
             Ok(Entry::Event {
                 event: Box::new(event),
+                provenance,
                 external,
                 changes,
                 effects,

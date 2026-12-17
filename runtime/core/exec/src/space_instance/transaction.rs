@@ -54,13 +54,22 @@ impl SpaceInstance {
 pub(super) struct Invocation {
     pub entry: AdmittedEvent,
     call: Call,
-    pub(super) signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
+    signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
     space: [u8; 32],
     time: i64,
     admission: ReadAdmission,
 }
 
 impl Invocation {
+    pub(super) fn set_proof(
+        &mut self,
+        signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
+        provenance: Option<Provenance>,
+    ) {
+        self.signer = signer;
+        self.call.provenance = provenance;
+    }
+
     pub fn event(&self, review: Option<VerifiedReview>) -> SpaceEvent<'_> {
         SpaceEvent {
             admission: &self.entry,

@@ -324,6 +324,7 @@ impl Prepared<'_> {
             exchange::encode(&self.source.records),
             arguments.to_vec(),
             self.release.digest.to_vec(),
+            // Replay checks this marker against the branch proof to detect a missing chain.
             vec![event.session.acts_for.into()],
         ]
         .into_iter()

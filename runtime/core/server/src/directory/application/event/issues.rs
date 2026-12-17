@@ -665,7 +665,7 @@ impl Live {
                             message: None,
                             generation: self.generation,
                             signed: None,
-                            replay: false,
+                            replay: None,
                         }),
                     )?;
                     if report.outcomes.iter().any(|(_, o)| o.applied()) {

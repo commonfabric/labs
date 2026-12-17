@@ -25,6 +25,7 @@ use commonfabric_core_ir::plan::*;
 use commonfabric_core_store::{
     binding::{self, Row, Store},
     events::{Admission, EventTarget, pending_internal},
+    history::BranchEvent,
     labels::{ConsumedClaim, LabelStore},
     log::{EventOutcome, LoggedArgument, PlaneRecord, RefusalReason},
     schema::RelationKey,
@@ -944,7 +945,14 @@ impl Live {
                             label: 0,
                         });
                         self.core
-                            .branch_event_with_signer(peer.session, id, queued, overlay, signed)
+                            .branch_event_with_signer(
+                                peer.session,
+                                id,
+                                queued,
+                                overlay,
+                                signed,
+                                peer.provenance(),
+                            )
                             .map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
@@ -1000,7 +1008,7 @@ impl Live {
                             message: Some(message),
                             generation: self.generation,
                             signed: signed.as_ref(),
-                            replay: false,
+                            replay: None,
                         });
                         let plan = Some(&*installed.plan);
                         // How much a handler wrote depends on what it read
@@ -3483,14 +3491,14 @@ fn submission_len(queued: usize, signed: Option<&SignedBy>) -> usize {
 }
 
 /// The live caller authorizes the commit. On merge, the original branch
-/// writer supplies the signature even when a different owner merges.
+/// writer supplies the signature and delegation chain.
 #[derive(Clone, Copy)]
 struct Caller<'a> {
     peer: &'a Peer,
     message: Option<&'a EventMessage>,
     generation: u64,
     signed: Option<&'a SignedBy>,
-    replay: bool,
+    replay: Option<&'a BranchEvent>,
 }
 
 /// Admission and evaluation run under the directory lock. The authority
@@ -3532,7 +3540,17 @@ fn commit(
         _ => return Err(binding::Error::Format("Invalid application claims")),
     };
     let actor = PrincipalId(queued.principal);
-    let origin = caller.filter(|c| !c.replay).map(|c| c.peer);
+    let (proof, creator_delegate) = match caller {
+        Some(Caller {
+            replay: Some(event),
+            ..
+        }) => (
+            event.provenance.clone(),
+            event.provenance.as_ref().map(|p| p.delegate),
+        ),
+        Some(Caller { peer, .. }) => (peer.provenance(), peer.creator_delegate()),
+        None => (effects.refused_writer.clone(), None),
+    };
     if let Some(child) = &effects.child
         && caller.is_some()
     {
@@ -3577,9 +3595,6 @@ fn commit(
     // A new device grant can start within this coarse execution tick.
     // Check its actual validity at commit, including any durable clock floor.
     let ingress = queued.ingress;
-    let proof = origin
-        .and_then(Peer::provenance)
-        .or_else(|| effects.refused_writer.clone());
     let signed = caller.and_then(|caller| caller.signed);
     let mut prepare = text.prepare();
     let report = check.submit(
@@ -3621,12 +3636,7 @@ fn commit(
                     writer.record_provenance(ingress, &proof)?;
                 }
                 if caller.is_some() {
-                    effects.commit(
-                        writer,
-                        ingress,
-                        actor,
-                        origin.and_then(Peer::creator_delegate),
-                    )?;
+                    effects.commit(writer, ingress, actor, creator_delegate)?;
                 }
                 text.write(writer)
             })),
@@ -3714,7 +3724,7 @@ impl super::Worker {
         &mut self,
         store: &mut Store,
         peer: &Peer,
-        event: &commonfabric_core_store::history::BranchEvent,
+        event: &BranchEvent,
         branch: u64,
         generation: u64,
     ) -> Result<EventOutcome, commonfabric_core_exec::space_instance::AdminError> {
@@ -3866,7 +3876,7 @@ impl super::Worker {
                 message: Some(&message),
                 generation,
                 signed: signed.as_ref(),
-                replay: true,
+                replay: Some(event),
             }),
         )?;
         self.pending |= !report.outbox.is_empty();

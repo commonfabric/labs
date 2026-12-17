@@ -421,8 +421,18 @@ fn startup_releases_reintroduced_home_fields_and_relations_once_and_upgrades_the
 
 #[test]
 fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_restore() {
+    merge_release(false);
+}
+
+#[test]
+fn merge_records_the_original_apply_delegation_after_reopen() {
+    merge_release(true);
+}
+
+fn merge_release(delegated: bool) {
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
     use commonfabric_core_server::directory::Directory;
-    use commonfabric_core_store::{history::Branch, log::read_batch, signers};
+    use commonfabric_core_store::{history::Branch, log::read_batch, signers, space::Provenance};
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let cli = setup(root);
@@ -453,19 +463,42 @@ fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_re
     );
     let branch = s.call(1, &["branch", space, &follow["position"].to_string()]);
     let id = branch["branch"].as_u64().unwrap();
-    s.call(
-        1,
-        &["apply", space, lineage, "1", "--branch", &id.to_string()],
-    );
+    let owner = SigningKey::from_seed(&[1; 32]);
+    let signer = if delegated { 2 } else { 1 };
+    let key = SigningKey::from_seed(&[signer; 32]);
+    let number = id.to_string();
+    let mut args = vec!["apply", space, lineage, "1", "--branch", &number];
+    let expected = delegated.then(|| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let link = Delegation::issue(
+            &owner,
+            key.did().clone(),
+            Kind::ActsFor,
+            Scope::ALL,
+            now,
+            Some(now + 120_000),
+        )
+        .unwrap();
+        fs::write(root.join("agent.link"), link.encode().unwrap()).unwrap();
+        args.extend(["--delegation", "agent.link"]);
+        Provenance {
+            delegate: PrincipalId(key.did().digest()),
+            delegation_ids: vec![link.id],
+        }
+    });
+    s.call(signer, &args);
     drop(s);
     let path = database(root, space);
-    let owner = SigningKey::from_seed(&[1; 32]);
     let original = {
         let store = Store::open(&path).unwrap();
         let branch = Branch::open(&store, PrincipalId(owner.did().digest()), id).unwrap();
         let [apply] = branch.events() else {
             panic!("Expected one rehearsal")
         };
+        assert_eq!(apply.provenance, expected);
         assert_eq!(
             apply.signature.as_ref().unwrap().len(),
             commonfabric_core_identity::SIGNATURE_LEN
@@ -475,7 +508,7 @@ fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_re
                 .read(|s| signers::by_id(s, apply.signer_id.unwrap()))
                 .unwrap()
                 .as_ref(),
-            Some(owner.public_key())
+            Some(key.public_key())
         );
         apply.clone()
     };
@@ -513,7 +546,7 @@ fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_re
     let store = Store::open(&path).unwrap();
     let space_id = store.space_genesis().unwrap().unwrap().space_id;
     let history = store.follow_history().unwrap();
-    store
+    let ingress = store
         .read(|s| {
             let head = s.image_positions()?;
             let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
@@ -523,9 +556,10 @@ fn merge_installs_the_rehearsed_release_with_its_apply_signature_and_survives_re
             assert!(apply.outcome.applied());
             assert_eq!(apply.signer_id, original.signer_id);
             assert_eq!(apply.signature, original.signature);
-            Ok(())
+            Ok(apply.ingress)
         })
         .unwrap();
+    assert_eq!(store.event_provenance(ingress).unwrap(), expected);
     drop(store);
     Directory::restore_backup(&root.join("spaces"), space_id, &backup, false).unwrap();
     assert_eq!(

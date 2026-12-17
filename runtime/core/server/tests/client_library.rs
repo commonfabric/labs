@@ -566,6 +566,111 @@ async fn upload_receipt_commits_and_fetches_exact_file_bytes() {
     server.stop().await;
 }
 
+fn delegated_writer() -> (Arc<Credentials>, commonfabric_core_store::space::Provenance) {
+    use commonfabric_core_identity::{Delegation, Kind, Scope};
+    use commonfabric_core_store::{events::PrincipalId, space::Provenance};
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    let link = |from, to, kind| {
+        Delegation::issue(
+            &key(from),
+            key(to).did().clone(),
+            kind,
+            Scope::ALL,
+            now,
+            Some(now + 120_000),
+        )
+        .unwrap()
+    };
+    let delegate = link(1, 2, Kind::ActsFor);
+    let device = link(2, 3, Kind::Represents);
+    let expected = Provenance {
+        delegate: PrincipalId(key(2).did().digest()),
+        delegation_ids: vec![delegate.id, device.id],
+    };
+    let mut auth = credentials(3);
+    Arc::get_mut(&mut auth).unwrap().chain = vec![delegate, device];
+    (auth, expected)
+}
+
+#[tokio::test]
+async fn branch_merge_records_the_original_delegate_and_chain_after_reopen() {
+    use commonfabric_core_store::{binding::Store, log::read_batch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut owner = server.connect(Journal(dir.path().join("owner")), 1).await;
+    let (app, _) = setup_source(&mut owner, SOURCE).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let fork = owner
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [4; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let (auth, expected) = delegated_writer();
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        auth,
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    let reply = writer
+        .call(
+            &export(&app, "add"),
+            json!({"title":"delegated"}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let addr = server.addr;
+    drop((writer, owner));
+    server.stop().await;
+
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    let mut owner = server.connect(Journal(dir.path().join("merge")), 1).await;
+    let merge = owner
+        .call(
+            &admin("merge"),
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+            [6; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge["result"][0]["2"], "committed", "{merge}");
+    server.stop().await;
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("spaces/data"),
+        space(&app).unwrap(),
+    )
+    .join("space.sqlite");
+    let store = Store::open(&path).unwrap();
+    let ingress = store
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [event] = batch.events.as_slice() else {
+                panic!("Expected one replayed event")
+            };
+            assert!(event.outcome.applied());
+            Ok(event.ingress)
+        })
+        .unwrap();
+    assert_eq!(store.event_provenance(ingress).unwrap(), Some(expected));
+}
+
 #[tokio::test]
 async fn detached_signature_counts_toward_the_event_byte_limit() {
     use commonfabric_core_store::sequencer::BatchLimits;
@@ -830,6 +935,15 @@ fn remove_branch_proof(path: &Path, id: u64, sequence: u64) {
 
 #[tokio::test]
 async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
+    merge_save_and_removal(false).await;
+}
+
+#[tokio::test]
+async fn branch_merge_keeps_the_save_and_removal_delegation() {
+    merge_save_and_removal(true).await;
+}
+
+async fn merge_save_and_removal(delegated: bool) {
     use commonfabric_core_store::{
         binding::Store, events::PrincipalId, history::Branch, log::read_batch, signers,
     };
@@ -848,9 +962,15 @@ async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
         .await
         .unwrap();
     let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let (auth, expected) = if delegated {
+        let (auth, proof) = delegated_writer();
+        (auth, Some(proof))
+    } else {
+        (credentials(1), None)
+    };
     let mut writer = Client::connect(
         &format!("ws://{}", server.addr),
-        credentials(1),
+        auth,
         Journal(dir.path().join("branch")),
         Some(id),
     )
@@ -885,6 +1005,7 @@ async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
         space(&app).unwrap(),
     )
     .join("space.sqlite");
+    let auth_key = key(if delegated { 3 } else { 1 });
     let (original, removal) = {
         let store = Store::open(&path).unwrap();
         let branch = Branch::open(&store, PrincipalId(key(1).did().digest()), id).unwrap();
@@ -900,7 +1021,7 @@ async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
                 .read(|s| signers::by_id(s, save.signer_id.unwrap()))
                 .unwrap()
                 .as_ref(),
-            Some(key(1).public_key())
+            Some(auth_key.public_key())
         );
         assert_eq!(remove.target, b"cf-space/remove");
         assert_eq!(remove.signer_id, save.signer_id);
@@ -924,8 +1045,8 @@ async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
         .unwrap();
     assert_eq!(merge["status"], "committed", "{merge}");
     server.stop().await;
-    Store::open(&path)
-        .unwrap()
+    let store = Store::open(&path).unwrap();
+    let ingresses = store
         .read(|s| {
             let head = s.image_positions()?;
             let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
@@ -943,7 +1064,10 @@ async fn branch_merge_keeps_the_distinct_save_and_removal_signatures() {
             assert_eq!(save.plan_hash, original.plan_hash);
             assert_eq!(save.signer_id, original.signer_id);
             assert_eq!(save.signature, original.signature);
-            Ok(())
+            Ok([save.ingress, remove.ingress])
         })
         .unwrap();
+    for ingress in ingresses {
+        assert_eq!(store.event_provenance(ingress).unwrap(), expected);
+    }
 }

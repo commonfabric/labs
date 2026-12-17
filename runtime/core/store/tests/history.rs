@@ -1015,7 +1015,10 @@ fn recovery_observes_the_exact_expiry_millisecond() {
 
 #[test]
 fn branch_step_replay_restores_the_signer_and_shared_argument() {
-    use commonfabric_core_store::signers::{self, SignedBy};
+    use commonfabric_core_store::{
+        signers::{self, SignedBy},
+        space::Provenance,
+    };
 
     let dir = tempfile::tempdir().unwrap();
     let mut source = setup(&dir.path().join("source"));
@@ -1032,12 +1035,17 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
         key: [5; commonfabric_core_identity::PUBLIC_KEY_LEN],
         signature: vec![6; commonfabric_core_identity::SIGNATURE_LEN],
     };
+    let provenance = Provenance {
+        delegate: PrincipalId([8; 32]),
+        delegation_ids: vec![[1; 16], [2; 16]],
+    };
     branch
         .record_with_signer(
             &mut source,
             input,
             writes(vec![local], &[]),
             Some(proof.clone()),
+            Some(provenance.clone()),
         )
         .unwrap();
     let drain = |store: &mut Store, keep_from| {
@@ -1068,6 +1076,7 @@ fn branch_step_replay_restores_the_signer_and_shared_argument() {
     let restored = Branch::open(&dest, WRITER, 7).unwrap();
     assert_eq!(restored.events(), branch.events());
     let event = &restored.events()[0];
+    assert_eq!(event.provenance, Some(provenance));
     assert_eq!(event.signature.as_ref(), Some(&proof.signature));
     assert_eq!(
         dest.read(|s| signers::by_id(s, event.signer_id.unwrap()))

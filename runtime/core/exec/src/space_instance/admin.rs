@@ -29,6 +29,7 @@ use commonfabric_core_store::{
     },
     sequencer::{BatchLimits, EventOverlay, QueuedEvent, RowId, Sequencer},
     signers::{self, SignedBy},
+    space::Provenance,
 };
 use commonfabric_core_verify::{
     upgrade::{
@@ -763,7 +764,7 @@ impl SpaceInstance {
         request: SaveRequest<'_>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
-        self.save_as(session.principal, request, None, compile)
+        self.save_as(session.principal, request, None, None, compile)
     }
 
     /// Drains a queue turn under one exclusive borrow. The store requires
@@ -788,9 +789,16 @@ impl SpaceInstance {
         session: Session,
         request: SaveRequest<'_>,
         signer: Option<SignedBy>,
+        provenance: Option<Provenance>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
-        self.save_as(session.principal, request, signer.map(Box::new), compile)
+        self.save_as(
+            session.principal,
+            request,
+            signer.map(Box::new),
+            provenance,
+            compile,
+        )
     }
 
     fn save_as<'a>(
@@ -798,6 +806,7 @@ impl SpaceInstance {
         actor: PrincipalId,
         request: SaveRequest<'_>,
         signer: Option<Box<SignedBy>>,
+        provenance: Option<Provenance>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
         self.owner(actor)?;
@@ -995,7 +1004,7 @@ impl SpaceInstance {
             if !matches && branch.is_none() {
                 let mut call =
                     self.handler_invocation(actor, SAVE_HANDLER, None, key, request.now_ms)?;
-                call.signer = signer;
+                call.set_proof(signer, provenance);
                 let p = Pending {
                     actor,
                     batch: self.next_batch()?,
@@ -1070,6 +1079,7 @@ impl SpaceInstance {
                 event,
                 EventOverlay::new(EventOutcome::Accepted(receipt)),
                 signer.map(|s| *s),
+                provenance,
             )?;
             return Ok(SaveResult::Rehearsed(saved, changes));
         }
@@ -1091,7 +1101,7 @@ impl SpaceInstance {
                 compiled.files,
                 Some(receipt),
             )?;
-            sequencer.save_source(install.with_signer(signer), None)?;
+            sequencer.save_source_with_provenance(install.with_signer(signer), None, provenance)?;
         }
         self.admin.apply(pending)?;
         Ok(SaveResult::Saved(
@@ -1665,10 +1675,11 @@ impl SpaceInstance {
         let instance = self.editable(actor, id)?;
         let mut call = self.invocation(actor, SpaceVerbId::Remove, None, *id.as_bytes(), now_ms)?;
         if let Some((_, event)) = step {
-            call.signer = self
+            let signer = self
                 .store
                 .read(|s| signers::for_event(s, event))?
                 .map(Box::new);
+            call.set_proof(signer, event.provenance.clone());
         }
         self.write_admin(call, Change::Remove(id), |writer| {
             if instance.is_root {
@@ -1869,7 +1880,8 @@ impl SpaceInstance {
         overlay: EventOverlay,
     ) -> Result<()> {
         let proof = self.call.as_ref().and(self.signer.as_deref()).cloned();
-        self.branch_event_with_signer(session, id, event, overlay, proof)
+        let provenance = self.call.as_ref().and_then(|call| call.provenance.clone());
+        self.branch_event_with_signer(session, id, event, overlay, proof, provenance)
     }
 
     /// Records the verified invocation proof alongside the branch decision.
@@ -1880,16 +1892,18 @@ impl SpaceInstance {
         event: QueuedEvent,
         overlay: EventOverlay,
         signed: Option<SignedBy>,
+        provenance: Option<Provenance>,
     ) -> Result<()> {
         let actor = session.principal;
         if !self.require_role(actor)?.can_write()
+            || session.acts_for != provenance.is_some()
             || actor.0 != event.principal
             || event.target == REHEARSAL
         {
             return Err(ReasonClass::Policy.into());
         }
         let mut branch = self.open_branch(actor, id)?;
-        branch.record_with_signer(&mut self.store, event, overlay, signed)?;
+        branch.record_with_signer(&mut self.store, event, overlay, signed, provenance)?;
         Ok(())
     }
 
@@ -2025,6 +2039,7 @@ impl SpaceInstance {
                 branch: None,
             };
             Replay::Save(Box::new(ReplaySave {
+                provenance: event.provenance.clone(),
                 signer: self
                     .store
                     .read(|s| signers::for_event(s, event))?
@@ -2275,6 +2290,7 @@ pub enum Replay<'a> {
 }
 
 pub struct ReplaySave<'a> {
+    provenance: Option<Provenance>,
     signer: Option<Box<SignedBy>>,
     space: &'a mut SpaceInstance,
     actor: PrincipalId,
@@ -2292,9 +2308,12 @@ impl ReplaySave<'_> {
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<EventOutcome> {
         let hash = self.bundle.hash().map_err(Error::from)?.0;
-        let result = self
-            .space
-            .save_as(self.actor, self.request, self.signer, || {
+        let result = self.space.save_as(
+            self.actor,
+            self.request,
+            self.signer,
+            self.provenance,
+            || {
                 let compiled = compile()?;
                 if compiled
                     .files
@@ -2307,7 +2326,8 @@ impl ReplaySave<'_> {
                         "Replayed source differs from the recorded bundle".into(),
                     ])
                 }
-            })?;
+            },
+        )?;
         match result {
             SaveResult::Saved(saved) => Ok(EventOutcome::Accepted(saved.plan_hash.0.to_vec())),
             _ => Err(AdminError::Save(SaveRefusal::Compile)),
