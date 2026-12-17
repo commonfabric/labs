@@ -1778,19 +1778,9 @@ fn loop_tools(profile: &SnapshotProfile) -> impl Iterator<Item = Tool> {
         .map(move |tool| {
             let mut descriptor = tool.descriptor();
             if tool == LoopTool::SubmitResult
-                && let Some(mut schema) = result_schema(profile).cloned()
+                && let Some(schema) = result_schema(profile)
             {
-                // Local references resolve from the tool's root. Move each
-                // definitions map there, leaving the profile's schema intact.
-                let input = &mut descriptor.input_schema;
-                if let Some(object) = schema.as_object_mut() {
-                    for &keyword in schema_check::DEFINITIONS {
-                        if let Some(definitions) = object.remove(keyword) {
-                            input[keyword] = definitions;
-                        }
-                    }
-                }
-                input["properties"]["result"] = schema;
+                schema_check::embed_result(&mut descriptor.input_schema, schema);
             }
             Tool {
                 descriptor,

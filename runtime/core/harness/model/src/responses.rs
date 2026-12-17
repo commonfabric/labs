@@ -56,6 +56,9 @@ pub(crate) fn affinity_override(model: &ModelChoice) -> Result<Option<&str>, Str
                     "`{name}` is empty or contains an ASCII control character"
                 ));
             }
+            if key.trim_ascii() != key {
+                return Err(format!("`{name}` has leading or trailing ASCII whitespace"));
+            }
             selected.get_or_insert(key);
         }
     }
@@ -1048,4 +1051,27 @@ pub(crate) fn read_compaction(
         reported_model: reported_model(response),
         evidence: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_keys_allow_spaces_only_inside_the_key() {
+        for name in ["cache_affinity_key", "prompt_cache_key"] {
+            let mut model = ModelChoice {
+                gateway: "codex".into(),
+                model: "test".into(),
+                controls: Map::new(),
+                native_tools: vec![],
+            };
+            for key in [" shared", "shared ", "   ", "\tshared", "shared\t"] {
+                model.controls.insert(name.into(), key.into());
+                assert!(affinity_override(&model).is_err(), "{name} = {key:?}");
+            }
+            model.controls.insert(name.into(), "shared prefix".into());
+            assert_eq!(affinity_override(&model), Ok(Some("shared prefix")));
+        }
+    }
 }

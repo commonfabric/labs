@@ -442,14 +442,50 @@ async fn agent_16_submit_result_resolves_definitions_from_the_result_schema() {
     }
 }
 
+#[tokio::test]
+async fn agent_16_submit_result_preserves_references_to_a_property_named_result() {
+    for keyword in ["$defs", "definitions"] {
+        check_submission(
+            json!({
+                (keyword): { "A": { "$ref": "#/properties/result" } },
+                "properties": {
+                    "result": { "type": "integer" },
+                    "other": { "$ref": format!("#/{keyword}/A") },
+                },
+            }),
+            json!({ "other": {} }),
+            json!({ "result": 1, "other": 2 }),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn agent_16_submit_result_recurses_into_the_result_schema() {
+    check_submission(
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": { "value": { "type": "integer" }, "next": { "$ref": "#" } },
+        }),
+        json!({ "value": 1, "next": { "result": { "value": 2 } } }),
+        json!({ "value": 1, "next": { "value": 2 } }),
+    )
+    .await;
+}
+
 async fn check_answer(schema: Value) {
+    check_submission(schema, json!({ "answer": "seven" }), json!({ "answer": 7 })).await;
+}
+
+async fn check_submission(schema: Value, invalid: Value, valid: Value) {
     let mut profile = profile();
     profile.loop_tools = vec![LoopTool::Finish, LoopTool::SubmitResult];
     profile.owes = vec![ProfileOwed::Result { schema }];
     let world = World::new(profile, vec![]);
     world.script.push([
-        calls(&[("submit_result", json!({ "result": { "answer": "seven" } }))]),
-        calls(&[("submit_result", json!({ "result": { "answer": 7 } }))]),
+        calls(&[("submit_result", json!({ "result": invalid }))]),
+        calls(&[("submit_result", json!({ "result": valid }))]),
         says("done"),
     ]);
     let session = world.open("one").await;
@@ -461,7 +497,7 @@ async fn check_answer(schema: Value) {
     assert_eq!(
         report.outcome,
         RunOutcome::Completed {
-            result: Some(json!({ "answer": 7 })),
+            result: Some(valid),
             message: Some("done".into()),
             ending: Ending::Completed,
         }

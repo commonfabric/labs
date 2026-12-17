@@ -1261,6 +1261,11 @@ async fn an_invalid_cache_key_is_refused_at_selection_and_before_sending() {
         assert!(gateway.support().controls.iter().any(|known| known == name));
         for value in [
             json!(""),
+            json!(" shared"),
+            json!("shared "),
+            json!("   "),
+            json!("\tshared"),
+            json!("shared\t"),
             json!(42),
             json!(null),
             json!("a\rb"),

@@ -154,10 +154,10 @@ impl Header {
     }
 }
 
-/// Compares media types without regard to case or parameters.
-pub(crate) fn media_type_is(content_type: &str, expected: &str) -> bool {
+/// Recognizes an event stream regardless of media type case or parameters.
+pub(crate) fn is_event_stream(content_type: &str) -> bool {
     let kind = content_type.split(';').next().unwrap_or_default().trim();
-    kind.eq_ignore_ascii_case(expected)
+    kind.eq_ignore_ascii_case("text/event-stream")
 }
 
 /// How a request failed to return a whole response.

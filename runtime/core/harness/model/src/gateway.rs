@@ -351,11 +351,9 @@ enum Reading {
 impl Reading {
     /// Codex can omit the media type of a successful event stream.
     fn streamed(&self, status: u16, content_type: Option<&str>) -> bool {
-        let kind = content_type.unwrap_or_default();
-        if (200..300).contains(&status) && matches!(self, Self::Responses(Dialect::Codex)) {
-            !http::media_type_is(kind, "application/json")
-        } else {
-            http::media_type_is(kind, "text/event-stream")
+        match content_type {
+            Some(kind) => http::is_event_stream(kind),
+            None => (200..300).contains(&status) && matches!(self, Self::Responses(Dialect::Codex)),
         }
     }
 }
@@ -995,7 +993,10 @@ mod tests {
     fn only_codex_defaults_to_events_without_a_media_type() {
         let codex = Reading::Responses(Dialect::Codex);
         assert!(codex.streamed(200, None));
-        assert!(codex.streamed(201, Some("text/plain")));
+        assert!(codex.streamed(201, None));
+        for kind in ["text/plain", "application/problem+json", ""] {
+            assert!(!codex.streamed(201, Some(kind)), "{kind:?}");
+        }
         assert!(!codex.streamed(429, None));
         assert!(codex.streamed(200, Some("Text/Event-Stream; charset=utf-8")));
         assert!(!codex.streamed(200, Some("Application/JSON; charset=utf-8")));
