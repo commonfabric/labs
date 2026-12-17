@@ -7,7 +7,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$out/target}"
 (
-  cd ../../../../runtime/core
+  cd ../../../runtime/core
   cargo build --locked --offline -p commonfabric-core-compiler \
     -p commonfabric-core-verify -p commonfabric-core-ir
   lib="$CARGO_TARGET_DIR/debug"

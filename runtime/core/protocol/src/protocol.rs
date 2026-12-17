@@ -391,7 +391,7 @@ pub struct FrameMessage {
     pub seq: u64,
     pub dictionaries: Dictionaries,
     pub deltas: Vec<SubscriptionDelta>,
-    /// Native prediction summaries used by callers that only track settlements.
+    /// Outgoing events or, on decode, the prediction summaries of `replies`.
     pub outcomes: Vec<EventOutcome>,
     /// Complete event replies, including results, positions and static reasons.
     pub replies: Vec<EventOutcome>,
@@ -640,6 +640,24 @@ impl ClientMessage {
 }
 
 impl FrameMessage {
+    /// Returns the single event list carried on the wire. A frame carrying
+    /// both views must agree on every summary, including order and event ID.
+    pub fn wire_events(&self) -> Result<&[EventOutcome]> {
+        match (self.outcomes.as_slice(), self.replies.as_slice()) {
+            (events, []) | ([], events) => Ok(events),
+            (summaries, replies)
+                if replies.len() == summaries.len()
+                    && replies
+                        .iter()
+                        .zip(summaries)
+                        .all(|(reply, summary)| &reply.summary() == summary) =>
+            {
+                Ok(replies)
+            }
+            _ => Err(CodecError("Conflicting frame outcomes and replies")),
+        }
+    }
+
     /// Tag five ends demand at the same delivery ordinal as the batch.
     pub fn encode_batch(self, generation: u64, ended: &[(u32, u32)]) -> Result<Vec<u8>> {
         distinct(
@@ -708,11 +726,7 @@ impl ServerMessage {
                     write_positions(w, delta.positions)?;
                     w.blob(&delta.delta)
                 })?;
-                let replies = if m.replies.is_empty() {
-                    &m.outcomes
-                } else {
-                    &m.replies
-                };
+                let replies = m.wire_events()?;
                 distinct(replies.iter().map(|outcome| &outcome.client_event_id))?;
                 w.list(replies, write_outcome)?;
             }
@@ -884,7 +898,7 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
             changes: r.optional(Reader::blob)?,
         }),
         5 => {
-            let mut frame = FrameMessage {
+            let frame = FrameMessage {
                 seq: positive(r.u64()?)?,
                 dictionaries: read_dictionaries(r)?,
                 deltas: r.list(|r| {
@@ -897,18 +911,16 @@ fn read_server(r: &mut Reader<'_>, tag: u8) -> Result<ServerMessage> {
                         delta: r.blob()?,
                     })
                 })?,
-                outcomes: Vec::new(),
-                replies: r.list(read_outcome)?,
+                ..Default::default()
             };
-            frame.outcomes = frame.replies.iter().map(EventOutcome::summary).collect();
+            let replies = r.list(read_outcome)?;
+            distinct(replies.iter().map(|reply| &reply.client_event_id))?;
             distinct(frame.deltas.iter().map(|delta| delta.sub_id))?;
-            distinct(
-                frame
-                    .outcomes
-                    .iter()
-                    .map(|outcome| &outcome.client_event_id),
-            )?;
-            ServerMessage::Frame(frame)
+            ServerMessage::Frame(FrameMessage {
+                outcomes: replies.iter().map(EventOutcome::summary).collect(),
+                replies,
+                ..frame
+            })
         }
         6 => {
             let seq = positive(r.u64()?)?;
@@ -1145,5 +1157,35 @@ fn event_time(ms: f64) -> Result<f64> {
         Ok(ms)
     } else {
         Err(CodecError("Invalid event creation time"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_rejects_a_summary_that_disagrees_with_its_reply() {
+        let reply = EventOutcome {
+            client_event_id: vec![1],
+            kind: Outcome::Rejected {
+                reason: Reason::new(ReasonClass::Policy),
+            },
+        };
+        let frame = FrameMessage {
+            seq: 1,
+            replies: vec![reply.clone()],
+            ..Default::default()
+        };
+        let bytes = ServerMessage::Frame(frame).encode().unwrap();
+        let (mut decoded, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert_eq!(decoded.outcomes, [reply.summary()]);
+        assert_eq!(decoded.wire_events().unwrap(), [reply]);
+        assert_eq!(
+            ServerMessage::Frame(decoded.clone()).encode().unwrap(),
+            bytes
+        );
+        decoded.outcomes[0].kind = Outcome::Fault;
+        assert!(decoded.encode_batch(1, &[]).is_err());
     }
 }

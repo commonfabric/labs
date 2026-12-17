@@ -7,11 +7,7 @@ import {
   fixtureView,
   runPlainProbe,
 } from "../../../pattern-compiler/test/harness/plain-module.ts";
-import {
-  cards,
-  implementations,
-  rows,
-} from "../../fidelity/fabrichat/conversation.ts";
+import { cards, implementations, rows } from "../../fabrichat/conversation.ts";
 import type { Counterpart } from "../harness.ts";
 import { run } from "./native.ts";
 
@@ -312,7 +308,7 @@ function poll(): Scenario {
     name: "LunchPoll",
     files: ["main.tsx"],
     signers: [1, 2],
-    profile: source("base/pattern-language/fidelity/profile/main.tsx"),
+    profile: source("base/pattern-language/profile/main.tsx"),
     seeds: [],
     shared: {
       people: collection(),
@@ -765,7 +761,7 @@ function conversation(
     name: "FabriChat",
     files: ["main.tsx", "rows.tsx", "pieces.tsx"],
     signers: [1, 2],
-    profile: source("base/pattern-language/fidelity/profile/main.tsx"),
+    profile: source("base/pattern-language/profile/main.tsx"),
     seeds: [
       ...rows.filter((r) => r.relation === "rooms" || r.relation === "cards")
         .map((row) => ({

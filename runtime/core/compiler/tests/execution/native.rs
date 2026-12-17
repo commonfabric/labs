@@ -1951,7 +1951,7 @@ fn home_mounts_a_piece_with_constant_inputs_and_no_authored_state() {
 #[test]
 fn open_member_sends_reveal_the_note_text_and_poll_votes() {
     use commonfabric_core_exec::members::Member;
-    let source = include_str!("../../../../../base/pattern-language/fidelity/fabrichat/open.tsx");
+    let source = include_str!("../../../../../base/pattern-language/fabrichat/open.tsx");
     let mut app = Survey::source(source);
     app.set_input("title", text("Heading"));
     app.bind_providers();

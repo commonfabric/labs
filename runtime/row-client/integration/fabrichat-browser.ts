@@ -8,7 +8,7 @@ import {
   first,
   implementations,
   rows,
-} from "@commonfabric/pattern-language/fidelity/fabrichat";
+} from "@commonfabric/pattern-language/fabrichat";
 
 import { commitGesture } from "../scripts/browser-transfers.ts";
 import type { Sessions } from "../scripts/fabrichat-browser.ts";
@@ -251,7 +251,7 @@ async function check(
 
 const base = resolve(
   import.meta.dirname!,
-  "../../../base/pattern-language/fidelity/fabrichat",
+  "../../../base/pattern-language/fabrichat",
 );
 const work = base + "/.work";
 

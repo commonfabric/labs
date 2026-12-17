@@ -6,10 +6,10 @@ import { join, resolve } from "@std/path";
 import {
   chrome,
   withShell,
-} from "../../../../../runtime/row-client/integration/browser.ts";
-import { commitGesture } from "../../../../../runtime/row-client/scripts/browser-transfers.ts";
-import { buildFixture } from "../../../../../runtime/row-client/scripts/native-fixture.ts";
-import { decodeServerMessage } from "../../../../../runtime/row-client/src/protocol/mod.ts";
+} from "../../../../runtime/row-client/integration/browser.ts";
+import { commitGesture } from "../../../../runtime/row-client/scripts/browser-transfers.ts";
+import { buildFixture } from "../../../../runtime/row-client/scripts/native-fixture.ts";
+import { decodeServerMessage } from "../../../../runtime/row-client/src/protocol/mod.ts";
 
 const dir = resolve(Deno.args[0]);
 const read = async (file: string) =>

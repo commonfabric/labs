@@ -76,7 +76,7 @@ independent provider roots.
 
 - **Installation.** `members.rs` seeds the ordered public collection with
   occurrence IDs as handles.
-  [The browser driver](../../../../runtime/row-client/integration/fabrichat-browser.ts)
+  [The browser driver](../../../runtime/row-client/integration/fabrichat-browser.ts)
   replays the compiler lock with a separate lineage per provider and registers
   its native plan and inputs. The stock shell generates all identifiers. The
   test checks the three instance and hash pairs on initial delivery and every
@@ -98,11 +98,11 @@ independent provider roots.
   the providers, independently of the picker.
 - **Headless coverage.** The directory bootstrap advertises only the designated
   chat root. The
-  [gesture tests](../../../../runtime/core/server/tests/gesture_delivery.rs)
-  also subscribe directly to the installed Note provider, compare its state with
-  both reader views, and reopen a reader with the picker hidden. Separate cases
-  check per-user state and a direct edit whose provider instance is visible to
-  only one signer. The `member_delivery` tests cover committing both plans and
+  [gesture tests](../../../runtime/core/server/tests/gesture_delivery.rs) also
+  subscribe directly to the installed Note provider, compare its state with both
+  reader views, and reopen a reader with the picker hidden. Separate cases check
+  per-user state and a direct edit whose provider instance is visible to only
+  one signer. The `member_delivery` tests cover committing both plans and
   rolling back on missing caller integrity.
 
 ### Bound actions, writers and styling

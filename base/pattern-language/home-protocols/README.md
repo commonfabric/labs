@@ -57,7 +57,7 @@ row makes cleanup a no-op. A rejoin can therefore commit before a delayed
 cleanup, even with identical metadata. Calling leave again after a rejoin starts
 a new leave for the current membership.
 
-The [shell adapter](../../../../runtime/shell/src/row/leave.ts) exports
+The [shell adapter](../../../runtime/shell/src/row/leave.ts) exports
 `leaveRowSpace(target, home)` from `@commonfabric/shell/row`. Use full-authority
 sessions for the same principal on both verified deployments. Give each endpoint
 a dedicated authenticated binary WebSocket, the verified welcome principal and
@@ -83,7 +83,7 @@ target resolves, its `me` view must report `fromOwnEntry` false.
 From the repository root with the pinned Rust toolchain and cached crates, run
 
 ```sh
-deno test -A --frozen --shuffle=$(deno task -q test-seed) base/pattern-language/fidelity/home-protocols/protocols.test.ts runtime/shell/test/row-shell-live.test.ts
+deno test -A --frozen --shuffle=$(deno task -q test-seed) base/pattern-language/home-protocols/protocols.test.ts runtime/shell/test/row-shell-live.test.ts
 ```
 
 The native case requires subprocess permission. It builds
@@ -95,7 +95,7 @@ the client between attempts while keeping the writers alive and interleaves a
 rejoin before delivering stale cleanup.
 
 The shell test compiles the shipped
-[Home entry](../../../../patterns/system/home-protocols/main.tsx) against its
+[Home entry](../../../patterns/system/home-protocols/main.tsx) against its
 checked lock. It starts two native servers, interrupts Home cleanup after the
 target commit, and restarts both from their durable stores. A newly linked
 device finishes Home cleanup through receipt replay with `Everyone` access or
@@ -104,12 +104,11 @@ gets identical replies for a private space and a missing space on resolution,
 outcome lookup and leave retry. A subsequent grant and recording produce a
 different leave ID.
 
-The server supports a complete, input-independent
-[`verbRoles` declaration](../../../../runtime/core/server/src/describe/roles.rs)
-including `sender`. Home declares `sender` for `deliverOffer` and `owner` for
-the other verbs. The fixture evaluates that declaration and exercises sender
-admission and commit checks directly. End-to-end offer delivery to an installed
-Home over a sender-only server connection remains unverified by this suite.
+The [Home fixture](main.tsx) declares `sender` for `deliverOffer` and `owner`
+for the other verbs in its `verbRoles` view. The fixture evaluates that
+declaration and exercises sender admission and commit checks directly.
+End-to-end offer delivery to an installed Home over a sender-only server
+connection remains unverified by this suite.
 
 The fixture evaluates the compiled summary at delivery before the first receiver
 subscription. The plan stores pending status at commit and computes the views on

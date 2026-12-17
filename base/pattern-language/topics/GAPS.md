@@ -121,7 +121,7 @@ Use a disposable checkout for the browser build. Its Wasm stage writes under
 fresh output directory and a free loopback port (the builder defaults to 8090).
 
 ```sh
-P=base/pattern-language/fidelity/topics
+P=base/pattern-language/topics
 T=$(mktemp -d)
 deno check --frozen "$P"/*.ts* "$P"/test/snapshot.ts
 (cd runtime/core && cargo build --locked --offline --bin commonfabric-compiler &&
@@ -133,10 +133,10 @@ deno run -A runtime/row-client/demo/serve.ts "$T/server.json"
 ```
 
 In another terminal at the repository root run
-`deno run -A base/pattern-language/fidelity/topics/exercise.ts http://127.0.0.1:8090`.
-An optional second argument names an existing screenshot directory. Stop the
-shell and build a fresh directory for the snapshot. The importer provisions the
-signed directory and stops the native server after seeding it.
+`deno run -A base/pattern-language/topics/exercise.ts http://127.0.0.1:8090`. An
+optional second argument names an existing screenshot directory. Stop the shell
+and build a fresh directory for the snapshot. The importer provisions the signed
+directory and stops the native server after seeding it.
 
 ```sh
 T=$(mktemp -d)
@@ -150,7 +150,7 @@ In the second terminal, run the snapshot checks or the self-contained Chrome
 regression for expanding a reply across two continuation sections.
 
 ```sh
-P=base/pattern-language/fidelity/topics
+P=base/pattern-language/topics
 snapshot="$HOME/cf-snapshots/topics-board-snapshot.json"
 deno run -A "$P/exercise.ts" http://127.0.0.1:8090 --snapshot "$snapshot"
 deno test -A --frozen "$P/test/continuation.browser.test.ts"

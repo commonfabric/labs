@@ -3,7 +3,7 @@
 
 use std::{
     fs::{self, File},
-    io::{self, ErrorKind},
+    io::{self, BufWriter, ErrorKind, Read, Write},
     path::PathBuf,
     time::{Duration, SystemTime},
 };
@@ -13,10 +13,11 @@ use commonfabric_core_protocol::outcome::{self, Disposition};
 use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage, Outcome};
 use commonfabric_core_protocol::{
     outcome_query::{OutcomeQuery, Settled, SettledState},
+    payload::{blob, boolean, optional},
     source::SourceMessage,
     space::Create,
+    wire::Reader,
 };
-use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 
 use crate::session::Key;
@@ -63,9 +64,9 @@ impl LabeledOutcome {
 #[derive(Clone)]
 pub struct Journal(pub PathBuf);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, PartialEq)]
 struct Entry {
-    client_event_id: String,
+    client_event_id: Id,
     deployment: String,
     principal: String,
     timestamp: u64,
@@ -73,10 +74,78 @@ struct Entry {
     verb: String,
     reserved: bool,
     args: Json,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     instances: Vec<String>,
     branch: Option<u64>,
-    request: String,
+    request: Vec<u8>,
+}
+
+impl Entry {
+    const HEADER: &[u8] = b"CFJR\x01";
+
+    fn write(&self, file: &mut impl Write) -> Result<()> {
+        fn field(file: &mut impl Write, bytes: &[u8]) -> Result<()> {
+            file.write_all(&u32::try_from(bytes.len())?.to_le_bytes())?;
+            file.write_all(bytes)?;
+            Ok(())
+        }
+
+        file.write_all(Self::HEADER)?;
+        field(file, &self.request)?;
+        file.write_all(&self.client_event_id)?;
+        file.write_all(&self.timestamp.to_le_bytes())?;
+        file.write_all(&[u8::from(self.reserved), u8::from(self.branch.is_some())])?;
+        if let Some(branch) = self.branch {
+            file.write_all(&branch.to_le_bytes())?;
+        }
+        for text in [&self.deployment, &self.principal, &self.target, &self.verb] {
+            field(file, text.as_bytes())?;
+        }
+        file.write_all(&u32::try_from(self.instances.len())?.to_le_bytes())?;
+        for instance in &self.instances {
+            field(file, instance.as_bytes())?;
+        }
+        field(file, &serde_json::to_vec(&self.args)?)
+    }
+
+    fn decode(bytes: &[u8]) -> commonfabric_core_protocol::Result<Self> {
+        use commonfabric_core_protocol::Error;
+
+        fn text(read: &mut Reader<'_>) -> commonfabric_core_protocol::Result<String> {
+            std::str::from_utf8(blob(read)?)
+                .map(str::to_owned)
+                .map_err(|_| Error::Encoding)
+        }
+
+        let mut read = Reader::payload(bytes.strip_prefix(Self::HEADER).ok_or(Error::Version)?);
+        let request = blob(&mut read)?;
+        let client_event_id = read.fixed()?;
+        let timestamp = read.u64()?;
+        let reserved = boolean(&mut read)?;
+        let branch = optional(&mut read, |r| r.u64())?;
+        let deployment = text(&mut read)?;
+        let principal = text(&mut read)?;
+        let target = text(&mut read)?;
+        let verb = text(&mut read)?;
+        let mut instances = Vec::new();
+        for _ in 0..read.count(u32::MAX as usize, 4)? {
+            instances.push(text(&mut read)?);
+        }
+        let args = serde_json::from_slice(blob(&mut read)?).map_err(|_| Error::Encoding)?;
+        read.finish()?;
+        Ok(Self {
+            client_event_id,
+            deployment,
+            principal,
+            timestamp,
+            target,
+            verb,
+            reserved,
+            args,
+            instances,
+            branch,
+            request: request.to_vec(),
+        })
+    }
 }
 
 impl Journal {
@@ -95,10 +164,29 @@ impl Journal {
         Ok(())
     }
 
-    fn publish(&self, name: &str, value: &impl Serialize, replace: bool) -> Result<()> {
+    fn publish_entry(&self, entry: &Entry) -> Result<()> {
+        let name = hex::encode(entry.client_event_id);
+        if self.0.join(format!("{name}.json")).try_exists()?
+            || self.0.join(format!("{name}.receipt")).try_exists()?
+        {
+            return Err(ClientError::JournalAlreadyUsed(name).into());
+        }
+        self.publish(&format!("{name}.entry"), false, |file| entry.write(file))
+    }
+
+    fn publish(
+        &self,
+        name: &str,
+        replace: bool,
+        write: impl FnOnce(&mut BufWriter<&mut File>) -> Result<()>,
+    ) -> Result<()> {
         self.prepare()?;
         let mut file = NamedTempFile::new_in(&self.0)?;
-        serde_json::to_writer(&mut file, value)?;
+        {
+            let mut writer = BufWriter::new(file.as_file_mut());
+            write(&mut writer)?;
+            writer.flush()?;
+        }
         file.as_file().sync_all()?;
         let path = self.0.join(name);
         if replace {
@@ -106,7 +194,7 @@ impl Journal {
         } else {
             file.persist_noclobber(path).map_err(|e| {
                 if e.error.kind() == ErrorKind::AlreadyExists {
-                    ClientError::JournalAlreadyUsed(name.trim_end_matches(".json").into())
+                    ClientError::JournalAlreadyUsed(name.trim_end_matches(".entry").into())
                 } else {
                     ClientError::Journal(e.error.to_string())
                 }
@@ -118,19 +206,25 @@ impl Journal {
     }
 
     fn open_entry(&self, name: &str) -> ClientResult<File> {
-        File::open(self.0.join(format!("{name}.json"))).map_err(|e| {
-            if e.kind() == ErrorKind::NotFound {
-                ClientError::JournalUnknown(name.into())
-            } else {
-                ClientError::Journal(e.to_string())
+        match File::open(self.0.join(format!("{name}.entry"))) {
+            Ok(file) => Ok(file),
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                // Recovery treats an unknown ID as proof the request was never sent.
+                if self.0.join(format!("{name}.json")).try_exists()? {
+                    return Err(ClientError::Journal("Unsupported journal format".into()));
+                }
+                Err(ClientError::JournalUnknown(name.into()))
             }
-        })
+            Err(e) => Err(ClientError::Journal(e.to_string())),
+        }
     }
 
-    fn read_entry(name: &str, file: &File) -> ClientResult<Entry> {
-        let entry: Entry =
-            serde_json::from_reader(file).map_err(|e| ClientError::Journal(e.to_string()))?;
-        if entry.client_event_id != name {
+    fn read_entry(name: &str, mut file: &File) -> ClientResult<Entry> {
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        let entry = Entry::decode(&bytes)
+            .map_err(|e| ClientError::Journal(format!("Invalid journal entry: {e:?}")))?;
+        if hex::encode(entry.client_event_id) != name {
             return Err(ClientError::Journal("Journal identifier mismatch".into()));
         }
         Ok(entry)
@@ -156,7 +250,7 @@ impl Journal {
         {
             use std::os::unix::fs::MetadataExt;
             let locked = file.metadata()?;
-            let current = match fs::metadata(self.0.join(format!("{name}.json"))) {
+            let current = match fs::metadata(self.0.join(format!("{name}.entry"))) {
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     return Err(ClientError::JournalUnknown(name.into()));
                 }
@@ -206,7 +300,7 @@ impl Journal {
         }
         // Keep the request ID reserved until the old receipt is gone.
         fs::remove_file(receipt)?;
-        fs::remove_file(self.0.join(format!("{name}.json")))?;
+        fs::remove_file(self.0.join(format!("{name}.entry")))?;
         #[cfg(unix)]
         File::open(&self.0)?.sync_all()?;
         Ok(true)
@@ -265,7 +359,10 @@ impl Journal {
         let mut entries = Vec::new();
         for file in fs::read_dir(&self.0)? {
             let path = file?.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
+            if path
+                .extension()
+                .is_none_or(|ext| ext != "entry" && ext != "json")
+            {
                 continue;
             }
             let Some(id) = path
@@ -286,7 +383,7 @@ impl Journal {
                 Json::Null
             };
             entries.push(json!({
-                "client_event_id": entry.client_event_id, "timestamp": entry.timestamp,
+                "client_event_id": hex::encode(entry.client_event_id), "timestamp": entry.timestamp,
                 "target": entry.target, "verb": entry.verb, "principal": entry.principal,
                 "branch": entry.branch, "outcome": outcome
             }));
@@ -314,7 +411,7 @@ impl Client {
         reserved: bool,
     ) -> Result<LabeledOutcome> {
         let entry = Entry {
-            client_event_id: hex::encode(id),
+            client_event_id: id,
             deployment: self.deployment.to_string(),
             principal: self.principal.to_string(),
             timestamp: now(),
@@ -324,15 +421,15 @@ impl Client {
             args,
             instances,
             branch: self.branch,
-            request: hex::encode(&bytes),
+            request: bytes,
         };
         let journal = self.journal.clone();
         let entry = tokio::task::spawn_blocking(move || -> Result<_> {
-            journal.publish(&format!("{}.json", entry.client_event_id), &entry, false)?;
+            journal.publish_entry(&entry)?;
             Ok(entry)
         })
         .await??;
-        self.transmit(entry, bytes, false).await
+        self.transmit(entry, false).await
     }
 
     fn entry(&self, id: Id) -> Result<Entry> {
@@ -361,7 +458,7 @@ impl Client {
         let Some(entry) = self.optional_entry(id)? else {
             return Ok(None);
         };
-        let created = match ClientMessage::decode_scoped(&hex::decode(&entry.request)?) {
+        let created = match ClientMessage::decode_scoped(&entry.request) {
             Ok((ClientMessage::Event(event), _, _)) => event.created_at_ms as u64,
             _ => entry.timestamp,
         };
@@ -383,14 +480,15 @@ impl Client {
         let path = self
             .journal
             .0
-            .join(format!("{}.receipt", entry.client_event_id));
+            .join(format!("{}.receipt", hex::encode(entry.client_event_id)));
         let file = match File::open(path) {
             Ok(file) => file,
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e.into()),
         };
         let receipt: Json = serde_json::from_reader(file)?;
-        if receipt["client_event_id"] != entry.client_event_id || receipt["address"] != entry.target
+        if receipt["client_event_id"] != hex::encode(entry.client_event_id)
+            || receipt["address"] != entry.target
         {
             return Err(ClientError::Journal("Journal receipt mismatch".into()).into());
         }
@@ -408,9 +506,8 @@ impl Client {
         if now().saturating_sub(entry.timestamp) >= self.retry_window_ms {
             return Err(usage("Retry window elapsed").into());
         }
-        let bytes = hex::decode(&entry.request)?;
         self.resolve_instances(&entry).await?;
-        self.transmit(entry, bytes, true).await
+        self.transmit(entry, true).await
     }
 
     // Session naming rights expire on disconnect. Resolve the exact IDs from
@@ -456,7 +553,7 @@ impl Client {
         let entry = self.entry(id)?;
         if entry.verb == "save"
             && matches!(
-                SourceMessage::decode_with(&hex::decode(&entry.request)?),
+                SourceMessage::decode_with(&entry.request),
                 Some((SourceMessage::SavePattern { .. }, _))
             )
         {
@@ -472,7 +569,7 @@ impl Client {
 
     async fn query_entry(&mut self, entry: &Entry, id: Id) -> Result<LabeledOutcome> {
         let Ok((ClientMessage::Event(event), _, branch)) =
-            ClientMessage::decode_scoped(&hex::decode(&entry.request)?)
+            ClientMessage::decode_scoped(&entry.request)
         else {
             return Err(usage(
                 "Only verb calls support outcome. Use replay for save, create or set-root.",
@@ -547,7 +644,7 @@ impl Client {
     }
 
     fn annotate(entry: &Entry, result: &mut Json) -> Result<()> {
-        result["client_event_id"] = json!(entry.client_event_id);
+        result["client_event_id"] = json!(hex::encode(entry.client_event_id));
         result["address"] = json!(entry.target);
         if entry.reserved && result["status"] == "committed" {
             let address = parse_lenient(&entry.target, None)?;
@@ -573,16 +670,16 @@ impl Client {
             result["status"].as_str(),
             Some("busy" | "admitted" | "not-recorded")
         ) {
-            let name = &entry.client_event_id;
-            let lock = journal.lock_entry(name)?;
-            let current = Journal::read_entry(name, &lock)?;
+            let name = hex::encode(entry.client_event_id);
+            let lock = journal.lock_entry(&name)?;
+            let current = Journal::read_entry(&name, &lock)?;
             if current.timestamp != entry.timestamp || current.request != entry.request {
                 return Err(ClientError::Journal(
                     "Journal request changed during settlement".into(),
                 )
                 .into());
             }
-            let name = format!("{}.receipt", entry.client_event_id);
+            let name = format!("{name}.receipt");
             let previous = journal.0.join(&name);
             if previous.try_exists()? {
                 let old: Json = serde_json::from_reader(File::open(previous)?)?;
@@ -590,7 +687,10 @@ impl Client {
                     return Ok(());
                 }
             }
-            journal.publish(&name, result, true)?;
+            journal.publish(&name, true, |file| {
+                serde_json::to_writer(file, result)?;
+                Ok(())
+            })?;
         }
         Ok(())
     }
@@ -618,16 +718,12 @@ impl Client {
         Ok((Key::Request(id), bytes))
     }
 
-    async fn transmit(
-        &mut self,
-        entry: Entry,
-        bytes: Vec<u8>,
-        replay: bool,
-    ) -> Result<LabeledOutcome> {
+    async fn transmit(&mut self, entry: Entry, replay: bool) -> Result<LabeledOutcome> {
         let address = parse_lenient(&entry.target, None)?;
-        let id = fixed::<32>(&entry.client_event_id)?;
+        let id = entry.client_event_id;
+        let bytes = &entry.request;
         let space_id = space(&address)?;
-        let (event, designation) = match ClientMessage::decode_scoped(&bytes) {
+        let (event, designation) = match ClientMessage::decode_scoped(bytes) {
             Ok((ClientMessage::Event(m), _, branch))
                 if m.client_event_id == id
                     && m.space == space_id
@@ -654,7 +750,7 @@ impl Client {
             _ => (None, false),
         };
         let mut needs_edits = false;
-        let create = Create::decode(&bytes);
+        let create = Create::decode(bytes);
         let is_create = create.is_some();
         let key = if event.is_some() || designation {
             Key::Event(id)
@@ -666,7 +762,7 @@ impl Client {
             }
             Key::Request(create.request_id)
         } else {
-            let Some((request, options)) = SourceMessage::decode_with(&bytes) else {
+            let Some((request, options)) = SourceMessage::decode_with(bytes) else {
                 return Err("Invalid journal request".into());
             };
             let SourceMessage::SavePattern {
@@ -688,6 +784,7 @@ impl Client {
             }
             Key::Request(request_id)
         };
+        let bytes = bytes.clone();
         let (key, bytes) = if replay {
             self.reissue(key, bytes)?
         } else {
@@ -713,7 +810,7 @@ impl Client {
                     return Err(e);
                 }
                 next.resolve_instances(&entry).await?;
-                let (key, bytes) = next.reissue(key, hex::decode(&entry.request)?)?;
+                let (key, bytes) = next.reissue(key, entry.request.clone())?;
                 let reply = next.exchange(key, bytes).await?;
                 *self = next;
                 reply
@@ -770,9 +867,8 @@ mod tests {
     use super::*;
 
     fn settled(journal: &Journal, id: Id) -> Result<()> {
-        let name = hex::encode(id);
         let entry = Entry {
-            client_event_id: name.clone(),
+            client_event_id: id,
             deployment: String::new(),
             principal: String::new(),
             timestamp: now(),
@@ -782,10 +878,64 @@ mod tests {
             args: Json::Null,
             instances: vec![],
             branch: None,
-            request: "00".into(),
+            request: vec![0],
         };
-        journal.publish(&format!("{name}.json"), &entry, false)?;
+        journal.publish_entry(&entry)?;
         Client::settle(journal, &entry, &mut json!({"status":"committed"}))
+    }
+
+    #[test]
+    fn journal_persists_the_original_request_bytes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let id = [7; 32];
+        let entry = Entry {
+            client_event_id: id,
+            deployment: "deployment".into(),
+            principal: "principal".into(),
+            timestamp: u64::MAX,
+            target: "target".into(),
+            verb: "add".into(),
+            reserved: true,
+            args: json!({"field":"added"}),
+            instances: vec!["one".into(), "two".into()],
+            branch: Some(0),
+            request: ClientMessage::DesignateRoot {
+                client_event_id: id.to_vec(),
+                space: vec![0xff; 32],
+                instance: Some(vec![0x80; 32]),
+            }
+            .encode()?,
+        };
+        journal.publish_entry(&entry)?;
+        let path = dir.path().join(format!("{}.entry", hex::encode(id)));
+        let mut bytes = fs::read(&path)?;
+        let mut payload = Reader::payload(bytes.strip_prefix(Entry::HEADER).unwrap());
+        assert_eq!(blob(&mut payload).unwrap(), entry.request);
+        assert_eq!(journal.load(id)?, entry);
+        assert!(journal.publish_entry(&entry).is_err());
+        assert!(matches!(
+            Journal::read_entry(&hex::encode([8; 32]), &File::open(path)?),
+            Err(ClientError::Journal(_))
+        ));
+        assert!(Entry::decode(&bytes[..bytes.len() - 1]).is_err());
+        bytes.push(0);
+        assert!(Entry::decode(&bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn incompatible_journal_entries_keep_their_event_ids_reserved() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let journal = Journal(dir.path().to_owned());
+        let id = [8; 32];
+        fs::write(dir.path().join(format!("{}.json", hex::encode(id))), "{}")?;
+        assert!(matches!(journal.load(id), Err(ClientError::Journal(_))));
+        assert!(matches!(
+            settled(&journal, id).unwrap_err().downcast_ref(),
+            Some(ClientError::JournalAlreadyUsed(_))
+        ));
+        Ok(())
     }
 
     #[test]
@@ -796,7 +946,7 @@ mod tests {
             settled(&journal, [n; 32])?;
         }
         // Model a directory entry whose request is already gone at lock time.
-        fs::remove_file(dir.path().join(format!("{}.json", hex::encode([0; 32]))))?;
+        fs::remove_file(dir.path().join(format!("{}.entry", hex::encode([0; 32]))))?;
         let busy = journal.lock_entry(&hex::encode([1; 32]))?;
         let removed = std::thread::scope(|scope| -> ClientResult<_> {
             let other = scope.spawn(|| journal.prune_settled(Some(Duration::ZERO)));

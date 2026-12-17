@@ -30,7 +30,7 @@ const native =
   (await Deno.permissions.query({ name: "run", command: "cargo" })).state ===
     "granted";
 const here = fromFileUrl(new URL(".", import.meta.url));
-const core = fromFileUrl(new URL("../../../../runtime/core/", import.meta.url));
+const core = fromFileUrl(new URL("../../../runtime/core/", import.meta.url));
 
 /** Builds and verifies the locked Home plan and links the test to the same core. */
 async function build(dir: string) {
@@ -782,6 +782,8 @@ fn main() {
                         max_uses: 1,
                         expires_at_ms: expires.parse().unwrap(),
                         note,
+                        space_name: None,
+                        inviter_name: None,
                         secret: None,
                     }),
                 );

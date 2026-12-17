@@ -69,8 +69,8 @@ browser Wasm in the shared scratch directory. Both Chrome tests use
 `--use-mock-keychain --password-store=basic`.
 
 ```sh
-h=base/pattern-language/fidelity/home
-chat=base/pattern-language/fidelity/fabrichat
+h=base/pattern-language/home
+chat=base/pattern-language/fabrichat
 bash "$chat/run.sh" browser read
 work="$PWD/$chat/.work"
 export CARGO_TARGET_DIR="$work/target" TMPDIR="$work" PATH="$work/bin:$PATH"

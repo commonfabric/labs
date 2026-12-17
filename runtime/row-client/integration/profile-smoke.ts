@@ -11,15 +11,15 @@ import { buildConversation } from "./fabrichat-browser.ts";
 
 /** Installs three independent Rust roots with no local identity bindings. */
 async function prepare(dir: string) {
-  const fidelity = resolve(
+  const patternLanguage = resolve(
     import.meta.dirname!,
-    "../../../base/pattern-language/fidelity",
+    "../../../base/pattern-language",
   );
   for (
     const [name, folder] of [["profile", "profile"], ["poll", "lunch-poll"]]
   ) {
     await build(
-      resolve(fidelity, folder, "main.tsx"),
+      resolve(patternLanguage, folder, "main.tsx"),
       dir + "/" + name,
       undefined,
       undefined,
