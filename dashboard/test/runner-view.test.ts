@@ -1622,6 +1622,32 @@ describe("runner-view", () => {
       expect(badgeOf(elements)).toEqual(LIVE);
     });
 
+    it("shows nothing it knew of the runners once its socket closes, no idle runner and no count of machine runners, and the board as before once a new socket opens", async () => {
+      const elements = mount();
+      const { opened } = await follow(elements);
+      const spot = (name: string): Runner => ({ owner: "acme", name, labels: ["self-hosted", "Linux", "X64", "cf-spot"], online: true, outOfService: false });
+      const strong = () => outlines(elements.chrome).filter((ring) => ring.color === "#202020").length;
+      const counts = () => texts(elements.chrome).some(({ text }) => text.includes("machine runner"));
+      const headings = () => texts(elements.chrome).map(({ text }) => text).filter((text) => text === "ci-mac-01" || text === "cf-spot");
+      opened[0][1].deliver(snapshot([job(1, 3, { runner: "ci-mac-01-1" })], { runners: [...RUNNERS, spot("ci-runner-a"), spot("ci-runner-b")] }));
+      browser.frameUntil(() => browser.framesAsked === 0);
+      expect([strong() > 0, counts()]).toEqual([true, true]);
+      const before = headings();
+      const idleAt = () => outlines(elements.chrome).filter((ring) => ring.color === "#202020").map(({ x, y }) => [x, y]);
+      const idleBefore = idleAt();
+
+      opened[0][1].drop();
+      browser.frameUntil(() => browser.framesAsked === 0);
+      expect([strong(), counts()]).toEqual([0, false]);
+
+      // A new socket's snapshot shows the board as before the old one closed,
+      // `ci-runner-b` in its place though `ci-runner-a` has gone.
+      await opened[1][1].listening;
+      opened[1][1].deliver(snapshot([], { runners: [...RUNNERS, spot("ci-runner-b")] }));
+      browser.frameUntil(() => browser.framesAsked === 0);
+      expect([headings(), idleAt()]).toEqual([before, idleBefore.slice(1)]);
+    });
+
     it("shows the first snapshot afresh, and animates later ones, sending off the jobs they end", async () => {
       const elements = mount();
       const { view, opened } = await follow(elements);

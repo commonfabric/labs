@@ -1168,13 +1168,15 @@ that has left 64 MiB of messages unread, and refuses a socket while 64 are open.
 A page served by another version of the server reloads. Beside the page's name,
 the badge the dashboard's other live pages carry says LIVE while the page is
 connected to the server and OFFLINE otherwise. A page whose socket closes shows
-no jobs, since it no longer knows which are queued or running. It opens the
-socket again at once if the socket had carried anything, and otherwise looks
-again every fifteen seconds, as the main dashboard page looks at its stream. The
-server says it is still there on each tick, every fifteen seconds, so a page
-gives up on a socket that has carried nothing for forty-five, as one left open
-after the computer slept does, or that has not opened in that time, and opens
-another.
+no jobs and no runners, since it no longer knows which jobs are queued or
+running or which runners are idle or online. The next socket's snapshot shows
+the board's pools, boxes and machines where they were before the socket closed.
+It opens the socket again at once if the socket had carried anything, and
+otherwise looks again every fifteen seconds, as the main dashboard page looks at
+its stream. The server says it is still there on each tick, every fifteen
+seconds, so a page gives up on a socket that has carried nothing for forty-five,
+as one left open after the computer slept does, or that has not opened in that
+time, and opens another.
 
 At the end of the line that holds the page's name, a status line says whether
 the relay is connected. While it is, a chart beside that has a bar for each
