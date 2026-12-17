@@ -13,8 +13,10 @@ impl Frame {
         for binding in self.env.values_mut() {
             let value = match binding {
                 Binding::Local(value) | Binding::Mutable(_, value)
-                    if collection.allocation.is_some()
-                        && value.allocation == collection.allocation =>
+                    if !value
+                        .allocations
+                        .ids
+                        .is_disjoint(&collection.allocations.ids) =>
                 {
                     value
                 }
@@ -227,7 +229,7 @@ impl<'a> Lower<'a, '_> {
         if let Some(v) = initial {
             let mut result = f.push(v.ty, op, trace);
             if fold_start.is_none() {
-                result.allocation = v.allocation;
+                result.allocations = v.allocations;
             }
             Ok(Some(result))
         } else {
@@ -1052,7 +1054,7 @@ impl<'a> Lower<'a, '_> {
             && matches!(receiver.as_ref(), Ty::Array(_, crate::types::Mode::Mutable))
             && let TypeDef::Array { element } = self.plan.types[array.ty.0 as usize]
         {
-            if array.allocation.is_none() {
+            if !array.allocations.all_local {
                 return Err(f.fail("use `push` on a local array or assign a new array to state"));
             }
             let values = args
@@ -1113,7 +1115,7 @@ impl<'a> Lower<'a, '_> {
             };
             let mut result = f.push(ty, op, array.trace);
             if matches!(name, "set" | "add") {
-                result.allocation = array.allocation;
+                result.allocations = array.allocations;
             }
             return Ok(result);
         }

@@ -2,14 +2,27 @@
 //! arguments and calls receive captured values before authored arguments.
 use super::*;
 use commonfabric_core_oplib::profile::BootstrapLibraryOp as Op;
+use std::{cell::Cell, rc::Rc};
+
+#[derive(Clone, Default)]
+pub(super) struct Allocations {
+    pub ids: Set<usize>,
+    pub all_local: bool,
+}
+
+impl Allocations {
+    fn merge(&mut self, other: &Self) {
+        self.ids.extend(&other.ids);
+        self.all_local &= other.all_local;
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct Value {
     pub id: ValueId,
     pub ty: TypeId,
     pub trace: Trace,
-    // Local collection allocation shared by aliases and mutator results.
-    pub allocation: Option<ValueId>,
+    pub allocations: Allocations,
 }
 
 #[derive(Clone)]
@@ -48,6 +61,8 @@ pub(super) struct Frame {
     pub returns: Option<TypeId>,
     pub inline_callback: bool,
     pub in_loop: bool,
+    // Sibling blocks reuse value slots, so collection identities span the function.
+    next_allocation: Rc<Cell<usize>>,
     pub assigned: Set<LocalId>,
     pub ready: Set<InputId>,
 }
@@ -69,6 +84,7 @@ impl Frame {
             inline_callback: false,
             in_loop: false,
             ready: Set::new(),
+            next_allocation: Rc::default(),
             assigned: Set::new(),
             env: Map::new(),
             slots: Map::new(),
@@ -91,22 +107,29 @@ impl Frame {
             id,
             ty,
             trace: Trace::new(),
-            allocation: None,
+            allocations: Default::default(),
         }
     }
 
     pub fn push(&mut self, ty: TypeId, operation: Operation, trace: Trace) -> Value {
         let id = ValueId(self.types.len() as u32);
         self.types.push(ty);
-        let allocation = match operation {
+        let allocations = match operation {
             Operation::ArrayNew { .. }
             | Operation::ArrayConcat { .. }
             | Operation::ArraySlice { .. }
             | Operation::SetValues { .. }
             | Operation::MapEntries { .. }
             | Operation::SetNew { .. }
-            | Operation::MapNew { .. } => Some(id),
-            _ => None,
+            | Operation::MapNew { .. } => {
+                let site = self.next_allocation.get();
+                self.next_allocation.set(site + 1);
+                Allocations {
+                    ids: Set::from([site]),
+                    all_local: true,
+                }
+            }
+            _ => Allocations::default(),
         };
         self.block.instructions.push(Instruction {
             operation,
@@ -116,7 +139,7 @@ impl Frame {
             id,
             ty,
             trace,
-            allocation,
+            allocations,
         }
     }
 
@@ -129,9 +152,7 @@ impl Frame {
                 (Binding::Mutable(id, target), Some(Binding::Mutable(other, value)))
                     if id == other =>
                 {
-                    if target.allocation != value.allocation {
-                        target.allocation = None;
-                    }
+                    target.allocations.merge(&value.allocations);
                     target.trace.extend(value.trace.iter().cloned())
                 }
                 (Binding::Local(target), Some(Binding::Local(value))) if target.id == value.id => {
@@ -885,7 +906,7 @@ impl<'a> Lower<'a, '_> {
                 Binding::Local(v) => Ok(v),
                 Binding::Mutable(local, v) => {
                     let mut read = f.push(v.ty, Operation::LocalGet { local }, v.trace);
-                    read.allocation = v.allocation;
+                    read.allocations = v.allocations;
                     Ok(read)
                 }
                 Binding::EventPath(name, path) => {
@@ -1489,6 +1510,7 @@ impl<'a> Lower<'a, '_> {
             inline_callback: f.inline_callback,
             in_loop: f.in_loop,
             ready: f.ready.clone(),
+            next_allocation: f.next_allocation.clone(),
             assigned: Set::new(),
         };
         inner
@@ -1522,13 +1544,18 @@ impl<'a> Lower<'a, '_> {
         span: Span,
     ) -> Result<Value> {
         let condition = self.truthy(f, condition)?;
-        let missing = branches.iter().any(|e| self.undefined(f, e));
+        let joined = self.graph.checked(&f.file, span)?;
+        let optional = if matches!(joined, Ty::Optional(_)) {
+            Some(self.scalar(&joined.clone())?)
+        } else {
+            None
+        };
         let mut branch_value = |index, branch: &'a Expression<'a>| -> Result<_> {
             let mut inner = self.branch_frame(f, index)?;
             inner.branch.extend(condition.trace.iter().cloned());
             self.narrow_wish(&mut inner, test, index == 0)?;
             let value = if self.undefined(f, branch) {
-                let ty = self.scalar(&self.graph.checked(&f.file, span)?.clone())?;
+                let ty = optional.ok_or_else(|| f.fail("expected an optional result"))?;
                 inner.push(ty, Operation::OptionalNone, Trace::new())
             } else if f.path.is_empty()
                 && let Expression::CallExpression(call) = branch.get_inner_expression()
@@ -1547,23 +1574,23 @@ impl<'a> Lower<'a, '_> {
                 let ty = self.scalar(&Ty::Record(fields.clone()))?;
                 self.expected(&mut inner, branch, ty)?
             } else {
-                let value = self.expr(&mut inner, branch)?;
-                if matches!(
-                    self.plan.types[value.ty.0 as usize],
-                    TypeDef::Optional { .. }
-                ) && self
+                self.expr(&mut inner, branch)?
+            };
+            let value = if let Some(ty) = optional {
+                let source = self
                     .graph
                     .checked(&f.file, branch.get_inner_expression().span())?
-                    .printable()
-                {
-                    self.present(&mut inner, value)?
-                } else {
-                    value
-                }
-            };
-            let value = if missing {
-                let ty = self.optional(value.ty);
-                self.cast_value(&mut inner, value, ty, branch.span())?
+                    .clone();
+                self.convert_checked_value(&mut inner, value, ty, Some(&source))?
+            } else if matches!(
+                self.plan.types[value.ty.0 as usize],
+                TypeDef::Optional { .. }
+            ) && self
+                .graph
+                .checked(&f.file, branch.get_inner_expression().span())?
+                .printable()
+            {
+                self.present(&mut inner, value)?
             } else {
                 value
             };
@@ -1616,10 +1643,8 @@ impl<'a> Lower<'a, '_> {
             },
             trace,
         );
-        // Only captured allocations have the same identity in both arms.
-        if a.allocation == b.allocation {
-            result.allocation = a.allocation.filter(|id| *id < result.id);
-        }
+        result.allocations = a.allocations;
+        result.allocations.merge(&b.allocations);
         Ok(result)
     }
 
@@ -2873,7 +2898,7 @@ impl<'a> Lower<'a, '_> {
                         id,
                         ty: f.types[id.0 as usize],
                         trace: Trace::new(),
-                        allocation: None,
+                        allocations: Default::default(),
                     }
                 }
                 (Some(record), None) => self.member(f, record.clone(), key, span)?,

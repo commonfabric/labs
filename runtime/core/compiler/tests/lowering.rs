@@ -6234,8 +6234,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     }
 }
 
-#[test]
-fn collection_writes_keep_inputs_through_chains_and_conditional_arms() {
+fn check_collection_write(inputs: &[&str], body: &str) {
     let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
 type State = { found: { active: boolean }[] };
 type Event = { mode: "closed" | "open"; pick: boolean };
@@ -6244,6 +6243,23 @@ const add = handler<Event, State>(({ mode, pick }, s) => {
   BODY
 });
 export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(&source.replace("BODY", body)));
+    let flow = compiled
+        .flows
+        .iter()
+        .find(|flow| flow.sink == "write to found")
+        .expect("write to found");
+    for name in ["mode", "pick"] {
+        assert_eq!(
+            flow.value.iter().any(|input| input.read == name),
+            inputs.contains(&name),
+            "{body}: {name}"
+        );
+    }
+}
+
+#[test]
+fn collection_writes_keep_inputs_through_chains_and_conditional_arms() {
     for body in [
         r#"const modes = new Set<string>();
   modes.add("closed").add(draft.mode);
@@ -6251,18 +6267,61 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         r#"let modes = new Map<string, string>();
   modes.set("first", "closed").set("next", draft.mode);
   s.found.push({ active: modes.get("next") === "open" });"#,
+    ] {
+        check_collection_write(&["mode"], body);
+    }
+    check_collection_write(
+        &["mode", "pick"],
         r#"const modes = new Set<string>();
   const result = pick ? modes.add(draft.mode) : modes.add("closed");
   s.found.push({ active: modes.has("open") });"#,
-    ] {
-        let (compiled, _) = accepted(&request(&source.replace("BODY", body)));
-        assert!(
-            compiled.flows.iter().any(|flow| {
-                flow.sink == "write to found" && flow.value.iter().any(|input| input.read == "mode")
-            }),
-            "{body}"
+    );
+}
+
+#[test]
+fn conditional_set_keeps_chained_add_inputs() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"const modes = pick ? new Set<string>() : new Set<string>();
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: modes.has("open") });"#,
+    );
+}
+
+#[test]
+fn conditional_map_keeps_chained_set_inputs() {
+    check_collection_write(
+        &["mode", "pick"],
+        r#"let modes = pick ? new Map<string, string>() : new Map<string, string>();
+  modes.set("first", "closed").set("next", draft.mode);
+  s.found.push({ active: modes.get("next") === "open" });"#,
+    );
+}
+
+#[test]
+fn conditional_alias_writes_reach_both_original_collections() {
+    for alias in ["left", "right"] {
+        check_collection_write(
+            &["mode", "pick"],
+            &r#"const left = new Set<string>();
+  const right = new Set<string>();
+  const modes = pick ? left : right;
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: ALIAS.has("open") });"#
+                .replace("ALIAS", alias),
         );
     }
+}
+
+#[test]
+fn conditional_writes_leave_unrelated_collections_alone() {
+    check_collection_write(
+        &[],
+        r#"const modes = pick ? new Set<string>() : new Set<string>();
+  const other = new Set<string>();
+  modes.add("closed").add(draft.mode);
+  s.found.push({ active: other.has("open") });"#,
+    );
 }
 
 #[test]
@@ -6277,6 +6336,7 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         r#"s.titles.push("x");"#,
         r#"const titles = s.titles; titles.push("x");"#,
         r#"const length = s.titles.push("x");"#,
+        r#"const titles = s.titles.length ? s.titles : ["local"]; titles.push("x");"#,
     ] {
         let error = refused(&request(&source.replace("BODY", body)), "PLAN-61");
         assert!(error.message.contains("local array"), "{error:?}");
@@ -6296,4 +6356,61 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
     assert!(compiled.flows.iter().any(|flow| {
         flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "mode")
     }));
+}
+
+#[test]
+fn optional_fallback_keeps_both_inputs() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title?: string }[] };
+const add = handler<{ note?: string; backup?: string }, State>(({ note, backup }, s) => {
+  s.items.push({ title: note ? PRESENT : backup });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for present in ["note", "String(note)"] {
+        let (compiled, _) = accepted(&request(&source.replace("PRESENT", present)));
+        for name in ["note", "backup"] {
+            assert!(compiled.flows.iter().any(|flow| {
+                flow.sink == "write to items" && flow.value.iter().any(|input| input.read == name)
+            }));
+        }
+    }
+}
+
+#[test]
+fn guarded_string_results_accept_required_fallbacks() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title: string }[] };
+const add = handler<{ note?: string }, State>(({ note }, s) => {
+  s.items.push({ title: note ? PRESENT : "fallback" });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for present in ["note", "String(note)"] {
+        accepted(&request(&source.replace("PRESENT", present)));
+    }
+}
+
+#[test]
+fn optional_singleton_enum_columns_keep_the_source_input() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { mode?: "closed" | "open" }[] };
+const add = handler<{ mode?: "open" }, State>(({ mode }, s) => {
+  const draft: { mode?: "open" } = { mode };
+  s.items.push({ mode: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "mode")
+    }));
+}
+
+#[test]
+fn optional_enum_columns_accept_only_the_cases_left_by_a_guard() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { mode?: "closed" | "open" }[] };
+const add = handler<{ mode: "archived" | "closed" | "open" }, State>(({ mode }, s) => {
+  if (mode !== "archived") s.items.push({ mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    accepted(&request(source));
 }

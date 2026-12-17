@@ -305,7 +305,12 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Optional { value } => value,
             _ => v.ty,
         };
-        if matches!(self.plan.types[source.0 as usize], TypeDef::String)
+        // A guard can restrict a source enum to fewer cases than its plan type.
+        if source != payload
+            && matches!(
+                self.plan.types[source.0 as usize],
+                TypeDef::String | TypeDef::Enum { .. }
+            )
             && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. })
             && let Some(checked) = checked
         {
@@ -852,16 +857,10 @@ impl<'a> Lower<'a, '_> {
             }
             return Ok(f.push(ty, Operation::ArrayNew { elements }, trace));
         }
-        let mut v = self.expr(f, e)?;
-        if v.ty != payload
-            && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. })
-            && matches!(
-                self.plan.types[v.ty.0 as usize],
-                TypeDef::String | TypeDef::Enum { .. }
-            )
-        {
+        let v = self.expr(f, e)?;
+        if v.ty != ty && matches!(self.plan.types[payload.0 as usize], TypeDef::Enum { .. }) {
             let checked = self.graph.checked(&f.file, e.span())?.clone();
-            v = self.enum_initializer(f, v, payload, &checked)?;
+            return self.convert_checked_value(f, v, ty, Some(&checked));
         }
         self.cast_value(f, v, ty, e.span())
     }

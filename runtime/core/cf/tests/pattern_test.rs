@@ -2513,3 +2513,32 @@ export const rows = test("singleton case", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn pushes_optional_singleton_fields_into_enum_columns() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { mode?: "closed" | "open" }[] };
+const add = handler<{}, State>((_, s) => {
+  const draft: { mode?: "open" } = { mode: "open" };
+  s.items.push({ mode: draft.mode });
+});
+const empty = handler<{}, State>((_, s) => {
+  const draft: { mode?: "open" } = {};
+  s.items.push({ mode: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), empty: empty(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("optional singleton case", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sends(app.empty, {}),
+    ada.sees(app.items, [{ mode: "open" }, { mode: undefined }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
