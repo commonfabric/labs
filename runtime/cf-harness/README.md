@@ -295,12 +295,24 @@ What works today:
     call posts that label to the host as `ifc`, which the host promises to check
     against the real target, store and return on later reads. The label is the
     model context's observations joined with `cfc.promptConfidentiality`, the
-    label the run manifest declares for the prompt; it is unknown, and the write
-    is refused with `cfc_enforce_explicit_write_label_unknown`, when the
-    manifest declares none or the run has read an answer labeled only by its
-    query, and a label that does not fit is refused with
-    `cfc_enforce_explicit_write_exceeds_sink`. A write admitted this way may
-    have been asked for by text the run read; its label is what keeps that
+    label the run manifest declares for the prompt, fixed when the run starts (a
+    resume under another one is refused), and its integrity is the prompt slot's
+    `PromptSlotInfluence` atom. It is unknown, and under `enforce-explicit` the
+    write is refused with `cfc_enforce_explicit_write_label_unknown`, when the
+    manifest declares none or the model context holds an observation whose label
+    was assumed: an answer with neither `ifc` nor declared `reads`, a retrieval
+    row labeled only by its query, a `loom_inspect` or `loom_authoring_context`
+    result, or a child run or earlier chat turn that held one. A label that does
+    not fit is refused under `enforce-explicit` with
+    `cfc_enforce_explicit_write_exceeds_sink`. Under `observe` neither is
+    refused: such a write from a slot that is not a direct command runs with
+    `cfc_observe_requires_direct_command` and a warning. Where the label is
+    unknown a direct-command or `observe` write still runs and posts
+    `ifc: "unknown"`, and the host stores nothing lower than the target's
+    declared label. Refusing every later write once the label is unknown is a
+    temporary limit: CFS still has commands that declare no reads and retrieval
+    rows that carry no label, and it lifts as they do. A write admitted this way
+    may have been asked for by text the run read; its label is what keeps that
     text's readers from widening. A side effect, a command with no sink, a sink
     that requires integrity (the model context does not accumulate the integrity
     of what the run read), and every call under `enforce-strict` still need a

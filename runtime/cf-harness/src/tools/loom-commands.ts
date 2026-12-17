@@ -447,6 +447,8 @@ export type RunCommandCallOutput =
       version: 1;
       observedLabel?: IFCLabel;
       reads?: HarnessCfcModelContextRead[];
+      /** Present when the answer was labeled by its query alone. */
+      labelAssumed?: true;
     };
   }
   | {
@@ -477,6 +479,8 @@ export interface RunCommandBatchOutput {
     version: 1;
     observedLabel?: IFCLabel;
     reads?: HarnessCfcModelContextRead[];
+    /** Present when an executed call's answer was labeled by its query. */
+    labelAssumed?: true;
   };
 }
 
@@ -925,18 +929,21 @@ const sendCall = async (
   }
   // A command that declares a sink is sent the label of what the call
   // writes, so the host can check it against the place it really writes
-  // and store it there (`LoomCommandEntry.sink`).
+  // and store it there (`LoomCommandEntry.sink`), or is told the label is
+  // not known, whichever slot asked for the call.
   const answered = await runLoomCommand(config, {
     ...invocation,
     args: resolved,
     ...(entry?.sink !== undefined
       ? {
-        ifc: {
-          confidentiality: [
-            ...(context.toolInputCfcLabel?.confidentiality ?? []),
-          ],
-          integrity: [...(context.toolInputCfcLabel?.integrity ?? [])],
-        },
+        ifc: context.cfcLabelKnown?.() === true
+          ? {
+            confidentiality: [
+              ...(context.toolInputCfcLabel?.confidentiality ?? []),
+            ],
+            integrity: [...(context.toolInputCfcLabel?.integrity ?? [])],
+          }
+          : "unknown" as const,
       }
       : {}),
   }, context.signal);
@@ -1049,7 +1056,6 @@ const measureAnswer = async (
       : labelOfReads(reads, context.toolInputCfcLabel),
     context,
   );
-  if (measured.assumed) context.noteCfcLabelAssumed?.();
   const observedLabel = mergeConfidentialityOnlyLabels(measured.labels);
   const [entry] = measured.entries;
   return {
@@ -1064,6 +1070,7 @@ const measureAnswer = async (
       ...(Array.isArray(reads) && entry?.status === "admitted"
         ? { reads }
         : {}),
+      ...(measured.assumed ? { labelAssumed: true as const } : {}),
     },
   };
 };
@@ -1403,6 +1410,9 @@ const measureBatch = async (
       ...(declaring.length > 0
         ? { reads: declaring.flatMap((result) => result.cfc.reads ?? []) }
         : {}),
+      ...(executed.some((result) => result.cfc.labelAssumed === true)
+        ? { labelAssumed: true as const }
+        : {}),
     },
   };
 };
@@ -1423,7 +1433,8 @@ export const loomCommandModelContextObservation = (
     !isRecord(output) ||
     (output.status !== "executed" && output.status !== "batch") ||
     !isRecord(output.cfc) ||
-    (output.cfc.observedLabel === undefined && output.cfc.reads === undefined)
+    (output.cfc.observedLabel === undefined &&
+      output.cfc.reads === undefined && output.cfc.labelAssumed !== true)
   ) {
     return undefined;
   }
@@ -1444,6 +1455,9 @@ export const loomCommandModelContextObservation = (
     label: (observedLabel ?? { confidentiality: [] }) as IFCLabel,
     ...(output.truncated === true ? { truncated: true } : {}),
     ...(reads !== undefined ? { reads } : {}),
+    ...(output.cfc.labelAssumed === true
+      ? { labelAssumed: true as const }
+      : {}),
   };
 };
 

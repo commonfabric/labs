@@ -146,6 +146,7 @@ import {
 import {
   createHarnessCfcModelContextInputLabels,
   type HarnessCfcModelContext,
+  harnessCfcModelContextLabelAssumed,
   type HarnessCfcModelContextObservationInput,
   mergeConfidentialityOnlyLabels,
 } from "./contracts/cfc-model-context.ts";
@@ -2996,7 +2997,8 @@ export class CfHarnessEngine {
    * what the run read but not its integrity. `unknown`: the label of what
    * the call writes is not known, because the host declared no label for
    * the run's prompt (`LoomRunManifestCfc.promptConfidentiality`) or an
-   * answer reached the model labeled only by its query (`cfcLabelAssumed`).
+   * answer reached the model labeled only by its query
+   * (`harnessCfcModelContextLabelAssumed`).
    * `exceeds`: the label of the call's input (`toolInputCfcLabel`: the
    * prompt's declared confidentiality, everything the model context has
    * observed, and the prompt slot's influence) does not fit the place's
@@ -3014,12 +3016,7 @@ export class CfHarnessEngine {
       this.#createToolContext(signal, false),
     );
     if (sink === undefined || sink.integrity.length > 0) return "none";
-    if (
-      this.#runState.runManifest?.cfc?.promptConfidentiality === undefined ||
-      this.#runState.cfcLabelAssumed === true
-    ) {
-      return "unknown";
-    }
+    if (!this.#cfcLabelKnown()) return "unknown";
     return cfcObservationFitsCeiling(
         this.#researchTaskCfcLabel()?.confidentiality ?? [],
         sink.confidentiality,
@@ -3416,6 +3413,13 @@ export class CfHarnessEngine {
     return invocation;
   }
 
+  /** See `HarnessToolContext.cfcLabelKnown`. */
+  #cfcLabelKnown(): boolean {
+    return this.#runState.runManifest?.cfc?.promptConfidentiality !==
+        undefined &&
+      !harnessCfcModelContextLabelAssumed(this.#runState.cfcModelContext);
+  }
+
   #researchTaskCfcLabel(): IFCLabel | undefined {
     const paths: readonly HarnessCfcInvocationInputLabelPath[] = [[
       "args",
@@ -3571,15 +3575,7 @@ export class CfHarnessEngine {
       researchRuns: this.#runState.researchRuns ?? [],
       researchGoal: this.#runState.researchGoal,
       wellKnownGrants: this.#runState.wellKnownGrants ?? [],
-      noteCfcLabelAssumed: () => {
-        if (this.#runState.cfcLabelAssumed !== true) {
-          this.#runState = patchHarnessRunState(
-            this.#runState,
-            { cfcLabelAssumed: true },
-            this.#now(),
-          );
-        }
-      },
+      cfcLabelKnown: () => this.#cfcLabelKnown(),
       ...(researchTaskCfcLabel !== undefined
         ? {
           researchTaskCfcLabel,

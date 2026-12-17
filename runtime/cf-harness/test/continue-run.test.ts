@@ -1342,6 +1342,31 @@ describe("continue-run", () => {
     expect(errors.join("")).toContain("read ceiling mismatch");
     expect(requests).toHaveLength(0);
   });
+  it("refuses a resume under another declared prompt label, or none, before any model request", async () => {
+    state.runManifest = {
+      type: "cf-harness.loom-run-manifest",
+      version: 1,
+      source: "loom",
+      cfc: { promptConfidentiality: [] },
+    };
+    await save();
+    const manifest = join(workspace, "manifest.json");
+    for (const promptConfidentiality of [[{ anyOf: ["secret"] }], undefined]) {
+      await Deno.writeTextFile(
+        manifest,
+        JSON.stringify({
+          ...state.runManifest,
+          cfc: promptConfidentiality === undefined
+            ? {}
+            : { promptConfidentiality },
+        }),
+      );
+      errors.length = 0;
+      expect(await run(["--run-manifest", manifest])).toBe(1);
+      expect(errors.join("")).toContain("prompt label mismatch");
+      expect(requests).toHaveLength(0);
+    }
+  });
   it("uses its own default result path", async () => {
     const oldPath = join(priorRoot, "result.json");
     await Deno.writeTextFile(oldPath, '"old"');

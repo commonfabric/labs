@@ -29,7 +29,10 @@ import {
   CFC_PROMPT_SLOT_BOUND_ATOM_TYPE,
   type PromptSlotBinding,
 } from "../../src/contracts/prompt-slot.ts";
-import { HARNESS_CFC_MODEL_CONTEXT_READ_MAX_BYTES } from "../../src/contracts/cfc-model-context.ts";
+import {
+  HARNESS_CFC_MODEL_CONTEXT_READ_MAX_BYTES,
+  harnessCfcModelContextLabelAssumed,
+} from "../../src/contracts/cfc-model-context.ts";
 import { createToolOutputId } from "../../src/contracts/tool-result.ts";
 import { CfHarnessEngine } from "../../src/engine.ts";
 import {
@@ -1619,6 +1622,7 @@ describe("loom-commands tools", () => {
       expect(output.cfc).toEqual({
         version: 1,
         observedLabel: { confidentiality: [OWNER] },
+        labelAssumed: true,
       });
       expect(referents).toEqual([{
         source: "run_command",
@@ -1997,6 +2001,7 @@ describe("loom-commands tools", () => {
       expect(byQuery.cfc).toEqual({
         version: 1,
         observedLabel: { confidentiality: [OWNER] },
+        labelAssumed: true,
       });
 
       const byRow = executed(
@@ -2159,10 +2164,12 @@ describe("loom-commands tools", () => {
           ],
         }),
       );
+      // The third call's answer declares no reads, so its label is assumed.
       expect(output.cfc).toEqual({
         version: 1,
         observedLabel: { confidentiality: [OWNER, HEALTH] },
         reads: [a, b],
+        labelAssumed: true,
       });
     });
 
@@ -2742,12 +2749,115 @@ describe("loom-commands tools", () => {
         { decision: "allowed", reasonCodes: ["cfc_enforce_explicit_read"] },
         UNKNOWN,
       ]);
-      expect(engine.getRunState().cfcLabelAssumed).toBe(true);
+      expect(
+        harnessCfcModelContextLabelAssumed(
+          engine.getRunState().cfcModelContext,
+        ),
+      ).toBe(true);
       expect(calls.map((call) => call.path)).toEqual([
         "/commands",
         "/command",
         "/command",
       ]);
+    });
+
+    it("keeps the label known across answers that declare their reads, so a run writes again and again", async () => {
+      const { engine, calls } = engineWith(LABELLED, {
+        cfcEnforcementMode: "enforce-explicit",
+        promptConfidentiality: [],
+        manifest: () =>
+          JSON.stringify({
+            commands: [{
+              id: "loom.compose",
+              effect: "write",
+              sink: { confidentiality: [OWNER] },
+            }],
+          }),
+      });
+      const result = await callEach(engine, contextTask, [
+        { command: "loom.compose", args: {} },
+        { command: "loom.compose", args: {} },
+        { command: "loom.compose", args: {} },
+      ]);
+      expect(runCommandDecisions(result)).toEqual([FITS, FITS, FITS]);
+      expect(
+        harnessCfcModelContextLabelAssumed(
+          engine.getRunState().cfcModelContext,
+        ),
+      ).toBe(false);
+      expect(postedLabels(calls)).toEqual([
+        { confidentiality: [], integrity: [expect.anything()] },
+        { confidentiality: [], integrity: [expect.anything()] },
+        { confidentiality: [], integrity: [expect.anything()] },
+      ]);
+    });
+
+    it("tells a sinked command the label is unknown, whatever slot asked, once the run read an unlabelled answer or the host declared no prompt label", async () => {
+      const manifest = () =>
+        JSON.stringify({
+          commands: [
+            { id: "loom.inspect", effect: "read" },
+            {
+              id: "loom.compose",
+              effect: "write",
+              sink: { confidentiality: [OWNER] },
+            },
+          ],
+        });
+      for (const mode of ["enforce-explicit", "observe"] as const) {
+        const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+          cfcEnforcementMode: mode,
+          promptConfidentiality: [],
+          manifest,
+        });
+        await callEach(engine, directPromptSlotBindingFor("loom-commands"), [
+          { command: "loom.compose", args: {} },
+          { command: "loom.inspect", args: {} },
+          { command: "loom.compose", args: {} },
+        ]);
+        const [first, second] = postedLabels(calls).filter((label) =>
+          label !== undefined
+        );
+        expect(first).toEqual({
+          confidentiality: [],
+          integrity: [expect.objectContaining({ role: "direct-command" })],
+        });
+        expect(second).toBe("unknown");
+      }
+      const { engine, calls } = engineWith(LABELLED, {
+        cfcEnforcementMode: "enforce-explicit",
+        manifest,
+      });
+      await composeOnce(engine, directPromptSlotBindingFor("loom-commands"));
+      expect(postedLabels(calls)).toEqual(["unknown"]);
+    });
+
+    it("admits a write into a sink that holds the unscreened caveat the host declares for the prompt, and refuses one into a sink that does not", async () => {
+      const caveat = storeCaveat(UNSCREENED, "loom.file-cabinet");
+      for (
+        const [sink, expected] of [[[OWNER], EXCEEDS], [[OWNER, caveat], FITS]]
+      ) {
+        const { engine, calls } = engineWith(LABELLED, {
+          cfcEnforcementMode: "enforce-explicit",
+          promptConfidentiality: [caveat],
+          manifest: () =>
+            JSON.stringify({
+              commands: [{
+                id: "loom.compose",
+                effect: "write",
+                sink: { confidentiality: sink },
+              }],
+            }),
+        });
+        const result = await composeOnce(engine, contextTask);
+        expect(runCommandDecisions(result)).toEqual([expected]);
+        if (expected === FITS) {
+          const [posted] = postedLabels(calls) as {
+            confidentiality: unknown[];
+          }[];
+          expect(posted.confidentiality).toEqual([caveat]);
+        }
+      }
     });
 
     it("refuses a write once the run has read what the sink may not hold, and admits it where the sink may", async () => {

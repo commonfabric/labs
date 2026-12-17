@@ -461,11 +461,20 @@ placeholders resolve only at the SQLite query boundary.
    confidentiality (proposed in specs#131). The label is the model context's
    observations joined with the prompt confidentiality the host declares in the
    run manifest (`cfc.promptConfidentiality`); a run with no declared prompt
-   label, or one that has read a row labeled only by its query, is refused. The
-   harness posts the label as `ifc` with the call, and the sink's host promises
-   to check it against the real target, store it and return it on later reads;
-   the harness does not verify that promise. `run_pattern` is the exception and
-   shows the shape the rest want: a named sink, an explicit ceiling, and the
+   label, or one whose model context holds an observation with an assumed label
+   (an answer with no `ifc` and no declared reads, a row labeled only by its
+   query, an authoring-kit result, or a child run or earlier turn that held
+   one), is refused. The harness posts the label as `ifc` with the call, or
+   `"unknown"` for a direct-command or `observe` write whose label is unknown,
+   and the sink's host promises to check it against the real target, store it
+   (nothing lower than the target's declared label when it is unknown) and
+   return it on later reads; the harness does not verify that promise. The agent
+   runner (`runtime/agent-runner`) passes no run manifest, so its jobs declare
+   no prompt label and every such write they make is refused as unknown; passing
+   one needs a job-spec field the job's kind fills, a manifest file the runner
+   writes beside the job's artifacts, and the lane and profile plumbing on both
+   sides, which this change leaves to the next. `run_pattern` is the exception
+   and shows the shape the rest want: a named sink, an explicit ceiling, and the
    runner's commit boundary deciding. Owner: `cf-harness` and the CFC runtime.
    Retirement: each side-effecting tool's effect is declared as a named sink
    whose ceiling the runner's boundary commit evaluates, so that a refusal comes

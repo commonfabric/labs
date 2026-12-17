@@ -7,7 +7,7 @@ import {
   isCfcEnforcementMode,
 } from "@commonfabric/runner/cfc";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
-import { isCfcClauseShape } from "../cfc-label-shape.ts";
+import { parseCfcClause, parseCfcList } from "../cfc-label-shape.ts";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
   normalizePromptSlotBinding,
@@ -235,10 +235,12 @@ const normalizeLoomRunManifestCfc = (
       onExceed: "run manifest cfc.onExceed",
     },
   );
+  const promptConfidentiality = input.promptConfidentiality === undefined
+    ? undefined
+    : parseCfcList(input.promptConfidentiality, parseCfcClause);
   if (
     input.promptConfidentiality !== undefined &&
-    (!Array.isArray(input.promptConfidentiality) ||
-      !input.promptConfidentiality.every(isCfcClauseShape))
+    promptConfidentiality === undefined
   ) {
     throw new Error(
       "run manifest cfc.promptConfidentiality must be a list of confidentiality clauses",
@@ -248,11 +250,7 @@ const normalizeLoomRunManifestCfc = (
     ...(input.enforcementMode !== undefined
       ? { enforcementMode: input.enforcementMode }
       : {}),
-    ...(input.promptConfidentiality !== undefined
-      ? {
-        promptConfidentiality: structuredClone(input.promptConfidentiality),
-      }
-      : {}),
+    ...(promptConfidentiality !== undefined ? { promptConfidentiality } : {}),
     ...(input.labelSource !== undefined
       ? { labelSource: input.labelSource }
       : {}),

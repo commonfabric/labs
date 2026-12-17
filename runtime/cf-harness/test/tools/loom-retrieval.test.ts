@@ -461,11 +461,37 @@ describe("loom-retrieval tools", () => {
         outputId: output.outputId,
         channels: ["output"],
         label: { confidentiality: [OWNER, WORK] },
+        // m-3 carries no `ifc`, so its label is the query's, assumed.
+        labelAssumed: true,
       });
       expect(JSON.stringify(observation)).not.toContain(HEALTH);
       expect(JSON.stringify(observation)).not.toContain(
         CFC_LABEL_READ_FAILED_ATOM,
       );
+    });
+
+    it("marks the observation assumed when a row without `ifc` was admitted, even a public one, and not when every row carried its label", async () => {
+      const observe = async (rows: unknown[]) => {
+        const output = ok(
+          await loomSearchTool.invoke(
+            contextWith({ ceiling, stdout: searchPayload(rows) }).context,
+            { query: "donuts" },
+          ),
+        );
+        return loomRetrievalModelContextObservation(
+          output,
+          { toolId: "loom_search", outputId: output.outputId },
+          "call-1",
+        );
+      };
+      const unlabelled = await observe([hit("m-3", undefined)]);
+      expect(unlabelled?.labelAssumed).toBe(true);
+      expect(unlabelled?.label).toEqual({ confidentiality: [] });
+      const labelled = await observe([
+        hit("m-1", { confidentiality: [OWNER] }),
+      ]);
+      expect(labelled?.labelAssumed).toBeUndefined();
+      expect(labelled?.label).toEqual({ confidentiality: [OWNER] });
     });
 
     it("yields no observation when nothing was admitted", async () => {

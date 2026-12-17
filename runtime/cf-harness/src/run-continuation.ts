@@ -181,7 +181,6 @@ export const NEXT_RUN_STATE_FIELDS = {
   browses: carriedContext,
   browsingRun: carriedContext,
   cfcModelContext: carriedContext,
-  cfcLabelAssumed: carriedContext,
   observedImageFrames: {
     kind: "excluded",
     reason: "A new root run admits its own image output IDs.",

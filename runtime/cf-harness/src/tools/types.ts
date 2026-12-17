@@ -212,11 +212,12 @@ export interface HarnessToolContext {
   toolInputCfcLabel?: IFCLabel;
 
   /**
-   * Records that an answer the model is shown is labeled only by the query
-   * that asked for it, its real label unknown (`HarnessRunState`'s
-   * `cfcLabelAssumed`).
+   * Whether the label of what the run's calls carry is known: the host
+   * declared the prompt's (`LoomRunManifestCfc.promptConfidentiality`) and
+   * nothing reached the model under an assumed label
+   * (`harnessCfcModelContextLabelAssumed`).
    */
-  noteCfcLabelAssumed?(): void;
+  cfcLabelKnown?(): boolean;
 
   /** Pattern attachments resolved by the host before the first model turn. */
   patternRefs?: readonly HarnessPatternRef[];

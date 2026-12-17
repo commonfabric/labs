@@ -16,7 +16,11 @@ import type { CfcAtom } from "@commonfabric/api/cfc";
 import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
-import { isCfcAtomShape, isCfcClauseShape } from "./cfc-label-shape.ts";
+import {
+  parseCfcAtom,
+  parseCfcClause,
+  parseCfcList,
+} from "./cfc-label-shape.ts";
 
 import type {
   HarnessCallableDescriptor,
@@ -82,7 +86,11 @@ export interface LoomCommandEntry extends HarnessCallableDescriptor {
    * `runLoomCommand`), and the host checks that label against the place
    * the call really writes (the loom and record its arguments name, which
    * the static sink cannot know), stores it with the written value, and
-   * gives it back as that row's `ifc` when the value is read again.
+   * gives it back as that row's `ifc` when the value is read again. Where
+   * the run cannot know the label (`ifc: "unknown"`: the host declared no
+   * label for the run's prompt, or the run read an answer that carried
+   * none), the host stores nothing lower than the label it declares for
+   * the place written.
    */
   sink?: LoomCommandSink;
 }
@@ -108,23 +116,14 @@ const loomCommandSinkOf = (value: unknown): LoomCommandSink | undefined => {
   ) {
     return undefined;
   }
-  const { confidentiality, integrity } = value;
-  if (
-    !Array.isArray(confidentiality) ||
-    !confidentiality.every(isCfcClauseShape)
-  ) {
+  const confidentiality = parseCfcList(value.confidentiality, parseCfcClause);
+  const integrity = value.integrity === undefined
+    ? []
+    : parseCfcList(value.integrity, parseCfcAtom);
+  if (confidentiality === undefined || integrity === undefined) {
     return undefined;
   }
-  if (
-    integrity !== undefined &&
-    (!Array.isArray(integrity) || !integrity.every(isCfcAtomShape))
-  ) {
-    return undefined;
-  }
-  return {
-    confidentiality: structuredClone(confidentiality),
-    integrity: structuredClone(integrity ?? []),
-  };
+  return { confidentiality, integrity };
 };
 
 /** A host's command manifest, read as the entries an agent may call. */
@@ -143,9 +142,10 @@ export interface LoomCommandInvocation {
   /**
    * The label of what the call writes, sent to a command that declares a
    * sink (`LoomCommandEntry.sink`) so the host can check it against the
-   * place written and store it there.
+   * place written and store it there; `"unknown"` where the run cannot
+   * know it, so the host stores no lower label than the place's own.
    */
-  ifc?: IFCLabel;
+  ifc?: IFCLabel | "unknown";
 
   /** The loom it acts on, passed to the command layer as its context. */
   loomId?: string;
