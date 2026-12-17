@@ -881,9 +881,13 @@ collaboration were compared against the real-time targets:
   or deleting across another session's unsealed slice) applies at once to the
   author's local screen in `local_pending` (recording any durable range, any
   replacement text, and the targeted provisional `(span_token, coord_start,
-  len)` slice in `CALL-10`'s local pending queue, with subsequent local edits
+  len)` slice—together with the local `client_event_id` or `burst_id` when
+  the targeted slice belongs to the writer's own rotated in-flight
+  predecessor—in `CALL-10`'s local pending queue, with subsequent local edits
   on that field queued in FIFO order behind it) and is held locally until the
-  awaited burst settles or reverts: once the awaited burst commits durably,
+  awaited burst settles or reverts: once the awaited burst commits durably
+  (delivering its `span_token` slice coordinates in `frame`, `first`, or the
+  author's own `Committed` delivery/redelivery frame),
   the client maps `(span_token, coord_start, len)` to its confirmed range at
   the new `confirmed_version` and sends the rebased edit(s) followed by any
   FIFO queued edits on that field, whereas if the awaited burst settles as
@@ -891,12 +895,16 @@ collaboration were compared against the real-time targets:
   collapses to a no-op (sending nothing for that edit when no durable range
   and no replacement text remain, leaving confirmed text intact, and then
   flushing any FIFO queued edits on that field); on a reconnect or `CONN-18`
-  resync `first`, the editor resolves each awaited `span_token` not still in
-  `provisional_snapshot` against `first`'s committed `span_token` slice map
-  since the subscription's prior position (VIEW-93, CLIENT-82: rebasing and
-  deleting when `span_token` committed, collapsing to a no-op without
-  deleting another writer's identical text when `span_token` is absent from
-  complete span history, and on `HistoryUnavailable` skipping the
+  resync `first`, any slice belonging to a locally pending unsettled
+  predecessor of this client stays queued until that predecessor's replay or
+  `outcome` settles (resolving against its replay outcome, and reporting an
+  editor conflict without deleting confirmed text if the predecessor enters
+  `Unknowable`), while each awaited remote `span_token` not still in
+  `provisional_snapshot` resolves against `first`'s committed `span_token`
+  slice map since the subscription's prior position (VIEW-93, CLIENT-82:
+  rebasing and deleting when `span_token` committed, collapsing to a no-op
+  without deleting another writer's identical text when `span_token` is
+  absent from complete span history, and on `HistoryUnavailable` skipping the
   unresolvable provisional deletion with an editor conflict report without
   deleting confirmed text while proceeding with subsequent queued edits whose
   base or anchor still resolves). Under DATA-82 and STORE-88, that immutable `(span_token, coord,
@@ -1697,8 +1705,10 @@ process, with the registered `cf-*` components.
   DATA-84 comment anchors on `"Y"` and `"W"` translated intact; and when a
   writer inserts `"XZ"` at offset 1 of `"ab"`, rotates under CLIENT-115, and
   presses Backspace to delete `"Z"` before confirmation, holding and
-  rebasing the provisional deletion yields `"aXb"` after both live sealing
-  and reconnect whereas refusing the `"XZ"` predecessor leaves `"ab"`
+  rebasing the provisional deletion yields `"aXb"` after live sealing and
+  after reconnect both when `first` arrives before the writer replays
+  `burst_id` and when `first` arrives after `burst_id` already committed,
+  whereas refusing the `"XZ"` predecessor leaves `"ab"`
   intact; and when B queues Backspace against A's provisional `"Z"` of `"XZ"`
   plus a follow-up insertion `"!"` after `"b"`, stalls under CONN-18, and
   resynchronizes via `first` showing confirmed `"aXZb"` at the same

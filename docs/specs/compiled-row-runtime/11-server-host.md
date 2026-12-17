@@ -172,8 +172,14 @@ no second way to write.
 - **SERVER-26.** A person's own gesture is admitted as it arrives, and an
   event a rule produces is admitted without shaping (D13).
 - **SERVER-27.** Each event produced by a rule or by another space carries a
-  causal root and a hop count that the engine maintains. An event whose hop
-  count exceeds the bound is refused with an outcome.
+  causal root and a hop count that the engine maintains (and a local rule
+  activation also carries the `(principal, target, client_event_id,
+  created_at_ms)` retry record(s) and settled outcome(s) of the session
+  event(s) in this space that armed or coalesced into it under
+  [VIEW-64](07-queries-views-and-rules.md#rules), so any `outbox` request the
+  rule enqueues preserves its initiating caller(s) across a backup restore,
+  [EFFECT-8, EFFECT-11](10-effects-and-agents.md), SERVER-48). An event whose
+  hop count exceeds the bound is refused with an outcome.
 - **SERVER-28.** A rule's pending activations and a space's outgoing
   messages are rows written in the commit that caused them. After a restart
   the server reads them back before it admits anything new for the space.
@@ -477,8 +483,9 @@ relies on are taken outside the code they measure:
   revocation, a change to the access-control list, a consumed claim) together
   with the `(principal, target, client_event_id)` retry record and settled
   outcome of each session event in that batch that made one, the reservation
-  (including any originating session event retry record and settled outcome
-  carried from `outbox`, [EFFECT-8, EFFECT-11](10-effects-and-agents.md)) and
+  (including every originating session event retry record and settled outcome
+  carried from `outbox` across direct handler writes and local rule firings,
+  SERVER-27, [EFFECT-8, EFFECT-11](10-effects-and-agents.md)) and
   the egress record of every effect attempt, the bound of every reserved
   block of ingress identifiers (STORE-13), and the space's monotonic highest
   forced-restore gap generation `journal_gap_gen` preserved in the directory
@@ -493,8 +500,9 @@ relies on are taken outside the code they measure:
 - **SERVER-49.** Restoring a space raises its generation and then applies
   the journal to the restored file. Each plane entry and journaled `events`
   retry record the file lacks (from monotone-plane commits and from reserved
-  effect attempts, including ordinary verbs whose outbox request reached step
-  3 of EFFECT-11) is written, so a revocation made, a claim consumed, and the
+  effect attempts, including ordinary verbs that enqueued an outbox request
+  directly or through a local rule firing that reached step 3 of EFFECT-11)
+  is written, so a revocation made, a claim consumed, and the
   settled outcome of any reviewed or dispatched-effect event committed after
   the backup hold again (both a redelivery under STORE-15 and `outcome` under
   [CALL-18](20-invocation-and-outcomes.md) return that settled outcome in
@@ -594,14 +602,17 @@ relies on are taken outside the code they measure:
   reaches.
 - **T-SERVER-14. Restore.** A space is backed up. It then receives events
   (including an ordinary non-reviewed verb whose only write enqueues an
-  outbox request that dispatches before its acknowledgment is dropped),
+  outbox request, and an ordinary `addMessage`-style verb whose row write
+  fires a local rule in a later batch that enqueues and dispatches an outbox
+  request, with both callers' acknowledgments dropped),
   sends an effect, has a grant revoked, has a one-use claim consumed, and
   gives out a reference to a row created after the backup. It is restored.
   Its generation is higher and an old session is told to start again. No
   read and no event is accepted before the journal is applied. Afterward
-  the effect is not sent a second time (including when the caller reconnects
-  and retries the unacknowledged ordinary outbox verb, receiving the restored
-  outcome with one send recorded at the sink), a new session of the revoked
+  no effect is sent a second time (including when the callers reconnect and
+  query `outcome` or retry both the direct-outbox verb and the
+  rule-triggering verb, each receiving the restored `Settled` outcome with
+  one send recorded at the sink), a new session of the revoked
   principal is refused, the claim cannot be used again, and a row created
   at the same site does not get the identifier the earlier reference
   names. A restore with the journal removed does not open without an
