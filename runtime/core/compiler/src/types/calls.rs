@@ -378,10 +378,10 @@ impl<'a> Checker<'a, '_> {
         params: &[Ty],
         result: Option<Ty>,
     ) -> Result<(Ty, Option<Span>)> {
-        let (ty, write) = if let Expression::ArrowFunctionExpression(f) = e {
-            self.arrow(f, params, result.clone())?
-        } else {
-            (self.expr(e, None)?, None)
+        let (ty, write) = match e.without_parentheses() {
+            Expression::ArrowFunctionExpression(f) => self.arrow(f, params, result.clone())?,
+            Expression::FunctionExpression(f) => self.function_with_write(f, params)?,
+            _ => (self.expr(e, None)?, None),
         };
         let T::Function(ps, r, w) = ty else {
             return Err(self.error(e.span(), "expected a callback"));
@@ -433,9 +433,10 @@ impl<'a> Checker<'a, '_> {
         };
         // A chained call can start several lines before its method.
         let source = self.source().program.source_text;
-        let prefix = &source[member.start as usize..member.end as usize];
         let mut span = member;
-        if let Some(before) = prefix.strip_suffix(name) {
+        if let Some(prefix) = source.get(member.start as usize..member.end as usize)
+            && let Some(before) = prefix.strip_suffix(name)
+        {
             span.start += (before.len() - usize::from(before.ends_with('.'))) as u32;
         }
         let reason = match obj {

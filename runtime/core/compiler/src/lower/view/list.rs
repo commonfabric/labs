@@ -2044,7 +2044,7 @@ impl<'a> Lower<'a, '_> {
         let value = if let Some((view, template)) = item {
             let body = self.graph.callback(&f.file, c)?;
             let [param] = body.params.items.as_slice() else {
-                return Err(f.fail("use one item parameter"));
+                return Err(self.plan_error(&f.file, body.params.span, "use one item parameter"));
             };
             self.bind_value(&mut f, &param.pattern, row.clone())?;
             for st in &body.body.statements[..body.body.statements.len() - 1] {

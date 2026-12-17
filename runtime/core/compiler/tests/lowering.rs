@@ -5825,6 +5825,55 @@ export const App = pattern((s: PatternState<{{}}>) => ({{
 }
 
 #[test]
+fn diagnostic_locates_a_verb_in_a_parenthesized_arrow() {
+    let src = r#"import {pattern, type PatternState, type Verb} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{send: Verb<number>}>) => {
+  const items = [1, 2].map(((i: number) => {
+    s.send(i);
+    return i;
+  }));
+  return {items};
+});"#;
+    for src in [src, &src.replace("i: number", "i")] {
+        let d = refused(&request(src), "EFFECT-21");
+        assert_eq!((d.line, d.column), (4, 5));
+        assert!(d.message.contains("invoke a verb"));
+    }
+}
+
+#[test]
+fn diagnostic_locates_a_mutator_in_a_function_expression() {
+    let src = r#"import {pattern, type PatternState} from '@commonfabric/pattern-language';
+export const App = pattern((s: PatternState<{}>) => {
+  const items = [1, 2].map(function (i: number) {
+    [i, 3]
+      .reverse();
+    return i;
+  });
+  return {items};
+});"#;
+    for src in [src, &src.replace("i: number", "i")] {
+        let d = refused(&request(src), "EFFECT-21");
+        assert_eq!((d.line, d.column), (5, 7));
+        assert!(d.message.contains(".reverse()"));
+    }
+}
+
+#[test]
+fn diagnostic_locates_a_missing_keyed_list_parameter() {
+    let src = r#"import {pattern, type PatternState, UI} from '@commonfabric/pattern-language';
+type Item = {id: string};
+export const App = pattern((s: PatternState<{items: Item[]}>) => ({
+  [UI]: <div>{s.items.map(
+    () => <span>item</span>
+  )}</div>
+}));"#;
+    let d = refused(&request(src), "PLAN-61");
+    assert_eq!((d.line, d.column), (5, 5), "{d:?}");
+    assert!(d.message.contains("use one item parameter"));
+}
+
+#[test]
 fn diagnostic_locates_a_keyed_query_over_literal_items() {
     for source in ["items", "[1, 2]"] {
         let src = format!(

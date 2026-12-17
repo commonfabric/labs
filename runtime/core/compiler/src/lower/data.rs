@@ -139,8 +139,11 @@ impl<'a> Lower<'a, '_> {
             return "…".into();
         }
         *remaining -= 1;
+        let Some(def) = self.plan.types.get(ty.0 as usize) else {
+            return "unknown".into();
+        };
         let mut nested = |id| self.describe_type(id, remaining);
-        match &self.plan.types[ty.0 as usize] {
+        match def {
             TypeDef::Unit => "undefined".into(),
             TypeDef::Bool => "boolean".into(),
             TypeDef::Number => "number".into(),
@@ -162,8 +165,10 @@ impl<'a> Lower<'a, '_> {
             TypeDef::Optional { value } => format!("{} | undefined", nested(*value)),
             TypeDef::Array { element } => {
                 let item = nested(*element);
-                match self.plan.types[element.0 as usize] {
-                    TypeDef::Union { .. } | TypeDef::Enum { .. } | TypeDef::Optional { .. } => {
+                match self.plan.types.get(element.0 as usize) {
+                    Some(
+                        TypeDef::Union { .. } | TypeDef::Enum { .. } | TypeDef::Optional { .. },
+                    ) => {
                         format!("({item})[]")
                     }
                     _ => format!("{item}[]"),

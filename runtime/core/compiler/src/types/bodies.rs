@@ -204,6 +204,15 @@ impl<'a> Checker<'a, '_> {
         Ok(types)
     }
     pub(super) fn function(&mut self, f: &'a Function<'a>) -> Result<Ty> {
+        Ok(self.function_with_write(f, &[])?.0)
+    }
+
+    /// Returns the first write site when checking the body of an inline callback.
+    pub(super) fn function_with_write(
+        &mut self,
+        f: &'a Function<'a>,
+        context: &[Ty],
+    ) -> Result<(Ty, Option<Span>)> {
         let body = f.body.as_ref().ok_or_else(|| {
             self.bad(
                 f.span,
@@ -216,14 +225,14 @@ impl<'a> Checker<'a, '_> {
         let key = f.id.as_ref().map(|id| self.key(id)).transpose()?;
         if let Some(k) = &key {
             if f.type_parameters.is_some() && !self.active.contains(k) {
-                return Ok(T::Generic(k.clone()));
+                return Ok((T::Generic(k.clone()), None));
             }
             if let Some(t) = self.values.get(k) {
-                return Ok(t.clone());
+                return Ok((t.clone(), None));
             }
             self.active.insert(k.clone());
         }
-        let args = self.parameters(&f.params, &[])?;
+        let args = self.parameters(&f.params, context)?;
         let result = f
             .return_type
             .as_ref()
@@ -238,7 +247,7 @@ impl<'a> Checker<'a, '_> {
         if let Some(k) = &key {
             self.functions.push((k.clone(), result.is_some()));
         }
-        let (ty, _) = self.body(body, args, result, false)?;
+        let (ty, write) = self.body(body, args, result, false)?;
         if key.is_some() {
             self.functions.pop();
         }
@@ -247,8 +256,9 @@ impl<'a> Checker<'a, '_> {
             self.values.insert(k, ty.clone());
         }
         self.save(f.id.as_ref().map_or(f.span, |id| id.span), &ty)?;
-        Ok(ty)
+        Ok((ty, write))
     }
+
     pub(super) fn arrow(
         &mut self,
         f: &'a ArrowFunctionExpression<'a>,
