@@ -16,7 +16,7 @@ mod socket;
 use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::plan::*;
 use commonfabric_core_kernel::{Atom, Label};
-use commonfabric_core_server::{auth::hex, http::PlanAssets};
+use commonfabric_core_server::{auth::hex, http::PlanAssets, protocol::Refusal};
 use commonfabric_core_store::labels::LabelStore;
 use commonfabric_core_store::{
     binding::{Row, Store},
@@ -150,7 +150,16 @@ async fn run() {
 }
 
 fn seed_page(dir: &std::path::Path, size: u64) -> (commonfabric_core_compiler::PlanLock, PlanHash) {
-    let compiled = compile(SOURCE);
+    seed_items(dir, size, SOURCE, None)
+}
+
+fn seed_items(
+    dir: &std::path::Path,
+    size: u64,
+    source: &str,
+    private_score: Option<u64>,
+) -> (commonfabric_core_compiler::PlanLock, PlanHash) {
+    let compiled = compile(source);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let (&relation, _) = plan
         .relations
@@ -172,10 +181,10 @@ fn seed_page(dir: &std::path::Path, size: u64) -> (commonfabric_core_compiler::P
         let mut store = Store::open(installed::path(dir, 7)).unwrap();
         let indexes = store.indexes(key).unwrap();
         let owners = [installed::id(1), installed::id(2)];
-        let class = LabelStore::open(&store)
+        let (class, private) = LabelStore::open(&store)
             .unwrap()
             .write(&mut store, |tx| {
-                tx.intern_class(Label {
+                let shared = tx.intern_class(Label {
                     confidentiality: vec![
                         (1..=3)
                             .map(|n| {
@@ -184,7 +193,14 @@ fn seed_page(dir: &std::path::Path, size: u64) -> (commonfabric_core_compiler::P
                             .collect(),
                     ],
                     ..Default::default()
-                })
+                })?;
+                let private = tx.intern_class(Label {
+                    confidentiality: vec![vec![Atom::User(commonfabric_core_server::auth::did(
+                        &owners[0],
+                    ))]],
+                    ..Default::default()
+                })?;
+                Ok((shared, private))
             })
             .unwrap();
         for start in (1..=size).step_by(256) {
@@ -193,6 +209,11 @@ fn seed_page(dir: &std::path::Path, size: u64) -> (commonfabric_core_compiler::P
                     for n in start..=size.min(start + 255) {
                         let mut id = [0; 32];
                         id[..8].copy_from_slice(&n.to_be_bytes());
+                        let class = if private_score == Some(n) {
+                            private
+                        } else {
+                            class
+                        };
                         w.upsert(
                             key,
                             &Row {
@@ -226,13 +247,38 @@ fn seed_page(dir: &std::path::Path, size: u64) -> (commonfabric_core_compiler::P
 }
 
 #[tokio::test]
-async fn a_declared_page_is_admitted_beyond_the_scan_budget() {
-    use commonfabric_core_server::protocol::{
-        ClientMessage, Refusal, RefusalMessage, ServerMessage, SubscribeMessage, ViewWindow,
-    };
-    use futures_util::SinkExt;
-    use tokio_tungstenite::tungstenite::Message;
+async fn an_unreadable_field_outside_the_page_hides_the_scan_limit() {
+    use commonfabric_core_server::protocol::call;
 
+    // Each scan row costs at least 256 bytes. Both scans exceed 32 MiB,
+    // but only the full scan includes the private score at rank one.
+    let source = SOURCE.replacen("slice(0,20)", "slice(0,131073)", 1);
+    let data = tempfile::tempdir().unwrap();
+    let (lock, hash) = seed_items(data.path(), 131_074, &source, Some(1));
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let limit = Refusal::Limit {
+        limit: call::Limit::ValueBytes,
+        value: 32 * 1024 * 1024,
+    };
+    for (viewer, expected) in [(1, limit), (2, Refusal::NotFound)] {
+        let (mut tab, _) = socket::connect_view(
+            addr,
+            7,
+            hash,
+            viewer,
+            false,
+            lock.views.active["entry#Inbox.[UI]"],
+        )
+        .await;
+        let reason = page_refusal(&mut tab, lock.views.active["entry#Inbox.page"], vec![]).await;
+        assert_eq!(reason, expected, "viewer {viewer}");
+    }
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_declared_page_is_admitted_beyond_the_scan_budget() {
     let data = tempfile::tempdir().unwrap();
     let size = 131_073;
     let (lock, hash) = seed_page(data.path(), size);
@@ -250,17 +296,33 @@ async fn a_declared_page_is_admitted_beyond_the_scan_budget() {
     assert_eq!(ranks, (size - 19..=size).rev().collect::<Vec<_>>());
     // A stale cursor on the declared page reaches Refusal::Missing,
     // which the subscription protocol reports as NotFound.
+    let reason = page_refusal(
+        &mut tab,
+        lock.views.active["entry#Inbox.page"],
+        vec![255; 32],
+    )
+    .await;
+    assert_eq!(reason, Refusal::NotFound);
+    drop(tab);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+async fn page_refusal(tab: &mut socket::Socket, view: u32, cursor: Vec<u8>) -> Refusal {
+    use commonfabric_core_server::protocol::{
+        ClientMessage, ServerMessage, SubscribeMessage, ViewWindow,
+    };
+    use futures_util::SinkExt;
+    use tokio_tungstenite::tungstenite::Message;
+
     let request = ClientMessage::Subscribe(SubscribeMessage {
         sub_id: 2,
         request_id: 43,
         space: installed::id(7).to_vec(),
         instance: tab.instance.to_vec(),
-        view: lock.views.active["entry#Inbox.page"],
+        view,
         parameters: vec![],
-        window: ViewWindow {
-            cursor: vec![255; 32],
-            count: 20,
-        },
+        window: ViewWindow { cursor, count: 20 },
         held_plan_hashes: vec![],
         positions: None,
         include_changes: false,
@@ -268,17 +330,11 @@ async fn a_declared_page_is_admitted_beyond_the_scan_budget() {
     tab.send(Message::Binary(request.encode().unwrap().into()))
         .await
         .unwrap();
-    assert!(matches!(
-        socket::receive(&mut tab).await,
-        ServerMessage::Refusal(RefusalMessage {
-            request_id: 43,
-            reason: Refusal::NotFound,
-            ..
-        })
-    ));
-    drop(tab);
-    stop.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    let ServerMessage::Refusal(reply) = socket::receive(tab).await else {
+        panic!("expected a refusal");
+    };
+    assert_eq!(reply.request_id, 43);
+    reply.reason
 }
 
 fn projection(bytes: &[u8], rank: Option<u64>) -> (Vec<u64>, std::collections::BTreeSet<[u8; 32]>) {

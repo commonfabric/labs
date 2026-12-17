@@ -451,12 +451,13 @@ impl Read {
                         .1
                         .is_some_and(|(error, visible)| visible && error.bound.is_some());
                 if narrowed && (check_loads() || disclose) {
-                    let mut full = compute(None);
+                    let full = compute(None);
                     if check_loads() {
                         // A full scan can exhaust the evaluator budget even
                         // when the declared page fits (VIEW-14). Keep those
-                        // index operations and scan every other relation.
-                        if let Some(reference) = reference
+                        // index operations for comparison only. Disclosure
+                        // depends on the visibility of the full scan.
+                        let checked = if let Some(reference) = reference
                             && full.1.is_some_and(|(error, _)| {
                                 matches!(
                                     error.bound,
@@ -467,28 +468,30 @@ impl Read {
                                         _
                                     ))
                                 )
-                            })
-                        {
-                            full = compute(Some(reference));
-                        }
+                            }) {
+                            Some(compute(Some(reference)))
+                        } else {
+                            None
+                        };
+                        let checked = checked.as_ref().unwrap_or(&full);
                         assert_eq!(
                             result.1.map(|f| f.0),
-                            full.1.map(|f| f.0),
+                            checked.1.map(|f| f.0),
                             "CF_CHECK_LOADS: refusal {:?}",
                             self.slot
                         );
                         assert_eq!(
-                            result.2, full.2,
+                            result.2, checked.2,
                             "CF_CHECK_LOADS: dependencies {:?}",
                             self.slot
                         );
                         assert_eq!(
                             result.0.is_some(),
-                            full.0.is_some(),
+                            checked.0.is_some(),
                             "CF_CHECK_LOADS: admission {:?}",
                             self.slot
                         );
-                        if let (Some(a), Some(b)) = (&result.0, &full.0) {
+                        if let (Some(a), Some(b)) = (&result.0, &checked.0) {
                             assert_eq!(a.image, b.image, "CF_CHECK_LOADS: image {:?}", self.slot);
                             assert!(
                                 a.policy == b.policy,
