@@ -1032,7 +1032,7 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
     }
     .encode()
     .unwrap();
-    let recovered = Settled::decode(&exchange(&mut socket, removal).await).unwrap();
+    let recovered = Settled::decode(&exchange(&mut socket, removal.clone()).await).unwrap();
     let SettledState::Found(receipt) = recovered.state else {
         panic!("{recovered:?}")
     };
@@ -1059,16 +1059,31 @@ async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_windo
         SpaceVerb::Grant(person(2), Role::Reader),
     )
     .await;
+    commit(
+        &mut owner,
+        target,
+        54,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let mut other_reader = server.connect(3).await;
+    let other = Settled::decode(&exchange(&mut other_reader, removal.clone()).await).unwrap();
+    assert!(matches!(other.state, SettledState::NotRecorded { .. }));
     let mut reader = server.connect(2).await;
-    let denied = Settled::decode(&exchange(&mut reader, query).await).unwrap();
-    assert!(matches!(
-        denied.state,
-        SettledState::Found(call::Outcome {
-            disposition: Disposition::Undisclosed,
-            ..
-        })
-    ));
-    drop((reader, socket, installer, owner));
+    for request in [query, removal] {
+        let denied = Settled::decode(&exchange(&mut reader, request).await).unwrap();
+        assert!(
+            matches!(
+                denied.state,
+                SettledState::Found(call::Outcome {
+                    disposition: Disposition::Undisclosed,
+                    ..
+                })
+            ),
+            "{denied:?}"
+        );
+    }
+    drop((reader, other_reader, socket, installer, owner));
     server.stop().await;
 }
 

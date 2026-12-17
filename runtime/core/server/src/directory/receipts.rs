@@ -13,7 +13,7 @@ use crate::{
 use commonfabric_core_abi::space::{decode_evidence, read_arguments, space_verb};
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::space_instance::{
-    AdminError, Call, Installation, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId,
+    AdminError, Call, Installation, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId, Subject,
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
 use commonfabric_core_store::{events::EventTarget, log::EventOutcome, schema::Value};
@@ -95,17 +95,28 @@ impl super::Directory {
 impl Live {
     // Branch admission is shared by the owners. Each receipt lookup also
     // matches the session principal against the actor recorded on the event.
-    fn receipt_branches(&self, peer: &Peer) -> Option<impl Iterator<Item = u64> + '_> {
-        if !peer.access(self)?.is_owner() || !peer.verified.owner_metadata() {
-            return None;
-        }
-        peer.verified.live(now()).ok()?;
-        self.core.branch_ids(peer.session.principal).ok()
+    fn admits_branch_receipts(&self, peer: &Peer) -> bool {
+        peer.access(self).is_some_and(|role| role.is_owner())
+            && peer.verified.owner_metadata()
+            && peer.verified.live(now()).is_ok()
     }
 
     pub(super) fn can_read_branch_receipt(&self, peer: &Peer, id: u64) -> bool {
-        self.receipt_branches(peer)
-            .is_some_and(|mut ids| ids.any(|branch| branch == id))
+        self.admits_branch_receipts(peer)
+            && self
+                .core
+                .branch_ids(peer.session.principal)
+                .is_ok_and(|mut ids| ids.any(|branch| branch == id))
+    }
+
+    fn undisclosed(&self, key: Retry) -> SettledState {
+        SettledState::Found(call::Outcome {
+            observation: None,
+            event: Some(key.event.to_vec()),
+            request: None,
+            generation: self.generation,
+            disposition: call::Disposition::Undisclosed,
+        })
     }
 
     fn target(&self, handler: u32) -> EventTarget {
@@ -161,13 +172,7 @@ impl Live {
             let actor = peer.session.principal;
             let receipt = if let Some(Some(id)) = install {
                 if !self.can_read_branch_receipt(peer, id) {
-                    return Ok(SettledState::Found(call::Outcome {
-                        observation: None,
-                        event: Some(key.event.to_vec()),
-                        request: None,
-                        generation: self.generation,
-                        disposition: call::Disposition::Undisclosed,
-                    }));
+                    return Ok(self.undisclosed(key));
                 }
                 self.core.branch_installation(actor, id, &key.event)
             } else {
@@ -252,23 +257,6 @@ impl Live {
                 return Ok(SettledState::Found(receipt));
             }
         }
-        // Remove is the only space verb admitted on a branch. The query
-        // carries the hash of its target and branch ID, so match the ID
-        // before opening any private image.
-        let remove = SpaceVerbId::Remove as u32;
-        let target = EventMessage::target_for(self.instance, remove, None);
-        if let Some(mut branches) = self.receipt_branches(peer)
-            && let Some(id) = branches.find(|&id| {
-                commonfabric_core_protocol::outcome_query::branch_target(target, id) == key.target
-            })
-            && let Some(mut receipt) = self
-                .branch_receipt(peer.session.principal, id, &key.event)
-                .map_err(|_| "Cannot read branch receipt")?
-        {
-            receipt.generation = self.generation;
-            self.space_observation(peer, remove, &mut receipt)?;
-            return Ok(SettledState::Found(receipt));
-        }
         let mut state =
             self.application
                 .receipts
@@ -276,9 +264,39 @@ impl Live {
         if let SettledState::Found(r) = &mut state {
             r.generation = self.generation;
         }
-        if let SettledState::NotRecorded { trimmed_before_ms } = state
-            && let Some(path) = super::restore::location(self.core.store().path())?
+        let SettledState::NotRecorded { trimmed_before_ms } = state else {
+            return Ok(state);
+        };
+        // Remove is the only space verb admitted on a branch. Match its
+        // target before opening an image and its sender before reporting
+        // even an undisclosed outcome (CALL-20).
+        let remove = SpaceVerbId::Remove as u32;
+        let target = EventMessage::target_for(self.instance, remove, None);
+        let actor = peer.session.principal;
+        let admitted = self.admits_branch_receipts(peer);
+        let owner = if admitted {
+            actor
+        } else {
+            self.journal_owner()?
+        };
+        let mut branches = self
+            .core
+            .branch_ids(owner)
+            .map_err(|_| "Cannot list branches")?;
+        if let Some(id) = branches.find(|&id| {
+            commonfabric_core_protocol::outcome_query::branch_target(target, id) == key.target
+        }) && let Some(mut receipt) = self
+            .removal_receipt(owner, actor, id, &key.event)
+            .map_err(|_| "Cannot read branch receipt")?
         {
+            if !admitted {
+                return Ok(self.undisclosed(key));
+            }
+            receipt.generation = self.generation;
+            self.space_observation(peer, remove, &mut receipt)?;
+            return Ok(SettledState::Found(receipt));
+        }
+        if let Some(path) = super::restore::location(self.core.store().path())? {
             if self.generation > 0
                 && let Some((target, mut receipt)) = super::restore::restored_receipt(&path, key)?
             {
@@ -326,13 +344,39 @@ impl Live {
         Ok(state)
     }
 
+    // The host needs a current owner to read the private journal when
+    // the sender has lost branch admission (CALL-21).
+    fn journal_owner(&self) -> HostResult<PrincipalId> {
+        self.core
+            .store()
+            .members()
+            .snapshot()
+            .ok_or("Cannot read members")?
+            .into_iter()
+            .find_map(|entry| match entry.member.subject {
+                Subject::Principal(id) if entry.member.role.is_owner() => Some(id),
+                _ => None,
+            })
+            .ok_or_else(|| "Missing space owner".into())
+    }
+
     fn branch_receipt(
         &self,
         actor: PrincipalId,
         id: u64,
         event: &[u8],
     ) -> Result<Option<call::Outcome>, AdminError> {
-        let (_, events) = self.core.branch_image(actor, id)?;
+        self.removal_receipt(actor, actor, id, event)
+    }
+
+    fn removal_receipt(
+        &self,
+        owner: PrincipalId,
+        actor: PrincipalId,
+        id: u64,
+        event: &[u8],
+    ) -> Result<Option<call::Outcome>, AdminError> {
+        let (_, events) = self.core.branch_image(owner, id)?;
         Ok(events.into_iter().find_map(|e| {
             if e.target == b"cf-space/remove"
                 && e.principal == actor.0
