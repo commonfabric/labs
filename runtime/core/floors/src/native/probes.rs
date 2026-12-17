@@ -9,13 +9,13 @@ unsafe extern "C" {
     fn floor_take_vector_chunks() -> u64;
 }
 
-type LocalCounts = [u64; 9];
+type LocalCounts = [u64; 12];
 
 thread_local! {
-    static COUNTS: Cell<LocalCounts> = const { Cell::new([0; 9]) };
+    static COUNTS: Cell<LocalCounts> = const { Cell::new([0; 12]) };
 }
 
-pub(super) const NAMES: [&str; 12] = [
+pub(super) const NAMES: [&str; 15] = [
     "rowsRead",
     "rowsWritten",
     "indexEntriesRead",
@@ -25,6 +25,9 @@ pub(super) const NAMES: [&str; 12] = [
     "candidatesRead",
     "logRowsWritten",
     "indexEntriesWritten",
+    "signaturesVerified",
+    "digestsComputed",
+    "frames",
     "pagesRead",
     "storeBytesRead",
     "syncs",
@@ -45,7 +48,7 @@ pub(super) fn watch_vector_chunks(db: &rusqlite::Connection) {
     );
 }
 
-pub(super) fn take() -> [u64; 12] {
+pub(super) fn take() -> [u64; 15] {
     let mut vfs = [0; 3];
     // The output array has the exact length and element type expected by C.
     unsafe { floor_take_probes(vfs.as_mut_ptr()) };
@@ -112,4 +115,16 @@ pub(super) fn log(amount: usize) {
 
 pub(super) fn index_write(amount: usize) {
     observe(8, amount, ());
+}
+
+pub(super) fn signature<T>(value: T) -> T {
+    observe(9, 1, value)
+}
+
+pub(super) fn digest<T>(value: T) -> T {
+    observe(10, 1, value)
+}
+
+pub(super) fn enqueue<T>(value: T) -> T {
+    observe(11, 1, value)
 }

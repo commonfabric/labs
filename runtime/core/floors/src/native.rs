@@ -1,7 +1,10 @@
 mod indexed_vector;
+mod interactions;
 mod probes;
 mod text;
 mod vector;
+mod viewers;
+mod wave;
 
 use commonfabric_core_floors::event;
 use hmac::{Hmac, Mac};
@@ -28,20 +31,30 @@ impl Drop for Scratch {
     }
 }
 
-struct Run {
+struct Run<'a> {
+    emit: &'a dyn Fn(serde_json::Value),
     samples: usize,
     selectors: Vec<String>,
 }
 
-impl Run {
+fn selects(key: &str, floor: &str) -> bool {
+    // Gate A requests whole families but accepts only its original variants.
+    if matches!(floor, "F7-51" | "F9-parallel-3") {
+        return key == floor;
+    }
+    floor == key
+        || floor
+            .strip_prefix(key)
+            .is_some_and(|suffix| suffix.starts_with('-'))
+}
+
+impl Run<'_> {
     fn includes(&self, floor: &str) -> bool {
-        self.selectors.is_empty()
-            || self.selectors.iter().any(|key| {
-                floor == key
-                    || floor
-                        .strip_prefix(key)
-                        .is_some_and(|suffix| suffix.starts_with('-'))
-            })
+        if self.selectors.is_empty() {
+            // The default smoke report accepts timings. F42 measures bytes.
+            return floor != "F42";
+        }
+        self.selectors.iter().any(|key| selects(key, floor))
     }
 
     fn measure<T>(
@@ -51,15 +64,15 @@ impl Run {
         operation: impl FnMut(usize) -> T,
         verify: impl FnMut(usize, T),
     ) {
-        self.measure_prepared(floor, detail, |_| (), operation, verify);
+        self.measure_prepared(floor, detail, |sample| sample, operation, verify);
     }
 
-    fn measure_prepared<T>(
+    fn measure_prepared<S, T>(
         &self,
         floor: &str,
         detail: &str,
-        mut setup: impl FnMut(usize),
-        mut operation: impl FnMut(usize) -> T,
+        mut setup: impl FnMut(usize) -> S,
+        mut operation: impl FnMut(S) -> T,
         mut verify: impl FnMut(usize, T),
     ) {
         if !self.includes(floor) {
@@ -69,10 +82,10 @@ impl Run {
         let mut min = [u64::MAX; probes::NAMES.len()];
         let mut max = [0; probes::NAMES.len()];
         for sample in 0..self.samples {
-            setup(sample);
+            let input = black_box(setup(sample));
             probes::take();
             let start = Instant::now();
-            let result = black_box(operation(black_box(sample)));
+            let result = black_box(operation(input));
             raw.push(start.elapsed().as_secs_f64() * 1000.0);
             let counts = probes::take();
             for (index, count) in counts.into_iter().enumerate() {
@@ -80,9 +93,6 @@ impl Run {
                 max[index] = max[index].max(count);
             }
             verify(sample, result);
-        }
-        if self.samples < 300 {
-            return; // Correctness-only unit tests.
         }
         let mut rank = raw.clone();
         rank.sort_unstable_by(f64::total_cmp);
@@ -93,22 +103,20 @@ impl Run {
                 max[*i] > 0
                     || ["pagesRead", "storeBytesRead", "syncs"].contains(name)
                     || (floor == "F11" && *name == "rowsRead")
+                    || (floor == "F40-swap" && matches!(*name, "rowsRead" | "rowsWritten"))
             })
             .map(|(i, name)| (name, json!({"min": min[i], "max": max[i]})))
             .collect::<BTreeMap<_, _>>();
-        println!(
-            "{}",
-            json!({
-                "floor": floor,
-                "revision": env!("CF_FLOORS_REVISION"),
-                "dirty": env!("CF_FLOORS_DIRTY") != "false",
-                "count": self.samples, "medianMs": (rank[(self.samples-1)/2]+rank[self.samples/2])/2.0,
-                "p95Ms": rank[(self.samples*95).div_ceil(100)-1], "samples": raw,
-                "naiveCheck": true, "counts": counts, "endpoint": detail,
-                "scope": "Synthetic primitives; no compiled plans or production labels.",
-                "hardware": std::env::consts::OS.to_owned() + "/" + std::env::consts::ARCH,
-            })
-        );
+        (self.emit)(json!({
+            "floor": floor,
+            "revision": env!("CF_FLOORS_REVISION"),
+            "dirty": env!("CF_FLOORS_DIRTY") != "false",
+            "count": self.samples, "medianMs": (rank[(self.samples-1)/2]+rank[self.samples/2])/2.0,
+            "p95Ms": rank[(self.samples*95).div_ceil(100)-1], "samples": raw,
+            "naiveCheck": true, "counts": counts, "endpoint": detail,
+            "scope": "Synthetic primitives; no compiled plans or production labels.",
+            "hardware": std::env::consts::OS.to_owned() + "/" + std::env::consts::ARCH,
+        }));
     }
 }
 
@@ -437,7 +445,11 @@ fn native_reads(run: &Run, scratch: &Path) -> Result<()> {
 }
 
 fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
-    for (floor, width) in [("F6", 1), ("F7", 100)] {
+    for (floor, width, rows) in [
+        ("F6", 1, "one data row"),
+        ("F7", 100, "100 data rows"),
+        ("F7-51", 51, "50 export rows and their watermark"),
+    ] {
         if !run.includes(floor) {
             continue;
         }
@@ -446,7 +458,7 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
         // The second connection reads the committed snapshot outside the clock.
         run.measure(
             floor,
-            "One SQLite WAL FULL transaction with a log row",
+            &format!("One WAL FULL transaction for {rows} plus one log row"),
             |sample| {
                 write(&mut db, sample + 300, width).unwrap();
                 sample + 300
@@ -475,10 +487,12 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
             },
         );
     }
-    if !["F9-single", "F9-parallel", "F9-parallel-20"]
-        .into_iter()
-        .any(|name| run.includes(name))
-    {
+    let parallel = [
+        (3, "F9-parallel-3"),
+        (20, "F9-parallel-20"),
+        (100, "F9-parallel"),
+    ];
+    if !run.includes("F9-single") && !parallel.iter().any(|(_, name)| run.includes(name)) {
         return Ok(());
     }
     let files = (0..100)
@@ -501,10 +515,10 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
         |sample| probes::row(open(&files[sample % files.len()], sample % 100)),
         |sample, actual| assert_eq!(actual, (sample % files.len()) * 300 + (sample % 100) * 3),
     );
-    for (fanout, floor) in [(100, "F9-parallel"), (20, "F9-parallel-20")] {
+    for (fanout, floor) in parallel {
         run.measure(
             floor,
-                &format!(
+            &format!(
                 "Open {fanout} closed SQLite files on concurrent threads and read one indexed key per file; OS cache residency uncontrolled"
             ),
             |sample| {
@@ -536,7 +550,53 @@ fn file_floors(run: &Run, scratch: &Path) -> Result<()> {
     Ok(())
 }
 
+const STORE_FLOORS: &[&str] = &[
+    "F1-sqlite",
+    "F1-memory",
+    "F2-200",
+    "F2-1000",
+    "F3-single",
+    "F3-cross",
+    "F4",
+    "F5-native",
+    "F6",
+    "F7",
+    "F7-51",
+    "F8",
+    "F9-single",
+    "F9-parallel",
+    "F9-parallel-3",
+    "F9-parallel-20",
+    "F10",
+    "F11",
+    "F12",
+    "F13",
+    "F13-20",
+    "F14",
+    "F18",
+    "F19",
+    "F20",
+    "F21",
+    "F22",
+    "F23",
+];
+
+const MEMORY_FLOORS: [&str; 7] = ["F38", "F39", "F40", "F40-swap", "F41", "F42", "F43"];
+
 fn run_selected(run: &Run) -> Result<()> {
+    if run.includes("F42") {
+        viewers::measure(run)?;
+    }
+    interactions::run(run)?;
+    wave::run(run);
+    if !run.selectors.is_empty()
+        && run
+            .selectors
+            .iter()
+            .all(|key| MEMORY_FLOORS.contains(&key.as_str()))
+    {
+        return Ok(());
+    }
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(probes::install);
     let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
@@ -560,46 +620,18 @@ pub(super) fn run() -> Result<()> {
         pending = args.next();
     }
     for key in pending.into_iter().chain(args) {
-        let valid = [
-            "F1-sqlite",
-            "F1-memory",
-            "F2-200",
-            "F2-1000",
-            "F3-single",
-            "F3-cross",
-            "F4",
-            "F5-native",
-            "F6",
-            "F7",
-            "F8",
-            "F9-single",
-            "F9-parallel",
-            "F9-parallel-20",
-            "F10",
-            "F11",
-            "F12",
-            "F13",
-            "F13-20",
-            "F14",
-            "F18",
-            "F19",
-            "F20",
-            "F21",
-            "F22",
-            "F23",
-        ];
-        if !valid.iter().any(|name| {
-            *name == key
-                || name
-                    .strip_prefix(&key)
-                    .is_some_and(|suffix| suffix.starts_with('-'))
-        }) && ![18, 19, 20, 22, 23].into_iter().any(|floor| {
-            [10, 1000].into_iter().any(|classes| {
-                [10_000, 100_000]
-                    .into_iter()
-                    .any(|size| key == format!("F{floor}-{size}-{classes}-classes"))
+        if !STORE_FLOORS
+            .iter()
+            .chain(&MEMORY_FLOORS)
+            .any(|name| selects(&key, name))
+            && ![18, 19, 20, 22, 23].into_iter().any(|floor| {
+                [10, 1000].into_iter().any(|classes| {
+                    [10_000, 100_000]
+                        .into_iter()
+                        .any(|size| key == format!("F{floor}-{size}-{classes}-classes"))
+                })
             })
-        }) {
+        {
             return Err(format!("unknown native floor: {key}").into());
         }
         selectors.push(key);
@@ -607,14 +639,110 @@ pub(super) fn run() -> Result<()> {
     if samples < 300 {
         return Err("at least 300 samples are required".into());
     }
-    run_selected(&Run { samples, selectors })
+    run_selected(&Run {
+        samples,
+        selectors,
+        emit: &|record| println!("{record}"),
+    })
 }
 
 #[cfg(test)]
-#[test]
-fn native_floors_agree_with_their_oracles() -> Result<()> {
+fn collect_floors(selectors: Vec<String>) -> Result<BTreeMap<String, serde_json::Value>> {
+    use std::cell::RefCell;
+
+    let records = RefCell::new(BTreeMap::new());
     run_selected(&Run {
         samples: 2,
-        selectors: Vec::new(),
-    })
+        selectors,
+        emit: &|record| {
+            let name = record["floor"].as_str().unwrap().to_owned();
+            assert!(records.borrow_mut().insert(name, record).is_none());
+        },
+    })?;
+    Ok(records.into_inner())
+}
+
+#[test]
+fn native_floors_agree_with_their_oracles() -> Result<()> {
+    let records = collect_floors(Vec::new())?;
+    assert!(!records.contains_key("F42"));
+    for (floor, counter, count) in [
+        ("F7", "rowsWritten", 100),
+        ("F7-51", "rowsWritten", 51),
+        ("F9-single", "rowsRead", 1),
+        ("F9-parallel-3", "rowsRead", 3),
+        ("F9-parallel-20", "rowsRead", 20),
+        ("F9-parallel", "rowsRead", 100),
+        ("F38", "signaturesVerified", 1),
+        ("F39", "rowsWritten", 1),
+        ("F40", "rowsRead", 4),
+        ("F40", "rowsWritten", 3),
+        ("F40-swap", "rowsRead", 0),
+        ("F40-swap", "rowsWritten", 0),
+        ("F41", "digestsComputed", 2),
+        ("F43", "rowsWritten", 32),
+        ("F43", "frames", 4),
+    ] {
+        let record = &records[floor];
+        assert_eq!(record["count"], 2);
+        assert_eq!(record["naiveCheck"], true);
+        let samples = record["samples"].as_array().unwrap();
+        assert_eq!(samples.len(), 2);
+        for value in samples
+            .iter()
+            .chain([&record["medianMs"], &record["p95Ms"]])
+        {
+            let ms = value.as_f64().unwrap();
+            assert!(ms.is_finite() && ms >= 0.0);
+        }
+        let counts = &record["counts"];
+        assert_eq!(
+            counts[counter],
+            json!({"min": count, "max": count}),
+            "{floor}"
+        );
+        let syncs = usize::from(floor.starts_with("F7"));
+        assert_eq!(
+            counts["syncs"],
+            json!({"min": syncs, "max": syncs}),
+            "{floor}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn explicit_f42_emits_only_the_viewer_memory_measurement() -> Result<()> {
+    let records = collect_floors(vec!["F42".into()])?;
+    assert_eq!(records.len(), 1);
+    let memory = &records["F42"];
+    assert_eq!(memory["count"], 1);
+    assert!(memory.get("samples").is_none());
+    assert!(memory["arenaBytes"].as_u64().unwrap() > 0);
+    assert!(memory["residentBytes"].is_u64());
+    assert_eq!(memory["naiveCheck"], true);
+    assert_eq!(
+        memory["counts"],
+        json!({
+            "viewerClasses": 16, "sharedRows": 10000, "windowRows": 50, "bindings": 2
+        })
+    );
+    Ok(())
+}
+
+#[test]
+fn gate_a_selectors_exclude_the_cold_chain_variants() {
+    for (key, expected) in [
+        ("F7", vec!["F7"]),
+        ("F7-51", vec!["F7-51"]),
+        ("F9", vec!["F9-single", "F9-parallel", "F9-parallel-20"]),
+        ("F9-parallel-3", vec!["F9-parallel-3"]),
+    ] {
+        let selected: Vec<_> = STORE_FLOORS
+            .iter()
+            .copied()
+            .filter(|floor| selects(key, floor))
+            .collect();
+        assert_eq!(selected, expected, "{key}");
+    }
 }

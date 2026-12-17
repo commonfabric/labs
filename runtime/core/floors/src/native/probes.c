@@ -139,3 +139,31 @@ int floor_watch_vector_chunks(sqlite3 *db) {
 uint64_t floor_take_vector_chunks(void) {
     return atomic_exchange_explicit(&vectors_read, 0, memory_order_relaxed);
 }
+
+#if defined(__APPLE__)
+#include <mach/mach.h>
+#elif defined(__linux__)
+#include <stdio.h>
+#endif
+
+uint64_t floor_resident_bytes(void) {
+#if defined(__APPLE__)
+    mach_task_basic_info_data_t info;
+    mach_msg_type_number_t size = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &size) == KERN_SUCCESS)
+        return info.resident_size;
+#elif defined(__linux__)
+    FILE *rollup = fopen("/proc/self/smaps_rollup", "r");
+    if (!rollup) return 0;
+    char line[256];
+    unsigned long long kib;
+    while (fgets(line, sizeof(line), rollup)) {
+        if (sscanf(line, "Rss: %llu kB", &kib) == 1) {
+            fclose(rollup);
+            return kib * 1024;
+        }
+    }
+    fclose(rollup);
+#endif
+    return 0;
+}
