@@ -183,16 +183,22 @@ describe("AcpDriver", () => {
     });
 
     describe("startSession()", () => {
-      it("creates a session in the start's directory with no MCP servers, runs the first prompt in it, and names the agent's session ID in `affectedSession`", async () => {
+      it("creates a session in the start's directory with no MCP servers, runs the first prompt in it, and names the agent's session ID, directory, and title in `result` and the ID in `affectedSession`", async () => {
         const f = await startAgent([], SOURCE);
         try {
           const result = await f.driver.startSession("chosen-id", {
             text: "hello",
             cwd: "/work/start",
+            title: "Greeting",
           });
           expect(result).toEqual({
             status: "succeeded",
-            result: { stopReason: "end_turn" },
+            result: {
+              stopReason: "end_turn",
+              nativeSessionId: "agent-session-1",
+              cwd: "/work/start",
+              title: "Greeting",
+            },
             affectedSession: "agent-session-1",
           });
           expect(await transcript(f.driver, "agent-session-1")).toEqual([
@@ -473,12 +479,113 @@ describe("AcpDriver", () => {
           "unknown",
           "minted",
         ]);
+        expect(result.result).toEqual({
+          nativeSessionId: "minted",
+          cwd: "/work/labs",
+          title: null,
+        });
         expect(calls).toEqual([]);
         expect(
           (await driver.listSessions()).sessions.map((summary) =>
             summary.nativeSessionId
           ),
         ).toEqual(["minted"]);
+      });
+
+      it("names the created session in `result` when the first prompt is cancelled", async () => {
+        const f = await startAgent([], SOURCE);
+        try {
+          const cancelled: Array<Promise<unknown>> = [];
+          const result = await f.driver.startSession("chosen-id", {
+            text: "wait",
+          }, {
+            onCancellationReady: () => {
+              cancelled.push(f.driver.cancel("chosen-id"));
+            },
+          });
+          await Promise.all(cancelled);
+          expect(result.status).toBe("failed");
+          expect(result.result).toEqual({
+            stopReason: "cancelled",
+            nativeSessionId: "agent-session-1",
+            cwd: f.cwd,
+            title: null,
+          });
+        } finally {
+          await f.stop();
+        }
+      });
+
+      it("refuses, without creating a session, a start whose ID an earlier start of this driver named", async () => {
+        const f = await startAgent([], SOURCE);
+        try {
+          await f.driver.startSession("chosen-id", { text: "hello" });
+          const result = await f.driver.startSession("chosen-id", {
+            text: "again",
+          });
+          expect(result.status).toBe("failed");
+          expect(result.error?.code).toBe("acp-session-exists");
+          expect(result.affectedSession).toBeUndefined();
+          expect(
+            (await f.driver.listSessions()).sessions.map((summary) =>
+              summary.nativeSessionId
+            ),
+          ).toEqual(["agent-session-1"]);
+        } finally {
+          await f.stop();
+        }
+      });
+
+      it("refuses a start whose ID names a start still creating its session", async () => {
+        const f = await startAgent([], SOURCE);
+        try {
+          const first = f.driver.startSession("chosen-id", { text: "hello" });
+          const second = await f.driver.startSession("chosen-id", {
+            text: "again",
+          });
+          expect(second.error?.code).toBe("acp-session-exists");
+          expect((await first).status).toBe("succeeded");
+        } finally {
+          await f.stop();
+        }
+      });
+
+      it("refuses a start whose ID is the agent's ID of a session the driver holds", async () => {
+        const f = await startAgent([], SOURCE);
+        try {
+          await f.driver.startSession("chosen-id", { text: "hello" });
+          const result = await f.driver.startSession("agent-session-1", {
+            text: "again",
+          });
+          expect(result.error?.code).toBe("acp-session-exists");
+        } finally {
+          await f.stop();
+        }
+      });
+
+      it("starts a second session under a fresh ID, and again under the ID of a start that created none", async () => {
+        const f = await startAgent([], SOURCE);
+        try {
+          await f.driver.startSession("chosen-1", { text: "hello" });
+          const fresh = await f.driver.startSession("chosen-2", {
+            text: "hello",
+          });
+          expect([fresh.status, fresh.affectedSession]).toEqual([
+            "succeeded",
+            "agent-session-2",
+          ]);
+          const unoffered = await f.driver.startSession("chosen-3", {
+            text: "hello",
+            mode: "absent",
+          });
+          expect(unoffered.status).toBe("unsupported");
+          const retried = await f.driver.startSession("chosen-3", {
+            text: "hello",
+          });
+          expect(retried.status).toBe("succeeded");
+        } finally {
+          await f.stop();
+        }
       });
     });
 
@@ -498,28 +605,6 @@ describe("AcpDriver", () => {
             status: "succeeded",
           }]);
           expect(result.status).toBe("failed");
-          expect(result.error?.code).toBe("cancelled");
-        } finally {
-          await f.stop();
-        }
-      });
-
-      it("cancels the running start when an earlier start that has ended named the same ID", async () => {
-        const f = await startAgent([], SOURCE);
-        try {
-          await f.driver.startSession("chosen-id", { text: "hello" });
-          const cancelled: Array<Promise<unknown>> = [];
-          const result = await f.driver.startSession("chosen-id", {
-            text: "wait",
-          }, {
-            onCancellationReady: () => {
-              cancelled.push(f.driver.cancel("chosen-id"));
-            },
-          });
-          expect(await Promise.all(cancelled)).toEqual([{
-            status: "succeeded",
-          }]);
-          expect(result.affectedSession).toBe("agent-session-2");
           expect(result.error?.code).toBe("cancelled");
         } finally {
           await f.stop();
