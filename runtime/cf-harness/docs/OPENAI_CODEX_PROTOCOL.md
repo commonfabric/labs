@@ -92,11 +92,18 @@ expose token material, account identifiers, expiry, or raw responses.
   id, so the corresponding `function_call_output` remains paired after resume.
 - The first transport is SSE. WebSockets, endpoint probing, and client-id
   fallback are not implemented.
-- A bounded call gets one attempt by default. A 401 permits a separate reissue
-  after a credential refresh. The Bar opt-in `barStreamRetry: true` requires
-  both model ceilings. It permits one retry after one second only on a failed
-  HTTP 200 body read before a terminal event, with no provider-native tools. The
-  interrupted attempt carries `usageUnknown: true`.
+- A bounded call gets one attempt by default. A credential refusal (HTTP 401)
+  permits one reissue outside the transient retry schedule. When the client
+  obtains a replacement token, the refused attempt records `outcome` as
+  `http_response`, `retry.kind` as `credential_refused` and `retry.delayMs` as
+  `0`. A second 401 ends the exchange with `provider-auth-required`.
+- The Bar opt-in `barStreamRetry: true` requires both model ceilings and applies
+  only to calls without provider-native tools. If a body read fails after HTTP
+  200 and before a terminal event, the client can repeat the request once after
+  one second. The interrupted attempt records `outcome` as `http_response`
+  because headers arrived. It carries `usageUnknown: true` and, when scheduled
+  for retry, `retry.kind` of `transport_error` with `retry.delayMs` of `1000`.
+  An exhausted attempt carries no `retry`.
 - For calls without ceilings, a transient failure — a transport error, a `429`
   or `5xx` status, an in-stream `error` event or `response.failed` terminal
   whose type or code names overload, rate limiting, or a server fault — is
