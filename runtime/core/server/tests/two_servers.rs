@@ -906,15 +906,15 @@ impl Consumer {
             .projection()
             .repair_request()
             .unwrap();
-        let delta = self.peer.repair(&gap)?;
+        let repair = self.peer.repair(&gap)?;
         self.current
             .lock()
             .unwrap()
             .as_mut()
             .unwrap()
             .remote
-            .projection()
-            .repair(delta, self.now())
+            .apply_repair(repair, self.now())?;
+        Ok(())
     }
 
     fn commit(&self, path: &Path, spend: bool, expired: bool) -> Result<u64, FenceError> {

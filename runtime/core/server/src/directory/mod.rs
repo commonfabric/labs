@@ -319,7 +319,10 @@ fn compact(schedule: &mut ParkSchedule) {
 
 pub(crate) mod application;
 pub use application::Child;
-mod catalog;
+pub mod catalog;
+pub mod catchup;
+#[path = "../config.rs"]
+pub mod config;
 mod create;
 pub(crate) mod files;
 #[path = "../follow/mod.rs"]
@@ -327,6 +330,7 @@ pub(crate) mod follow;
 mod layout;
 #[path = "../files/access.rs"]
 mod plan_files;
+pub mod wave;
 pub use catalog::Follow;
 pub use layout::sharded_path;
 mod engine;

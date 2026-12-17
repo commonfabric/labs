@@ -12,11 +12,8 @@ use std::{
 use ring::aead::{Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, UnboundKey};
 use sha2::{Digest, Sha256};
 
-use super::{disconnected, invalid};
-use commonfabric_core_exec::remote::{
-    Failure::{Refusal, Unavailable},
-    Key, Missing, Outcome,
-};
+use super::{PeerError, PeerResult, disconnected, invalid};
+use commonfabric_core_exec::remote::{Failure::Refusal, Key, Missing, Outcome};
 use commonfabric_core_identity::{
     MlDsa65Did, PRINCIPAL_SIGNATURE_LEN, SigningKey, verify_principal_signature,
 };
@@ -30,7 +27,7 @@ use commonfabric_core_store::{
 };
 
 pub const MAX: usize = 2 * commonfabric_core_abi::MAX_FRAME_BYTES;
-const MAGIC: &[u8; 5] = b"CRPW\x03";
+const MAGIC: &[u8; 5] = b"CRPW\x04";
 const HEADER: usize = 15;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -52,14 +49,40 @@ pub enum Kind {
     Record,
     Releases,
     Material,
+    PathUpdate,
+    PathRelease,
+    TopologyUpdate,
+    RuleWatch,
+    RuleWake,
+    RoleCheck,
 }
 
 impl Kind {
     fn parse(tag: u8) -> Outcome<Self> {
         use Kind::*;
         [
-            Hello, Proof, Stage, Subscribe, Push, Repair, Heartbeat, Release, Revoke, Role, Home,
-            Fence, Spend, Record, Releases, Material,
+            Hello,
+            Proof,
+            Stage,
+            Subscribe,
+            Push,
+            Repair,
+            Heartbeat,
+            Release,
+            Revoke,
+            Role,
+            Home,
+            Fence,
+            Spend,
+            Record,
+            Releases,
+            Material,
+            PathUpdate,
+            PathRelease,
+            TopologyUpdate,
+            RuleWatch,
+            RuleWake,
+            RoleCheck,
         ]
         .into_iter()
         .find(|k| *k as u8 == tag)
@@ -149,7 +172,7 @@ pub struct Traffic {
 
 impl Traffic {
     fn new(secret: &Key, sender: &Key) -> Self {
-        let key = hmac(secret, &[b"cf-row-peer/traffic/v3\0", sender, &[1]]);
+        let key = hmac(secret, &[b"cf-row-peer/traffic/v4\0", sender, &[1]]);
         Self {
             key: LessSafeKey::new(
                 UnboundKey::new(&CHACHA20_POLY1305, &key)
@@ -271,7 +294,7 @@ impl Frame {
 }
 
 fn statement(session: &Key, bytes: &[u8]) -> Vec<u8> {
-    [b"cf-row-peer/handshake/v3\0".as_slice(), session, bytes].concat()
+    [b"cf-row-peer/handshake/v4\0".as_slice(), session, bytes].concat()
 }
 
 /// Both ends prove possession over the same transcript in canonical DID order.
@@ -325,7 +348,7 @@ pub fn authenticate(
     // HKDF extract with the public transcript as salt. Bind key confirmation
     // to the sender and keep it separate from both traffic keys.
     let secret = hmac(&session, &[shared_secret]);
-    let confirm = |sender: &Key| hmac(&secret, &[b"cf-row-peer/confirm/v3\0", sender, &[1]]);
+    let confirm = |sender: &Key| hmac(&secret, &[b"cf-row-peer/confirm/v4\0", sender, &[1]]);
     let proof = exchange(Kind::Proof, pack(&[&remote, &confirm(&local)])?, &session)?;
     let [target, tag] = fields(&proof)?;
     if target != local {
@@ -338,12 +361,13 @@ pub fn authenticate(
     ))
 }
 
-pub fn response(result: Outcome<Vec<u8>>) -> Outcome<Vec<u8>> {
+pub fn response(result: PeerResult<Vec<u8>>) -> Outcome<Vec<u8>> {
     use Missing::*;
     let code = match result {
         Ok(bytes) => return pack(&[&[0], &bytes]),
-        Err(Refusal) => 1,
-        Err(Unavailable(reason)) => match reason {
+        Err(PeerError::Refusal) => 1,
+        Err(PeerError::TopologyError) => 3,
+        Err(PeerError::Unavailable(reason)) => match reason {
             Binding => 2,
             Lease => 4,
             Unreachable => 5,
@@ -355,23 +379,24 @@ pub fn response(result: Outcome<Vec<u8>>) -> Outcome<Vec<u8>> {
     pack(&[&[code], &[]])
 }
 
-pub fn unpack_response(body: &[u8]) -> Outcome<Vec<u8>> {
+pub fn unpack_response(body: &[u8]) -> PeerResult<Vec<u8>> {
     use Missing::*;
     let [status, data] = fields(body)?;
     if status == [0] {
         return Ok(data.to_vec());
     }
     if !data.is_empty() {
-        return Err(Refusal);
+        return Err(PeerError::Refusal);
     }
-    Err(Unavailable(match status {
+    Err(PeerError::Unavailable(match status {
+        [3] => return Err(PeerError::TopologyError),
         [2] => Binding,
         [4] => Lease,
         [5] => Unreachable,
         [6] => Generation,
         [7] => Gap,
         [8] => Obsolete,
-        _ => return Err(Refusal),
+        _ => return Err(PeerError::Refusal),
     }))
 }
 

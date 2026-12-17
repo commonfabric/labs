@@ -5,7 +5,9 @@ mod backfill;
 mod checkpoint;
 mod connection;
 pub(crate) mod files;
+mod parked;
 mod probe;
+pub use parked::ParkedRead;
 mod read_gate;
 mod release;
 pub use release::ReleaseMigration;
@@ -1290,12 +1292,11 @@ impl Store {
         })
     }
 
-    pub(crate) fn restart_wal_for_wake(&mut self) -> Result<()> {
+    pub(crate) fn backfill_wal_for_wake(&mut self) -> Result<()> {
         self.ensure_writable_connection()?;
-        // SQLite can rebuild its shared-memory index after close, losing the
-        // old backfill mark. Establish it before the new writer epoch commits
-        // so background checkpointing cannot restart the first request's WAL.
-        self.checkpointer()?.restart()
+        // Restore the backfill mark after SQLite rebuilds its WAL index.
+        // A parked snapshot can keep reading older frames across the epoch.
+        self.checkpointer()?.backfill()
     }
 
     pub(crate) fn finish_wake_accounting(&self) -> Result<()> {

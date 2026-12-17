@@ -44,7 +44,7 @@ pub fn read_changes(
     relation: RelationKey,
     window: ChangeWindow<'_>,
 ) -> Result<Vec<IndexedChange>> {
-    read_range(snapshot, relation, window, false)
+    read_range(snapshot, relation, window, None, None)
 }
 
 /// Seeks a parked window. An empty lower or upper bound denotes the open
@@ -54,14 +54,31 @@ pub fn read_change_range(
     relation: RelationKey,
     window: ChangeWindow<'_>,
 ) -> Result<Vec<IndexedChange>> {
-    read_range(snapshot, relation, window, true)
+    read_range(snapshot, relation, window, Some(&[]), None)
+}
+
+type Resume = (Vec<u8>, u64, RowId);
+
+impl Snapshot<'_> {
+    /// Continue after the last physical key, even when long-value
+    /// disambiguation excluded every entry in this page.
+    pub fn change_page(
+        &self,
+        relation: RelationKey,
+        window: ChangeWindow<'_>,
+        prefix: &[Option<Value>],
+        cursor: &mut Option<Resume>,
+    ) -> Result<Vec<IndexedChange>> {
+        read_range(self, relation, window, Some(prefix), Some(cursor))
+    }
 }
 
 fn read_range(
     snapshot: &Snapshot<'_>,
     relation: RelationKey,
     window: ChangeWindow<'_>,
-    open: bool,
+    prefix: Option<&[Option<Value>]>,
+    mut cursor: Option<&mut Option<Resume>>,
 ) -> Result<Vec<IndexedChange>> {
     let db = snapshot.db();
     let floor = change_floor(snapshot, window.partition)?;
@@ -77,20 +94,28 @@ fn read_range(
         .get(&index_name(window.index))
         .ok_or(Error::Format("Unknown change index"))?;
     let bound = |values: &[Option<Value>], end: u8| {
-        if open && values.is_empty() {
-            let mut full = relation.lineage.0.to_vec();
-            // A component begins with 0 for present and 1 for absent.
-            full.push(end);
-            Ok(Bound {
-                seek_len: full.len(),
-                full,
-            })
-        } else {
-            Bound::new(relation, &schema, access, values)
+        let Some(prefix) = prefix else {
+            return Bound::new(relation, &schema, access, values);
+        };
+        let mut edge = Bound::prefix(relation, &schema, access, prefix)?;
+        if prefix.len() < access.keys.len() {
+            // The next component starts with 0 for present or 1 for absent.
+            if edge.seek_len == edge.full.len() {
+                edge.seek_len += 1;
+            }
+            edge.full.push(end);
         }
+        if !values.is_empty() {
+            let explicit = Bound::new(relation, &schema, access, values)?;
+            if (end == 0 && explicit.full > edge.full) || (end == 2 && explicit.full < edge.full) {
+                return Ok(explicit);
+            }
+        }
+        Ok(edge)
     };
     let lower = bound(window.lower, 0)?;
     let upper = bound(window.upper, 2)?;
+    let resume = cursor.as_deref_mut().and_then(Option::take);
     if lower.full > upper.full {
         return Ok(Vec::new());
     }
@@ -104,16 +129,26 @@ fn read_range(
 
     let mut changes = Vec::new();
     let mut boundary = Vec::new();
+    let mut remaining = if cursor.is_some() { 16 } else { usize::MAX };
+    let start = match &resume {
+        Some((key, pos, id)) if key.as_slice() >= lower.seek() => {
+            (key.as_slice(), sql_position(*pos)?, *id)
+        }
+        _ => (lower.seek(), -1, [0; 32]),
+    };
     db.scan(
         "SELECT key, position, id, op FROM change_index
          WHERE relation = ? AND idx = ? AND part = ? AND vis = ?
-           AND key >= ? AND key < ? AND position > ?",
+           AND (key,position,id) > (?,?,?) AND key < ? AND position > ?
+         ORDER BY key,position,id",
         params![
             relation.relation.0,
             encode_index(window.index) as i64,
             window.partition,
             window.visibility,
-            lower.seek(),
+            start.0,
+            start.1,
+            start.2,
             upper_exclusive,
             sql_position(window.after)?,
         ],
@@ -129,7 +164,13 @@ fn read_range(
             } else {
                 changes.push(change);
             }
-            Ok(true)
+            remaining -= 1;
+            if remaining == 0
+                && let Some(next) = cursor.as_deref_mut()
+            {
+                *next = Some((stored.to_vec(), change.position, change.id));
+            }
+            Ok(remaining != 0)
         },
     )?;
     let mut blobs = BlobCache::default();
@@ -140,6 +181,49 @@ fn read_range(
         }
     }
     Ok(changes)
+}
+
+impl Snapshot<'_> {
+    /// Apply the same key ordering to a current or transient row that a
+    /// durable change-index seek applies to a stored entry.
+    pub fn in_change_window(
+        &self,
+        relation: RelationKey,
+        row: &Row,
+        prefix: &[Option<Value>],
+        window: ChangeWindow<'_>,
+    ) -> Result<bool> {
+        if row.partition != window.partition
+            || row.visibility.get(&window.index) != Some(&window.visibility)
+        {
+            return Ok(false);
+        }
+        if prefix.is_empty() && window.lower.is_empty() && window.upper.is_empty() {
+            return Ok(true);
+        }
+        let schema = self.change_schema(relation)?;
+        let access = schema
+            .indexes
+            .get(&index_name(window.index))
+            .ok_or(Error::Format("Unknown change index"))?;
+        let values: Vec<_> = access
+            .keys
+            .iter()
+            .map(|&(column, _)| match column {
+                Column::Field(field) => row.fields.get(&field).cloned(),
+                Column::Owner => Some(Value::Ref(row.owner)),
+                Column::Id => Some(Value::Ref(row.id)),
+                Column::Occurrence => row.occurrence.clone().map(Value::Bytes),
+            })
+            .collect();
+        if !values.starts_with(prefix) {
+            return Ok(false);
+        }
+        let key = |v: &[Option<Value>]| Bound::new(relation, schema, access, v).map(|b| b.full);
+        let current = key(&values)?;
+        Ok((window.lower.is_empty() || current >= key(window.lower)?)
+            && (window.upper.is_empty() || current <= key(window.upper)?))
+    }
 }
 
 struct Bound {
@@ -158,6 +242,18 @@ impl Bound {
             return Err(Error::Format(
                 "Change range needs one value per index component",
             ));
+        }
+        Self::prefix(relation, schema, access, values)
+    }
+
+    fn prefix(
+        relation: RelationKey,
+        schema: &Schema,
+        access: &Access,
+        values: &[Option<Value>],
+    ) -> Result<Self> {
+        if values.len() > access.keys.len() {
+            return Err(Error::Format("Too many change prefix components"));
         }
         let mut full = relation.lineage.0.to_vec();
         let mut seek_len = None;

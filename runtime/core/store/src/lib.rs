@@ -43,6 +43,8 @@ pub mod space;
 pub mod two_commit;
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub mod vectors;
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub mod watermarks;
 
 /// Identifies one class in the space's durable label dictionary.
 pub type LabelClassId = u32;

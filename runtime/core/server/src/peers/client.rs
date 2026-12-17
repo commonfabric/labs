@@ -20,12 +20,17 @@ use commonfabric_core_store::fence::{
 };
 
 use super::{
-    Identity, disconnected, invalid,
+    Identity, PeerError, PeerResult, disconnected, invalid,
     node::{Incoming, Notice, Query, Request, Revoked, verify_delta, verify_lease},
     wire::{self, Frame, Kind, fields, pack},
 };
 
-type Waiters = BTreeMap<u64, (Kind, mpsc::Sender<Outcome<Vec<u8>>>)>;
+use super::{
+    federation::{decode, encode},
+    topology::{Origin, PathUpdate, Paths, Topology},
+};
+
+type Waiters = BTreeMap<u64, (Kind, mpsc::Sender<PeerResult<Vec<u8>>>)>;
 
 struct Writer {
     stream: TcpStream,
@@ -68,7 +73,7 @@ pub struct Peer(Arc<Link>);
 pub struct Pending {
     peer: Peer,
     id: u64,
-    reply: mpsc::Receiver<Outcome<Vec<u8>>>,
+    reply: mpsc::Receiver<PeerResult<Vec<u8>>>,
 }
 
 impl Drop for Pending {
@@ -82,14 +87,18 @@ impl Drop for Pending {
 }
 
 impl Pending {
-    fn wait(self) -> Outcome<Vec<u8>> {
+    pub(super) fn wait(self) -> Outcome<Vec<u8>> {
+        Ok(self.wait_peer()?)
+    }
+
+    pub(super) fn wait_peer(self) -> PeerResult<Vec<u8>> {
         self.reply
             .recv_timeout(self.peer.0.timeout)
             .map_err(disconnected)?
     }
 
-    pub fn acknowledged(self) -> Outcome<()> {
-        fields::<0>(&self.wait()?)?;
+    pub fn acknowledged(self) -> PeerResult<()> {
+        fields::<0>(&self.wait_peer()?)?;
         Ok(())
     }
 }
@@ -150,7 +159,7 @@ impl Peer {
                     && let Some(waiters) = state.take()
                 {
                     for (_, (_, reply)) in waiters {
-                        let _ = reply.send(Err(result));
+                        let _ = reply.send(Err(result.into()));
                     }
                 }
             })
@@ -223,7 +232,7 @@ impl Peer {
         Ok(())
     }
 
-    pub(super) fn respond(&self, kind: Kind, id: u64, result: Outcome<Vec<u8>>) -> Outcome<()> {
+    pub(super) fn respond(&self, kind: Kind, id: u64, result: PeerResult<Vec<u8>>) -> Outcome<()> {
         let frame = Frame {
             kind,
             id,
@@ -268,7 +277,7 @@ impl Peer {
         Ok(calls)
     }
 
-    fn send(&self, kind: Kind, body: Vec<u8>) -> Outcome<Pending> {
+    pub(super) fn send(&self, kind: Kind, body: Vec<u8>) -> Outcome<Pending> {
         self.send_all(kind, vec![body])?.pop().ok_or(Refusal)
     }
 
@@ -289,9 +298,9 @@ impl Peer {
             .ok_or(Refusal)
     }
 
-    pub fn read(&self, query: &Query) -> Outcome<RemoteStageResponse> {
-        let bytes = self.send(Kind::Stage, query.encode()?)?.wait()?;
-        query.image(bytes)
+    pub fn read(&self, query: &Query) -> PeerResult<RemoteStageResponse> {
+        let bytes = self.send(Kind::Stage, query.encode()?)?.wait_peer()?;
+        Ok(query.image(bytes)?)
     }
 
     /// Resolves a stored target within a signed export, including its link
@@ -336,15 +345,19 @@ impl Peer {
             .map_err(|fault| Unavailable {
                 label: labels.public(),
                 reason: match fault {
-                    Refusal => Reason::Refused,
-                    Failure::Unavailable(_) => Reason::Syncing,
+                    PeerError::Refusal => Reason::Refused,
+                    PeerError::Unavailable(_) => Reason::Syncing,
+                    PeerError::TopologyError => Reason::Error {
+                        kind: "topology".into(),
+                        message: "Cyclic or too deep foreign path".into(),
+                    },
                 },
             });
         ReferenceRead::new(query.viewer().as_str().into(), result)
     }
 
     /// Issue all requests in one write before collecting any reply.
-    pub fn fanout(&self, queries: &[Query]) -> Outcome<Vec<Outcome<RemoteStageResponse>>> {
+    pub fn fanout(&self, queries: &[Query]) -> Outcome<Vec<PeerResult<RemoteStageResponse>>> {
         if queries.len() > 64 {
             return Err(Refusal);
         }
@@ -353,12 +366,12 @@ impl Peer {
         Ok(calls
             .into_iter()
             .zip(queries)
-            .map(|(p, q)| p.wait().and_then(|b| q.image(b)))
+            .map(|(p, q)| p.wait_peer().and_then(|b| Ok(q.image(b)?)))
             .collect())
     }
 
-    pub fn subscribe(&self, q: &Query, now: impl FnOnce() -> u64) -> Outcome<RemoteMirror> {
-        let data = self.send(Kind::Subscribe, q.encode()?)?.wait()?;
+    pub fn subscribe(&self, q: &Query, now: impl FnOnce() -> u64) -> PeerResult<RemoteMirror> {
+        let data = self.send(Kind::Subscribe, q.encode()?)?.wait_peer()?;
         self.decode_mirror(q, &data, now)
     }
 
@@ -367,11 +380,14 @@ impl Peer {
         q: &Query,
         data: &[u8],
         now: impl FnOnce() -> u64,
-    ) -> Outcome<RemoteMirror> {
-        let [terms, sig, rows] = fields(data)?;
+    ) -> PeerResult<RemoteMirror> {
+        let [terms, sig, rows, header] = fields(data)?;
+        let topology: Topology = decode(header)?;
+        let mut paths = Paths::default();
+        paths.attach(q.visited_path().to_vec(), q.stage.source_space, &topology)?;
         let lease = Lease::decode(terms)?;
         if lease.expires_at_ms > q.until_ms {
-            return Err(Refusal);
+            return Err(PeerError::Refusal);
         }
         let id = lease.id;
         let scope = Scope {
@@ -379,8 +395,10 @@ impl Peer {
             resource: q.resource,
             grant: q.stage.viewer_clearance,
         };
-        let verified = verify_lease(self.remote(), lease, sig)?;
+        let verified = verify_lease(self.remote(), lease, sig, header)?;
         Ok(RemoteMirror {
+            topology,
+            paths,
             id,
             scope,
             viewer: q.viewer().digest(),
@@ -392,25 +410,54 @@ impl Peer {
     }
 
     pub fn push(&self, delta: &Delta<Lease>) -> Outcome<Pending> {
+        let t = Topology::local(&delta.lease);
+        self.push_chained(delta, &t, Some(t.upstream_origins[0]))
+    }
+
+    pub fn push_chained(
+        &self,
+        delta: &Delta<Lease>,
+        t: &Topology,
+        origin: Option<Origin>,
+    ) -> Outcome<Pending> {
         self.send(
             Kind::Push,
-            pack(&[
-                &delta.encode()?,
-                &super::node::sign_lease(self, &delta.lease)?,
-            ])?,
+            super::node::delta_frame(self, delta, t, origin)?,
         )
     }
 
     pub fn heartbeat(&self, lease: &Lease) -> Outcome<Pending> {
+        self.heartbeat_chained(lease, &Topology::local(lease))
+    }
+
+    pub fn heartbeat_chained(&self, lease: &Lease, t: &Topology) -> Outcome<Pending> {
+        let header = encode(t)?;
         self.send(
             Kind::Heartbeat,
-            pack(&[&lease.encode()?, &super::node::sign_lease(self, lease)?])?,
+            pack(&[
+                &lease.encode()?,
+                &super::node::sign_lease(self, lease, &header)?,
+                &header,
+            ])?,
         )
     }
 
-    pub fn repair(&self, gap: &RepairRequest) -> Outcome<Delta> {
-        let data = self.send(Kind::Repair, pack(&[&gap.encode()?])?)?.wait()?;
-        Ok(verify_delta(self.remote(), &data)?.1)
+    /// Fetch outside the mirror lock. Applying the signed repair checks the
+    /// paths attached when the reply arrives, including any new consumers.
+    pub fn repair(&self, gap: &RepairRequest) -> PeerResult<Repair> {
+        let data = self
+            .send(Kind::Repair, pack(&[&gap.encode()?])?)?
+            .wait_peer()?;
+        let (id, delta, topology, _) = verify_delta(self.remote(), &data)?;
+        if id != gap.lease {
+            return Err(PeerError::Refusal);
+        }
+        Ok(Repair {
+            source: self.remote().digest(),
+            id,
+            delta,
+            topology,
+        })
     }
 
     pub fn release(&self, space: Key, generation: u64, lease: Key) -> Outcome<()> {
@@ -419,6 +466,7 @@ impl Peer {
             pack(&[&space, &generation.to_le_bytes(), &lease])?,
         )?
         .acknowledged()
+        .map_err(Into::into)
     }
 
     pub fn revoke(&self, space: Key, generation: u64, target: Revoked) -> Outcome<Pending> {
@@ -470,6 +518,7 @@ impl Peer {
             ])?,
         )?
         .acknowledged()
+        .map_err(Into::into)
     }
 
     pub fn home(&self, lease: &super::node::RevocationLease) -> Outcome<Pending> {
@@ -477,9 +526,19 @@ impl Peer {
     }
 }
 
+/// A verified repair keeps the signed topology paired with its delta.
+pub struct Repair {
+    source: Key,
+    id: Key,
+    delta: Delta,
+    topology: Topology,
+}
+
 /// Delivery state for one authenticated viewer and source generation.
 /// Apply notices under the same lock as reads, before acknowledging them.
 pub struct RemoteMirror {
+    topology: Topology,
+    paths: Paths,
     pub(super) id: Key,
     scope: Scope,
     viewer: Key,
@@ -490,6 +549,80 @@ pub struct RemoteMirror {
 }
 
 impl RemoteMirror {
+    pub fn lease_id(&self) -> Key {
+        self.id
+    }
+
+    fn check_peer(&self, peer: &Peer) -> PeerResult<()> {
+        if peer.remote().digest() != self.source || peer.local().digest() != self.scope.grantee {
+            return Err(PeerError::Refusal);
+        }
+        Ok(())
+    }
+
+    pub fn attach_path(&mut self, peer: &Peer, visited_path: Vec<Key>) -> PeerResult<()> {
+        self.check_peer(peer)?;
+        let path = PathUpdate {
+            lease: self.id,
+            target: self.space,
+            visited_path,
+        };
+        let t = peer.path_update(&path)?;
+        if let Err(reason) = self.retarget(t) {
+            peer.path_release(&path)?.acknowledged()?;
+            return Err(reason.into());
+        }
+        self.paths
+            .attach(path.visited_path, self.space, &self.topology)?;
+        Ok(())
+    }
+
+    pub fn release_path(&mut self, peer: &Peer, visited_path: Vec<Key>) -> PeerResult<()> {
+        self.check_peer(peer)?;
+        if !self.paths.contains(&visited_path) {
+            return Err(PeerError::Refusal);
+        }
+        let path = PathUpdate {
+            lease: self.id,
+            target: self.space,
+            visited_path,
+        };
+        peer.path_release(&path)?.acknowledged()?;
+        self.paths.release(&path.visited_path);
+        Ok(())
+    }
+
+    pub fn apply_repair(&mut self, repair: Repair, now: u64) -> PeerResult<()> {
+        if repair.source != self.source || repair.id != self.id {
+            return Err(PeerError::Refusal);
+        }
+        self.validate_topology(&repair.topology)?;
+        self.mirror.repair(repair.delta, now)?;
+        self.topology = repair.topology;
+        Ok(())
+    }
+
+    pub fn topology(&self) -> &Topology {
+        &self.topology
+    }
+    pub fn retarget(
+        &mut self,
+        t: Topology,
+    ) -> Result<(), commonfabric_core_ir::plan::UnavailableReason> {
+        self.validate_topology(&t)?;
+        self.topology = t;
+        Ok(())
+    }
+
+    fn validate_topology(
+        &mut self,
+        t: &Topology,
+    ) -> Result<(), commonfabric_core_ir::plan::UnavailableReason> {
+        self.paths
+            .check(self.space, t)
+            .inspect_err(|_| self.mirror.release())
+    }
+
     pub fn scope(&self) -> Scope {
         self.scope
     }
@@ -499,13 +632,21 @@ impl RemoteMirror {
     pub fn projection(&mut self) -> &mut Mirror {
         &mut self.mirror
     }
-    pub fn apply(&mut self, peer: &Peer, notice: Notice, now: u64) -> Outcome<()> {
-        if peer.remote().digest() != self.source || peer.local().digest() != self.scope.grantee {
-            return Err(Refusal);
-        }
+    pub fn apply(&mut self, peer: &Peer, notice: Notice, now: u64) -> PeerResult<()> {
+        self.check_peer(peer)?;
         match notice {
-            Notice::Push(id, d) if id == self.id => self.mirror.push(d, now),
-            Notice::Heartbeat(id, l) if id == self.id => self.mirror.heartbeat(l, now),
+            Notice::Push(id, d, t, _) if id == self.id => {
+                self.validate_topology(&t)?;
+                self.mirror.push(d, now)?;
+                self.topology = t;
+                Ok(())
+            }
+            Notice::Heartbeat(id, l, t) if id == self.id => {
+                self.validate_topology(&t)?;
+                self.mirror.heartbeat(l, now)?;
+                self.topology = t;
+                Ok(())
+            }
             Notice::Revoke {
                 space,
                 generation,
@@ -520,7 +661,7 @@ impl RemoteMirror {
                 }
                 Ok(())
             }
-            _ => Err(Refusal),
+            _ => Err(PeerError::Refusal),
         }
     }
 
