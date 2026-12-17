@@ -219,6 +219,8 @@ struct State {
     abandoned: BTreeSet<usize>,
     /// How many responses have been decided and are still being written.
     writing: usize,
+    /// Start times of socket writes, by request, until the write completes.
+    write_starts: BTreeMap<usize, Duration>,
     /// Whether the harness's process has ended and the kit has not said yet
     /// what its store holds. A request waits for that.
     undecided: bool,
@@ -673,14 +675,16 @@ impl Handler for Shared {
 
     fn writing(&self, request: usize) {
         // The harness can sync as soon as it receives the response.
-        self.lock().recorded[request].left = Some(clock::now());
+        self.lock().write_starts.insert(request, clock::now());
     }
 
     fn written(&self, request: usize, sent: bool) {
         let mut state = self.lock();
         state.writing -= 1;
-        if !sent {
-            state.recorded[request].left = None;
+        let started = state.write_starts.remove(&request);
+        if sent {
+            state.recorded[request].left = started;
+        } else {
             state.recorded[request].dropped = Some(clock::now());
         }
         self.changed.notify_all();
@@ -775,9 +779,9 @@ impl Gateway {
         state.writing == 0
     }
 
-    /// Every request received so far, in the order they arrived. A response
-    /// that is being written has left before this returns, so the time a
-    /// request's response left is there once the peer has read the response.
+    /// Every request received so far, in the order they arrived. Waits up to
+    /// the write limit plus the scripted delay for writes to finish. Only a
+    /// completed response has a departure time.
     pub fn recorded(&self) -> Vec<Recorded> {
         let state = self.shared.lock();
         let (state, _waited) = self
@@ -1298,6 +1302,32 @@ mod tests {
         // The times are on the kit's clock, which every wait shares.
         let wait = recorded[0].wait();
         assert!(before <= wait.from && wait.to.unwrap() <= after);
+    }
+
+    #[test]
+    fn an_incomplete_write_never_publishes_a_departure() {
+        use std::io::Read;
+
+        let step = Step {
+            respond: Respond::Silent(RawReply {
+                status: 200,
+                content_type: "application/json".into(),
+                body: "{".into(),
+            }),
+            ..message("unused")
+        };
+        let gateway = gateway(WireFormat::Responses, vec![step]);
+        let mut stream = sent(&gateway, "go");
+        stream.set_read_timeout(Some(LIMIT)).unwrap();
+        stream.read_exact(&mut [0]).unwrap();
+        // The writer waits for the peer to close. Inspect the snapshot a
+        // reader would get if its wait expired here.
+        let left = gateway.shared.lock().recorded[0].left;
+        stream.shutdown(std::net::Shutdown::Both).unwrap();
+        assert_eq!(left, None);
+        let recorded = gateway.recorded();
+        assert_eq!(recorded[0].left, None);
+        assert!(recorded[0].dropped.is_some());
     }
 
     #[test]

@@ -468,8 +468,13 @@ CREATE TABLE IF NOT EXISTS event (
 CREATE UNIQUE INDEX IF NOT EXISTS event_key ON event (key);
 CREATE INDEX IF NOT EXISTS event_prompts ON event (key)
     WHERE kind IN ('turn-started', 'turn-message');
+-- Keep malformed messages for the owning session's decoder. SQLite needs
+-- the same predicate in the indexed context query.
 CREATE INDEX IF NOT EXISTS event_releases ON event (key)
-    WHERE kind = 'model-message' AND json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL;
+    WHERE kind = 'model-message'
+      AND CASE WHEN json_valid(CAST(body AS TEXT))
+               THEN json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL
+               ELSE 1 END;
 CREATE INDEX IF NOT EXISTS event_described ON event (key) WHERE kind = 'tool-described';
 CREATE TABLE IF NOT EXISTS handle (
     session INTEGER NOT NULL,
@@ -561,6 +566,15 @@ impl Store {
         // The writer checkpoints after it has told the sessions that wait.
         connection.pragma_update(None, "wal_autocheckpoint", 0)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
+        // An unguarded index cannot serve the guarded INDEXED BY query.
+        if connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'index'
+             AND name = 'event_releases' AND instr(sql, 'json_valid(') = 0)",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            connection.execute("DROP INDEX event_releases", [])?;
+        }
         connection.execute_batch(SCHEMA)?;
         // Backfill existing logs once, atomically with installing the triggers.
         if !connection.query_row(
@@ -1188,7 +1202,9 @@ impl Store {
                  UNION ALL
                  SELECT key, body FROM event INDEXED BY event_releases
                  WHERE key >= ?1 AND key < ?2 AND kind = 'model-message'
-                   AND json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL
+                   AND CASE WHEN json_valid(CAST(body AS TEXT))
+                            THEN json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL
+                            ELSE 1 END
                  ORDER BY key",
             )?;
             let rows = statement

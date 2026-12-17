@@ -504,6 +504,80 @@ async fn agent_47_an_event_that_does_not_parse_is_refused() {
     ));
 }
 
+fn replaced() -> NewEvent {
+    new_event(EventBody::ContextReplaced(ContextReplaced {
+        method: ReplacementMethod::Summary,
+        summary: Some("summary".into()),
+        raw: None,
+    }))
+}
+
+#[tokio::test]
+async fn an_unguarded_release_index_is_upgraded_for_context_reads() {
+    let root = work_root();
+    let store = open(root.path());
+    let session = opened(&store, "one").await;
+    store
+        .record(&session, vec![turn_started("turn", "run"), replaced()])
+        .unwrap();
+    store.sync().await.unwrap();
+    drop(store);
+
+    let db = Connection::open(root.path().join(STORE_FILE)).unwrap();
+    db.execute_batch(
+        "DROP INDEX event_releases;
+         CREATE INDEX event_releases ON event (key)
+         WHERE kind = 'model-message'
+           AND json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL;",
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open(root.path());
+    assert_eq!(store.context_events(&session).unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn run_25_building_the_release_index_isolates_a_malformed_model_message() {
+    let root = work_root();
+    let store = open(root.path());
+    let damaged = opened(&store, "damaged").await;
+    let healthy = opened(&store, "healthy").await;
+    for session in [&damaged, &healthy] {
+        store
+            .record(
+                session,
+                vec![turn_started("turn", "run"), message(10), replaced()],
+            )
+            .unwrap();
+    }
+    store.sync().await.unwrap();
+    let damaged_key = key(store.number(&damaged).unwrap(), 2);
+    drop(store);
+
+    // The malformed message precedes the replacement, so only the release
+    // index can bring it into the context read.
+    let db = Connection::open(root.path().join(STORE_FILE)).unwrap();
+    db.execute("DROP INDEX event_releases", []).unwrap();
+    db.execute(
+        "UPDATE event SET body = CAST('{' AS BLOB) WHERE key = ?1",
+        [damaged_key],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = open(root.path());
+    assert!(matches!(
+        store.context_events(&damaged),
+        Err(StoreError::Corrupt { session, .. }) if session == damaged
+    ));
+    store.record(&healthy, vec![message(20)]).unwrap();
+    store.sync().await.unwrap();
+    let context = store.context_events(&healthy).unwrap();
+    let positions: Vec<_> = context.iter().map(|event| event.position).collect();
+    assert_eq!(positions, [1, 3, 4]);
+}
+
 #[tokio::test]
 async fn a_halted_writer_keeps_the_events_before_the_halt_and_nothing_after() {
     let root = work_root();
@@ -595,13 +669,6 @@ async fn agent_19_the_context_is_read_from_the_last_replacement_with_the_turns_p
     let root = work_root();
     let store = open(root.path());
     let session = opened(&store, "one").await;
-    let replaced = || {
-        new_event(EventBody::ContextReplaced(ContextReplaced {
-            method: ReplacementMethod::Summary,
-            summary: Some("summary".into()),
-            raw: None,
-        }))
-    };
     store
         .record(
             &session,
