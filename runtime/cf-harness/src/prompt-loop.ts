@@ -2268,8 +2268,12 @@ const createStructuredSubagentReturn = async (
         {
           source: `delegate_task:${options.childRunId}`,
           // A child whose observations were all public seals what it
-          // returns, as one that observed nothing does.
-          referentLabel: options.returnReferents
+          // returns, as one that observed nothing does; so does one whose
+          // label is assumed, since its strings' label is not known.
+          referentLabel: options.returnReferents &&
+              !harnessCfcModelContextLabelAssumed(
+                options.childEngine.getRunState().cfcModelContext,
+              )
             ? confidentialityOnlyIfcLabel(
               options.childEngine.getRunState().cfcModelContext?.label ?? {},
             )
@@ -2511,33 +2515,61 @@ const sandboxedOutcomeOf = (
     : undefined;
 
 /**
- * The tools whose output shows the model Loom data that carries no label and
- * declares no reads: the authoring kit's inspection and its context.
+ * The tools whose output needs no observation of its own: what they show the
+ * model is public by construction (skills, the command catalog, the published
+ * pattern index, the documentation corpus) or a receipt of what the model
+ * itself sent, or the tool records its output's label another way (a
+ * delegated child's return carries the child's label, `research` records its
+ * evidence's label when the evidence arrives). Every other tool's output that
+ * comes back with no observation is marked assumed
+ * (`unobservedOutputObservations`).
  */
-const UNLABELED_OUTPUT_TOOL_IDS: ReadonlySet<string> = new Set([
-  "loom_inspect",
-  "loom_authoring_context",
+const SELF_LABELLED_OUTPUT_TOOL_IDS: ReadonlySet<string> = new Set([
+  "list_commands",
+  "search_skills",
+  "acquire_skill",
+  "read_skill_resource",
+  "search_patterns",
+  "read_piece_source",
+  "research",
+  "assign_slug",
+  "record_feedback",
+  "finish_task",
+  "submit_result",
+  "report_progress",
+  "answer",
+  "delegate_task",
 ]);
 
 /**
- * The observation such a tool's output makes: none of its label, which is
- * unknown, so the run's label is assumed from then on
- * (`harnessCfcModelContextLabelAssumed`).
+ * The observation an output makes when nothing labelled it: none of its
+ * label, which is unknown, so the run's label is assumed from then on
+ * (`harnessCfcModelContextLabelAssumed`). An output is unlabelled when no
+ * observation was made for its call (`observed`), the harness did not decide
+ * what of it the model sees (`mediated`: a sandbox step's outcome released or
+ * withheld under its label, or an output replaced whole by a denial), and its
+ * tool does not label its output itself (`SELF_LABELLED_OUTPUT_TOOL_IDS`): a
+ * host answer shown
+ * whole (`weaver_action`, `loom_inspect`, `loom_authoring_context`), or a raw
+ * sandbox output exposed with no mediation metadata under `observe`.
  */
-const unlabeledOutputObservations = (
+const unobservedOutputObservations = (
   resultRef: ToolResultRef,
   toolCallId: string,
+  observed: readonly HarnessCfcModelContextObservationInput[],
+  mediated: boolean,
 ): HarnessCfcModelContextObservationInput[] =>
-  UNLABELED_OUTPUT_TOOL_IDS.has(resultRef.toolId)
-    ? [{
+  mediated || SELF_LABELLED_OUTPUT_TOOL_IDS.has(resultRef.toolId) ||
+    observed.some((observation) => observation.toolCallId === toolCallId)
+    ? []
+    : [{
       toolCallId,
       toolId: resultRef.toolId,
       outputId: resultRef.outputId,
       channels: ["output"],
       label: { confidentiality: [] },
       labelAssumed: true,
-    }]
-    : [];
+    }];
 
 /**
  * The observation a sandboxed step's outcome makes, where `output`'s tool
@@ -6026,11 +6058,21 @@ export class CfHarnessPromptLoop {
       toolCall.id,
       recordPolicyEvent,
     );
-    const facingObservations = [
+    const labelledObservations = [
       ...(facing.cfcModelContextObservations ?? []),
       ...(result.cfcModelContextObservations ?? []),
       ...outcomeObservations(result.output, result.resultRef, toolCall.id),
-      ...unlabeledOutputObservations(result.resultRef, toolCall.id),
+    ];
+    const facingObservations = [
+      ...labelledObservations,
+      ...unobservedOutputObservations(
+        result.resultRef,
+        toolCall.id,
+        labelledObservations,
+        cfcResultFromOutput(result.output) !== undefined ||
+          (isObjectNotArray(facing.output) &&
+            facing.output.type === "cf-harness.observation-denied"),
+      ),
     ];
     // The main agent of a run with browser sessions observes no text a page
     // wrote. Its browsing tools hand it typed values, and anything else that

@@ -41,14 +41,25 @@ export const isCfcLabelShape = (value: unknown): value is IFCLabel =>
       value.integrity.every(isCfcAtomShape)));
 
 /**
+ * How deep an atom's value may nest. An atom is a few fields; a host's label
+ * nested past this is refused rather than walked.
+ */
+export const CFC_ATOM_MAX_DEPTH = 16;
+
+/**
  * A decoded JSON value rebuilt as a CFC JSON value, sharing nothing with the
  * input, or `undefined` when it holds anything JSON cannot (a function, a
- * non-finite number, a cycle).
+ * non-finite number) or nests deeper than `CFC_ATOM_MAX_DEPTH`, as a cycle
+ * does. The
+ * rebuild is the parse: it is how the value gets its type without a cast,
+ * which a clone (`structuredClone`) of an `unknown` would not give it.
  */
 const parseCfcJsonValue = (
   value: unknown,
-  ancestors: ReadonlySet<object> = new Set(),
+  depth = 0,
 ): CfcJsonValue | undefined => {
+  // A cycle nests without end, so the depth bound refuses it too.
+  if (depth > CFC_ATOM_MAX_DEPTH) return undefined;
   if (
     value === null || typeof value === "boolean" || typeof value === "string"
   ) {
@@ -57,12 +68,11 @@ const parseCfcJsonValue = (
   if (typeof value === "number") {
     return Number.isFinite(value) ? value : undefined;
   }
-  if (typeof value !== "object" || ancestors.has(value)) return undefined;
-  const inner = new Set([...ancestors, value]);
+  if (typeof value !== "object") return undefined;
   if (Array.isArray(value)) {
     const items: CfcJsonValue[] = [];
     for (const item of value) {
-      const parsed = parseCfcJsonValue(item, inner);
+      const parsed = parseCfcJsonValue(item, depth + 1);
       if (parsed === undefined) return undefined;
       items.push(parsed);
     }
@@ -70,7 +80,7 @@ const parseCfcJsonValue = (
   }
   const entries: [string, CfcJsonValue][] = [];
   for (const [key, member] of Object.entries(value)) {
-    const parsed = parseCfcJsonValue(member, inner);
+    const parsed = parseCfcJsonValue(member, depth + 1);
     if (parsed === undefined) return undefined;
     entries.push([key, parsed]);
   }

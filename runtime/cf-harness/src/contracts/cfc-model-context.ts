@@ -84,7 +84,12 @@ export interface HarnessCfcModelContextObservation {
   channels: readonly HarnessCfcModelContextChannel[];
   policy: "observed";
 
-  /** The output's confidentiality; `{confidentiality: []}` for a public one. */
+  /**
+   * The output's confidentiality: `{confidentiality: []}` for a public one,
+   * and for one whose label is not known (`labelAssumed`), where it is only
+   * what the harness knows of it. A reader that releases or seals by this
+   * label checks `labelAssumed` first.
+   */
   label: IFCLabel;
   truncated?: boolean;
 
@@ -97,10 +102,12 @@ export interface HarnessCfcModelContextObservation {
 
   /**
    * Present when the output's label is assumed rather than known: something
-   * reached the model with no label of its own and no declared reads, and
-   * was labeled by its query, or a child run that observed such an output
-   * returned to this one. A run whose context holds one cannot know the
-   * label of what it writes (`harnessCfcModelContextLabelAssumed`).
+   * reached the model with no label of its own and no declared reads (labeled
+   * by its query, or not at all: any output no observation labelled, unless
+   * its tool labels its output itself), or a child run that observed such an
+   * output returned to this one. `label` is then a lower bound, not the
+   * label. A run whose context holds one cannot know the label of what it
+   * writes (`harnessCfcModelContextLabelAssumed`).
    */
   labelAssumed?: true;
 }
@@ -135,7 +142,8 @@ export const harnessCfcModelContextLabelAssumed = (
  * per output that reached it under a confidentiality label or that declares
  * the reads it made, whatever its label, and the running join of their
  * confidentiality as `label`. An output with no confidentiality that declares
- * no reads leaves no observation. A host that declares its reads makes this
+ * no reads leaves no observation, unless its label is assumed
+ * (`labelAssumed`): then it is kept, with what is known of its label. A host that declares its reads makes this
  * the record of what the model was shown of the person's data, which a host
  * builds its receipts from (`harnessCfcModelContextReads`).
  *

@@ -301,22 +301,28 @@ What works today:
     write is refused with `cfc_enforce_explicit_write_label_unknown`, when the
     manifest declares none or the model context holds an observation whose label
     was assumed: an answer with neither `ifc` nor declared `reads`, a retrieval
-    row labeled only by its query, a `loom_inspect` or `loom_authoring_context`
-    result, or a child run or earlier chat turn that held one. A label that does
-    not fit is refused under `enforce-explicit` with
-    `cfc_enforce_explicit_write_exceeds_sink`. Under `observe` neither is
+    row labeled only by its query, any other output no observation labelled
+    (such as `weaver_action`, `loom_inspect` or `loom_authoring_context`, or a
+    raw sandbox output under `observe`), unless its tool's output is public by
+    construction or labelled another way, or a child run or earlier chat turn
+    that held one. A label that does not fit is refused under `enforce-explicit`
+    with `cfc_enforce_explicit_write_exceeds_sink`. Under `observe` neither is
     refused: such a write from a slot that is not a direct command runs with
     `cfc_observe_requires_direct_command` and a warning. Where the label is
-    unknown a direct-command or `observe` write still runs and posts
-    `ifc: "unknown"`, and the host stores nothing lower than the target's
-    declared label. Refusing every later write once the label is unknown is a
-    temporary limit: CFS still has commands that declare no reads and retrieval
-    rows that carry no label, and it lifts as they do. A write admitted this way
-    may have been asked for by text the run read; its label is what keeps that
-    text's readers from widening. A side effect, a command with no sink, a sink
-    that requires integrity (the model context does not accumulate the integrity
-    of what the run read), and every call under `enforce-strict` still need a
-    direct command. This rule is proposed in
+    unknown a direct-command or `observe` write still runs and posts the
+    confidentiality the run does know, with no integrity, marked
+    `complete: false`, and the host stores the target's declared label joined
+    with it. A command whose write grants lasting authority (CFC §7.1: sharing,
+    a consent, a standing instruction) declares an integrity floor on its sink,
+    so no write from a slot that is not a direct command reaches it. Refusing
+    every later write once the label is unknown is a temporary limit: CFS still
+    has commands that declare no reads and retrieval rows that carry no label,
+    and it lifts as they do. A write admitted this way may have been asked for
+    by text the run read; its label is what keeps that text's readers from
+    widening. A side effect, a command with no sink, a sink that requires
+    integrity (the model context does not accumulate the integrity of what the
+    run read), and every call under `enforce-strict` still need a direct
+    command. This rule is proposed in
     [specs#131](https://github.com/commonfabric/specs/pull/131) and lands ahead
     of its ruling.)
   - `research` (present when the run resolves a documentation corpus or pattern

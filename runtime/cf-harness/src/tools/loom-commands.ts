@@ -929,8 +929,9 @@ const sendCall = async (
   }
   // A command that declares a sink is sent the label of what the call
   // writes, so the host can check it against the place it really writes
-  // and store it there (`LoomCommandEntry.sink`), or is told the label is
-  // not known, whichever slot asked for the call.
+  // and store it there (`LoomCommandEntry.sink`), or, where the run cannot
+  // know the whole label, the part it knows marked incomplete, whichever
+  // slot asked for the call.
   const answered = await runLoomCommand(config, {
     ...invocation,
     args: resolved,
@@ -943,7 +944,13 @@ const sendCall = async (
             ],
             integrity: [...(context.toolInputCfcLabel?.integrity ?? [])],
           }
-          : "unknown" as const,
+          : {
+            confidentiality: [
+              ...(context.toolInputCfcLabel?.confidentiality ?? []),
+            ],
+            integrity: [] as [],
+            complete: false as const,
+          },
       }
       : {}),
   }, context.signal);

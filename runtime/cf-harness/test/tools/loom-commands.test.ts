@@ -2822,14 +2822,57 @@ describe("loom-commands tools", () => {
           confidentiality: [],
           integrity: [expect.objectContaining({ role: "direct-command" })],
         });
-        expect(second).toBe("unknown");
+        expect(second).toEqual({
+          confidentiality: [],
+          integrity: [],
+          complete: false,
+        });
       }
       const { engine, calls } = engineWith(LABELLED, {
         cfcEnforcementMode: "enforce-explicit",
         manifest,
       });
       await composeOnce(engine, directPromptSlotBindingFor("loom-commands"));
-      expect(postedLabels(calls)).toEqual(["unknown"]);
+      expect(postedLabels(calls)).toEqual([
+        { confidentiality: [], integrity: [], complete: false },
+      ]);
+    });
+
+    it("sends the confidentiality it knows, marked incomplete, when the prompt's label is undeclared, so what the run read is not dropped", async () => {
+      const caveat = storeCaveat(UNSCREENED, "loom.file-cabinet");
+      const { engine, calls } = engineWith(
+        JSON.stringify({
+          ok: true,
+          ifc: { confidentiality: [OWNER, caveat] },
+          reads: [],
+        }),
+        {
+          cfcEnforcementMode: "enforce-explicit",
+          manifest: () =>
+            JSON.stringify({
+              commands: [
+                { id: "loom.inspect", effect: "read" },
+                {
+                  id: "loom.compose",
+                  effect: "write",
+                  sink: { confidentiality: [OWNER] },
+                },
+              ],
+            }),
+        },
+      );
+      await callEach(engine, directPromptSlotBindingFor("loom-commands"), [
+        { command: "loom.inspect", args: {} },
+        { command: "loom.compose", args: {} },
+      ]);
+      const [posted] = postedLabels(calls).filter((label) =>
+        label !== undefined
+      );
+      expect(posted).toEqual({
+        confidentiality: [OWNER, caveat],
+        integrity: [],
+        complete: false,
+      });
     });
 
     it("admits a write into a sink that holds the unscreened caveat the host declares for the prompt, and refuses one into a sink that does not", async () => {

@@ -87,13 +87,32 @@ export interface LoomCommandEntry extends HarnessCallableDescriptor {
    * the call really writes (the loom and record its arguments name, which
    * the static sink cannot know), stores it with the written value, and
    * gives it back as that row's `ifc` when the value is read again. Where
-   * the run cannot know the label (`ifc: "unknown"`: the host declared no
-   * label for the run's prompt, or the run read an answer that carried
-   * none), the host stores nothing lower than the label it declares for
-   * the place written.
+   * the run cannot know the whole label (the host declared no label for the
+   * run's prompt, or the run read an output that carried none), the call is
+   * sent the confidentiality the run does know, marked `complete: false`
+   * with no integrity ({@link LoomCommandIncompleteLabel}), and the host
+   * stores the label it declares for the place written joined with it, so
+   * nothing the run knows it read is dropped.
+   *
+   * A command whose write grants lasting authority (CFC §7.1: sharing, a
+   * consent, a standing instruction an agent acts on later) declares an
+   * integrity floor on its sink, so that no write from a prompt slot that
+   * is not a direct command is admitted to it.
    */
   sink?: LoomCommandSink;
 }
+
+/**
+ * The part of a write's label a run knows, where it cannot know the whole
+ * (see {@link LoomCommandEntry.sink}): the confidentiality of what it knows it
+ * holds, and no integrity, since a label that is not whole vouches for
+ * nothing. The host stores the place's declared label joined with it.
+ */
+export type LoomCommandIncompleteLabel = {
+  confidentiality: CfcConfClause[];
+  integrity: [];
+  complete: false;
+};
 
 /** The label a command's writes land under (see {@link LoomCommandEntry}). */
 export interface LoomCommandSink {
@@ -142,10 +161,11 @@ export interface LoomCommandInvocation {
   /**
    * The label of what the call writes, sent to a command that declares a
    * sink (`LoomCommandEntry.sink`) so the host can check it against the
-   * place written and store it there; `"unknown"` where the run cannot
-   * know it, so the host stores no lower label than the place's own.
+   * place written and store it there; the known part of it, marked
+   * incomplete, where the run cannot know the whole of it, which the host
+   * joins with the place's own label.
    */
-  ifc?: IFCLabel | "unknown";
+  ifc?: IFCLabel | LoomCommandIncompleteLabel;
 
   /** The loom it acts on, passed to the command layer as its context. */
   loomId?: string;

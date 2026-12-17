@@ -463,14 +463,18 @@ placeholders resolve only at the SQLite query boundary.
    run manifest (`cfc.promptConfidentiality`); a run with no declared prompt
    label, or one whose model context holds an observation with an assumed label
    (an answer with no `ifc` and no declared reads, a row labeled only by its
-   query, an authoring-kit result, or a child run or earlier turn that held
-   one), is refused. The harness posts the label as `ifc` with the call, or
-   `"unknown"` for a direct-command or `observe` write whose label is unknown,
-   and the sink's host promises to check it against the real target, store it
-   (nothing lower than the target's declared label when it is unknown) and
-   return it on later reads; the harness does not verify that promise. The agent
-   runner (`runtime/agent-runner`) passes no run manifest, so its jobs declare
-   no prompt label and every such write they make is refused as unknown; passing
+   query, any output no observation labelled unless its tool's output is public
+   by construction or labelled another way, or a child run or earlier turn that
+   held one), is refused. The harness posts the label as `ifc` with the call,
+   or, for a direct-command or `observe` write whose label is not whole, the
+   confidentiality it knows with no integrity and `complete: false`, and the
+   sink's host promises to check it against the real target, store it (joined
+   with the target's declared label when it is not whole) and return it on later
+   reads; the harness does not verify that promise. A command whose write grants
+   lasting authority (CFC §7.1) declares an integrity floor on its sink, which
+   keeps every such write behind a direct command. The agent runner
+   (`runtime/agent-runner`) passes no run manifest, so its jobs declare no
+   prompt label and every such write they make is refused as unknown; passing
    one needs a job-spec field the job's kind fills, a manifest file the runner
    writes beside the job's artifacts, and the lane and profile plumbing on both
    sides, which this change leaves to the next. `run_pattern` is the exception
