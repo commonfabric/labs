@@ -1784,14 +1784,26 @@ impl Read<'_, '_> {
         &mut self,
         spec: &Window,
         params: &Params<'_>,
-        length: usize,
+        length: impl Into<Option<usize>>,
     ) -> Result<(usize, usize), Refusal> {
         Ok(if spec.anchor == WindowAnchor::Slice {
-            let offset = match &spec.offset {
-                Some(start) => self.slice_bound(start, params, length, 0)?,
-                None => 0,
+            let start = match &spec.offset {
+                Some(start) => self.slice_index(start, params, 0.)?,
+                None => 0.,
             };
-            let end = self.slice_bound(&spec.count, params, length, length)?;
+            let end = self.slice_index(&spec.count, params, f64::INFINITY)?;
+            // Without the original length, use the length that maximizes
+            // the slice. An absolute end caps it even for a negative start.
+            let length = length.into().unwrap_or_else(|| {
+                let max = u32::MAX as usize;
+                if end.trunc() < 0. {
+                    max
+                } else {
+                    (end as usize).min(max)
+                }
+            });
+            let offset = relative_index(start, length);
+            let end = relative_index(end, length);
             (offset, end.saturating_sub(offset))
         } else {
             let count = self.argument(&spec.count, params)?;
@@ -1928,14 +1940,12 @@ impl Read<'_, '_> {
         Ok(sorted)
     }
 
-    /// Normalizes an authored slice endpoint against the current input length.
-    fn slice_bound(
+    fn slice_index(
         &mut self,
         argument: &QueryArgument,
         params: &Params<'_>,
-        length: usize,
-        missing: usize,
-    ) -> Result<usize, Refusal> {
+        missing: f64,
+    ) -> Result<f64, Refusal> {
         let bound = self.argument(argument, params)?;
         self.observe(&bound.label)?;
         let value = match &*bound.value {
@@ -1946,8 +1956,7 @@ impl Read<'_, '_> {
             }
             value => value,
         };
-        let index = crate::runtime::numeric::index(value).map_err(|_| Refusal::InvalidInput)?;
-        Ok(relative_index(index, length))
+        crate::runtime::numeric::index(value).map_err(|_| Refusal::InvalidInput)
     }
 
     #[cfg_attr(target_arch = "wasm32", inline(never))]
@@ -2448,15 +2457,6 @@ impl Evaluator<'_> {
         fuel: u64,
         counters: &mut EvalCounters,
     ) -> Result<QueryOutput, Refusal> {
-        if self.delivered.is_some()
-            && let Some(rows) = self.delivered_slot(
-                query,
-                crate::client::views::window_id(self.plan(), window)?,
-                caller,
-            )
-        {
-            return Ok(rows.clone());
-        }
         let mut args = caller.iter();
         let mut params = Vec::new();
         for parameter in &self.plan().queries[&query].parameters {
@@ -2478,6 +2478,20 @@ impl Evaluator<'_> {
             row_bytes: 0,
             unavailable: Vec::new(),
         };
+        if self.delivered.is_some()
+            && let Some(delivered) = self.delivered_slot(
+                query,
+                crate::client::views::window_id(self.plan(), window)?,
+                caller,
+            )
+        {
+            // The sender already applied the offset and cursor.
+            let (_, count) = read.window_bounds(window, &params, None)?;
+            if delivered.rows.len() > count {
+                return Err(Refusal::Refused);
+            }
+            return Ok(delivered.clone());
+        }
         let rows = read.window(&output.rows, window, &params, None)?;
         Ok(QueryOutput {
             rows,

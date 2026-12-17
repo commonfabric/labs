@@ -1434,6 +1434,18 @@ fn expired_list_owner_must_be_inside_the_list_window() {
 }
 
 #[test]
+fn expired_list_owner_is_refused_in_an_oversized_explicit_window() {
+    let mut first = nested_delivery(Selection::RegionList);
+    let changes = &mut first.policy.mounts.as_mut().unwrap()[0].changes;
+    // Placing row 3 first pushes the nested owner, row 5, past the limit.
+    let subscription = changes[&(VIEW, 0)].clone();
+    changes.get_mut(&(VIEW, 1)).unwrap().extend(subscription);
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Refused));
+}
+
+#[test]
 fn malformed_nested_mounts_are_refused() {
     for (selection, expected) in [
         (Selection::Region, Refusal::Missing),

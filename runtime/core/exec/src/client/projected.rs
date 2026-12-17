@@ -176,16 +176,11 @@ fn hidden_region(
                     };
                     let slot = views::window_id(plan, window)?;
                     let base = eval.delivered_slot(query, 0, args);
-                    let bounded;
-                    let output = if let Some(output) = eval.delivered_slot(query, slot, args) {
-                        output
-                    } else if let Some(base) = base {
-                        bounded = eval
-                            .template_window(query, window, args, base, labels, BUDGET, counters)?;
-                        &bounded
-                    } else {
+                    let Some(source) = eval.delivered_slot(query, slot, args).or(base) else {
                         continue;
                     };
+                    let output = eval
+                        .template_window(query, window, args, source, labels, BUDGET, counters)?;
                     let owns_row = output.rows.iter().any(|r| r.id == target.row);
                     if *item == target.template {
                         if owns_row {
