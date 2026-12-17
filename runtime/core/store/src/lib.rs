@@ -99,6 +99,4 @@ fn signed_deadlines_expire_at_the_exact_millisecond() {
 
 /// The glibc arena controls used by native server entry points.
 #[cfg(all(feature = "server", target_os = "linux", target_env = "gnu"))]
-pub mod allocator {
-    pub use libc::{M_ARENA_MAX, mallopt};
-}
+pub mod allocator;

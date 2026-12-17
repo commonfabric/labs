@@ -35,7 +35,11 @@ impl Ui {
             .ok()?
             .is_some_and(|root| root.id.as_bytes() == &instance);
         let inputs = if configured {
-            Some(install::bindings(store, plan).ok()?.inputs)
+            Some(if plan.inputs.is_empty() {
+                Vec::new()
+            } else {
+                install::bindings(store, plan).ok()?.inputs
+            })
         } else {
             None
         };

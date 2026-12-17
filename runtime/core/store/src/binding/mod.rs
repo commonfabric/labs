@@ -5,8 +5,17 @@ mod backfill;
 mod checkpoint;
 mod connection;
 pub(crate) mod files;
+mod origins;
+pub(crate) use origins::EFFECT_ORIGINS;
+pub use origins::EngineIntent;
 mod parked;
 mod probe;
+pub use probe::{ThreadIo, thread_io};
+
+/// Configures SQLite before the directory catalog can start the library.
+pub fn initialize_sqlite() -> Result<()> {
+    Ok(probe::register()?)
+}
 pub use parked::ParkedRead;
 mod read_gate;
 mod release;
@@ -828,6 +837,16 @@ impl Store {
             .collect()
     }
 
+    /// Reads each installation descriptor in lineage order, marking the
+    /// requested lineage without decoding historical executable revisions.
+    pub fn installation_descriptors(&self, lineage: LineageId) -> Result<Vec<(bool, Vec<u8>)>> {
+        self.db.query(
+            "SELECT k=?,v FROM meta WHERE k GLOB 'installation/*' ORDER BY k",
+            [installation_key(lineage)],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
     /// Returns the stored keys and complete frames for comparison with verified plans.
     pub fn retained_plan_bytes(&self) -> Result<Vec<(PlanHash, Vec<u8>)>> {
         self.db
@@ -1142,6 +1161,12 @@ impl Store {
             self.catalog = catalog;
         }
         Ok(value)
+    }
+
+    /// Identifies this open writer across a handoff to another thread.
+    pub fn same_writer(&self) -> impl FnOnce(&Self) -> bool + use<> {
+        let readers = Arc::downgrade(&self.readers);
+        move |store| readers.ptr_eq(&Arc::downgrade(&store.readers))
     }
 
     /// Runs a fresh read transaction on a connection local to this store.
@@ -1800,7 +1825,7 @@ impl Reader {
 /// The catalog and rows visible inside one read transaction.
 pub struct Snapshot<'a> {
     combined: Option<(&'a aggregate::Combined, u64, u64)>,
-    observe: Option<&'a (dyn Fn(ScanBatch<'_>) + Sync)>,
+    observe: Option<rows::Observer<'a>>,
     db: &'a Database,
     catalog: &'a Catalog,
 }

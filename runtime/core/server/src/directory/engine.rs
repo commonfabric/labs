@@ -746,8 +746,9 @@ impl Live {
         let writing =
             matches!(&message, ClientMessage::Event(m) if !crate::exec_core::is_refresh(m));
         self.retire_replaced_root(Some(root))?;
-        let mut store = self.core.into_store()?;
-        if self.engine.is_none() {
+        let (mut store, resume) = self.core.pause_rows()?;
+        let opening = self.engine.is_none();
+        if opening {
             let directory = self
                 .application
                 .directory
@@ -860,7 +861,13 @@ impl Live {
                 .ok_or("Directory stopped")?;
             engine.publication = directory.stage_engine_rules(&store, id, peer)?;
         }
-        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+        let store = Self::pump(&mut self.engine, store, self.generation)?;
+        if opening {
+            self.core = SpaceInstance::open(store, policy.sender_role)?;
+            policy.configure(&mut self.core);
+        } else {
+            self.core = resume(store)?;
+        }
         if writing {
             self.publish_response(*root.id.as_bytes())?;
         }
@@ -870,7 +877,7 @@ impl Live {
     pub(super) fn refresh_home(
         mut self,
         homes: std::collections::BTreeSet<SpaceId>,
-        policy: &CreationPolicy,
+        _policy: &CreationPolicy,
     ) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine {
             for c in engine.clients.values() {
@@ -891,10 +898,10 @@ impl Live {
                     engine.queue.source_changed(c.session.acting.id);
                 }
             }
-            let store = self.core.into_store()?;
+            let (store, resume) = self.core.pause_rows()?;
             engine.link_reads.lock().unwrap().reserved =
                 std::mem::take(self.application.sources.get_mut());
-            self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+            self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
             *self.application.sources.get_mut() = std::mem::take(
                 &mut self
                     .engine
@@ -913,15 +920,12 @@ impl Live {
     fn pump(
         slot: &mut Option<Engine>,
         store: commonfabric_core_store::binding::Store,
-        policy: &CreationPolicy,
         generation: u64,
-    ) -> HostResult<SpaceInstance> {
+    ) -> HostResult<Store> {
         let engine = slot.take().expect("active engine");
         let (engine, store) = engine.pump(store, generation)?;
         *slot = Some(engine);
-        let mut core = SpaceInstance::open(store, policy.sender_role)?;
-        policy.configure(&mut core);
-        Ok(core)
+        Ok(store)
     }
 }
 
@@ -1374,7 +1378,7 @@ impl Live {
         mut self,
         peer: &Peer,
         control: commonfabric_core_abi::collaborative::Request,
-        policy: &CreationPolicy,
+        _policy: &CreationPolicy,
     ) -> HostResult<Self> {
         let Some((engine, session)) = self.engine.as_mut().and_then(|engine| {
             let session = engine.clients.get(&peer.id)?.session.clone();
@@ -1383,11 +1387,8 @@ impl Live {
             peer.send(control.refusal().encode().ok_or("Invalid editor denial")?);
             return Ok(self);
         };
-        let mut running = engine
-            .paused
-            .take()
-            .unwrap()
-            .resume(self.core.into_store()?);
+        let (store, resume) = self.core.pause_rows()?;
+        let mut running = engine.paused.take().unwrap().resume(store);
         let editor = control.editor;
         if running.editor(engine.core.get_mut(), &session, control)? {
             peer.rooms.lock().unwrap().insert(editor);
@@ -1396,11 +1397,11 @@ impl Live {
         }
         let (store, paused) = running.pause()?;
         engine.paused = Some(paused);
-        self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+        self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         Ok(self)
     }
 
-    fn disconnect(mut self, id: SpaceId, policy: &CreationPolicy) -> HostResult<Self> {
+    fn disconnect(mut self, id: SpaceId, _policy: &CreationPolicy) -> HostResult<Self> {
         if let Some(engine) = &mut self.engine
             && let Some(client) = engine.clients.remove(&id)
         {
@@ -1415,12 +1416,8 @@ impl Live {
                 .directory_links()
                 .remove(&client.session.acting.id);
             engine.queue.disconnect(&client.session);
-            self.core = Self::pump(
-                &mut self.engine,
-                self.core.into_store()?,
-                policy,
-                self.generation,
-            )?;
+            let (store, resume) = self.core.pause_rows()?;
+            self.core = resume(Self::pump(&mut self.engine, store, self.generation)?)?;
         }
         Ok(self)
     }
@@ -1766,7 +1763,19 @@ mod recovery {
         exercise(Case::LinkList)
     }
 
+    #[test]
+    fn write_io_budget_note_edits_reuse_the_open_writer() -> HostResult<()> {
+        exercise(Case::NoteIo)
+    }
+
+    #[test]
+    fn write_io_budget_engine_edits_reuse_the_open_writer() -> HostResult<()> {
+        exercise(Case::EngineIo)
+    }
+
     enum Case {
+        NoteIo,
+        EngineIo,
         LinkList,
         Links,
         TwoBatches,
@@ -1782,7 +1791,16 @@ mod recovery {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        let source = if matches!(case, Case::LinkList) {
+        let source = if matches!(case, Case::NoteIo | Case::EngineIo) {
+            r#"
+            import {type Default, type PatternState, handler, pattern, UI} from "@commonfabric/pattern-language";
+            interface Note { entries: Default<{body:string}[],[]> }
+            const stamp = handler<void, Note>((_, s) => { s.entries.push({body:"edit"}); });
+            export default pattern((s: PatternState<Note>) => ({
+                entries:s.entries.map(e=>e.body), stamp:stamp(s), [UI]:<div>{s.entries.map(e=><p>{e.body}</p>)}</div>
+            }));
+            "#
+        } else if matches!(case, Case::LinkList) {
             r#"
             import {pattern, handler, UI, TITLE, type Default, type PatternState} from "@commonfabric/pattern-language";
             type State = { entries: Default<{name: string}[], []> };
@@ -1932,8 +1950,9 @@ mod recovery {
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
         let principal = PrincipalId(id);
+        let budget = matches!(case, Case::NoteIo | Case::EngineIo);
         let links = matches!(case, Case::Links | Case::LinkList);
-        let plan = if links || matches!(case, Case::Edits) {
+        let plan = if budget || links || matches!(case, Case::Edits) {
             note(&case)
         } else {
             let mut plan = fixture();
@@ -2070,7 +2089,7 @@ mod recovery {
                         .authority()
                         .clone(),
                 ),
-                true,
+                !matches!(case, Case::NoteIo),
                 Default::default(),
                 SpaceSession {
                     principal,
@@ -2089,7 +2108,15 @@ mod recovery {
                 request_id: 1,
                 space: id.to_vec(),
                 instance: root.id.as_bytes().to_vec(),
-                view: if links {
+                view: if matches!(case, Case::NoteIo) {
+                    plan.interface
+                        .outputs
+                        .iter()
+                        .find(|(_, v)| v.name.current.index_key() == b"entries")
+                        .unwrap()
+                        .0
+                        .0
+                } else if links || budget {
                     crate::http::root_view(&plan).unwrap().0
                 } else {
                     editor.map_or(VIEW.0, |e| e.view)
@@ -2112,7 +2139,7 @@ mod recovery {
                     space: id.to_vec(),
                     instance: root.id.as_bytes().to_vec(),
                     plan: hash,
-                    handler: if links || editor.is_some() {
+                    handler: if budget || links || editor.is_some() {
                         *plan.handlers.keys().next().unwrap()
                     } else {
                         HANDLER
@@ -2122,7 +2149,7 @@ mod recovery {
                     session_values: Default::default(),
                     created_at: crate::lifecycle::now() as f64,
                     owning_row: None,
-                    arguments: if links || editor.is_some() {
+                    arguments: if budget || links || editor.is_some() {
                         Default::default()
                     } else {
                         [(
@@ -2139,6 +2166,15 @@ mod recovery {
                 .unwrap(),
             )
             .unwrap();
+            if matches!(case, Case::NoteIo) {
+                let ClientMessage::Event(event) = &mut message else {
+                    unreachable!()
+                };
+                event.handler = plan.interface.verbs.keys().next().unwrap().0;
+                event.arguments =
+                    commonfabric_core_protocol::argument::encode_arguments(&Default::default())
+                        .unwrap();
+            }
             if let Some(editor) = editor
                 && n != 2
             {
@@ -2181,6 +2217,63 @@ mod recovery {
                 ServerMessage::decode(&output.try_recv()?.0)?,
                 ServerMessage::First(_)
             ));
+        }
+        if budget {
+            use super::super::restore::AUXILIARY_IO;
+            use commonfabric_core_store::binding::thread_io;
+            // First admission durably reserves a block and claims an epoch.
+            for n in 1..=4 {
+                let take = || {
+                    let turn = shared.available(id).unwrap();
+                    let live = turn.slot.live.as_ref().unwrap();
+                    assert_eq!(live.engine.is_some(), matches!(case, Case::EngineIo));
+                    let mut io = thread_io();
+                    let mut auxiliary = AUXILIARY_IO.get();
+                    if let Some(engine) = &live.engine {
+                        let (worker, extra) = engine
+                            .worlds
+                            .run(|_| Ok((thread_io(), AUXILIARY_IO.get())))
+                            .unwrap();
+                        io.opens += worker.opens;
+                        io.syncs += worker.syncs;
+                        io.bytes_read += worker.bytes_read;
+                        auxiliary += extra;
+                    }
+                    (live.core.store().take_work(), io, auxiliary)
+                };
+                let (_, before, prior) = take();
+                let message = event(n);
+                let ClientMessage::Event(ref request) = message else {
+                    unreachable!()
+                };
+                assert!(!directory.predecessor_settled(
+                    principal,
+                    request,
+                    &request.client_event_id
+                )?);
+                dispatch(&writer, message)?;
+                let (work, after, auxiliary) = take();
+                let reply = ServerMessage::decode(&first.try_recv()?.0)?;
+                assert!(
+                    matches!(&reply, ServerMessage::Frame(frame) if !frame.deltas.is_empty()),
+                    "{reply:?}"
+                );
+                assert!(
+                    matches!(ServerMessage::decode(&second.try_recv()?.0)?,ServerMessage::Frame(frame) if !frame.deltas.is_empty())
+                );
+                if n > 1 {
+                    assert_eq!(auxiliary, prior);
+                    assert_eq!(after.opens, before.opens);
+                    assert!(after.syncs - before.syncs <= 1);
+                    assert!(
+                        after.bytes_read - before.bytes_read <= 256 * 1024,
+                        "{before:?} {after:?}"
+                    );
+                    assert_eq!(work.syncs, 1, "{work:?}");
+                    assert!(work.bytes_read <= 128 * 1024, "{work:?}");
+                }
+            }
+            return Ok(());
         }
         if links {
             use commonfabric_core_ir::plan::{SinkClass, TypeDef};

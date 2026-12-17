@@ -99,9 +99,9 @@ impl Resolver<'_> {
         };
         let id = match entity {
             Entity::Row(bytes) => Some(Id::from_bytes(*bytes)),
-            Entity::Root => store.reader()?.read(|s| s.root_instance())?.map(|i| i.id),
+            Entity::Root => store.read(|s| s.root_instance())?.map(|i| i.id),
             Entity::SpaceInstance => Some(space_id),
-            Entity::Name(name) => store.reader()?.read(|s| s.resolve_name(access, name))?,
+            Entity::Name(name) => store.read(|s| s.resolve_name(access, name))?,
         };
         let Some(id) = id else { return Ok(None) };
         let Some(target) = self.target(store, id)? else {
@@ -296,9 +296,8 @@ impl Resolver<'_> {
         if id == space_instance(store)? {
             return Ok(Some(Target::Space(id)));
         }
-        let mut reader = store.reader()?;
-        if let Some(instance) = reader.read(|s| s.instance(id))? {
-            if let Some(class) = reader.read(|s| s.instance_label(id))?
+        if let Some(instance) = store.read(|s| s.instance(id))? {
+            if let Some(class) = store.read(|s| s.instance_label(id))?
                 && !self.admits_instance(store, class)?
             {
                 return Ok(None);
@@ -307,7 +306,7 @@ impl Resolver<'_> {
         }
         let identity = store.space_identity()?;
         let user: Vec<_> = did(&self.actor.0).encode_utf16().collect();
-        let row = reader.read(|s| {
+        let row = store.read(|s| {
             for key in s.relations() {
                 let mut row = s.get(key, id.as_bytes())?;
                 if row.is_none() {

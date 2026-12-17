@@ -18,19 +18,6 @@ mod source;
 #[path = "../../compiler/src/worker.rs"]
 mod worker;
 
-/// Limits per-thread arena retention before any runtime workers start.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
-#[allow(unsafe_code)]
-fn configure_allocator() {
-    if std::env::var_os("MALLOC_ARENA_MAX").is_none() {
-        // SAFETY: glibc receives a supported option and a positive arena count
-        // while the process is still single-threaded.
-        unsafe {
-            libc::mallopt(libc::M_ARENA_MAX, 2);
-        }
-    }
-}
-
 #[cfg(target_arch = "wasm32")]
 fn main() {}
 
@@ -319,8 +306,6 @@ async fn run(cli: Cli) -> Result<Value> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> ExitCode {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    configure_allocator();
     let cli = Cli::parse();
     if let Command::CompileWorker {
         memory_bytes,
@@ -343,6 +328,8 @@ fn main() -> ExitCode {
         return tests_command::run(&paths, root.as_deref(), seed, json, store_dir.as_deref());
     }
     if matches!(cli.command, Command::Serve(_) | Command::Dev(_)) {
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        commonfabric_core_store::allocator::configure();
         return tokio::runtime::Runtime::new()
             .expect("server runtime")
             .block_on(finish(cli));

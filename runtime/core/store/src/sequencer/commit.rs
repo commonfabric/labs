@@ -315,14 +315,7 @@ pub(super) fn claim_epoch(store: &mut Store) -> Result<(u64, SpacePositions, i64
                 .checked_add(1)
                 .ok_or(Error::Format("Writer epoch is exhausted"))?;
             set_meta(db, "writer_epoch", epoch)?;
-            db.batch(
-                "CREATE TABLE IF NOT EXISTS outbox (
-                idempotency_key BLOB PRIMARY KEY, batch INTEGER NOT NULL, sink BLOB NOT NULL,
-                payload BLOB NOT NULL, digest BLOB NOT NULL, label INTEGER NOT NULL,
-                principal BLOB NOT NULL, expires_at_ms INTEGER NOT NULL,
-                state INTEGER NOT NULL DEFAULT 0
-             ) WITHOUT ROWID;",
-            )?;
+            crate::outbox::ensure_queue(db)?;
             Ok((epoch, positions, coarse_time_ms))
         })
     })

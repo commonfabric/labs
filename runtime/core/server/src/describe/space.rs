@@ -38,10 +38,7 @@ pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -
 }
 
 pub(crate) fn visible(store: &Store, actor: PrincipalId, labels: &LabelStore, id: Id) -> bool {
-    match store
-        .reader()
-        .and_then(|mut r| r.read(|s| s.instance_label(id)))
-    {
+    match store.read(|s| s.instance_label(id)) {
         Ok(None) => true,
         Ok(Some(class)) => labels
             .label(class)
@@ -67,30 +64,20 @@ impl Resolver<'_> {
             return None;
         }
         let id = Id::from_bytes(request.instance);
-        let mut reader = store.reader().ok()?;
-        let instance = reader.read(|s| s.instance(id)).ok()??;
+        let instance = store.read(|s| s.instance(id)).ok()??;
         if !may_receive(instance.plan)
             || !visible(store, self.actor, &LabelStore::open(store).ok()?, id)
         {
             return None;
         }
-        let bytes = reader.read(|s| s.plan_bytes(instance.plan)).ok()??;
+        let bytes = store.read(|s| s.plan_bytes(instance.plan)).ok()??;
         let plan = decode_executable(&bytes).ok()?;
         if plan.header.lineage != instance.lineage || executable_hash(&plan).ok()? != instance.plan
         {
             return None;
         }
-        let files = store
-            .source_bundle(instance.plan)
-            .ok()?
-            .and_then(|s| s.files);
-        describe_plan(
-            request,
-            access,
-            instance.plan,
-            &plan,
-            files.as_ref().map(|files| files.lock.as_slice()),
-        )
+        let lock = store.source_lock(instance.plan).ok()?;
+        describe_plan(request, access, instance.plan, &plan, lock.as_deref())
     }
 
     /// The fixed row query takes one binary identifier through the normal
@@ -164,8 +151,7 @@ impl Resolver<'_> {
             return None;
         }
         let mut labels = LabelStore::open(store).ok()?;
-        let mut reader = store.reader().ok()?;
-        let (key, row, hash, plan) = reader
+        let (key, row, hash, plan) = store
             .read(|snapshot| {
                 for key in snapshot.relations() {
                     if let Some(row) = snapshot.get(key, &reference)?
@@ -189,7 +175,7 @@ impl Resolver<'_> {
             _ => return None,
         }
         let mut read = |field| {
-            reader
+            store
                 .read(|s| Ok(access.effective(s, &mut labels, key, &row, &plan, field)))
                 .ok()
                 .flatten()

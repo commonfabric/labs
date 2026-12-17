@@ -3137,7 +3137,7 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
             .values()
             .any(|asset| collaborative::enabled(asset.installed.verified().executable()))
         {
-            resources.worlds.batch.begin(resources.sequencer.store())?;
+            resources.worlds.batch.begin();
         }
         let requests = events
             .iter()

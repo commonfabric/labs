@@ -11,6 +11,22 @@ use super::{
 const RETRY_LOOKUP: &str = "SELECT ingress, batch, outcome FROM events INDEXED BY events_retry
      WHERE principal = ?1 AND target = ?2 AND retry_key = ?3";
 
+impl Snapshot<'_> {
+    /// Both accepted and refused events satisfy ordering at this invocation site.
+    pub fn predecessor_settled(
+        &self,
+        principal: PrincipalId,
+        target: EventTarget,
+        prior: &[u8],
+    ) -> Result<bool> {
+        Ok(!self.db().query(
+            "SELECT 1 FROM events WHERE principal=? AND target=? AND retry_key=? AND outcome IS NOT NULL",
+            params![principal.0, target.encode(), prior],
+            |_| Ok(()),
+        )?.is_empty())
+    }
+}
+
 /// Looks up one exact retry scope using the partial unique index.
 pub(crate) fn find_retry(
     db: ReadOnlyDb<'_>,

@@ -319,6 +319,9 @@ pub(super) fn parallel<I: Sync, T: Send>(
     items: &[I],
     f: impl Fn(&I) -> HostResult<T> + Sync,
 ) -> HostResult<Vec<T>> {
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
     let workers = thread::available_parallelism()
         .map_or(2, usize::from)
         .clamp(2, 16);

@@ -431,6 +431,8 @@ impl Sweeper {
             .name("directory-parking".into())
             .spawn(move || {
                 let mut swept = Instant::now();
+                #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                let mut trimmed = swept;
                 let mut signaled = false;
                 if let Err(error) = shared.collect_files() {
                     eprintln!("File collection failed: {error}");
@@ -444,6 +446,13 @@ impl Sweeper {
                         shared.collected.notify_one();
                         if let Err(error) = shared.sweep(idle) {
                             eprintln!("Directory parking failed: {error}");
+                        }
+                        // A subscriber can pin a space long after a large import.
+                        // Return unused pages outside the registry and space locks.
+                        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+                        if trimmed.elapsed() >= Duration::from_secs(1) {
+                            commonfabric_core_store::allocator::trim();
+                            trimmed = Instant::now();
                         }
                         if let Err(error) = shared.cold.lock().unwrap().idle(&shared)
                             && !super::catchup::projection_busy(&*error)
@@ -592,6 +601,8 @@ pub(crate) struct Shared {
 }
 
 pub(super) fn replace(path: &Path, bytes: &[u8]) -> HostResult<()> {
+    #[cfg(test)]
+    super::restore::AUXILIARY_IO.set(super::restore::AUXILIARY_IO.get() + 1);
     persist(path, bytes)?.sync_all()?;
     Ok(())
 }
@@ -1027,7 +1038,7 @@ impl SpaceSlot {
         } else if current.len() > records.len() {
             checkpoint(root, id, &store)?;
         }
-        super::restore::install_origins(store.path())?;
+        store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, policy)?;
         let effects = effects.select(id);
         application.effects = effects.clone();
@@ -1051,9 +1062,8 @@ impl SpaceSlot {
         let mut live = Live::new(core, application, reader, instance, generation);
         live.journal_gap_gen = journal_gap_gen;
         live.position = live
-            .core
-            .store()
-            .reader()?
+            .reader
+            .borrow_mut()
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         Ok(Some(live))
     }
@@ -1407,7 +1417,7 @@ impl Shared {
         let instance = *space_instance(&store)?.as_bytes();
 
         let reader = store.reader()?;
-        super::restore::install_origins(store.path())?;
+        store.install_origins()?;
         let mut application = super::application::Worker::new(&mut store, &self.policy)?;
         application.effects = self.effects.select(id);
         let mut core = SpaceInstance::create(

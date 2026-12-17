@@ -47,6 +47,7 @@ typedef struct {
 
 static sqlite3_vfs vfs;
 static sqlite3_vfs *original_vfs;
+static _Thread_local uint64_t database_opens;
 static _Thread_local uint64_t bytes_read;
 static _Thread_local uint64_t bytes_written;
 static _Thread_local uint64_t syncs;
@@ -288,6 +289,7 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
     memset(file, 0, sizeof(ObservedFile));
     sqlite3_file *inner = underlying(file);
     int result = original_vfs->xOpen(original_vfs, path, inner, flags, actual);
+    if (result == SQLITE_OK && (flags & SQLITE_OPEN_MAIN_DB)) database_opens++;
     if (inner->pMethods != NULL) {
         ((ObservedFile *)file)->methods = inner->pMethods;
         ((ObservedFile *)file)->is_wal = (flags & SQLITE_OPEN_WAL) != 0;
@@ -331,6 +333,10 @@ int cf_store_install_probe(void) {
     vfs.szOsFile += sizeof(ObservedFile);
     vfs.xOpen = Open;
     return sqlite3_vfs_register(&vfs, 0);
+}
+
+uint64_t cf_store_database_opens(void) {
+    return database_opens;
 }
 
 void cf_store_probe_counts(uint64_t counts[4]) {

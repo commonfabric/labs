@@ -272,18 +272,14 @@ impl SpaceInstance {
         let window = AdmissionConfig::default()
             .retry_window_ms
             .saturating_add(lead);
-        let keep = self.store.reader()?.read(|s| {
+        let keep = self.store.read(|s| {
             let head = s.image_positions()?;
             let floor = log::history_floor(s)?.max(1);
             if floor >= head.batch {
                 return Ok(None);
             }
-            let record = log::read_batch(s, head.generation, floor)?
-                .ok_or(Error::Format("Missing history floor"))?;
-            Ok(
-                (record.header.coarse_time_ms < now_ms.saturating_sub_unsigned(window))
-                    .then_some(head.batch),
-            )
+            let time = log::batch_time(s, floor)?;
+            Ok((time < now_ms.saturating_sub_unsigned(window)).then_some(head.batch))
         })?;
         let Some(mut keep_from) = keep else {
             return Ok(());
@@ -303,6 +299,7 @@ impl SpaceInstance {
                 retry_window_ms: window,
                 vacuum_pages: 4,
             })?;
+            self.admin.retain_receipts(progress.history_floor);
             if progress.retry_pending || progress.history_floor >= keep_from {
                 break;
             }

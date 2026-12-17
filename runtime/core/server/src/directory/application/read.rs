@@ -391,7 +391,7 @@ impl Read {
         sub: u32,
         tables: &mut Dictionaries,
         delta: bool,
-        fanout: Option<&mut Fanout>,
+        mut fanout: Option<&mut Fanout>,
         background: Option<&std::sync::Arc<Peer>>,
     ) -> Option<Released> {
         self.limit = None;
@@ -400,6 +400,9 @@ impl Read {
         // even when another subscription has already evaluated the view.
         let mut installed = match self.initial.take() {
             Some(plan) => *plan,
+            None if demand.branch.is_none() && fanout.is_some() => fanout
+                .as_deref_mut()?
+                .installation(live, peer, self.instance, self.hash)?,
             None => self.current(live, peer, demand.branch)?,
         };
         if let Some(browser) = &mut self.browser {
@@ -1238,6 +1241,49 @@ pub(super) struct Rendered {
 pub(in crate::directory) struct Fanout {
     time: u64,
     images: BTreeMap<Group, (Rendered, BTreeSet<[u8; 32]>)>,
+    plans: BTreeMap<PlanHash, PublicationPlan>,
+}
+
+type PublicationPlan = (
+    std::sync::Arc<commonfabric_core_ir::plan::ExecutablePlan>,
+    Option<Vec<u8>>,
+);
+
+impl Fanout {
+    // Only immutable code and its lock are common to this publication.
+    // Each recipient still resolves the live instance and its existence label.
+    fn installation(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        instance: [u8; 32],
+        hash: PlanHash,
+    ) -> Option<InstancePlan> {
+        if !peer.read_access(live)?.can_read() {
+            return None;
+        }
+        let Some((plan, lock)) = self.plans.get(&hash) else {
+            let current = live.instance_plan(peer, instance, None)?;
+            if current.hash != hash {
+                return None;
+            }
+            self.plans
+                .insert(hash, (current.plan.clone(), current.lock.clone()));
+            return Some(current);
+        };
+        let (row, existence) = live.visible_instance(peer, Id::from_bytes(instance), None)?;
+        if row.plan != hash {
+            return None;
+        }
+        (plan.header.lineage == row.lineage).then(|| InstancePlan {
+            existence,
+            ui: None,
+            hash,
+            plan: plan.clone(),
+            lock: lock.clone(),
+            branch: None,
+        })
+    }
 }
 
 impl Default for Fanout {
@@ -1245,6 +1291,7 @@ impl Default for Fanout {
         Self {
             time: crate::lifecycle::now() / 1000,
             images: Default::default(),
+            plans: Default::default(),
         }
     }
 }

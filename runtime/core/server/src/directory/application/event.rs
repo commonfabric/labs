@@ -431,7 +431,7 @@ impl Live {
             }
             return Ok((self, replies, false));
         }
-        let mut store = self.core.into_store()?;
+        let (mut store, resume) = self.core.pause_rows()?;
         let sequencing = &mut self.application.sequencing;
         let state = match sequencing.state.take() {
             Some(state) if state.holds(&store)? => state,
@@ -495,8 +495,7 @@ impl Live {
             }
         }
         self.application.replenish(&mut store)?;
-        self.core = SpaceInstance::open(store, settings.sender_role)?;
-        settings.configure(&mut self.core);
+        self.core = resume(store)?;
         for ((peer, message), reply) in calls.iter().zip(&mut replies) {
             self.filter_receipt(peer, message, reply)?;
         }
@@ -692,7 +691,7 @@ impl Live {
         if branch.is_none()
             && (home || direct_prompt || !certificates.is_empty() || bound.is_some())
         {
-            let mut store = self.core.into_store()?;
+            let (mut store, resume) = self.core.pause_rows()?;
             if home {
                 self.application.homes.prepare_labels(
                     actor,
@@ -720,8 +719,7 @@ impl Live {
             if bound.is_some() || direct_prompt {
                 argument_class = ids.pop().ok_or("Missing argument label")?;
             }
-            self.core = SpaceInstance::open(store, settings.sender_role)?;
-            settings.configure(&mut self.core);
+            self.core = resume(store)?;
         }
         self = self.with_ingress(settings)?;
         let Some(decision) = self.application.reserved()?.admit(
@@ -901,6 +899,7 @@ impl Live {
                     matches!(disposition, Disposition::Committed { .. })
                         || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
                 };
+                let mut resume_rows = None;
                 let (mut store, outcome) = match (prepared, installed.branch.take()) {
                     (Err(class), _) => (self.core.into_store()?, rejected(class)),
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => {
@@ -980,7 +979,14 @@ impl Live {
                                 &mut overlay.0,
                             )?;
                         }
-                        let mut store = self.core.into_store()?;
+                        let (mut store, resume) = self.core.pause_rows()?;
+                        if overlay.2.child.is_none()
+                            && overlay.2.removed_owners.is_empty()
+                            && overlay.2.external.is_empty()
+                            && overlay.2.patterns.is_empty()
+                        {
+                            resume_rows = Some(resume);
+                        }
                         let caller = Some((peer, Some(message), self.generation));
                         let plan = Some(&*installed.plan);
                         // How much a handler wrote depends on what it read
@@ -1031,8 +1037,12 @@ impl Live {
                     }
                 };
                 self.application.replenish(&mut store)?;
-                self.core = SpaceInstance::open(store, settings.sender_role)?;
-                settings.configure(&mut self.core);
+                if let Some(resume) = resume_rows {
+                    self.core = resume(store)?;
+                } else {
+                    self.core = SpaceInstance::open(store, settings.sender_role)?;
+                    settings.configure(&mut self.core);
+                }
                 if matches!(&outcome, Outcome::Receipt(r) if applied(&r.disposition)) {
                     if let (Some(ui), Some(controls)) = (ui, controls) {
                         let edits = ui.edits.take();
@@ -1110,17 +1120,20 @@ impl Live {
         };
         let ids = peer.ids.lock().unwrap();
         message.handler = handler.0;
-        let input = if ids.contains(
+        let installed = !ids.contains(
             resolver.space,
             m.instance
                 .as_slice()
                 .try_into()
                 .map_err(|_| ReasonClass::Invalid)?,
-        ) {
-            resolver.event_arguments(store, &ids, &message)?
-        } else {
-            resolver.checked_arguments(store, &ids, &message, true)?
-        };
+        );
+        let input = resolver.checked_arguments(
+            store,
+            &ids,
+            &message,
+            installed,
+            Some((p.hash, &p.plan)),
+        )?;
         drop(ids);
         let Value::Record(fields) = &*input.value else {
             return Err(ReasonClass::Invalid);

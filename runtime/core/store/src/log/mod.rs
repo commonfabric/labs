@@ -23,7 +23,9 @@ use crate::{
 
 pub use codec::CodecError;
 pub(crate) use history::rebuild_with_senders;
-pub use history::{RebuiltState, history_floor, read_batch, rebuild_at_batch, trim_batch_log};
+pub use history::{
+    RebuiltState, batch_time, history_floor, read_batch, rebuild_at_batch, trim_batch_log,
+};
 
 /// The identity and positions assigned to a committed batch.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

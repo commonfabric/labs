@@ -254,6 +254,14 @@ impl Administration {
         })
     }
 
+    // Replay keeps refused guards but drops successful save keys below the floor.
+    pub(super) fn retain_receipts(&mut self, floor: u64) {
+        self.receipts.retain(|_, result| match result {
+            Ok(saved) => saved.position >= floor,
+            Err(_) => true,
+        });
+    }
+
     fn apply(&mut self, p: Pending) -> binding::Result<()> {
         let actor = p.actor;
         match p.change {

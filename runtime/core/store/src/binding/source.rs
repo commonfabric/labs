@@ -289,6 +289,27 @@ impl Store {
         )
     }
 
+    /// Retrieves the content-addressed lock without loading source modules
+    /// or debug data into an ordinary view or event.
+    pub fn source_lock(&self, hash: PlanHash) -> Result<Option<Vec<u8>>> {
+        let Some(manifest) = self
+            .db
+            .query(
+                "SELECT bundle_hash FROM plans
+                 WHERE hash=? AND has_files=1 AND bundle_hash IS NOT NULL",
+                [hash.0],
+                |row| row.get::<_, Hash>(0),
+            )?
+            .pop()
+        else {
+            return Ok(None);
+        };
+        let lock = SourceManifest::decode(&blob(&self.db, &manifest)?)?
+            .lock_hash
+            .ok_or(Error::Format("Stored source has no lock"))?;
+        blob(&self.db, &lock).map(Some)
+    }
+
     /// Reads source on demand. The caller checks plan delivery permission
     /// before looking up the hash (LABEL-96).
     pub fn source_bundle(&self, hash: PlanHash) -> Result<Option<StoredSourceBundle>> {

@@ -330,7 +330,7 @@ impl Live {
                 }
                 return Ok(SettledState::Found(receipt));
             }
-            let gap = super::restore::checkpoint_state(&path)?.journal_gap_gen;
+            let gap = self.journal_gap_gen;
             if gap != 0 || self.generation > 0 {
                 return Ok(SettledState::NotRecordedWithRestore {
                     trimmed_before_ms,
@@ -480,7 +480,6 @@ impl Live {
         self.position = self
             .core
             .store()
-            .reader()?
             .read(|s| Ok(s.image_positions()?.space_position + 1))?;
         Ok(Outcome::Receipt(Box::new(receipt)))
     }

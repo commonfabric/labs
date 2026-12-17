@@ -5,6 +5,10 @@ use commonfabric_core_exec::{RowKey, World};
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_store::{image, sequencer::RowKey as StoredKey};
 
+#[cfg(test)]
+thread_local! {
+    static READER_THREADS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)};
+}
 // A dormant reader can outlive any number of inserts and deletes.
 const MAX_DIRTY_ROWS: usize = 1024;
 const MAX_CACHED_PROJECTION_ROWS: usize = 4096;
@@ -100,61 +104,94 @@ pub(super) fn promote_with(
     }
     let arena = image.accounting();
 
-    let width = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    // A single range costs less to decode locally than opening a new
+    // connection and worker. Use the normal projection after installation.
+    let parallel = if relations.len() > 1 {
+        store.read(|s| {
+            for &r in &relations {
+                if !s.multiple_ranges(key(plan, r))? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        })?
+    } else {
+        false
+    };
+    let width = if parallel {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(4))
+    } else {
+        1
+    };
     let pending = relations.into_iter().collect::<Vec<_>>();
     // Only a complete, durable read can feed a new projection. Larger
     // requests use the regular image path to bound concurrent readers.
     let mut hydration = hydration.filter(|h| pending.len() <= width && h.worlds.touched.is_empty());
     for batch in pending.chunks(width) {
-        let principal = hydration.as_ref().map(|h| h.query.actor.principal);
-        let (loaded, prepared) = std::thread::scope(|scope| -> HostResult<_> {
-            let mut tasks = Vec::new();
-            // Bound the backlog when the writer decodes visible values
-            // more slowly than the snapshot readers produce them.
-            let (tx, rx) = std::sync::mpsc::sync_channel(width);
-            for &r in batch {
-                let relation = key(plan, r);
-                let mut columns = checked(client::storage_columns(plan, r))?;
-                columns.indexes = store.image_indexes(relation)?;
-                let mut reader = store.relation_reader()?;
-                let tx = tx.clone();
-                let arena = &arena;
-                let visibility = plan.relations[&r].scope;
-                tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
-                    let refs = std::sync::Mutex::new(Vec::new());
-                    let loaded = reader.load_relation(arena, relation, &columns, |batch| {
-                        if let binding::ScanBatch::Rows(rows) = &batch {
-                            let mut refs = refs.lock().expect("load handles");
-                            for row in *rows {
-                                let targets = engine::targets(&row.fields);
-                                if !targets.is_empty() {
-                                    refs.push((row.id, targets));
-                                }
+        let (loaded, prepared) = if let &[r] = batch {
+            let relation = key(plan, r);
+            let mut columns = checked(client::storage_columns(plan, r))?;
+            columns.indexes = store.image_indexes(relation)?;
+            let refs = std::sync::Mutex::new(Vec::new());
+            let (loaded, work) = store.read(|s| {
+                s.load_inline(&arena, relation, &columns, |batch| {
+                    collect_targets(&refs, &batch);
+                })
+            })?;
+            (
+                vec![(
+                    relation,
+                    loaded,
+                    refs.into_inner().expect("load handles"),
+                    work,
+                )],
+                None,
+            )
+        } else {
+            let principal = hydration.as_ref().map(|h| h.query.actor.principal);
+            std::thread::scope(|scope| -> HostResult<_> {
+                let mut tasks = Vec::new();
+                // Bound the backlog when the writer decodes visible values
+                // more slowly than the snapshot readers produce them.
+                let (tx, rx) = std::sync::mpsc::sync_channel(width);
+                for &r in batch {
+                    let relation = key(plan, r);
+                    let mut columns = checked(client::storage_columns(plan, r))?;
+                    columns.indexes = store.image_indexes(relation)?;
+                    let mut reader = store.relation_reader()?;
+                    let tx = tx.clone();
+                    let arena = &arena;
+                    let visibility = plan.relations[&r].scope;
+                    #[cfg(test)]
+                    READER_THREADS.set(READER_THREADS.get() + 1);
+                    tasks.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                        let refs = std::sync::Mutex::new(Vec::new());
+                        let loaded = reader.load_relation(arena, relation, &columns, |batch| {
+                            collect_targets(&refs, &batch);
+                            if let Some(p) = principal {
+                                let message = Batch::visible(r, visibility, p, batch);
+                                let _ = tx.send(message);
                             }
-                        }
-                        if let Some(p) = principal {
-                            let message = Batch::visible(r, visibility, p, batch);
-                            let _ = tx.send(message);
-                        }
-                    })?;
-                    Ok::<_, binding::Error>((
-                        relation,
-                        loaded,
-                        refs.into_inner().expect("load handles"),
-                        reader.take_work(),
-                    ))
-                })?);
-            }
-            drop(tx);
-            let prepared = hydration
-                .as_mut()
-                .map(|h| h.collect(plan, image.sequenced(), batch.len(), rx));
-            let mut loaded = Vec::with_capacity(batch.len());
-            for task in tasks {
-                loaded.push(task.join().map_err(|_| "Relation loader failed")??);
-            }
-            Ok((loaded, prepared.transpose()?))
-        })?;
+                        })?;
+                        Ok::<_, binding::Error>((
+                            relation,
+                            loaded,
+                            refs.into_inner().expect("load handles"),
+                            reader.take_work(),
+                        ))
+                    })?);
+                }
+                drop(tx);
+                let prepared = hydration
+                    .as_mut()
+                    .map(|h| h.collect(plan, image.sequenced(), batch.len(), rx));
+                let mut loaded = Vec::with_capacity(batch.len());
+                for task in tasks {
+                    loaded.push(task.join().map_err(|_| "Relation loader failed")??);
+                }
+                Ok((loaded, prepared.transpose()?))
+            })?
+        };
         // Only publish the projection after ordered installation validates
         // every reader against the sequenced position.
         for (key, relation, refs, work) in loaded {
@@ -179,6 +216,20 @@ pub(super) fn promote_with(
         }
     }
     Ok(None)
+}
+
+type RowTargets = Vec<([u8; 32], BTreeSet<Target>)>;
+
+fn collect_targets(refs: &std::sync::Mutex<RowTargets>, batch: &binding::ScanBatch<'_>) {
+    if let binding::ScanBatch::Rows(rows) = batch {
+        let mut refs = refs.lock().expect("load handles");
+        for row in *rows {
+            let targets = engine::targets(&row.fields);
+            if !targets.is_empty() {
+                refs.push((row.id, targets));
+            }
+        }
+    }
 }
 
 enum Batch {
@@ -486,8 +537,11 @@ impl Worlds {
             entry.update(plan, policy, labels, changed, true)?;
         }
         entry.mark_current(verified.hash(), policy);
-        if overlay.is_some() && collaborative::enabled(plan) {
-            self.batch.project(entry, plan, labels)?;
+        if let Some(overlay) = overlay
+            && collaborative::enabled(plan)
+        {
+            self.batch
+                .project(entry, plan, labels, overlay.durable_snapshot())?;
         }
         Ok(self.retain_projection(viewer, projection))
     }
@@ -633,6 +687,33 @@ impl Projection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_io_budget_one_relation_hydrates_on_the_caller() -> HostResult<()> {
+        let dir = tempfile::tempdir()?;
+        let mut store = Store::open(dir.path().join("db"))?;
+        let plan = fixture::fixture();
+        store.install_plan(&plan)?;
+        let mut image = load(&store)?;
+        let before = binding::thread_io();
+        let workers = READER_THREADS.get();
+        promote(
+            &Default::default(),
+            &mut image,
+            &store,
+            &plan,
+            [fixture::REL].into(),
+        )?;
+        assert!(
+            image
+                .sequenced()
+                .relation(key(&plan, fixture::REL))
+                .is_some()
+        );
+        assert_eq!(READER_THREADS.get(), workers);
+        assert_eq!(binding::thread_io().opens, before.opens);
+        Ok(())
+    }
 
     impl Worlds {
         pub(crate) fn mark_projection(&mut self) -> Option<bool> {

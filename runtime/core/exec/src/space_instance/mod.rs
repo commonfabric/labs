@@ -190,6 +190,22 @@ impl SpaceInstance {
         self.metadata.deleted
     }
 
+    /// Lends the writer for row work that leaves membership, administration
+    /// and installations unchanged. Only the same open store can resume it.
+    pub fn pause_rows(self) -> Result<(Store, impl FnOnce(Store) -> Result<Self>)> {
+        if self.fenced {
+            return Err(Error::CommitOutcomeIndeterminate);
+        }
+        let same = self.store.same_writer();
+        let store = self.store;
+        Ok((store, move |store| {
+            if !same(&store) {
+                return Err(Error::Format("Space writer changed during row execution"));
+            }
+            Ok(Self { store, ..self })
+        }))
+    }
+
     /// Releases the writer for parking or other exclusive host operations.
     /// Membership writes must go through the space instance for its lifetime.
     pub fn into_store(self) -> Result<Store> {

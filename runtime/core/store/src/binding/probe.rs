@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use rusqlite::{Connection, ffi};
 
 unsafe extern "C" {
+    fn cf_store_database_opens() -> u64;
     fn cf_store_install_probe() -> i32;
     fn cf_store_probe_counts(counts: *mut u64);
     fn cf_store_budget_begin(db: *mut ffi::sqlite3, page_size: i32, frames: i32) -> i32;
@@ -19,6 +20,25 @@ pub(super) fn register() -> rusqlite::Result<()> {
     static RESULT: OnceLock<i32> = OnceLock::new();
     // The wrapper is registered once, with process-lifetime storage in C.
     check(*RESULT.get_or_init(|| unsafe { cf_store_install_probe() }))
+}
+
+/// Cumulative observed VFS traffic on this thread, including transient
+/// connections whose individual work counters are no longer available.
+pub fn thread_io() -> ThreadIo {
+    let [bytes_read, _, syncs, _] = io_counts();
+    // SAFETY: this accessor reads a thread-local integer and takes no pointers.
+    ThreadIo {
+        opens: unsafe { cf_store_database_opens() },
+        bytes_read,
+        syncs,
+    }
+}
+
+#[derive(Debug)]
+pub struct ThreadIo {
+    pub opens: u64,
+    pub bytes_read: u64,
+    pub syncs: u64,
 }
 
 pub(super) fn io_counts() -> [u64; 4] {

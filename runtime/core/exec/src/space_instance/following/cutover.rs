@@ -238,11 +238,7 @@ impl SpaceInstance {
         if let Some((lock, _)) = self.release_files(saved)? {
             return Ok(Some(lock));
         }
-        Ok(self
-            .store
-            .source_bundle(saved.plan_hash)?
-            .and_then(|s| s.files)
-            .map(|s| s.lock))
+        self.store.source_lock(saved.plan_hash)
     }
 
     pub fn installed_source(&self, hash: PlanHash) -> binding::Result<Option<StoredSourceBundle>> {
