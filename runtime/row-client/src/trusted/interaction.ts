@@ -966,7 +966,6 @@ export function templateEvidence(
   positions: { space: bigint; user?: bigint },
   proof: Bytes,
   json: string,
-  decisionVerb?: number,
 ) {
   const e = JSON.parse(json);
   const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
@@ -979,7 +978,7 @@ export function templateEvidence(
   const evidence: Review = {
     kind: "review",
     templateHash: Uint8Array.fromHex(e.template_hash),
-    actionNode: decisionVerb ?? Number(e.action_node),
+    actionNode: Number(e.action_node),
     path: payload((w) => {
       w.u32(sub.subId);
       w.u32(sub.view);

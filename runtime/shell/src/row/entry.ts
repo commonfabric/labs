@@ -15,6 +15,7 @@ import {
 import { binaryRecords } from "@commonfabric/row-client/host";
 import {
   type Bytes,
+  decodeClientMessage,
   type EndSession,
   spaceArguments,
 } from "@commonfabric/row-client/protocol";
@@ -40,6 +41,18 @@ import {
 
 // Embedding applications can serve the same verified inventory independently.
 export { embeddingBuild };
+
+/** Projected views use the directory lease and its signing sequence. */
+export function sendRowAction(
+  bytes: Bytes,
+  pattern: { send(bytes: Bytes): boolean } | undefined,
+  driver: Pick<DeviceConnection["driver"], "invoke">,
+) {
+  if (pattern) return pattern.send(bytes);
+  const event = decodeClientMessage(bytes);
+  if (event.kind !== "event") throw new Error("Expected a projected action");
+  return driver.invoke(event);
+}
 
 /** Pins a same-origin deployment before sending a device proof. */
 async function deployment(): Promise<Deployment> {
@@ -259,13 +272,6 @@ async function browserRuntime(
         primary = await connect(
           current ? localSpace(current.address) : principal,
         );
-        primary.driver.onFrame((frame) => {
-          for (const outcome of frame.outcomes) {
-            session.settle(outcome).catch((error) =>
-              console.error("Cannot update saved actions", error)
-            );
-          }
-        });
         primary.socket.addEventListener("close", () => {
           if (!ending && !stopped && current) {
             release();
@@ -380,8 +386,9 @@ async function browserRuntime(
         }
       },
       queryOutcome: (event) => primary.driver.queryOutcome(event),
+      report,
       send(bytes) {
-        return pattern?.send(bytes) ?? false;
+        return sendRowAction(bytes, pattern, primary.driver);
       },
       discard() {
         release();

@@ -193,6 +193,7 @@ function run(
     events.forEach((event, i) => original.submit(event, "Action " + i));
   return {
     open,
+    peer,
     original,
     submit,
     events,
@@ -223,6 +224,73 @@ function first(generation: bigint, subId = 1): FirstMessage {
 }
 
 describe("Compiled-row shell", () => {
+  for (const admitted of [false, true]) {
+    it(
+      "settles a live event without resending after " +
+        (admitted ? "admission" : "a found receipt"),
+      async () => {
+        const { original, peer, events, sent } = run(disk());
+        let lookups = 0;
+        peer.queryOutcome = ({ clientEventId }) => {
+          lookups++;
+          return Promise.resolve(
+            admitted && lookups === 1 ? { kind: "admitted" as const } : {
+              kind: "found" as const,
+              outcome: {
+                kind: "undisclosed" as const,
+                generation: 1n,
+                clientEventId,
+              },
+            },
+          );
+        };
+        try {
+          await original.boot();
+          const receipt = original.invoke(events[0], "Add");
+          await original.boot();
+          let woke = false;
+          expect(original.hasPendingReplay(() => woke = true)).toBe(admitted);
+          expect(await receipt).toMatchObject({
+            kind: "undisclosed",
+            clientEventId: "e1",
+          });
+          expect(woke).toBe(admitted);
+          expect(lookups).toBe(admitted ? 2 : 1);
+          expect(original.pending).toEqual([]);
+          expect(sent).toHaveLength(1);
+        } finally {
+          original.close();
+        }
+      },
+    );
+  }
+
+  for (const problem of ["fresh-gesture-required", "unknowable"]) {
+    it(
+      "reports " + problem + " without re-signing a reviewed action",
+      async () => {
+        const { original, peer, events, sent } = run(disk());
+        const reported: string[] = [];
+        peer.report = (error) => reported.push(String(error));
+        peer.queryOutcome = () =>
+          Promise.resolve({
+            kind: "not-recorded",
+            generation: 1n,
+            trimmedBeforeMs: problem === "unknowable" ? 101n : 0n,
+          });
+        await original.boot();
+        original.submit({ ...events[0], evidence: Uint8Array.of(1) }, "Review");
+        await original.reconnected();
+        expect(reported).toHaveLength(1);
+        expect(reported[0]).toContain(problem);
+        expect(original.pending).toEqual([]);
+        await original.boot();
+        expect(sent).toHaveLength(1);
+        original.close();
+      },
+    );
+  }
+
   it("flushes new events after a failed connection", async () => {
     const test = run(disk(), false, true);
     try {

@@ -1,5 +1,6 @@
 /** Ordered retention and retransmission of core-produced events. */
 
+import { browserFrameScheduler } from "./scheduler.ts";
 import { binaryRecords, recordBytes } from "./records.ts";
 import {
   type Bytes,
@@ -55,7 +56,7 @@ interface Transmission {
   attempted?: boolean;
 
   /** A lookup is in flight on this connection. */
-  querying?: boolean;
+  querying?: symbol;
 
   /** A lookup left the action waiting for another status check. */
   held?: boolean;
@@ -87,6 +88,14 @@ export class PendingEvents {
     generation?: bigint,
   ): void {
     this.#add(subId, event, encodeMessage(event), label, generation);
+  }
+
+  /** Preserves sends made while storage was opening, after the saved prefix. */
+  append(live: PendingEvents) {
+    for (const [id, pending] of live.#events) {
+      if (this.#events.has(id)) throw new TypeError("Duplicate stored event");
+      this.#events.set(id, pending);
+    }
   }
 
   /** Imports an exact wire image, including fields unknown to this build. */
@@ -203,11 +212,12 @@ export class PendingEvents {
     if (!attempt || attempt.querying) return;
     const event = decodeClientMessage(attempt.bytes.slice());
     if (event.kind !== "event") throw new TypeError("Invalid pending event");
-    attempt.querying = true;
+    const token = attempt.querying = Symbol();
     return {
       event,
       finish: () => {
-        attempt.querying = false;
+        if (attempt.querying !== token) return false;
+        attempt.querying = undefined;
         return this.#events.get(id)?.transmission === attempt;
       },
     };
@@ -251,6 +261,21 @@ export class PendingEvents {
       : "not-applied";
   }
 
+  /** Fences uncertain sends before the journal starts checking receipts. */
+  recoveryIds(restored: ReadonlySet<string>, query: boolean) {
+    const ids = [];
+    for (const [id, pending] of this.#events) {
+      const tx = pending.transmission;
+      if (!tx || !(tx.attempted || restored.has(id))) continue;
+      tx.querying = undefined;
+      if (query || pending.reviewed || pending.action?.instance.length === 64) {
+        tx.held = true;
+        ids.push(id);
+      }
+    }
+    return ids;
+  }
+
   /** Marks all outstanding events for retransmission. */
   resend(): void {
     this.#replaying = true;
@@ -290,10 +315,12 @@ export class PendingEvents {
     now: number,
     pausedSpaces: ReadonlyMap<string, ReadonlySet<number>>,
     send: (bytes: Bytes) => boolean,
+    only?: ReadonlySet<string>,
   ): number | undefined {
     const waiting = new Set<string>();
     let nextRetry: number | undefined;
-    for (const pending of this.#events.values()) {
+    for (const [id, pending] of this.#events) {
+      if (only && !only.has(id)) continue;
       const { space, transmission } = pending;
       if (!transmission || waiting.has(space)) continue;
       if (transmission.held || transmission.querying) {
@@ -311,7 +338,11 @@ export class PendingEvents {
         nextRetry = Math.min(nextRetry ?? Infinity, transmission.retryAt);
         continue;
       }
-      if (!send(transmission.bytes)) return nextRetry;
+      if (!send(transmission.bytes)) {
+        // A review belongs to this lease even if the socket was backpressured.
+        if (pending.reviewed) transmission.attempted = true;
+        return nextRetry;
+      }
       transmission.sent = true;
       transmission.attempted = true;
       pending.outstandingSends++;
@@ -405,8 +436,10 @@ export class StorageUnavailable extends Error {}
 export class PendingEventsStore {
   readonly #key: string;
   readonly #storage?: EventStorage;
-  readonly #live = new PendingEvents();
-  #restored = new PendingEvents();
+  #queue = new PendingEvents();
+  #restored = new Set<string>();
+  #cancelCheck?: () => void;
+  #epoch = 0;
   #loaded = false;
   #loading?: Promise<void>;
   #saved = false;
@@ -427,18 +460,13 @@ export class PendingEventsStore {
 
   /** Returns the exact ordered list for a storage failure prompt. */
   get actions(): UnconfirmedAction[] {
-    return this.#restored.actions.concat(this.#live.actions);
+    return this.#queue.actions;
   }
 
   /** Records a gesture before transport, including events paused for a plan. */
   track(event: EventMessage, label: string, generation?: bigint): void {
-    if (
-      !label.trim() ||
-      this.#restored.spaceFor(event.clientEventId) !== undefined
-    ) {
-      throw new TypeError("Invalid pending action");
-    }
-    this.#live.add(0, event, label, generation);
+    if (!label.trim()) throw new TypeError("Invalid pending action");
+    this.#queue.add(0, event, label, generation);
   }
 
   /** Validates the entire saved queue before making any event replayable. */
@@ -463,9 +491,6 @@ export class PendingEventsStore {
     if (records !== undefined) {
       if (!Array.isArray(records)) throw new TypeError("Invalid event queue");
       for (const record of records) {
-        if (this.#live.spaceFor(record.clientEventId) !== undefined) {
-          throw new TypeError("Duplicate stored event");
-        }
         const bytes = migrate
           ? Uint8Array.fromBase64(record.bytes)
           : record.bytes;
@@ -473,9 +498,14 @@ export class PendingEventsStore {
         queue.restore(record, bytes);
       }
     }
+    const restored = new Set(
+      queue.actions.map((action) => action.clientEventId),
+    );
     if (migrate) await this.#write(queue.snapshot());
+    queue.append(this.#queue);
     if (text !== null) localStorage.removeItem(this.#key);
-    this.#restored = queue;
+    this.#restored = restored;
+    this.#queue = queue;
     this.#loaded = true;
   }
 
@@ -484,10 +514,7 @@ export class PendingEventsStore {
     try {
       await this.load();
       this.#saved = true;
-      await this.#write([
-        ...this.#restored.snapshot(),
-        ...this.#live.snapshot(),
-      ]);
+      await this.#saveQueue();
       return { saved: true } as const;
     } catch (error) {
       return { saved: false, actions: this.actions, error } as const;
@@ -503,25 +530,31 @@ export class PendingEventsStore {
       SettledState | { kind: "rejected"; reason: { class: "not-found" } }
     >,
   ) {
-    await this.load();
-    const queue = this.#restored.spaceFor(id) !== undefined
-      ? this.#restored
-      : this.#live;
+    if (!this.#loaded && !this.#queue.spaceFor(id)) await this.load();
+    const epoch = this.#epoch;
+    const queue = this.#queue;
     const attempt = queue.beginQuery(id);
     if (!attempt) return;
     const { event } = attempt;
     const hold = async (held: boolean) => {
       queue.hold(id, held);
-      if (queue === this.#restored || this.#saved) await this.#saveQueue();
+      if (this.#restored.has(id) || this.#saved) await this.#saveQueue();
     };
     let state;
     let current;
     try {
+      // CALL-18 addresses main only. An ordinary branch invocation retrieves
+      // its receipt by replaying the same key on the same branch.
+      if (event.branch !== undefined) {
+        const reviewed = event.evidence !== undefined;
+        await hold(reviewed);
+        return { kind: reviewed ? "unknowable" : "not-applied" } as const;
+      }
       state = await query(event);
     } finally {
       current = attempt.finish();
     }
-    if (!current) return;
+    if (!current || epoch !== this.#epoch) return;
     switch (state.kind) {
       case "admitted":
       case "rejected":
@@ -554,32 +587,102 @@ export class PendingEventsStore {
   /** Sends saved events once per connection and returns the next retry time. */
   replay(send: (bytes: Bytes) => boolean, now = Date.now()) {
     if (!this.#loaded) throw new Error("Load the queue before replay");
-    return this.#restored.flush(now, new Map(), send);
+    return this.#queue.flush(now, new Map(), send, this.#restored);
   }
 
   /** Makes unsettled retries ready on the next authenticated connection. */
   reconnect(): void {
-    this.#restored.uncertain();
-    this.#restored.resend();
+    this.#queue.uncertain();
+    this.#queue.resend();
   }
 
   /** Removes terminal receipts and rejected dependencies, retaining busy events. */
   async settle(outcome: EventOutcome, now = Date.now()) {
     const id = outcome.clientEventId;
-    const restored = this.#restored.spaceFor(id) !== undefined;
-    if (!restored && this.#live.spaceFor(id) === undefined) return;
-    this.#live.settle([outcome], now);
-    this.#restored.settle([outcome], now);
-    if (outcome.kind !== "busy" && (restored || this.#saved)) {
+    if (!this.#queue.spaceFor(id)) return;
+    this.#queue.settle([outcome], now);
+    if (outcome.kind !== "busy" && (this.#restored.delete(id) || this.#saved)) {
       await this.#saveQueue();
     }
   }
 
+  /** Sends both restored and new actions when the journal owns transmission. */
+  flush(send: (bytes: Bytes) => boolean, now: number) {
+    return this.#queue.flush(now, new Map(), send);
+  }
+
+  /** Stops status checks when the authenticated session ends. */
+  stopRecovery() {
+    this.#epoch++;
+    this.#cancelCheck?.();
+  }
+
+  /** Checks receipts serially and revisits admissions without resending them. */
+  async resume(
+    query: Parameters<PendingEventsStore["recover"]>[1] | undefined,
+    settled: (outcome: EventOutcome, problem?: string) => void,
+    flush: () => void,
+    report: (error: unknown) => void,
+  ) {
+    this.stopRecovery();
+    const epoch = this.#epoch;
+    const ids = this.#queue.recoveryIds(this.#restored, !!query);
+    this.#queue.resend();
+    const check = async (ids: string[]) => {
+      const admitted: string[] = [];
+      for (const id of ids) {
+        if (epoch !== this.#epoch) return;
+        const result = query
+          ? await this.recover(id, query)
+          : { kind: "unknowable" } as const;
+        if (!result || epoch !== this.#epoch) continue;
+        switch (result.kind) {
+          case "admitted":
+            admitted.push(id);
+            break;
+          case "not-applied":
+            break;
+          case "fresh-gesture-required":
+          case "unknowable":
+          case "outside-retry-window":
+          case "rejected": {
+            const fresh = result.kind === "fresh-gesture-required";
+            const outcome: EventOutcome = {
+              kind: "rejected",
+              clientEventId: id,
+              reason: { class: fresh ? "evidence" : "invalid" },
+            };
+            await this.settle(outcome);
+            settled(outcome, fresh ? result.kind : "unknowable");
+            break;
+          }
+          case "committed":
+          case "undisclosed":
+          case "refused":
+          case "fault":
+          case "plan-changed":
+            // A found receipt has already retired the invocation.
+            settled(result);
+            break;
+        }
+      }
+      if (epoch !== this.#epoch) return;
+      flush();
+      if (admitted.length) {
+        this.#cancelCheck = browserFrameScheduler.delay(() => {
+          check(admitted).catch(report);
+        }, 100);
+      }
+    };
+    await check(ids);
+  }
+
   #saveQueue() {
-    return this.#write([
-      ...this.#restored.snapshot(),
-      ...(this.#saved ? this.#live.snapshot() : []),
-    ]);
+    return this.#write(
+      this.#queue.snapshot().filter((action) =>
+        this.#saved || this.#restored.has(action.clientEventId)
+      ),
+    );
   }
 
   #write(records: ReturnType<PendingEvents["snapshot"]>) {

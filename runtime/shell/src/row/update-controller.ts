@@ -95,6 +95,7 @@ export async function startSession(runtime: Runtime) {
     connect: (principal) => peer.connect(principal),
     subscribeFresh: (space) => peer.subscribeFresh(space),
     queryOutcome: peer.queryOutcome,
+    report: peer.report,
     send: (bytes) => peer.send(bytes),
     discard: (space, reason) => peer.discard(space, reason),
     buildScope: "startup",

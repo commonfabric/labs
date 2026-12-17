@@ -1,8 +1,10 @@
 /** The byte transport for an authenticated compiled-row session. */
 
+import { parseAddressStrict } from "../address/mod.ts";
 import {
   didFromDigest,
   didFromPublicKey,
+  parseDid,
   type SigningKey,
   verifyPrincipalSignature,
 } from "../identity/mod.ts";
@@ -86,6 +88,11 @@ export interface SessionOptions {
 
 type Invocation = EventMessage | SavePattern;
 
+interface Write {
+  invocation: Invocation;
+  createdAtMs?: bigint;
+}
+
 interface Lookup {
   space: string;
   ready: PromiseWithResolvers<void>;
@@ -102,6 +109,7 @@ export function checkedSpaceKey(space: string, key: Bytes) {
 /** Signing coordinates and sequence numbers belong to one authenticated lease. */
 class SocketSigner {
   readonly spaces = new Map<string, Bytes>();
+  readonly resolutions = new Map<number, string>();
   readonly descriptions = new Map<number, string>();
   readonly #plans = new Map<string, string>();
   readonly #pending = new Map<number, Lookup>();
@@ -128,28 +136,23 @@ class SocketSigner {
       if (reply.kind !== "described") return;
       const space = this.descriptions.get(reply.requestId);
       this.descriptions.delete(reply.requestId);
-      if (reply.spaceKey) {
-        if (space) this.learn(space, reply.spaceKey);
-        else {
-          this.spaces.set(
-            didFromPublicKey(reply.spaceKey),
-            reply.spaceKey.slice(),
-          );
-        }
-      }
+      if (space && reply.spaceKey) this.learn(space, reply.spaceKey);
     } else if (bytes[5] === 21) {
       const reply = decodeResolution(bytes);
       if (reply.kind !== "resolved") return;
       const pending = this.#pending.get(reply.requestId);
-      const space = reply.result.kind === "found"
-        ? reply.result.space
-        : pending?.space;
-      if (space && reply.spaceKey) {
+      const space = pending?.space ?? this.resolutions.get(reply.requestId);
+      this.resolutions.delete(reply.requestId);
+      if (!space) return;
+      if (reply.result.kind === "found" && reply.result.space !== space) {
+        throw new Error("Wrong resolved space");
+      }
+      if (reply.spaceKey) {
         this.learn(space, reply.spaceKey);
         if (reply.reservedPlan) this.#plans.set(space, reply.reservedPlan);
       }
       if (!pending) return;
-      if (space !== pending.space || !reply.spaceKey) {
+      if (!reply.spaceKey) {
         throw new Error("Space signing coordinates unavailable");
       }
       this.#pending.delete(reply.requestId);
@@ -160,6 +163,7 @@ class SocketSigner {
       const reply = decodeServerMessage(bytes);
       if (reply.kind === "refusal" && !reply.subId) {
         this.descriptions.delete(reply.requestId);
+        this.resolutions.delete(reply.requestId);
         if (this.#pending.has(reply.requestId)) {
           throw new Error("Space lookup refused");
         }
@@ -180,10 +184,10 @@ class SocketSigner {
     const { space } = request;
     const did = didFromDigest(Uint8Array.fromHex(space));
     const reserved = request.kind === "event" && !request.planHash;
-    if (this.spaces.has(did) && (!reserved || this.#plans.has(space))) return;
     for (const lookup of this.#pending.values()) {
       if (lookup.space === space) return lookup.ready.promise;
     }
+    if (this.spaces.has(did) && (!reserved || this.#plans.has(space))) return;
     if (reserved && request.handler === spaceVerbs.redeem && this.deployment) {
       return this.invitation(space, request.instance).then(
         ({ spaceKey, reservedPlan }) => {
@@ -197,9 +201,14 @@ class SocketSigner {
 
   lookup(space: string, instance?: string) {
     const did = didFromDigest(Uint8Array.fromHex(space));
+    while (
+      this.resolutions.has(this.#request) ||
+      this.descriptions.has(this.#request)
+    ) this.#request--;
     const requestId = this.#request--;
     const ready = Promise.withResolvers<void>();
     const entity = instance ? "cfrow1:" + instance : "~space";
+    this.#pending.set(requestId, { space, ready });
     this.socket.send(encodeResolution({
       kind: "resolve",
       requestId,
@@ -207,7 +216,6 @@ class SocketSigner {
       address: "cf://" + new URL(this.socket.url).host + "/" + did + "/" +
         entity,
     }));
-    this.#pending.set(requestId, { space, ready });
     return ready.promise;
   }
 
@@ -215,15 +223,30 @@ class SocketSigner {
    * to the device itself. Redemption stays on the represented session. */
   async invitation(space: string, instance: string) {
     if (!this.deployment) throw new Error("Missing device deployment");
+    if (this.socket.readyState !== WebSocket.OPEN) {
+      throw new Error("Signing session closed");
+    }
     const direct = new WebSocket(this.socket.url, "cf-row-v1");
+    const closed = Promise.withResolvers<never>();
+    const cancel = () => {
+      closed.reject(new Error("Session closed"));
+      direct.close();
+    };
+    this.socket.addEventListener("close", cancel, { once: true });
     try {
-      await authenticateSocket(direct, {
-        identity: this.deployment,
-        key: this.key,
-      });
+      await Promise.race([
+        authenticateSocket(direct, {
+          identity: this.deployment,
+          key: this.key,
+        }),
+        closed.promise,
+      ]);
       const signer = signers.get(direct);
       if (!signer) throw new Error("Missing signed device session");
-      await signer.lookup(space, instance);
+      if (this.socket.readyState !== WebSocket.OPEN) {
+        throw new Error("Signing session closed");
+      }
+      await Promise.race([signer.lookup(space, instance), closed.promise]);
       const spaceKey = signer.spaces.get(
         didFromDigest(Uint8Array.fromHex(space)),
       );
@@ -233,7 +256,11 @@ class SocketSigner {
       }
       return { spaceKey, reservedPlan };
     } finally {
-      direct.close();
+      this.socket.removeEventListener("close", cancel);
+      if (
+        direct.readyState !== WebSocket.CLOSED &&
+        direct.readyState !== WebSocket.CLOSING
+      ) direct.close();
     }
   }
 
@@ -357,7 +384,9 @@ export async function querySocketOutcome(
     throw new Error("Cannot query a branch event on main");
   }
   const query = await outcomeQuery(0xffff_ffff, event);
-  const reply = Promise.withResolvers<SettledState>();
+  const reply = Promise.withResolvers<
+    SettledState | { kind: "rejected"; reason: { class: "not-found" } }
+  >();
   const stop = new AbortController();
   try {
     if (socket.readyState !== WebSocket.OPEN) throw new Error("Session closed");
@@ -373,8 +402,17 @@ export async function querySocketOutcome(
       try {
         const message = decodeRowDelivery(bytes);
         if (
-          message.kind === "refusal" && message.requestId === query.requestId
-        ) throw new Error("Outcome query refused");
+          message.kind === "refusal" && !message.subId &&
+          message.requestId === query.requestId
+        ) {
+          if (message.reason === "refused" && message.code === "not-found") {
+            return reply.resolve({
+              kind: "rejected",
+              reason: { class: "not-found" },
+            });
+          }
+          throw new Error("Outcome query refused");
+        }
         if (
           message.kind !== "settled" || message.requestId !== query.requestId
         ) return;
@@ -638,6 +676,7 @@ export class WebSocketRowTransport implements RowTransport {
   #opening?: WebSocket;
   readonly #subscriptions = new Map<number, SubscribeMessage>();
   readonly #lastRequest = new Map<number, number>();
+  readonly #writes = new Map<string, Write[]>();
   #offset = 0n;
   #last = 0n;
   #sessionKey?: string;
@@ -829,6 +868,18 @@ export class WebSocketRowTransport implements RowTransport {
         this.#reset.delete(request.subId);
       }
     }
+    if (bytes[5] === 20) {
+      const request = decodeResolution(bytes);
+      if (request.kind === "resolve") {
+        const { space } = parseAddressStrict(request.address);
+        if (space) {
+          signers.get(socket)?.resolutions.set(
+            request.requestId,
+            parseDid(space)!.toHex(),
+          );
+        }
+      }
+    }
     if (bytes[5] === 22) {
       const request = decodeDescription(bytes);
       if (request.kind === "describe") {
@@ -843,15 +894,17 @@ export class WebSocketRowTransport implements RowTransport {
       ) {
         const signer = signers.get(socket);
         if (!signer) throw new Error("Missing signing session");
+        const { space } = invocation;
+        const queued = this.#writes.get(space);
+        if (queued) {
+          queued.push({ invocation, createdAtMs });
+          return true;
+        }
         const pending = signer.prepare(invocation);
         if (pending) {
-          pending.then(() => {
-            if (
-              socket === this.#socket && socket.readyState === WebSocket.OPEN
-            ) {
-              socket.send(signer.sign(invocation, false, createdAtMs));
-            }
-          }).catch((error) => {
+          const writes = [{ invocation, createdAtMs }];
+          this.#writes.set(space, writes);
+          this.#drain(signer, writes, pending).catch((error) => {
             if (socket === this.#socket) this.#listener?.fail(error);
           });
           return true;
@@ -871,6 +924,25 @@ export class WebSocketRowTransport implements RowTransport {
     this.#attempt++;
     this.#dropSocket();
     this.#listener = undefined;
+  }
+
+  /** A description can fill the cache during a private lookup. Keep the
+   * space queued until every earlier write has reached this socket. */
+  async #drain(signer: SocketSigner, writes: Write[], first: Promise<void>) {
+    const { socket } = signer;
+    const { space } = writes[0].invocation;
+    try {
+      for (const [index, { invocation, createdAtMs }] of writes.entries()) {
+        const ready = index === 0 ? first : signer.prepare(invocation);
+        if (ready) await ready;
+        if (socket !== this.#socket || socket.readyState !== WebSocket.OPEN) {
+          return;
+        }
+        socket.send(signer.sign(invocation, false, createdAtMs));
+      }
+    } finally {
+      if (this.#writes.get(space) === writes) this.#writes.delete(space);
+    }
   }
 
   #receive(bytes: Bytes) {
@@ -939,6 +1011,7 @@ export class WebSocketRowTransport implements RowTransport {
 
   #dropSocket(): void {
     const socket = this.#socket;
+    this.#writes.clear();
     this.#socket = undefined;
     this.#opening?.close();
     this.#opening = undefined;

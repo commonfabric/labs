@@ -108,8 +108,8 @@ export interface RowClientHostOptions {
   readonly onLoadingChange?: (subId: number, loading: boolean) => void;
   readonly onSubscriptionRefused?: (subId: number) => void;
 
-  /** Includes journaled events replayed on this transport after reconnect. */
-  readonly hasPendingReplay?: () => boolean;
+  /** Wakes the host when journal recovery settles without a view frame. */
+  readonly hasPendingReplay?: (wake: () => void) => boolean;
 
   /** Reports the caller-visible receipt after the frame has been applied. */
   readonly onOutcome?: (reply: EventOutcome) => void;
@@ -1962,7 +1962,8 @@ export class RowClientHost {
       !wait || this.#cancelSettlement || this.#running || this.#queue.length ||
       this.#dirty || this.#tickQueued || this.#editorPaints ||
       this.#pending.pending || this.#deferredFrames.size ||
-      this.#recoveringSubs.size || this.#options.hasPendingReplay?.()
+      this.#recoveringSubs.size ||
+      this.#options.hasPendingReplay?.(() => this.#checkSettlement())
     ) return;
     for (const sub of this.#subscriptions.values()) {
       if (!this.#connected || sub.loading) return;

@@ -10,6 +10,7 @@ import {
 } from "@commonfabric/row-client";
 import {
   decodeRows,
+  type Positions,
   type ResultValue,
   spaceArguments,
 } from "@commonfabric/row-client/protocol";
@@ -59,6 +60,60 @@ async function inbox({ driver }: DeviceConnection) {
   }
 }
 
+/** Binds the Home decision to the verb and delivery the person reviewed. */
+export async function proposalEvent(
+  device: DeviceIdentity,
+  driver: DeviceConnection["driver"],
+  verb: { id: number; name: string },
+  instance: string,
+  proposal: ReturnType<typeof pending>[number],
+  settlement: string,
+  fresh: { seq: bigint; subId: number; positions: Positions },
+  view: number,
+) {
+  const { proposalId } = proposal;
+  const proof = await device.reviewPattern(() =>
+    Promise.resolve({
+      plan_hash: planHash,
+      template_hash: planHash,
+      action_node: String(verb.id),
+      instance,
+      owning_row: instance,
+      positions: {
+        space: Number(fresh.positions.space),
+        ...(fresh.positions.user !== undefined &&
+          { user: Number(fresh.positions.user) }),
+      },
+      disclosed_bindings: {},
+      inputs: ["proposalId", "settlement"],
+      nonce: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+      decision: {
+        title: verb.name + " proposal",
+        values: { proposalId, settlement },
+        proposal,
+      },
+    })
+  );
+  const args = spaceArguments(
+    new Map<number, ResultValue>([
+      [0, { kind: "text", value: proposalId }],
+      [1, { kind: "text", value: settlement }],
+    ]),
+  );
+  const evidence = interaction.templateEvidence(
+    { seq: fresh.seq, bindings: [] },
+    { subId: fresh.subId, view },
+    fresh.positions,
+    encodeSignedGestureEvidence(proof),
+    proof.payload,
+  );
+  return driver.event(verb.id, args, settlement, {
+    instance,
+    planHash,
+    evidence,
+  });
+}
+
 /** Keeps the inbox optional for personal spaces created without Home setup. */
 export async function proposalsPanel(
   parent: HTMLElement,
@@ -105,7 +160,6 @@ export async function proposalsPanel(
           action(item, name[0].toUpperCase() + name.slice(1), async () => {
             const settlement = crypto.getRandomValues(new Uint8Array(32))
               .toHex();
-            const { proposalId } = proposal;
             const sub = subscription + 1;
             const fresh = await driver.subscribe(sub, undefined, {
               ...options,
@@ -123,49 +177,17 @@ export async function proposalsPanel(
                 JSON.stringify(row) === JSON.stringify(proposal)
               )
             ) throw new Error("Proposal changed");
-            const proof = await device.reviewPattern(() =>
-              Promise.resolve({
-                plan_hash: planHash,
-                template_hash: planHash,
-                action_node: name + " proposal",
-                instance,
-                owning_row: instance,
-                positions: {
-                  space: Number(fresh.positions.space),
-                  ...(fresh.positions.user !== undefined &&
-                    { user: Number(fresh.positions.user) }),
-                },
-                disclosed_bindings: {},
-                inputs: ["proposalId", "settlement"],
-                nonce: crypto.getRandomValues(new Uint8Array(32)).toHex(),
-                decision: {
-                  values: { proposalId, settlement },
-                  proposal,
-                },
-              })
+            const event = await proposalEvent(
+              device,
+              driver,
+              verb,
+              instance,
+              proposal,
+              settlement,
+              fresh,
+              view.id,
             );
-            const args = spaceArguments(
-              new Map<number, ResultValue>([
-                [0, { kind: "text", value: proposalId }],
-                [1, { kind: "text", value: settlement }],
-              ]),
-            );
-            committed(
-              await driver.invoke(driver.event(verb.id, args, settlement, {
-                instance,
-                planHash,
-                evidence: interaction.templateEvidence(
-                  { seq: fresh.seq, bindings: [] },
-                  { subId: sub, view: view.id },
-                  fresh.positions,
-                  encodeSignedGestureEvidence(proof),
-                  proof.payload,
-                  // Home names the decision in the gesture and identifies it
-                  // by the bundled verb in the numeric action slot.
-                  verb.id,
-                ),
-              })),
-            );
+            committed(await driver.invoke(event));
           });
         }
         panel.append(item);

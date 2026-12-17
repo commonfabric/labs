@@ -1,19 +1,19 @@
 /** Recovery of one tab's authenticated row session across build changes. */
 
 import { newestBuild, reloadForUpdate } from "@commonfabric/row-client";
-import type {
-  Bytes,
-  EndSession,
-  EventMessage,
-  EventOutcome,
-  FirstMessage,
-  FrameMessage,
-  Positions,
+import {
+  type Bytes,
+  decodeClientMessage,
+  type EndSession,
+  type EventMessage,
+  type EventOutcome,
+  type FirstMessage,
+  type FrameMessage,
+  type Positions,
 } from "@commonfabric/row-client/protocol";
 
 import {
   type EventStorage,
-  PendingEvents,
   PendingEventsStore,
   StorageUnavailable,
   type UnconfirmedAction,
@@ -66,7 +66,10 @@ export interface RecoveryPeer {
   queryOutcome?: Parameters<PendingEventsStore["recover"]>[1];
 
   /** Sends one canonical wire image over the authenticated connection. */
-  send(bytes: Bytes): boolean;
+  send(bytes: Bytes): boolean | Promise<EventOutcome>;
+
+  /** Reports actions that need a new gesture or have an unknown outcome. */
+  report?(error: unknown): void;
 
   /** Pages that reload in place can defer fetching optional modules. */
   buildScope?: "startup" | "complete";
@@ -84,13 +87,13 @@ export class RowSession {
   readonly #principal: string;
   readonly #peer: RecoveryPeer;
   readonly #store: PendingEventsStore;
-  readonly #live = new PendingEvents();
+  readonly #receipts = new Map<string, PromiseWithResolvers<EventOutcome>>();
   readonly #generations = new Map<string, bigint>();
   readonly #rows = new Map<
     string,
     Map<number, { baseline: Bytes; positions: Positions }>
   >();
-  #readable = false;
+  #wake?: () => void;
   #paused = false;
   #connecting = false;
   #retry?: ReturnType<typeof setTimeout>;
@@ -119,67 +122,101 @@ export class RowSession {
     return this.#store.actions;
   }
 
+  /** Registers the mounted view's settlement check while receipts are pending. */
+  hasPendingReplay(wake: () => void) {
+    if (!this.pending.length) return false;
+    this.#wake = wake;
+    return true;
+  }
+
   /** Restores a new build or reconnects an interrupted session. */
   async boot() {
+    this.#store.stopRecovery();
     this.#connecting = true;
     try {
       try {
         await this.#store.load();
-        this.#readable = true;
       } catch (error) {
         if (!(error instanceof StorageUnavailable)) throw error;
         // Private browsing can prevent even a read. Retain new actions in memory.
       }
       await this.#peer.connect(this.#principal);
       await this.#peer.subscribeFresh();
-      if (this.#peer.queryOutcome && this.#readable) {
-        for (const { clientEventId } of this.#store.actions) {
-          await this.#store.recover(clientEventId, this.#peer.queryOutcome);
-        }
-      }
+      await this.#resume();
     } finally {
       this.#connecting = false;
     }
-    this.#resend();
+    this.flush();
   }
 
-  /** Sends every unsettled event again after its connection was replaced. */
-  reconnected() {
-    this.#resend();
+  /** Checks uncertain events against the replacement connection. */
+  async reconnected() {
+    this.#connecting = true;
+    try {
+      await this.#resume();
+    } finally {
+      this.#connecting = false;
+    }
+    this.flush();
   }
 
   /** Stops retry scheduling when the tab releases its connection. */
   close() {
     this.#paused = true;
+    this.#store.stopRecovery();
     clearTimeout(this.#retry);
+    for (const receipt of this.#receipts.values()) {
+      receipt.reject(new Error("Session closed"));
+    }
   }
 
   /** Registers a replayable core event before its first transmission. */
   submit(event: EventMessage, label: string) {
     if (this.#paused) throw new Error("Session paused");
     this.#store.track(event, label, this.#generations.get(event.space));
-    this.#live.add(0, event);
     this.flush();
+  }
+
+  /** Waits for the final receipt even if it arrives through recovery. */
+  async invoke(event: EventMessage, label: string) {
+    const receipt = Promise.withResolvers<EventOutcome>();
+    const id = event.clientEventId;
+    if (this.#receipts.has(id)) throw new Error("Duplicate submission");
+    this.#receipts.set(id, receipt);
+    try {
+      this.submit(event, label);
+      return await receipt.promise;
+    } finally {
+      this.#receipts.delete(id);
+    }
   }
 
   /** Releases ready retries when a socket drains or a busy deadline arrives. */
   flush() {
     clearTimeout(this.#retry);
     if (this.#paused || this.#connecting) return;
-    const send = (bytes: Bytes) => this.#peer.send(bytes);
     const now = Date.now();
-    const restored = this.#readable ? this.#store.replay(send, now) : undefined;
-    const live = this.#live.flush(now, new Map(), send);
-    const deadline = Math.min(restored ?? Infinity, live ?? Infinity);
-    if (Number.isFinite(deadline)) {
+    const deadline = this.#store.flush((bytes) => {
+      const sent = this.#peer.send(bytes);
+      if (typeof sent === "boolean") return sent;
+      sent.then((outcome) => this.settle(outcome), (error) => {
+        const event = decodeClientMessage(bytes);
+        if (event.kind === "event") {
+          this.#receipts.get(event.clientEventId)?.reject(error);
+        }
+        this.#report(error);
+      }).catch((error) => this.#report(error));
+      return true;
+    }, now);
+    if (deadline !== undefined) {
       this.#retry = setTimeout(() => this.flush(), Math.max(0, deadline - now));
     }
   }
 
   /** Removes a settled invocation from memory and durable storage. */
   settle(outcome: EventOutcome) {
-    this.#live.settle([outcome], Date.now());
     const saved = this.#store.settle(outcome);
+    this.#notify(outcome);
     this.flush();
     return saved;
   }
@@ -216,7 +253,7 @@ export class RowSession {
       this.#rows.delete(space);
       this.#peer.discard(space, changed ? "generation" : "regression");
       await this.#peer.subscribeFresh(space);
-      this.#resend();
+      await this.reconnected();
       return false;
     }
     if (message.kind === "first") {
@@ -246,6 +283,7 @@ export class RowSession {
         : message.reason !== "update-required")
     ) return false;
     this.#paused = true;
+    this.#store.stopRecovery();
     clearTimeout(this.#retry);
     try {
       const build = await verifiedBuild(
@@ -264,9 +302,32 @@ export class RowSession {
     }
   }
 
-  #resend() {
-    this.#store.reconnect();
-    this.#live.resend();
-    this.flush();
+  #notify(outcome: EventOutcome, problem?: string) {
+    if (outcome.kind === "busy") return;
+    if (this.#wake && !this.pending.length) {
+      const wake = this.#wake;
+      this.#wake = undefined;
+      wake();
+    }
+    const receipt = this.#receipts.get(outcome.clientEventId);
+    if (problem) {
+      const error = new Error(problem + " for event " + outcome.clientEventId);
+      receipt?.reject(error);
+      this.#report(error);
+    } else receipt?.resolve(outcome);
+  }
+
+  #report(error: unknown) {
+    if (this.#peer.report) this.#peer.report(error);
+    else console.error(error);
+  }
+
+  #resume() {
+    return this.#store.resume(
+      this.#peer.queryOutcome,
+      (outcome, problem) => this.#notify(outcome, problem),
+      () => this.flush(),
+      (error) => this.#report(error),
+    );
   }
 }

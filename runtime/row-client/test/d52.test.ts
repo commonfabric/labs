@@ -9,6 +9,7 @@ import { RowClientHost } from "../src/host/row-client-host.ts";
 import {
   bindBootstrapKey,
   bindSigningSocket,
+  deviceInvitation,
   type RowTransportListener,
   WebSocketRowTransport,
 } from "../src/host/transport.ts";
@@ -385,7 +386,7 @@ describe("D52 session-bound interactions", () => {
     }
   });
 
-  function sharedSocket() {
+  function sharedSocket(linked = false) {
     const { key, binding } = fixture();
     const sent: Bytes[] = [];
     const target = new EventTarget();
@@ -417,6 +418,8 @@ describe("D52 session-bound interactions", () => {
       },
       binding,
       key,
+      [],
+      linked ? key.did : undefined,
     );
     const transport = new WebSocketRowTransport(socket);
     const deliver = (wire: Bytes) =>
@@ -445,9 +448,139 @@ describe("D52 session-bound interactions", () => {
       instance,
       event,
       publicKey: spaceKey.publicKey,
+      address: "cf://localhost/" + spaceKey.did + "/~space",
       closed: () => closed,
     };
   }
+
+  function described(peer: ReturnType<typeof sharedSocket>, requestId: number) {
+    peer.deliver(encodeDescription({
+      kind: "described",
+      seq: 1n,
+      requestId,
+      lineage: bytes().toHex(),
+      planHash: bytes().toHex(),
+      exports: [],
+      spaceKey: peer.publicKey,
+    }));
+  }
+
+  function resolved(
+    peer: ReturnType<typeof sharedSocket>,
+    requestId: number,
+    space = peer.space,
+  ) {
+    peer.deliver(encodeResolution({
+      kind: "resolved",
+      seq: 2n,
+      requestId,
+      spaceKey: peer.publicKey,
+      result: {
+        kind: "found",
+        space,
+        entity: peer.instance,
+        target: { kind: "space" },
+        canonical: peer.address,
+      },
+    }));
+  }
+
+  it("ignores unsolicited keys even with other directory requests pending", () => {
+    const peer = sharedSocket();
+    const { transport, space, instance, sent, event } = peer;
+    transport.send(
+      encodeDescription({ kind: "describe", requestId: 1, space, instance }),
+    );
+    transport.send(
+      encodeResolution({
+        kind: "resolve",
+        requestId: 2,
+        address: peer.address,
+      }),
+    );
+    described(peer, 2);
+    resolved(peer, 1);
+    transport.send(event);
+    expect(sent.map((b) => b[5])).toEqual([22, 20, 20]);
+    transport.close();
+  });
+
+  for (const mismatch of [false, true]) {
+    it(
+      "checks the requested space before learning public coordinates, mismatch " +
+        mismatch,
+      () => {
+        const peer = sharedSocket();
+        const { transport, sent, event, closed } = peer;
+        const expected = new SigningKey(bytes(32, mismatch ? 11 : 10));
+        transport.send(
+          encodeResolution({
+            kind: "resolve",
+            requestId: 1,
+            address: "cf://localhost/" + expected.did + "/~space",
+          }),
+        );
+        resolved(peer, 1);
+        expect(closed()).toBe(mismatch);
+        expect(transport.send(event)).toBe(!mismatch);
+        if (!mismatch) expect(decodeSigned(sent[1]).kind).toBe("event");
+        transport.close();
+      },
+    );
+  }
+
+  it("sends writes FIFO when a description fills the cache during a private lookup", async () => {
+    const peer = sharedSocket();
+    const { transport, space, instance, sent, event } = peer;
+    const first = decodeClientMessage(event);
+    if (first.kind !== "event") throw new Error("Missing event");
+    const second = { ...first, clientEventId: bytes(32, 2).toHex() };
+    transport.send(
+      encodeDescription({ kind: "describe", requestId: 1, space, instance }),
+    );
+    transport.send(event);
+    const lookup = decodeResolution(sent[1]);
+    if (lookup.kind !== "resolve") throw new Error("Missing lookup");
+    described(peer, 1);
+    transport.send(encodeMessage(second));
+    expect(sent).toHaveLength(2);
+    resolved(peer, lookup.requestId);
+    await Promise.resolve();
+    expect(
+      sent.slice(2).map((wire) => {
+        const signed = decodeSigned(wire);
+        if (signed.kind !== "event") throw new Error("Expected signed event");
+        return signed.clientEventId.toHex();
+      }),
+    ).toEqual([first.clientEventId, second.clientEventId]);
+    transport.close();
+  });
+
+  it("closes the invitation handshake with its represented socket", async () => {
+    const peer = sharedSocket(true);
+    const original = Object.getOwnPropertyDescriptor(globalThis, "WebSocket")!;
+    let closed = false;
+    class Helper extends EventTarget {
+      static readonly OPEN = WebSocket.OPEN;
+      url = peer.socket.url;
+      close() {
+        closed = true;
+      }
+    }
+    try {
+      Object.defineProperty(globalThis, "WebSocket", {
+        configurable: true,
+        value: Helper,
+      });
+      const lookup = deviceInvitation(peer.socket, peer.space, peer.instance);
+      expect(closed).toBe(false);
+      peer.socket.close();
+      await expect(lookup).rejects.toThrow("Session closed");
+      expect(closed).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "WebSocket", original);
+    }
+  });
 
   it("checks the bootstrap key before signing without a lookup", () => {
     const { socket, transport, sent, event, space, publicKey } = sharedSocket();

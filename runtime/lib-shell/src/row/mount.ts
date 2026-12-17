@@ -341,7 +341,7 @@ export async function mountPattern(
           return true;
         },
       },
-      hasPendingReplay: () => session.pending.length > 0,
+      hasPendingReplay: (wake) => session.hasPendingReplay(wake),
       onOutcome(outcome) {
         session.settle(outcome).catch((error) =>
           console.error("Cannot update saved actions", error)
@@ -389,7 +389,7 @@ export async function mountPattern(
         // The transport closes the previous socket and the host subscribes
         // again from its positions.
         live.connect(next.socket);
-        session.reconnected();
+        await session.reconnected();
         return next.socket;
       },
     };
@@ -721,6 +721,7 @@ export async function mountAddress(
         // A renewal during the handshake left this session on the old chain.
         if (renewal !== renewals) renew(active);
       },
+      report,
       queryOutcome(event) {
         if (!pattern) throw new Error("Missing active pattern");
         return querySocketOutcome(pattern.socket, event);

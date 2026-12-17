@@ -5,16 +5,26 @@ import {
   DeviceIdentity,
   hostChannel,
   hostProofBytes,
+  RowSession,
 } from "@commonfabric/lib-shell/row";
-import type { Bytes } from "@commonfabric/row-client/protocol";
+import { interaction } from "@commonfabric/row-client";
+import {
+  type Bytes,
+  decodeResolution,
+  encodeMessage,
+  encodeResolution,
+} from "@commonfabric/row-client/protocol";
 import { describe, it } from "@commonfabric/test-support/test";
 
+import { bindSigningSocket } from "../../row-client/src/host/transport.ts";
 import {
   decodeDelegation,
+  parseDid,
   SigningKey,
   verifyChain,
   verifyPrincipalSignature,
 } from "../../row-client/src/identity/mod.ts";
+import { sendRowAction } from "../src/row/entry.ts";
 import { openExternalUrl } from "../src/row/location.ts";
 import {
   bootRowShell,
@@ -24,6 +34,7 @@ import {
   rowLocation,
   showUnconfirmed,
 } from "../src/row/mod.ts";
+import { proposalEvent } from "../src/row/proposals.ts";
 import { installGlobals } from "./browser-globals.ts";
 
 const space = "did:peer:3zQmYbQGZykuLvpX3kv1JUkSmhb2uf4eEHqzbN7m4uQnXJiL";
@@ -126,6 +137,7 @@ function browser(href = "https://shell.invalid/") {
     },
     fetch: (...args: unknown[]) => requests.push(args),
     WebSocket: class {
+      static readonly OPEN = 1;
       constructor(...args: unknown[]) {
         requests.push(args);
       }
@@ -176,6 +188,113 @@ async function linked(now = () => BigInt(Date.now())) {
       return prompts;
     },
     seed: (await savedDevice(storage)).deviceSeed.toHex(),
+  };
+}
+
+/** A directory lease with a fixed reserved instance and observable signed requests. */
+function directory(identity: Awaited<ReturnType<typeof linked>>) {
+  const key = new SigningKey(Uint8Array.fromHex(identity.seed));
+  const owner = new SigningKey();
+  const digest = parseDid(owner.did)!;
+  const instance = new Uint8Array(32).fill(3);
+  const planHash = new Uint8Array(32).fill(4);
+  const binding = { sessionSlot: 0, sessionAnchor: new Uint8Array(32).fill(5) };
+  const empty = new Uint8Array();
+  let seq = 0n;
+  const signed = Promise.withResolvers<
+    ReturnType<typeof interaction.decodeSigned>
+  >();
+  function deliver(bytes: Bytes) {
+    socket.onmessage!(new MessageEvent("message", { data: bytes.buffer }));
+  }
+  const socket = Object.assign(new EventTarget(), {
+    url: "ws://localhost",
+    readyState: WebSocket.OPEN,
+    send(bytes: Bytes) {
+      if (bytes[5] === 20) {
+        const request = decodeResolution(bytes);
+        if (request.kind !== "resolve") throw new Error("Expected resolve");
+        deliver(encodeResolution({
+          kind: "resolved",
+          requestId: request.requestId,
+          seq: ++seq,
+          result: {
+            kind: "found",
+            space: digest.toHex(),
+            entity: instance.toHex(),
+            canonical: request.address,
+            target: {
+              kind: "instance",
+              lineage: planHash.toHex(),
+              plan: planHash.toHex(),
+            },
+          },
+        }));
+        return;
+      }
+      const event = interaction.decodeSigned(bytes);
+      if (event.kind !== "event") throw new Error("Expected signed event");
+      signed.resolve(event);
+      deliver(
+        encodeMessage({
+          kind: "frame",
+          seq: ++seq,
+          plans: empty,
+          labels: empty,
+          identifiers: empty,
+          deltas: [],
+          outcomes: [{
+            kind: "undisclosed",
+            generation: 1n,
+            clientEventId: event.clientEventId.toHex(),
+          }],
+        }),
+      );
+    },
+  }) as WebSocket;
+  bindSigningSocket(
+    socket,
+    {
+      kind: "welcome",
+      principal: identity.device.principal,
+      expires: 60000n,
+      renewalNonce: new Uint8Array(16),
+      retryWindowMs: 100n,
+      token: empty,
+      limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+      serverSignature: empty,
+    },
+    binding,
+    key,
+  );
+  const driver = identity.device.driver(socket, owner.did);
+  driver.bindSpaceKey(owner.publicKey);
+  const target = {
+    digest: interaction.spaceDigest(owner.publicKey),
+    instance,
+    planHash,
+  };
+  return {
+    driver,
+    space: digest.toHex(),
+    instance: instance.toHex(),
+    planHash: planHash.toHex(),
+    async signed() {
+      const event = await signed.promise;
+      if (event.kind !== "event") throw new Error("Expected event");
+      expect(interaction.verify(event, binding, key.publicKey, target)).toBe(
+        true,
+      );
+      expect(
+        interaction.verify(
+          { ...event, createdAtMs: event.createdAtMs + 1n },
+          binding,
+          key.publicKey,
+          target,
+        ),
+      ).toBe(false);
+      return event;
+    },
   };
 }
 
@@ -324,11 +443,13 @@ describe("Row shell browser", () => {
   });
 
   it("binds a trusted shell gesture to the original space arguments and gesture time (SPACE-25)", async () => {
-    const identity = await linked();
+    let now = 1000n;
+    const identity = await linked(() => now);
+    const lease = directory(identity);
     using page = browser();
     const args = Uint8Array.of(3, 4, 5);
     const action = {
-      space: "12".repeat(32),
+      space: lease.space,
       verbId: 2 as const,
       arguments: args,
     };
@@ -341,13 +462,102 @@ describe("Row shell browser", () => {
     expect(modal.children[1].textContent).toContain("Revoke 030405");
     modal.children[3].onclick!({ isTrusted: false });
     expect(modal.open).toBe(true);
+    now = 1234n;
     modal.children[3].onclick!({ isTrusted: true });
+    now = 2345n;
     const result = await review;
     expect(result.arguments.toHex()).toBe("030405");
     expect(result.space).toBe(action.space);
     expect(result.handler).toBe(action.verbId);
-    expect(result.createdAtMs).toBeGreaterThan(0);
+    expect(result.createdAtMs).toBe(1234);
+    await lease.driver.invokeReviewed(result);
+    const signed = await lease.signed();
+    expect(signed.createdAtMs).toBe(1234n);
+    expect(signed.arguments.toHex()).toBe("030405");
+    expect(signed.authority).toEqual({ kind: "space", surface: 1 });
     expect(identity.prompts).toBe(1);
+  });
+
+  it("submits and settles a signed projected action without a mounted pattern", async () => {
+    const identity = await linked();
+    const lease = directory(identity);
+    const session = new RowSession(
+      { base: new URL(origin), identity: space },
+      identity.device.principal,
+      "tab",
+      {
+        connect: () => Promise.resolve(),
+        subscribeFresh: () => Promise.resolve(),
+        discard() {},
+        replace() {},
+        warn() {},
+        send: (bytes) => sendRowAction(bytes, undefined, lease.driver),
+      },
+      { read: () => undefined, write() {} },
+    );
+    await session.boot();
+    const event = lease.driver.event(7, Uint8Array.of(3), undefined, lease);
+    const receipt = await session.invoke(event, "Edit");
+    expect(receipt).toMatchObject({
+      kind: "undisclosed",
+      clientEventId: event.clientEventId,
+    });
+    expect(session.pending).toEqual([]);
+    expect((await lease.signed()).target.handler).toBe(7);
+    session.close();
+  });
+
+  it("binds the signed Home approval to the decimal D52 action node", async () => {
+    const identity = await linked(() => 1234n);
+    const lease = directory(identity);
+    const verb = { id: 12, name: "approve" };
+    const settlement = "11".repeat(32);
+    const proposal = {
+      proposalId: "p",
+      status: "pending",
+      summary: "Send",
+      args: "{}",
+      delegate: "agent",
+      target: "item",
+      verb: "send",
+    };
+    using page = browser();
+    const review = proposalEvent(
+      identity.device,
+      lease.driver,
+      verb,
+      lease.instance,
+      proposal,
+      settlement,
+      { seq: 1n, subId: 2, positions: { space: 3n } },
+      4,
+    );
+    const modal = await page.shown;
+    expect(modal.children[0].textContent).toBe("approve proposal");
+    modal.children[3].onclick!({ isTrusted: true });
+    const event = await review;
+    await lease.driver.invoke(event);
+    const signed = await lease.signed();
+    if (signed.authority.kind !== "review") throw new Error("Missing review");
+    const { actionNode, path } = signed.authority;
+    expect(actionNode).toBe(signed.target.handler);
+    expect(actionNode).toBe(verb.id);
+    const proof = path.slice(8);
+    const size = new DataView(proof.buffer).getUint32(1);
+    const payload = new TextDecoder().decode(proof.slice(5, 5 + size));
+    expect(JSON.parse(payload)).toMatchObject({
+      plan_hash: signed.planHash.toHex(),
+      action_node: String(actionNode),
+      gesture_time: Number(signed.createdAtMs),
+      user_inputs: { proposalId: proposal.proposalId, settlement },
+    });
+    expect(
+      verifyPrincipalSignature(
+        decodeDelegation(identity.records[0]).delegate,
+        new TextEncoder().encode("cf-gesture\n" + payload),
+        proof.slice(5 + size),
+      ),
+    ).toBe(true);
   });
 
   it("signs template evidence only after the shell confirmation (CLIENT-65)", async () => {
