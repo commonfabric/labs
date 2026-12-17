@@ -348,8 +348,13 @@ export class AcpDriver implements AgentDriver {
    * long as it runs: the agent's session ID to the ID the start named.
    */
   readonly #startedAs = new Map<string, string>();
-  /** The IDs named by starts that have not yet created their session. */
-  readonly #pendingStarts = new Set<string>();
+  /**
+   * The IDs named by starts that have not yet created their session, each to
+   * the start's own reservation.
+   */
+  readonly #pendingStarts = new Map<string, object>();
+  /** Counts `stop()` calls, so a start that outlives one keeps nothing. */
+  #stops = 0;
   /**
    * The updates of each session this driver has seen whole: one it created,
    * for as long as the agent runs, and one it loaded to run a prompt, until
@@ -462,6 +467,8 @@ export class AcpDriver implements AgentDriver {
     }
     this.#startedAs.clear();
     this.#records.clear();
+    this.#pendingStarts.clear();
+    this.#stops++;
     return this.#transport.stop();
   }
 
@@ -802,7 +809,8 @@ export class AcpDriver implements AgentDriver {
         },
       };
     }
-    this.#pendingStarts.add(nativeSessionId);
+    const reservation = {};
+    this.#pendingStarts.set(nativeSessionId, reservation);
     try {
       return await this.#createSession(
         (request) => newSession.call(this.#transport, request),
@@ -812,7 +820,9 @@ export class AcpDriver implements AgentDriver {
         options,
       );
     } finally {
-      this.#pendingStarts.delete(nativeSessionId);
+      if (this.#pendingStarts.get(nativeSessionId) === reservation) {
+        this.#pendingStarts.delete(nativeSessionId);
+      }
     }
   }
 
@@ -827,6 +837,7 @@ export class AcpDriver implements AgentDriver {
     input: StartInput,
     options: CommandExecutionOptions,
   ): Promise<CommandExecutionResult> {
+    const stops = this.#stops;
     let response: NewSessionResponse;
     try {
       response = await newSession({ cwd, mcpServers: [] });
@@ -872,6 +883,19 @@ export class AcpDriver implements AgentDriver {
           affectedSession: null,
         };
       }
+    }
+    // A session created by an agent process that has since stopped ended
+    // with it.
+    if (this.#stops !== stops) {
+      return {
+        status: "failed",
+        error: {
+          code: "driver-stopped",
+          message: "The ACP agent stopped while the session was being created",
+          retryable: true,
+        },
+        affectedSession: null,
+      };
     }
     const createdAt = new Date().toISOString();
     this.#startedAs.set(sessionId, nativeSessionId);

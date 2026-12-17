@@ -658,6 +658,55 @@ describe("AcpDriver", () => {
         }
       });
 
+      it("releases the ID of a start still creating its session, which then keeps nothing, so a driver started again can start under that ID", async () => {
+        let answerFirst = (_: { sessionId: string }) => {};
+        let created = 0;
+        const transport = {
+          setSessionUpdateSink: () => {},
+          initialize: () =>
+            Promise.resolve({ protocolVersion: 1, agentCapabilities: {} }),
+          newSession: () => {
+            created++;
+            return created === 1
+              ? new Promise((resolve) => answerFirst = resolve)
+              : Promise.resolve({ sessionId: "after-restart" });
+          },
+          prompt: () => Promise.resolve({ stopReason: "end_turn" }),
+          stop: () => Promise.resolve(),
+        } as unknown as AcpTransport;
+        const driver = new AcpDriver(
+          {
+            id: "acp:fake",
+            driver: "acp",
+            enabled: true,
+            command: ["fake"],
+            cwd: "/work/labs",
+          },
+          transport,
+        );
+        await driver.start();
+        const before = driver.startSession("chosen-id", { text: "hello" });
+        await driver.stop();
+        await driver.start();
+        const after = await driver.startSession("chosen-id", {
+          text: "hello",
+        });
+        expect([after.status, after.affectedSession]).toEqual([
+          "succeeded",
+          "after-restart",
+        ]);
+        answerFirst({ sessionId: "before-restart" });
+        const late = await before;
+        expect([late.status, late.error?.code, late.affectedSession]).toEqual(
+          ["failed", "driver-stopped", null],
+        );
+        expect(
+          (await driver.listSessions()).sessions.map((summary) =>
+            summary.nativeSessionId
+          ),
+        ).toEqual(["after-restart"]);
+      });
+
       it("forgets the sessions the driver started, so a driver started again lists none and does not prompt them", async () => {
         const f = await startAgent([], SOURCE);
         try {
