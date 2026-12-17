@@ -1141,9 +1141,12 @@ fn public_provider() -> ExecutablePlan {
 }
 
 fn nested_delivery(selection: Selection) -> First {
+    nested_delivery_with_host(selection, parent())
+}
+
+fn nested_delivery_with_host(selection: Selection, mut host: ExecutablePlan) -> First {
     use commonfabric_core_store::schema::Value as Stored;
     let mut leaf = public_provider();
-    let mut host = parent();
     host.header.lineage = LineageId([8; 32]);
     let mut item = host.templates.remove(&TemplateId(1)).unwrap();
     let mut owner = TemplateId(0);
@@ -1431,6 +1434,95 @@ fn expired_list_owner_must_be_inside_the_list_window() {
     let mut core = BrowserCore::default();
     core.first(first).unwrap();
     assert_eq!(core.tick_composed(3000.).err(), Some(Refusal::Refused));
+}
+
+#[test]
+fn nested_list_window_ignores_an_unrelated_input_after_selector_expiry() {
+    let mut host = parent();
+    host.inputs.insert(
+        INPUT,
+        InputDef {
+            wish: None,
+            scope: None,
+            ty: INT,
+            kind: InputKind::Value,
+            default: None,
+            requires_integrity: None,
+        },
+    );
+    let view = host.views.get_mut(&VIEW).unwrap();
+    let query = host.queries.get_mut(&view.query).unwrap();
+    query.parameters.push(Parameter {
+        id: ParameterId(0),
+        ty: INT,
+        source: ParameterSource::Input { input: INPUT },
+    });
+    query.inputs.insert(ViewInput::Binding { input: INPUT });
+    view.inputs = query.inputs.clone();
+    let first = nested_delivery_with_host(Selection::RegionList, host);
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    core.tick_composed(3000.).unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn visible_explicit_window_respects_the_second_caller_argument() {
+    let mut plan = parent();
+    let query = plan.queries.get_mut(&plan.views[&VIEW].query).unwrap();
+    query.parameters = [0, 1]
+        .map(|id| Parameter {
+            id: ParameterId(id),
+            ty: INT,
+            source: ParameterSource::Caller,
+        })
+        .into();
+    let TemplateNode::List { window, .. } =
+        &mut plan.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    window.count = QueryArgument::Parameter { id: ParameterId(1) };
+    let verified = verify_plan(&plan).unwrap();
+    let mut labels = LabelDictionary::new();
+    let viewer = session(&labels, "reader", 0);
+    let row = |id| views::Row {
+        id: member(id),
+        label: Label::default(),
+        fields: [(
+            KEY.0,
+            views::Field {
+                wrapped: false,
+                value: Some(commonfabric_core_store::schema::Value::Ref([id; 32])),
+                labels: vec![Label::default()],
+                references: Default::default(),
+            },
+        )]
+        .into(),
+    };
+    let mut image = views::Image::new();
+    image.entry((VIEW, 0)).or_default().rows.push(row(1));
+    image.entry((VIEW, 1)).or_default().rows = vec![row(2), row(3)];
+    let mut request = baseline(&plan).subscription;
+    let mut owners = |count| {
+        request.params = vec![Literal::Int { value: 2 }, Literal::Int { value: count }];
+        projected::owners(
+            &Evaluator::new(
+                &verified,
+                &World::default(),
+                &viewer,
+                &SpaceIdentity::new(&[6; 32]),
+                &Default::default(),
+                &Default::default(),
+            ),
+            &request,
+            viewer.clearance().clone(),
+            &image,
+            &mut labels,
+        )
+    };
+    assert_eq!(owners(2).unwrap().len(), 2);
+    assert_eq!(owners(1).err(), Some(Refusal::Refused));
 }
 
 #[test]

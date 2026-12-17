@@ -2446,25 +2446,53 @@ impl Evaluator<'_> {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn template_window(
+    /// Resolves only the arguments consumed by the template window.
+    fn window_parameters(
         &self,
         query: QueryId,
         window: &Window,
         caller: &[Datum],
-        output: &QueryOutput,
         labels: &mut LabelDictionary,
-        fuel: u64,
-        counters: &mut EvalCounters,
-    ) -> Result<QueryOutput, Refusal> {
+        delivered: bool,
+    ) -> Result<Params<'_>, Refusal> {
+        let cursor = match &window.anchor {
+            WindowAnchor::Cursor { value } if !delivered => Some(value),
+            _ => None,
+        };
+        let referenced = |arg: &QueryArgument| match arg {
+            QueryArgument::Parameter { id }
+            | QueryArgument::GuardedParameter { id, .. }
+            | QueryArgument::ComputeWithParameter { id, .. } => Some(*id),
+            QueryArgument::Constant { .. }
+            | QueryArgument::Compute { .. }
+            | QueryArgument::Column { .. } => None,
+        };
+        let ids = [
+            referenced(&window.count),
+            window.offset.as_ref().and_then(referenced),
+            cursor.and_then(referenced),
+        ];
         let mut args = caller.iter();
         let mut params = Vec::new();
         for parameter in &self.plan().queries[&query].parameters {
-            let value = self.query_parameter(query, parameter, &mut args, labels)?;
-            params.push((parameter.id, (parameter, value)));
+            if ids.contains(&Some(parameter.id)) {
+                let value = self.query_parameter(query, parameter, &mut args, labels)?;
+                params.push((parameter.id, (parameter, value)));
+            } else if parameter.source == ParameterSource::Caller {
+                args.next();
+            }
         }
-        let params: Params = crate::table(params);
-        let mut read = Read {
+        Ok(crate::table(params))
+    }
+
+    fn window_read<'a, 'b>(
+        &'a self,
+        output: &QueryOutput,
+        labels: &'b mut LabelDictionary,
+        fuel: u64,
+        counters: &'b mut EvalCounters,
+    ) -> Read<'a, 'b> {
+        Read {
             evaluator: self,
             observation: output.existence.clone(),
             labels,
@@ -2477,21 +2505,70 @@ impl Evaluator<'_> {
             display: None,
             row_bytes: 0,
             unavailable: Vec::new(),
-        };
-        if self.delivered.is_some()
-            && let Some(delivered) = self.delivered_slot(
-                query,
-                crate::client::views::window_id(self.plan(), window)?,
-                caller,
-            )
-        {
-            // The sender already applied the offset and cursor.
-            let (_, count) = read.window_bounds(window, &params, None)?;
-            if delivered.rows.len() > count {
-                return Err(Refusal::Refused);
-            }
-            return Ok(delivered.clone());
         }
+    }
+
+    /// Checks the row bound before exposing an explicit window. The sender
+    /// has already applied the offset and cursor.
+    pub(crate) fn delivered_window(
+        &self,
+        query: QueryId,
+        window: &Window,
+        caller: &[Datum],
+        labels: &mut LabelDictionary,
+        fuel: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<Option<&QueryOutput>, Refusal> {
+        if self.delivered.is_none() {
+            return Ok(None);
+        }
+        let slot = crate::client::views::window_id(self.plan(), window)?;
+        let Some(output) = self.delivered_slot(query, slot, caller) else {
+            return Ok(None);
+        };
+        let params = self.window_parameters(query, window, caller, labels, true)?;
+        let mut read = self.window_read(output, labels, fuel, counters);
+        let (_, count) = read.window_bounds(window, &params, None)?;
+        if output.rows.len() > count {
+            return Err(Refusal::Refused);
+        }
+        Ok(Some(output))
+    }
+
+    /// Returns the checked delivery or derives the window from the query rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn template_window(
+        &self,
+        query: QueryId,
+        window: &Window,
+        caller: &[Datum],
+        output: &QueryOutput,
+        labels: &mut LabelDictionary,
+        fuel: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<QueryOutput, Refusal> {
+        if let Some(output) =
+            self.delivered_window(query, window, caller, labels, fuel, counters)?
+        {
+            return Ok(output.clone());
+        }
+        self.window_from_rows(query, window, caller, output, labels, fuel, counters)
+    }
+
+    /// Applies the window to unwindowed rows when there is no explicit delivery.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn window_from_rows(
+        &self,
+        query: QueryId,
+        window: &Window,
+        caller: &[Datum],
+        output: &QueryOutput,
+        labels: &mut LabelDictionary,
+        fuel: u64,
+        counters: &mut EvalCounters,
+    ) -> Result<QueryOutput, Refusal> {
+        let params = self.window_parameters(query, window, caller, labels, false)?;
+        let mut read = self.window_read(output, labels, fuel, counters);
         let rows = read.window(&output.rows, window, &params, None)?;
         Ok(QueryOutput {
             rows,
