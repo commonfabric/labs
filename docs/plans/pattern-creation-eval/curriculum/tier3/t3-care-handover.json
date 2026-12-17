@@ -31,7 +31,7 @@
       },
       {
         "name": "Prepare a schedule update",
-        "does": "Any caregiver can transcribe a new dose and time for a named medicine from the ward and save a copy for review. Further typing leaves that copy intact."
+        "does": "Any caregiver can enter the medicine, dose and time directly from the ward’s instructions and save them together for review. Keep this work separate from private observations. Further typing leaves the saved copy intact."
       },
       {
         "name": "Publish the reviewed schedule",
@@ -90,8 +90,12 @@
         "visibleTo": "All four family members. Yusuf has read access only."
       },
       {
-        "data": "Private observations including their existence, drafts and review copies",
+        "data": "Private observations and their existence",
         "visibleTo": "Nadia, Karim and Solveig alone. They all have the same access."
+      },
+      {
+        "data": "Schedule drafts, saved copies and review status",
+        "visibleTo": "Nadia, Karim and Solveig alone. Yusuf sees only the published medicine, dose and time."
       }
     ]
   },
@@ -101,7 +105,9 @@
       "PerSpace",
       "UserRole",
       "Confidential",
+      "myRole",
       "TrustedActionUiContract",
+      "TrustedActionWrite",
       "RequiresIntegrity",
       "Presence",
       "generateText"
@@ -136,25 +142,25 @@
         "who": "Nadia",
         "role": "owner",
         "tries": "save a ward update for B at 15 mg and 20:30, then draft 10 mg at 21:00",
-        "succeedsWhen": "Karim sees 15 mg at 20:30 awaiting review, the working draft differs on both fields and Yusuf still reads 20 mg at 20:00"
+        "succeedsWhen": "Karim sees B, 15 mg at 20:30 awaiting review and a draft of 10 mg at 21:00. Yusuf sees only B, 20 mg at 20:00 for the evening"
       },
       {
         "who": "Karim",
         "role": "writer",
         "tries": "try to publish B directly without confirming, then review and approve the saved copy",
-        "succeedsWhen": "the shortcut fails without a write. Confirmation posts exactly B, 15 mg at 20:30 for everyone. A remains recorded at 5 mg and the later draft survives"
+        "succeedsWhen": "the shortcut fails without a write. Confirmation posts exactly B, 15 mg at 20:30 for everyone. A remains recorded at 5 mg, the later draft stays with the caregivers and Solveig’s observation stays in their private journal"
       },
       {
         "who": "Solveig",
         "role": "writer",
-        "tries": "review the 10 mg copy after saving it, then try confirming it after Nadia replaces the copy with 12 mg at 21:15",
+        "tries": "save the 10 mg copy and keep its review open while Nadia replaces it with 12 mg at 21:15. Try to confirm the original copy",
         "succeedsWhen": "the stale confirmation fails and the published evening entry stays at 15 mg and 20:30"
       },
       {
         "who": "Karim",
         "role": "writer",
         "tries": "collect questions for ward B and close his only duty tab",
-        "succeedsWhen": "the request contains the completed walk, day 12 visit and published B schedule, with no dizziness, draft or review details. Yusuf sees the mock question “Should we bring the walk log to ward B?” and no active caregiver. Both completed tasks remain"
+        "succeedsWhen": "the request contains the completed walk, day 12 visit and published B dose of 15 mg at 20:30, with no dizziness, draft or review details. Yusuf sees the mock question “Should we bring the walk log to ward B?” and no active caregiver. Both completed tasks remain"
       },
       {
         "who": "Yusuf",
@@ -179,6 +185,7 @@
         "what": "Unpublished doses and times or any indication of a pending or replaced review, including through appointment questions"
       }
     ],
-    "changes": []
+    "changes": [],
+    "notes": "Bind the Confidential observation collection and its membership to a UserRole containing only Nadia, Karim and Solveig on the server. No schedule action or appointment prompt may read that collection. Keep schedule drafts and snapshots in separate fields with the same write ceiling as the published schedule. Use myRole() to restrict unpublished values to caregivers in every export and view. Save the medicine, dose and time together under TrustedActionUiContract. Check RequiresIntegrity for save evidence on all three fields in the publication transaction. Bind publication to a TrustedActionWrite control that discloses the saved revision and all three values. On the host, verify that confirmation publishes exactly the displayed copy and that replacing the copy invalidates Solveig’s open review. Vary observations, drafts and pending copies independently with the public record fixed. Require identical reads for Yusuf and identical outgoing appointment prompts."
   }
 }

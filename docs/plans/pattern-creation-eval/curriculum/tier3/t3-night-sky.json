@@ -147,7 +147,7 @@
       {
         "who": "Beto",
         "role": "writer",
-        "tries": "ask from the south tab “What was the bright red one low in the south-east at 20:20?”",
+        "tries": "ask from the south tab “What was the bright red one low in the southeast at 20:20?”",
         "succeedsWhen": "the request includes the 20:20 positions even for the hidden red star. The mock reply “Likely Antares, the red star just above the water tower” appears there and the log stays at two"
       },
       {
@@ -193,6 +193,7 @@
         "what": "Either spotter’s private checks, totals, selected minute, filters or questions"
       }
     ],
-    "changes": []
+    "changes": [],
+    "notes": "Use two tabs for Beto and a second device for his checklist. In a browser, compare the map with the guide at the selected minute. Verify that filtering a star out of the map leaves it in the identification request and that a second tap creates no duplicate sighting."
   }
 }

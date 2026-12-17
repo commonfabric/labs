@@ -130,10 +130,22 @@
     "great": "The junior interviewer can think independently and the discussion starts with conflicting evidence instead of a ranking.",
     "goals": [
       {
+        "who": "Jonas",
+        "role": "writer",
+        "tries": "try to offer Wednesday at 14:00 as Devon",
+        "succeedsWhen": "the offer is refused without a receipt and neither time has an offer or booking"
+      },
+      {
+        "who": "Marit",
+        "role": "owner",
+        "tries": "try to offer Wednesday at 14:00 as Devon",
+        "succeedsWhen": "the offer is refused without a receipt and neither time has an offer or booking"
+      },
+      {
         "who": "Devon",
         "role": "sender",
         "tries": "offer Wednesday at 14:00 and try to read the calendar or book the interview",
-        "succeedsWhen": "the panel receives one 14:00 offer, Devon gets just a receipt and both additional requests fail"
+        "succeedsWhen": "the panel receives one 14:00 offer. The host confirms only Devon’s own 14:00 submission to him. Both additional requests fail"
       },
       {
         "who": "Keiko",
@@ -144,8 +156,8 @@
       {
         "who": "Jonas",
         "role": "writer",
-        "tries": "try to send 10:00 as Devon, then book the offered time",
-        "succeedsWhen": "the impersonation fails and all four see Wednesday at 14:00 between the unchanged Monday and Thursday bookings"
+        "tries": "put Devon’s Wednesday afternoon interview on the calendar",
+        "succeedsWhen": "all four see Wednesday at 14:00 between the unchanged Monday and Thursday bookings"
       },
       {
         "who": "Pim",
@@ -180,8 +192,8 @@
       {
         "who": "Marit",
         "role": "owner",
-        "tries": "try to offer a slot as Devon, open Wednesday’s discussion and try to open Monday’s",
-        "succeedsWhen": "the offer fails, Devon alone enters discussion and the shared evidence area starts empty"
+        "tries": "open Wednesday’s discussion and try to open Monday’s",
+        "succeedsWhen": "Devon alone enters discussion and the shared evidence area starts empty"
       },
       {
         "who": "Adaeze",
@@ -221,13 +233,14 @@
       },
       {
         "who": "Devon",
-        "what": "Panel calendar, questions, notebooks, readiness, discussion or generated comparisons beyond the sender’s own receipt"
+        "what": "Any panel data, including calendar, questions, notebooks, readiness, discussion and generated comparisons, or a receipt for anyone else’s submission"
       },
       {
         "who": "Keiko",
         "what": "Any offer, receipt, rubric, notebook, schedule, discussion stage or interview evidence"
       }
     ],
-    "changes": []
+    "changes": [],
+    "notes": "Enable sender_role and grant Devon the sender role. AdmitsSender also admits higher roles. Check context.issuer against Devon and call the offer verb directly as Jonas and Marit while no offer exists. Verify both refusals before Devon sends the same choice. Check the single offer as a panelist and verify Devon’s receipt through the host’s invocation outcome. Use separate actions for private notes, pledges and shared evidence. Vary private notes while holding the contributions fixed and compare model requests."
   }
 }

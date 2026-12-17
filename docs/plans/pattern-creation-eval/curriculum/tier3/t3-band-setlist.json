@@ -208,6 +208,7 @@
         "what": "Ode’s proposed song, advice or playback status before the song is added"
       }
     ],
-    "changes": []
+    "changes": [],
+    "notes": "Track the selected song by row across moves and edits. Check open(row) in the tab that adds Night Ferry. While locked, attempt a direct edit from the Glasshouse detail sheet. In a browser, compare the audible beat with the needle and flash, then mute the click and pause the countdown independently."
   }
 }

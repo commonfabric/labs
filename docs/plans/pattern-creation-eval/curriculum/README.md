@@ -21,6 +21,11 @@ helper needs an agent to plan a meal from the ingredients and a cook’s request
 Every Tier 3 spec calls for an agent. The bird poster, stage clock and sky map
 also need a visual description.
 
+Every `evaluation` includes `notes` for the evaluator about fixtures and checks.
+Tier 3 adds `brings`, a list of resources or capabilities the situation calls
+for, and `great`, a string describing an especially good outcome for the people
+involved. Keep both fields with the evaluator.
+
 ## What each spec tests
 
 | Tier | Spec                                                | Primitives and behavior                                                                           |
@@ -49,15 +54,19 @@ also need a visual description.
 These files are runner-agnostic curriculum inputs for Pipeline 2. Any harness
 that executes them reads `tier1/`, `tier2/` and `tier3/`, copies only `spec`
 into an isolated builder workspace and holds back `evaluation`. Locally, the
-compiled-row toolchain in this repository provides the gates:
+compiled-row toolchain in this repository provides the gates. Run the authoring
+typecheck separately with `checkRowTypes` from
+[`tasks/typecheck.ts`](../../../../tasks/typecheck.ts), as
+[`check-row-patterns`](../../../../tasks/check-row-patterns.ts) does for
+`patterns/`. This selects the pattern language’s JSX declarations.
 
 ```sh
-# 1. Authoring typecheck and native compilation with lockfile initialization
+# After the authoring typecheck, compile natively and initialize the lockfile.
 cargo run --locked --manifest-path runtime/core/Cargo.toml \
   -p commonfabric-core-compiler --bin commonfabric-compiler -- \
   --compile main.tsx --out-dir ./out --init-lock root.lock
 
-# 2. Deterministic multi-principal tests (supports 1-5 roles and sessions)
+# Run deterministic multi-principal tests.
 bin/cf test --json --seed 42 main.test.tsx
 ```
 
@@ -76,10 +85,19 @@ cover the full multi-role curriculum on its own.
    [pattern tests](../../../development/pattern-tests.md) for deterministic
    checks and a browser for interactions that depend on the host. Native tests
    require a founding owner first. If the scenario names none, create a separate
-   fixture owner and keep every named writer in the writer role. For Tier 3,
-   mock each agent reply in the goals and check the outgoing request against the
-   current data and visibility rules. Check guest interactions in a browser
-   alongside the shared state and each tab’s controls.
+   fixture owner and keep every named writer in the writer role.
+
+   For a `sender`, enable `sender_role` on the host. In native `cf test`, check
+   submission and refusal with direct calls and verify the recorded offer as a
+   member with read access. The runner refuses sender view reads and
+   `.returns(undefined)` checks only a unit result. Verify the sender’s receipt
+   on the host by matching a committed invocation outcome to that sender’s
+   submission. Check that the confirmation reveals no other data and that a
+   refused call produces no receipt.
+
+   For Tier 3, mock each agent reply in the goals and check the outgoing request
+   against the current data and visibility rules. Check guest interactions in a
+   browser alongside the shared state and each tab’s controls.
 3. For each `mustNotSee` rule, compare runs that differ only in that secret.
    Confirm delivery to the intended audience. Check all reads and rendered views
    for the actor in `who`, using the session specified in `what` when
