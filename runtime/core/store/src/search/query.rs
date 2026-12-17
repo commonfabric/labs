@@ -123,7 +123,17 @@ impl Ranked {
 impl Query<'_> {
     fn rank(&self, db: &Connection, access: &mut Access<'_>) -> Result<Ranked, SearchError> {
         let mut fuel = Fuel::new(u64::MAX);
-        let terms = search::query_terms(self.query, self.options.prefix, &mut fuel)?;
+        let mut terms = search::query_terms(self.query, self.options.prefix, &mut fuel)?;
+        // Longer document tokens have only a distinguishing prefix in FTS5.
+        // An unrepresentable operand cannot contribute a posting list.
+        if self.options.any {
+            terms.retain(|term| term.text.len() <= search::MAX_TERM_BYTES);
+        } else if terms
+            .iter()
+            .any(|term| term.text.len() > search::MAX_TERM_BYTES)
+        {
+            terms.clear();
+        }
         let fields = self.sources.first().map_or(0, |source| source.index.fields);
         let mut output = Results {
             hits: Vec::new(),
@@ -573,7 +583,8 @@ fn compare(left: &Cursor, right: &Cursor) -> Ordering {
         .then_with(|| left.row.cmp(&right.row))
 }
 
-struct RankedCursor(Cursor);
+/// Orders the bounded winner heap by score, occurrence and identity.
+pub struct RankedCursor(pub Cursor);
 
 impl Eq for RankedCursor {}
 

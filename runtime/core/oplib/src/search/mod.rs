@@ -80,10 +80,11 @@ pub fn bm25(
     Ok(score)
 }
 
-struct Frequencies {
-    counts: Vec<Vec<usize>>,
-    lengths: Vec<usize>,
-    spans: Vec<Span>,
+/// Term occurrences by field for one document.
+pub struct Frequencies {
+    pub counts: Vec<Vec<usize>>,
+    pub lengths: Vec<usize>,
+    pub spans: Vec<Span>,
 }
 
 /// One exact or prefix term in normalized query order.
@@ -104,20 +105,12 @@ impl Term {
     }
 }
 
-/// Maximum UTF-8 length of a normalized query term in both search paths.
+/// Largest normalized term that fits a part-qualified FTS5 query.
 pub const MAX_TERM_BYTES: usize = 32_750;
-
-fn query_tokens(query: &Text, fuel: &mut Fuel) -> Result<Vec<tokenize::Token>, Fault> {
-    let tokens = tokenize::tokenize(query, fuel)?;
-    if tokens.iter().any(|token| token.term.len() > MAX_TERM_BYTES) {
-        return Err(Fault::Range);
-    }
-    Ok(tokens)
-}
 
 /// Tokenizes and deduplicates exact terms, preserving the trailing prefix.
 pub fn query_terms(query: &Text, prefix: bool, fuel: &mut Fuel) -> Result<Vec<Term>, Fault> {
-    collect_terms(query_tokens(query, fuel)?, prefix, fuel)
+    collect_terms(tokenize::tokenize(query, fuel)?, prefix, fuel)
 }
 
 fn collect_terms(
@@ -148,6 +141,50 @@ fn collect_terms(
     Ok(terms)
 }
 
+/// Tokenizes one document. A streaming scan needs spans only for winners.
+pub fn analyze(
+    row: &[Text],
+    terms: &[Term],
+    spans_needed: bool,
+    fuel: &mut Fuel,
+) -> Result<Frequencies, Fault> {
+    let fields = row.len();
+    if terms.len().saturating_mul(fields.max(1)) > crate::collections::MAX_VALUE_BYTES / 32 {
+        return Err(Fault::Range);
+    }
+    let mut counts = vec![vec![0; fields]; terms.len()];
+    let mut lengths = Vec::with_capacity(fields);
+    let mut spans = Vec::new();
+    for (field, text) in row.iter().enumerate() {
+        let tokens = tokenize::tokenize(text, fuel)?;
+        let count = tokens.len();
+        lengths.push(count);
+        for token in tokens {
+            let mut matched = false;
+            for (index, term) in terms.iter().enumerate() {
+                fuel.charge((term.text.len() as u64).saturating_mul(2).max(1))?;
+                if term.matches(&token.term) {
+                    counts[index][field] += 1;
+                    matched = true;
+                }
+            }
+            if matched && spans_needed {
+                fuel.charge(3)?;
+                spans.push(Span {
+                    field,
+                    start: token.start,
+                    end: token.end,
+                });
+            }
+        }
+    }
+    Ok(Frequencies {
+        counts,
+        lengths,
+        spans,
+    })
+}
+
 /// Scan visible rows in input order. The caller supplies only authorized rows.
 pub fn search_text(
     rows: &[Vec<Text>],
@@ -170,7 +207,7 @@ pub fn search_numbered(
     if !numbers.is_empty() && numbers.len() != rows.len() {
         return Err(Fault::Range);
     }
-    let query = query_tokens(query, fuel)?;
+    let query = tokenize::tokenize(query, fuel)?;
     if query.is_empty() || rows.is_empty() {
         return Ok(Vec::new());
     }
@@ -204,41 +241,14 @@ pub fn search_numbered(
     let mut documents = vec![0; terms.len()];
     let mut analyzed = Vec::with_capacity(rows.len());
     for row in rows {
-        let mut counts = vec![vec![0; fields]; terms.len()];
-        let mut lengths = Vec::with_capacity(fields);
-        let mut spans = Vec::new();
-        for (field, text) in row.iter().enumerate() {
-            let tokens = tokenize::tokenize(text, fuel)?;
-            let count = tokens.len();
-            lengths.push(count);
-            totals[field] += count;
-            for token in tokens {
-                let mut matched = false;
-                for (index, term) in terms.iter().enumerate() {
-                    fuel.charge((term.text.len() as u64).saturating_mul(2).max(1))?;
-                    if term.matches(&token.term) {
-                        counts[index][field] += 1;
-                        matched = true;
-                    }
-                }
-                if matched {
-                    fuel.charge(3)?;
-                    spans.push(Span {
-                        field,
-                        start: token.start,
-                        end: token.end,
-                    });
-                }
-            }
+        let item = analyze(row, &terms, true, fuel)?;
+        for (total, length) in totals.iter_mut().zip(&item.lengths) {
+            *total += length;
         }
-        for (document, term) in documents.iter_mut().zip(&counts) {
+        for (document, term) in documents.iter_mut().zip(&item.counts) {
             *document += usize::from(term.iter().any(|count| *count > 0));
         }
-        analyzed.push(Frequencies {
-            counts,
-            lengths,
-            spans,
-        });
+        analyzed.push(item);
     }
     let averages = totals
         .iter()

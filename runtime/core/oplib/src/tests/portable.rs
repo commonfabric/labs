@@ -648,3 +648,33 @@ fn text_limit_counts_units_in_the_stored_representation() {
     units.push(0);
     assert!(!Text::from_utf16(&units).fits_value_limit());
 }
+
+#[cfg(all(feature = "search", any(not(feature = "browser"), feature = "server")))]
+#[test]
+fn oversized_search_terms_follow_plain_evaluation() {
+    let query = Text::from("a".repeat(32_751).as_str());
+    let rows = [vec![Text::from("short")]];
+    for input in [&[][..], &rows[..]] {
+        assert!(
+            crate::search::search_text(
+                input,
+                &query,
+                &Default::default(),
+                &mut Fuel::new(u64::MAX)
+            )
+            .unwrap()
+            .is_empty()
+        );
+    }
+    assert_eq!(
+        crate::search::search_text(
+            &[vec![query.clone()]],
+            &query,
+            &Default::default(),
+            &mut Fuel::new(u64::MAX)
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+}

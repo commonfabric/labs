@@ -33,8 +33,11 @@ pub(super) fn ready_sites<'a>(
 ) -> binding::Result<Cow<'a, BTreeMap<QueryId, Site>>> {
     let mut ready = Cow::Borrowed(sites);
     for (&id, site) in sites {
-        if snapshot.text_site(&definition(lineage, hash, id))? != Some(site.index.id) {
+        let published = snapshot.text_site(&definition(lineage, hash, id))? == Some(site.index.id);
+        if !published && !snapshot.text_site_retired(site.index.id)? {
             ready.to_mut().remove(&id);
+        } else if site.scan_only == published {
+            ready.to_mut().get_mut(&id).unwrap().scan_only = !published;
         }
     }
     Ok(ready)
@@ -219,7 +222,7 @@ pub(super) fn install(
             *known = ready;
         }
         'queries: for (&id, query) in &plan.queries {
-            let Some(site) = Site::new(plan, query, ordinal) else {
+            let Some(mut site) = Site::new(plan, query, ordinal) else {
                 continue;
             };
             ordinal = ordinal.checked_add(1).ok_or("Too many search sites")?;
@@ -231,6 +234,8 @@ pub(super) fn install(
                 continue;
             }
             if store.read(|s| s.text_site_retired(site.index.id))? {
+                site.scan_only = true;
+                sites.entry(lineage).or_default().insert(id, site);
                 continue;
             }
             let definition = definition(lineage, *hash, id);
@@ -253,7 +258,8 @@ pub(super) fn install(
                     continue;
                 }
                 match backfill(store, relation, &site, &definition) {
-                    Err(Error::WalBudgetExceeded | Error::TextIndexRetired) => continue 'queries,
+                    Err(Error::WalBudgetExceeded) => continue 'queries,
+                    Err(Error::TextIndexRetired) => site.scan_only = true,
                     result => result?,
                 }
             }
@@ -337,6 +343,9 @@ fn change(
         relation: site.relation.0,
         id: row.id.to_vec(),
     };
+    if writer.text_site_retired(site.index.id)? {
+        return writer.change_text_number(&key, new.is_some());
+    }
     let before = old.map(|row| site.texts(row)).transpose()?;
     let after = new.map(|row| site.texts(row)).transpose()?;
     let document = |(row, fields, owner): (&Row, _, _)| -> binding::Result<_> {
@@ -1100,26 +1109,18 @@ mod tests {
         assert_eq!(subscribe(&mut core, &mut store, &mut labels, 2), expected);
         core.prepare_view(&mut store, &labels, actor, &request)
             .unwrap();
-        assert!(core.bindings.sites.values().all(BTreeMap::is_empty));
+        assert!(core.bindings.sites[&plan.header.lineage][&QUERY].scan_only);
         drop(core);
         let db = rusqlite::Connection::open(&path).unwrap();
         let counts = || {
             db.query_row(
                 "SELECT (SELECT count(*) FROM search_members WHERE idx=0),
-                    (SELECT count(*) FROM search_00000000_docsize),
-                    (SELECT count(DISTINCT segid) FROM search_00000000_idx)",
+                    (SELECT count(*) FROM sqlite_schema WHERE name GLOB 'search_00000000*')",
                 [],
-                |r| {
-                    Ok((
-                        r.get::<_, usize>(0)?,
-                        r.get::<_, usize>(1)?,
-                        r.get::<_, usize>(2)?,
-                    ))
-                },
+                |r| Ok((r.get::<_, usize>(0)?, r.get::<_, usize>(1)?)),
             )
             .unwrap()
         };
-        assert_eq!(counts(), (1, 1, 1));
         let relation = key(&plan, REL);
         for id in [2, 3] {
             let mut row = empty([id; 32], [0; 32], 0, &store.indexes(relation).unwrap());
@@ -1130,7 +1131,7 @@ mod tests {
                     change(w, &site, None, Some(&row))
                 })
                 .unwrap();
-            assert_eq!(counts(), (1, 1, 1));
+            assert_eq!(counts(), (0, 0));
             store.park().unwrap();
             store = Store::open(&path).unwrap();
         }
@@ -1138,10 +1139,10 @@ mod tests {
         let (mut core, mut labels) = open(&mut store);
         core.prepare_view(&mut store, &labels, actor, &request)
             .unwrap();
-        assert!(core.bindings.sites.values().all(BTreeMap::is_empty));
+        assert!(core.bindings.sites[&plan.header.lineage][&QUERY].scan_only);
         let after = subscribe(&mut core, &mut store, &mut labels, 1);
         assert_eq!(after.len(), 3);
-        assert_eq!(counts(), (1, 1, 1));
+        assert_eq!(counts(), (0, 0));
     }
 
     #[test]
@@ -1214,6 +1215,144 @@ mod tests {
         assert_matches_scan(&store, &plan, &[(QUERY, site)].into(), Some(2));
     }
 
+    #[test]
+    fn retired_text_search_streams_sparse_matches() {
+        retired_search_parity(false);
+    }
+
+    #[test]
+    fn retired_text_window_selects_recent_entries_before_occurrence_ties() {
+        retired_search_parity(true);
+    }
+
+    fn retired_search_parity(windowed: bool) {
+        let mut plan = search_plan();
+        let size = if windowed { 10_001u64 } else { 4097 };
+        if windowed {
+            plan.types.push(TypeDef::Int);
+            plan.constants.push(Constant::Value {
+                ty: TypeId(4),
+                value: Literal::Int { value: 1 },
+            });
+            let query = plan.queries.get_mut(&QUERY).unwrap();
+            query.nodes.push(QueryNode {
+                row_type: ROW,
+                operator: Operator::Window {
+                    from: query.output.clone(),
+                    spec: Window {
+                        order: [OrderColumn::InputOrder, OrderColumn::RowIdentity]
+                            .into_iter()
+                            .map(|column| OrderKey {
+                                column,
+                                direction: Direction::Ascending,
+                            })
+                            .collect(),
+                        anchor: WindowAnchor::Start,
+                        direction: Direction::Ascending,
+                        offset: None,
+                        count: QueryArgument::Constant {
+                            id: ConstantId((plan.constants.len() - 1) as u32),
+                        },
+                    },
+                },
+            });
+            query.output.node = NodeId(2);
+        }
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db");
+        let mut store = Store::open(&path).unwrap();
+        store.install_plan(&plan).unwrap();
+        let relation = key(&plan, REL);
+        let indexes = store.indexes(relation).unwrap();
+        let site = Site::new(&plan, &plan.queries[&QUERY], 0).unwrap();
+        let hash = executable_hash(&plan).unwrap();
+        let bytes = definition(plan.header.lineage, hash, QUERY);
+        store
+            .write(|w| {
+                w.prepare_text_site(site.index, &bytes)?;
+                w.publish_text_site(site.index, &bytes)
+            })
+            .unwrap();
+        for start in (0..size).step_by(128) {
+            store
+                .write(|w| {
+                    for n in start..size.min(start + 128) {
+                        let mut id = [0; 32];
+                        id[..8].copy_from_slice(&n.to_be_bytes());
+                        let mut row = empty(id, [0; 32], 0, &indexes);
+                        row.occurrence = Some((size - n).to_be_bytes().to_vec());
+                        let word = if windowed || n + 1 == size {
+                            "alpha"
+                        } else {
+                            "other"
+                        };
+                        row.fields.insert(KEY.0, Stored::text(&Text::from(word)));
+                        w.upsert(relation, &row)?;
+                        change(w, &site, None, Some(&row))?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let cached = [(QUERY, site.clone())].into();
+        let read = |store: &Store, expired: &BTreeSet<RelationId>| {
+            store
+                .read(|snapshot| {
+                    let rows =
+                        snapshot
+                            .scan_relation(relation)?
+                            .into_iter()
+                            .map(|row| ConfirmedRow {
+                                relation: REL,
+                                row: row.into(),
+                            });
+                    let mut dictionary = LabelDictionary::new();
+                    let classes = BTreeMap::new();
+                    let first = baseline(&plan);
+                    let world =
+                        client::materialize(&first.policy, &plan, rows, &mut dictionary, &classes)
+                            .unwrap();
+                    let (session, _) = first
+                        .policy
+                        .session(&first.session, 0, &dictionary)
+                        .unwrap();
+                    let identity = SpaceIdentity::new(&[9; 32]);
+                    let bindings = BTreeMap::new();
+                    let authority = BTreeMap::new();
+                    let ready = ready_sites(snapshot, plan.header.lineage, hash, &cached)?;
+                    let postings = Postings {
+                        snapshot,
+                        sites: &ready,
+                        classes: &classes,
+                        expired,
+                    };
+                    let mut evaluator = Evaluator::new(
+                        &verified, &world, &session, &identity, &bindings, &authority,
+                    );
+                    evaluator.postings = Some(&postings);
+                    let output = evaluator
+                        .query(
+                            QUERY,
+                            &[],
+                            &mut dictionary,
+                            16_777_216,
+                            &mut EvalCounters::default(),
+                        )
+                        .unwrap();
+                    Ok(output.rows.into_iter().map(|r| r.id).collect::<Vec<_>>())
+                })
+                .unwrap()
+        };
+        let expected = read(&store, &Default::default());
+        assert_eq!(expected.len(), 1);
+        store.write(|w| w.unpublish_text_site(site.index)).unwrap();
+        store.park().unwrap();
+        let store = Store::open(&path).unwrap();
+        assert_eq!(read(&store, &Default::default()), expected);
+        assert_eq!(read(&store, &[REL].into()), expected);
+    }
+
     fn assert_matches_scan(
         store: &Store,
         plan: &ExecutablePlan,
@@ -1252,11 +1391,17 @@ mod tests {
                     classes: &classes,
                     expired: &Default::default(),
                 };
-                let mut read = |indexed: bool| {
+                let mut retired = sites.clone();
+                retired.get_mut(&QUERY).unwrap().scan_only = true;
+                let fallback = Postings {
+                    sites: &retired,
+                    ..postings
+                };
+                let mut read = |source: Option<&Postings>| {
                     let mut evaluator = Evaluator::new(
                         &verified, &world, &session, &identity, &bindings, &authority,
                     );
-                    evaluator.postings = indexed.then_some(&postings);
+                    evaluator.postings = source;
                     let mut counters = EvalCounters::default();
                     let output = evaluator.query(
                         QUERY,
@@ -1265,7 +1410,7 @@ mod tests {
                         100_000 * count.unwrap_or(1) as u64,
                         &mut counters,
                     );
-                    if indexed {
+                    if source.is_some_and(|p| !p.sites[&QUERY].scan_only) {
                         assert_eq!(counters.rows_scanned, 0);
                     }
                     if let Some(n) = count {
@@ -1273,9 +1418,10 @@ mod tests {
                     }
                     views::pack(&evaluator, &display, VIEW, &output?, &mut dictionary)
                 };
-                let expected = read(false);
+                let expected = read(None);
                 assert_eq!(expected.is_ok(), count.is_some());
-                assert_eq!(read(true), expected);
+                assert_eq!(read(Some(&postings)), expected);
+                assert_eq!(read(Some(&fallback)), expected);
                 Ok(())
             })
             .unwrap();

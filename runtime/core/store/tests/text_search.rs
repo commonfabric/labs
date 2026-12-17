@@ -11,7 +11,7 @@ use commonfabric_core_ir::plan::{
     RelationId, RelationSource, RowKind, Scope, StorageClass, TypeDef, TypeId,
 };
 use commonfabric_core_kernel::{Atom, FactoredLabel, Label, LabelDictionary, TimedLabel};
-use commonfabric_core_oplib::{Fault, Fuel, search as reference, text::Text};
+use commonfabric_core_oplib::{Fuel, search as reference, text::Text};
 use commonfabric_core_store::{
     binding::{self, Reader, Row, RowLabels, Snapshot, Store, Writer},
     log::EventOutcome,
@@ -570,24 +570,7 @@ fn direct_park_recovers_the_fifth_text_merge_on_reopen() {
 fn park_with_five_sites(write_before_park: bool) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("text.sqlite");
-    let mut store = store(&path);
-    let indexes = (1..=5)
-        .map(|id| Index { id, fields: 2 })
-        .collect::<Vec<_>>();
-    for &index in &indexes {
-        create(&mut store, index);
-    }
-    for id in 0..16 {
-        let note = Note::new(id, "message", "body");
-        store
-            .write(|w| {
-                for &index in &indexes {
-                    w.change_text_index(index, None, note.project().as_ref())?;
-                }
-                note.write(w)
-            })
-            .unwrap();
-    }
+    let mut store = five_sites(&path, "body");
     if write_before_park {
         store.take_work();
         store.write(|_| Ok(())).unwrap();
@@ -908,30 +891,39 @@ fn long_words_preserve_prefixes_exact_matches_and_field_lengths() {
         assert_reference(&indexed, &[&notes[0], &notes[1]], query, &options, 0, 10);
     }
     let oversized = format!("{boundary}x");
-    for rows in [&[notes[0].fields.clone()][..], &[]] {
-        assert!(matches!(
-            reference::search_numbered(
-                rows,
-                &Text::from(oversized.as_str()),
-                &reference::Options::default(),
-                &[],
-                &mut Fuel::new(u64::MAX),
-            ),
-            Err(Fault::Range)
-        ));
-    }
-    assert!(matches!(
-        search(
+    for prefix in [false, true] {
+        let options = reference::Options {
+            prefix,
+            ..Default::default()
+        };
+        let result = search(
             &mut reader,
             &source(FIRST),
             &mut viewer,
             &oversized,
-            &reference::Options::default(),
+            &options,
             window(10),
-            RowMode::Strict
-        ),
-        Err(SearchError::Operation(Fault::Range))
-    ));
+            RowMode::Strict,
+        )
+        .unwrap();
+        assert!(result.hits.is_empty());
+        let mixed = format!("tail {oversized}");
+        let options = reference::Options {
+            any: true,
+            ..options
+        };
+        let result = search(
+            &mut reader,
+            &source(FIRST),
+            &mut viewer,
+            &mixed,
+            &options,
+            window(10),
+            RowMode::Strict,
+        )
+        .unwrap();
+        assert_reference(&result, &[&notes[0], &notes[1]], &mixed, &options, 0, 10);
+    }
     store
         .write(|writer| change(writer, FIRST, Some(&notes[0]), None))
         .unwrap();
@@ -1964,4 +1956,221 @@ fn mounted_authors_share_the_collection_candidate_limit() {
         .unwrap();
     assert_eq!(ranked.output.work.rows_scored, 10_000);
     assert_eq!(ranked.output.hits[0].cursor.position, 1);
+}
+
+fn five_sites(path: &Path, body: &str) -> Store {
+    let mut store = store(path);
+    let indexes = (1..=5)
+        .map(|id| Index { id, fields: 2 })
+        .collect::<Vec<_>>();
+    for &index in &indexes {
+        create(&mut store, index);
+    }
+    for id in 0..16 {
+        let note = Note::new(id, "message", "body");
+        let first = Note::new(id, "message", body);
+        store
+            .write(|w| {
+                for &index in &indexes {
+                    w.change_text_index(
+                        index,
+                        None,
+                        if index == FIRST { &first } else { &note }
+                            .project()
+                            .as_ref(),
+                    )?;
+                }
+                note.write(w)
+            })
+            .unwrap();
+    }
+    store
+}
+
+#[test]
+fn empty_rebuild_replaces_deferred_text_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    let replacement = Index { id: 5, fields: 1 };
+    store
+        .write(|w| {
+            w.begin_text_rebuild(replacement)?;
+            w.finish_text_rebuild(replacement)
+        })
+        .unwrap();
+    store.write(|_| Ok(())).unwrap();
+    store.park().unwrap();
+}
+
+#[test]
+fn short_leases_finish_indivisible_and_deferred_text_merges() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    drop(five_sites(&path, &"a ".repeat(180_000)));
+    let db = Connection::open(&path).unwrap();
+    let counts = || {
+        (1..=5)
+            .map(|id| {
+                db.query_row(
+                    &format!("SELECT count(DISTINCT segid) FROM search_{id:08}_idx"),
+                    [],
+                    |r| r.get::<_, usize>(0),
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(counts(), [16; 5]);
+    for _ in 0..3 {
+        Store::open(&path).unwrap().park().unwrap();
+    }
+    assert_eq!(counts(), [1; 5]);
+}
+
+#[test]
+fn retired_text_cleanup_erases_deleted_tokens_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = store(&path);
+    create(&mut store, FIRST);
+    let token = "retiredorchidplainswoodpeckerjanuary";
+    let note = Note::new(1, token, "body");
+    seed(&mut store, FIRST, std::slice::from_ref(&note));
+    store.write(|w| w.unpublish_text_site(FIRST)).unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    store
+        .write(|w| change(w, FIRST, Some(&note), None))
+        .unwrap();
+    store
+        .retain_and_reclaim(binding::Retention {
+            keep_from: 0,
+            now_ms: 0,
+            retry_window_ms: 0,
+            vacuum_pages: 64,
+        })
+        .unwrap();
+    store.park().unwrap();
+    let store = Store::open(&path).unwrap();
+    assert!(store.read(|s| s.text_site_retired(FIRST.id)).unwrap());
+    store.park().unwrap();
+    let db = Connection::open(&path).unwrap();
+    for table in ["search_term_stats", "search_members", "search_rows"] {
+        assert_eq!(
+            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                .get::<_, usize>(0))
+                .unwrap(),
+            0,
+            "{table}"
+        );
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'search_00000001*'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert!(
+        !std::fs::read(&path)
+            .unwrap()
+            .windows(token.len())
+            .any(|w| w == token.as_bytes())
+    );
+}
+
+#[test]
+fn aborted_empty_rebuild_preserves_deferred_text_merge() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    let result = store.write(|w| {
+        w.begin_text_rebuild(Index { id: 5, fields: 1 })?;
+        Err::<(), _>(binding::Error::Format("Abort rebuild"))
+    });
+    assert!(matches!(
+        result,
+        Err(binding::Error::Format("Abort rebuild"))
+    ));
+    store.park().unwrap();
+    let db = Connection::open(&path).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT count(DISTINCT segid) FROM search_00000005_idx",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn short_leases_rotate_cleanup_and_retention_finishes_all_sites() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("text.sqlite");
+    let mut store = five_sites(&path, "body");
+    store
+        .write(|w| {
+            for id in 1..=5 {
+                w.unpublish_text_site(Index { id, fields: 2 })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(store);
+    let db = Connection::open(&path).unwrap();
+    let leaves = || {
+        db.query_row(
+            "SELECT count(*) FROM search_00000005_data WHERE id>10",
+            [],
+            |r| r.get::<_, usize>(0),
+        )
+        .unwrap()
+    };
+    Store::open(&path).unwrap().park().unwrap();
+    assert_eq!(leaves(), 16);
+    Store::open(&path).unwrap().park().unwrap();
+    assert_eq!(leaves(), 0);
+    let mut store = Store::open(&path).unwrap();
+    for _ in 0..10 {
+        let progress = store
+            .retain_and_reclaim(binding::Retention {
+                keep_from: 0,
+                now_ms: 0,
+                retry_window_ms: 0,
+                vacuum_pages: 64,
+            })
+            .unwrap();
+        if !progress.cleanup_pending {
+            break;
+        }
+    }
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM search_formats WHERE ready=-1",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        5
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name GLOB 'search_0000000?_data'",
+            [],
+            |r| r.get::<_, usize>(0)
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM search_rows", [], |r| r
+            .get::<_, usize>(0))
+            .unwrap(),
+        16
+    );
 }

@@ -412,7 +412,7 @@ impl Read<'_, '_> {
         } else if demand.get(1).is_some_and(|node| node.uses != 0)
             && let Some(source) = self.evaluator.postings
             && let Some(site) = source.sites.get(&id)
-            && !source.expired.contains(&site.relation)
+            && (site.scan_only || !source.expired.contains(&site.relation))
         {
             results.push(vec![]);
             let prepared = self.select(source, site, id, &params, None)?;

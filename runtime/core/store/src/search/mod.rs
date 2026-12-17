@@ -4,7 +4,7 @@ mod fts5;
 mod index;
 mod query;
 pub use index::FORMAT;
-pub use query::Ranked;
+pub use query::{Ranked, RankedCursor};
 
 use commonfabric_core_kernel::{LabelDictionary, TimedLabel};
 use commonfabric_core_oplib::{search, text::Text};

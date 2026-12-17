@@ -1,6 +1,7 @@
 //! Adapts a verified text search over stored columns to the native posting index.
 
 mod rank;
+mod scan;
 use super::*;
 use commonfabric_core_oplib::search::Options;
 use commonfabric_core_store::{binding, schema::Value as Stored, search as fts};
@@ -13,6 +14,8 @@ pub struct Site {
     pub relation: RelationId,
     pub fields: Vec<FieldId>,
     pub index: fts::Index,
+    /// Retirement preserves the scan definition and durable row numbers.
+    pub scan_only: bool,
     spec: SearchSpec,
     target: QueryArgument,
     ranked: bool,
@@ -187,6 +190,7 @@ impl Site {
             spec,
             target: target.clone(),
             ranked,
+            scan_only: false,
             owners: BTreeSet::new(),
         })
     }
@@ -354,6 +358,48 @@ impl Read<'_, '_> {
             any: *any,
             prefix: *prefix,
         };
+        if site.scan_only {
+            let terms =
+                commonfabric_core_oplib::search::query_terms(text, options.prefix, &mut self.fuel)
+                    .map_err(search::fault)?;
+            let mut hits = self.scan_search(source, site, &terms, &options)?;
+            if let Some(spec) = slice(query) {
+                let (offset, count) = self.window_bounds(spec, params, hits.hits.len())?;
+                hits.hits.drain(..offset.min(hits.hits.len()));
+                hits.hits.truncate(count);
+            }
+            if site.ranked && !counts(self.evaluator.plan, query) {
+                for hit in &mut hits.hits {
+                    let id = Id::from_bytes(
+                        hit.cursor
+                            .row
+                            .id
+                            .as_slice()
+                            .try_into()
+                            .map_err(|_| Refusal::InvalidInput)?,
+                    );
+                    hit.spans = self
+                        .search_document(
+                            site,
+                            &RowKey {
+                                relation: site.relation,
+                                id,
+                            },
+                            &terms,
+                            true,
+                        )?
+                        .spans;
+                }
+            }
+            return Ok(Prepared {
+                query: id,
+                site: site.clone(),
+                cursor_applied: false,
+                observation: self.observation.clone(),
+                rows: vec![],
+                hits,
+            });
+        }
         if let Some(page) = &page
             && page.reference
         {

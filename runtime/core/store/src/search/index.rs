@@ -59,28 +59,36 @@ impl Store {
     /// Erases a retired projection without reading source rows that may have
     /// changed or disappeared. Shared row numbers survive the rebuild.
     pub fn clear_text_site(&mut self, id: u32) -> Result<()> {
-        self.cancel_text_merge(id);
         let index = Index { id, fields: 1 };
-        let clear = |w: &Writer| {
-            w.unpublish_text_site(index)?;
-            w.clear_text_classes(index)?;
+        self.write(|w| w.unpublish_text_site(index))?;
+        self.purge_retired_text(index)?;
+        self.write(|w| {
             w.write_op(|db| {
-                db.run(|connection| {
-                    fts5::register(connection)?;
-                    index.clear(connection)
-                })
+                db.execute("DELETE FROM search_formats WHERE idx=? AND ready=-1", [id])?;
+                Ok(())
             })
-        };
-        match self.write(clear) {
-            Err(Error::WalBudgetExceeded) => self.write(|w| w.unpublish_text_site(index))?,
-            result => return result,
-        }
+        })
+    }
+}
 
-        // Secure deletion dirties every freed page. Once unpublished, the
-        // contentless table can only be dropped. Empty its bulk storage in
-        // batches, keeping the FTS5 configuration and structure records so
-        // DROP can reopen it even after a crash midway through teardown.
-        let table = index.table();
+impl Index {
+    fn has_storage(self, db: &Connection) -> Result<bool> {
+        Ok(db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name=?)",
+            [self.table()],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Erases one batch, leaving the table itself as the durable work marker.
+    /// Keep the FTS5 configuration and structure records until DROP can
+    /// reopen the contentless table even after a crash during teardown.
+    pub(crate) fn purge(self, db: &Connection, mut limit: usize) -> Result<bool> {
+        if !self.has_storage(db)? {
+            return Ok(true);
+        }
+        db.pragma_update(None, "secure_delete", true)?;
+        let table = self.table();
         for (name, keys, predicate) in [
             (format!("{table}_data"), "id", "id > 10"),
             (format!("{table}_idx"), "segid,term", "1"),
@@ -104,23 +112,27 @@ impl Store {
             ("search_parts".into(), "part", "idx=?1"),
             ("text_classes".into(), "n", "idx=?1"),
         ] {
+            if name == "text_classes"
+                && !db.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='text_classes')",
+                    [],
+                    |r| r.get::<_, bool>(0),
+                )?
+            {
+                continue;
+            }
             let sql = format!(
                 "DELETE FROM {name} WHERE ({keys}) IN
                  (SELECT {keys} FROM {name} WHERE {predicate} LIMIT ?2)"
             );
-            let mut limit = 256;
-            loop {
-                match self.write(|w| w.write_op(|db| db.execute(&sql, params![id, limit]))) {
-                    Err(Error::WalBudgetExceeded) if limit > 1 => limit /= 2,
-                    Ok(removed) if removed == limit => continue,
-                    result => {
-                        result?;
-                        break;
-                    }
-                }
+            limit -= db.execute(&sql, params![self.id, limit])?;
+            if limit == 0 {
+                return Ok(false);
             }
         }
-        self.write(clear)
+        fts5::register(db)?;
+        db.execute_batch(&format!("DROP TABLE {table}"))?;
+        Ok(true)
     }
 }
 
@@ -139,7 +151,9 @@ impl Writer<'_> {
                 fts5::register(connection)?;
                 connection.execute_batch(SCHEMA)?;
                 index.clear(connection)?;
-                index.create(connection, false)
+                index.create(connection, false)?;
+                self.reset_text_merge(index.id, None);
+                Ok(())
             })
         })
     }
@@ -177,12 +191,19 @@ impl Writer<'_> {
         // Check the current directory inside the row transaction, even when
         // this site has no turn in the shared maintenance budget.
         let state = self.write_op(|db| db.run(|c| index.state(c)))?;
-        if state == State::Retired {
+        if state == State::Retired
+            || matches!(
+                self.write_op(|db| db.run(|c| index.structure(c, RETIRE_SEGMENTS)))?,
+                TextMaintenance::Retire
+            )
+        {
+            if state != State::Retired {
+                self.unpublish_text_site(index)?;
+            }
+            if let Some(row) = old.or(new) {
+                self.change_text_number(row.key, new.is_some())?;
+            }
             return Ok(());
-        }
-        let work = self.write_op(|db| db.run(|c| index.structure(c, RETIRE_SEGMENTS)))?;
-        if matches!(work, TextMaintenance::Retire) {
-            return self.unpublish_text_site(index);
         }
         if old.is_some() {
             self.finish_text_appends()?;
@@ -202,6 +223,27 @@ impl Writer<'_> {
                 }
                 Ok(())
             })
+        })
+    }
+
+    /// Keeps SEARCH-46 entry order for scans while the retired site's
+    /// posting tables drain. Other live indexes can share a row number.
+    pub fn change_text_number(&self, key: &super::RowKey, present: bool) -> Result<()> {
+        self.write_op(|db| {
+            if present {
+                db.execute(
+                    "INSERT OR IGNORE INTO search_rows(relation,id) VALUES (?,?)",
+                    params![key.relation,key.id],
+                )?;
+            } else {
+                db.execute(
+                    "DELETE FROM search_rows WHERE relation=? AND id=? AND NOT EXISTS (
+                        SELECT 1 FROM search_members m WHERE m.n=search_rows.n AND
+                        (m.idx<0 OR EXISTS(SELECT 1 FROM search_formats f WHERE f.idx=m.idx AND f.ready=1)))",
+                    params![key.relation,key.id],
+                )?;
+            }
+            Ok(())
         })
     }
 
@@ -264,8 +306,16 @@ impl Index {
     // have USER_MERGE - 1 segments, so total count alone cannot tell us
     // whether the merge command would do any work.
     pub(crate) fn maintenance(self, db: &Connection, extra: bool) -> Result<TextMaintenance> {
-        if self.state(db)? == State::Retired {
-            return Ok(TextMaintenance::Idle);
+        match self.format(db)? {
+            None => return Ok(TextMaintenance::Idle),
+            Some(State::Retired) => {
+                return Ok(if self.has_storage(db)? {
+                    TextMaintenance::Cleanup
+                } else {
+                    TextMaintenance::Idle
+                });
+            }
+            _ => {}
         }
         self.structure(db, if extra { SEGMENT_PRESSURE } else { 0 })
     }
@@ -370,7 +420,7 @@ impl Index {
     pub(super) fn format(self, db: &Connection) -> rusqlite::Result<Option<State>> {
         db.prepare_cached(
             "SELECT ready FROM search_formats
-             WHERE idx = ? AND fields = ? AND format = ? AND sqlite = ?",
+             WHERE idx = ? AND (ready = -1 OR (fields = ? AND format = ? AND sqlite = ?))",
         )?
         .query_row(
             params![self.id, self.fields, FORMAT, sqlite_version()],
