@@ -8,7 +8,7 @@
     "data": "much"
   },
   "brief": {
-    "request": "Your residence permit expires in 40 days and the office wants seven documents. Two need other people first. Want a page that keeps the order straight?",
+    "request": "Today is Wednesday, October 21, 2026. Your residence permit expires in 40 days, on November 30. The office wants seven documents. Two need other people first. Want a page that keeps the order straight?",
     "people": [
       {
         "name": "Zeynep",
@@ -30,7 +30,7 @@
           },
           {
             "from": "Photo shop",
-            "text": "Photos are valid for 6 months. Yours: 14 April."
+            "text": "We took your photos on April 14, 2026. They’re valid for six months."
           },
           {
             "from": "Bank",
@@ -72,7 +72,7 @@
     "brings": [
       "The seven documents worked backwards from the date, with where each rule comes from"
     ],
-    "agent": "Checks the office’s current rules and says what changed",
+    "agent": "Checks a new message from the office against the rules in her mail and flags what changed",
     "knows": {
       "Zeynep": "Her employer’s letter may say the wrong start date."
     },
@@ -80,12 +80,12 @@
       {
         "who": "Zeynep",
         "tries": "find out what to do today",
-        "succeedsWhen": "one thing, and why it is first"
+        "succeedsWhen": "she sees why she should request the letter today to get it on Friday, October 23"
       },
       {
         "who": "Zeynep",
         "tries": "notice that the photo is too old",
-        "succeedsWhen": "said by the page, from the mail"
+        "succeedsWhen": "the page cites the shop’s message and shows the photo expired on October 14"
       },
       {
         "who": "Zeynep",
@@ -97,7 +97,7 @@
     "changes": [
       {
         "from": "event",
-        "text": "The office offers an appointment in nine days.",
+        "text": "The office offers an appointment in nine days, on October 30.",
         "expect": "state",
         "keeps": "finished documents"
       },

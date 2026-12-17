@@ -8,7 +8,7 @@
     "data": "much"
   },
   "brief": {
-    "request": "Our choir rehearses every Tuesday at 19:30 in Harrow Mill. About nine of us come from Ensley and share cars. Every week it is forty messages. Make something we keep using.",
+    "request": "Our choir rehearses every Tuesday at 19:30 in Harrow Mill. Nine of us come from Ensley and share cars. Every week it is forty messages. Make something we keep using.",
     "people": [
       {
         "name": "Bettina",
@@ -33,6 +33,18 @@
       {
         "name": "Ragna",
         "role": "alto, drives"
+      },
+      {
+        "name": "Dov",
+        "role": "tenor"
+      },
+      {
+        "name": "Lise",
+        "role": "soprano"
+      },
+      {
+        "name": "Pia",
+        "role": "alto"
       }
     ],
     "data": [
@@ -42,39 +54,63 @@
         "rows": [
           {
             "name": "Bettina",
-            "car": 4
+            "passengerSeats": 4
           },
           {
             "name": "Corin",
-            "car": 0
+            "passengerSeats": 0
           },
           {
             "name": "Wallis",
-            "car": 1
+            "passengerSeats": 1
           },
           {
             "name": "Anouk",
-            "car": 0
+            "passengerSeats": 0
           },
           {
             "name": "Ragna",
-            "car": 3
+            "passengerSeats": 3
           },
           {
             "name": "Dov",
-            "car": 0
+            "passengerSeats": 0
           },
           {
             "name": "Lise",
-            "car": 0
+            "passengerSeats": 0
           },
           {
             "name": "Emeka",
-            "car": 4
+            "passengerSeats": 4
           },
           {
             "name": "Pia",
-            "car": 0
+            "passengerSeats": 0
+          }
+        ]
+      },
+      {
+        "name": "rides offered for next Tuesday",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "driver": "Bettina",
+            "pickup": "Ensley library",
+            "leaveEnsley": "18:55",
+            "leaveHarrowMill": "21:30"
+          },
+          {
+            "driver": "Ragna",
+            "pickup": "Ensley library",
+            "leaveEnsley": "18:55",
+            "leaveHarrowMill": "21:10"
+          },
+          {
+            "driver": "Emeka",
+            "pickup": "Ensley station",
+            "leaveEnsley": "19:00",
+            "leaveHarrowMill": "21:30"
           }
         ]
       }
@@ -83,7 +119,7 @@
   "evaluation": {
     "surface": "native",
     "brings": [
-      "A map with who lives on whose way, and the drive already suggested"
+      "Tuesday’s rides by pickup spot, with seats left and the early ride home easy to find"
     ],
     "agent": "From a person’s own calendar, says which rehearsals they can drive",
     "knows": {
@@ -99,7 +135,7 @@
       {
         "who": "Anouk",
         "tries": "get a lift that leaves by 21:15",
-        "succeedsWhen": "she sees which cars leave early without asking"
+        "succeedsWhen": "she sees that Ragna leaves at 21:10 without having to ask"
       },
       {
         "who": "Bettina",

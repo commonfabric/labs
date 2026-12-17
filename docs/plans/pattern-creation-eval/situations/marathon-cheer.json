@@ -16,7 +16,11 @@
       },
       {
         "name": "Geir",
-        "role": "her father, walks slowly"
+        "role": "her father, walks at 3 km/h"
+      },
+      {
+        "name": "Liv",
+        "role": "her mother, walking with Geir"
       },
       {
         "name": "Tuva",
@@ -61,23 +65,44 @@
             "place": "Town hall"
           }
         ]
+      },
+      {
+        "name": "spectator shortcuts",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "from": "Harbor steps at km 4",
+            "to": "Harbor steps at km 19",
+            "walk": "400 m over the footbridge"
+          },
+          {
+            "from": "station",
+            "to": "Harbor steps at km 19",
+            "walk": "600 m"
+          },
+          {
+            "from": "Harbor steps at km 19",
+            "to": "Brewery corner",
+            "bike": "4 km along the river"
+          }
+        ]
       }
     ]
   },
   "evaluation": {
     "surface": "native-with-guest",
     "brings": [
-      "The course drawn, with her expected times and each person’s own route between places"
+      "A sketch of the course with Sunniva’s expected times and a route for each spectator"
     ],
-    "agent": "Checks road closures and trains again for one person’s route",
+    "agent": "Checks a spectator’s route against the shortcuts and the latest sighting, then suggests the next spot they can reach",
     "knows": {
       "Sunniva": "She wants nobody between km 32 and km 36: she does not like being seen there."
     },
     "goals": [
       {
         "who": "Geir",
-        "tries": "see which two places he can reach on foot",
-        "succeedsWhen": "times and walking distance fit his pace"
+        "tries": "find two spots he and Liv can reach on foot",
+        "succeedsWhen": "they have time to walk the 400 m between the two sides of the harbor at his pace"
       },
       {
         "who": "Aslak",
@@ -99,7 +124,7 @@
     "changes": [
       {
         "from": "event",
-        "text": "The organizers move the start to 09:30.",
+        "text": "The organizers correct the official start time to 09:30.",
         "expect": "state",
         "keeps": "places people picked"
       },
@@ -117,13 +142,13 @@
       },
       {
         "from": "Sunniva",
-        "text": "I’m injured, I’m walking the half with mum on Sunday instead.",
+        "text": "Next year Mom and I are walking the half together. Can you plan for both of us on the course?",
         "expect": "source",
-        "keeps": "who was coming"
+        "keeps": "this year’s spectators and sightings"
       },
       {
         "from": "Geir",
-        "text": "Keep this as a memory of the day with the times.",
+        "text": "Keep this year’s race as a memory of the day with the times.",
         "expect": "source",
         "keeps": "all sightings"
       }

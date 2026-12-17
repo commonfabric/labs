@@ -33,13 +33,22 @@
         "visibleTo": "Dagny",
         "rows": [
           {
-            "text": "Worked one summer as a lighthouse cook"
+            "text": "Worked one summer as a lighthouse cook",
+            "year": 1967,
+            "place": "Skagen, Denmark",
+            "by": "Torben"
           },
           {
-            "text": "Failed her driving test because of a goose"
+            "text": "Failed her driving test because of a goose",
+            "year": 1970,
+            "place": "Aarhus, Denmark",
+            "by": "Torben"
           },
           {
-            "text": "Has never liked marzipan and has eaten it politely for 60 years"
+            "text": "At her 60th she told me she’d been eating marzipan politely since she was twenty. She’s still doing it.",
+            "year": 2006,
+            "place": "Odense, Denmark",
+            "by": "Dagny"
           }
         ]
       }
@@ -109,7 +118,7 @@
       },
       {
         "from": "Dagny",
-        "text": "Give Mum all the stories afterwards, as a page to keep.",
+        "text": "Give Mom all the stories after the game, as a page to keep.",
         "expect": "source",
         "keeps": "who told which story"
       }

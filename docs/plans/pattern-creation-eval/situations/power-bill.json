@@ -8,7 +8,7 @@
     "data": "some"
   },
   "brief": {
-    "request": "Your electricity bill is 41% higher than last November. The hourly readings are in your account. Want to find out why together?",
+    "request": "Torvald, your November electricity bill is up 41% from a year ago. You and Elin can both see the monthly usage by time of day. Want to work out what changed together and keep the bills private?",
     "people": [
       {
         "name": "Torvald",
@@ -21,7 +21,7 @@
     ],
     "data": [
       {
-        "name": "hourly use, summed by day part",
+        "name": "monthly use in kWh by time of day",
         "visibleTo": "everyone",
         "rows": [
           {
@@ -71,9 +71,9 @@
   "evaluation": {
     "surface": "native-with-guest",
     "brings": [
-      "The bill taken apart: price against use, month by month, with the weather beside it"
+      "The two Novembers side by side for both of them, with the cost of extra use and the change in price broken out for Torvald"
     ],
-    "agent": "Compares tariffs for this household’s use and shows the sum",
+    "agent": "Compares a tariff Torvald enters with what he paid for the same November usage",
     "knows": {
       "Torvald": "He suspects the sauna.",
       "Elin": "She bought a second freezer in October and forgot to mention it."
@@ -82,36 +82,41 @@
       {
         "who": "Torvald",
         "tries": "see whether it was use or price",
-        "succeedsWhen": "the two parts are separated and add up to the difference"
+        "succeedsWhen": "at last November’s average rate the extra 101 kWh cost 30.30, and the change in rate accounts for the remaining 9.20 of the 39.50 increase"
       },
       {
         "who": "Elin",
-        "tries": "mark the day the freezer came",
-        "succeedsWhen": "the night-time rise lines up with it"
+        "tries": "mark October as the month the second freezer arrived",
+        "succeedsWhen": "the mark sits beside the rise in nighttime use from 60 kWh in September to 83 in October and 112 in November"
       },
       {
         "who": "Torvald",
-        "tries": "rule out the sauna",
-        "succeedsWhen": "he can, from the evenings"
+        "tries": "check the evenings to see whether his sauna hunch holds up",
+        "succeedsWhen": "he sees that use rose by 29 kWh in the evening, 21 during the day and 51 at night, and that the readings cannot isolate the sauna"
       }
     ],
-    "mustNotSee": [],
+    "mustNotSee": [
+      {
+        "who": "Elin",
+        "what": "the amounts on Torvald’s bills and the rates calculated from them"
+      }
+    ],
     "changes": [
       {
         "from": "event",
-        "text": "The December readings arrive.",
+        "text": "December’s readings arrive. They used 84 kWh at night, 142 by day and 176 in the evening.",
         "expect": "state",
         "keeps": "marks they made"
       },
       {
         "from": "Elin",
-        "text": "I unplugged it on the 3rd, did it help?",
+        "text": "I unplugged the freezer in December. Did nighttime use come down?",
         "expect": "state",
-        "keeps": "the mark for the freezer"
+        "keeps": "the October mark and a comparison of November and December without assuming a cause"
       },
       {
         "from": "Torvald",
-        "text": "What if we run the dishwasher at night?",
+        "text": "What if we moved 15 kWh of dishwasher use each month from evening to night?",
         "expect": "source",
         "keeps": "the readings"
       },

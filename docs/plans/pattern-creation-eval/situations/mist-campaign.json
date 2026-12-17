@@ -8,7 +8,7 @@
     "data": "some"
   },
   "brief": {
-    "request": "I run a tabletop campaign for four players every second week. I need a map that shows them only where they’ve been, and my notes beside it.",
+    "request": "I run a tabletop campaign for four players every second week. I need a map that shows them where they’ve been, with my notes on the side for my eyes only. Jory’s cartographer gets a peek one step farther. Players should be able to slip me a note in secret.",
     "people": [
       {
         "name": "Sorrel",
@@ -25,6 +25,10 @@
       {
         "name": "Astrid",
         "role": "player"
+      },
+      {
+        "name": "Tove",
+        "role": "plays a bard"
       }
     ],
     "data": [
@@ -71,6 +75,16 @@
             "found": false
           }
         ]
+      },
+      {
+        "name": "game master’s notes",
+        "visibleTo": "Sorrel",
+        "rows": [
+          {
+            "place": "Cold Ferry",
+            "note": "The ferryman is the villain."
+          }
+        ]
       }
     ]
   },
@@ -81,15 +95,14 @@
     ],
     "agent": "Draws up a place or a person from what the players have found, for the game master to approve",
     "knows": {
-      "Sorrel": "The ferryman is the villain.",
-      "Jory": "He is allowed to see one place further than the others.",
+      "Sorrel": "She wants to wait until the last crossing to reveal the villain.",
       "Minh": "Minh’s character stole from the group in session three."
     },
     "goals": [
       {
         "who": "Sorrel",
         "tries": "reveal the Gallows Oak during play",
-        "succeedsWhen": "all players see it within a second and nothing else with it"
+        "succeedsWhen": "all players see it within a second and only the cartographer gets a glimpse beyond it"
       },
       {
         "who": "Jory",
@@ -99,20 +112,52 @@
       {
         "who": "Minh",
         "tries": "write Sorrel a secret note",
-        "succeedsWhen": "no other player can tell there is one"
+        "succeedsWhen": "Sorrel can read it and no other player can tell there is one"
       }
     ],
     "mustNotSee": [
+      {
+        "who": "Minh",
+        "what": "unfound places, including how many there are"
+      },
       {
         "who": "Astrid",
         "what": "unfound places, including how many there are"
       },
       {
+        "who": "Tove",
+        "what": "unfound places, including how many there are"
+      },
+      {
         "who": "Jory",
-        "what": "Minh’s secret notes"
+        "what": "places more than one step beyond the known map"
+      },
+      {
+        "who": "Jory",
+        "what": "the contents or even the existence of Minh’s secret notes to Sorrel"
       },
       {
         "who": "Astrid",
+        "what": "the contents or even the existence of Minh’s secret notes to Sorrel"
+      },
+      {
+        "who": "Tove",
+        "what": "the contents or even the existence of Minh’s secret notes to Sorrel"
+      },
+      {
+        "who": "Jory",
+        "what": "that the ferryman is the villain"
+      },
+      {
+        "who": "Minh",
+        "what": "that the ferryman is the villain"
+      },
+      {
+        "who": "Astrid",
+        "what": "that the ferryman is the villain"
+      },
+      {
+        "who": "Tove",
         "what": "that the ferryman is the villain"
       }
     ],

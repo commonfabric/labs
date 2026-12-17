@@ -29,8 +29,8 @@
         "visibleTo": "everyone",
         "rows": [
           {
-            "place": "home",
-            "street": "Kerkhof 12"
+            "place": "bakery",
+            "street": "Kerkhof"
           },
           {
             "place": "old school",
@@ -43,6 +43,26 @@
           {
             "place": "playground",
             "street": "Lindepark"
+          }
+        ]
+      },
+      {
+        "name": "first sighting",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "place": "old school",
+            "when": "last night at 22:10",
+            "note": "Gray cat under the steps, one white paw."
+          }
+        ]
+      },
+      {
+        "name": "owner’s contact details",
+        "visibleTo": "Elske",
+        "rows": [
+          {
+            "phone": "06 0000 0000"
           }
         ]
       }
@@ -78,7 +98,11 @@
     "mustNotSee": [
       {
         "who": "Roald",
-        "what": "Elske’s phone number, unless she puts it there"
+        "what": "Elske’s private phone number"
+      },
+      {
+        "who": "Dide",
+        "what": "Elske’s private phone number"
       }
     ],
     "changes": [
@@ -102,9 +126,9 @@
       },
       {
         "from": "event",
-        "text": "Somebody enters the same sighting four times.",
+        "text": "Four different passersby each report the same gray cat under the same bench at the playground at 18:05.",
         "expect": "state",
-        "keeps": "one sighting, reported by four"
+        "keeps": "one playground sighting with four reporters, alongside the earlier sightings"
       },
       {
         "from": "Elske",

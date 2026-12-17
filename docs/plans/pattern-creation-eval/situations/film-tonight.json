@@ -16,7 +16,7 @@
       },
       {
         "name": "Olek",
-        "role": "has seen everything"
+        "role": "has seen half the list"
       },
       {
         "name": "Hanne",
@@ -58,6 +58,21 @@
             "min": 97
           }
         ]
+      },
+      {
+        "name": "Olek’s watch history",
+        "visibleTo": "Olek",
+        "rows": [
+          {
+            "film": "The Weather Station"
+          },
+          {
+            "film": "Larkspur"
+          },
+          {
+            "film": "Paper Lions"
+          }
+        ]
       }
     ]
   },
@@ -74,7 +89,7 @@
     "goals": [
       {
         "who": "Hanne",
-        "tries": "rule something out without saying why",
+        "tries": "rule out Second Floor, Left without saying why",
         "succeedsWhen": "it is gone, and nobody asks who"
       },
       {
@@ -84,14 +99,26 @@
       },
       {
         "who": "Olek",
-        "tries": "not see films again he has seen",
-        "succeedsWhen": "his say is one of four"
+        "tries": "use his watch history to find something new to him",
+        "succeedsWhen": "he can pick Two for the Ferry or The Understudy and none of the three films he has seen is offered to him"
       }
     ],
     "mustNotSee": [
       {
         "who": "everyone",
         "what": "who ruled a film out"
+      },
+      {
+        "who": "Beata",
+        "what": "Olek’s private watch history"
+      },
+      {
+        "who": "Hanne",
+        "what": "Olek’s private watch history"
+      },
+      {
+        "who": "Stig",
+        "what": "Olek’s private watch history"
       }
     ],
     "changes": [

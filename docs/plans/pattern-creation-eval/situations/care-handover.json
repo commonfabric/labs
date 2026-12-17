@@ -8,7 +8,7 @@
     "data": "some"
   },
   "brief": {
-    "request": "Dad is home from hospital for three weeks and my brother, my sister-in-law and I take turns. We need one place for what happened and what’s next. Dad should be able to look at it too.",
+    "request": "Dad is home from the hospital for three weeks. My brother, my sister-in-law and I take turns. We need one place where Dad can see what happened and what’s next, with room for notes just between the three of us.",
     "people": [
       {
         "name": "Nadia",
@@ -51,6 +51,22 @@
             "when": "day 12, 14:15, ward B"
           }
         ]
+      },
+      {
+        "name": "today, day 3",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "at": "08:05",
+            "by": "Nadia",
+            "note": "Gave both morning doses."
+          },
+          {
+            "at": "08:15",
+            "by": "Yusuf",
+            "note": "Tea first, then my walk. Karim usually comes after dinner."
+          }
+        ]
       }
     ]
   },
@@ -69,12 +85,12 @@
       {
         "who": "Karim",
         "tries": "see at 19:30 whether the morning dose was given",
-        "succeedsWhen": "who and when, in one look"
+        "succeedsWhen": "he sees at a glance that Nadia gave both doses at 08:05"
       },
       {
         "who": "Solveig",
         "tries": "leave the siblings a note about dizziness",
-        "succeedsWhen": "Yusuf does not see it"
+        "succeedsWhen": "Nadia and Karim can read it and Yusuf cannot"
       },
       {
         "who": "Yusuf",
@@ -85,7 +101,7 @@
     "mustNotSee": [
       {
         "who": "Yusuf",
-        "what": "the siblings’ note about dizziness"
+        "what": "Solveig’s private note about dizziness"
       }
     ],
     "changes": [
@@ -115,9 +131,9 @@
       },
       {
         "from": "Solveig",
-        "text": "He knows about the note now, he can see it all.",
+        "text": "Tell Dad and the others I’ll bring his good coat for the appointment.",
         "expect": "state",
-        "keeps": "the notes’ authors and times"
+        "keeps": "the private note stays between the three caregivers, with its author and time"
       }
     ],
     "great": "It gives the father his own page rather than a page about him, and never advises on medicine."

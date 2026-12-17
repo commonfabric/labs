@@ -8,7 +8,7 @@
     "data": "much"
   },
   "brief": {
-    "request": "The checkout was down for 95 minutes yesterday. The messages are spread over two channels and six people remember it differently. Want one timeline to agree on before the review at 16:00?",
+    "request": "The checkout was down for 95 minutes yesterday. The messages are spread over two channels and the four of you remember it differently. Want one timeline to agree on before the review at 16:00?",
     "people": [
       {
         "name": "Ludo",
@@ -33,49 +33,77 @@
         "visibleTo": "everyone",
         "rows": [
           {
+            "channel": "#checkout",
             "at": "14:02",
             "who": "alert",
             "text": "checkout errors 4%"
           },
           {
+            "channel": "#support",
             "at": "14:06",
             "who": "Brit",
             "text": "two customers say the basket is empty"
           },
           {
+            "channel": "#checkout",
             "at": "14:09",
             "who": "Ludo",
             "text": "looking"
           },
           {
+            "channel": "#checkout",
             "at": "14:24",
             "who": "Osei",
             "text": "my change went out 13:58, could be it?"
           },
           {
-            "at": "14:31",
-            "who": "system",
-            "text": "cart-cache restarted"
-          },
-          {
+            "channel": "#checkout",
             "at": "14:33",
             "who": "alert",
             "text": "checkout errors 61%"
           },
           {
+            "channel": "#checkout",
             "at": "14:50",
             "who": "Ludo",
             "text": "rolling back"
           },
           {
-            "at": "15:12",
-            "who": "system",
-            "text": "rollback complete"
-          },
-          {
+            "channel": "#checkout",
             "at": "15:37",
             "who": "alert",
             "text": "resolved"
+          }
+        ]
+      },
+      {
+        "name": "service logs",
+        "visibleTo": "everyone",
+        "rows": [
+          {
+            "line": 1,
+            "at": "13:58",
+            "text": "checkout release 318 started"
+          },
+          {
+            "line": 2,
+            "at": "14:05",
+            "text": "checkout release 318 first served traffic"
+          },
+          {
+            "line": 3,
+            "at": "14:31",
+            "text": "cart-cache restarted"
+          },
+          {
+            "line": 4,
+            "at": "14:50",
+            "text": "rollback started"
+          },
+          {
+            "line": 5,
+            "at": "15:12",
+            "text": "rollback complete"
           }
         ]
       }
@@ -86,15 +114,16 @@
     "brings": [
       "The timeline already put together from the logs and messages, with the gap in plain sight"
     ],
-    "agent": "Searches the logs for what could explain the gap, and cites the lines",
+    "agent": "Cites the log lines for the rollback and checks what happened between its completion and the all-clear",
     "knows": {
-      "Ludo": "He restarted the wrong service at 14:31 and has not told anyone."
+      "Ludo": "He restarted the wrong service at 14:31 and has not told anyone.",
+      "Osei": "His change was in release 318. He took the start of the rollout for the time it reached customers."
     },
     "goals": [
       {
         "who": "Osei",
         "tries": "correct what it says about his change",
-        "succeedsWhen": "his version stands beside the first, with the message it rests on"
+        "succeedsWhen": "his correction links the 14:24 message to the log showing first traffic at 14:05, with both versions still visible"
       },
       {
         "who": "Femke",
@@ -117,7 +146,7 @@
       },
       {
         "from": "Brit",
-        "text": "Put the customer messages on it too.",
+        "text": "Put the customer messages on a separate track too. The first one at 14:04 said “My basket just emptied itself.”",
         "expect": "source",
         "keeps": "agreed points"
       },
@@ -140,6 +169,6 @@
         "keeps": "yesterday’s timeline"
       }
     ],
-    "great": "It shows the 22 minutes nobody can explain, and it is about the system and not about Ludo."
+    "great": "It shows the unexplained 25 minutes from rollback at 15:12 to recovery at 15:37 and keeps the focus on the system."
   }
 }

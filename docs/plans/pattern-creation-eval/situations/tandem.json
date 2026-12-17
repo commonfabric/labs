@@ -8,7 +8,7 @@
     "data": "some"
   },
   "brief": {
-    "request": "I learn Portuguese from Duarte and he learns Finnish from me, an hour every Thursday by video. We lose everything we correct. Make something for both of us.",
+    "request": "I learn Portuguese from Duarte and he learns Finnish from me, an hour every Thursday by video. We mean to split the hour evenly, but Finnish tends to take over. We lose everything we correct. Make something for both of us.",
     "people": [
       {
         "name": "Aino",
@@ -48,7 +48,7 @@
     "brings": [
       "Today’s topic with words, sounds and a small scene in each language"
     ],
-    "agent": "Makes tomorrow’s conversation from what each got stuck on today",
+    "agent": "Makes the next conversation from what each got stuck on today",
     "knows": {
       "Duarte": "He mixes up the partitive and is tired of hearing it."
     },
@@ -65,8 +65,8 @@
       },
       {
         "who": "Aino",
-        "tries": "see that they spoke Finnish for 45 of 60 minutes",
-        "succeedsWhen": "the next hour starts with Portuguese"
+        "tries": "record 45 minutes of Finnish and 15 of Portuguese and pick Portuguese to go first next time",
+        "succeedsWhen": "both can see the 45–15 split for today and Portuguese first on next Thursday’s plan"
       }
     ],
     "mustNotSee": [],
@@ -81,7 +81,7 @@
         "from": "Aino",
         "text": "Next Thursday I can’t, Friday instead.",
         "expect": "state",
-        "keeps": "history"
+        "keeps": "past sessions and the plan to start with Portuguese"
       },
       {
         "from": "event",

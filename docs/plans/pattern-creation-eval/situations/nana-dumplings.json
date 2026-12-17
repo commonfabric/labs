@@ -8,7 +8,7 @@
     "data": "some"
   },
   "brief": {
-    "request": "I wrote down what Nana did while she made her dumplings on Sunday. Turn my notes into something I can cook from next weekend with my brother, who has never made them.",
+    "request": "I wrote down what Nana did while she made her dumplings on Sunday. That batch fed four. Make a recipe I can share with Nana and my brother so he and I can cook from it next weekend. It’ll be his first try.",
     "people": [
       {
         "name": "Jun",
@@ -42,7 +42,7 @@
           },
           {
             "at": "10:30",
-            "text": "cabbage salted, squeezed in a cloth, 2 times. She says everybody forgets the second"
+            "text": "cabbage salted, squeezed in a cloth, 2 times. She says everybody forgets the second and then the filling gets watery"
           },
           {
             "at": "10:50",
@@ -78,7 +78,7 @@
       {
         "who": "Jun",
         "tries": "make it for eight instead of four",
-        "succeedsWhen": "the amounts change and Nana’s sayings do not"
+        "succeedsWhen": "the recipe calls for 960 g of flour, 520 ml of water and 800 g of pork, with Nana’s sayings unchanged"
       },
       {
         "who": "Wei",

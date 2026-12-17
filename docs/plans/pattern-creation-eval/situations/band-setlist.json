@@ -8,7 +8,7 @@
     "data": "much"
   },
   "brief": {
-    "request": "We play the Lantern Hall on Saturday, exactly 35 minutes with changeover. Four of us argue about the set. Make something to settle it and then to play from.",
+    "request": "We play the Lantern Hall on Saturday. We get exactly 35 minutes, including one five-minute changeover. Our song lengths are in decimal minutes. Four of us argue about the set. Make something to settle it and then to play from.",
     "people": [
       {
         "name": "Roux",
@@ -120,8 +120,8 @@
     "goals": [
       {
         "who": "Cass",
-        "tries": "put Low Tide and Glasshouse next to each other",
-        "succeedsWhen": "the order changes for all four"
+        "tries": "make a set from the first seven songs and put Low Tide and Glasshouse together",
+        "succeedsWhen": "all four see the new order and a total of 35 minutes, including the changeover"
       },
       {
         "who": "Ode",
@@ -130,17 +130,17 @@
       },
       {
         "who": "Roux",
-        "tries": "see that her two high songs are not adjacent",
-        "succeedsWhen": "a clash is visible while ordering"
+        "tries": "keep the high songs apart, whichever of the four make the set",
+        "succeedsWhen": "every adjacent pair of high songs stands out as she rearranges the set, and the warning clears when she separates them"
       }
     ],
     "mustNotSee": [],
     "changes": [
       {
         "from": "event",
-        "text": "The venue writes: doors late, the set is now 28 minutes.",
+        "text": "Doors are running late. You have 28 minutes including the same five-minute changeover.",
         "expect": "state",
-        "keeps": "the order; the overrun is shown, nothing is cut for them"
+        "keeps": "the 35-minute set in order, with the seven-minute overrun visible and no songs cut"
       },
       {
         "from": "Milo",

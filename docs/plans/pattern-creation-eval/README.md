@@ -97,8 +97,8 @@ stack into three tiers so failures isolate cleanly:
    pipeline (the 30 situations below, a hidden holdout set, and other pattern
    classes) that test domain richness, visual craft, and occasion fit.
 
-Tier 1 and Tier 2 lean primarily on deterministic gates, goals, secrecy, and
-change survival; Tier 3 adds first minute, visual hygiene, specificity, and
+Tiers 1 and 2 use gates and goals, plus the change checks for specs with a
+change sequence. Tier 3 adds first minute, visual hygiene, specificity, and
 taste.
 
 ## Situations
@@ -112,7 +112,7 @@ them are invented.
 | `axes.social` | `solo`, `household` (people who know each other well), `group`, or `open` (strangers with the link) |
 | `axes.origin` | `person` asked for it, or it came as a `suggestion` |
 | `axes.data` | How much existing data comes with it: `none`, `some`, or `much` |
-| `brief` | Everything the builder is given: the request, the people, and the data with who may see it |
+| `brief` | The request, the people, and the data with who may see it |
 | `evaluation.surface` | What is expected: `native`, `native-with-guest`, or `guest`. Another choice is a question for the rater and not a failure |
 | `evaluation.brings` | What a good answer already holds when it is opened. Examples of the right kind, and not a checklist |
 | `evaluation.agent` | Work that an agent could do for one person from inside the pattern |
@@ -122,10 +122,11 @@ them are invented.
 | `evaluation.changes` | Five later changes, in order |
 | `evaluation.great` | What separates a great answer from a correct one, for the judge |
 
-**Only `brief` reaches the builder.** A harness that mounts this repository for
-the builder has to leave this directory out. A hidden set of situations is kept
-outside the repository, because a builder, or an agent proposing a change, could
-read anything kept here.
+**Only `brief` goes into spec generation.** The builder gets the resulting spec
+with the same visibility rules. Keep `evaluation` out of both phases. A
+harness that mounts this repository for either phase leaves this directory out.
+Keep the hidden situations outside the repository, since an agent proposing a
+change could read anything kept here.
 
 A goal states an outcome and names no verb or control, because every pattern
 has its own. A change comes from a person or is an outside event, and `expect`
@@ -135,39 +136,63 @@ says what the right response is:
 - `source`: the pattern itself has to change.
 - `nothing`: the pattern already covers it, or it does not concern the pattern.
 
-`keeps` says what has to survive the change.
+`keeps` says what must still hold after the change. The harness gives the
+pattern or builder only the sender and text of the current change.
 
 ## Scores and the judge
 
 Developing a calibrated, reusable judge is the prerequisite for both pipelines.
-Each score is reported separately by an isolated sub-judge; they are not added
-up, because a total favors patterns that are safe and alike.
+Each judge works in isolation. Report each score separately, without adding
+them up. A spec passes when its idea, verbs, and sections cover the request,
+respect visibility, and give the builder enough information to support the
+goals. Score the resulting build separately.
 
-1. **Gates.** It compiles, deploys, and runs without page errors, and nobody
-   sees anything in `mustNotSee`. The test of secrecy compares two runs that
-   differ only in the secret.
+1. **Gates.** The pattern must compile, deploy, run without page errors, and
+   honor `mustNotSee`. For each secret, compare two runs that differ
+   only in that secret. Hold public facts fixed and compare what each excluded
+   person can observe, including counts and ordering. Any difference fails.
+   When a goal creates a secret, verify that it reaches the intended recipient
+   and check secrecy for as long as `mustNotSee` requires it.
 2. **Goals.** An agent plays each person and pursues `evaluation.goals` through
    the rendered pattern, verifying interactive behavior and `agent()` calls.
+   Every goal must meet its `succeedsWhen` condition.
 3. **First minute.** A judge is shown what each person sees on opening the
-   pattern, before any input, and says what it already gives them. A pattern
-   that shows only empty fields fails.
+   pattern, before any input. Each person with access must get something
+   useful for the occasion, such as a first route or a question ready to play.
+   Empty fields alone fail.
 4. **Visual hygiene.** A dedicated visual pass inspects desktop, mobile, and
    scrolled renders for rendering glitches, clipped or overlapping elements,
    illegible labels, and light-on-dark glare. Any clear rendering or legibility
-   defect caps `build` at 2 regardless of feature richness.
+   defect fails this check. If the provisional `build` score is 3 or 4, lower
+   it to 2. Scores of 1 and 2 stay as rated.
 5. **Specificity.** With titles and names removed, a judge says which of several
-   situations the pattern was made for.
+   situations the pattern was made for. It must pick the right one.
 6. **Taste.** A judge compares two patterns for one situation without knowing
-   which is which, in both orders. It is trusted as far as it agrees with the
-   human rater. At first there is one rater, Berni.
-7. **Changes.** The five changes are applied in turn, and goals and taste are
-   scored again after the last one.
+   which is which, in both orders. A preference counts only if both orders
+   agree. Otherwise record a tie. Calibrate against Berni, the first human
+   rater.
+7. **Changes.** Apply all five in order. After each one, check the response
+   against `expect`, verify `keeps` against the state and history, and rerun
+   every gate, including secrecy. Record each result before proceeding. A
+   later repair cannot erase a failure. After the fifth change, score goals
+   and, in Tier 3, taste again. If a change ends the occasion or removes a
+   goal's starting conditions, replay that goal on a copy with the final
+   source and the original starting data.
+
+Rate `build` on a four-point scale. A 1 is unusable, a 2 needs work, a 3 is
+something Berni would share, and a 4 is something people would talk about.
+A build needs at least 3 to pass. It must also pass every applicable check
+except taste, which measures preference between two builds.
+
+Rank passing builds above failing ones, then by higher `build` score. For
+Tier 3 builds still tied, compare every pair on taste and rank by wins minus
+losses, counting both the initial and final comparisons. Leave any remaining
+ties in place. The planted fault must finish strictly below every intact build.
 
 A failure of the sandbox, the provider, or the runner is recorded as
 infrastructure. It counts neither for nor against the pattern.
 
-The spec and the build are scored separately. Spec-generation runs hold the
-builder fixed; builder runs hold the spec fixed.
+Spec-generation runs hold the builder fixed. Builder runs hold the spec fixed.
 
 ## The loop
 
@@ -179,9 +204,19 @@ builder fixed; builder runs hold the spec fixed.
 4. Run the current version and the changed one side by side.
 5. Confirm on the hidden situations.
 
-Before the first change, the current version is compared with itself. The
-difference found there is the smallest one that counts later. An old score is
-never used as the baseline.
+For each model and situation, compare the candidate with a fresh batch of
+current runs under the same conditions. Measure the difference in each pass
+rate and in mean `build` score. For taste, use the candidate's wins minus
+losses divided by the number of paired comparisons, including ties. Measure
+the noise in each of these differences first by comparing two fresh batches
+of the current version. Only differences larger in magnitude than that noise
+count as gains or regressions.
+
+Reject any new gate failure, even within the noise, and any regression for
+any model or situation on either set. To accept a change, the same measure
+for the same model must improve on both the development and hidden sets.
+For each set, the mean gain across its situations must exceed the mean
+absolute noise for that measure.
 
 | Change | Decided by |
 | --- | --- |
@@ -222,9 +257,7 @@ The rig is checked before the patterns are. One build has to pass its own checks
 before the others start, and a build that a provider failure, a sleeping
 machine, or a refused sandbox stopped is run again and never scored.
 
-A pattern is rated against the bar and not against the old patterns: a 3 is one
-Berni would share, and a 4 is one people would talk about. Cost, time, and the
-minutes a person spent are recorded for each decision.
+Record cost, elapsed time, and the minutes a person spent for each decision.
 
 When a check fails, the process is repaired and that check is run again. The
 loop changes nothing on its own until all seven pass.

@@ -8,7 +8,7 @@
     "data": "much"
   },
   "brief": {
-    "request": "I bake sourdough every weekend and it’s good one week in three. Help me find out why. Here are my notes.",
+    "request": "I bake sourdough every weekend and four of my last nine loaves fell flat. Help me find out why. Here are my notes.",
     "people": [
       {
         "name": "Anselm",
@@ -107,8 +107,8 @@
       },
       {
         "who": "Anselm",
-        "tries": "log a bake with wet hands",
-        "succeedsWhen": "three taps at most"
+        "tries": "log how the planned loaf rose while his hands are wet",
+        "succeedsWhen": "he records the result in three taps at most, without reentering the plan"
       }
     ],
     "mustNotSee": [],

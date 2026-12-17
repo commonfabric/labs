@@ -8,7 +8,7 @@
     "data": "some"
   },
   "brief": {
-    "request": "Fenna and I used to run together. Now she’s 600 km away. Something that keeps us both going, please, but no leaderboard.",
+    "request": "Fenna and I used to run together along the canals in Amsterdam. Now she lives in Berlin and I’m still here. Something that keeps us both going, please, but no leaderboard.",
     "people": [
       {
         "name": "Maceo",
@@ -61,7 +61,7 @@
       {
         "who": "Fenna",
         "tries": "log two kilometers and feel it counted",
-        "succeedsWhen": "the page gives it the same weight as his eleven"
+        "succeedsWhen": "her run counts as much toward their shared goal as his 11.5 km"
       },
       {
         "who": "Maceo",
