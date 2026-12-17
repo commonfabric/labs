@@ -6144,3 +6144,36 @@ export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
         }));
     }
 }
+
+#[test]
+fn string_operations_keep_enum_inputs_in_the_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { result: RESULT }[] };
+type Event = { mode: "open" | "closed"; other: "archived" | "open" | "closed" };
+const add = handler<Event, State>(({ mode, other }, s) => {
+  const draft: { mode?: "open" | "closed" } = { mode };
+  s.items.push({ result: EXPR });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    for (ty, expr) in [
+        ("string", "draft.mode ?? String(other)"),
+        ("boolean", "mode === other"),
+        ("boolean", "mode !== other"),
+        ("boolean", "mode.includes(other)"),
+        ("string", "mode + other"),
+        ("string", "`${mode}:${other}`"),
+        ("string", "mode.replace(/open/, other)"),
+    ] {
+        let (compiled, _) = accepted(&request(
+            &source.replace("RESULT", ty).replace("EXPR", expr),
+        ));
+        assert!(
+            compiled.flows.iter().any(|flow| {
+                flow.sink == "write to items"
+                    && flow.value.iter().any(|input| input.read == "mode")
+                    && flow.value.iter().any(|input| input.read == "other")
+            }),
+            "{expr}"
+        );
+    }
+}

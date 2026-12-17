@@ -1089,7 +1089,8 @@ impl<'a> Lower<'a, '_> {
             }
             Expression::BinaryExpression(b) => {
                 let left = self.expr(f, &b.left)?;
-                let right = if let TypeDef::Enum { cases } = &self.plan.types[left.ty.0 as usize]
+                let right = if matches!(b.operator.as_str(), "===" | "!==")
+                    && let TypeDef::Enum { cases } = &self.plan.types[left.ty.0 as usize]
                     && let Expression::StringLiteral(l) = b.right.get_inner_expression()
                 {
                     let name = crate::frontend::literal(l);
@@ -1219,8 +1220,7 @@ impl<'a> Lower<'a, '_> {
                 self.text_operation(f, &m.object, LibraryOpId::TEXT_VERSION, &[], s)
             }
             Expression::StaticMemberExpression(m) if m.property.name == "length" => {
-                let v = self.expr(f, &m.object)?;
-                let v = self.present(f, v)?;
+                let v = self.method_operand(f, &m.object)?;
                 if matches!(self.plan.types[v.ty.0 as usize], TypeDef::Record { .. })
                     && let Ty::Tuple(items) = self
                         .graph
@@ -1320,8 +1320,7 @@ impl<'a> Lower<'a, '_> {
                             ));
                         }
                     };
-                    let receiver = self.expr(f, m.object())?;
-                    let mut args = vec![self.present(f, receiver)?];
+                    let mut args = vec![self.method_operand(f, m.object())?];
                     if op == Op::StringNormalize && c.arguments.is_empty() {
                         args.push(self.literal(
                             f,
@@ -1353,7 +1352,7 @@ impl<'a> Lower<'a, '_> {
                     {
                         let regex = self.regex(f, search)?;
                         args.push(
-                            self.expr(
+                            self.method_operand(
                                 f,
                                 repl.as_expression()
                                     .ok_or_else(|| f.fail("expected replacement"))?,
@@ -1362,12 +1361,10 @@ impl<'a> Lower<'a, '_> {
                         return Ok(self.library_regex(f, Op::RegExpReplace, ty, args, Some(regex)));
                     }
                     for arg in &c.arguments {
-                        let value = self.expr(
-                            f,
-                            arg.as_expression()
-                                .ok_or_else(|| f.fail("use positional arguments"))?,
-                        )?;
-                        args.push(self.present(f, value)?);
+                        let expr = arg
+                            .as_expression()
+                            .ok_or_else(|| f.fail("use positional arguments"))?;
+                        args.push(self.method_operand(f, expr)?);
                     }
                     return Ok(self.library(f, op, ty, args));
                 }
@@ -1635,6 +1632,20 @@ impl<'a> Lower<'a, '_> {
         ))
     }
 
+    pub(super) fn method_operand(&mut self, f: &mut Frame, e: &'a Expression<'a>) -> Result<Value> {
+        let value = self.expr(f, e)?;
+        let value = self.present(f, value)?;
+        self.widen_enum(f, value)
+    }
+
+    pub(super) fn widen_enum(&mut self, f: &mut Frame, value: Value) -> Result<Value> {
+        if matches!(self.plan.types[value.ty.0 as usize], TypeDef::Enum { .. }) {
+            self.stringify(f, value)
+        } else {
+            Ok(value)
+        }
+    }
+
     pub(super) fn stringify(&mut self, f: &mut Frame, value: Value) -> Result<Value> {
         Ok(match self.plan.types[value.ty.0 as usize] {
             TypeDef::String => value,
@@ -1707,16 +1718,11 @@ impl<'a> Lower<'a, '_> {
         {
             return self.compare_optional(f, a, op, b);
         }
-        let (a, b) = match (
-            &self.plan.types[a.ty.0 as usize],
-            &self.plan.types[b.ty.0 as usize],
-        ) {
-            (TypeDef::Enum { .. }, TypeDef::String) | (TypeDef::String, TypeDef::Enum { .. })
-                if matches!(op, "===" | "!==") =>
-            {
-                (self.stringify(f, a)?, self.stringify(f, b)?)
-            }
-            _ => (a, b),
+        // Tags are comparable only within the same enum.
+        let (a, b) = if a.ty == b.ty && matches!(op, "===" | "!==") {
+            (a, b)
+        } else {
+            (self.widen_enum(f, a)?, self.widen_enum(f, b)?)
         };
         let (left, right) = (a.id, b.id);
         if self.plan.types[a.ty.0 as usize] == TypeDef::String && a.ty == b.ty {

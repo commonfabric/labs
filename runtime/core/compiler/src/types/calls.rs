@@ -256,6 +256,7 @@ impl<'a> Checker<'a, '_> {
                             _ => T::String,
                         })
                     }
+                    "String" if t.string_enum() => Ok(T::String),
                     "String" if matches!(t, T::Principal) => {
                         Err(self.error(s, "use cf-principal to display a principal"))
                     }
@@ -1145,7 +1146,8 @@ impl<'a> Checker<'a, '_> {
                         }
                     }
                     'r' => {
-                        if !matches!(self.expr(x, None)?.wide(), T::String | T::Regex) {
+                        let ty = self.expr(x, None)?;
+                        if !ty.string_enum() && !matches!(ty.wide(), T::String | T::Regex) {
                             return Err(
                                 self.error(x.span(), "expected string or regular expression")
                             );

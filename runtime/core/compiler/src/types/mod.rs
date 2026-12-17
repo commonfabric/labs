@@ -179,6 +179,9 @@ impl Ty {
             _ => self.clone(),
         }
     }
+    fn string_enum(&self) -> bool {
+        matches!(self, Self::Union(items) if items.iter().all(|item| matches!(item, Self::Literal(_))))
+    }
     pub(crate) fn printable(&self) -> bool {
         match self {
             Self::Union(items) => items.iter().all(Self::printable),
@@ -285,7 +288,7 @@ impl Ty {
             Self::Int => "Int",
             Self::Literal(_) | Self::String => "String",
             Self::Text => "Text",
-            Self::Union(xs) if xs.iter().all(|x| matches!(x, T::Literal(_))) => "Enum",
+            Self::Union(_) if self.string_enum() => "Enum",
             Self::Union(_) => "Union",
             Self::Record(_) | Self::Tuple(_) => "Record",
             Self::Row(..) | Self::Ref(_) => "Row",

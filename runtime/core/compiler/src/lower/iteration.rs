@@ -933,7 +933,7 @@ impl<'a> Lower<'a, '_> {
             }
             (Ty::Regex, "test") => {
                 let id = self.regex(f, m.object())?;
-                let v = self.expr(f, args[0])?;
+                let v = self.method_operand(f, args[0])?;
                 return Ok(f.push(
                     bool_ty,
                     Operation::Library {
@@ -1201,7 +1201,8 @@ impl<'a> Lower<'a, '_> {
         if let Some((op, result)) = library {
             let mut values = vec![array];
             for e in args {
-                values.push(self.expr(f, e)?)
+                let value = self.expr(f, e)?;
+                values.push(self.widen_enum(f, value)?);
             }
             return Ok(self.library(f, op, result, values));
         }

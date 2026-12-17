@@ -94,14 +94,29 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
-    /// Resolves a bare collection's delivered references under the same session
-    /// and display clearances as the query that returned them.
     fn project_references(
         &self,
         plan: &commonfabric_core_exec::VerifiedPlan,
         source: &Pattern,
         names: &Map<String, Shape>,
         items: &[Datum],
+        labels: &mut LabelDictionary,
+    ) -> Result<Json> {
+        items
+            .iter()
+            .map(|item| self.project_reference(plan, source, names, item, labels))
+            .collect::<Result<_>>()
+            .map(Json::Array)
+    }
+
+    /// Resolves a delivered row reference under the same session
+    /// and display clearances as the query that returned it.
+    fn project_reference(
+        &self,
+        plan: &commonfabric_core_exec::VerifiedPlan,
+        source: &Pattern,
+        names: &Map<String, Shape>,
+        item: &Datum,
         labels: &mut LabelDictionary,
     ) -> Result<Json> {
         let bindings = Default::default();
@@ -114,42 +129,32 @@ impl Snapshot {
             &bindings,
             &authority,
         );
-        let mut result = Vec::with_capacity(items.len());
-        for item in items {
-            let Value::Reference(commonfabric_core_exec::Reference::Row(key)) = &*item.value else {
-                return Err("expected a row reference".into());
-            };
-            let relation = &plan.relations[&key.relation];
-            let ids = source
-                .names
-                .get(&ScopeName::Field(key.relation.0))
-                .ok_or("missing row names")?;
-            let selected = names
-                .keys()
-                .map(|name| {
-                    let &id = ids.get(name).ok_or("missing row column")?;
-                    Ok(FieldUse {
-                        relation: key.relation,
-                        field: FieldId(id),
-                    })
+        let Value::Reference(commonfabric_core_exec::Reference::Row(key)) = &*item.value else {
+            return Err("expected a row reference".into());
+        };
+        let relation = &plan.relations[&key.relation];
+        let ids = source
+            .names
+            .get(&ScopeName::Field(key.relation.0))
+            .ok_or("missing row names")?;
+        let selected = names
+            .keys()
+            .map(|name| {
+                let &id = ids.get(name).ok_or("missing row column")?;
+                Ok(FieldUse {
+                    relation: key.relation,
+                    field: FieldId(id),
                 })
-                .collect::<Result<PlanKeys<_>>>()?;
-            let row = views::pack_reference(&evaluator, &self.display, key, labels, &selected)
-                .map_err(debug)?;
-            let mut values = PlanTable::new();
-            for (&id, field) in &row.fields {
-                let ty = &relation.fields[&FieldId(id)].ty;
-                values.insert(id, field.restore(plan, ty, labels).map_err(debug)?);
-            }
-            result.push(value::project_columns(
-                plan,
-                relation.row_type,
-                names,
-                ids,
-                &values,
-            )?);
+            })
+            .collect::<Result<PlanKeys<_>>>()?;
+        let row = views::pack_reference(&evaluator, &self.display, key, labels, &selected)
+            .map_err(debug)?;
+        let mut values = PlanTable::new();
+        for (&id, field) in &row.fields {
+            let ty = &relation.fields[&FieldId(id)].ty;
+            values.insert(id, field.restore(plan, ty, labels).map_err(debug)?);
         }
-        Ok(Json::Array(result))
+        value::project_columns(plan, relation.row_type, names, ids, &values)
     }
 }
 
@@ -803,22 +808,27 @@ impl Runner<'_> {
             _ => (shape, false),
         };
         // A stored row and a record window export their columns individually.
-        // A single record-valued column can itself be the whole mapped item.
+        // A single column can also carry a whole record or a reference to it.
         let column = out.fields.values().next();
-        let single_record = out.fields.len() == 1
+        let whole_item = out.fields.len() == 1
+            && !plan.relations.values().any(|r| r.row_type == out.row_type)
             && column.is_some_and(|c| {
                 c.name == out.name
-                    && matches!(plan.types[c.ty.ty.0 as usize], TypeDef::Record { .. })
-            })
-            && !plan.relations.values().any(|r| r.row_type == out.row_type)
-            && !matches!(operator, Operator::Window { .. });
+                    && match plan.types[c.ty.ty.0 as usize] {
+                        TypeDef::Reference {
+                            kind: RefKind::RowRef { .. },
+                        } => true,
+                        TypeDef::Record { .. } => !matches!(operator, Operator::Window { .. }),
+                        _ => false,
+                    }
+            });
         let ids = out
             .fields
             .values()
             .map(|c| (text(&c.name.current), c.field.0))
             .collect();
         let mut project = |row: &OutputRow| {
-            if !single_record && let Shape::Record(names) = item {
+            if !whole_item && let Shape::Record(names) = item {
                 return value::project_columns(
                     &plan,
                     out.row_type,
@@ -830,6 +840,13 @@ impl Runner<'_> {
             let column = column.ok_or("missing output field")?;
             let ty = column.ty.ty;
             let datum = row.field(column.field).map_err(debug)?;
+            if let Shape::Record(names) = item
+                && let TypeDef::Reference {
+                    kind: RefKind::RowRef { .. },
+                } = plan.types[ty.0 as usize]
+            {
+                return snap.project_reference(&plan, source, names, datum, &mut self.labels);
+            }
             if let (Shape::Array(inner), Value::Array(items), TypeDef::Array { element }) =
                 (item, &*datum.value, &plan.types[ty.0 as usize])
                 && let Shape::Record(names) = inner.as_ref()

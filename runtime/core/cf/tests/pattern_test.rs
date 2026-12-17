@@ -2155,3 +2155,174 @@ export const writes = test("optional write policy", t => {
     );
     run(dir.path(), &["main.test.ts"], 0);
 }
+
+#[test]
+fn coalesces_an_optional_draft_enum_with_a_string() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { title: string }[] };
+const add = handler<{}, State>((_, s) => {
+  const mode = "open";
+  const draft: { mode?: "open" | "closed" } = { mode };
+  s.items.push({ title: draft.mode ?? "fallback" });
+});
+const absent = handler<{}, State>((_, s) => {
+  const draft: { mode?: "open" | "closed" } = {};
+  s.items.push({ title: draft.mode ?? "fallback" });
+});
+export default pattern((s: PatternState<State>) => ({
+  add: add(s), absent: absent(s), items: s.items,
+}));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("draft defaults", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sends(app.absent, {}),
+    ada.sees(app.items, [{ title: "open" }, { title: "fallback" }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn compares_distinct_enums_by_their_strings() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: {
+  same: boolean; different: boolean; sameClosed: boolean; differentClosed: boolean;
+}[] };
+const add = handler<{}, State>((_, s) => {
+  const a: { mode: "open" | "closed" } = { mode: "open" };
+  const b: { mode: "archived" | "open" | "closed" } = { mode: "open" };
+  const c: { mode: "archived" | "open" | "closed" } = { mode: "closed" };
+  s.items.push({
+    same: a.mode === b.mode,
+    different: b.mode !== a.mode,
+    sameClosed: a.mode === c.mode,
+    differentClosed: c.mode !== a.mode,
+  });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("distinct modes", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{
+      same: true, different: false, sameClosed: false, differentClosed: true,
+    }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn string_operations_use_the_enum_case_text() {
+    let dir = scenario(
+        r#"import { handler, pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: {
+  found: boolean; contains: boolean; size: number; title: string; prefix: string;
+  template: string; replaced: string; padded: string; matched: boolean;
+}[] };
+const add = handler<{}, State>((_, s) => {
+  const a: { mode: "open" | "closed" } = { mode: "open" };
+  s.items.push({
+    found: "open".includes(a.mode),
+    contains: a.mode.includes("pen"),
+    size: a.mode.length,
+    title: a.mode + "!",
+    prefix: "!" + a.mode,
+    template: `[${a.mode}]`,
+    replaced: a.mode.replace(a.mode, "done"),
+    padded: a.mode.padEnd(6, a.mode),
+    matched: /^op/.test(a.mode),
+  });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("string operands", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{
+      found: true, contains: true, size: 4, title: "open!", prefix: "!open",
+      template: "[open]", replaced: "done", padded: "openop", matched: true,
+    }]),
+  ];
+});"#,
+    );
+    run(dir.path(), &["main.test.ts"], 0);
+}
+
+#[test]
+fn copied_row_references_preserve_optional_fields() {
+    let dir = scenario(
+        r#"import { pattern, PatternState } from "@commonfabric/pattern-language";
+type State = { items: { note?: string }[] };
+export default pattern((s: PatternState<State>) => ({ copies: [...s.items] }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const rows = test("copied rows", t => {
+  const ada = t.owner("Ada");
+  const app = List({ items: [{ note: "A" }] });
+  return [
+    ada.sees(app.copies, [{ note: "A" }]),
+    ada.sees(app.copies, [{ note: undefined }]),
+  ];
+});"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let failure = &report["tests"][0]["failure"];
+    assert_eq!(
+        failure["step"],
+        "ada.sees(app.copies, [{ note: undefined }])"
+    );
+    assert!(
+        failure["detail"]
+            .as_str()
+            .unwrap()
+            .contains(r#"[0].note: stated null, read "A""#),
+        "{report}"
+    );
+}
+
+#[test]
+fn copied_row_references_protect_optional_field_presence() {
+    let dir = scenario(
+        r#"import { Confidential, pattern, PatternState, Principal, UserRole } from "@commonfabric/pattern-language";
+type State = {
+  recipient: Principal;
+  items: { note?: Confidential<string, readonly [UserRole<"recipient">]> }[];
+};
+export default pattern((s: PatternState<State>) => ({ copies: [...s.items] }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const access = test("copied row access", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = List({ recipient: ada, items: [{ note: "private" }] });
+  return [
+    ada.sees(app.copies, [{ note: "private" }]),
+    ben.sees(app.copies, [{ note: undefined }]),
+  ];
+});"#,
+    );
+    let report: Value =
+        serde_json::from_str(&run(dir.path(), &["--json", "main.test.ts"], 1)).unwrap();
+    let failure = &report["tests"][0]["failure"];
+    assert_eq!(failure["detail"], "Refused", "{report}");
+    assert_eq!(
+        failure["step"],
+        "ben.sees(app.copies, [{ note: undefined }])"
+    );
+}

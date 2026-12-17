@@ -1067,10 +1067,15 @@ impl<'a> Lower<'a, '_> {
         };
         let first = if absent_ref {
             keep.push(ty, Operation::OptionalNone, Trace::new())
-        } else if op == "??" && left.ty != ty {
-            keep.push(ty, Operation::OptionalGet { value: left.id }, left.trace)
         } else {
-            self.cast_value(&mut keep, left, ty, expression.left.span())?
+            let value = if op == "??"
+                && let TypeDef::Optional { value } = self.plan.types[left.ty.0 as usize]
+            {
+                keep.push(value, Operation::OptionalGet { value: left.id }, left.trace)
+            } else {
+                left
+            };
+            self.cast_value(&mut keep, value, ty, expression.left.span())?
         };
         let other = self.cast_value(&mut evaluate, other, ty, right.span())?;
         if !f.pure {
