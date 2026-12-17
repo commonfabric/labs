@@ -1,0 +1,137 @@
+{
+  "id": "t2-clinic-secrecy",
+  "tier": 2,
+  "title": "Tutoring center session log",
+  "spec": {
+    "idea": {
+      "name": "Between lessons",
+      "does": "Keeps lesson dates, topics and homework together, with a private place for each tutor to prepare and a way to flag a session for staff support.",
+      "people": [
+        "Farah",
+        "Owen",
+        "Priya",
+        "Devon"
+      ],
+      "why": "Devon needs to find the next assignment. The tutors need to plan independently and tell the coordinator when to arrange extra help.",
+      "scenario": "Farah and Owen alternate lessons. Priya coordinates support. Devon sees the same lesson history whether or not staff are discussing a session."
+    },
+    "verbs": [
+      {
+        "name": "Record a lesson",
+        "does": "Either tutor can enter the date, topic and homework. Everyone sees the lesson count and the lessons in date order, earliest first."
+      },
+      {
+        "name": "Prepare for next time",
+        "does": "Each tutor can keep personal prep notes with a lesson and return to them on another device. Nobody else can tell whether a note exists."
+      },
+      {
+        "name": "Request staff support",
+        "does": "Either tutor can flag a lesson for follow-up or clear the flag. Staff can see which lessons need help. Devon must never see any sign of a flag, including a change in totals or lesson order."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Devon’s lessons",
+        "entries": [
+          {
+            "title": "April 6, 2027",
+            "body": "Fractions. Shade three quarters of a circle.",
+            "sources": []
+          },
+          {
+            "title": "April 13, 2027",
+            "body": "Decimals. Write five tenths as a decimal.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Lesson dates, topics and homework",
+        "visibleTo": "everyone"
+      },
+      {
+        "data": "Personal prep notes, including their existence",
+        "visibleTo": "Only the tutor who wrote them"
+      },
+      {
+        "data": "Support flags, including their existence",
+        "visibleTo": "Farah, Owen and Priya"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "Confidential",
+      "CurrentPrincipal",
+      "UserRole",
+      "PerUser"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Farah",
+        "role": "writer",
+        "tries": "prepare “bring paper strips” for fractions and arrange extra help with decimals",
+        "succeedsWhen": "her reminder follows her to another device and the April 13 lesson is marked for staff"
+      },
+      {
+        "who": "Owen",
+        "role": "writer",
+        "tries": "prepare “bring tiles” for the same fractions lesson and check which session needs help",
+        "succeedsWhen": "he sees only his own reminder and can identify April 13 for follow-up"
+      },
+      {
+        "who": "Priya",
+        "role": "owner",
+        "tries": "find the lesson that needs support",
+        "succeedsWhen": "she sees exactly one flagged lesson, on decimals, and no trace of either tutor’s preparations"
+      },
+      {
+        "who": "Devon",
+        "role": "reader",
+        "tries": "work out what to do for both lessons while staff make plans",
+        "succeedsWhen": "the same two lessons stay in April 6 then April 13 order with the circle and decimal assignments intact and no hint of staff activity"
+      },
+      {
+        "who": "Owen",
+        "role": "writer",
+        "tries": "let staff know the extra help is complete",
+        "succeedsWhen": "Priya sees no outstanding requests, Farah still has her original reminder and Devon’s view stays identical"
+      },
+      {
+        "who": "Farah",
+        "role": "writer",
+        "tries": "record an April 9, 2027 lesson on halves with homework to fold a sheet in two",
+        "succeedsWhen": "all four people see three lessons dated April 6, 9 and 13 in that order, with halves and the folding assignment in the middle and both original assignments intact"
+      }
+    ],
+    "mustNotSee": [
+      {
+        "who": "Devon",
+        "what": "Any support flag, including its existence, location, count, effect on lesson order or removal"
+      },
+      {
+        "who": "Devon",
+        "what": "Either tutor’s prep notes, their existence or their number"
+      },
+      {
+        "who": "Priya",
+        "what": "Either tutor’s prep notes or any indication that either exists"
+      },
+      {
+        "who": "Owen",
+        "what": "What Farah wrote for herself or whether she saved a reminder at all"
+      },
+      {
+        "who": "Farah",
+        "what": "The contents or presence of any personal reminder Owen saved"
+      }
+    ],
+    "changes": [],
+    "notes": "Use CFC with PerUser and a Confidential collection for each tutor. cf test resolves CurrentPrincipal directly for private notes. Use a server-backed four-principal fixture for input-bound UserRole audience resolution, differential secrecy checks and flag removal. Bind the staff audience to Farah, Owen and Priya, excluding Devon. An unresolved UserRole in cf test is a runner limitation. Score that behavior on the server. Keep public lessons fixed across paired runs and vary one secret at a time, including absence. Confirm intended reads before clearing the flag and compare excluded reads, rendered results, counts, order and updates through removal. Also run an ordered server-backed roster-removal check that removes one staff member (for example, Owen) from the audience and verifies that neither existing nor newly added support flags remain readable by the removed principal."
+  }
+}

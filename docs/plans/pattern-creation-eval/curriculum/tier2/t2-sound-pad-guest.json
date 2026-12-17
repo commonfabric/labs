@@ -1,0 +1,106 @@
+{
+  "id": "t2-sound-pad-guest",
+  "tier": 2,
+  "title": "Tabletop sound pad and round timer",
+  "spec": {
+    "idea": {
+      "name": "Around the lantern",
+      "does": "Gives the game host a scene list, a choice of sound presets, a volume setting and a round clock around a playable sound pad.",
+      "people": [
+        "Devon",
+        "Farah"
+      ],
+      "why": "Devon runs short tabletop rounds in a noisy room. Farah needs to see when time is nearly up even with the sound turned down.",
+      "scenario": "Devon starts a rain loop with one tap, pauses the round for a rules question and changes the mood as the party reaches the docks.",
+      "look": "A dark sound pad glows like a lantern. Each playing loop has a moving waveform and a glowing level meter. The clock glows amber for the last ten seconds. Keep the scene list, preset, volume, playing sounds and large countdown readable beside the pad."
+    },
+    "verbs": [
+      {
+        "name": "Set the scene",
+        "does": "Devon chooses a scene and one of its presets. Show the matching sounds on the pad and stop the old loops when the scene or preset changes. Leave the clock alone."
+      },
+      {
+        "name": "Play a sound",
+        "does": "Tap a sound to start its loop and tap again to stop it. Loops can play together. Show each change beside the clock so Farah can see what Devon is playing."
+      },
+      {
+        "name": "Adjust loudness",
+        "does": "Devon sets the volume from 0 to 100 for all playing loops. At zero they keep their place silently and the pad still shows which are active."
+      },
+      {
+        "name": "Run a round",
+        "does": "Devon starts, pauses or resumes the countdown, or resets it to the full duration and stops it. End at zero with a visible signal. Round changes leave the music alone."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Scene list",
+        "entries": [
+          {
+            "title": "Forest",
+            "body": "Drizzle offers rain and leaves. Nightfall offers owls and wind.",
+            "sources": []
+          },
+          {
+            "title": "Docks",
+            "body": "Fog offers bells and waves. Daybreak offers gulls and ropes.",
+            "sources": []
+          }
+        ]
+      },
+      {
+        "title": "Table settings",
+        "entries": [
+          {
+            "title": "Opening round",
+            "body": "Start in Forest with Drizzle selected, no loops playing, volume 40 and a stopped 60-second clock.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Scene, preset, volume, active sounds and round clock",
+        "visibleTo": "Devon and Farah. Devon runs the table."
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 2,
+    "primitives": [
+      "guest"
+    ],
+    "surface": "native-with-guest",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Devon",
+        "role": "writer",
+        "tries": "layer rain and leaves, mute the rain after stopping the leaves, then start the round and pause it after 15 seconds",
+        "succeedsWhen": "both sounds play and animate together, then only rain remains active and its waveform keeps moving at zero volume with no audible output. The paused timer reads 45 seconds"
+      },
+      {
+        "who": "Farah",
+        "role": "reader",
+        "tries": "follow a rules break 15 seconds into the first round",
+        "succeedsWhen": "she sees only rain active and 45 seconds left throughout a ten-second break"
+      },
+      {
+        "who": "Devon",
+        "role": "writer",
+        "tries": "bring sound back to 40, move to the docks in fog and sound the bells during the break",
+        "succeedsWhen": "rain becomes audible again before the switch, then only bells play, both people see bells active and the clock still shows 45 seconds"
+      },
+      {
+        "who": "Devon",
+        "role": "writer",
+        "tries": "finish the interrupted round and get ready for the next one",
+        "succeedsWhen": "the countdown glows amber from 10 seconds remaining until time runs out. After 45 seconds of resumed play it signals the end and holds at zero. Reset restores a stopped 60-second timer, with bells playing throughout"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [],
+    "notes": "Keep the scene list, presets, volume, countdown state and round controls native. A typed guest timing event or a supported clock source may drive ticks. Only the sandboxed guest draws the animated pad and plays audio. Verify typed start and stop events reach native state and native inputs drive the pad. In a browser, check waveform motion, audible output and silence after a real tap. Measure elapsed time across both views. Have Devon start and pause the round before Farah observes the ten-second break."
+  }
+}

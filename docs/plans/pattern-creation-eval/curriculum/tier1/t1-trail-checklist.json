@@ -1,0 +1,94 @@
+{
+  "id": "t1-trail-checklist",
+  "tier": 1,
+  "title": "Trail crew packing list",
+  "spec": {
+    "idea": {
+      "name": "Before the trailhead",
+      "does": "Keeps track of what the trail crew still needs to load in the truck.",
+      "people": [
+        "Priya",
+        "Devon"
+      ],
+      "why": "The crew clears a different park trail each week. Once the truck leaves the shed it is a long walk back for a forgotten tool.",
+      "scenario": "Priya makes the list at the shed while Devon loads the truck. A tool can come back off the truck if another crew needs it."
+    },
+    "verbs": [
+      {
+        "name": "List a supply",
+        "does": "Either volunteer can put a named item on the list. Trim spaces at both ends and refuse a blank name."
+      },
+      {
+        "name": "Change packing status",
+        "does": "Mark an item as packed or put it back among the remaining supplies."
+      },
+      {
+        "name": "Drop a supply",
+        "does": "Take an item off the list for both volunteers, whatever its packing status."
+      },
+      {
+        "name": "Check the load",
+        "does": "Show all items, only those remaining or only those packed. Keep the whole load’s packed, remaining and total counts up to date. Distinguish an empty list from a view with no matches."
+      }
+    ],
+    "sections": [
+      {
+        "title": "Creek trail",
+        "entries": [
+          {
+            "title": "Crew note",
+            "body": "Clear brush at the footbridge. Check the shed for loppers and work gloves. Start with an empty list until the crew agrees on the load.",
+            "sources": []
+          }
+        ]
+      }
+    ],
+    "visibility": [
+      {
+        "data": "Packing list, status and counts",
+        "visibleTo": "Priya and Devon"
+      }
+    ]
+  },
+  "evaluation": {
+    "tier": 1,
+    "primitives": [
+      "Default",
+      "handler",
+      "filter",
+      "map",
+      "UI"
+    ],
+    "surface": "native",
+    "agent": "",
+    "goals": [
+      {
+        "who": "Priya",
+        "role": "writer",
+        "tries": "enter “  loppers  ”, “gloves”, “tarp” and a line of spaces",
+        "succeedsWhen": "the initially empty list stores exactly “loppers”, “gloves” and “tarp” with no surrounding spaces, three still needed and zero on the truck"
+      },
+      {
+        "who": "Devon",
+        "role": "writer",
+        "tries": "account for the loppers and tarp on the truck and see what is missing",
+        "succeedsWhen": "only gloves are missing, the other group contains exactly loppers and tarp, and both views report two of three on board"
+      },
+      {
+        "who": "Priya",
+        "role": "writer",
+        "tries": "unpack the tarp, check what is missing, then remove the tarp from that view for another crew",
+        "succeedsWhen": "before removal, gloves and tarp are missing and only one of three supplies is packed. After removal, both volunteers see just the loaded loppers and the missing gloves"
+      },
+      {
+        "who": "Devon",
+        "role": "writer",
+        "tries": "finish loading the gloves, check for missing gear, then clear both entries at the end of the trip",
+        "succeedsWhen": "the first empty result still accounts for two loaded items, then the list itself is empty with all three counts at zero"
+      }
+    ],
+    "mustNotSee": [],
+    "changes": [],
+    "notes": "Start with Default<Item[], []>. Exercise add, toggle in both directions and remove on a filtered collection. Compare the derived counts with the complete collection after every edit."
+  }
+}
