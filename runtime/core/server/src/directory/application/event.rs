@@ -746,8 +746,8 @@ impl Live {
                         registry,
                     )
                 };
-                // A busy source gives no evidence of absence. Leave the event
-                // retryable under the same ID, without committing a refusal.
+                // A busy source or conflicting source cuts require a fresh
+                // evaluation. Leave the event ID available for retry.
                 let mut prepared = match prepared {
                     _ if !self.application.busy_sources.borrow().is_empty() => {
                         Err(ReasonClass::Unavailable)
