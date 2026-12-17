@@ -1042,16 +1042,20 @@ const add = handler<{ kind: CardKind; flavor: Flavor }, { cards: Card[] }>(
   ([SPACE-16](21-spaces-and-membership.md#the-space-instance)), so it
   changes when the role does, and it is evaluated for each viewer as a
   field of the user scope is. Through a reference into a space where the
-  viewer has no role it is unavailable as `refused` (XSPACE-56). The
-  value is confidential to the viewer, as the row of `me` it reads is
-  given to that principal alone. A call in a handler or in a rule is a
-  compile error. What a principal may send is the role its verb declares
+  viewer has no role it is unavailable as `refused` (XSPACE-56). Where the
+  viewer's role in that space is `reader` or higher, the value is labeled
+  with that space, as `members()` is (SPACE-21, LANG-129), joined with the
+  reference's label for `myRole(ref)`. Where the viewer's role in that
+  space is `sender`, the value is confidential to the viewer alone, because
+  a `sender` does not read the space's data or `members()`. A call in a
+  handler or in a rule is a compile error. What a principal may send is the
+  role its verb declares
   ([SHARE-14, SHARE-23](23-sharing-and-invitations.md#sending-without-reading)),
   and what a handler decides about a person it decides from `issuer` and
   the pattern's own rows (LANG-30). The list of members is read with
-  `members()` (LANG-129). No expression reads whether a space was
-  deleted (SPACE-23), and none makes a space or changes its members
-  (CLIENT-93). The spelling is a placeholder.
+  `members()` (LANG-129). No expression reads whether a space was deleted
+  (SPACE-23), and none makes a space or changes its members (CLIENT-93).
+  The spelling is a placeholder.
 - **LANG-129.** `members()` gives the list of members of the space the
   instance is in, and `members(ref)` gives that of the space that holds
   the instance or the row `ref` names. It is a collection that a pattern
@@ -1791,11 +1795,18 @@ implementation plan sets out.
   where `myRole() === "owner"`. An owner and a writer who read one
   instance are sent different values for it, and the writer's frame holds
   nothing of the owner's. A grant that raises the writer to `owner` shows
-  the control on the connection that is open. A list of ten rooms in ten
-  spaces shows `myRole(room)` for each, and a room in a space where the
-  viewer has no role reads as `refused`, in equal bytes with a room whose
-  space was deleted. A call in a handler and one in a rule fail to
-  compile. In plain evaluation the harness states the viewer's role.
+  the control on the connection that is open. A conditional control, a
+  disabled control, and a guest frame input that depend on `myRole()` each
+  carry the space's label for a `reader` or higher, so clicking the
+  control commits a space-scope write (including a reviewed write with
+  captured arguments) and the guest renders and sends space-scope events.
+  A list of ten rooms in ten spaces shows `myRole(room)` for each, labeled
+  with each room's space for a `reader` or higher (and refused if written
+  into another space that cannot read it) and confidential to the viewer
+  alone for a `sender`; a room in a space where the viewer has no role
+  reads as `refused`, in equal bytes with a room whose space was deleted.
+  A call in a handler and one in a rule fail to compile. In plain
+  evaluation the harness states the viewer's role.
 - **T-LANG-28. Presence in the language.** A board declares a pointer typed
   `Presence`. With two tabs of one person and a second person, a view over
   `present` shows three entries, two with one principal, and each tab's own

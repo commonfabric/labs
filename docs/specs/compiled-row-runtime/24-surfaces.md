@@ -170,7 +170,7 @@ the shell serves the same build and holds no key of the person.
 | Join by a link | SHARE-6, SHARE-8, SHARE-9, SHARE-11 | The secret is in the fragment, the shell removes it before any request, shows the preview, and sends `redeem` when the person asks to join. |
 | Manage members and invitations as an owner | SPACE-16, SPACE-17, SPACE-18, SHARE-5, SHARE-7, SHARE-12 | The shell reads the owner views and sends `grant`, `revoke`, and `invite` with evidence of a gesture. |
 | Make a room in a space of its own, and add a member, from inside a pattern | CLIENT-93, SHARE-24, SHARE-23 | The view proposes the act through the space control, the shell shows it on its own surface and sends the person's own events, and the pattern is then sent an event to record the result. |
-| Show a control only to an owner | LANG-125 | A view reads the viewer's own role, which is sent to that viewer alone. |
+| Show a control only to an owner | LANG-125 | A view reads the viewer's own role, evaluated per viewer and labeled with the space for `reader` and higher. |
 | Confirm a reviewed action | CLIENT-65, CLIENT-66, CLIENT-69, CLIENT-73 | The shell draws the surface outside every pattern's elements, signs the zero-round-trip evidence over the session anchor and the disclosure digest, and the commit consumes the gesture digest. |
 | Browse history and go back | LIFE-68, LIFE-69, LIFE-70, LIFE-24 | An owner reads `history`, views the space on a branch made at a position, and sends `recover` as a reviewed action. |
 | Return one pattern to an earlier version and keep its data | LIFE-62, LIFE-56, LIFE-17 | The succession names each earlier bundle, and saving one again is a plan upgrade, because there is no downgrade. |
