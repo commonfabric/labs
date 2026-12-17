@@ -62,7 +62,9 @@ function denoTask(name: string): string[] {
 }
 
 /** The pattern directories that hold a guest bundle. */
-export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [];
+export const IFRAME_BUNDLE_PATTERNS: readonly string[] = [
+  "patterns/examples/guest-counter/",
+];
 
 /** The workspace packages whose sources the guest bundles inline. */
 const IFRAME_BUNDLE_PACKAGES: readonly string[] = [

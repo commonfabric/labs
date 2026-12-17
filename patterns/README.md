@@ -5,6 +5,10 @@ Edit these sources for the compiled-row runtime. The original patterns in
 independent compiler fixtures so its tests can exercise specific inputs,
 including sources the native compiler rejects.
 
+The categories in order are `system`, `product`, `apps`, `examples`, `showcase`
+and `dev`. A pattern may import other patterns only from its own category or an
+earlier one.
+
 Fixture sources under `dev/` reproduce bugs or drive the runtime. Their opening
 marker distinguishes them from examples to copy. Run
 `deno task check-pattern-tiers` to verify the markers.
@@ -15,12 +19,20 @@ and the Rust toolchain pinned in `runtime/core/`. The workspace type check also
 covers this directory. See the
 [rewrite skill](../skills/pattern-rewrite/SKILL.md) for the parity requirements.
 
-Each `main.ts` or `main.tsx` is an entry, as is any source no other module
-imports. The native compiler checks imported modules with their entry. Test
-files ending in `.test.ts` or `.test.tsx` receive the TypeScript check here. Run
-`bin/cf test patterns/` to compile and execute them with the Rust CLI. A
-directory with a persistent `root.lock` holds one entry. The checker passes that
-lock to the compiler in read-only mode.
+Each `main.ts` or `main.tsx` is an entry, as is any pattern source no other
+module imports. The native compiler checks imported modules with their entry.
+Test files ending in `.test.ts` or `.test.tsx` receive the TypeScript check
+here. Run `bin/cf test patterns/` to compile and execute them with the Rust CLI.
+A directory with a persistent `root.lock` holds one entry. The checker passes
+that lock to the compiler in read-only mode.
+
+A `guest.ts` or `guest.tsx` beside a generated `guest.js` is a browser entry.
+For a new guest, run
+`deno bundle --platform browser --minify guest.ts -o guest.js` in the guest's
+directory, substituting `guest.tsx` if needed. The repository tasks discover
+guests by looking for existing `guest.js` files. After editing the TypeScript
+source, run `deno task bundle-iframe-guests` from the repository root to rebuild
+stale bundles and `deno task check-iframe-bundles` to verify them.
 
 ## Workload coverage
 

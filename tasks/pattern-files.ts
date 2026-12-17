@@ -1,6 +1,8 @@
 /** Compiled row sources and the keys used by historical compatibility records. */
 
+import { exists } from "@std/fs/exists";
 import { walk } from "@std/fs/walk";
+import { dirname } from "@std/path/dirname";
 import { fromFileUrl } from "@std/path/from-file-url";
 import { join } from "@std/path/join";
 import { relative } from "@std/path/relative";
@@ -241,6 +243,11 @@ export async function collectRowPatternFiles(
     })
   ) {
     if (!entry.isFile || /\.test\.tsx?$/.test(entry.name)) continue;
+    // The browser bundle has its own compiler. Keep its contract in the plan.
+    if (
+      IFRAME_GUEST_BASENAMES.has(entry.name) &&
+      await exists(join(dirname(entry.path), "guest.js"))
+    ) continue;
     files.push(normalizePatternPath(relative(repoRoot, entry.path)));
   }
   return files.sort();
