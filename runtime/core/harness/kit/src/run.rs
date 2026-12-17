@@ -971,9 +971,18 @@ pub fn run_world_with(
     };
     let acted = act(scenario, &mut session, &mut failures);
     session.take_up(Doing::Wait);
-    gateway.settle_writes();
-    for endpoint in &endpoints {
-        endpoint.settle_writes();
+    if !gateway.settle_writes() {
+        failures.push(
+            "the scripted gateway did not finish writing its responses before the run span closed"
+                .into(),
+        );
+    }
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        if !endpoint.settle_writes() {
+            failures.push(format!(
+                "scripted tool endpoint {index} did not finish writing its responses before the run span closed"
+            ));
+        }
     }
     let acted_until = clock::now();
     let events = session.request(|session| session.events());

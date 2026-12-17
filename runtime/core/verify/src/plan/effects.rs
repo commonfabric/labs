@@ -195,9 +195,9 @@ impl Schema<'_> {
                 };
                 require(
                     fields.len() == if agent { 4 } else { 3 }
-                        && fields
-                            .get(&1)
-                            .is_some_and(|f| !f.optional && self.ty(f.ty) == Ok(&TypeDef::Bool)),
+                        && fields.get(&1).is_some_and(|f| {
+                            !f.optional && matches!(self.ty(f.ty), Ok(TypeDef::Bool))
+                        }),
                     InvalidRule,
                 )?;
                 let error = fields.get(&0).ok_or(InvalidRule)?;
