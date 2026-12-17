@@ -6076,3 +6076,18 @@ fn local_row_keeps_the_confidential_source_in_the_write_check() {
         "{d:?}"
     );
 }
+
+#[test]
+fn a_draft_enum_keeps_the_condition_in_the_optional_column_write() {
+    let source = r#"import {handler, pattern, type PatternState} from '@commonfabric/pattern-language';
+type State = { items: { title?: string }[] };
+const add = handler<{ active: boolean }, State>(({ active }, s) => {
+  const draft: { mode: "open" | "closed" } = { mode: active ? "open" : "closed" };
+  s.items.push({ title: draft.mode });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s) }));"#;
+    let (compiled, _) = accepted(&request(source));
+    assert!(compiled.flows.iter().any(|flow| {
+        flow.sink == "write to items" && flow.value.iter().any(|input| input.read == "active")
+    }));
+}

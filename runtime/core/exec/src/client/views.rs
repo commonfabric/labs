@@ -708,13 +708,17 @@ pub(super) fn support_row(
     let mut fields = PlanTable::new();
     // Absence is observable and carries the same declared floor as a value.
     for (&field, column) in &plan.relations[&key.relation].fields {
-        if selected.is_some_and(|s| {
-            !s.contains(&FieldUse {
-                relation: key.relation,
-                field,
-            })
-        }) {
+        let address = FieldUse {
+            relation: key.relation,
+            field,
+        };
+        if selected.is_some_and(|s| !s.contains(&address)) {
             continue;
+        }
+        if plan.interface.field_scopes.contains_key(&address)
+            && !evaluator.world.scoped_fields.contains(&address)
+        {
+            return Err(Refusal::Refused);
         }
         let ty = &column.ty;
         let value = crate::cfc::project_field(

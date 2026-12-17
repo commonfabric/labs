@@ -285,6 +285,16 @@ impl<'a> Lower<'a, '_> {
                 return self.convert_scalar_cases(f, v, ty);
             }
         }
+        let payload = match self.plan.types[ty.0 as usize] {
+            TypeDef::Optional { value } => value,
+            _ => ty,
+        };
+        if self.plan.types[payload.0 as usize] == TypeDef::String
+            && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Enum { .. })
+        {
+            let string = self.stringify(f, v)?;
+            return self.convert_value(f, string, ty);
+        }
         if let TypeDef::Optional { value } = self.plan.types[ty.0 as usize]
             && value == v.ty
         {
@@ -294,11 +304,6 @@ impl<'a> Lower<'a, '_> {
             && value == ty
         {
             return self.present(f, v);
-        }
-        if self.plan.types[ty.0 as usize] == TypeDef::String
-            && matches!(self.plan.types[v.ty.0 as usize], TypeDef::Enum { .. })
-        {
-            return self.stringify(f, v);
         }
         Err(f.fail(&format!(
             "Incompatible values. Expected `{}`, but received `{}`.",
@@ -668,14 +673,9 @@ impl<'a> Lower<'a, '_> {
             }
         }
         if let Expression::StringLiteral(l) = e
-            && let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize]
+            && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
         {
-            let text = crate::frontend::literal(l);
-            let tag = cases
-                .iter()
-                .find(|(_, n)| **n == text)
-                .map(|(t, _)| *t)
-                .ok_or_else(|| f.fail("unknown enum literal"))?;
+            let tag = self.enum_tag(f, ty, &crate::frontend::literal(l))?;
             let constant = self.constant(ty, Literal::Enum { tag });
             return Ok(f.push(ty, Operation::Constant { constant }, Trace::new()));
         }
@@ -799,7 +799,87 @@ impl<'a> Lower<'a, '_> {
             return Ok(f.push(ty, Operation::ArrayNew { elements }, trace));
         }
         let v = self.expr(f, e)?;
+        if v.ty != ty
+            && matches!(self.plan.types[ty.0 as usize], TypeDef::Enum { .. })
+            && matches!(
+                self.plan.types[v.ty.0 as usize],
+                TypeDef::String | TypeDef::Enum { .. }
+            )
+        {
+            return self.enum_initializer(f, v, ty, e.span());
+        }
         self.cast_value(f, v, ty, e.span())
+    }
+
+    fn enum_tag(&self, f: &Frame, ty: TypeId, name: &Text) -> Result<u32> {
+        let TypeDef::Enum { cases } = &self.plan.types[ty.0 as usize] else {
+            return Err(f.fail("expected an enum"));
+        };
+        cases
+            .iter()
+            .find_map(|(&tag, text)| (text == name).then_some(tag))
+            .ok_or_else(|| f.fail("unknown enum literal"))
+    }
+
+    fn enum_initializer(
+        &mut self,
+        f: &mut Frame,
+        v: Value,
+        ty: TypeId,
+        span: Span,
+    ) -> Result<Value> {
+        if let Some(Operation::Constant { constant }) = f.definition(v.id)
+            && let Constant::Value {
+                value: Literal::String { value },
+                ..
+            } = &self.plan.constants[constant.0 as usize]
+        {
+            let tag = self.enum_tag(f, ty, value)?;
+            let constant = self.constant(ty, Literal::Enum { tag });
+            return Ok(f.push(ty, Operation::Constant { constant }, v.trace));
+        }
+        // A narrower enum can assign different tags. Index by the actual
+        // string so the selected tag carries the source label.
+        let checked = self.graph.checked(&f.file, span)?.clone();
+        let literals = match &checked {
+            Ty::Union(items) => items.as_slice(),
+            t => std::slice::from_ref(t),
+        };
+        let string = self.stringify(f, v)?;
+        let mut entries = Vec::with_capacity(literals.len());
+        for literal in literals {
+            let Ty::Literal(name) = literal else {
+                return Err(f.fail("expected a string literal or enum"));
+            };
+            let tag = self.enum_tag(f, ty, name)?;
+            let key = self.literal(
+                f,
+                TypeDef::String,
+                Literal::String {
+                    value: name.clone(),
+                },
+            );
+            let constant = self.constant(ty, Literal::Enum { tag });
+            let value = f.push(ty, Operation::Constant { constant }, Trace::new());
+            entries.push(MapEntry {
+                key: key.id,
+                value: value.id,
+            });
+        }
+        let map_ty = self.ty(TypeDef::Map {
+            key: string.ty,
+            value: ty,
+        });
+        let map = f.push(map_ty, Operation::MapNew { entries }, Trace::new());
+        let found = f.push(
+            self.optional(ty),
+            Operation::MapGet {
+                map: map.id,
+                key: string.id,
+            },
+            string.trace,
+        );
+        self.present(f, found)
     }
 
     pub(super) fn undefined(&self, f: &Frame, e: &Expression) -> bool {

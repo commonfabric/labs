@@ -804,21 +804,21 @@ impl Runner<'_> {
         };
         // A stored row and a record window export their columns individually.
         // A single record-valued column can itself be the whole mapped item.
-        let column = out.fields.values().next().ok_or("missing output field")?;
-        let ty = column.ty.ty;
-        let split = matches!(item, Shape::Record(_))
-            && (out.fields.len() != 1
-                || column.name != out.name
-                || !matches!(plan.types[ty.0 as usize], TypeDef::Record { .. })
-                || plan.relations.values().any(|r| r.row_type == out.row_type)
-                || matches!(operator, Operator::Window { .. }));
+        let column = out.fields.values().next();
+        let single_record = out.fields.len() == 1
+            && column.is_some_and(|c| {
+                c.name == out.name
+                    && matches!(plan.types[c.ty.ty.0 as usize], TypeDef::Record { .. })
+            })
+            && !plan.relations.values().any(|r| r.row_type == out.row_type)
+            && !matches!(operator, Operator::Window { .. });
         let ids = out
             .fields
             .values()
             .map(|c| (text(&c.name.current), c.field.0))
             .collect();
         let mut project = |row: &OutputRow| {
-            if split && let Shape::Record(names) = item {
+            if !single_record && let Shape::Record(names) = item {
                 return value::project_columns(
                     &plan,
                     out.row_type,
@@ -827,6 +827,8 @@ impl Runner<'_> {
                     row.fields().map_err(debug)?,
                 );
             }
+            let column = column.ok_or("missing output field")?;
+            let ty = column.ty.ty;
             let datum = row.field(column.field).map_err(debug)?;
             if let (Shape::Array(inner), Value::Array(items), TypeDef::Array { element }) =
                 (item, &*datum.value, &plan.types[ty.0 as usize])
@@ -1814,4 +1816,88 @@ export const add = test("private priority", t => {
             .confidentiality()
             .is_empty()
     );
+}
+
+#[test]
+fn direct_row_exports_require_the_viewers_resolved_fields() {
+    use commonfabric_core_exec::Reference;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_server::exec_core::composition::State;
+
+    let plan = compile_scenario(
+        r#"import { Default, handler, pattern, PatternState, PerUser } from "@commonfabric/pattern-language";
+type State = { items: { title: string; note: PerUser<Default<string, "">> }[] };
+const add = handler<{}, State>((_, s) => {
+  s.items.push({ title: "shared", note: "mine" });
+});
+export default pattern((s: PatternState<State>) => ({ add: add(s), items: s.items }));"#,
+        r#"import { test } from "@commonfabric/pattern-language/test";
+import List from "./main.tsx";
+export const notes = test("personal notes", t => {
+  const ada = t.owner("Ada");
+  const ben = t.reader("Ben");
+  const app = List({ items: [] });
+  return [
+    ada.sends(app.add, {}),
+    ada.sees(app.items, [{ title: "shared", note: "mine" }]),
+    ben.sees(app.items, [{ title: "shared", note: "" }]),
+  ];
+});"#,
+    );
+    let mut runner = setup::open(&plan, &plan.tests[0], [1; 32], None).unwrap();
+    let ada = runner.snapshot(0, 0).unwrap();
+    let ben = runner.snapshot(1, 0).unwrap();
+    let instance = &runner.instances[0];
+    let decl = instance.declaration(0).unwrap();
+    let labels = &mut runner.labels;
+    let mut state = State::new(&decl, Id::from_bytes(instance.id), Map::new(), labels).unwrap();
+    let frame = state
+        .snapshot_for(&decl, &ada.browser, &ada.policy, labels)
+        .unwrap();
+    let event = Datum::new(Value::Record(Default::default()), labels.public());
+    let run = frame
+        .run(
+            &decl,
+            &ada.identity,
+            labels,
+            decl.handler("add").unwrap(),
+            event,
+            1,
+        )
+        .unwrap();
+    state.commit(&decl, frame, &run).unwrap();
+
+    let relation = decl.relation("items").unwrap();
+    let names = Map::from([
+        ("title".into(), Shape::String),
+        ("note".into(), Shape::String),
+    ]);
+    for (mut snap, note) in [(ada, "mine"), (ben, "")] {
+        let frame = state
+            .snapshot_for(&decl, &snap.browser, &snap.policy, labels)
+            .unwrap();
+        snap.world = frame.world;
+        snap.session = frame.session;
+        let key = snap
+            .world
+            .rows
+            .keys()
+            .find(|key| key.relation == relation)
+            .unwrap();
+        let items = [Datum::new(
+            Value::Reference(Reference::Row(key.clone())),
+            labels.public(),
+        )];
+        assert_eq!(
+            snap.project_references(&decl.plan, instance.source, &names, &items, labels)
+                .unwrap(),
+            json!([{ "title": "shared", "note": note }])
+        );
+        snap.world.scoped_fields.clear();
+        assert_eq!(
+            snap.project_references(&decl.plan, instance.source, &names, &items, labels)
+                .unwrap_err(),
+            "Refused"
+        );
+    }
 }
