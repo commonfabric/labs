@@ -1626,12 +1626,15 @@ fn roster_changes_recheck_live_presence_grants() {
 type State = {
   team: Principal[];
   next: Principal[];
+  full: Principal[];
   status: Presence<Confidential<Default<string, "online">, readonly [UserRole<"team">]>>;
 };
 const restrict = handler<void, State>((_, s) => { s.team = s.next; });
+const restore = handler<void, State>((_, s) => { s.team = s.full; });
 export default pattern((s: PatternState<State>) => ({
   [UI]: <div>
     <button onClick={restrict(s)}>Restrict</button>
+    <button onClick={restore(s)}>Restore</button>
     {present(s.status).map(entry => <p>{entry.value}</p>)}
   </div>
 }));"#,
@@ -1640,12 +1643,25 @@ import Status from "./main.tsx";
 export const access = test("remove a publisher", t => {
   const ada = t.owner("Ada");
   const ben = t.writer("Ben");
-  const app = Status({ team: [ada, ben], next: [ada] });
+  const app = Status({ team: [ada, ben], next: [ada], full: [ada, ben] });
   return [
     ben.sees(control("p", "").count, 1),
     ada.sees(control("p", "").count, 2),
     ada.presses(button("Restrict")),
     ada.sees(control("p", "").count, 1),
+  ];
+});
+export const reentry = test("restore a publisher's default presence", t => {
+  const ada = t.owner("Ada");
+  const ben = t.writer("Ben");
+  const app = Status({ team: [ada, ben], next: [ada], full: [ada, ben] });
+  return [
+    ben.sees(control("p", "").textContent, "online"),
+    ada.sees(control("p", "").all.textContent, ["online", "online"]),
+    ada.presses(button("Restrict")),
+    ada.sees(control("p", "").all.textContent, ["online"]),
+    ada.presses(button("Restore")),
+    ada.sees(control("p", "").all.textContent, ["online", "online"]),
   ];
 });"#,
     );

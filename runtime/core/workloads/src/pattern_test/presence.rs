@@ -160,25 +160,42 @@ impl Runner<'_> {
     }
 
     /// Refresh all subscriptions at the same committed position before
-    /// checking live entries against a changed audience.
+    /// checking live entries and republishing to the new audience.
     pub(super) fn refresh_presence(&mut self, index: usize) -> Result<()> {
         let peers: PlanKeys<_> = self.instances[index]
             .rooms
             .values()
             .flat_map(|room| room.grants.keys().copied())
             .collect();
+        let mut reentries = Vec::new();
         for peer in peers {
             let snap = self.local_snapshot(peer, index)?;
             let instance = &mut self.instances[index];
             let plan = instance.plan.verified();
+            let mut restored = Vec::new();
             for (field, room) in &mut instance.rooms {
                 if let Some(grant) = room.grants.get_mut(&peer) {
-                    *grant = snap.grant(&plan, field, &mut self.labels)?;
+                    let next = snap.grant(&plan, field, &mut self.labels)?;
+                    if !grant.writable && next.writable {
+                        restored.push(field.clone());
+                    }
+                    *grant = next;
                 }
             }
+            if !restored.is_empty() {
+                reentries.push((peer, snap, restored));
+            }
         }
-        for room in self.instances[index].rooms.values_mut() {
+        let instance = &mut self.instances[index];
+        for room in instance.rooms.values_mut() {
             room.recheck();
+        }
+        let plan = instance.plan.verified();
+        for (peer, snap, restored) in reentries {
+            for field in restored {
+                let room = instance.rooms.get_mut(&field).unwrap();
+                room.publish(peer, &field, &plan, &snap, &mut self.labels)?;
+            }
         }
         Ok(())
     }
