@@ -227,6 +227,10 @@ pub struct ModelResponse {
 /// holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct GatewayFailure {
+    /// True only when the adapter stopped this request because it observed
+    /// cancellation. A completed failure remains an attempt even if the run
+    /// was canceled in the same poll.
+    pub canceled: bool,
     /// The class of the failure. The adapter states it, and a class the
     /// loop does not name is the adapter's own.
     pub class: Class,
@@ -244,6 +248,20 @@ pub struct GatewayFailure {
     pub retry_after_ms: Option<u64>,
     /// The usage the model service reported before the attempt failed.
     pub usage: Option<Box<Usage>>,
+}
+
+impl GatewayFailure {
+    /// Reports an interrupted request before the adapter obtained a result.
+    pub fn canceled() -> Self {
+        Self {
+            canceled: true,
+            class: Class::gateway(),
+            message: "The model request was canceled.".into(),
+            detail: None,
+            retry_after_ms: None,
+            usage: None,
+        }
+    }
 }
 
 /// Receives the parts of a response in progress, which the callers that

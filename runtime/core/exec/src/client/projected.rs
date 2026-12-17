@@ -203,15 +203,23 @@ impl Windows {
                 self.addresses.push((0, addr));
             }
         }
+        // Parent ordinals index the delivered mounts, including omitted subtrees
+        // and scalar slots. Only rendered views have an entry for gesture routing.
+        let mut rendered: Vec<Option<usize>> = Vec::with_capacity(mounts.len());
         for m in mounts {
-            let parent = if m.parent == 0 {
-                0
+            let owner_entry = if m.parent == 0 {
+                None
             } else {
-                self.entries
+                let Some(index) = *rendered
                     .get(m.parent as usize - 1)
                     .ok_or(Refusal::Missing)?
-                    .id
+                else {
+                    rendered.push(None);
+                    continue;
+                };
+                Some(&self.entries[index])
             };
+            let parent = owner_entry.map_or(0, |entry| entry.id);
             let (owner, template) = self
                 .addresses
                 .iter()
@@ -270,32 +278,26 @@ impl Windows {
                     let mut captures = site.bindings.clone();
                     captures.extend(bindings.clone());
                     for (input, binding) in captures {
-                        let route = match binding {
-                            Binding::Verb { handler, .. } => {
+                        let route = match (binding, owner_entry) {
+                            (Binding::Verb { handler, .. }, _) => {
                                 Some((endpoint(m.row, handler, input), template.plan, handler))
                             }
                             // A nested application may forward a verb through a
                             // query column. Only the immediate owner's verified
                             // endpoints can provide a destination for that handle.
-                            Binding::Column { field } if m.parent != 0 => {
+                            (Binding::Column { field }, Some(entry)) => {
                                 let value = template
                                     .row
                                     .as_ref()
                                     .ok_or(Refusal::Missing)?
                                     .field(field)?;
                                 member(value).and_then(|id| {
-                                    self.entries[m.parent as usize - 1]
-                                        .verbs
-                                        .values()
-                                        .find(|route| route.0 == id)
-                                        .copied()
+                                    entry.verbs.values().find(|route| route.0 == id).copied()
                                 })
                             }
-                            Binding::Input { input } if m.parent != 0 => self.entries
-                                [m.parent as usize - 1]
-                                .verbs
-                                .get(&input)
-                                .copied(),
+                            (Binding::Input { input }, Some(entry)) => {
+                                entry.verbs.get(&input).copied()
+                            }
                             _ => None,
                         };
                         if let Some(route) = route {
@@ -347,7 +349,11 @@ impl Windows {
             );
             eval.delivered = Some((&delivered, &[]));
             if let Some(field) = scalar {
-                let text = slot_text(&eval, m.view, field, &root.display, labels, counters)?;
+                rendered.push(None);
+                let text = match slot_text(&eval, m.view, field, &root.display, labels, counters) {
+                    Err(Refusal::Refused | Refusal::Missing) => continue,
+                    result => result?,
+                };
                 self.texts.push(parent_slot.clone());
                 output.push(Command::Minimum {
                     parent: parent_slot,
@@ -363,7 +369,14 @@ impl Windows {
                 window: Default::default(),
                 ..root.clone()
             };
-            let scene = crate::subs::compose(&eval, &sub, labels, counters, BUDGET)?;
+            let scene = match crate::subs::compose(&eval, &sub, labels, counters, BUDGET) {
+                Err(Refusal::Refused) => {
+                    // Leave the previous entry in `old` for the removal pass.
+                    rendered.push(None);
+                    continue;
+                }
+                result => result?,
+            };
             let local = if let Some(pos) = old.iter().position(|e| {
                 e.parent == parent_slot && e.instance == m.instance && e.plan == m.plan
             }) {
@@ -396,6 +409,7 @@ impl Windows {
                     other => Command::Render(other),
                 });
             }
+            rendered.push(Some(self.entries.len()));
             self.entries.push(Entry {
                 id: local,
                 parent: parent_slot,

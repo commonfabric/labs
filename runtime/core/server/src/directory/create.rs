@@ -413,6 +413,7 @@ impl Directory {
         self.shared.stop.cancel();
         self.shared.tasks.close();
         self.shared.tasks.wait().await;
+        self.shared.worlds.shutdown();
     }
 }
 
@@ -596,7 +597,7 @@ impl Directory {
             effects,
             stop: Default::default(),
             tasks: tokio_util::task::TaskTracker::new(),
-            worlds: super::engine::WorldPool::new(workers),
+            worlds: super::engine::WorldPool::new(workers)?,
             deliveries: Arc::new(tokio::sync::Semaphore::new(workers)),
             worker_timers: Default::default(),
             previews: Mutex::new(super::routing::preview_quota(&policy)),

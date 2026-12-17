@@ -1202,7 +1202,7 @@ type Lookup = Box<dyn FnOnce() + Send>;
 
 /// Cursor recovery can block on storage. A fixed number of workers bounds
 /// native threads independently of the number of spaces waking together.
-struct LookupPool {
+pub(crate) struct LookupPool {
     send: Option<tokio::sync::mpsc::Sender<Lookup>>,
     workers: Vec<std::thread::JoinHandle<()>>,
 }
@@ -1216,7 +1216,7 @@ impl Drop for LookupPool {
     }
 }
 
-fn lookup_pool() -> HostResult<LookupPool> {
+pub(crate) fn lookup_pool() -> HostResult<LookupPool> {
     let count = crate::launch::directory_workers()?;
     let (send, receive) = tokio::sync::mpsc::channel::<Lookup>(count.saturating_mul(4).max(32));
     let receive = Arc::new(Mutex::new(receive));
@@ -1232,7 +1232,9 @@ fn lookup_pool() -> HostResult<LookupPool> {
                     loop {
                         let next = queue.lock().expect("lookup queue").blocking_recv();
                         let Some(run) = next else { break };
-                        run();
+                        // Dropping this job's reply reports the fault to its caller.
+                        // Other spaces still need the worker.
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
                     }
                 })?,
         );
@@ -1285,9 +1287,17 @@ impl HttpState {
         &self,
         run: impl FnOnce() -> T + Send + 'static,
     ) -> HostResult<T> {
+        self.lookups.lookup(run).await
+    }
+}
+
+impl LookupPool {
+    pub(crate) async fn lookup<T: Send + 'static>(
+        &self,
+        run: impl FnOnce() -> T + Send + 'static,
+    ) -> HostResult<T> {
         let (reply, result) = tokio::sync::oneshot::channel();
-        self.lookups
-            .send
+        self.send
             .as_ref()
             .ok_or("Directory stopped")?
             .send(Box::new(move || {

@@ -2855,6 +2855,122 @@ fn retiring_the_newest_grant_or_policy_never_reopens_a_sibling() {
 }
 
 #[test]
+fn tick_composed_removes_only_the_expired_child() {
+    use commonfabric_core_exec::render::Command;
+    use commonfabric_core_ir::identity::Id;
+    use commonfabric_core_store::schema::Value as Stored;
+
+    let mut child = fixture();
+    child.header.lineage = LineageId([7; 32]);
+    scan_template(&mut child, REL, ROW).prediction = Prediction::ConfirmedOnly;
+    let hash = executable_hash(&child).unwrap();
+    let mut parent = fixture();
+    scan_template(&mut parent, REL, ROW);
+    let sub_plan = SubPlanUseId(0);
+    parent.sub_plans.insert(
+        sub_plan,
+        SubPlanUse {
+            site: SiteId([3; 32]),
+            mode: SubPlanMode::Once,
+            target: SubPlanTarget::Plan { hash },
+            bindings: Default::default(),
+        },
+    );
+    let TemplateNode::Element { children, .. } =
+        &mut parent.templates.get_mut(&TemplateId(0)).unwrap().root
+    else {
+        unreachable!()
+    };
+    for _ in 0..2 {
+        children.push(TemplateNode::Application {
+            sub_plan,
+            bindings: Default::default(),
+        });
+    }
+    let mut first = baseline(&parent);
+    first.policy.time = 1;
+    first.plans.push(PlanBytes {
+        hash,
+        bytes: encode_executable(&child).unwrap(),
+    });
+    let mount = |slot, label| {
+        let mut output = views::Output::default();
+        output.rows.push(views::Row {
+            id: Id::from_bytes([3; 32]),
+            label,
+            fields: [(
+                KEY.0,
+                views::Field {
+                    wrapped: false,
+                    value: Some(Stored::Int(7)),
+                    labels: vec![Label::default()],
+                    references: Default::default(),
+                },
+            )]
+            .into(),
+        });
+        views::Mount {
+            parent: 0,
+            template: TemplateId(0),
+            row: Id::from_bytes([1; 32]),
+            slot,
+            instance: Id::from_bytes([4; 32]),
+            plan: hash,
+            view: VIEW,
+            changes: views::diff(&Default::default(), &[((VIEW, 0), output)].into()),
+        }
+    };
+    first.policy.mounts = Some(vec![
+        mount(
+            0,
+            Label {
+                confidentiality: vec![vec![Atom::Expires(2)]],
+                ..Default::default()
+            },
+        ),
+        mount(1, Label::default()),
+    ]);
+    let mut core = BrowserCore::default();
+    core.first(first).unwrap();
+    let before = core.tick_composed(1999.).unwrap();
+    assert!(
+        before
+            .roots
+            .changes
+            .iter()
+            .any(|c| matches!(c, Change::Mount { .. }))
+    );
+    let mounted = before
+        .children
+        .iter()
+        .filter_map(|command| match command {
+            Command::MountSlot { instance, .. } => Some(*instance),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [expired, sibling] = mounted[..] else {
+        panic!("mounts: {mounted:?}")
+    };
+    // Expires includes the last authorized second.
+    assert_eq!(core.next_deadline(1999.), Some(3));
+    let at = core.tick_composed(2000.).unwrap();
+    assert!(at.roots.changes.is_empty() && at.children.is_empty());
+    let after = core.tick_composed(3000.).unwrap();
+    assert!(after.roots.changes.is_empty());
+    assert!(matches!(after.children.as_slice(),
+        [Command::Render(Change::Unmount { instance: InstanceRef::Explicit(id) })] if *id == expired));
+    assert!(core.tick_composed(4000.).unwrap().children.is_empty());
+    assert_eq!(
+        core.submit(click(sibling), 4001.)
+            .unwrap()
+            .event
+            .unwrap()
+            .subscription,
+        1
+    );
+}
+
+#[test]
 fn mounted_labels_schedule_refreshes_for_existence_rows_and_nested_fields() {
     use commonfabric_core_ir::identity::Id;
     let mut first = baseline(&fixture());

@@ -48,26 +48,23 @@ struct Client {
 // next directory turn arrives on a different thread. The space turn bounds
 // each engine to one outstanding job and stays held through publication.
 type Job = Box<dyn FnOnce(&mut BTreeMap<SpaceId, Worlds>) + Send>;
-type Worker = std::sync::mpsc::Sender<Job>;
+struct Worker {
+    send: Arc<std::sync::mpsc::Sender<Job>>,
+    thread: std::thread::JoinHandle<()>,
+}
 
 pub(super) struct WorldPool {
-    limit: usize,
     workers: std::sync::Mutex<std::collections::VecDeque<Worker>>,
 }
 
 impl WorldPool {
-    pub(super) fn new(limit: usize) -> Self {
-        Self {
-            limit,
+    pub(super) fn new(count: usize) -> HostResult<Self> {
+        let mut pool = Self {
             workers: Default::default(),
-        }
-    }
-
-    fn attach(&self, id: SpaceId) -> HostResult<Arc<EngineWorlds>> {
-        let mut workers = self.workers.lock().expect("engine workers");
-        let worker = if workers.len() < self.limit {
+        };
+        for _ in 0..count {
             let (send, jobs) = std::sync::mpsc::channel::<Job>();
-            std::thread::Builder::new()
+            let thread = std::thread::Builder::new()
                 .name("row-engine".into())
                 .spawn(move || {
                     let mut spaces = BTreeMap::new();
@@ -75,18 +72,43 @@ impl WorldPool {
                         job(&mut spaces);
                     }
                 })?;
-            send
-        } else {
-            workers.pop_front().expect("positive worker count")
-        };
-        workers.push_back(worker.clone());
+            pool.workers
+                .get_mut()
+                .expect("engine workers")
+                .push_back(Worker {
+                    send: Arc::new(send),
+                    thread,
+                });
+        }
+        Ok(pool)
+    }
+
+    fn attach(&self, id: SpaceId) -> HostResult<Arc<EngineWorlds>> {
+        let mut workers = self.workers.lock().expect("engine workers");
+        let worker = Arc::downgrade(&workers.front().ok_or("Engine pool stopped")?.send);
+        workers.rotate_left(1);
         Ok(Arc::new(EngineWorlds { id, worker }))
+    }
+
+    pub(super) fn shutdown(&self) {
+        let workers = std::mem::take(&mut *self.workers.lock().expect("engine workers"));
+        for Worker { send, thread } in workers {
+            drop(send);
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for WorldPool {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
 struct EngineWorlds {
     id: SpaceId,
-    worker: Worker,
+    // Parked or idle engines must not keep a queue open during shutdown.
+    worker: Weak<std::sync::mpsc::Sender<Job>>,
 }
 
 impl EngineWorlds {
@@ -98,18 +120,23 @@ impl EngineWorlds {
         let runtime = tokio::runtime::Handle::try_current().ok();
         let (send, reply) = std::sync::mpsc::sync_channel(1);
         self.worker
+            .upgrade()
+            .ok_or("Engine pool stopped")?
             .send(Box::new(move |spaces| {
                 let _guard = runtime.as_ref().map(|handle| handle.enter());
-                let worlds = spaces.entry(id).or_default();
-                let result =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| step(worlds)));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    step(spaces.entry(id).or_default())
+                }))
+                .unwrap_or_else(|_| {
+                    // The step owns the engine and writer. Discard its projection
+                    // before returning the fault to the directory turn.
+                    spaces.remove(&id);
+                    Err("Engine turn failed".into())
+                });
                 let _ = send.send(result);
             }))
             .map_err(|_| "Engine worker stopped")?;
-        match reply.recv()? {
-            Ok(result) => result,
-            Err(panic) => std::panic::resume_unwind(panic),
-        }
+        reply.recv()?
     }
 }
 
@@ -117,9 +144,11 @@ impl Drop for EngineWorlds {
     fn drop(&mut self) {
         // Retirement and reattachment are ordered by the same space turn.
         let id = self.id;
-        let _ = self.worker.send(Box::new(move |spaces| {
-            spaces.remove(&id);
-        }));
+        if let Some(worker) = self.worker.upgrade() {
+            let _ = worker.send(Box::new(move |spaces| {
+                spaces.remove(&id);
+            }));
+        }
     }
 }
 
@@ -722,9 +751,55 @@ impl Peer {
     }
 }
 
+#[tokio::test]
+async fn a_space_panic_spares_the_only_lookup_worker_and_other_projections() -> HostResult<()> {
+    // Set the worker count in a child process so other tests keep their environment.
+    const TEST: &str =
+        "directory::engine::a_space_panic_spares_the_only_lookup_worker_and_other_projections";
+    if std::env::var("CF_DIRECTORY_WORKERS").as_deref() != Ok("1") {
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact", TEST])
+            .env("CF_DIRECTORY_WORKERS", "1")
+            .output()?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let directory = super::Directory::open(dir.path(), Default::default())?;
+    let pool = crate::http::lookup_pool()?;
+    let a = directory.shared.worlds.attach([1; 32])?;
+    let b = directory.shared.worlds.attach([2; 32])?;
+    let project = |worlds: &mut Worlds| worlds.probe_projection(1, 9, false);
+    assert_eq!(b.run(project)?, (false, 1));
+    let broken = a.clone();
+    let result = pool
+        .lookup(move || {
+            broken.run(move |worlds| -> HostResult<()> {
+                project(worlds)?;
+                panic!("injected engine fault")
+            })
+        })
+        .await;
+    assert_eq!(pool.lookup(move || b.run(project)).await??, (true, 1));
+    assert!(result?.is_err());
+    assert_eq!(a.run(project)?, (false, 1));
+    assert!(
+        pool.lookup(|| panic!("injected lookup fault"))
+            .await
+            .is_err()
+    );
+    assert_eq!(pool.lookup(|| 42).await?, 42);
+    directory.shutdown().await;
+    assert!(a.run(project).is_err());
+    Ok(())
+}
+
 #[test]
 fn engine_worlds_survive_turns_and_retire_with_the_engine() -> HostResult<()> {
-    let pool = WorldPool::new(1);
+    let pool = WorldPool::new(1)?;
     let engine = pool.attach([1; 32])?;
     let other = pool.attach([2; 32])?;
     let project = |batch, time, changed| {
@@ -780,7 +855,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
     let (mut store, paused) = running.pause()?;
     let lineage = plan.header.lineage;
     let id = store.configured_instance(lineage)?;
-    let pool = WorldPool::new(1);
+    let pool = WorldPool::new(1)?;
     let mut engine = Engine {
         id: [1; 32],
         root: Instance {

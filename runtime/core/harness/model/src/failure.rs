@@ -166,6 +166,7 @@ pub(crate) fn retry_after(headers: &HeaderMap) -> Option<u64> {
 /// A failure after which the run fails at once.
 pub(crate) fn fails(message: impl Into<String>, detail: Option<String>) -> GatewayFailure {
     GatewayFailure {
+        canceled: false,
         class: Class::gateway(),
         message: message.into(),
         detail: detail.map(Into::into),
@@ -185,11 +186,6 @@ pub(crate) fn retried(
         retry_after_ms: Some(wait),
         ..fails(message, detail)
     }
-}
-
-/// The failure of an attempt whose run was canceled.
-pub(crate) fn canceled() -> GatewayFailure {
-    fails("The model request was canceled.", None)
 }
 
 /// The failure of an attempt whose response the service gave a failure in:
@@ -310,6 +306,7 @@ pub(crate) fn of_the_model(message: &Value) -> bool {
 /// of an attachment, as the failure of the attempt.
 pub(crate) fn of_fault(fault: Fault) -> GatewayFailure {
     GatewayFailure {
+        canceled: false,
         class: fault.class,
         message: fault.message,
         detail: fault.detail.map(Into::into),

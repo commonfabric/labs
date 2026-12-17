@@ -1178,13 +1178,13 @@ impl Run {
             // The adapter can observe cancellation during its poll, after
             // attend checked the same signal. Its error ends the wait just
             // like the signal, without recording a failed model attempt.
-            Ok(Err(mut failed)) if !self.flight.canceled.is_canceled() => {
+            Ok(Err(failure)) if failure.canceled => (Stop::Cancel, failure.usage),
+            Ok(Err(mut failed)) => {
                 if arrived {
                     failed.usage.get_or_insert_with(|| Box::new(unreported()));
                 }
                 return Ok(Err(failed));
             }
-            Ok(Err(failure)) => (Stop::Cancel, failure.usage),
             Err(stop) => (stop, None),
         };
         if arrived || usage.is_some() {
@@ -1316,7 +1316,9 @@ impl Run {
                 Ok(response) => return Ok((attempt, number, started, response)),
                 Err(failed) => failed,
             };
-            let wait = failed.retry_after_ms.filter(|_| number < allowed);
+            let wait = failed
+                .retry_after_ms
+                .filter(|_| number < allowed && !self.flight.canceled.is_canceled());
             let result = AttemptResult::Failed {
                 class: failed.class.clone(),
                 retried: wait.is_some(),
