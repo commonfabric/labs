@@ -233,7 +233,9 @@ impl Demand {
         )
         .into_iter()
         .filter_map(|it| match it {
-            ViewInput::Binding { input } | ViewInput::MirrorPosition { input }
+            ViewInput::Binding { input }
+            | ViewInput::BindingRelation { input, .. }
+            | ViewInput::MirrorPosition { input }
                 if plan.inputs[&input].wish.is_some() =>
             {
                 Some(input)

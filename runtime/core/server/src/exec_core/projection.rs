@@ -214,7 +214,14 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            homes.bind(verified, world, &session, self.identity, dictionary)?;
+            homes.bind_selected(
+                verified,
+                world,
+                &session,
+                self.identity,
+                dictionary,
+                Some(&demand.wishes),
+            )?;
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let request = &demand.subscription.clone();

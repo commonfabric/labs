@@ -117,28 +117,111 @@ impl HeadReader {
         }
     }
 
-    fn publish(&self, head: PublishedSpaceHead) {
+    fn publish(&self, head: Option<PublishedSpaceHead>) {
         let next = self.0.current.load(Ordering::Relaxed) ^ 1;
-        *self.0.heads[next].write().expect("inactive head") = Some(Arc::new(head));
+        *self.0.heads[next].write().expect("inactive head") = head.map(Arc::new);
         self.0.current.store(next, Ordering::Release);
     }
 }
 
 #[derive(Default)]
+struct ExportPosition {
+    batch: u64,
+    revision: u64,
+}
+
+#[derive(Default)]
 pub(super) struct Publication {
     reader: HeadReader,
+    authority_unavailable: bool,
     pub roles: PublishedRoles,
     pub role_revision: u64,
     pub position: MemoPosition,
     pub(super) home: Option<Arc<roots::Snapshot>>,
     pub exports: Arc<BTreeMap<Text, PublishedExport>>,
+    export_positions: BTreeMap<Text, ExportPosition>,
     pub dependencies: Dependencies,
     pub instances: BTreeMap<Id, Arc<LoadedInstance>>,
 }
 
+impl Drop for Publication {
+    fn drop(&mut self) {
+        self.reader.publish(None);
+    }
+}
+
 impl Publication {
+    // The durable counter and local batch numbers advance independently.
+    // Retire a success when its inputs move, but only an explicit supplier
+    // decision can lift a refusal.
+    pub fn export_revision(&mut self, name: &Text, latest: u64) -> HostResult<u64> {
+        let position = self.export_positions.entry(name.clone()).or_default();
+        if latest > position.batch && self.exports.get(name).is_none_or(|e| e.output.is_ok()) {
+            position.revision = latest.max(
+                position
+                    .revision
+                    .checked_add(1)
+                    .ok_or("Export revision exhausted")?,
+            );
+            position.batch = latest;
+            if self.exports.contains_key(name) {
+                Arc::make_mut(&mut self.exports).remove(name);
+            }
+        }
+        Ok(position.revision)
+    }
+
+    fn invalidate(&mut self) {
+        self.authority_unavailable = true;
+        self.reader.publish(None);
+        self.home = None;
+        self.roles = PublishedRoles::default();
+    }
+
+    fn unload(&mut self, id: Id) {
+        self.instances.remove(&id);
+        self.dependencies
+            .get_mut()
+            .expect("handle table")
+            .replace(Owner::Instance(id), BTreeSet::new());
+    }
+
+    // The batch reports row keys only. Check the demanded instance table
+    // against the same commit, including turns with no net row writes.
+    pub fn reconcile_instances(&mut self, store: &Store) -> HostResult<()> {
+        if self.instances.is_empty() {
+            return Ok(());
+        }
+        let stale = store.read(|snapshot| {
+            let mut stale = Vec::new();
+            for (&id, loaded) in &self.instances {
+                if LoadedInstance::read(snapshot, id)?.as_ref() != Some(loaded.as_ref()) {
+                    stale.push(id);
+                }
+            }
+            Ok(stale)
+        });
+        match stale {
+            Ok(ids) => {
+                for id in ids {
+                    self.unload(id);
+                }
+                Ok(())
+            }
+            Err(error) => {
+                while let Some(&id) = self.instances.keys().next() {
+                    self.unload(id);
+                }
+                Err(error.into())
+            }
+        }
+    }
+
     pub fn publish(&self, space: [u8; 32], root: &image::Root) {
-        self.reader.publish(PublishedSpaceHead {
+        if self.authority_unavailable {
+            return;
+        }
+        self.reader.publish(Some(PublishedSpaceHead {
             space,
             root: Arc::new(root.clone()),
             position: self.position,
@@ -146,7 +229,7 @@ impl Publication {
             role_revision: self.role_revision,
             home: self.home.clone(),
             exports: self.exports.clone(),
-        });
+        }));
     }
 
     /// Net keys come from the sequencer, including derived writes.
@@ -176,12 +259,21 @@ pub(super) fn targets(fields: &BTreeMap<u32, Stored>) -> BTreeSet<Target> {
 
 /// Durable bindings for one configured, child or dynamic instance. The
 /// verified executable is shared by plan hash in the engine's asset table.
+#[derive(Eq, PartialEq)]
 pub struct LoadedInstance {
     pub instance: instances::Instance,
     pub bindings: BTreeMap<InputId, instances::Binding>,
 }
 
 impl LoadedInstance {
+    fn read(snapshot: &binding::Snapshot<'_>, id: Id) -> binding::Result<Option<Self>> {
+        let Some(instance) = snapshot.instance(id)? else {
+            return Ok(None);
+        };
+        let bindings = snapshot.authenticated_bindings(instance)?;
+        Ok(Some(Self { instance, bindings }))
+    }
+
     fn targets(&self) -> BTreeSet<Target> {
         use instances::Source;
         let mut ids = BTreeSet::new();
@@ -212,7 +304,7 @@ impl LoadedInstance {
 }
 
 impl ExecSpaceCore {
-    /// Loads the authenticated bindings once per demanded instance. A root
+    /// Reuses a demanded instance while its authenticated bindings match. A root
     /// lookup follows the current designation. The caller still authorizes
     /// each use, including the live check for a one-shot verb.
     pub fn load_instance(
@@ -225,16 +317,14 @@ impl ExecSpaceCore {
             None => store.read(|s| s.root_instance())?.ok_or("Missing root")?.id,
         };
         let state = &mut self.bindings.publication;
+        let current = store.read(|snapshot| LoadedInstance::read(snapshot, id));
         if let Some(loaded) = state.instances.get(&id) {
-            return Ok(loaded.clone());
+            if matches!(&current, Ok(Some(next)) if next == loaded.as_ref()) {
+                return Ok(loaded.clone());
+            }
+            state.unload(id);
         }
-        let loaded = store.read(|s| {
-            let instance = s
-                .instance(id)?
-                .ok_or(binding::Error::Format("Missing instance"))?;
-            let bindings = s.authenticated_bindings(instance)?;
-            Ok(Arc::new(LoadedInstance { instance, bindings }))
-        })?;
+        let loaded = Arc::new(current?.ok_or("Missing instance")?);
         let plan = self
             .assets
             .entries
@@ -262,13 +352,7 @@ impl ExecSpaceCore {
     /// Retires an instance after its final demand or before reloading a
     /// committed rebind. The next load coalesces unchanged target leases.
     pub fn unload_instance(&mut self, id: Id) {
-        let state = &mut self.bindings.publication;
-        state.instances.remove(&id);
-        state
-            .dependencies
-            .get_mut()
-            .expect("handle table")
-            .replace(Owner::Instance(id), BTreeSet::new());
+        self.bindings.publication.unload(id);
     }
 
     /// Selects the authority used by local policy atoms before opening.
@@ -296,18 +380,43 @@ impl ExecSpaceCore {
         labels: &LabelStore,
         changed: &[Subject],
     ) -> HostResult<()> {
+        let result = self.rebuild_authority(store, labels, changed);
+        if result.is_err() {
+            self.bindings.publication.invalidate();
+            self.bindings.roots.local.clear();
+            if self
+                .bindings
+                .principals
+                .contains(&PrincipalId(self.bindings.roots.space))
+            {
+                self.bindings.roots.homes.remove(self.bindings.roots.space);
+            }
+        }
+        result
+    }
+
+    fn rebuild_authority(
+        &mut self,
+        store: &Store,
+        labels: &LabelStore,
+        changed: &[Subject],
+    ) -> HostResult<()> {
         let image = self.image.as_ref().ok_or("Missing image")?;
         let state = &mut self.bindings.publication;
         let position = labels.position();
         if position.policy < state.position.policy || position.grants < state.position.grants {
             return Err("Stale authority position".into());
         }
+        if state.authority_unavailable {
+            state.roles =
+                PublishedRoles::load(store.members()).ok_or("Unavailable role snapshot")?;
+        }
         for &key in changed {
             state
                 .roles
                 .update(key, store.members().get(key).map(|m| m.role));
         }
-        if !changed.is_empty() {
+        if state.authority_unavailable || !changed.is_empty() {
             state.role_revision = state
                 .role_revision
                 .checked_add(1)
@@ -316,6 +425,7 @@ impl ExecSpaceCore {
         state.position = position;
         self.bindings
             .publish_roots(store, labels, image.sequenced(), Some(&[]))?;
+        self.bindings.publication.authority_unavailable = false;
         self.bindings
             .publication
             .publish(self.bindings.roots.space, image.sequenced());
@@ -416,15 +526,31 @@ impl ExecSpaceCore {
         }
         let state = &mut self.bindings.publication;
         for (key, next) in &exports {
+            if state
+                .export_positions
+                .get(key)
+                .is_some_and(|position| position.revision > next.export_rev)
+            {
+                return Err("Stale export revision".into());
+            }
             if let Some(old) = state.exports.get(key)
-                && (old.export_rev > next.export_rev
-                    || (old.export_rev == next.export_rev && old.output != next.output))
+                && old.export_rev == next.export_rev
+                && old.output != next.output
             {
                 return Err("Stale export revision".into());
             }
         }
         install_report(image, resources.sequencer, report)?;
         if !exports.is_empty() {
+            for (name, export) in &exports {
+                state.export_positions.insert(
+                    name.clone(),
+                    ExportPosition {
+                        batch: head.batch,
+                        revision: export.export_rev,
+                    },
+                );
+            }
             Arc::make_mut(&mut state.exports).extend(exports);
         }
         if advance {
@@ -439,7 +565,11 @@ impl ExecSpaceCore {
             &[],
             BatchReport {
                 durable: head.clone(),
-                changed: report.changed.clone(),
+                changed: if advance {
+                    report.changed.clone()
+                } else {
+                    Vec::new()
+                },
                 ..Default::default()
             },
         )

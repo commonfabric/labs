@@ -91,3 +91,41 @@ pub fn reader_fact(
         principal: principal.to_owned(),
     })
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static RELEASE_READER: std::cell::RefCell<Option<Atom>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Supplies the authenticated point fact for one synchronous release check.
+/// The checked policy itself carries only portable evidence.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_release_reader<T>(reader: Option<Atom>, check: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Atom>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RELEASE_READER.replace(self.0.take());
+        }
+    }
+    let _scope = Restore(RELEASE_READER.replace(reader));
+    check()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn release_reader(facts: &[Atom]) -> Option<Atom> {
+    RELEASE_READER.with_borrow(|reader| {
+        let fact @ Atom::SpaceReader { principal, .. } = reader.as_ref()? else {
+            return None;
+        };
+        // BrowserPolicy::session appends the authenticated viewer after
+        // any delegated subjects in the transport evidence.
+        match facts {
+            [.., Atom::User(user), Atom::DisplayableToUser(display)]
+                if user == principal && display == principal =>
+            {
+                Some(fact.clone())
+            }
+            _ => None,
+        }
+    })
+}

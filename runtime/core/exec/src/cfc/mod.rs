@@ -14,8 +14,15 @@ pub struct Access {
 
 impl Access {
     pub fn clearances(&self, time: u64, position: MemoPosition) -> (Clearance, Clearance) {
-        let resolve =
-            |facts: &[Atom]| Clearance::new(&make_principal(time, facts), &self.required, position);
+        let resolve = |facts: &[Atom]| {
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(reader) = exchange::release_reader(facts) {
+                let mut local = facts.to_vec();
+                local.push(reader);
+                return Clearance::new(&make_principal(time, &local), &self.required, position);
+            }
+            Clearance::new(&make_principal(time, facts), &self.required, position)
+        };
         (resolve(&self.facts), resolve(&self.display))
     }
 }
@@ -718,7 +725,7 @@ pub use diagnostics::{Cause, SinkKind, diagnose};
 
 mod exchange;
 #[cfg(not(target_arch = "wasm32"))]
-pub use exchange::reader_fact;
+pub use exchange::{reader_fact, with_release_reader};
 mod sinks;
 pub use sinks::sink_allowed;
 pub(crate) use sinks::sink_at;

@@ -574,6 +574,11 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
     let principal = PrincipalId(signer.did().digest());
     let mut plan = fixture();
     scan_template(&mut plan, REL, ROW);
+    let unrelated = RelationId(1);
+    let mut def = plan.relations[&REL].clone();
+    def.row_type = TypeId(plan.types.len() as u32);
+    plan.types.push(plan.types[ROW.0 as usize].clone());
+    plan.relations.insert(unrelated, def);
     let name = |value: &str| ExportName {
         current: value.into(),
         former: Default::default(),
@@ -633,6 +638,17 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         },
     );
     scan_template(&mut consumer, REL, ROW);
+    let independent = ViewId(1);
+    let mut other = consumer.views[&VIEW].clone();
+    other.query = QueryId(2);
+    other.template = Some(TemplateId(1));
+    let mut template = consumer.templates[&TemplateId(0)].clone();
+    template.view = independent;
+    consumer.templates.insert(TemplateId(1), template);
+    consumer.views.insert(independent, other);
+    consumer
+        .queries
+        .insert(QueryId(2), consumer.queries[&QueryId(1)].clone());
     let query = consumer.queries.get_mut(&QueryId(1)).unwrap();
     query.parameters.push(Parameter {
         id: ParameterId(0),
@@ -745,14 +761,56 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
             &client.load_instance(&destination, Some(child.id))?
         ));
         assert_eq!(client.reference_count(&Target::Handle([1; 32])), 1);
-        destination.write(|w| w.rebind(child.id, input, &binding(2)))?;
-        client.unload_instance(child.id);
+        let commit = |client: &mut SpaceEngine, db: &mut Store, ingress| -> HostResult<()> {
+            let mut labels = LabelStore::open(db)?;
+            let mut seq = Sequencer::open(db, Default::default())?;
+            let event = QueuedEvent {
+                ingress,
+                principal: principal.0,
+                target: seed.owner.to_vec(),
+                retry_key: None,
+                plan_hash: verified.hash().0,
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 0,
+                random_seed: [0; 32],
+            };
+            let (report, _) = client.row_batch(
+                SpaceResources {
+                    sequencer: &mut seq,
+                    labels: &mut labels,
+                    worlds: &mut Worlds::default(),
+                    admission_work: Default::default(),
+                },
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                    Ok(EventOverlay::new(EventOutcome::Accepted(vec![])))
+                },
+                commonfabric_core_store::sequencer::BatchOptions {
+                    write_plane: Some(Box::new(|w, _| {
+                        if ingress == 1 {
+                            w.rebind(child.id, input, &binding(2))
+                        } else {
+                            w.remove_owned(child.owner.unwrap())
+                        }
+                    })),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(report.accepted, 1);
+            assert!(report.changed.is_empty());
+            Ok(())
+        };
+        commit(&mut client, &mut destination, 1)?;
+        assert_eq!(client.reference_count(&Target::Handle([1; 32])), 0);
         let next = client.load_instance(&destination, Some(child.id))?;
         assert_eq!(loaded.bindings[&input], binding(1));
         assert_eq!(next.bindings[&input], binding(2));
         assert_eq!(client.reference_count(&Target::Handle([1; 32])), 0);
         assert_eq!(client.reference_count(&Target::Handle([2; 32])), 1);
-        client.unload_instance(child.id);
+        commit(&mut client, &mut destination, 2)?;
+        assert_eq!(client.reference_count(&Target::Handle([2; 32])), 0);
+        assert!(client.load_instance(&destination, Some(child.id)).is_err());
         assert_eq!(client.reference_count(&Target::Handle([2; 32])), 0);
     }
     let actor = ActingSession {
@@ -766,7 +824,14 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
     );
     let mut local_labels = LabelStore::open(&destination)?;
     client.prepare_view(&mut destination, &local_labels, actor, &request)?;
-    let local_seq = Sequencer::open(&mut destination, Default::default())?;
+    let other = ActingSession {
+        id: SessionId(4),
+        principal,
+    };
+    let mut other_request = request.clone();
+    other_request.view = independent.0;
+    client.prepare_view(&mut destination, &local_labels, other, &other_request)?;
+    let mut local_seq = Sequencer::open(&mut destination, Default::default())?;
     let mut worlds = Worlds::default();
     assert!(matches!(
         client.subscribe(
@@ -777,6 +842,18 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
             },
             actor,
             request
+        )?,
+        ViewReply::Delivery(_)
+    ));
+    assert!(matches!(
+        client.subscribe(
+            CoreRead {
+                sequencer: &local_seq,
+                labels: &mut local_labels,
+                worlds: &mut worlds,
+            },
+            other,
+            other_request
         )?,
         ViewReply::Delivery(_)
     ));
@@ -841,7 +918,7 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
             worlds: &mut Worlds::default(),
             admission_work: Default::default(),
         },
-        vec![event, altered],
+        vec![event.clone(), altered],
         &mut run,
         commonfabric_core_store::sequencer::BatchOptions {
             check: Some(&mut check),
@@ -858,16 +935,6 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         actor.id,
     )?;
     assert_eq!(delivery.frames[&actor.id].deltas.len(), 1);
-    client.unsubscribe(
-        CoreRead {
-            sequencer: &local_seq,
-            labels: &mut local_labels,
-            worlds: &mut worlds,
-        },
-        actor,
-        1,
-    );
-    assert_eq!(client.reference_count(&target), 0);
     let name = Text::from("count");
     assert_eq!(
         reader.load().unwrap().export_revision(&name),
@@ -879,8 +946,75 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         Ok(commonfabric_core_exec::Value::Int(43))
     );
     assert_eq!(read(&before), Ok(commonfabric_core_exec::Value::Int(42)));
+    let published = report.durable.batch + 10;
+    home.row_committed(
+        SpaceResources {
+            sequencer: &mut seq,
+            labels: &mut labels,
+            worlds: &mut Worlds::default(),
+            admission_work: Default::default(),
+        },
+        &report,
+        [(
+            name.clone(),
+            PublishedExport {
+                export_rev: published,
+                output: Ok(Default::default()),
+            },
+        )]
+        .into(),
+    )?;
+    let mut report = report;
+    for (ingress, relation) in [(3, unrelated), (4, REL)] {
+        let mut update = row.clone();
+        update.fields.insert(0, Value::Int(44));
+        if relation == unrelated {
+            update.id = [77; 32];
+        }
+        let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+            let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            overlay
+                .upserts
+                .push((RelationKey { relation, ..key }, update.clone()));
+            Ok(overlay)
+        };
+        (report, _) = home.row_batch(
+            SpaceResources {
+                sequencer: &mut seq,
+                labels: &mut labels,
+                worlds: &mut Worlds::default(),
+                admission_work: Default::default(),
+            },
+            vec![QueuedEvent {
+                ingress,
+                ..event.clone()
+            }],
+            &mut run,
+            Default::default(),
+        )?;
+        let head = reader.load().unwrap();
+        let rev = head.export_revision(&name).unwrap();
+        let delivery = client.source_changed(
+            CoreRead {
+                sequencer: &local_seq,
+                labels: &mut local_labels,
+                worlds: &mut worlds,
+            },
+            actor.id,
+        )?;
+        assert!(delivery.disconnect.is_empty());
+        if relation == unrelated {
+            assert_eq!(rev, published);
+            assert!(delivery.frames.is_empty());
+        } else {
+            assert!(rev > published);
+            assert!(!head.exports.contains_key(&name));
+            assert_eq!(read(&head), Ok(commonfabric_core_exec::Value::Int(44)));
+            assert_eq!(delivery.frames[&actor.id].deltas.len(), 1);
+        }
+    }
     let refused = PublishedExport {
-        export_rev: report.durable.batch + 1,
+        export_rev: published + 2,
         output: Err(UnavailableReason::Refused),
     };
     home.row_committed(
@@ -894,6 +1028,55 @@ fn t_view_28_home_wish_reads_the_pinned_export_and_loses_access_on_revoke() -> H
         [(name.clone(), refused.clone())].into(),
     )?;
     assert!(read(&reader.load().unwrap()).is_err());
+    for subscriber in [actor, other] {
+        let delivery = client.source_changed(
+            CoreRead {
+                sequencer: &local_seq,
+                labels: &mut local_labels,
+                worlds: &mut worlds,
+            },
+            subscriber.id,
+        )?;
+        if subscriber == actor {
+            assert_eq!(delivery.disconnect, [actor.id]);
+        } else {
+            assert!(delivery.disconnect.is_empty());
+        }
+    }
+    client.unsubscribe(
+        CoreRead {
+            sequencer: &local_seq,
+            labels: &mut local_labels,
+            worlds: &mut worlds,
+        },
+        actor,
+        1,
+    );
+    assert_eq!(client.reference_count(&target), 0);
+    seed.fields.insert(0, Value::Int(99));
+    let mut run = |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+        let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+        overlay.upserts.push((key, seed.clone()));
+        Ok(overlay)
+    };
+    let (_, delivery) = client.row_batch(
+        SpaceResources {
+            sequencer: &mut local_seq,
+            labels: &mut local_labels,
+            worlds: &mut worlds,
+            admission_work: Default::default(),
+        },
+        vec![QueuedEvent {
+            ingress: 3,
+            plan_hash: verified.hash().0,
+            target: seed.owner.to_vec(),
+            ..event
+        }],
+        &mut run,
+        Default::default(),
+    )?;
+    assert!(delivery.disconnect.is_empty());
+    assert_eq!(delivery.frames[&other.id].deltas.len(), 1);
     assert!(
         home.row_committed(
             SpaceResources {
@@ -1039,5 +1222,187 @@ fn t_view_28_loaded_handle_leases_follow_committed_rows() -> HostResult<()> {
     }
     assert_eq!(engine.reference_count(&first), 0);
     assert_eq!(engine.reference_count(&next), 1);
+    Ok(())
+}
+
+#[test]
+fn space_reader_subscription_encodes_first_and_window_frames() -> HostResult<()> {
+    use commonfabric_core_ir::plan::{ExchangeRule, ModulePolicy};
+    use commonfabric_core_server::protocol::{FrameMessage, ServerMessage, WindowMessage};
+    let dir = tempfile::tempdir()?;
+    let mut plan = fixture();
+    scan_template(&mut plan, REL, ROW);
+    let module = [6; 32];
+    let policy = ModulePolicy {
+        module,
+        symbol: "space".into(),
+        rules: vec![ExchangeRule {
+            name: "read".into(),
+            guard: ExchangeGuard::Reader {
+                variable: "who".into(),
+            },
+        }],
+    };
+    let digest = policy.digest().unwrap();
+    let atom = PolicyAtom {
+        kind: atom_kind::MODULE_POLICY,
+        parameters: vec![
+            AtomParameter::Digest { bytes: module },
+            AtomParameter::Text {
+                value: policy.symbol.clone(),
+            },
+            AtomParameter::Digest { bytes: digest },
+        ],
+        guards: Default::default(),
+        evidence: Default::default(),
+    };
+    plan.interface.module_policies.insert(digest, policy);
+    plan.policies.insert(
+        PolicyId(0),
+        PolicyDef {
+            confidentiality: Confidentiality {
+                clauses: [PolicyClause {
+                    alternatives: [atom].into(),
+                }]
+                .into(),
+            },
+            integrity: IntegrityExpr::None,
+            authorship: None,
+            represented_principal: None,
+            authorized_writers: None,
+        },
+    );
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .policies
+        .declared_floor = Some(PolicyId(0));
+    let actor = ActingSession {
+        id: SessionId(1),
+        principal: principal(1),
+    };
+    let mut store = Store::open(dir.path().join("reader"))?;
+    store.set_member(Subject::Principal(principal(2)), Some(Role::Owner))?;
+    store.set_member(Subject::Principal(actor.principal), Some(Role::Reader))?;
+    let seed =
+        serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":7}}]}))?;
+    let mut engine = SpaceEngine::new(install(dir.path(), &plan)?, vec![actor.principal], seed)
+        .with_space([8; 32]);
+    engine.bind_deployment(&SigningKey::from_seed(&[99; 32]));
+    engine.open(&mut store)?;
+    let mut labels = LabelStore::open(&store)?;
+    let mut worlds = Worlds::default();
+    let mut req = request(*store.configured_instance(plan.header.lineage)?.as_bytes());
+    req.include_changes = true;
+    engine.prepare_view(&mut store, &labels, actor, &req)?;
+    let seq = Sequencer::open(&mut store, Default::default())?;
+    let ViewReply::Delivery(first) = engine.subscribe(
+        CoreRead {
+            sequencer: &seq,
+            labels: &mut labels,
+            worlds: &mut worlds,
+        },
+        actor,
+        req.clone(),
+    )?
+    else {
+        panic!("reader refused")
+    };
+    assert_eq!(u32::from_le_bytes(first.rows[..4].try_into()?), 1);
+    assert!(first.changes.is_some());
+    let message = ServerMessage::First(first);
+    assert_eq!(ServerMessage::decode(&message.encode()?)?, message);
+    let ViewReply::Delivery(frame) = engine.window(
+        CoreRead {
+            sequencer: &seq,
+            labels: &mut labels,
+            worlds: &mut worlds,
+        },
+        actor,
+        WindowMessage {
+            sub_id: 1,
+            request_id: 2,
+            window: req.window,
+        },
+    )?
+    else {
+        panic!("window refused")
+    };
+    assert_eq!(frame.deltas.len(), 1);
+    let message = ServerMessage::Frame(FrameMessage {
+        seq: 2,
+        dictionaries: frame.dictionaries,
+        deltas: frame.deltas,
+        ..Default::default()
+    });
+    assert_eq!(ServerMessage::decode(&message.encode()?)?, message);
+    Ok(())
+}
+
+#[test]
+fn dropping_the_writer_retires_its_published_head() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("retired"))?;
+    let owner = principal(1);
+    store.set_member(Subject::Principal(owner), Some(Role::Owner))?;
+    let mut engine = SpaceEngine::new(
+        install(dir.path(), &fixture())?,
+        vec![owner],
+        Default::default(),
+    );
+    engine.open(&mut store)?;
+    let reader = engine.head_reader();
+    assert!(reader.load().unwrap().reader_fact(owner).is_some());
+    drop(engine);
+    assert!(reader.load().is_none());
+    Ok(())
+}
+
+#[test]
+fn stale_authority_after_revocation_blocks_publication_until_rebuilt() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let mut store = Store::open(dir.path().join("revoked"))?;
+    let owner = principal(1);
+    let viewer = principal(2);
+    let subject = Subject::Principal(viewer);
+    store.set_member(Subject::Principal(owner), Some(Role::Owner))?;
+    store.set_member(subject, Some(Role::Reader))?;
+    let plan = fixture();
+    let mut engine = SpaceEngine::new(
+        install(dir.path(), &plan)?,
+        vec![owner, viewer],
+        Default::default(),
+    );
+    engine.open(&mut store)?;
+    let stale = LabelStore::open(&store)?;
+    let mut current = LabelStore::open(&store)?;
+    current.write(&mut store, |tx| {
+        tx.record_policy(
+            (plan.header.lineage, PolicyId(0)),
+            PolicyDef {
+                confidentiality: Confidentiality {
+                    clauses: Default::default(),
+                },
+                integrity: IntegrityExpr::None,
+                authorship: None,
+                represented_principal: None,
+                authorized_writers: None,
+            },
+        )
+    })?;
+    engine.publish_authority(&store, &current, &[])?;
+    let reader = engine.head_reader();
+    assert!(reader.load().unwrap().reader_fact(viewer).is_some());
+    store.set_member(subject, None)?;
+    assert!(
+        engine
+            .publish_authority(&store, &stale, &[subject])
+            .is_err()
+    );
+    assert!(reader.load().is_none());
+    engine.load_relations(&store, executable_hash(&plan).unwrap(), [REL].into())?;
+    assert!(reader.load().is_none());
+    engine.publish_authority(&store, &current, &[])?;
+    assert!(reader.load().unwrap().reader_fact(viewer).is_none());
     Ok(())
 }

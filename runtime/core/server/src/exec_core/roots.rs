@@ -361,9 +361,26 @@ impl WishInputs {
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
+        self.bind_selected(plan, world, caller, identity, labels, None)
+    }
+
+    pub(super) fn bind_selected(
+        &self,
+        plan: &VerifiedPlan,
+        world: &mut World,
+        caller: &commonfabric_core_exec::cfc::Session,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        selected: Option<&BTreeSet<InputId>>,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let inputs = || {
+            plan.inputs
+                .iter()
+                .filter(|(id, _)| selected.is_none_or(|ids| ids.contains(id)))
+        };
         // A versioned refusal takes precedence over the materializable
         // rows from the source. Do not fall back to a different supplier.
-        for (input, def) in &plan.inputs {
+        for (input, def) in inputs() {
             let Some(wish) = &def.wish else { continue };
             let supplier = match wish.source {
                 WishSource::Space => self.local.as_ref(),
@@ -382,7 +399,7 @@ impl WishInputs {
         }
         let mut values = BTreeMap::new();
         if self.empty_home {
-            for (&input, def) in &plan.inputs {
+            for (&input, def) in inputs() {
                 if optional_home(plan.executable(), def) && !world.inputs.contains_key(&input) {
                     values.insert(input, Datum::new(Value::Undefined, labels.public()));
                 }
@@ -393,7 +410,7 @@ impl WishInputs {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let eval = Evaluator::new(plan, &source, caller, identity, &bindings, &authority);
-            for (&input, def) in &plan.inputs {
+            for (&input, def) in inputs() {
                 if let Some(wish) = &def.wish
                     && wish.source == WishSource::Home
                     && !world.inputs.contains_key(&input)
@@ -802,9 +819,9 @@ impl BrowserBindings {
         for (&id, output) in &plan.interface.outputs {
             let inputs = &plan.views[&id].inputs;
             let mut reads = demand::collections(plan, inputs.iter().cloned());
-            for input in inputs {
-                if let ViewInput::Binding { input } = input
-                    && let Some(field) = self.installations[&plan.header.lineage].inputs.get(input)
+            for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+                if let ViewInput::Binding { input } = dependency
+                    && let Some(field) = self.installations[&plan.header.lineage].inputs.get(&input)
                 {
                     reads.insert(field.relation);
                 }
@@ -817,11 +834,7 @@ impl BrowserBindings {
                 .max()
                 .unwrap_or_default();
             let name = &output.name.current;
-            let revision = self
-                .publication
-                .exports
-                .get(name)
-                .map_or(latest, |v| v.export_rev);
+            let revision = self.publication.export_revision(name, latest)?;
             if self
                 .publication
                 .exports

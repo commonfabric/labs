@@ -54,6 +54,7 @@ use crate::{
 };
 use commonfabric_core_exec::{
     Value,
+    cfc::with_release_reader,
     client::{
         self, BrowserPolicy, BrowserSession, BrowserSubscription, ConfirmedRow,
         release::{CheckedFrame, Recipient, Release},
@@ -555,6 +556,18 @@ impl BrowserBindings {
         self.roots.read_facts(actor, plan, &mut policy);
         Ok(policy)
     }
+}
+
+// Extract the server-only fact before building either wire message.
+fn take_reader(policy: &mut BrowserPolicy) -> Option<Atom> {
+    let access = &mut policy.access;
+    let index = access
+        .facts
+        .iter()
+        .position(|a| matches!(a, Atom::SpaceReader { .. }))?;
+    let reader = access.facts.remove(index);
+    access.display.retain(|a| a != &reader);
+    Some(reader)
 }
 
 fn checked<T>(result: Result<T, commonfabric_core_exec::Refusal>) -> HostResult<T> {
@@ -1370,6 +1383,7 @@ impl BrowserBindings {
             &request.held_plan_hashes,
         )?;
         let pos = read.sequencer.durable();
+        let reader = take_reader(&mut policy);
         let first = client::First {
             policy: policy.clone(),
             request_id: request.request_id,
@@ -1386,15 +1400,16 @@ impl BrowserBindings {
             session: &peer.session,
             policy: &policy,
         };
-        let checked_first = release
-            .first_views(
+        let checked_first = with_release_reader(reader, || {
+            release.first_views(
                 &first,
                 &support,
                 &classes,
                 request.include_changes,
                 projected,
             )
-            .map_err(|error| Failure::new("first_views", error))?;
+        })
+        .map_err(|error| Failure::new("first_views", error))?;
         let bytes = commonfabric_core_abi::encode_first_for(
             &checked_first,
             &self.roots.projection(peer.actor, &peer.session.principal)?,
@@ -1452,6 +1467,7 @@ impl BrowserBindings {
             let mut applied_updates = Vec::new();
             let mut prediction_updates = Vec::new();
 
+            let mut reader = None;
             let mut frame = client::Frame {
                 sequence: 1,
                 deltas: vec![],
@@ -1633,6 +1649,7 @@ impl BrowserBindings {
                 self.roots
                     .check_local(peer.actor, labels, classes.keys().copied())?;
                 let pos = seq.durable();
+                reader = take_reader(&mut policy).or(reader);
                 frame.deltas.push(client::ConfirmedDelta {
                     window: request.map(|w| window(&w.window)).transpose()?,
                     subscription: sub,
@@ -1665,13 +1682,9 @@ impl BrowserBindings {
                 })
                 .collect();
             let classes = classes.into_iter().collect::<Vec<_>>();
-            let delivery = CheckedFrame::check_views(
-                &frame,
-                &classes,
-                &peer.recipient,
-                &releases,
-                projections,
-            )
+            let delivery = with_release_reader(reader, || {
+                CheckedFrame::check_views(&frame, &classes, &peer.recipient, &releases, projections)
+            })
             .map_err(|error| Failure::new("check_views", error))?;
             let bytes = commonfabric_core_abi::encode_frame_for(
                 &delivery,
@@ -2348,6 +2361,8 @@ impl Bindings for BrowserBindings {
         let mut delivery = BatchDelivery::default();
         let root = self.root.as_ref().ok_or("Missing image")?;
         self.publication.changed(root, &report.changed);
+        self.publication
+            .reconcile_instances(resources.sequencer.store())?;
         self.publication.position = resources.labels.position();
         for &(key, _) in &report.changed {
             self.revisions.insert(key, report.durable.batch);
