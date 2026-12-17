@@ -427,6 +427,62 @@ async fn agent_47_a_log_with_an_event_removed_is_refused() {
 }
 
 #[tokio::test]
+async fn agent_47_verification_finds_the_first_gap_in_existing_and_changed_logs() {
+    let root = work_root();
+    let store = open(root.path());
+    let session = opened(&store, "one").await;
+    let other = opened(&store, "two").await;
+    store
+        .record(&session, (0..5).map(|_| message(10)).collect())
+        .unwrap();
+    store.sync().await.unwrap();
+    let no = store.number(&session).unwrap();
+    drop(store);
+
+    // Open a log that already has a gap when the index is built.
+    let db = Connection::open(root.path().join(STORE_FILE)).unwrap();
+    db.execute_batch(
+        "DROP TRIGGER event_insert;
+         DROP TRIGGER event_delete;
+         DROP TRIGGER event_move;
+         DROP VIEW after_gap;
+         DROP TABLE event_gap;
+         CREATE TEMP TABLE saved AS SELECT * FROM event;",
+    )
+    .unwrap();
+    db.execute(
+        "DELETE FROM event WHERE key BETWEEN ?1 AND ?2",
+        params![key(no, 2), key(no, 3)],
+    )
+    .unwrap();
+    let store = open(root.path());
+    let missing = |position| StoreError::Incomplete {
+        session: session.clone(),
+        position,
+    };
+    assert_eq!(store.verify(&session).unwrap_err(), missing(2));
+    store.verify(&other).unwrap();
+
+    for position in [3, 2] {
+        db.execute(
+            "INSERT INTO event SELECT * FROM saved WHERE key = ?1",
+            [key(no, position)],
+        )
+        .unwrap();
+        if position == 3 {
+            assert_eq!(store.verify(&session).unwrap_err(), missing(2));
+        }
+    }
+    store.verify(&session).unwrap();
+    db.execute(
+        "UPDATE event SET key = ?1 WHERE key = ?2",
+        params![key(no, 7), key(no, 4)],
+    )
+    .unwrap();
+    assert_eq!(store.verify(&session).unwrap_err(), missing(4));
+}
+
+#[tokio::test]
 async fn agent_47_an_event_that_does_not_parse_is_refused() {
     let root = work_root();
     let session: SessionId = "one".into();

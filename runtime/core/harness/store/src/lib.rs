@@ -468,6 +468,8 @@ CREATE TABLE IF NOT EXISTS event (
 CREATE UNIQUE INDEX IF NOT EXISTS event_key ON event (key);
 CREATE INDEX IF NOT EXISTS event_prompts ON event (key)
     WHERE kind IN ('turn-started', 'turn-message');
+CREATE INDEX IF NOT EXISTS event_releases ON event (key)
+    WHERE kind = 'model-message' AND json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL;
 CREATE INDEX IF NOT EXISTS event_described ON event (key) WHERE kind = 'tool-described';
 CREATE TABLE IF NOT EXISTS handle (
     session INTEGER NOT NULL,
@@ -490,6 +492,32 @@ CREATE TABLE IF NOT EXISTS capture (
     session INTEGER NOT NULL,
     turn TEXT NOT NULL
 ) WITHOUT ROWID;
+";
+
+// A gap is indexed by the first event after it. Only a changed key and
+// its successor can gain or lose a predecessor. Normal appends leave the
+// index empty, so checking continuity costs no extra page write per step.
+const GAP_INDEX: &str = "
+BEGIN;
+CREATE TABLE event_gap (key INTEGER PRIMARY KEY);
+CREATE VIEW after_gap AS
+    SELECT e.key FROM event AS e
+    WHERE (e.key & 4294967295) != 0
+      AND NOT EXISTS (SELECT 1 FROM event WHERE key = e.key - 1);
+INSERT INTO event_gap SELECT key FROM after_gap;
+CREATE TRIGGER event_insert AFTER INSERT ON event BEGIN
+    DELETE FROM event_gap WHERE key = NEW.key + 1;
+    INSERT INTO event_gap SELECT key FROM after_gap WHERE key = NEW.key;
+END;
+CREATE TRIGGER event_delete AFTER DELETE ON event BEGIN
+    DELETE FROM event_gap WHERE key = OLD.key;
+    INSERT INTO event_gap SELECT key FROM after_gap WHERE key = OLD.key + 1;
+END;
+CREATE TRIGGER event_move AFTER UPDATE OF key ON event BEGIN
+    DELETE FROM event_gap WHERE key IN (OLD.key, NEW.key + 1);
+    INSERT INTO event_gap SELECT key FROM after_gap WHERE key IN (NEW.key, OLD.key + 1);
+END;
+COMMIT;
 ";
 
 impl Store {
@@ -534,6 +562,14 @@ impl Store {
         connection.pragma_update(None, "wal_autocheckpoint", 0)?;
         connection.busy_timeout(std::time::Duration::from_secs(5))?;
         connection.execute_batch(SCHEMA)?;
+        // Backfill existing logs once, atomically with installing the triggers.
+        if !connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'event_gap')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )? {
+            connection.execute_batch(GAP_INDEX)?;
+        }
         removal::finish(&connection, root)?;
 
         let reader = Connection::open_with_flags(
@@ -1126,8 +1162,8 @@ impl Store {
     }
 
     /// The events a session's model context is read from, in order: the
-    /// events that carried the prompt parts of the turn whose context was
-    /// last replaced, and every event from that replacement on. For a
+    /// events that carried or released prompt parts of the turn whose context
+    /// was last replaced, and every event from that replacement on. For a
     /// session whose context was never replaced, they are all of its events
     /// (AGENT-19, AGENT-45).
     pub fn context_events(&self, session: &SessionId) -> Result<Vec<Event>, StoreError> {
@@ -1143,12 +1179,16 @@ impl Store {
         let mut events = Vec::new();
         if parts_from < context_from {
             let reader = lock(&self.inner.reader);
-            // The partial index holds the events of these two kinds and no
-            // other, so the store reads no event between them.
+            // Merge the two sparse indexes in log order. A release can fall
+            // between a caller message and a note from the loop.
             let mut statement = reader.prepare_cached(
                 "SELECT key, body FROM event INDEXED BY event_prompts
                  WHERE key >= ?1 AND key < ?2
                    AND kind IN ('turn-started', 'turn-message')
+                 UNION ALL
+                 SELECT key, body FROM event INDEXED BY event_releases
+                 WHERE key >= ?1 AND key < ?2 AND kind = 'model-message'
+                   AND json_extract(CAST(body AS TEXT), '$.body.raw.through') IS NOT NULL
                  ORDER BY key",
             )?;
             let rows = statement
@@ -1219,12 +1259,7 @@ impl Store {
     pub fn verify(&self, session: &SessionId) -> Result<(), StoreError> {
         let no = self.number(session)?;
         let reader = lock(&self.inner.reader);
-        let (count, next) = reader.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(key) + 1, ?1) FROM event WHERE key >= ?1 AND key < ?2",
-            params![key(no, 0), key(no + 1, 0)],
-            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
-        )?;
-        let next = next - key(no, 0);
+        let next = stored_next(&reader, no)? as i64;
         let first = reader
             .query_row(
                 "SELECT kind FROM event WHERE key = ?1",
@@ -1273,27 +1308,25 @@ impl Store {
                 });
             }
         }
-        if count == next {
-            return Ok(());
+        let after_gap = reader
+            .query_row(
+                "SELECT key FROM event_gap WHERE key >= ?1 AND key < ?2 ORDER BY key LIMIT 1",
+                params![key(no, 0), key(no + 1, 0)],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if let Some(end) = after_gap {
+            let before = reader.query_row(
+                "SELECT key FROM event WHERE key < ?1 ORDER BY key DESC LIMIT 1",
+                [end],
+                |row| row.get::<_, i64>(0),
+            )?;
+            return Err(StoreError::Incomplete {
+                session: session.clone(),
+                position: (before + 1 - key(no, 0)) as u64,
+            });
         }
-        // The first position with no event is where the count of events
-        // below a position falls behind the position.
-        let mut statement =
-            reader.prepare("SELECT key FROM event WHERE key >= ?1 AND key < ?2 ORDER BY key")?;
-        let keys = statement
-            .query_map(params![key(no, 0), key(no + 1, 0)], |row| {
-                row.get::<_, i64>(0)
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        let position = keys
-            .iter()
-            .enumerate()
-            .find(|&(index, &found)| found != key(no, index as u64))
-            .map_or(count as u64, |(index, _)| index as u64);
-        Err(StoreError::Incomplete {
-            session: session.clone(),
-            position,
-        })
+        Ok(())
     }
 
     /// The turn and the run that were started with this idempotency key

@@ -570,5 +570,26 @@ async fn restart_keeps_a_consumed_caller_message_before_the_summary() {
         } else {
             uninterrupted = Some(requests[2].shown.clone());
         }
+
+        world.script.push([says("finished")]);
+        let second = world.turn(&session, vec![command("new prompt")]).await;
+        assert!(matches!(second.outcome, RunOutcome::Completed { .. }));
+        let requests = world.script.seen();
+        assert_eq!(requests.len(), 4);
+        assert!(
+            matches!(
+                &requests[3].context[..],
+                [
+                    ContextItem::Prompt { text: first, .. },
+                    ContextItem::Prompt { text: added, .. },
+                    ContextItem::Summary { text: summary },
+                    ContextItem::Model { text: Some(reply), .. },
+                    ContextItem::Prompt { text: next, .. },
+                ] if first == "look" && added == "also this" && summary == "Summary."
+                    && reply == "done" && next == "new prompt"
+            ),
+            "{:?}",
+            requests[3].context
+        );
     }
 }

@@ -15,6 +15,7 @@ async fn t_htest_3_one_hundred_steps_fit_the_write_budget() {
     let root = work_root();
     let store = Store::open(root.path(), StoreOptions::default()).unwrap();
     let session = opened(&store, "growth").await;
+    sqlite::checkpoint(root.path());
     sqlite::take();
     let mut bytes = 0;
     for _ in 0..100 {
@@ -25,6 +26,7 @@ async fn t_htest_3_one_hundred_steps_fit_the_write_budget() {
         }
     }
     drop(store);
+    sqlite::checkpoint(root.path());
     let counts = sqlite::take();
     assert!(counts.wal > 0 && counts.database > 0);
     assert!(counts.syncs >= 200);

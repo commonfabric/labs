@@ -105,6 +105,7 @@ mod native {
         };
         let response = sample(harness_records::EventKind::ModelMessage);
         let outcome = sample(harness_records::EventKind::ToolCallOutcome);
+        io_meter::checkpoint(root);
         io_meter::take();
         let mut bytes = 0;
         for _ in 0..100 {
@@ -114,8 +115,9 @@ mod native {
                 bytes += serde_json::to_vec(&written[0]).unwrap().len();
             }
         }
-        // Closing joins the writer and includes the final checkpoint.
+        // Join the writer and close the reader before draining the WAL.
         drop(store);
+        io_meter::checkpoint(root);
         let writes = io_meter::take();
         assert!(writes.database > 0 && writes.wal > 0);
         let store = Store::open(root, StoreOptions::default()).unwrap();

@@ -144,8 +144,8 @@ pub struct Recorded {
     pub step: Option<usize>,
     /// When the request arrived, on the kit's clock ([`clock::now`]).
     pub arrived: Duration,
-    /// When its response left. Absent while the response is held, and for a
-    /// request that got none.
+    /// When the gateway began sending the response. Absent for a held,
+    /// dropped or incomplete response.
     pub left: Option<Duration>,
     /// When the gateway saw, while it held the response, that the harness
     /// had closed the request's connection.
@@ -671,14 +671,17 @@ impl Handler for Shared {
         }
     }
 
+    fn writing(&self, request: usize) {
+        // The harness can sync as soon as it receives the response.
+        self.lock().recorded[request].left = Some(clock::now());
+    }
+
     fn written(&self, request: usize, sent: bool) {
-        let now = Some(clock::now());
         let mut state = self.lock();
         state.writing -= 1;
-        if sent {
-            state.recorded[request].left = now;
-        } else {
-            state.recorded[request].dropped = now;
+        if !sent {
+            state.recorded[request].left = None;
+            state.recorded[request].dropped = Some(clock::now());
         }
         self.changed.notify_all();
     }

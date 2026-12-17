@@ -71,6 +71,7 @@ fn t_htest_3_a_read_step_and_an_idle_session() {
     for (batch, size) in [10, 1000, 10000].into_iter().enumerate() {
         let populated = runtime.block_on(seed(&world, &session, total, size));
         total = size;
+        sqlite::checkpoint(world.store().parent().unwrap());
         serve(&world, |client| {
             let keys: Vec<_> = populated.iter().map(|(id, _)| id.as_str()).collect();
             client.connect(None, &keys).unwrap();
@@ -88,6 +89,7 @@ fn t_htest_3_a_read_step_and_an_idle_session() {
     }
     // An index range scan can return one row and still walk the log.
     // Allow the variation of landing at the end of the index.
+    eprintln!("Turn start through first request, SQLite VM instructions: {work:?}");
     let least = *work.iter().min().unwrap();
     assert!(
         least > 0 && work.iter().all(|&steps| steps <= least + least / 10),
@@ -190,7 +192,7 @@ fn measure(
     assert_eq!(events[0]["kind"], "run-completed");
     let follow = sqlite::take();
     assert_eq!((follow.rows, follow.scans), (1, 0));
-    read.instructions_since_sync
+    read.instructions
 }
 
 /// Seed fresh histories at each size so the measured turns all start with

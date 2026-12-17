@@ -18,7 +18,7 @@ pub struct Counts {
     pub rows: usize,
     pub scans: usize,
     /// Includes index walks that FULLSCAN_STEP does not count.
-    pub instructions_since_sync: usize,
+    pub instructions: usize,
 }
 
 impl Counts {
@@ -36,6 +36,18 @@ fn record(f: impl FnOnce(&mut Counts)) {
 /// Starts a new interval and returns the preceding interval.
 pub fn take() -> Counts {
     COUNTS.lock().unwrap().take().unwrap_or_default()
+}
+
+/// Drains the WAL at a measurement boundary. A successful TRUNCATE
+/// leaves zero frames in both counts. A busy or non-WAL result fails.
+pub fn checkpoint(root: &std::path::Path) {
+    let db = rusqlite::Connection::open(root.join(harness_store::STORE_FILE)).unwrap();
+    let result: (i64, i64, i64) = db
+        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .unwrap();
+    assert_eq!(result, (0, 0, 0), "checkpoint (busy, log, checkpointed)");
 }
 
 // SQLite dispatches through the first field. Each open file owns its
@@ -92,7 +104,6 @@ unsafe extern "C" fn sync(file: *mut sqlite3_file, flags: c_int) -> c_int {
         if result == SQLITE_OK {
             record(|counts| {
                 counts.syncs += 1;
-                counts.instructions_since_sync = 0;
             });
             if let Some(notify) = NOTIFY.get()
                 && notify().is_err()
@@ -158,7 +169,7 @@ unsafe extern "C" fn trace(kind: u32, _: *mut c_void, stmt: *mut c_void, _: *mut
             let steps = sqlite3_stmt_status(stmt, SQLITE_STMTSTATUS_VM_STEP, 1);
             record(|counts| {
                 counts.scans += scans as usize;
-                counts.instructions_since_sync += steps as usize;
+                counts.instructions += steps as usize;
             });
         }
     }
