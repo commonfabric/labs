@@ -4,350 +4,45 @@
 /** A numbered discussion board with shared activity and session-local drafts. */
 
 import {
-  type AuthoredByCurrentUser,
-  type Confidential,
-  type CurrentPrincipal,
-  type Default,
-  handler,
   pattern,
   type PatternState,
-  type PerSession,
-  type PerSpace,
-  type PerUser,
-  type Principal,
   searchText,
   UI,
-  type Verb,
-  type WriteAuthorizedBy,
 } from "@commonfabric/pattern-language";
+import {
+  type Board,
+  changeWindow,
+  citeTopic,
+  comment,
+  file,
+  link,
+  mention,
+  retractComment,
+  retractLink,
+  revise,
+  selectTopic,
+  setBody,
+  setDraft,
+  setMode,
+  setName,
+  setQuery,
+  setTitle,
+  setUrl,
+  type TopicRow,
+  unmention,
+} from "./board.ts";
 
-type Private<T> = Confidential<
-  T,
-  readonly [{
-    type: "https://commonfabric.org/cfc/atom/User";
-    subject: CurrentPrincipal;
-  }]
->;
-
-interface Audit {
-  by: { kind: "agent"; name: string; principal: Principal };
-  at: number;
+function listing(row: TopicRow) {
+  return {
+    address: row,
+    activity: row.lastActivityAt,
+    author: row.filed.by.name,
+    count: row.commentCount,
+    filed: row.filed.at,
+    number: row.number,
+    title: row.title,
+  };
 }
-
-type AuthoredAudit<Writer> = AuthoredByCurrentUser<
-  WriteAuthorizedBy<Audit, Writer>
->;
-
-interface TopicRow {
-  number: number;
-  title: string;
-  body: string;
-  continuation: string[];
-  filed: AuthoredAudit<typeof file>;
-  bodyEdit?: AuthoredAudit<typeof revise>;
-  titleEdit?: AuthoredAudit<typeof revise>;
-  commentCount: number;
-  lastActivityAt: number;
-}
-
-interface Comment {
-  topic: TopicRow;
-  text: string;
-  continuation: string[];
-  posted: AuthoredAudit<typeof comment>;
-  editedAt?: WriteAuthorizedBy<number, typeof comment>;
-  retracted?: AuthoredAudit<readonly [typeof comment, typeof retractComment]>;
-}
-
-interface LinkItem {
-  topic: TopicRow;
-  url: string;
-  kind: string;
-  caption: string;
-  posted: AuthoredAudit<typeof link>;
-  retracted?: AuthoredAudit<readonly [typeof link, typeof retractLink]>;
-}
-
-interface Mention {
-  source: TopicRow;
-  target: TopicRow;
-}
-
-interface Filing {
-  topics: PerSpace<WriteAuthorizedBy<Default<TopicRow[], []>, typeof file>>;
-  lastNumber: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
-  filedCount: PerSpace<WriteAuthorizedBy<Default<number, 0>, typeof file>>;
-}
-
-interface Board extends Filing {
-  comments: PerSpace<Default<Comment[], []>>;
-  links: PerSpace<Default<LinkItem[], []>>;
-  mentions: PerSpace<Default<Mention[], []>>;
-  shown: PerUser<Private<Default<number, 50>>>;
-  needle: PerSession<Private<Default<string, "">>>;
-  query: PerSession<Private<Default<string, "">>>;
-  mode: PerSession<Default<"activity" | "words", "activity">>;
-  selectedNumber: PerSession<Private<Default<number, 0>>>;
-  title: PerSession<Private<Default<string, "">>>;
-  body: PerSession<Private<Default<string, "">>>;
-  authorName: PerSession<Private<Default<string, "Guest">>>;
-  url: PerSession<Private<Default<string, "">>>;
-  commentDraft: PerSession<Private<Default<string, "">>>;
-}
-
-/** Attaches the authenticated issuer to the supplied display name. */
-function audit(author: string, issuer: Principal, time: number): Audit {
-  const name = author.trim();
-  if (name === "") throw new Error("Enter a display name.");
-  return { by: { kind: "agent", name, principal: issuer }, at: time };
-}
-
-/** Requires a live reference to this board. */
-function requireTopic(topics: TopicRow[], target: TopicRow): TopicRow {
-  const row = topics.find((topic) => topic === target);
-  if (row === undefined) throw new Error("Topic unavailable.");
-  return row;
-}
-
-// Both event and subscription frames bound each text field to 32,768 UTF-16 units.
-type Filings = {
-  rows: {
-    author: string;
-    body: string;
-    continuation: string[];
-    title: string;
-  }[];
-};
-const file: (state: Filing) => Verb<Filings> = handler<Filings, Filing>(
-  ({ rows }, state, { issuer, time }) => {
-    let number = state.lastNumber;
-    for (const row of rows) {
-      const title = row.title.trim();
-      if (title === "") throw new Error("A topic needs a title.");
-      number += 1;
-      if (!Number.isSafeInteger(number) || number < 1) {
-        throw new Error("Topic number unavailable.");
-      }
-      state.topics.push({
-        number,
-        title,
-        body: row.body + row.continuation.join(""),
-        continuation: row.continuation,
-        filed: audit(row.author, issuer, time),
-        commentCount: 0,
-        lastActivityAt: time,
-      });
-    }
-    state.lastNumber = number;
-    state.filedCount += rows.length;
-  },
-);
-
-type Revision = {
-  topic: TopicRow;
-  text: string;
-  body: boolean;
-  author: string;
-};
-type BoardTopics = Pick<Board, "topics">;
-const revise: (state: BoardTopics) => Verb<Revision> = handler<
-  Revision,
-  BoardTopics
->(
-  ({ topic, text, body, author }, state, { issuer, time }) => {
-    const row = requireTopic(state.topics, topic);
-    const stamp = audit(author, issuer, time);
-    if (body) {
-      row.body = text;
-      row.continuation = [];
-      row.bodyEdit = stamp;
-    } else {
-      const title = text.trim();
-      if (title === "") throw new Error("A topic needs a title.");
-      row.title = title;
-      row.titleEdit = stamp;
-    }
-    row.lastActivityAt = time;
-  },
-);
-
-type Replies = {
-  rows: {
-    author: string;
-    continuation: string[];
-    removed: boolean;
-    text: string;
-    topic: TopicRow;
-  }[];
-};
-type Discussion = Pick<Board, "topics" | "comments">;
-type RemoveComment = { item: Comment; author: string };
-const retractComment: (state: Discussion) => Verb<RemoveComment> = handler<
-  RemoveComment,
-  Discussion
->(
-  ({ item, author }, state, { issuer, time }) => {
-    if (!state.comments.includes(item) || item.retracted !== undefined) {
-      throw new Error("Choose a live comment.");
-    }
-    const topic = requireTopic(state.topics, item.topic);
-    item.retracted = audit(author, issuer, time);
-    topic.commentCount -= 1;
-    topic.lastActivityAt = time;
-  },
-);
-
-const comment: (state: Discussion) => Verb<Replies> = handler<
-  Replies,
-  Discussion
->(
-  ({ rows }, state, { issuer, time }) => {
-    for (const row of rows) {
-      const topic = requireTopic(state.topics, row.topic);
-      const text = row.continuation.length === 0 ? row.text.trim() : row.text;
-      if (text === "") throw new Error("A comment needs text.");
-      const posted = audit(row.author, issuer, time);
-      state.comments.push({
-        topic,
-        text,
-        continuation: row.continuation,
-        posted,
-        retracted: row.removed ? posted : undefined,
-      });
-      if (!row.removed) topic.commentCount += 1;
-      topic.lastActivityAt = time;
-    }
-  },
-);
-
-type Links = {
-  rows: {
-    author: string;
-    caption: string;
-    kind: string;
-    removed: boolean;
-    topic: TopicRow;
-    url: string;
-  }[];
-};
-type Resources = Pick<Board, "topics" | "links">;
-type RemoveLink = { item: LinkItem; author: string };
-const retractLink: (state: Resources) => Verb<RemoveLink> = handler<
-  RemoveLink,
-  Resources
->(
-  ({ item, author }, state, { issuer, time }) => {
-    if (!state.links.includes(item) || item.retracted !== undefined) {
-      throw new Error("Choose a live link.");
-    }
-    const topic = requireTopic(state.topics, item.topic);
-    item.retracted = audit(author, issuer, time);
-    topic.lastActivityAt = time;
-  },
-);
-
-const link: (state: Resources) => Verb<Links> = handler<Links, Resources>(
-  ({ rows }, state, { issuer, time }) => {
-    for (const row of rows) {
-      const topic = requireTopic(state.topics, row.topic);
-      const url = row.url.trim();
-      if (!/^https?:\/\/[^/\s]+[^\s]*$/i.test(url)) {
-        throw new Error("Enter an HTTP or HTTPS URL.");
-      }
-      const posted = audit(row.author, issuer, time);
-      state.links.push({
-        topic,
-        url,
-        kind: row.kind,
-        caption: row.caption,
-        posted,
-        retracted: row.removed ? posted : undefined,
-      });
-      topic.lastActivityAt = time;
-    }
-  },
-);
-
-type References = Pick<Board, "topics" | "mentions">;
-
-const citeTopic = handler<{ number: number; target: TopicRow }, References>(
-  ({ number, target }, state) => {
-    const source = state.topics.find((row) => row.number === number);
-    if (source === undefined) throw new Error("Topic unavailable.");
-    requireTopic(state.topics, target);
-    if (
-      !state.mentions.some((edge) =>
-        edge.source === source && edge.target === target
-      )
-    ) {
-      state.mentions.push({ source, target });
-    }
-  },
-);
-
-const mention = handler<
-  { rows: { source: TopicRow; target: TopicRow }[] },
-  Pick<Board, "topics" | "mentions">
->(
-  ({ rows }, state) => {
-    for (const row of rows) {
-      const source = requireTopic(state.topics, row.source);
-      const target = requireTopic(state.topics, row.target);
-      state.mentions.push({ source, target });
-    }
-  },
-);
-
-const unmention = handler<{ edge: Mention }, Pick<Board, "mentions">>(
-  ({ edge }, state) => {
-    if (state.mentions.includes(edge)) state.mentions.remove(edge);
-  },
-);
-
-type Input = { detail: { value: string } };
-const setUrl = handler<Input, Pick<Board, "url">>(({ detail }, state) => {
-  state.url = detail.value;
-});
-const setQuery = handler<Input, Pick<Board, "query" | "needle">>(
-  ({ detail }, state) => {
-    state.query = detail.value;
-    state.needle = detail.value.trim().toLowerCase();
-  },
-);
-const setTitle = handler<Input, Pick<Board, "title">>(({ detail }, state) => {
-  state.title = detail.value;
-});
-const setBody = handler<Input, Pick<Board, "body">>(({ detail }, state) => {
-  state.body = detail.value;
-});
-const setName = handler<Input, Pick<Board, "authorName">>(
-  ({ detail }, state) => {
-    state.authorName = detail.value;
-  },
-);
-const setDraft = handler<Input, Pick<Board, "commentDraft">>(
-  ({ detail }, state) => {
-    state.commentDraft = detail.value;
-  },
-);
-const setMode = handler<{ mode: Board["mode"] }, Pick<Board, "mode">>(
-  ({ mode }, state) => {
-    state.mode = mode;
-  },
-);
-const selectTopic = handler<
-  { number: number },
-  Pick<Board, "selectedNumber" | "commentDraft" | "url">
->(({ number }, state) => {
-  state.selectedNumber = number;
-  state.commentDraft = "";
-  state.url = "";
-});
-const changeWindow = handler<{ more: boolean }, Pick<Board, "shown">>(
-  ({ more }, state) => {
-    state.shown = Math.max(50, state.shown + (more ? 50 : -50));
-  },
-);
 
 /** Renders the activity window and the selected discussion side by side. */
 export const Topics = pattern((state: PatternState<Board>) => {
@@ -377,7 +72,9 @@ export const Topics = pattern((state: PatternState<Board>) => {
   return {
     topics: state.topics.map((row) => ({
       author: row.filed.by.name,
-      body: row.body.slice(0, 32768),
+      body: row.continuation.length === 0
+        ? row.body
+        : row.body.slice(0, row.body.length - row.continuation.join("").length),
       continuation: row.continuation,
       issuer: row.filed.by.principal,
       number: row.number,
@@ -389,9 +86,113 @@ export const Topics = pattern((state: PatternState<Board>) => {
       author: row.posted.by.name,
       continuation: row.continuation,
       issuer: row.posted.by.principal,
-      text: row.text,
+      text: row.continuation.length === 0
+        ? row.text
+        : row.text.slice(0, row.text.length - row.continuation.join("").length),
       topic: row.topic,
     })),
+    revision: state.revision ?? 0,
+    // A sorted projection needs an explicit prefix to compile as keyed rows.
+    // Keep the whole order addressable for cursors. Each request asks for 50.
+    activity: state.topics.map((row) => listing(row)).toSorted((a, b) =>
+      b.activity - a.activity || b.number - a.number
+    ).slice(0, state.filedCount),
+    lookup: (start: number) => ({
+      rows: state.topics.slice(start, start + 512).map((row) => ({
+        address: row,
+        number: row.number,
+      })),
+    }),
+    matches: (text: string) =>
+      searchText(state.topics, text, {
+        fields: (row) => [row.title, row.body, row.author],
+        weights: [2, 1, 1],
+        prefix: true,
+      }).slice(0, 50).map((hit) => listing(hit.row)),
+    replies: (text: string) =>
+      searchText(state.comments, text, {
+        fields: (row) => [row.text, row.author],
+        prefix: true,
+      }).filter((hit) => hit.row.retracted === undefined).map(
+        (hit) => listing(hit.row.topic),
+      ),
+    resources: (text: string) =>
+      searchText(state.links, text, {
+        fields: (row) => [row.caption, row.url, row.author],
+        prefix: true,
+      }).filter((hit) => hit.row.retracted === undefined).map(
+        (hit) => listing(hit.row.topic),
+      ),
+    related: (text: string) =>
+      searchText(state.topics, text, {
+        fields: (row) => [row.title, row.body],
+        weights: [2, 1],
+        match: "any",
+      }).slice(0, 50).map((hit) => listing(hit.row)),
+    detail: (page: { number: number; start: number }) => ({
+      revision: state.revision ?? 0,
+      threads: state.topics.filter((row) => row.number === page.number).slice(
+        0,
+        1,
+      ).map((row) => ({
+        address: row,
+        value: {
+          activity: row.lastActivityAt,
+          author: row.filed.by.name,
+          body: row.continuation.length === 0 ? row.body : row.body.slice(
+            0,
+            row.body.length - row.continuation.join("").length,
+          ),
+          continuation: row.continuation,
+          filed: row.filed.at,
+          number: row.number,
+          title: row.title,
+        },
+      })),
+      replies: state.comments.filter((row) =>
+        row.topic.number === page.number && row.retracted === undefined
+      ).slice(page.start, page.start + 128).map((row) => ({
+        address: row,
+        value: {
+          author: row.posted.by.name,
+          continuation: row.continuation,
+          posted: row.posted.at,
+          text: row.continuation.length === 0 ? row.text : row.text.slice(
+            0,
+            row.text.length - row.continuation.join("").length,
+          ),
+          topic: row.topic,
+        },
+      })),
+      links: state.links.filter((row) =>
+        row.topic.number === page.number && row.retracted === undefined
+      ).slice(page.start, page.start + 128).map((row) => ({
+        address: row,
+        value: {
+          author: row.posted.by.name,
+          caption: row.caption,
+          kind: row.kind,
+          posted: row.posted.at,
+          topic: row.topic,
+          url: row.url,
+        },
+      })),
+      mentions: state.mentions.filter((row) =>
+        row.source.number === page.number
+      ).slice(page.start, page.start + 128).map((row) => ({
+        address: row,
+        value: {
+          source: row.source,
+          target: row.target,
+          targetNumber: row.target.number,
+          targetTitle: row.target.title,
+        },
+      })),
+    }),
+    retractLink: dropLink,
+    retractComment: dropComment,
+    cite,
+    unmention: undo,
     update,
     file: submit,
     comment: post,
@@ -528,7 +329,12 @@ export const Topics = pattern((state: PatternState<Board>) => {
                   <h2>#{topic.number} {topic.title}</h2>
                   <strong>{topic.filed.by.name}</strong>
                   <p style="white-space:pre-wrap;line-height:1.5">
-                    {topic.body.slice(0, 32768)}
+                    {topic.continuation.length === 0
+                      ? topic.body
+                      : topic.body.slice(
+                        0,
+                        topic.body.length - topic.continuation.join("").length,
+                      )}
                     {topic.continuation.join("")}
                   </p>
                   {topic.bodyEdit !== undefined && (
@@ -614,7 +420,9 @@ export const Topics = pattern((state: PatternState<Board>) => {
             {selectedNumber !== 0 && (
               <details>
                 <summary>Mention a topic</summary>
-                {topics.slice(0, shown).map((target) => (
+                {topics.slice(0, shown).filter((topic) =>
+                  topic.number !== selectedNumber
+                ).map((target) => (
                   <button
                     type="button"
                     onClick={() => cite({ number: selectedNumber, target })}
@@ -693,7 +501,10 @@ export const Topics = pattern((state: PatternState<Board>) => {
                 <li>
                   <strong>{row.posted.by.name}</strong>
                   <p style="white-space:pre-wrap">
-                    {row.text}
+                    {row.continuation.length === 0 ? row.text : row.text.slice(
+                      0,
+                      row.text.length - row.continuation.join("").length,
+                    )}
                     {row.continuation.join("")}
                   </p>
                   <button

@@ -1255,10 +1255,20 @@ async fn explicit_empty_attachments_allocate_a_private_member_collection() {
 async fn fresh_root_topics() {
     fresh_ui(
         "ui.tsx",
-        &[(
-            "ui.tsx",
-            include_str!("../../../../patterns/apps/topics/ui.tsx"),
-        )],
+        &[
+            (
+                "ui.tsx",
+                include_str!("../../../../patterns/apps/topics/ui.tsx"),
+            ),
+            (
+                "board.ts",
+                include_str!("../../../../patterns/apps/topics/board.ts"),
+            ),
+            (
+                "audit.ts",
+                include_str!("../../../../patterns/apps/topics/audit.ts"),
+            ),
+        ],
     )
     .await;
 }
@@ -1996,10 +2006,20 @@ async fn rootless_directory_releases_explicit_browser_instances() {
     let cases: &[Case] = &[
         (
             "Topics",
-            &[(
-                "main.tsx",
-                include_str!("../../../../patterns/apps/topics/ui.tsx"),
-            )],
+            &[
+                (
+                    "main.tsx",
+                    include_str!("../../../../patterns/apps/topics/ui.tsx"),
+                ),
+                (
+                    "board.ts",
+                    include_str!("../../../../patterns/apps/topics/board.ts"),
+                ),
+                (
+                    "audit.ts",
+                    include_str!("../../../../patterns/apps/topics/audit.ts"),
+                ),
+            ],
         ),
         (
             "LunchPoll",

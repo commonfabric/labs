@@ -1944,7 +1944,7 @@ impl<'a> Lower<'a, '_> {
             let pipeline = if name == "[UI]" {
                 None
             } else if let Some(returned) = caller
-                && self.collection_rows(&f, returned)?.is_some()
+                && self.caller_collection(&f, returned, &parameters)?
             {
                 let saved = self.projection.replace((f.clone(), parameters.clone()));
                 let result = self.pipeline_output(&mut f, returned, query, &path)?;

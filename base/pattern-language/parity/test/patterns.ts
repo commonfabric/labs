@@ -50,10 +50,12 @@ export async function patternTests() {
       await source("apps/lunch-poll/main.tsx") +
         "\nexport { type SelectedProfile as Profile, selectedProfile };\n",
     );
-    await Deno.writeTextFile(
-      join(dir, "ui.tsx"),
-      await source("apps/topics/ui.tsx") + "\nexport { audit };\n",
-    );
+    for (const file of ["ui.tsx", "board.ts", "audit.ts"]) {
+      await Deno.writeTextFile(
+        join(dir, file),
+        await source("apps/topics/" + file),
+      );
+    }
     for (const file of ["model.ts", "cards.tsx"]) {
       await Deno.copyFile(
         new URL("system/home/" + file, rewrites),
