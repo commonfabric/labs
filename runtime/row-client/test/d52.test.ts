@@ -12,6 +12,7 @@ import {
   decodeClientMessage,
   decodeControl,
   decodeOutcomeQuery,
+  decodeServerMessage,
   encodeControl,
   encodeMessage,
   encodeResolution,
@@ -65,7 +66,7 @@ function fixture() {
   return { key, publicKey, binding, target, space };
 }
 
-function recoveryHost() {
+function recoveryHost(throwOnError = false) {
   const { document, root } = testDom();
   const sent: Bytes[] = [];
   const errors: unknown[] = [];
@@ -101,7 +102,10 @@ function recoveryHost() {
   const host = new RowClientHost({
     document,
     root,
-    onError: (e) => errors.push(e),
+    onError: (e) => {
+      errors.push(e);
+      if (throwOnError) throw e;
+    },
     sessionId: bytes().toHex(),
     entryCounter: { count() {} },
     transport: {
@@ -203,58 +207,69 @@ describe("D52 session-bound interactions", () => {
   });
 
   for (const reason of ["fresh-gesture-required", "unknowable"]) {
-    it("releases the space after " + reason, async () => {
-      const { errors, host, listener, queried, event, sent } = recoveryHost();
-      try {
-        host.subscribe({
-          subId: 1,
-          space: event.space,
-          instance: event.instance,
-          view: 1,
-          parameters: bytes(0),
-          window: { cursor: bytes(0), count: 1 },
-          includeChanges: false,
-        });
-        host.submit({
-          instance: 1,
-          bindingIndex: 1,
-          eventType: "click",
-          handles: {},
-        }, bytes(16));
-        listener!.connected(false);
-        listener!.connected(true);
-        expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
-        const query = decodeOutcomeQuery(await queried.promise);
-        expect(query.clientEventId).toBe(event.clientEventId);
-        listener!.receive(
-          encodeSettled({
-            kind: "settled",
-            seq: 1n,
-            requestId: query.requestId,
-            state: {
-              kind: "not-recorded",
-              trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
-            },
-          }),
+    for (const throws of [false, true]) {
+      const suffix = throws ? " when onError throws" : "";
+      it("releases the space after " + reason + suffix, async () => {
+        const { errors, host, listener, queried, event, sent } = recoveryHost(
+          throws,
         );
-        expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 24]);
-        expect(host.accessForTestingOnly.pendingEventSpace(event.clientEventId))
-          .toBeUndefined();
-        expect(errors).toHaveLength(1);
-        expect(String(errors[0])).toContain(reason);
-        event.clientEventId = bytes(32, 7).toHex();
-        host.submit({
-          instance: 1,
-          bindingIndex: 1,
-          eventType: "click",
-          handles: {},
-        });
-        expect(sent.at(-1)?.[5]).toBe(3);
-      } finally {
-        await host.close();
-      }
-    });
+        try {
+          host.subscribe({
+            subId: 1,
+            space: event.space,
+            instance: event.instance,
+            view: 1,
+            parameters: bytes(0),
+            window: { cursor: bytes(0), count: 1 },
+            includeChanges: false,
+          });
+          host.submit({
+            instance: 1,
+            bindingIndex: 1,
+            eventType: "click",
+            handles: {},
+          }, bytes(16));
+          listener!.connected(false);
+          listener!.connected(true);
+          expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
+          const query = decodeOutcomeQuery(await queried.promise);
+          expect(query.clientEventId).toBe(event.clientEventId);
+          const receive = () =>
+            listener!.receive(
+              encodeSettled({
+                kind: "settled",
+                seq: 1n,
+                requestId: query.requestId,
+                state: {
+                  kind: "not-recorded",
+                  trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
+                },
+              }),
+            );
+          if (throws) expect(receive).toThrow(reason);
+          else receive();
+          expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 24]);
+          expect(
+            host.accessForTestingOnly.pendingEventSpace(event.clientEventId),
+          )
+            .toBeUndefined();
+          expect(errors).toHaveLength(1);
+          expect(String(errors[0])).toContain(reason);
+          event.clientEventId = bytes(32, 7).toHex();
+          host.submit({
+            instance: 1,
+            bindingIndex: 1,
+            eventType: "click",
+            handles: {},
+          });
+          expect(sent.at(-1)?.[5]).toBe(3);
+        } finally {
+          await host.close();
+        }
+      });
+    }
   }
+
   it("recovers a signed installation without resending a settled save", async () => {
     const { host, listener, queried, sent, times } = recoveryHost();
     const { key, publicKey, binding, space } = fixture();
@@ -608,7 +623,7 @@ describe("D52 session-bound interactions", () => {
     ).toBe(false);
   });
 
-  it("pins the disclosed column across unrelated edits and detects a label-only change", () => {
+  function confirmedProjection() {
     const labels = new ReviewLabels();
     const row = bytes(32, 6);
     const target = {
@@ -648,6 +663,44 @@ describe("D52 session-bound interactions", () => {
     labels.apply(packet(false, 2, 1), false);
     const pinned = labels.bindings(target)!;
     const digest = snapshotDigest(pinned);
+    return { labels, packet, target, pinned, digest };
+  }
+
+  it("keeps confirmed review labels on window replies with and without a cursor", () => {
+    const { labels, packet, target, digest } = confirmedProjection();
+    const delta = packet(true, 3, 4);
+    for (const cursor of [undefined, bytes(32, 8)]) {
+      const change = new FrameWriter("payload");
+      change.bytes(delta);
+      change.bool(cursor !== undefined);
+      if (cursor) change.bytes(cursor);
+      change.u32(10);
+      const payload = change.finish();
+      const frame = decodeServerMessage(encodeMessage({
+        kind: "frame",
+        seq: 2n,
+        plans: bytes(0),
+        identifiers: bytes(0),
+        labels: bytes(0),
+        deltas: [{
+          subId: 1,
+          requestId: 12,
+          positions: { space: 2n },
+          delta: payload,
+        }],
+        outcomes: [],
+      }));
+      if (frame.kind !== "frame") throw new Error("Missing window reply");
+      labels.apply(frame.deltas[0].delta, true);
+      expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+      expect(() => labels.apply(payload.slice(0, -1), true)).toThrow();
+      expect(() => labels.apply(new Uint8Array([...payload, 0]), true))
+        .toThrow();
+    }
+  });
+
+  it("pins the disclosed column across unrelated edits and detects a label-only change", () => {
+    const { labels, packet, target, pinned, digest } = confirmedProjection();
     labels.apply(packet(true, 3, 4), true);
     expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
     labels.apply(packet(true, 2, 5), true);

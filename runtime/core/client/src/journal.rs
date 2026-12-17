@@ -8,12 +8,11 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_protocol::outcome::{self, Disposition};
 use commonfabric_core_protocol::protocol::{ClientMessage, EventMessage, FrameMessage, Outcome};
 use commonfabric_core_protocol::{
     MAX_FRAME_BYTES,
-    outcome_query::{OutcomeQuery, Settled, SettledState},
+    outcome_query::{OutcomeQuery, Settled, SettledState, branch_target},
     payload::{blob, boolean, optional},
     source::SourceMessage,
     space::Create,
@@ -426,9 +425,7 @@ impl Journal {
 
 fn query_target(event: &EventMessage, branch: Option<u64>) -> Result<Id> {
     let target = event.outcome_target().ok_or("Invalid event target")?;
-    Ok(branch.map_or(target, |id| {
-        content_hash(&[target.as_slice(), &id.to_le_bytes()].concat())
-    }))
+    Ok(branch.map_or(target, |id| branch_target(target, id)))
 }
 
 pub(crate) fn uncertain_miss(result: &Json, generation: Option<u64>, created: f64) -> Result<bool> {

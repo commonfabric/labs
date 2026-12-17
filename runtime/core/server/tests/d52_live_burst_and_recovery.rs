@@ -96,6 +96,7 @@ async fn authenticate(
     server: &Server,
     challenge: &[u8],
     slot: u16,
+    signer: u8,
 ) -> wire::Session {
     let Control::Challenge {
         nonce, identity, ..
@@ -112,8 +113,8 @@ async fn authenticate(
         understands: vec!["base".into(), "d52".into()],
         requires: vec![],
         client_nonce,
-        signing_key: key(1).did().to_string(),
-        signature: key(1)
+        signing_key: key(signer).did().to_string(),
+        signature: key(signer)
             .try_sign(&open_bytes(&nonce, &identity, &server.addr.to_string()))
             .unwrap()
             .to_vec(),
@@ -125,7 +126,7 @@ async fn authenticate(
     assert_eq!(binding.session_slot, slot);
     assert_eq!(
         binding.session_anchor,
-        session_anchor(&identity, &nonce, &client_nonce, key(1).public_key())
+        session_anchor(&identity, &nonce, &client_nonce, key(signer).public_key())
     );
     binding
 }
@@ -140,7 +141,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     let server = Server::start(temp.path(), 99).await;
     let (mut s, a) = signed_socket(&server).await;
     let challenge = exchange(&mut s, Further.encode()).await;
-    let b = authenticate(&mut s, &server, &challenge, 1).await;
+    let b = authenticate(&mut s, &server, &challenge, 1, 1).await;
     assert_ne!(a.session_anchor, b.session_anchor);
     assert_ne!(
         a.welcome.as_ref().unwrap().micro_mac_key,
@@ -703,12 +704,34 @@ export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.ite
 "#;
 
 #[tokio::test]
-async fn installing_saves_require_a_signed_invocation() {
-    use commonfabric_core_abi::source::{LockMode, SaveResult, SourceBundle, SourceMessage};
+async fn branch_continuation_without_an_opening_rejects_only_the_edit() {
     let temp = tempfile::tempdir().unwrap();
     let server = Server::start(temp.path(), 99).await;
-    let (mut s, binding) = signed_socket(&server).await;
-    create(&mut s, &genesis(10, 1, 7)).await;
+    let (mut socket, binding) = signed_socket(&server).await;
+    let mut continuation = wire::Micro {
+        session_slot: binding.session_slot,
+        burst_slot: 17,
+        burst_seq: 2,
+        opening: None,
+        step_bytes: vec![1],
+        mac: [0; 16],
+    }
+    .encode()
+    .unwrap();
+    *continuation.last_mut().unwrap() = 1;
+    add_branch(&mut continuation);
+    assert_invalid(&exchange(&mut socket, continuation).await);
+    create(&mut socket, &genesis(10, 1, 7)).await;
+    drop(socket);
+    server.stop().await;
+}
+
+fn signed_install(
+    binding: &wire::Session,
+    signer: u8,
+    branch: Option<u64>,
+) -> (Vec<u8>, wire::Signed) {
+    use commonfabric_core_abi::source::{LockMode, SourceBundle, SourceMessage};
     let raw = SourceMessage::SavePattern {
         request_id: 7,
         space: id(10).to_vec(),
@@ -727,7 +750,7 @@ async fn installing_saves_require_a_signed_invocation() {
         session_slot: 0,
         space: key(10).public_key().to_vec(),
         body: wire::Body::Invoke(wire::Invocation {
-            branch: None,
+            branch,
             event_seq: 1,
             created_at_ms: now(),
             client_event_id: vec![7; 32],
@@ -740,7 +763,7 @@ async fn installing_saves_require_a_signed_invocation() {
         }),
         signature: vec![],
     };
-    signed.signature = key(1)
+    signed.signature = key(signer)
         .try_sign(
             &signed
                 .payload(binding.session_anchor, None, sha256)
@@ -748,6 +771,17 @@ async fn installing_saves_require_a_signed_invocation() {
         )
         .unwrap()[1952..]
         .to_vec();
+    (raw, signed)
+}
+
+#[tokio::test]
+async fn installing_saves_require_a_signed_invocation() {
+    use commonfabric_core_abi::source::{SaveResult, SourceMessage};
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut s, binding) = signed_socket(&server).await;
+    create(&mut s, &genesis(10, 1, 7)).await;
+    let (raw, signed) = signed_install(&binding, 1, None);
     // Advance the window with a second installation before redelivering
     // the original request. Both the sequence and request ID are old.
     let mut newer = signed.clone();
@@ -782,6 +816,10 @@ async fn installing_saves_require_a_signed_invocation() {
 }
 
 async fn signed_socket(server: &Server) -> (Socket, wire::Session) {
+    signed_socket_as(server, 1).await
+}
+
+async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session) {
     let mut request = format!("ws://{}/ws", server.addr)
         .into_client_request()
         .unwrap();
@@ -794,23 +832,72 @@ async fn signed_socket(server: &Server) -> (Socket, wire::Session) {
         instance: [0; 32],
     };
     let challenge = receive(&mut s).await;
-    let a = authenticate(&mut s, server, &challenge, 0).await;
+    let a = authenticate(&mut s, server, &challenge, 0, signer).await;
     (s, a)
 }
 
-async fn branch_retry_outside_window(
-    server: &Server,
-    owner: &mut Socket,
-    target: Space,
-    instance: [u8; 32],
-) {
+async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32] {
+    use call::Value;
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_compiler::PlanLock;
+
+    let lock = PlanLock::parse(std::str::from_utf8(lock).unwrap()).unwrap();
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        owner,
+        event(target, 2, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    let Outcome::Receipt(o) = &created.replies[0].kind else {
+        panic!("{created:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(Value::Bytes(id)),
+        ..
+    } = &o.disposition
+    else {
+        panic!("{o:?}")
+    };
+
+    id.as_slice().try_into().unwrap()
+}
+
+#[tokio::test]
+async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_window() {
     use commonfabric_core_abi::{
         describe::{Describe, Described},
+        source::{SaveResult, SourceMessage},
         space::arguments,
     };
+    use commonfabric_core_protocol::outcome_query::{
+        OutcomeQuery, Settled, branch_target, installation_target,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (mut installer, session) = signed_socket(&server).await;
+    let (_, save) = signed_install(&session, 1, None);
+    let saved = exchange(&mut installer, save.encode().unwrap()).await;
+    let Some(SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { lock, .. },
+        ..
+    }) = SourceMessage::decode(&saved)
+    else {
+        panic!("Expected installation")
+    };
+    let instance = instantiate(&mut owner, target, &lock).await;
     let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
     let fork = invoke(
-        owner,
+        &mut owner,
         event(
             target,
             51,
@@ -831,7 +918,53 @@ async fn branch_retry_outside_window(
         panic!("{receipt:?}")
     };
     let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
-    let (mut socket, binding) = signed_socket(server).await;
+    commit(
+        &mut owner,
+        target,
+        52,
+        SpaceVerb::Grant(person(2), Role::Owner),
+    )
+    .await;
+    let (mut socket, binding) = signed_socket_as(&server, 2).await;
+    let (_, install) = signed_install(&binding, 2, Some(branch));
+    let install = install.encode().unwrap();
+    let accepted = exchange(&mut socket, install.clone()).await;
+    let installation = |bytes: &[u8]| {
+        let Some(SourceMessage::SavePatternResult {
+            result, outcome, ..
+        }) = SourceMessage::decode(bytes)
+        else {
+            panic!("Expected installation receipt")
+        };
+        assert!(matches!(result, SaveResult::Accepted { .. }));
+        (result, outcome)
+    };
+    let original = installation(&accepted);
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: installation_target(Some(branch)),
+        client_event_id: [7; 32],
+    }
+    .encode()
+    .unwrap();
+    let recovered = Settled::decode(&exchange(&mut socket, query.clone()).await).unwrap();
+    let SettledState::Found(call::Outcome {
+        disposition:
+            Disposition::Committed {
+                result: Shown::Value(call::Value::Bytes(bytes)),
+                ..
+            },
+        ..
+    }) = recovered.state
+    else {
+        panic!("{recovered:?}")
+    };
+    assert_eq!(installation(&bytes).0, original.0);
+    // Even the branch creator cannot recover another actor's installation.
+    let other = Settled::decode(&exchange(&mut owner, query.clone()).await).unwrap();
+    assert!(matches!(other.state, SettledState::NotRecorded { .. }));
+
     let description = Describe {
         request_id: 1,
         space: target.0,
@@ -868,7 +1001,7 @@ async fn branch_retry_outside_window(
                 })),
             }),
         };
-        signed.signature = key(1)
+        signed.signature = key(2)
             .try_sign(
                 &signed
                     .payload(binding.session_anchor, None, sha256)
@@ -885,14 +1018,58 @@ async fn branch_retry_outside_window(
         SpaceVerbId::Branch,
         one(2u64.to_le_bytes().to_vec()),
     );
-    for request in [remove.clone(), newer, remove] {
-        let bytes = exchange(&mut socket, request).await;
-        let frame = FrameMessage::decode_batch(&bytes).unwrap().0;
-        assert!(
-            matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
-            "{frame:?}"
-        );
+    let first = exchange(&mut socket, remove.clone()).await;
+    let first = FrameMessage::decode_batch(&first).unwrap().0;
+    assert!(matches!(first.outcomes[0].kind, Outcome::Committed { .. }));
+    let removal = OutcomeQuery {
+        request_id: 10,
+        space_id: target.0,
+        target: branch_target(
+            EventMessage::target_for(target.1, SpaceVerbId::Remove as u32, None),
+            branch,
+        ),
+        client_event_id: [2; 32],
     }
+    .encode()
+    .unwrap();
+    let recovered = Settled::decode(&exchange(&mut socket, removal).await).unwrap();
+    let SettledState::Found(receipt) = recovered.state else {
+        panic!("{recovered:?}")
+    };
+    assert_eq!(Outcome::Receipt(Box::new(receipt)), first.replies[0].kind);
+
+    let advanced = exchange(&mut socket, newer).await;
+    let advanced = FrameMessage::decode_batch(&advanced).unwrap().0;
+    assert!(matches!(
+        advanced.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let replay = exchange(&mut socket, remove).await;
+    assert_eq!(
+        FrameMessage::decode_batch(&replay).unwrap().0.replies,
+        first.replies
+    );
+    let replay = exchange(&mut socket, install).await;
+    assert_eq!(installation(&replay), original);
+
+    commit(
+        &mut owner,
+        target,
+        53,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut reader = server.connect(2).await;
+    let denied = Settled::decode(&exchange(&mut reader, query).await).unwrap();
+    assert!(matches!(
+        denied.state,
+        SettledState::Found(call::Outcome {
+            disposition: Disposition::Undisclosed,
+            ..
+        })
+    ));
+    drop((reader, socket, installer, owner));
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -903,9 +1080,7 @@ async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
         source::{LockMode, SaveResult, SourceBundle, SourceMessage},
         space::arguments,
     };
-    use commonfabric_core_compiler::{
-        CompileRequest, CompileResponse, PlanLock, compile_in_process,
-    };
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
     use commonfabric_core_ir::plan::{decode_executable, template_hash};
     use commonfabric_core_kernel::trusted::{
         SignedGesture,
@@ -985,35 +1160,8 @@ export default pattern((s: PatternState<State>) => ({
             panic!("{response:?}")
         };
         assert_eq!(plan_hash, hash);
-        let lock = PlanLock::parse(std::str::from_utf8(&lock).unwrap()).unwrap();
-        let args = arguments(
-            &[
-                (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
-                (2, Value::Record(Default::default())),
-                (3, Value::Bool(false)),
-            ]
-            .into(),
-        )
-        .unwrap();
-        let created = invoke(
-            &mut owner,
-            event(target, 2, SpaceVerbId::Instantiate, args, None),
-        )
-        .await;
-        let Outcome::Receipt(o) = &created.replies[0].kind else {
-            panic!("{created:?}")
-        };
-        let Disposition::Committed {
-            result: Shown::Value(Value::Bytes(id)),
-            ..
-        } = &o.disposition
-        else {
-            panic!("{o:?}")
-        };
-
-        id.as_slice().try_into().unwrap()
+        instantiate(&mut owner, target, &lock).await
     };
-    branch_retry_outside_window(&server, &mut owner, target, instance).await;
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) = socket::subscription(
         browser,

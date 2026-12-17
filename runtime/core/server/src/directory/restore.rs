@@ -5,6 +5,7 @@ use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_store::{
     binding::{self, Error},
+    events::EventTarget,
     members::AuthorityRecord,
     outbox::{Attempt, Outbox},
 };
@@ -592,29 +593,17 @@ fn install_origins(database: &Path) -> HostResult<()> {
       BEGIN
         INSERT OR IGNORE INTO rule_sources VALUES(NEW.batch,OLD.batch);
       END;
-      -- A completed scan can still have unmarked candidates waiting for
-      -- a later budget interval. Its event can itself be trimmed by then.
-      CREATE TABLE IF NOT EXISTS issue_scans(
-        principal BLOB,instance BLOB,source INTEGER,PRIMARY KEY(principal,instance,source));
-      CREATE TRIGGER IF NOT EXISTS remember_issue_scan AFTER UPDATE OF outcome ON events
-      WHEN OLD.retry_key IS NULL AND OLD.outcome IS NULL AND NEW.outcome=CAST('delivered' AS BLOB)
-        AND substr(OLD.target,33,4) IN (x'fbffffff',x'fcffffff')
-        AND EXISTS(SELECT 1 FROM rule_origins WHERE source=OLD.batch)
-      BEGIN
-        INSERT OR IGNORE INTO issue_scans VALUES(OLD.principal,substr(OLD.target,1,32),OLD.batch);
-      END;
-      CREATE TRIGGER IF NOT EXISTS remember_deferred_issue_source AFTER INSERT ON events
+      DROP TRIGGER IF EXISTS remember_issue_scan;
+      DROP TRIGGER IF EXISTS remember_deferred_issue_source;
+      DROP TRIGGER IF EXISTS remember_issue_source;
+      DROP TABLE IF EXISTS issue_scans;
+      CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
       BEGIN
-        INSERT OR IGNORE INTO rule_sources SELECT NEW.batch,source FROM issue_scans
-        WHERE principal=NEW.principal AND instance=substr(NEW.target,1,32) AND source<NEW.batch;
-      END;
-      CREATE TRIGGER IF NOT EXISTS remember_issue_source AFTER INSERT ON events
-      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
-      BEGIN
-        INSERT OR IGNORE INTO rule_sources SELECT NEW.batch,batch FROM events
-        WHERE retry_key IS NULL AND outcome IS NULL AND batch<NEW.batch AND principal=NEW.principal
-        AND substr(target,1,32)=substr(NEW.target,1,32) AND substr(target,33,4) IN (x'fbffffff',x'fcffffff');
+        INSERT OR IGNORE INTO rule_sources SELECT NEW.batch,source FROM issue_sources
+        WHERE target=NEW.target;
+        DELETE FROM issue_sources WHERE target=NEW.target;
       END;
     ")?;
     if !db.query_row(
@@ -639,6 +628,27 @@ fn install_origins(database: &Path) -> HostResult<()> {
     ",
     )?;
     db.commit()?;
+    Ok(())
+}
+
+/// Pins the first scan of each unmarked candidate before the scan can settle.
+/// The marker includes the user for per-user rules. A per-space marker can
+/// fire under another writer after the original scan has been trimmed.
+pub(super) fn remember_issue_sources(
+    database: &Path,
+    batch: u64,
+    targets: impl Iterator<Item = EventTarget>,
+) -> HostResult<()> {
+    let mut connection = space_writer(database)?;
+    let tx = connection.transaction()?;
+    {
+        let mut remember =
+            tx.prepare("INSERT OR IGNORE INTO issue_sources(target,source) VALUES(?,?)")?;
+        for target in targets {
+            remember.execute(params![target.encode(), batch])?;
+        }
+    }
+    tx.commit()?;
     Ok(())
 }
 
@@ -1076,5 +1086,85 @@ impl super::Directory {
             })?,
         )?;
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_markers_inherit_only_their_first_scan_across_writers() -> HostResult<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("space.sqlite");
+        let store = binding::Store::open(&path)?;
+        install_origins(store.path())?;
+        let db = space_writer(&path)?;
+        let actor = [1u8; 32];
+        let target = |marker| EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some([marker; 32]),
+        };
+        let scan = EventTarget {
+            handler: u32::MAX - 4,
+            ..target(0)
+        };
+        // The first scan of this instance sees only marker 5. A later
+        // scan sees two new markers and revisits the deferred one.
+        for (batch, markers) in [(10, vec![5]), (20, vec![5, 6, 7])] {
+            db.execute(
+                "INSERT INTO events VALUES(?,?,?,?,?,?)",
+                params![
+                    batch,
+                    actor,
+                    target(0).encode(),
+                    [batch as u8; 32],
+                    batch,
+                    b"accepted"
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO events(ingress,principal,target,batch) VALUES(?,?,?,?)",
+                params![batch + 1, actor, scan.encode(), batch],
+            )?;
+            remember_issue_sources(&path, batch, markers.into_iter().map(target))?;
+            db.execute(
+                "UPDATE events SET outcome=? WHERE ingress=?",
+                params![b"delivered", batch + 1],
+            )?;
+            db.execute("DELETE FROM events WHERE batch=?", [batch])?;
+        }
+        drop(db);
+        install_origins(store.path())?;
+        let db = space_writer(&path)?;
+        for (marker, writer, expected) in [(6, actor, 20), (7, [2; 32], 20), (5, actor, 10)] {
+            let batch = 30 + marker;
+            db.execute(
+                "INSERT INTO events VALUES(?,?,?,?,?,?)",
+                params![
+                    batch,
+                    writer,
+                    target(marker).encode(),
+                    [marker; 32],
+                    batch,
+                    b"accepted"
+                ],
+            )?;
+            let origins = db
+                .prepare(
+                    "SELECT ingress FROM rule_sources JOIN rule_origins USING(source)
+                 WHERE rule_sources.batch=?",
+                )?
+                .query_map([batch], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(origins, [expected]);
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM issue_sources", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
     }
 }

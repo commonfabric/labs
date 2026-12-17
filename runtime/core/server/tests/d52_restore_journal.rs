@@ -297,7 +297,7 @@ async fn check_rule_origins(deferred: bool) {
         &mut owner,
         target,
         1,
-        SpaceVerb::Grant(person(2), Role::Reader),
+        SpaceVerb::Grant(person(2), Role::Writer),
     )
     .await;
     drop(owner);
@@ -318,6 +318,7 @@ async fn check_rule_origins(deferred: bool) {
         owning_row: None,
     };
     let actor = id(1);
+    let writer = if deferred { id(2) } else { actor };
     let request = [8u8; 32];
     let marker = [6u8; 32];
     // Model sequencer rows at the durable boundary. The triggering session
@@ -374,18 +375,23 @@ async fn check_rule_origins(deferred: bool) {
         .unwrap();
     if deferred {
         conn.execute(
+            "INSERT INTO issue_sources(target,source) VALUES(?,41)",
+            [rule.encode()],
+        )
+        .unwrap();
+        conn.execute(
             "UPDATE events SET outcome=? WHERE ingress=103",
             [b"delivered"],
         )
         .unwrap();
         conn.execute("DELETE FROM events WHERE ingress=103", [])
             .unwrap();
-        // The budget allows the marker to fire only after the scan has settled.
+        // A different writer encounters the per-space marker in the next interval.
         conn.execute(
-        "INSERT INTO events SELECT 104,principal,?,?,batch,outcome FROM events WHERE ingress=102",
-        params![rule.encode(), marker],
-    )
-    .unwrap();
+            "INSERT INTO events SELECT 104,?,?,?,batch,outcome FROM events WHERE ingress=102",
+            params![writer, rule.encode(), marker],
+        )
+        .unwrap();
     } else {
         conn.execute("UPDATE events SET batch=42,outcome=(SELECT outcome FROM events WHERE ingress=102) WHERE ingress=103",[]).unwrap();
     }
@@ -397,7 +403,7 @@ async fn check_rule_origins(deferred: bool) {
         handler: 9,
         owning_row: None,
     };
-    conn.execute("INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,expires_at_ms,enqueued_at_ms,repeatable,binding) VALUES(?,42,?,?,?,?,?,?,1,0,?)",params![request,[3u8;32],vec![1u8],commonfabric_core_identity::sha256(&[1]),0,actor,999999,rmp_serde::to_vec_named(&binding).unwrap()]).unwrap();
+    conn.execute("INSERT INTO outbox(idempotency_key,batch,sink,payload,digest,label,principal,expires_at_ms,enqueued_at_ms,repeatable,binding) VALUES(?,42,?,?,?,?,?,?,1,0,?)",params![request,[3u8;32],vec![1u8],commonfabric_core_identity::sha256(&[1]),0,writer,999999,rmp_serde::to_vec_named(&binding).unwrap()]).unwrap();
     // The dispatcher has only the request's captured origins at reservation.
     conn.execute("DELETE FROM events WHERE ingress=102", [])
         .unwrap();

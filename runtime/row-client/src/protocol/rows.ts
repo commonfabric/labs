@@ -133,6 +133,16 @@ export function projectionEdits(bytes: Bytes, delta: boolean) {
     });
     return { view, slot, edits };
   });
+  if (delta) {
+    // A window change appends the optional row cursor and requested count.
+    const trailer = r.rest();
+    if (trailer.length) {
+      const window = new FrameReader(trailer, "payload");
+      if (window.bool()) window.bytes(32);
+      window.u32();
+      window.end();
+    }
+  }
   r.end();
   return windows;
 }

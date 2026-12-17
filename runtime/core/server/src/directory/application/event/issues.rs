@@ -92,8 +92,14 @@ impl Live {
             {
                 self = self.prepare_actor(actor, target.instance, &installed, settings)?;
                 let fired;
-                (self, fired) =
-                    self.fire_issues(peer, actor, target.instance, &installed, None, settings)?;
+                (self, fired) = self.evaluate_issues(
+                    peer,
+                    actor,
+                    (target.instance, &installed),
+                    None,
+                    Some(batch),
+                    settings,
+                )?;
                 changed |= fired;
                 if fired {
                     self.publish_response(target.instance)?;
@@ -118,12 +124,24 @@ impl Live {
 
 impl Live {
     pub(in crate::directory) fn fire_issues(
-        mut self,
+        self,
         peer: Option<&Peer>,
         actor: PrincipalId,
         instance: [u8; 32],
         installed: &InstancePlan,
         view: Option<ViewId>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        self.evaluate_issues(peer, actor, (instance, installed), view, None, settings)
+    }
+
+    fn evaluate_issues(
+        mut self,
+        peer: Option<&Peer>,
+        actor: PrincipalId,
+        (instance, installed): ([u8; 32], &InstancePlan),
+        view: Option<ViewId>,
+        source: Option<u64>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
         let plan = &installed.plan;
@@ -196,6 +214,7 @@ impl Live {
                         *usage.entry(label).or_insert(0usize) += 1;
                     }
                 }
+                let mut unmarked = Vec::new();
                 for (key, (row_owner, mut arg)) in candidates.events.take() {
                     let marker = *key.as_bytes();
                     if self
@@ -220,17 +239,29 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
+                    let target = EventTarget {
+                        instance,
+                        handler: rule.handler.0,
+                        owning_row: Some(marker),
+                    };
+                    unmarked.push((target, marker, row_owner, arg, shape));
+                }
+                if let Some(batch) = source
+                    && !unmarked.is_empty()
+                {
+                    crate::directory::restore::remember_issue_sources(
+                        self.core.store().path(),
+                        batch,
+                        unmarked.iter().map(|(target, ..)| *target),
+                    )?;
+                }
+                for (target, marker, row_owner, arg, shape) in unmarked {
                     let used = usage.entry(shape.clone()).or_default();
                     if *used >= rule.budget.effects as usize {
                         // Leave the key unmarked so the latest state can
                         // supply it again in a subsequent interval.
                         continue;
                     }
-                    let target = EventTarget {
-                        instance,
-                        handler: rule.handler.0,
-                        owning_row: Some(marker),
-                    };
                     self = self.with_ingress(settings)?;
                     let Some(Admission::New(entry)) = self.application.reserved()?.admit(
                         actor,
@@ -310,7 +341,7 @@ impl Live {
                     let fields = BTreeMap::from([
                         (0, Stored::Bytes(instance.to_vec())),
                         (1, Stored::Bytes(marker.to_vec())),
-                        (2, Stored::Bytes(key.as_bytes().to_vec())),
+                        (2, Stored::Bytes(marker.to_vec())),
                         (3, Stored::Int(i64::from(class))),
                         (4, Stored::Int(i64::from(depth))),
                         (

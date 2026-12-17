@@ -1686,6 +1686,12 @@ impl SpaceInstance {
         Ok(Branch::open(&self.store, owner, id)?)
     }
 
+    /// Lists open branch identifiers without reconstructing their private images.
+    pub fn branch_ids(&self, actor: PrincipalId) -> Result<impl Iterator<Item = u64> + '_> {
+        self.owner(actor)?;
+        Ok(self.admin.branches.keys().copied())
+    }
+
     pub fn branches(&self, actor: PrincipalId) -> Result<Vec<BranchView>> {
         self.owner(actor)?;
         self.admin

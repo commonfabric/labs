@@ -35,7 +35,7 @@ impl super::Directory {
             .slot
             .live
             .as_ref()
-            .filter(|l| l.private_branch(peer, branch).is_some())
+            .filter(|l| l.can_read_branch_receipt(peer, branch))
         else {
             return Ok(false);
         };
@@ -51,7 +51,7 @@ impl super::Directory {
         };
         if target == live.target(SpaceVerbId::Remove as u32) {
             return Ok(live
-                .branch_receipt(actor, branch, event)
+                .branch_receipt(actor, branch, &event.client_event_id)
                 .map_err(|_| "Branch lookup failed")?
                 .is_some());
         }
@@ -93,6 +93,21 @@ impl super::Directory {
 }
 
 impl Live {
+    // Branch admission is shared by the owners. Each receipt lookup also
+    // matches the session principal against the actor recorded on the event.
+    fn receipt_branches(&self, peer: &Peer) -> Option<impl Iterator<Item = u64> + '_> {
+        if !peer.access(self)?.is_owner() || !peer.verified.owner_metadata() {
+            return None;
+        }
+        peer.verified.live(now()).ok()?;
+        self.core.branch_ids(peer.session.principal).ok()
+    }
+
+    pub(super) fn can_read_branch_receipt(&self, peer: &Peer, id: u64) -> bool {
+        self.receipt_branches(peer)
+            .is_some_and(|mut ids| ids.any(|branch| branch == id))
+    }
+
     fn target(&self, handler: u32) -> EventTarget {
         EventTarget {
             instance: self.instance,
@@ -145,7 +160,7 @@ impl Live {
         {
             let actor = peer.session.principal;
             let receipt = if let Some(Some(id)) = install {
-                if self.private_branch(peer, id).is_none() {
+                if !self.can_read_branch_receipt(peer, id) {
                     return Ok(SettledState::Found(call::Outcome {
                         observation: None,
                         event: Some(key.event.to_vec()),
@@ -237,6 +252,23 @@ impl Live {
                 return Ok(SettledState::Found(receipt));
             }
         }
+        // Remove is the only space verb admitted on a branch. The query
+        // carries the hash of its target and branch ID, so match the ID
+        // before opening any private image.
+        let remove = SpaceVerbId::Remove as u32;
+        let target = EventMessage::target_for(self.instance, remove, None);
+        if let Some(mut branches) = self.receipt_branches(peer)
+            && let Some(id) = branches.find(|&id| {
+                commonfabric_core_protocol::outcome_query::branch_target(target, id) == key.target
+            })
+            && let Some(mut receipt) = self
+                .branch_receipt(peer.session.principal, id, &key.event)
+                .map_err(|_| "Cannot read branch receipt")?
+        {
+            receipt.generation = self.generation;
+            self.space_observation(peer, remove, &mut receipt)?;
+            return Ok(SettledState::Found(receipt));
+        }
         let mut state =
             self.application
                 .receipts
@@ -298,14 +330,14 @@ impl Live {
         &self,
         actor: PrincipalId,
         id: u64,
-        m: &EventMessage,
+        event: &[u8],
     ) -> Result<Option<call::Outcome>, AdminError> {
         let (_, events) = self.core.branch_image(actor, id)?;
         Ok(events.into_iter().find_map(|e| {
             if e.target == b"cf-space/remove"
                 && e.principal == actor.0
                 && let EventOutcome::Invocation { receipt, .. } = e.outcome
-                && receipt.event.as_ref() == Some(&m.client_event_id)
+                && receipt.event.as_deref() == Some(event)
             {
                 Some(*receipt)
             } else {
@@ -337,7 +369,7 @@ impl Live {
                 return Ok(rejected(ReasonClass::NotFound));
             }
             if let Some(r) = self
-                .branch_receipt(actor, id, m)
+                .branch_receipt(actor, id, &m.client_event_id)
                 .map_err(|_| "Cannot read branch receipt")?
             {
                 return Ok(Outcome::Receipt(Box::new(r)));
@@ -599,7 +631,7 @@ impl Live {
             _ => {
                 self.admin(peer, m, branch, compiled)?;
                 match branch {
-                    Some(id) => self.branch_receipt(actor, id, m)?,
+                    Some(id) => self.branch_receipt(actor, id, &m.client_event_id)?,
                     None => self
                         .core
                         .store()

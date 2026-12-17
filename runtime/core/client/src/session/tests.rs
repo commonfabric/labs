@@ -2,6 +2,7 @@
 
 use super::*;
 use commonfabric_core_identity::{Kind, ReadsFor, Role};
+use commonfabric_core_protocol::interaction;
 use commonfabric_core_protocol::protocol::ClientMessage;
 use commonfabric_core_protocol::session::{Closing, Refused};
 use tokio::net::TcpListener;
@@ -100,6 +101,17 @@ async fn welcome(
     session: u32,
     expires: u64,
 ) -> Result<()> {
+    let bytes = welcome_message(server, &open, principal, session, expires)?;
+    send(peer, session, bytes).await
+}
+
+fn welcome_message(
+    server: &SigningKey,
+    open: &Open,
+    principal: &MlDsa65Did,
+    session: u32,
+    expires: u64,
+) -> Result<Vec<u8>> {
     let message = Control::Welcome {
         offers: vec![],
         principal: principal.to_string(),
@@ -118,7 +130,7 @@ async fn welcome(
             .try_sign(&welcome_bytes(&open.client_nonce, principal.as_str()))?
             .to_vec(),
     };
-    send(peer, session, message.encode().unwrap()).await
+    Ok(message.encode().unwrap())
 }
 
 async fn renewal(peer: &mut Socket, session: u32, signer: &MlDsa65Did, nonce: u8) -> Result<()> {
@@ -535,7 +547,25 @@ async fn journal_session(journal: Journal) -> Result<(Client, Socket)> {
     dest.journal = journal;
     let respond = async {
         let open = challenge(&mut peer, &server, 1, &person, None).await?;
-        welcome(&mut peer, &server, open, person.signer.did(), 0, 60000).await
+        let binding = interaction::Session {
+            session_slot: 0,
+            session_anchor: commonfabric_core_identity::session_anchor(
+                server.did().as_str(),
+                &[1; 16],
+                &open.client_nonce,
+                person.signer.public_key(),
+            ),
+            welcome: Some(interaction::Limits {
+                micro_mac_key: [7; 32],
+                seal_age_ms: 500,
+                max_unsealed_frames: 2,
+                max_unsealed_bytes: 1024,
+                seal_deadline_ms: 1000,
+                render_validity_ms: 60000,
+            }),
+        };
+        let bytes = welcome_message(&server, &open, person.signer.did(), 0, 60000)?;
+        send(&mut peer, 0, binding.attach(&bytes).unwrap()).await
     };
     let client = Client::authenticate(socket, "localhost".into(), dest, person.clone(), None, None);
     let (client, ()) = tokio::try_join!(client, respond)?;
@@ -666,9 +696,11 @@ async fn handle_call_and_replay_report_a_lost_lease_without_rediscovery() -> Res
     let id = [7; 32];
     let respond = async {
         describe_target(&mut peer, client.principal().digest()).await?;
-        let ClientMessage::Event(event) = ClientMessage::decode(&binary(&mut peer).await?)? else {
-            panic!("Expected a verb call")
+        let signed = interaction::Signed::decode(&binary(&mut peer).await?).unwrap();
+        let interaction::Body::Invoke(event) = signed.body else {
+            panic!("Expected a signed verb call")
         };
+        assert!(matches!(event.action, interaction::Action::Event(_)));
         assert_eq!(event.client_event_id, id);
         drop(peer);
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())

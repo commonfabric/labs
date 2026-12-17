@@ -704,7 +704,7 @@ fn register(
 
 // The interaction codecs deliberately reject branch extensions. Recognize the
 // branch on a structurally valid burst so the writer can refuse just that edit.
-fn branch_burst(bytes: &[u8], slots: &mut BTreeMap<u16, [u8; 16]>) -> Option<[u8; 16]> {
+fn branch_burst(bytes: &[u8], slots: &mut BTreeMap<u16, [u8; 16]>) -> Option<Vec<u8>> {
     use commonfabric_core_protocol::interaction::{Body, Micro, Signed};
     let mut body = bytes
         .strip_suffix(bytes.last_chunk::<8>()?)?
@@ -719,14 +719,23 @@ fn branch_burst(bytes: &[u8], slots: &mut BTreeMap<u16, [u8; 16]>) -> Option<[u8
         if let Some(open) = frame.opening {
             slots.insert(frame.burst_slot, open.burst_id);
         }
-        slots.get(&frame.burst_slot).copied()
+        // A continuation carries only the session and burst slots. If the
+        // opening never arrived, use that pair to identify the rejection.
+        Some(match slots.get(&frame.burst_slot) {
+            Some(id) => id.to_vec(),
+            None => [
+                frame.session_slot.to_le_bytes(),
+                frame.burst_slot.to_le_bytes(),
+            ]
+            .concat(),
+        })
     } else {
         let count = body.last_chunk_mut::<4>()?;
         *count = u32::from_le_bytes(*count).checked_sub(1)?.to_le_bytes();
         let Body::Seal { burst, .. } = Signed::decode(&body).ok()?.body else {
             return None;
         };
-        Some(burst.burst_id)
+        Some(burst.burst_id.to_vec())
     }
 }
 

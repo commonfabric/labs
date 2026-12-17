@@ -110,7 +110,7 @@ impl Live {
         id: u64,
         key: &[u8],
     ) -> HostResult<Option<core::Installation>> {
-        if self.private_branch(peer, id).is_none() {
+        if !self.can_read_branch_receipt(peer, id) {
             return Ok(None);
         }
         self.core

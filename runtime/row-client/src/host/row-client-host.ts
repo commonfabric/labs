@@ -939,6 +939,7 @@ export class RowClientHost {
         const event = origin;
         const key = query.clientEventId;
         const { state, seq } = message;
+        let terminalError: Error | undefined;
         if (state.kind === "not-recorded") {
           if (!this.#pending.spaceFor(event.clientEventId)) return;
           const reason = this.#pending.miss(event, state);
@@ -947,10 +948,11 @@ export class RowClientHost {
             this.#flushEvents();
             return;
           }
-          const error = new Error(reason + " for event " + event.clientEventId);
-          this.#settlement?.reject(error);
+          terminalError = new Error(
+            reason + " for event " + event.clientEventId,
+          );
+          this.#settlement?.reject(terminalError);
           this.#settlement = undefined;
-          this.#options.onError?.(error);
         } else if (state.kind === "admitted") return;
         else if (state.outcome.clientEventId !== key) {
           this.#fail(new Error("Mismatched receipt"));
@@ -973,7 +975,17 @@ export class RowClientHost {
               },
           ],
         };
-        bytes = encodeMessage(message);
+        this.#receiveView(message, encodeMessage(message), deliveryBytes);
+        if (terminalError) {
+          // The core may still be waiting for a baseline. Release the host
+          // queue before reporting the miss to a handler that can throw.
+          if (this.#pending.spaceFor(event.clientEventId)) {
+            this.#pending.settle(message.outcomes, this.#clock.now());
+            this.#flushEvents();
+          }
+          this.#options.onError?.(terminalError);
+        }
+        return;
       } else if (message.kind === "settled") return;
     }
     if (
@@ -1020,6 +1032,15 @@ export class RowClientHost {
       );
       return;
     }
+    this.#receiveView(message, bytes, deliveryBytes);
+  }
+
+  /** Orders view deliveries behind any baseline required for recovery. */
+  #receiveView(
+    message: ViewMessage,
+    bytes: Bytes,
+    deliveryBytes: number,
+  ): void {
     const response = message.kind === "first" || message.kind === "refusal"
       ? message
       : undefined;
