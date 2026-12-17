@@ -419,6 +419,7 @@ impl Mounts {
 }
 
 pub(super) struct Browser {
+    session_inputs: BTreeSet<[u8; 32]>,
     pub(super) paint: Option<Vec<u8>>,
     include_changes: bool,
     held: Vec<[u8; 32]>,
@@ -428,10 +429,17 @@ pub(super) struct Browser {
     window: Option<commonfabric_core_exec::subs::ViewWindow>,
 }
 
+impl Read {
+    pub(in crate::directory) fn take_session_inputs(&mut self) -> Option<BTreeSet<[u8; 32]>> {
+        Some(std::mem::take(&mut self.browser.as_mut()?.session_inputs))
+    }
+}
+
 impl Browser {
     pub(super) fn new(request: &SubscribeMessage) -> Self {
         Self {
             paint: None,
+            session_inputs: Default::default(),
             providers: Default::default(),
             include_changes: request.include_changes,
             held: request.held_plan_hashes.clone(),
@@ -777,16 +785,16 @@ impl Browser {
         };
         // Session rows are derived locally from the released binding table.
         // The socket must recognize their keys when the browser echoes a draft.
-        if !delta {
-            let mut ids = peer.ids.lock().ok()?;
-            for field in policy.inputs.values() {
-                if plan.relations[&field.relation].scope == Scope::PerSession {
-                    let key =
-                        client::session_key(policy.instance, field.relation, policy.partition);
-                    ids.sent(live.core.space_id(), *key.id.as_bytes());
-                }
-            }
-        }
+        self.session_inputs = policy
+            .inputs
+            .values()
+            .filter(|field| plan.relations[&field.relation].scope == Scope::PerSession)
+            .map(|field| {
+                *client::session_key(policy.instance, field.relation, policy.partition)
+                    .id
+                    .as_bytes()
+            })
+            .collect();
         self.held.extend(delivered);
         self.providers
             .retain(|key, _| rendered.providers.contains_key(key));

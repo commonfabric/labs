@@ -348,23 +348,42 @@ fn effect_config(
 }
 
 /// Run the stock listener in a child so the parent can interrupt sync.
-#[tokio::test]
+#[test]
 #[ignore = "child process entry point for the effect tests"]
-async fn connector_host() {
+fn connector_host() {
     let root = std::path::PathBuf::from(std::env::var_os("ROW_EFFECT_FIXTURE").unwrap());
     let options = commonfabric_core_server::launch::Options {
         base: root.clone(),
         ..Default::default()
     };
-    commonfabric_core_server::launch::serve(root.join("server.json"), options, None)
-        .await
+    let mut runtime = tokio::runtime::Builder::new_current_thread();
+    if std::env::var_os("ROW_EFFECT_SINGLE_BLOCKING_THREAD").is_some() {
+        runtime.max_blocking_threads(1);
+    }
+    runtime
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(commonfabric_core_server::launch::serve(
+            root.join("server.json"),
+            options,
+            None,
+        ))
         .unwrap();
 }
 
 async fn binary(root: &Path) -> (ServerProcess, SocketAddr) {
+    start_host(root, false).await
+}
+
+async fn start_host(root: &Path, single_thread: bool) -> (ServerProcess, SocketAddr) {
     use std::io::{BufRead, BufReader};
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    if single_thread {
+        command.env("ROW_EFFECT_SINGLE_BLOCKING_THREAD", "1");
+    }
     let mut child = ServerProcess(
-        Command::new(std::env::current_exe().unwrap())
+        command
             .args(["--ignored", "--exact", "connector_host", "--nocapture"])
             .env("ROW_EFFECT_FIXTURE", root)
             .stdout(Stdio::null())
@@ -846,15 +865,20 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
 
 #[tokio::test]
 async fn directory_writer_commits_before_the_http_response_arrives() {
-    overlapping_requests(false).await;
+    overlapping_requests(false, false).await;
 }
 
 #[tokio::test]
 async fn retry_releases_the_writer_and_fast_reply_precedes_slow_retry() {
-    overlapping_requests(true).await;
+    overlapping_requests(true, false).await;
 }
 
-async fn overlapping_requests(retry: bool) {
+#[tokio::test]
+async fn suspended_http_connector_leaves_the_only_blocking_thread_for_the_next_event() {
+    overlapping_requests(false, true).await;
+}
+
+async fn overlapping_requests(retry: bool, single_thread: bool) {
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -874,7 +898,7 @@ async fn overlapping_requests(retry: bool) {
         let mut store = Store::open(data.join("space.sqlite")).unwrap();
         install_grant(&mut store, true);
         store.park().unwrap();
-        let (_child, addr) = binary(root).await;
+        let (_child, addr) = start_host(root, single_thread).await;
         let mut owner = directory_event(addr, space, entity, hash, true).await;
         let mut first = sink.accept().await;
         if retry {

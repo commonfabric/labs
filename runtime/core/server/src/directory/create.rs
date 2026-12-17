@@ -193,40 +193,7 @@ pub(super) struct ReadLane {
 
 type Readers = Arc<Mutex<Option<ReadLane>>>;
 
-type FileDeadlines = Arc<Mutex<BTreeMap<SpaceId, u64>>>;
-
-// An upload rewrites its durable job marker under the space turn. Observe
-// that marker at release, even when residency and subscriptions did not
-// change. Collection reads the exact minimum expiry from the file store.
-struct FileJob {
-    marker: PathBuf,
-    modified: Option<SystemTime>,
-    deadlines: FileDeadlines,
-    retention: u64,
-}
-
-impl FileJob {
-    fn schedule(&mut self, id: SpaceId) -> bool {
-        let Ok(modified) = self.marker.metadata().and_then(|m| m.modified()) else {
-            return false;
-        };
-        if self.modified == Some(modified) {
-            return false;
-        }
-        self.modified = Some(modified);
-        let at = crate::lifecycle::now().saturating_add(self.retention);
-        let mut deadlines = self.deadlines.lock().unwrap();
-        let next = deadlines.entry(id).or_insert(u64::MAX);
-        if at >= *next {
-            return false;
-        }
-        *next = at;
-        true
-    }
-}
-
 pub(crate) struct SpaceSlot {
-    file_job: Option<FileJob>,
     readers: Readers,
     record: Registration,
     pub(super) live: Option<Box<Live>>,
@@ -238,7 +205,6 @@ impl SpaceSlot {
     fn new(record: Registration) -> Self {
         Self {
             record,
-            file_job: None,
             readers: Default::default(),
             live: None,
             last_activity: Instant::now(),
@@ -393,12 +359,6 @@ impl Drop for Turn {
                 .any(|s| s.peer.strong_count() != 0)
                 || live.engine.as_ref().is_some_and(|e| e.active() > 0)
         });
-        let uploaded = self.slot.live.is_some()
-            && self
-                .slot
-                .file_job
-                .as_mut()
-                .is_some_and(|job| job.schedule(self.id));
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -408,9 +368,7 @@ impl Drop for Turn {
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         resident.fenced = matches!(self.slot.record, Registration::Fenced);
-        if (uploaded || changed)
-            && let Some(signal) = &registry.signal
-        {
+        if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }
     }
@@ -581,7 +539,7 @@ impl Registries {
 }
 
 pub(crate) struct Shared {
-    pub(super) file_deadlines: FileDeadlines,
+    pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
     pub(super) homes: crate::exec_core::roots::Homes,
@@ -1046,18 +1004,6 @@ impl SpaceSlot {
 
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
         self.discover(&directory.root, id)?;
-        if directory.policy.max_file_bytes > 0 && self.file_job.is_none() {
-            let marker = directory.root.join("file-jobs").join(hex(&id));
-            self.file_job = Some(FileJob {
-                modified: marker.metadata().and_then(|m| m.modified()).ok(),
-                marker,
-                deadlines: directory.file_deadlines.clone(),
-                retention: directory
-                    .policy
-                    .upload_lifetime_ms
-                    .saturating_add(directory.policy.file_retention_ms),
-            });
-        }
         if self.live.is_none() {
             match self.record {
                 Registration::Active { owner, .. } => directory.catalog.mark_open(id, owner)?,

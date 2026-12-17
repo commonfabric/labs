@@ -273,6 +273,7 @@ type References = BTreeMap<u32, BTreeSet<Identifier>>;
 struct Visible {
     instance: Option<Identifier>,
     mounts: BTreeSet<Identifier>,
+    inputs: BTreeSet<Identifier>,
     rows: BTreeMap<(Source, Identifier), References>,
     counts: BTreeMap<Identifier, usize>,
 }
@@ -292,7 +293,10 @@ fn references(value: &commonfabric_core_store::schema::Value, ids: &mut BTreeSet
 
 impl Visible {
     fn contains(&self, id: Identifier) -> bool {
-        self.instance == Some(id) || self.mounts.contains(&id) || self.counts.contains_key(&id)
+        self.instance == Some(id)
+            || self.inputs.contains(&id)
+            || self.mounts.contains(&id)
+            || self.counts.contains_key(&id)
     }
 
     fn remove(&mut self, key: (Source, Identifier)) -> Option<References> {
@@ -423,6 +427,17 @@ impl SessionIds {
         }
     }
 
+    pub(crate) fn session_inputs(
+        &mut self,
+        space: Identifier,
+        sub: u32,
+        inputs: BTreeSet<Identifier>,
+    ) {
+        if let Some(view) = self.live.get_mut(&(space, sub)) {
+            view.inputs = inputs;
+        }
+    }
+
     pub(crate) fn end(&mut self, space: Identifier, sub: u32) {
         self.live.remove(&(space, sub));
     }
@@ -534,6 +549,71 @@ mod visibility_tests {
     use crate::protocol::{
         FirstMessage, FrameMessage, Positions, ServerMessage, SubscriptionDelta,
     };
+
+    #[test]
+    fn session_draft_survives_history_pressure_only_while_its_binding_is_live() {
+        use crate::protocol::ClientMessage;
+        use commonfabric_core_exec::client::{Event, session_key};
+        let space = [1; 32];
+        let instance = [2; 32];
+        let key = session_key(instance, RelationId(3), 4);
+        let input = *key.id.as_bytes();
+        let mut ids = SessionIds::default();
+        let event = Event {
+            subscription: 1,
+            id: vec![5; 32],
+            space: space.to_vec(),
+            instance: instance.to_vec(),
+            plan: PlanHash([6; 32]),
+            handler: HandlerId(1),
+            target: None,
+            causes: Default::default(),
+            session_values: [(
+                (key, FieldId(1)),
+                Datum::new(Value::Text("draft".into()), LabelDictionary::new().public()),
+            )]
+            .into(),
+            created_at: 0.,
+            owning_row: None,
+            arguments: Default::default(),
+            dependencies: vec![],
+        };
+        let ClientMessage::Event(draft) =
+            ClientMessage::decode(&Core::encode_event(&event).unwrap()).unwrap()
+        else {
+            panic!()
+        };
+        for sub_id in [1, 2] {
+            ids.delivery(
+                space,
+                &ServerMessage::First(FirstMessage {
+                    seq: 1,
+                    sub_id,
+                    request_id: sub_id,
+                    positions: Default::default(),
+                    dictionaries: Default::default(),
+                    rows: vec![],
+                    support_rows: vec![],
+                    changes: None,
+                }),
+            );
+            ids.target(space, sub_id, instance);
+            ids.session_inputs(space, sub_id, [input].into());
+        }
+        assert!(ids.permits(&draft));
+        for n in 0..=65_536u32 {
+            let mut other = [4; 32];
+            other[..4].copy_from_slice(&n.to_le_bytes());
+            ids.sent(space, other);
+        }
+        assert!(ids.permits(&draft));
+        ids.session_inputs(space, 2, BTreeSet::new());
+        assert!(ids.permits(&draft));
+        ids.end(space, 1);
+        assert!(ids.contains(space, instance));
+        assert!(!ids.contains(space, input));
+        assert!(!ids.permits(&draft));
+    }
 
     #[test]
     fn visible_targets_survive_history_pressure_until_the_last_subscription_releases_them() {

@@ -251,13 +251,10 @@ pub struct Attempt {
     pub egress: Option<Egress>,
 }
 
-type IngressJournal = Box<dyn FnMut(u64) -> Result<()> + Send>;
-
 /// Owns the space writer during dispatch.
 pub struct Outbox {
     admission: EventAdmission<'static>,
     needs_reopen: bool,
-    rebase: std::cell::Cell<Option<(u64, IngressJournal)>>,
 }
 
 impl Outbox {
@@ -285,19 +282,13 @@ impl Outbox {
         Ok(Self {
             admission,
             needs_reopen: false,
-            rebase: Default::default(),
         })
     }
 
-    /// Another writer reserved ingress while the dispatcher was suspended.
-    /// Refresh only admission before assigning the next response an ID.
-    /// Recovering the outbox here would fence live non-idempotent attempts.
-    pub fn rebase_responses(
-        &self,
-        journal_bound: u64,
-        append: impl FnMut(u64) -> Result<()> + Send + 'static,
-    ) {
-        self.rebase.set(Some((journal_bound, Box::new(append))));
+    /// Replaces the suspended writer and its stale ingress block before
+    /// any new admission. Recovering attempts here would fence live sends.
+    pub fn resume(&mut self, admission: EventAdmission<'static>) -> Store {
+        std::mem::replace(&mut self.admission, admission).into_store()
     }
 
     /// External events and connector responses must share one ingress allocator.
@@ -618,10 +609,6 @@ impl Outbox {
                     _ => Error::Format("Cannot store sink label"),
                 })?,
         };
-        if let Some((bound, append)) = self.rebase.take() {
-            let store = std::mem::replace(self.store_mut(), Store::open_in_memory()?);
-            self.admission = EventAdmission::open(store, Default::default(), bound, append)?;
-        }
         let event = self.admission.reserve_internal(
             request.principal,
             EventTarget {

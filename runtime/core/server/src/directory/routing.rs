@@ -1123,14 +1123,11 @@ impl Shared {
                 _ = shared.stop.cancelled() => return,
                 permit = shared.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
             };
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Err(error) = shared.drain(turn, permit)
-                    && !shared.stop.is_cancelled()
-                {
-                    eprintln!("Directory effect delivery failed: {error}");
-                }
-            })
-            .await;
+            if let Err(error) = shared.drain(turn, permit).await
+                && !shared.stop.is_cancelled()
+            {
+                eprintln!("Directory effect delivery failed: {error}");
+            }
         });
     }
 
@@ -1138,14 +1135,10 @@ impl Shared {
     // A sleeping connector owns neither resource.
     async fn wait_delivery(
         &self,
-        turn: Turn,
-        permit: OwnedSemaphorePermit,
+        id: SpaceId,
         signal: &tokio::sync::Notify,
         at: i64,
     ) -> HostResult<(Turn, OwnedSemaphorePermit)> {
-        let id = turn.id;
-        drop(permit);
-        drop(turn);
         let delay = at.saturating_sub(crate::lifecycle::now() as i64).max(0) as u64;
         tokio::select! {
             biased;
@@ -1163,7 +1156,11 @@ impl Shared {
         }
     }
 
-    fn drain(self: &Arc<Self>, mut turn: Turn, mut permit: OwnedSemaphorePermit) -> HostResult<()> {
+    async fn drain(
+        self: &Arc<Self>,
+        mut turn: Turn,
+        mut permit: OwnedSemaphorePermit,
+    ) -> HostResult<()> {
         struct Wake(Arc<tokio::sync::Notify>);
         impl std::task::Wake for Wake {
             fn wake(self: Arc<Self>) {
@@ -1171,42 +1168,96 @@ impl Shared {
             }
         }
         let id = turn.id;
-        turn.slot.wake(self, id)?;
         let signal = turn.slot.delivering.clone().expect("delivery owner");
         let waker = std::task::Waker::from(Arc::new(Wake(signal.clone())));
-        let handle = tokio::runtime::Handle::current();
         let mut suspended = None;
         let mut deadline = None;
-        while turn
-            .slot
-            .live
-            .as_ref()
-            .is_some_and(|l| l.application.pending || suspended.is_some())
-        {
-            if self.stop.is_cancelled() {
-                return Err("Directory stopped".into());
+        let notices = loop {
+            use std::ops::ControlFlow::{Break, Continue};
+            let shared = self.clone();
+            let waker = waker.clone();
+            // Return the dispatcher to the async task before waiting on its
+            // channels. A refresh holding this turn may need the last thread.
+            let step = tokio::task::spawn_blocking(move || -> HostResult<_> {
+                let _permit = permit;
+                turn.slot.wake(&shared, id)?;
+                while turn
+                    .slot
+                    .live
+                    .as_ref()
+                    .is_some_and(|live| live.application.pending || suspended.is_some())
+                {
+                    if shared.stop.is_cancelled() {
+                        return Err("Directory stopped".into());
+                    }
+                    let mut next = None;
+                    turn.slot.update(|live| {
+                        live.drive_connectors(
+                            &shared.policy,
+                            &mut suspended,
+                            &waker,
+                            &mut next,
+                            &mut deadline,
+                        )
+                    })?;
+                    if let Some(at) = next
+                        && !turn.slot.live.as_ref().unwrap().application.pending
+                    {
+                        return Ok(Continue((at, suspended, deadline)));
+                    }
+                }
+                turn.slot.delivering = None;
+                let notices = match turn.slot.live.as_ref() {
+                    Some(live) => live.notices()?,
+                    None => vec![],
+                };
+                shared.schedule_worker(id, deadline);
+                Ok(Break(notices))
+            })
+            .await??;
+            match step {
+                Break(notices) => break notices,
+                Continue((at, dispatcher, worker_deadline)) => {
+                    suspended = dispatcher;
+                    deadline = worker_deadline;
+                    (turn, permit) = self.wait_delivery(id, &signal, at).await?;
+                }
             }
-            let mut next = None;
-            turn.slot.update(|live| {
-                live.drive_connectors(
-                    &self.policy,
-                    &mut suspended,
-                    &waker,
-                    &mut next,
-                    &mut deadline,
-                )
-            })?;
-            let Some(at) = next else { continue };
-            if turn.slot.live.as_ref().unwrap().application.pending {
-                continue;
-            }
-            (turn, permit) = handle.block_on(self.wait_delivery(turn, permit, &signal, at))?;
-        }
-        turn.slot.delivering = None;
-        let notices = match turn.slot.live.as_ref() {
-            Some(live) => live.notices()?,
-            None => vec![],
         };
+        for notice in notices {
+            let home = notice.requester;
+            let mut destination = self.turn(home).await;
+            let shared = self.clone();
+            let (notice, delivered) = tokio::task::spawn_blocking(move || -> HostResult<_> {
+                destination.slot.wake(&shared, home)?;
+                let mut delivered = true;
+                if destination.slot.home(home) && destination.slot.live.is_some() {
+                    destination
+                        .slot
+                        .update(|live| live.announce(&notice, &mut delivered, &shared.policy))?;
+                }
+                Ok((notice, delivered))
+            })
+            .await??;
+            if delivered {
+                let mut origin = self.turn(id).await;
+                let shared = self.clone();
+                tokio::task::spawn_blocking(move || -> HostResult<()> {
+                    origin.slot.wake(&shared, id)?;
+                    if origin.slot.live.is_some() {
+                        origin
+                            .slot
+                            .update(|live| live.acknowledge_notice(&notice, &shared.policy))?;
+                    }
+                    Ok(())
+                })
+                .await??;
+            }
+        }
+        Ok(())
+    }
+
+    fn schedule_worker(self: &Arc<Self>, id: SpaceId, deadline: Option<i64>) {
         // Keep one wake-up per space, including while its writer is parked.
         // A completed request must not keep either a timer or the writer alive.
         let mut timers = self.worker_timers.lock().expect("worker timers");
@@ -1231,32 +1282,6 @@ impl Shared {
             });
             timers.insert(id, timer.abort_handle());
         }
-        drop(timers);
-        drop(permit);
-        drop(turn);
-        for notice in notices {
-            let home = notice.requester;
-            let mut destination = tokio::runtime::Handle::current().block_on(self.turn(home));
-            destination.slot.wake(self, home)?;
-            let mut delivered = true;
-            if destination.slot.home(home) && destination.slot.live.is_some() {
-                destination
-                    .slot
-                    .update(|live| live.announce(&notice, &mut delivered, &self.policy))?;
-            }
-            drop(destination);
-            if !delivered {
-                continue;
-            }
-            let mut origin = handle.block_on(self.turn(id));
-            origin.slot.wake(self, id)?;
-            if origin.slot.live.is_some() {
-                origin
-                    .slot
-                    .update(|live| live.acknowledge_notice(&notice, &self.policy))?;
-            }
-        }
-        Ok(())
     }
 
     // The directory binds delegates and workers to the signing key.
@@ -1693,8 +1718,11 @@ impl Shared {
                             }
                         } else {
                             ids.delivery(id, &first);
-                            if let Some(app) = &demand.application {
+                            if let Some(app) = &mut demand.application {
                                 ids.target(id, m.sub_id, app.instance());
+                                if let Some(inputs) = app.take_session_inputs() {
+                                    ids.session_inputs(id, m.sub_id, inputs);
+                                }
                             }
                         }
                     }
@@ -1776,8 +1804,8 @@ impl Shared {
                     bytes.map(|bytes| (bytes, d.positions(live.positions_for(peer, branch))))
                 });
                 let bound = subscriber.demands.get(&m.sub_id).and_then(Demand::limit);
-                live.subscribers.insert(peer.id, subscriber);
                 if deferred {
+                    live.subscribers.insert(peer.id, subscriber);
                     peer.busy(&request);
                     return Ok(());
                 }
@@ -1788,9 +1816,12 @@ impl Shared {
                         positions,
                         delta,
                     });
-                    live.send_batch(peer, batch, &[], &[])?;
+                    let result = live.send_batch(peer, batch, &[], &[], Some(&mut subscriber));
+                    live.subscribers.insert(peer.id, subscriber);
+                    result?;
                     return Ok(());
                 } else {
+                    live.subscribers.insert(peer.id, subscriber);
                     peer.refuse_bound(&request, bound);
                     return Ok(());
                 }
@@ -2254,7 +2285,7 @@ impl Live {
             } else {
                 let mut batch = frame();
                 batch.replies.push(event);
-                if let Err(error) = self.send_batch(caller, batch, &[], &[]) {
+                if let Err(error) = self.send_batch(caller, batch, &[], &[], None) {
                     caller.closed.cancel();
                     author_result = Err(error);
                 }
@@ -2370,7 +2401,10 @@ impl Live {
                 for (sub, _) in &ended {
                     subs.remove(sub);
                 }
-                if self.send_batch(&peer, batch, &ended, &policies).is_err() {
+                if self
+                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber))
+                    .is_err()
+                {
                     peer.closed.cancel();
                 }
                 !subscriber.demands.is_empty()
@@ -2398,6 +2432,7 @@ impl Live {
         batch: FrameMessage,
         ended: &[(u32, u32)],
         policies: &[std::ops::Range<usize>],
+        subscriber: Option<&mut Subscriber>,
     ) -> HostResult<()> {
         let mut message = ServerMessage::Frame(batch);
         let bytes = if ended.is_empty() {
@@ -2414,6 +2449,18 @@ impl Live {
         {
             let mut ids = peer.ids.lock().unwrap();
             ids.batch(self.core.space_id(), &message, policies);
+            if let (Some(subscriber), ServerMessage::Frame(frame)) = (subscriber, &message) {
+                for delta in &frame.deltas {
+                    if let Some(inputs) = subscriber
+                        .demands
+                        .get_mut(&delta.sub_id)
+                        .and_then(|d| d.application.as_mut())
+                        .and_then(super::application::Read::take_session_inputs)
+                    {
+                        ids.session_inputs(self.core.space_id(), delta.sub_id, inputs);
+                    }
+                }
+            }
             for &(sub, _) in ended {
                 ids.end(self.core.space_id(), sub);
             }
@@ -2713,12 +2760,8 @@ mod tests {
         let signal = Arc::new(tokio::sync::Notify::new());
         turn.slot.delivering = Some(signal.clone());
         let permit = shared.deliveries.clone().acquire_owned().await?;
-        let waiting = shared.wait_delivery(
-            turn,
-            permit,
-            &signal,
-            crate::lifecycle::now() as i64 + 60_000,
-        );
+        drop((turn, permit));
+        let waiting = shared.wait_delivery(id, &signal, crate::lifecycle::now() as i64 + 60_000);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
         shared.refresh_sources(id, [7; 32], BTreeSet::new());
@@ -2791,18 +2834,27 @@ mod tests {
             .store()
             .path()
             .with_file_name("files.sqlite");
-        let result = shared.upload(turn, &peer, "text/plain".into(), b"expired");
-        assert!(matches!(result, Some(Ok(_))));
-        assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
-        tokio::time::timeout(Duration::from_secs(10), async {
-            loop {
-                shared.collected.notified().await;
-                if shared.file_deadlines.lock().unwrap().get(&id) == Some(&u64::MAX) {
-                    break;
+        drop(turn);
+        let marker = dir.path().join("file-jobs").join(crate::auth::hex(&id));
+        std::fs::create_dir_all(marker.parent().unwrap())?;
+        std::fs::File::create(&marker)?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        let modified = marker.metadata()?.modified()?;
+        // Re-arm the idle job twice with exactly the same marker timestamp.
+        for bytes in [b"first".as_slice(), b"second"] {
+            let result = shared.upload(shared.turn(id).await, &peer, "text/plain".into(), bytes);
+            assert!(matches!(result, Some(Ok(_))));
+            assert_eq!(marker.metadata()?.modified()?, modified);
+            assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    shared.collected.notified().await;
+                    if shared.file_deadlines.lock().unwrap().get(&id) == Some(&u64::MAX) {
+                        break;
+                    }
                 }
-            }
-        })
-        .await?;
+            })
+            .await?;
+        }
         let db = rusqlite::Connection::open(path)?;
         for table in ["pending", "files"] {
             assert_eq!(

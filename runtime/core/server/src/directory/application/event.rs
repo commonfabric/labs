@@ -2966,14 +2966,9 @@ impl Live {
         use commonfabric_core_store::events::reserved_bound;
         let registry = self.application.effects.clone();
         let mut spare = None;
-        let mut store = self.core.into_store()?;
+        let store = self.core.into_store()?;
         let mut dispatcher = if let Some((mut dispatcher, bound)) = suspended.take() {
-            if reserved_bound(&store)? != bound {
-                let (bound, append) = crate::queue::journal(&store)?;
-                dispatcher.outbox().rebase_responses(bound, append);
-            }
-            std::mem::swap(dispatcher.store_mut(), &mut store);
-            spare = Some(store);
+            spare = Some(dispatcher.resume_writer(store, bound)?);
             dispatcher
         } else {
             OutboxDispatcher::open(store, registry.specs().clone())?
