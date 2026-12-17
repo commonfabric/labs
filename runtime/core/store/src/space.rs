@@ -196,11 +196,9 @@ impl Sequencer<'_> {
             Box::new(move |writer, logged, positions| {
                 genesis::check_space(writer.db(), event.space)?;
                 let applied = logged.outcome.applied();
-                if applied {
-                    writer
-                        .space_changes
-                        .replace(Some(replay::Changes::new(event)));
-                }
+                writer
+                    .space_changes
+                    .replace(Some(replay::Changes::new(event, applied)));
                 let disposition = if applied {
                     let tx = SpaceTransaction {
                         writer,

@@ -178,40 +178,16 @@ impl SpaceTransaction<'_, '_> {
         let bytes = signed
             .encode()
             .map_err(|_| Error::Format("Invalid release encoding"))?;
-        let number = p.number.to_be_bytes();
-        let mut release = None;
-        let mut retraction = None;
-        match (&p.action, material) {
-            (Action::Release { plan, .. }, Material::Release { running, lock }) => {
-                retain(db, p, running, lock)?;
-                release = Some(number);
-                if let Some(audience) = audience {
-                    db.execute(
-                        "INSERT INTO publications VALUES (?,?,?,0,?,?)",
-                        params![
-                            p.lineage,
-                            actor.owner.0,
-                            audience == Audience::Members,
-                            number,
-                            plan
-                        ],
-                    )?;
-                } else {
-                    db.execute(
-                        "UPDATE publications SET number=?,plan=? WHERE lineage=?",
-                        params![number, plan, p.lineage],
-                    )?;
-                }
+        let lock = match (&p.action, material) {
+            (Action::Release { plan, subplans, .. }, Material::Release { running, lock })
+                if running
+                    .iter()
+                    .map(|h| &h.0)
+                    .eq(std::iter::once(plan).chain(subplans)) =>
+            {
+                Some(lock)
             }
-            (Action::Retract { target, .. }, Material::None) => {
-                retraction = Some(target.to_be_bytes())
-            }
-            (Action::HandOver { successor }, Material::None) => {
-                db.execute(
-                    "UPDATE publications SET publisher=? WHERE lineage=?",
-                    params![successor.digest(), p.lineage],
-                )?;
-            }
+            (Action::Retract { .. } | Action::HandOver { .. }, Material::None) => None,
             (Action::Deprecate { replacement, .. }, material) => {
                 if let Some(r) = replacement
                     && let Some(map) = &r.map
@@ -236,20 +212,93 @@ impl SpaceTransaction<'_, '_> {
                 } else if !matches!(material, Material::None) {
                     return Err(Error::Format("Unexpected replacement material"));
                 }
-                db.execute(
-                    "UPDATE publications SET deprecated=1 WHERE lineage=?",
-                    [p.lineage],
-                )?;
+                None
             }
             _ => return Err(Error::Format("Incorrect publication material")),
-        }
-        db.execute(
-            "INSERT INTO release_statements
-             (lineage,recorded_at_ms,release_number,retraction,statement) VALUES (?,?,?,?,?)",
-            params![p.lineage, actor.recorded_at_ms, release, retraction, bytes],
-        )?;
-        Ok(())
+        };
+        self.writer.record_space_change(|| {
+            crate::space::replay::Mutation::Publication(
+                audience,
+                bytes.clone(),
+                lock.map(<[u8]>::to_vec),
+                actor.recorded_at_ms,
+            )
+        });
+        persist(db, p, audience, &bytes, lock, actor.recorded_at_ms)
     }
+}
+
+impl Writer<'_> {
+    pub(crate) fn replay_publication(
+        &self,
+        audience: Option<Audience>,
+        bytes: &[u8],
+        lock: Option<&[u8]>,
+        time: i64,
+    ) -> Result<()> {
+        let Statement::Publication(p) = SignedStatement::decode(bytes)
+            .map_err(|_| Error::Format("Invalid publication record"))?
+            .statement
+        else {
+            return Err(Error::Format("Expected publication statement"));
+        };
+        persist(self.db(), &p, audience, bytes, lock, time)
+    }
+}
+
+fn persist(
+    db: &Database,
+    p: &PublicationStatement,
+    audience: Option<Audience>,
+    bytes: &[u8],
+    lock: Option<&[u8]>,
+    time: i64,
+) -> Result<()> {
+    let number = p.number.to_be_bytes();
+    let mut release = None;
+    let mut retraction = None;
+    match &p.action {
+        Action::Release { plan, .. } => {
+            retain(db, p, lock.ok_or(Error::Format("Missing release lock"))?)?;
+            release = Some(number);
+            if let Some(audience) = audience {
+                db.execute(
+                    "INSERT INTO publications VALUES (?,?,?,0,?,?)",
+                    params![
+                        p.lineage,
+                        p.publisher.digest(),
+                        audience == Audience::Members,
+                        number,
+                        plan
+                    ],
+                )?;
+            } else {
+                db.execute(
+                    "UPDATE publications SET number=?,plan=? WHERE lineage=?",
+                    params![number, plan, p.lineage],
+                )?;
+            }
+        }
+        Action::Retract { target, .. } => retraction = Some(target.to_be_bytes()),
+        Action::HandOver { successor } => {
+            db.execute(
+                "UPDATE publications SET publisher=? WHERE lineage=?",
+                params![successor.digest(), p.lineage],
+            )?;
+        }
+        Action::Deprecate { .. } => {
+            db.execute(
+                "UPDATE publications SET deprecated=1 WHERE lineage=?",
+                [p.lineage],
+            )?;
+        }
+    }
+    db.execute(
+        "INSERT INTO release_statements
+             (lineage,recorded_at_ms,release_number,retraction,statement) VALUES (?,?,?,?,?)",
+        params![p.lineage, time, release, retraction, bytes],
+    )?;
+    Ok(())
 }
 
 fn installed(db: &Database, hash: PlanHash) -> Result<(ExecutablePlan, Option<Hash>)> {
@@ -266,12 +315,7 @@ fn installed(db: &Database, hash: PlanHash) -> Result<(ExecutablePlan, Option<Ha
 
 /// Executables stay in the plan catalog. Pin the lock and source blobs so
 /// a later source-only save can release its own references independently.
-fn retain(
-    db: &Database,
-    p: &PublicationStatement,
-    running: &[PlanHash],
-    lock_bytes: &[u8],
-) -> Result<()> {
+fn retain(db: &Database, p: &PublicationStatement, lock_bytes: &[u8]) -> Result<()> {
     let Action::Release {
         plan,
         subplans,
@@ -282,12 +326,7 @@ fn retain(
     else {
         unreachable!()
     };
-    if running
-        .iter()
-        .map(|h| &h.0)
-        .ne(std::iter::once(plan).chain(subplans))
-        || content_hash(lock_bytes) != *lock
-    {
+    if content_hash(lock_bytes) != *lock {
         return Err(Error::Format("Release differs from running compile"));
     }
     let (root, held) = installed(db, PlanHash(*plan))?;

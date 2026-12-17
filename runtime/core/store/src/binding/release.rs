@@ -15,7 +15,15 @@ pub struct ReleaseMigration {
     scans: VecDeque<Scan>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct MigrationImage {
+    relation: u32,
+    layout: u32,
+    rows: Vec<Row>,
+}
+
 struct Job {
+    replay: Option<Vec<Row>>,
     schema: Schema,
     sources: BTreeMap<RelationKey, Schema>,
     indexes: Vec<Index>,
@@ -63,28 +71,7 @@ impl ReleaseMigration {
                         .ok_or(STALE)?;
                     schema.generation = schema.layout;
                     let table = schema.table(dest);
-                    let packed = schema
-                        .fields
-                        .iter()
-                        .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
-                        .collect();
-                    let layout = Layout::new(schema.layout, packed);
-                    db.execute(
-                        "INSERT INTO layouts VALUES (?,?,?)",
-                        params![schema.layout, table, to_bytes(&layout)?],
-                    )?;
-                    catalog
-                        .layouts
-                        .insert(schema.layout, (table.clone(), layout));
-                    spare(db, dest, &schema)?;
-                    db.batch(&schema.create_table(&table))?;
-                    for ddl in schema.create_indexes(&table) {
-                        db.batch(&ddl)?;
-                    }
-                    rows::cover_windows(db, candidate, dest, &schema)?;
-                    db.batch(&format!(
-                        "CREATE TABLE {table}_dirty(id BLOB PRIMARY KEY) WITHOUT ROWID"
-                    ))?;
+                    stage_table(db, &mut catalog, candidate, dest, &schema)?;
                     let mut sources = BTreeMap::new();
                     for relation in inputs {
                         let source = RelationKey { lineage, relation };
@@ -108,6 +95,7 @@ impl ReleaseMigration {
                     jobs.insert(
                         dest,
                         Job {
+                            replay: None,
                             schema,
                             sources,
                             indexes,
@@ -128,6 +116,52 @@ impl ReleaseMigration {
             plan,
             jobs,
             scans,
+        })
+    }
+
+    // The stage is prepared outside the log. Capture the verified result,
+    // since the migration program and its source rows may later disappear.
+    pub(crate) fn image(&self, writer: &Writer<'_>) -> Result<Vec<MigrationImage>> {
+        self.jobs
+            .iter()
+            .map(|(&key, job)| {
+                let schema = &job.schema;
+                let rows = staged_rows(writer.db(), writer.catalog, key, schema)?;
+                Ok(MigrationImage {
+                    relation: key.relation.0,
+                    layout: schema.layout,
+                    rows,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn from_image(plan: &ExecutablePlan, image: Vec<MigrationImage>) -> Result<Self> {
+        let mut schemas = Schema::derive(plan).map_err(Error::Format)?;
+        let mut jobs = BTreeMap::new();
+        for entry in image {
+            let relation = RelationId(entry.relation);
+            let mut schema = schemas.remove(&relation).ok_or(STALE)?;
+            schema.layout = entry.layout;
+            schema.generation = entry.layout;
+            jobs.insert(
+                RelationKey {
+                    lineage: plan.header.lineage,
+                    relation,
+                },
+                Job {
+                    schema,
+                    sources: Default::default(),
+                    indexes: vec![],
+                    replay: Some(entry.rows),
+                },
+            );
+        }
+        Ok(Self {
+            _lease: Arc::new(()),
+            plan: executable_hash(plan)?,
+            jobs,
+            scans: VecDeque::new(),
         })
     }
 
@@ -236,6 +270,27 @@ impl ReleaseMigration {
         catalog: &mut Catalog,
         plan: &ExecutablePlan,
     ) -> Result<()> {
+        for (&key, job) in &self.jobs {
+            if let Some(rows) = &job.replay {
+                let schema = &job.schema;
+                let name = schema.table(key);
+                if let Some((existing, _)) = catalog.layouts.get(&schema.layout) {
+                    if *existing != name || staged_rows(db, catalog, key, schema)? != *rows {
+                        return Err(STALE);
+                    }
+                } else {
+                    db.batch(
+                        "CREATE TABLE IF NOT EXISTS release_spares(
+                        lineage BLOB, relation INTEGER, generation INTEGER, schema BLOB NOT NULL,
+                        PRIMARY KEY(lineage,relation,generation)) WITHOUT ROWID",
+                    )?;
+                    stage_table(db, catalog, plan, key, schema)?;
+                    for row in rows {
+                        rows::upsert(db, catalog, &name, &name, schema, row)?;
+                    }
+                }
+            }
+        }
         if executable_hash(plan)? != self.plan
             || !self.scans.is_empty()
             || self.dirty(db, 1)?.is_some()
@@ -301,6 +356,56 @@ impl ReleaseMigration {
         }
         Ok(())
     }
+}
+
+fn staged_rows(
+    db: &Database,
+    catalog: &Catalog,
+    key: RelationKey,
+    schema: &Schema,
+) -> Result<Vec<Row>> {
+    let name = schema.table(key);
+    let select = format!(
+        "SELECT {} FROM {name} ORDER BY id",
+        schema.value_columns().join(", ")
+    );
+    rows::select_rows(db, &select, [], schema)?
+        .into_iter()
+        .map(|raw| raw.decode(db, catalog, &name, schema))
+        .collect()
+}
+
+fn stage_table(
+    db: &Database,
+    catalog: &mut Catalog,
+    candidate: &ExecutablePlan,
+    dest: RelationKey,
+    schema: &Schema,
+) -> Result<()> {
+    let table = schema.table(dest);
+    let packed = schema
+        .fields
+        .iter()
+        .filter_map(|(&field, def)| (!def.column).then_some((field, def.kind)))
+        .collect();
+    let layout = Layout::new(schema.layout, packed);
+    db.execute(
+        "INSERT INTO layouts VALUES (?,?,?)",
+        params![schema.layout, table, to_bytes(&layout)?],
+    )?;
+    catalog
+        .layouts
+        .insert(schema.layout, (table.clone(), layout));
+    spare(db, dest, schema)?;
+    db.batch(&schema.create_table(&table))?;
+    for ddl in schema.create_indexes(&table) {
+        db.batch(&ddl)?;
+    }
+    rows::cover_windows(db, candidate, dest, schema)?;
+    db.batch(&format!(
+        "CREATE TABLE {table}_dirty(id BLOB PRIMARY KEY) WITHOUT ROWID"
+    ))?;
+    Ok(())
 }
 
 fn spare(db: &Database, key: RelationKey, schema: &Schema) -> Result<()> {

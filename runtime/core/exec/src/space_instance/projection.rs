@@ -60,9 +60,7 @@ pub(super) fn row(id: [u8; 32], position: u64, value: Value) -> Element {
 
 pub(super) fn publish(w: &Writer<'_>, number: u32, rows: Rows) -> Result<()> {
     let def = definition(number);
-    w.begin_kept_rebuild(&def)?;
-    w.backfill_kept(&def, &rows.into_values().collect::<Vec<_>>())?;
-    w.finish_kept_rebuild(&def)
+    w.publish_projection(&def, &rows.into_values().collect::<Vec<_>>())
 }
 
 pub(super) fn get(store: &Store, number: u32, id: [u8; 32]) -> Result<Option<Element>> {

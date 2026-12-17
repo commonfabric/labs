@@ -563,6 +563,14 @@ impl Shared {
     }
 }
 
+// A delayed wave must not attribute a newer source cut to this session.
+#[derive(Clone)]
+struct RuleCause {
+    peer: Arc<Peer>,
+    source: SpaceId,
+    cut: (u64, u64),
+}
+
 struct Waiting {
     admission: Admission,
     peer: Arc<Peer>,
@@ -657,13 +665,14 @@ impl Shared {
     fn publish_group<'a>(
         self: &Arc<Self>,
         live: &mut Live,
+        writer: &Arc<Peer>,
         replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
         changed: bool,
         instance: SpaceId,
     ) -> HostResult<()> {
         let release = live.release(replies, changed, None, Publication::Application(instance));
         let sources = self.finish_sources(live);
-        self.invalidate_home(live.core.space_id());
+        self.invalidate_from(live.core.space_id(), Some(writer.clone()));
         release.and(sources)
     }
 
@@ -691,8 +700,14 @@ impl Shared {
             && turn.slot.live.is_some()
             && !turn.slot.home(id)
         {
+            // A rule-backed cut must have a single causing authority.
+            let independent = self
+                .catalog
+                .rule_wakes(id, true)
+                .is_ok_and(|ids| ids.is_empty());
             let calls = batch
                 .iter()
+                .take_while(|w| independent || Arc::ptr_eq(&w.peer, &batch[0].peer))
                 .map(|w| {
                     let Request::View(ClientMessage::Event(m), _) = &w.request else {
                         unreachable!()
@@ -720,7 +735,7 @@ impl Shared {
                         )
                     });
                     let instance = calls[0].1.instance.as_slice().try_into()?;
-                    self.publish_group(&mut live, replies, changed, instance)?;
+                    self.publish_group(&mut live, &batch[0].peer, replies, changed, instance)?;
                 }
                 if committed > 0
                     && let Some(kind) = recorded
@@ -1300,7 +1315,7 @@ impl Shared {
             }
         }
         if write {
-            self.invalidate_home(id);
+            self.invalidate_from(id, Some(peer.clone()));
         }
         slot.last_activity = std::time::Instant::now();
         if slot.live.as_ref().is_some_and(|l| l.application.pending) {
@@ -1424,18 +1439,28 @@ impl Shared {
         }
         drop(watchers);
         for source in retry {
-            drop(self.refresh_sources(id, [source].into(), dependencies.clone(), false));
+            drop(self.refresh_sources(id, [source].into(), dependencies.clone(), false, None));
         }
         Ok(())
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
+        self.invalidate_from(home, None);
+    }
+
+    fn invalidate_from(self: &Arc<Self>, home: SpaceId, writer: Option<Arc<Peer>>) {
+        let mut cause = None;
         let mut rule_targets = BTreeSet::new();
         if let Some(head) = self.heads.get(home) {
             let p = head.root.positions();
             let cut = (p.generation, p.space_position);
             let advanced = self.published.lock().unwrap().insert(home, cut) != Some(cut);
             if advanced {
+                cause = writer.map(|peer| RuleCause {
+                    peer,
+                    source: home,
+                    cut,
+                });
                 self.push_watches(home);
                 if let Err(error) = self.cold.lock().unwrap().advanced(home, &self.catalog) {
                     eprintln!("Cannot schedule cold catch-up: {error}");
@@ -1489,11 +1514,12 @@ impl Shared {
                             inputs,
                             BTreeSet::new(),
                             rule_targets.contains(&id),
+                            cause.clone(),
                         )
                     })
                     .collect::<Vec<_>>();
                 for turn in turns {
-                    if turn.await.is_err() {
+                    if !matches!(turn.await, Ok(true)) {
                         return;
                     }
                 }
@@ -1509,28 +1535,33 @@ impl Shared {
         homes: BTreeSet<SpaceId>,
         mut spaces: BTreeSet<SpaceId>,
         wake: bool,
-    ) -> tokio::task::JoinHandle<()> {
+        cause: Option<RuleCause>,
+    ) -> tokio::task::JoinHandle<bool> {
         let directory = self.clone();
         self.tasks.spawn(async move {
             spaces.insert(id);
             let mut turns = BTreeMap::new();
             for space in spaces {
                 let turn = tokio::select! {
-                    _ = directory.stop.cancelled() => return,
+                    _ = directory.stop.cancelled() => return false,
                     turn = directory.turn(space) => turn,
                 };
                 turns.insert(space, turn);
             }
             let mut turn = turns.remove(&id).expect("target turn");
             let permit = tokio::select! {
-                _ = directory.stop.cancelled() => return,
+                _ = directory.stop.cancelled() => return false,
                 permit = directory.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
             };
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
-                if wake && let Err(e) = turn.slot.wake(&directory, id) {
+                if wake && let Err(e) = if turn.slot.live.is_some() {
+                    directory.refresh_open(id, &mut turn.slot)
+                } else {
+                    turn.slot.wake(&directory, id)
+                } {
                     eprintln!("Cannot wake dependent space: {e}");
-                    return;
+                    return false;
                 }
                 if turn.slot.live.is_some()
                     && let Err(e) = turn.slot.update(|mut live| {
@@ -1542,16 +1573,26 @@ impl Shared {
                             }
                         }
                         let mut live = live.refresh_home(homes, &directory.policy)?;
-                        if trigger {
-                            live = live.fire_space_issues(&directory.policy)?;
+                        if trigger && let Some(cause) = cause
+                            && directory.heads.get(cause.source).is_some_and(|head| {
+                                let position = head.root.positions();
+                                (position.generation, position.space_position) == cause.cut
+                            })
+                        {
+                            live = live.fire_space_issues(&cause.peer, &directory.policy)?;
                         }
                         directory.finish_sources(&mut live)?;
                         Ok(live)
                     })
                 {
                     eprintln!("Home refresh failed: {e}");
+                    return false;
                 }
-            }).await.ok();
+                if turn.slot.live.as_ref().is_some_and(|l| l.application.pending) {
+                    directory.deliver(turn);
+                }
+                true
+            }).await.unwrap_or(false)
         })
     }
 
@@ -3291,12 +3332,40 @@ mod tests {
     use commonfabric_core_store::binding::Store;
 
     fn connect(host: &Deployment) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
-        let signer = SigningKey::from_seed(&[2; 32]);
-        let principal = PrincipalId(signer.did().digest());
+        connect_writer(host, false)
+    }
+
+    fn connect_writer(
+        host: &Deployment,
+        delegated: bool,
+    ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
+        use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
+        let owner = SigningKey::from_seed(&[2; 32]);
+        let signer = SigningKey::from_seed(&[if delegated { 4 } else { 2 }; 32]);
         let session = Session {
-            principal,
-            session_signing_key: principal.0,
-            acts_for: false,
+            principal: PrincipalId(owner.did().digest()),
+            session_signing_key: signer.did().digest(),
+            acts_for: delegated,
+        };
+        let (chain, scope) = if delegated {
+            let start = crate::lifecycle::now() / 1000 * 1000;
+            let scope = Scope {
+                reads: Some(vec![owner.did().clone()]),
+                verbs: Covered::Only(vec![]),
+                ..Scope::ALL
+            };
+            let grant = Delegation::issue(
+                &owner,
+                signer.did().clone(),
+                Kind::ActsFor,
+                Scope::ALL,
+                start,
+                Some(start + 60000),
+            )
+            .unwrap();
+            (vec![grant.encode().unwrap()], Some(scope.encode().unwrap()))
+        } else {
+            (vec![], None)
         };
 
         let nonce = [3; 16];
@@ -3308,12 +3377,18 @@ mod tests {
             client_nonce: [4; 16],
             signing_key: signer.did().to_string(),
             signature: signer.try_sign(&challenge).unwrap().to_vec(),
-            chain: vec![],
-            scope: None,
+            chain,
+            scope,
             client: None,
         };
-        let verified =
-            verify_open(&host.key, &open, &challenge, None, crate::lifecycle::now()).unwrap();
+        let verified = verify_open(
+            &host.key,
+            &open,
+            &challenge,
+            host.config.delegations.as_ref(),
+            crate::lifecycle::now(),
+        )
+        .unwrap();
         let (lease, _) = host.open(&nonce, "localhost", open, None).unwrap();
         let (peer, rx) = Peer::channel(
             (
@@ -3399,7 +3474,7 @@ mod tests {
         let waiting = shared.wait_delivery(id, &signal, crate::lifecycle::now() as i64 + 60_000);
         tokio::pin!(waiting);
         assert!(futures_util::poll!(&mut waiting).is_pending());
-        drop(shared.refresh_sources(id, [[7; 32]].into(), BTreeSet::new(), false));
+        drop(shared.refresh_sources(id, [[7; 32]].into(), BTreeSet::new(), false, None));
         shared.tasks.close();
         tokio::time::timeout(Duration::from_secs(10), shared.tasks.wait()).await?;
         signal.notify_one();
@@ -3835,19 +3910,107 @@ export const Form=pattern((s:PatternState<State>)=>({
 
     #[tokio::test]
     async fn grouped_commit_wakes_parked_rule_consumers_at_each_rank() -> HostResult<()> {
-        for open_hub in [false, true] {
-            check_rule_delivery(open_hub).await?;
-        }
+        check_rule_delivery(false, Role::Writer, false).await?;
+        check_rule_delivery(true, Role::Writer, false).await?;
+        check_rule_delivery(true, Role::Reader, false).await?;
         Ok(())
     }
 
-    async fn check_rule_delivery(open_hub: bool) -> HostResult<()> {
-        use super::super::catalog::EdgeKind;
+    #[tokio::test]
+    async fn parked_writer_retains_the_delegation_and_bound_when_the_verb_is_refused()
+    -> HostResult<()> {
+        check_rule_delivery(true, Role::Writer, true).await?;
+        Ok(())
+    }
+
+    async fn check_rule_delivery(open_hub: bool, role: Role, delegated: bool) -> HostResult<()> {
+        use super::super::{
+            catalog::EdgeKind,
+            catchup::{BoundRange, ColdEngine, Export, Input, Refresh, TransientExportDelta},
+        };
+        use crate::exec_core::{empty, fixture};
+        use commonfabric_core_store::{
+            binding::{self, Snapshot, Writer},
+            members::Subject,
+            schema::{Index, RelationKey, Value},
+            watermarks::{Authority, ExportKey},
+        };
+
+        const EXPORT: ExportKey = ExportKey {
+            instance: [3; 32],
+            export: 1,
+            params_digest: [0; 32],
+        };
+        enum Stage {
+            Double(RelationKey),
+            Input(RelationKey, SpaceId, u32, u32),
+            Subscriber(u32, Arc<Mutex<Vec<Value>>>),
+        }
+        impl ColdEngine for Stage {
+            fn authority(&self, _: Export) -> HostResult<Vec<Authority>> {
+                Ok(vec![])
+            }
+            fn next_clock(&self, _: Export) -> HostResult<Option<u64>> {
+                Ok(None)
+            }
+            fn reset_translations(&mut self, _: SpaceId) {}
+            fn reevaluate(
+                &mut self,
+                _: SpaceId,
+                _: &Snapshot<'_>,
+                _: &[Refresh],
+            ) -> HostResult<BTreeMap<ExportKey, TransientExportDelta>> {
+                Ok([(
+                    EXPORT,
+                    TransientExportDelta {
+                        full: true,
+                        rows: Default::default(),
+                    },
+                )]
+                .into())
+            }
+            fn persist(
+                &self,
+                _: SpaceId,
+                w: &Writer<'_>,
+                inputs: &[Refresh],
+            ) -> binding::Result<()> {
+                for row in inputs[0].rows.values().flatten() {
+                    if let Self::Subscriber(stamp, observed) = self {
+                        observed.lock().unwrap().push(row.fields[stamp].clone());
+                        continue;
+                    }
+                    let Value::Int(n) = row.fields[&fixture::KEY.0] else {
+                        panic!()
+                    };
+                    match self {
+                        Self::Double(key) => {
+                            let mut output = row.clone();
+                            output.fields.insert(fixture::KEY.0, Value::Int(n * 2));
+                            w.upsert(*key, &output)?;
+                        }
+                        Self::Input(key, instance, input, stamp) => {
+                            let mut output = empty([9; 32], *instance, 0, &[Index::Owner]);
+                            output
+                                .fields
+                                .insert(*input, Value::text(&n.to_string().as_str().into()));
+                            output.fields.insert(*stamp, Value::text(&"".into()));
+                            w.upsert(*key, &output)?;
+                        }
+                        Self::Subscriber(..) => unreachable!(),
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect_writer(&host, delegated);
         let dir = tempfile::tempdir()?;
         let directory = super::super::Directory::open(
             dir.path(),
             super::super::CreationPolicy {
-                default: Some(3),
+                default: Some(4),
                 ..Default::default()
             },
         )?;
@@ -3867,16 +4030,17 @@ export const Form=pattern((s:PatternState<State>)=>({
             Ok(id)
         };
         let (source, hub, consumer) = (create(7)?, create(8)?, create(9)?);
+        let subscriber = create(10)?;
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         let code = r#"
 import {pattern, handler, once, type PatternState, type PerSpace, type Default} from "@commonfabric/pattern-language";
-interface State { stamp:PerSpace<Default<string,"">> }
+interface State { incoming:PerSpace<Default<string,"">>; stamp:PerSpace<Default<string,"">> }
 const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
 export const Work=pattern((s:PatternState<State>)=>{
  const send=save(s);
- const saved=once(send,{text:"delivered"});
+ const saved=once(send,{text:s.incoming});
  return {send,stamp:s.stamp,pending:saved.pending};
 });"#;
         let request = CompileRequest {
@@ -3903,6 +4067,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             .find(|(_, f)| f.active.contains_key("stamp"))
             .unwrap();
         let stamp = fields.active["stamp"];
+        let incoming = fields.active["incoming"];
         let key = commonfabric_core_store::schema::RelationKey {
             lineage,
             relation: commonfabric_core_ir::plan::RelationId(relation),
@@ -3912,11 +4077,13 @@ export const Work=pattern((s:PatternState<State>)=>{
             session_signing_key: consumer,
             acts_for: false,
         };
+        let target;
         {
             let mut turn = shared.turn(consumer).await;
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(actor, lineage, request, compiled)?;
-            live.core
+            target = *live
+                .core
                 .instantiate_event(
                     actor,
                     lineage,
@@ -3925,41 +4092,217 @@ export const Work=pattern((s:PatternState<State>)=>{
                     crate::lifecycle::now() as i64,
                     Some((&[33; 32], live.position + 1)),
                 )
-                .unwrap();
+                .unwrap()
+                .instance_id
+                .as_bytes();
             assert!(live.core.store().read(|s| s.scan_relation(key))?.is_empty());
         }
-        let mut turn = shared.turn(source).await;
-        let intermediate = if open_hub {
-            Some(shared.turn(hub).await)
-        } else {
-            None
-        };
         directory.park_idle(std::time::Duration::ZERO)?;
-        drop(intermediate);
-        shared
-            .catalog
-            .replace_edges(hub, &[(source, EdgeKind::DerivedExport)])?;
-        shared
-            .catalog
-            .replace_edges(consumer, &[(hub, EdgeKind::RuleTrigger)])?;
-        assert_eq!(directory.open_spaces(), if open_hub { 2 } else { 1 });
+        let path =
+            |id| super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite");
+        let mut store = Store::open(path(consumer))?;
+        store.set_member(Subject::Principal(peer.session.principal), Some(role))?;
+        store.park()?;
+        let fixture_plan = fixture::fixture();
+        let numbers = RelationKey {
+            lineage: fixture_plan.header.lineage,
+            relation: fixture::REL,
+        };
+        for id in [source, hub] {
+            let mut store = Store::open(path(id))?;
+            store.install_plan(&fixture_plan)?;
+            store.set_member(
+                Subject::Principal(peer.session.principal),
+                Some(Role::Writer),
+            )?;
+            store.park()?;
+        }
+        let write = |n, ingress| -> HostResult<()> {
+            use commonfabric_core_store::{
+                log::EventOutcome,
+                sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent, Sequencer},
+            };
+            let mut store = Store::open(path(source))?;
+            let event = QueuedEvent {
+                ingress,
+                principal: peer.session.principal.0,
+                target: vec![0; 36],
+                retry_key: None,
+                plan_hash: [0; 32],
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 1,
+                random_seed: [0; 32],
+            };
+            let mut row = empty([1; 32], source, 0, &[Index::Owner]);
+            row.fields.insert(fixture::KEY.0, Value::Int(n));
+            let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+            overlay.upserts.push((numbers, row));
+            let proof = peer.provenance();
+            let mut overlay = Some(overlay);
+            Sequencer::open(&mut store, Default::default())?.submit(
+                vec![event],
+                &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| Ok(overlay.take().unwrap()),
+                BatchOptions {
+                    write_plane: Some(Box::new(move |w, _| {
+                        w.advance_export(EXPORT)?;
+                        if let Some(proof) = proof {
+                            w.record_provenance(ingress, &proof)?;
+                        }
+                        Ok(())
+                    })),
+                    ..Default::default()
+                },
+            )?;
+            store.park()?;
+            Ok(())
+        };
+        write(4, 1)?;
+        let input = |source, relation| Input {
+            source: (source, EXPORT),
+            bucket_ms: None,
+            ranges: vec![BoundRange {
+                relation,
+                index: Index::Owner,
+                visibility: 0,
+                prefix: vec![],
+                lower: vec![],
+                upper: vec![],
+            }],
+        };
+        directory.bind_cold_projection(
+            hub,
+            vec![input(source, numbers)],
+            Stage::Double(numbers),
+        )?;
+        if open_hub {
+            let mut turn = shared.turn(hub).await;
+            turn.slot.wake(shared, hub)?;
+            assert_eq!(
+                turn.slot
+                    .live
+                    .as_ref()
+                    .unwrap()
+                    .core
+                    .store()
+                    .read(|s| s.get(numbers, &[1; 32]))?
+                    .unwrap()
+                    .fields[&fixture::KEY.0],
+                Value::Int(8)
+            );
+            // Check the intermediate before the leaf can mask a skipped
+            // refresh by pulling its ancestors during its own cold start.
+            turn.slot.live.as_mut().unwrap().application.pending = true;
+            drop(turn);
+            write(10, 2)?;
+            assert!(
+                shared
+                    .refresh_sources(hub, [source].into(), BTreeSet::new(), true, None)
+                    .await?
+            );
+            let turn = shared.turn(hub).await;
+            let live = turn.slot.live.as_ref().unwrap();
+            assert_eq!(
+                live.core
+                    .store()
+                    .read(|s| s.get(numbers, &[1; 32]))?
+                    .unwrap()
+                    .fields[&fixture::KEY.0],
+                Value::Int(20)
+            );
+            assert!(!live.application.pending);
+        }
+        directory.bind_cold_projection(
+            consumer,
+            vec![input(hub, numbers)],
+            Stage::Input(key, target, incoming, stamp),
+        )?;
+        shared.catalog.replace_dependencies(
+            consumer,
+            &[(hub, EdgeKind::RuleTrigger)],
+            &[(hub, EXPORT)],
+        )?;
+        let observed = Arc::new(Mutex::new(vec![]));
+        directory.bind_cold_projection(
+            subscriber,
+            vec![input(consumer, key)],
+            Stage::Subscriber(stamp, observed.clone()),
+        )?;
+        shared.catalog.replace_dependencies(
+            subscriber,
+            &[(consumer, EdgeKind::RuleTrigger)],
+            &[(consumer, EXPORT)],
+        )?;
+        write(21, 3)?;
+        let mut turn = shared.turn(source).await;
+        turn.slot.wake(shared, source)?;
         let live = turn.slot.live.as_mut().unwrap();
         let instance = live.instance;
-        // Start with a durable head whose cut has yet to be announced.
-        shared.published.lock().unwrap().remove(&source);
-        shared.publish_group(live, [], true, instance)?;
+        shared
+            .published
+            .lock()
+            .unwrap()
+            .insert(source, (0, if open_hub { 2 } else { 1 }));
+        shared.publish_group(live, &peer, [], true, instance)?;
         drop(turn);
         shared.tasks.close();
         shared.tasks.wait().await;
-        assert_eq!(directory.open_spaces(), 3);
         let turn = shared.turn(consumer).await;
         let live = turn.slot.live.as_ref().unwrap();
         let rows = live.core.store().read(|s| s.scan_relation(key))?;
         assert_eq!(rows.len(), 1);
-        assert_eq!(
-            rows[0].fields[&stamp],
-            commonfabric_core_store::schema::Value::text(&"delivered".into())
+        assert_eq!(rows[0].fields[&incoming], Value::text(&"42".into()));
+        let expected = Value::text(
+            &if role.can_write() && !delegated {
+                "42"
+            } else {
+                ""
+            }
+            .into(),
         );
+        assert_eq!(rows[0].fields[&stamp], expected);
+        assert_eq!(*observed.lock().unwrap(), [expected]);
+        assert!(!live.application.pending);
+        if role.can_write() {
+            let event = live
+                .core
+                .store()
+                .read(|s| {
+                    let pos = s.image_positions()?;
+                    commonfabric_core_store::log::read_batch(s, pos.generation, pos.batch)
+                })?
+                .unwrap()
+                .events
+                .remove(0);
+            assert_eq!(event.principal, peer.session.principal.0);
+            assert_ne!(event.principal, consumer);
+            assert_eq!(
+                live.core.store().event_provenance(event.ingress)?,
+                peer.provenance()
+            );
+            if delegated {
+                let floor = commonfabric_core_kernel::FactoredLabel::try_from(
+                    peer.verified.write_bound().unwrap(),
+                )?;
+                let marker = RelationKey {
+                    lineage,
+                    relation: commonfabric_core_ir::plan::RelationId(
+                        plan.rules.keys().next().unwrap().0,
+                    ),
+                };
+                let row = live
+                    .core
+                    .store()
+                    .read(|s| s.scan_relation(marker))?
+                    .remove(0);
+                let labels = commonfabric_core_store::labels::LabelStore::open(live.core.store())?;
+                let shape = labels.class_shape(row.labels.existence).unwrap();
+                assert_eq!(shape.join(&floor), *shape);
+                assert!(
+                    matches!(&row.fields[&11], Value::Record(output) if output.contains_key(&0))
+                );
+            }
+        }
         Ok(())
     }
 

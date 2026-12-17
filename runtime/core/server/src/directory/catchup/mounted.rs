@@ -2,7 +2,11 @@
 //! The directory supplies paths and arbitrates cold work with writer turns.
 
 use super::*;
-use crate::directory::{Directory, catalog::Catalog, create::Shared};
+use crate::directory::{
+    Directory,
+    catalog::Catalog,
+    create::{Shared, SpaceSlot},
+};
 use std::sync::{Arc, Mutex};
 
 trait Bound: Send {
@@ -145,8 +149,14 @@ impl Mounted {
     }
 }
 
+pub(super) struct Chain(Vec<(SpaceId, Arc<Mutex<Hub>>)>);
+
 impl Shared {
     pub(in crate::directory) fn catch_up(&self, id: SpaceId) -> HostResult<()> {
+        self.refresh_chain(id, self.discover_chain(id)?)
+    }
+
+    pub(super) fn discover_chain(&self, id: SpaceId) -> HostResult<Chain> {
         // Each projection owns its own engine. Refresh shared ancestors once
         // before any consumer opens a snapshot of their output.
         let mut ordered = Vec::new();
@@ -173,35 +183,69 @@ impl Shared {
                 }
             }
         }
-        for (space, hub) in ordered {
+        Ok(Chain(ordered))
+    }
+
+    pub(super) fn refresh_chain(&self, id: SpaceId, chain: Chain) -> HostResult<()> {
+        for (space, hub) in chain.0 {
             // The caller owns the leaf turn. Reserve each ancestor before
             // deciding which writer owns its projection.
             let mut ancestor = (space != id)
                 .then(|| self.available(space).ok_or("Projection writer busy"))
                 .transpose()?;
-            let mut hub = hub.lock().unwrap();
-            // Dropping the permit interrupts a paused worker. The state
-            // mutex serializes the foreground read behind any in-flight unit.
-            hub.pending = None;
-            hub.metrics.wakes += 1;
-            if let Some(turn) = ancestor.as_mut().filter(|turn| turn.slot.live.is_some()) {
-                turn.slot.update(|mut live| {
-                    let mut store = live.core.into_store()?;
-                    hub.bound.refresh(Some((space, &mut store)))?;
-                    live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
-                        store,
-                        self.policy.sender_role,
-                    )?;
-                    self.policy.configure(&mut live.core);
-                    live.application.clear_page();
-                    live.with_space_engine(|engine| {
-                        engine.open_directory(live.core.store(), space)
-                    })?;
-                    Ok(live)
-                })?;
-            } else {
-                hub.bound.refresh(None)?;
+            if !self
+                .cold
+                .lock()
+                .unwrap()
+                .hubs
+                .get(&space)
+                .is_some_and(|current| Arc::ptr_eq(current, &hub))
+            {
+                return Err("Projection rebound during catch-up".into());
             }
+            self.refresh_bound(space, &hub, ancestor.as_mut().map(|turn| &mut *turn.slot))?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::directory) fn refresh_open(
+        &self,
+        id: SpaceId,
+        slot: &mut SpaceSlot,
+    ) -> HostResult<()> {
+        let hub = self.cold.lock().unwrap().hubs.get(&id).cloned();
+        if let Some(hub) = hub {
+            self.refresh_bound(id, &hub, Some(slot))?;
+        }
+        Ok(())
+    }
+
+    fn refresh_bound(
+        &self,
+        space: SpaceId,
+        hub: &Mutex<Hub>,
+        slot: Option<&mut SpaceSlot>,
+    ) -> HostResult<()> {
+        let mut hub = hub.lock().unwrap();
+        // Dropping the permit interrupts a paused worker. The state
+        // mutex serializes the foreground read behind any in-flight unit.
+        hub.pending = None;
+        hub.metrics.wakes += 1;
+        if let Some(slot) = slot.filter(|slot| slot.live.is_some()) {
+            slot.update(|mut live| {
+                let mut store = live.core.into_store()?;
+                hub.bound.refresh(Some((space, &mut store)))?;
+                live.core = commonfabric_core_exec::space_instance::SpaceInstance::open(
+                    store,
+                    self.policy.sender_role,
+                )?;
+                self.policy.configure(&mut live.core);
+                live.application.clear_page();
+                live.with_space_engine(|engine| engine.open_directory(live.core.store(), space))?;
+                Ok(live)
+            })?;
+        } else {
+            hub.bound.refresh(None)?;
         }
         Ok(())
     }

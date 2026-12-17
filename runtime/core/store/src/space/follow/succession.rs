@@ -11,7 +11,7 @@ pub use commonfabric_core_kernel::{
 };
 
 pub(super) fn record(
-    db: &Database,
+    writer: &Writer<'_>,
     digest: Hash,
     u: &commonfabric_core_identity::releases::UpgradeRecord,
     evidence: Evidence,
@@ -40,6 +40,21 @@ pub(super) fn record(
     {
         return Err(invalid);
     }
+    let row = [
+        digest,
+        f.space,
+        home,
+        link.issuer,
+        link.lineage,
+        link.from_plan,
+        target,
+        link.to_plan,
+    ];
+    writer.record_space_change(|| crate::space::replay::Mutation::Succession(Box::new(row)));
+    insert(writer.db(), row)
+}
+
+pub(crate) fn insert(db: &Database, row: [Hash; 8]) -> Result<()> {
     db.batch(
         "CREATE TABLE IF NOT EXISTS release_succession(
        record BLOB PRIMARY KEY, space BLOB, home BLOB, issuer BLOB,
@@ -47,16 +62,7 @@ pub(super) fn record(
     )?;
     db.execute(
         "INSERT INTO release_succession VALUES(?,?,?,?,?,?,?,?)",
-        params![
-            digest,
-            f.space,
-            home,
-            link.issuer,
-            link.lineage,
-            link.from_plan,
-            target,
-            link.to_plan
-        ],
+        row,
     )?;
     Ok(())
 }

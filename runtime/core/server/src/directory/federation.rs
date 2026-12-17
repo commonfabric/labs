@@ -261,6 +261,22 @@ impl Shared {
             wake.cursor.consumer,
             wake.cursor.watch,
         );
+        // Cancellation is durable even while the application is unbound.
+        // A lost reply can outlive both the binding and the process.
+        if wake.revoked {
+            let lock = self.catalog.drain_lock(remote, &wake.cursor);
+            let _guard = lock.lock().unwrap();
+            let ack = if let Some(active) = self.catalog.watch_in_state(remote, &wake.cursor, 0)? {
+                self.catalog.cancel_watch(remote, &active, false)?;
+                active
+            } else {
+                self.catalog
+                    .watch_in_state(remote, &wake.cursor, -1)?
+                    .ok_or("Unknown remote rule")?
+            };
+            self.federation.consumers.lock().unwrap().remove(&key);
+            return Ok(Reply::RuleAck(ack));
+        }
         let commit = self
             .federation
             .consumers
@@ -271,7 +287,7 @@ impl Shared {
             .ok_or("Unbound rule")?;
         // Concurrent renewals and pushes must drain from the last durable
         // cursor, including a cancellation made by the preceding wake.
-        let mut binding = commit.lock().unwrap();
+        let binding = commit.lock().unwrap();
         let callback = binding.as_ref().ok_or("Unbound rule")?;
         let mut registration = self
             .catalog
@@ -279,14 +295,7 @@ impl Shared {
             .into_iter()
             .find(|w| w.same_watch(&wake.cursor))
             .ok_or("Unknown remote rule")?;
-        let revoked = wake.revoked;
-        let ack = registration.drain(&self.catalog, remote, wake, |events, label| {
-            callback(events, label)
-        })?;
-        if revoked {
-            *binding = None;
-            self.federation.consumers.lock().unwrap().remove(&key);
-        }
+        let ack = registration.drain(&self.catalog, remote, wake, callback)?;
         Ok(Reply::RuleAck(ack))
     }
 
@@ -329,6 +338,23 @@ impl Shared {
             .insert(peer.remote().digest(), peer.downgrade());
     }
 
+    pub(super) fn retry_revocations(self: &Arc<Self>, peer: Peer) {
+        let host = self.clone();
+        self.tasks.spawn_blocking(move || {
+            match host.catalog.pending_ends(peer.remote().digest()) {
+                Ok(watches) => {
+                    for watch in watches {
+                        host.track_watch(watch.source_space, &peer);
+                        if let Err(error) = peer.push_watch(&host.catalog, &watch.revocation()) {
+                            eprintln!("Rule revocation deferred: {error}");
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Cannot read pending revocations: {error}"),
+            }
+        });
+    }
+
     pub(super) fn push_watches(self: &Arc<Self>, source: SpaceId) {
         let watches = match self.catalog.source_watches(source) {
             Ok(watches) => watches,
@@ -342,11 +368,15 @@ impl Shared {
             self.tasks.spawn(async move {
                 let mut turn = host.turn(source).await;
                 let result = tokio::task::spawn_blocking(move || -> HostResult<()> {
-                    turn.slot.wake(&host, source)?;
-                    let Some(live) = turn.slot.live.as_ref() else {
-                        return Ok(());
+                    let wake = if host.catalog.pending_revocation(remote, &watch)? {
+                        watch.revocation()
+                    } else {
+                        turn.slot.wake(&host, source)?;
+                        let Some(live) = turn.slot.live.as_ref() else {
+                            return Ok(());
+                        };
+                        host.rule_wake(remote, &watch, live.core.store())?
                     };
-                    let wake = host.rule_wake(remote, &watch, live.core.store())?;
                     if !wake.revoked && wake.events.is_empty() {
                         return Ok(());
                     }
@@ -408,7 +438,10 @@ async fn revocation_cancels_a_registered_rule_even_on_a_quiet_cut() -> HostResul
     store.set_member(reader, None)?;
     let wake = host.rule_wake(remote, &watch, &store)?;
     assert!(wake.revoked && wake.events.is_empty());
-    assert!(host.catalog.source_watches(watch.source_space)?.is_empty());
+    assert_eq!(
+        host.catalog.source_watches(watch.source_space)?,
+        [(remote, watch.clone())]
+    );
     assert!(host.catalog.acknowledge_watch(remote, &watch).is_err());
     store.set_member(reader, Some(Role::Reader))?;
     assert!(host.rule_wake(remote, &watch, &store).is_err());

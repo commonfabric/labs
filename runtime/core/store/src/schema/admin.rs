@@ -66,7 +66,7 @@ pub struct Settings {
     pub keeps_source: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Audience {
     Everyone,
     Members,

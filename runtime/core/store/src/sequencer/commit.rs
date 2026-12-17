@@ -94,6 +94,9 @@ impl PreparedBatch {
         epoch: u64,
         plane: PlaneApplication<'_, '_>,
     ) -> Result<BatchReport> {
+        // Only the settlement's direct writes need a second journal. The
+        // sequencer already captures the row overlay and its prior images.
+        let settlement = writer.space_changes.take();
         let batch = sql_position(self.positions.batch)?;
         // New pages alone can prove that a batch cannot fit. Check before
         // consuming a one-shot plane hook that the accepted prefix needs.
@@ -176,6 +179,7 @@ impl PreparedBatch {
         {
             return Err(Error::WalBudgetExceeded);
         }
+        writer.space_changes.replace(settlement);
         match plane {
             PlaneApplication::None => {}
             PlaneApplication::All(slot) => {
@@ -201,7 +205,7 @@ impl PreparedBatch {
             plane_records: std::mem::take(&mut self.plane_records),
         };
         if let Some(changes) = writer.space_changes.take() {
-            changes.seal(&mut record)?;
+            changes.seal(writer, &mut record, &self.rule_firings, &self.outbox)?;
         }
         if let Some(space) = self.space_record.take() {
             record.plane_records.push(space);

@@ -31,7 +31,10 @@ pub struct Follow {
     pub publisher: SpaceId,
 }
 
-pub struct Catalog(Mutex<Connection>);
+type Stream = (SpaceId, SpaceId, SpaceId, SpaceId);
+type Drains = std::collections::BTreeMap<Stream, std::sync::Weak<Mutex<()>>>;
+
+pub struct Catalog(Mutex<Connection>, Mutex<Drains>);
 
 pub struct Active {
     pub id: SpaceId,
@@ -104,7 +107,7 @@ impl Catalog {
             mark_backed(&tx)?;
         }
         tx.commit()?;
-        Ok(Self(Mutex::new(db)))
+        Ok(Self(Mutex::new(db), Mutex::default()))
     }
 
     fn db(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -202,7 +205,7 @@ impl Catalog {
             [id],
         )?;
         tx.execute(
-            "DELETE FROM rule_watches WHERE consumer=?1 OR source_space=?1",
+            "DELETE FROM rule_watches WHERE (consumer=?1 OR source_space=?1) AND upstream IN (0,1)",
             [id],
         )?;
         mark_backed(&tx)?;
@@ -598,6 +601,22 @@ impl Catalog {
             .collect::<rusqlite::Result<_>>()?)
     }
 
+    pub(crate) fn drain_lock(&self, peer: SpaceId, watch: &RuleWatch) -> Arc<Mutex<()>> {
+        let key = (peer, watch.source_space, watch.consumer, watch.watch);
+        let mut drains = self.1.lock().unwrap();
+        if let Some(lock) = drains.get(&key).and_then(std::sync::Weak::upgrade) {
+            return lock;
+        }
+        drains.retain(|_, lock| lock.strong_count() > 0);
+        let lock = Arc::default();
+        drains.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+
+    pub(crate) fn pending_ends(&self, peer: SpaceId) -> HostResult<Vec<RuleWatch>> {
+        self.peer_watches(peer, 2)
+    }
+
     pub fn save_watch(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
         self.store_watch(peer, w, false, false)
     }
@@ -717,26 +736,27 @@ impl Catalog {
     }
 
     pub(crate) fn pending_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<bool> {
-        let bytes: Option<Vec<u8>> = self.db().query_row(
-            "SELECT registration FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=2",
-            params![peer,w.source_space,w.consumer,w.watch], |r|r.get(0)).optional()?;
-        Ok(bytes
-            .map(|b| rmp_serde::from_slice::<RuleWatch>(&b))
-            .transpose()?
-            .is_some_and(|prior| prior.same_watch(w)))
+        Ok(self.watch_in_state(peer, w, 2)?.is_some())
     }
 
     pub(crate) fn confirm_revocation(&self, peer: SpaceId, w: &RuleWatch) -> HostResult<()> {
-        self.db().execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=2",
-            params![peer,w.source_space,w.consumer,w.watch])?;
+        let Some(pending) = self.watch_in_state(peer, w, 2)? else {
+            return Ok(());
+        };
+        self.db().execute("DELETE FROM rule_watches WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=2 AND registration=?",
+            params![peer,w.source_space,w.consumer,w.watch, rmp_serde::to_vec(&pending)?])?;
         Ok(())
     }
 
     pub fn watches(&self, peer: SpaceId) -> HostResult<Vec<RuleWatch>> {
+        self.peer_watches(peer, 0)
+    }
+
+    fn peer_watches(&self, peer: SpaceId, state: i32) -> HostResult<Vec<RuleWatch>> {
         let db = self.db();
         let mut stmt =
-            db.prepare("SELECT registration FROM rule_watches WHERE peer=? AND upstream=0")?;
-        stmt.query_map([peer], |r| r.get::<_, Vec<u8>>(0))?
+            db.prepare("SELECT registration FROM rule_watches WHERE peer=? AND upstream=?")?;
+        stmt.query_map(params![peer, state], |r| r.get::<_, Vec<u8>>(0))?
             .map(|bytes| Ok(rmp_serde::from_slice(&bytes?)?))
             .collect()
     }
@@ -755,12 +775,21 @@ impl Catalog {
         peer: SpaceId,
         watch: &RuleWatch,
     ) -> HostResult<Option<RuleWatch>> {
+        self.watch_in_state(peer, watch, 1)
+    }
+
+    pub(crate) fn watch_in_state(
+        &self,
+        peer: SpaceId,
+        watch: &RuleWatch,
+        state: i32,
+    ) -> HostResult<Option<RuleWatch>> {
         let bytes = self
             .db()
             .query_row(
                 "SELECT registration FROM rule_watches
-             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
-                params![peer, watch.source_space, watch.consumer, watch.watch],
+             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=?",
+                params![peer, watch.source_space, watch.consumer, watch.watch, state],
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .optional()?;
@@ -773,7 +802,7 @@ impl Catalog {
     pub fn source_watches(&self, source: SpaceId) -> HostResult<Vec<(SpaceId, RuleWatch)>> {
         let db = self.db();
         let mut stmt = db.prepare(
-            "SELECT peer,registration FROM rule_watches WHERE source_space=? AND upstream=1",
+            "SELECT peer,registration FROM rule_watches WHERE source_space=? AND upstream IN (1,2)",
         )?;
         stmt.query_map([source], |r| Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?)))?
             .map(|row| {

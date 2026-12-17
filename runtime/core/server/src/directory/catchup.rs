@@ -1249,6 +1249,25 @@ mod tests {
         assert_eq!(open(hub)?, engine.row(0, 1));
         assert_eq!(directory.open_spaces(), 1);
         write(2)?;
+        let stale = directory.shared.discover_chain(leaf)?;
+        directory.bind_cold_projection(
+            hub,
+            vec![Input {
+                source: (source, KEY),
+                bucket_ms: None,
+                ranges: vec![BoundRange {
+                    relation: engine.relation,
+                    index: Index::Owner,
+                    visibility: 0,
+                    prefix: vec![],
+                    lower: vec![],
+                    upper: vec![],
+                }],
+            }],
+            engine.clone(),
+        )?;
+        assert!(directory.shared.refresh_chain(leaf, stale).is_err());
+        assert_eq!(open(hub)?, engine.row(0, 1));
         assert_eq!(open(leaf)?, engine.row(0, 2));
         assert_eq!(open(hub)?, engine.row(0, 2));
         assert_eq!(directory.open_spaces(), 2);

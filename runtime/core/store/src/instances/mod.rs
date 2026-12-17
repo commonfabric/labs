@@ -241,6 +241,7 @@ impl Store {
 impl Writer<'_> {
     /// Records the founding principal once, before any designation event.
     pub fn initialize_root(&self, owner: Option<crate::events::PrincipalId>) -> Result<bool> {
+        self.record_space_change(|| crate::space::replay::Mutation::Founder(owner));
         self.write_op(|db| {
             Ok(db.execute(
                 "INSERT INTO space_root(singleton,owner) VALUES(1,?)
@@ -254,6 +255,13 @@ impl Writer<'_> {
 
     /// Writes a root candidate selected by the executor after authorization.
     pub fn set_root(&self, id: Option<Id>) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Root(id.map(|id| *id.as_bytes()))
+        });
+        self.write_root(id)
+    }
+
+    fn write_root(&self, id: Option<Id>) -> Result<()> {
         self.write_op(|db| {
             let target = id.map(|id| *id.as_bytes());
             let changed = db.execute(
@@ -291,7 +299,10 @@ impl Writer<'_> {
         if let Some(prior) = prior {
             return Ok(prior == target);
         }
-        self.set_root(id)?;
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Designate(actor, event.to_vec(), target)
+        });
+        self.write_root(id)?;
         self.write_op(|db| {
             db.execute(
                 "INSERT INTO root_events(actor,event,instance) VALUES(?,?,?)",
@@ -303,6 +314,13 @@ impl Writer<'_> {
 
     /// Keeps a designation on the same instance across plan upgrades.
     pub fn install_root_candidate(&self, instance: Instance) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Candidate(
+                *instance.id.as_bytes(),
+                instance.plan.0,
+                instance.lineage.0,
+            )
+        });
         self.write_op(|db| {
             if instance.owner.is_some() || instance.id.as_bytes() == &instance.plan.0 {
                 return Err(Error::Format("Invalid root candidate"));
@@ -536,6 +554,23 @@ fn state(db: &Database, key: StateKey<'_>, owners: &[Id]) -> Result<BTreeMap<Id,
 }
 
 impl Snapshot<'_> {
+    /// Check a retry before admitting another designation batch.
+    pub fn root_event_matches(
+        &self,
+        actor: crate::events::PrincipalId,
+        event: &[u8],
+        id: Id,
+    ) -> Result<Option<bool>> {
+        Ok(self
+            .db()
+            .query(
+                "SELECT instance FROM root_events WHERE actor=? AND event=?",
+                params![actor.0, event],
+                |r| Ok(r.get::<_, Option<[u8; 32]>>(0)? == Some(*id.as_bytes())),
+            )?
+            .pop())
+    }
+
     /// A designation survives removal as evidence that the root was made.
     pub fn has_root_event(&self) -> Result<bool> {
         Ok(!self
@@ -759,6 +794,9 @@ impl Writer<'_> {
     }
 
     pub fn label_instance(&self, instance: Id, label: LabelClassId) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Label(*instance.as_bytes(), label)
+        });
         self.write_op(|db| {
             db.execute(
                 "INSERT INTO instance_labels VALUES(?,?)",
@@ -819,6 +857,9 @@ impl Writer<'_> {
         previous: Option<PlanHash>,
         hash: PlanHash,
     ) -> Result<()> {
+        self.record_space_change(|| {
+            crate::space::replay::Mutation::Pattern(lineage.0, previous.map(|h| h.0), hash.0)
+        });
         self.write_op(|db| {
             let current = db.query(
                 "SELECT hash,revision FROM pattern_versions WHERE lineage=? ORDER BY revision DESC LIMIT 1",

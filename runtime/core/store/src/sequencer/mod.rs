@@ -117,7 +117,7 @@ impl QueuedEvent {
 }
 
 /// A durable effect request. Its key is minted by the handler (EFFECT-10).
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct OutboxEntry {
     pub idempotency_key: [u8; 32],
     pub sink: Vec<u8>,
@@ -129,7 +129,7 @@ pub struct OutboxEntry {
 
 /// An already admitted internal event, ready to queue after this batch syncs.
 /// Ingress identifiers follow the firings' source-event and rule order.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Eq, PartialEq)]
 pub struct RuleFiring {
     pub source_ingress: u64,
     pub rule: u32,
@@ -527,6 +527,9 @@ impl<'a> Sequencer<'a> {
     ) -> Result<BatchReport> {
         let record = read_batch(source, generation, batch)?
             .ok_or(Error::Format("Replay batch is missing from the source log"))?;
+        if record.is_source_install() {
+            return self.replay_source_batch(source, generation, batch);
+        }
         if record.events.is_empty() {
             return Err(Error::Format("Replay batch has no logged events"));
         }
@@ -538,7 +541,7 @@ impl<'a> Sequencer<'a> {
         options.coarse_time_ms = record.header.coarse_time_ms;
         options.remote_basis.clone_from(&record.remote_basis);
         options.check = None;
-        let space = crate::space::replay::load(source, &record)?;
+        let space = crate::space::replay::load(source, self.store, &record)?;
         let mut plans = BTreeMap::new();
         let mut signer_keys = BTreeMap::new();
         for event in &record.events {
@@ -801,6 +804,12 @@ impl<'a> Sequencer<'a> {
                 }
                 if let Some(settle) = settlement.take() {
                     settle(writer, &mut prepared.events[0].0, &prepared.positions)?;
+                    if writer.space_changes.borrow().is_some() {
+                        let bound = crate::log::meta(writer.db(), "ingress_bound")?;
+                        writer.record_space_change(|| {
+                            crate::space::replay::Mutation::Admission(bound, through)
+                        });
+                    }
                 }
                 prepared.commit(writer, self.state.epoch, plane)
             });

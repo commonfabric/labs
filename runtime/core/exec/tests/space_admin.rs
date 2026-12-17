@@ -1168,3 +1168,62 @@ fn a_refused_recovery_leaves_the_review_unconsumed() {
         )
         .unwrap();
 }
+
+#[test]
+fn replay_reopens_the_saved_source_designated_root_and_branch_image() {
+    let source = Fixture::new("live-admin");
+    let dest = Fixture::new("replayed-admin");
+    let mut live = source.create();
+    let mut replay = dest.create().into_store().unwrap();
+    let owner = session(OWNER);
+    let installed = install(&mut live, 1, &plan(), "original");
+    assert!(matches!(
+        save(
+            &mut live,
+            owner,
+            request(&[2; 16], SaveCondition::Absent),
+            &plan(),
+            "conflict"
+        ),
+        Err(AdminError::Save(SaveRefusal::Condition { .. }))
+    ));
+    let id = live
+        .instantiate(owner, LINEAGE, &Default::default(), false, 100)
+        .unwrap()
+        .instance_id;
+    assert!(live.designate_root(OWNER, &[3; 32], id).unwrap());
+    let batch = || {
+        live.store()
+            .read(|s| Ok(s.image_positions()?.batch))
+            .unwrap()
+    };
+    let base = batch();
+    assert_eq!(base, 4);
+    assert!(live.designate_root(OWNER, &[3; 32], id).unwrap());
+    let branch = live.fork(owner, base, b"frozen".to_vec(), 101).unwrap();
+    live.store()
+        .read(|snapshot| {
+            assert_eq!(snapshot.image_positions()?.batch, base + 1);
+            let mut sequencer = Sequencer::open(&mut replay, Default::default())?;
+            for batch in 1..=base + 1 {
+                sequencer.replay_batch(
+                    snapshot,
+                    0,
+                    batch,
+                    &mut |_, _, _| panic!("unexpected handler"),
+                    Default::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    replay.park().unwrap();
+    let recovered = dest.open();
+    assert_eq!(recovered.source(OWNER, LINEAGE).unwrap().0, installed);
+    assert_eq!(
+        recovered.instances(OWNER).unwrap(),
+        live.instances(OWNER).unwrap()
+    );
+    assert!(recovered.instances(OWNER).unwrap()[0].is_root);
+    assert_eq!(recovered.branch_image(OWNER, branch).unwrap().0, b"frozen");
+}

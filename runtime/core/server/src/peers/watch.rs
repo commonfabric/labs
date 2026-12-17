@@ -116,6 +116,13 @@ impl RuleWatch {
         if !self.same_watch(&wake.cursor) {
             return Err("Mismatched rule wake".into());
         }
+        // A network round trip can overlap another connection's entire
+        // drain. Choose the suffix only after taking the stream lock.
+        let lock = db.drain_lock(peer, self);
+        let _guard = lock.lock().unwrap();
+        if let Some(current) = db.watch_in_state(peer, self, 0)? {
+            *self = current;
+        }
         if wake.revoked {
             db.cancel_watch(peer, self, false)?;
             return Ok(self.clone());
@@ -262,7 +269,7 @@ impl Peer {
                     return Err("Mismatched rule wake".into());
                 }
                 if next.revoked {
-                    db.cancel_watch(peer, &completed, false)?;
+                    w.drain(db, peer, next, |_, _| unreachable!())?;
                     self.confirm_revocation(&completed)?;
                 }
             }
@@ -284,7 +291,9 @@ impl Peer {
             if peer != self.remote().digest() {
                 continue;
             }
-            let wake = if authorized(&w) {
+            let wake = if db.pending_revocation(peer, &w)? {
+                w.revocation()
+            } else if authorized(&w) {
                 w.renew(s)?
             } else {
                 db.defer_revocation(peer, &w)?;
@@ -383,7 +392,13 @@ fn replay_verifies_quiet_batches_before_a_failed_firing() {
     db.register_consumer(peer, &watch).unwrap();
     let replay = wake(&watch, 5, 0);
     let first = wake(&watch, 1, 0);
-    watch.drain(&db, peer, first, |_, _| Ok(())).unwrap();
+    let stream = watch.clone();
+    watch
+        .drain(&db, peer, first, |_, _| {
+            assert!(db.drain_lock(peer, &stream).try_lock().is_err());
+            Ok(())
+        })
+        .unwrap();
     let early = watch.clone();
     db.acknowledge_watch(peer, &early).unwrap();
     let current = db

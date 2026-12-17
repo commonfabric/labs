@@ -992,3 +992,73 @@ fn restored_source_accepts_the_consumers_longer_ancestor_cursor() {
     assert_eq!(consumer.acked_by_gen[&0].verified_through_batch, 9);
     assert_eq!(consumer.acked_by_gen[&1].last, Some((1, 0)));
 }
+
+#[test]
+fn renewal_in_flight_during_a_push_commits_each_occurrence_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let source = std::thread::spawn(move || {
+        let (peer, calls) = session(listener.accept().unwrap().0, 2, 4);
+        let root = tempfile::tempdir().unwrap();
+        let db = Catalog::open(root.path(), false).unwrap();
+        db.register_consumer(peer.remote().digest(), &watch())
+            .unwrap();
+        let wake = RuleWake {
+            cursor: watch(),
+            events: vec![occurrence(0, 1, 0)],
+            through: [(0, 1)].into(),
+            revoked: false,
+        };
+        let renewal = calls.recv_timeout(TIMEOUT).unwrap();
+        peer.push_watch(&db, &wake).unwrap();
+        renewal
+            .handle(|_, request| {
+                assert!(matches!(request, Request::Control(Control::RuleWatch(_))));
+                Ok(Reply::RuleWake(wake))
+            })
+            .unwrap();
+        calls
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .handle(|_, request| {
+                let Request::Control(Control::RuleWatch(cursor)) = request else {
+                    panic!()
+                };
+                assert_eq!(cursor.acked_by_gen[&0].last, Some((1, 0)));
+                Ok(Reply::RuleWake(RuleWake {
+                    cursor,
+                    events: vec![],
+                    through: Default::default(),
+                    revoked: false,
+                }))
+            })
+            .unwrap();
+    });
+    let (peer, calls) = session(socket, 4, 2);
+    let root = tempfile::tempdir().unwrap();
+    let db = Catalog::open(root.path(), false).unwrap();
+    db.save_watch(peer.remote().digest(), &watch()).unwrap();
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    let record = || {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| peer.renew_watches(&db, |_, _, _| record()).unwrap());
+        calls
+            .recv_timeout(TIMEOUT)
+            .unwrap()
+            .handle(|p, request| {
+                let Request::Control(Control::RuleWake(wake)) = request else {
+                    panic!()
+                };
+                let ack = watch()
+                    .drain(&db, p.remote().digest(), wake, |_, _| record())
+                    .unwrap();
+                Ok(Reply::RuleAck(ack))
+            })
+            .unwrap();
+    });
+    source.join().unwrap();
+    assert_eq!(count.into_inner(), 1);
+}

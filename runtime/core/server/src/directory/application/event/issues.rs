@@ -123,17 +123,18 @@ impl Live {
 }
 
 impl Live {
-    /// A parked space has no viewer. Evaluate space-scoped change rules
-    /// under the current authority of each instance's creator.
+    /// VIEW-90 binds a space trigger to the causing session, including
+    /// its live delegation chain and write bound.
     pub(in crate::directory) fn fire_space_issues(
         mut self,
+        peer: &Peer,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
+        let actor = peer.session.principal;
+        if !peer.access(&self).is_some_and(Role::can_write) || peer.verified.live(now()).is_err() {
+            return Ok(self);
+        }
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
-            let actor = instance.created_by;
-            if !self.core.role(actor).is_some_and(Role::can_write) {
-                continue;
-            }
             let id = instance.instance_id;
             let Some(row) = self.reader.borrow_mut().read(|s| s.instance(id))? else {
                 continue;
@@ -156,7 +157,8 @@ impl Live {
             let target = *id.as_bytes();
             self = self.prepare_actor(actor, target, &installed, settings)?;
             let changed;
-            (self, changed) = self.fire_issues(None, actor, target, &installed, None, settings)?;
+            (self, changed) =
+                self.fire_issues(Some(peer), actor, target, &installed, None, settings)?;
             if changed {
                 self.publish_response(target)?;
             }
@@ -197,7 +199,7 @@ impl Live {
                 let RulePrincipal::Writer { scope, agent, .. } = rule.principal else {
                     continue;
                 };
-                if peer.is_none() && source.is_none() && scope != Scope::PerSpace {
+                if view.is_none() && source.is_none() && scope != Scope::PerSpace {
                     continue;
                 }
                 if view.is_some_and(|v| {

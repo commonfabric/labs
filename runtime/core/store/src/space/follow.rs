@@ -275,8 +275,13 @@ impl SpaceTransaction<'_, '_> {
                 return Err(invalid);
             }
             if let Some(edge) = evidence {
-                succession::record(db, digest, u, edge)?;
+                succession::record(self.writer, digest, u, edge)?;
             }
+            let bytes = commonfabric_core_ir::plan::encode_executable(plan)?;
+            let image = migration.map(|m| m.image(self.writer)).transpose()?;
+            self.writer.record_space_change(|| {
+                super::replay::Mutation::Release(bytes, restored_position.map(|_| digest), image)
+            });
             self.writer.install_release_schema(plan, migration)
         })
     }

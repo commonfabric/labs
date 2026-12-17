@@ -22,6 +22,9 @@ pub(crate) struct Changes {
     provenance: Option<Provenance>,
     review_nonce: Option<Key>,
     mutations: Vec<Mutation>,
+    labels: [i64; 2],
+    firings: Vec<crate::sequencer::RuleFiring>,
+    outbox: Vec<crate::sequencer::OutboxEntry>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -43,6 +46,30 @@ pub(crate) enum Mutation {
     Delegation(DelegationId, Vec<u8>),
     Revocation(Vec<u8>, Vec<u8>),
     Follow(Box<follow::Change>),
+    Label(Key, u32),
+    Installation(Key, Vec<u8>),
+    Row(Key, u32, Box<crate::binding::Row>),
+    Founder(Option<PrincipalId>),
+    Root(Option<Key>),
+    Designate(PrincipalId, Vec<u8>, Option<Key>),
+    Candidate(Key, Key, Key),
+    Pattern(Key, Option<Key>, Key),
+    Projection(
+        Key,
+        u32,
+        std::collections::BTreeMap<u32, usize>,
+        Vec<(Key, Vec<u8>)>,
+    ),
+    Publication(Option<follow::Audience>, Vec<u8>, Option<Vec<u8>>, i64),
+    Release(
+        Vec<u8>,
+        Option<Key>,
+        Option<Vec<crate::binding::MigrationImage>>,
+    ),
+    Succession(Box<[Key; 8]>),
+    Save(crate::kept::SaveReceipt),
+    Child(Vec<u8>),
+    Admission(u64, Option<i64>),
 }
 
 impl Writer<'_> {
@@ -54,17 +81,29 @@ impl Writer<'_> {
 }
 
 impl Changes {
-    pub(super) fn new(event: &SpaceEvent<'_>) -> Self {
+    pub(super) fn new(event: &SpaceEvent<'_>, applied: bool) -> Self {
         Self {
             space: event.space,
             signer: event.signer.map(|proof| content_hash(&proof.key)),
             provenance: event.provenance.cloned(),
-            review_nonce: event.review.map(|r| r.nonce),
+            review_nonce: event.review.filter(|_| applied).map(|r| r.nonce),
             mutations: vec![],
+            labels: [-1; 2],
+            firings: vec![],
+            outbox: vec![],
         }
     }
 
-    pub(crate) fn seal(self, batch: &mut BatchRecord) -> Result<()> {
+    pub(crate) fn seal(
+        mut self,
+        writer: &Writer<'_>,
+        batch: &mut BatchRecord,
+        firings: &[crate::sequencer::RuleFiring],
+        outbox: &[crate::sequencer::OutboxEntry],
+    ) -> Result<()> {
+        self.labels = label_heads(&writer.db().read_only())?;
+        self.firings = firings.to_vec();
+        self.outbox = outbox.to_vec();
         let record =
             rmp_serde::to_vec(&self).map_err(|_| Error::Format("Invalid space changes"))?;
         batch.plane_records.push(PlaneRecord::Space {
@@ -143,6 +182,83 @@ impl Changes {
                         .map(|(id, b)| (InputId(id), b))
                         .collect(),
                 )?,
+                Label(id, class) => writer.label_instance(Id::from_bytes(id), class)?,
+                Installation(lineage, bytes) => {
+                    writer.insert_installation(LineageId(lineage), &bytes)?
+                }
+                Row(lineage, relation, row) => writer.upsert(
+                    crate::schema::RelationKey {
+                        lineage: LineageId(lineage),
+                        relation: commonfabric_core_ir::plan::RelationId(relation),
+                    },
+                    &row,
+                )?,
+                Founder(owner) => {
+                    writer.initialize_root(owner)?;
+                }
+                Root(target) => writer.set_root(target.map(Id::from_bytes))?,
+                Designate(actor, key, target) => {
+                    if !writer.root_event(actor, &key, target.map(Id::from_bytes))? {
+                        return Err(Error::Format("Conflicting root designation"));
+                    }
+                }
+                Candidate(id, plan, lineage) => writer.install_root_candidate(Instance {
+                    id: Id::from_bytes(id),
+                    plan: PlanHash(plan),
+                    lineage: LineageId(lineage),
+                    owner: None,
+                })?,
+                Pattern(lineage, previous, hash) => writer.advance_pattern(
+                    LineageId(lineage),
+                    previous.map(PlanHash),
+                    PlanHash(hash),
+                )?,
+                Projection(lineage, relation, indexes, rows) => {
+                    let def = crate::kept::Definition {
+                        key: crate::schema::RelationKey {
+                            lineage: LineageId(lineage),
+                            relation: commonfabric_core_ir::plan::RelationId(relation),
+                        },
+                        indexes,
+                    };
+                    let rows = rows
+                        .into_iter()
+                        .map(|(id, bytes)| crate::kept::Element::decode(Id::from_bytes(id), &bytes))
+                        .collect::<Result<Vec<_>>>()?;
+                    writer.publish_projection(&def, &rows)?;
+                }
+                Publication(audience, bytes, lock, time) => {
+                    writer.replay_publication(audience, &bytes, lock.as_deref(), time)?
+                }
+                Release(bytes, pending, image) => {
+                    if let Some(digest) = pending {
+                        writer.db().execute(
+                            "DELETE FROM pending_release_restore WHERE digest=?",
+                            [digest],
+                        )?;
+                    }
+                    let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
+                    let migration = image
+                        .map(|image| crate::binding::ReleaseMigration::from_image(&plan, image))
+                        .transpose()?;
+                    writer.install_release_schema(&plan, migration.as_ref())?;
+                }
+                Succession(row) => follow::succession::insert(writer.db(), *row)?,
+                Save(row) => row.append(writer)?,
+                Child(bytes) => {
+                    writer.install_child(&commonfabric_core_ir::plan::decode_executable(&bytes)?)?
+                }
+                Admission(bound, through) => {
+                    if crate::log::meta(writer.db(), "ingress_bound")? < bound {
+                        writer.db().execute(
+                            "INSERT OR REPLACE INTO meta VALUES ('ingress_bound', ?)",
+                            [bound.to_le_bytes()],
+                        )?;
+                    }
+                    if let Some(through) = through {
+                        crate::events::record_limit(writer, batch, through)?;
+                    }
+                }
                 Bind(id, input, binding) => {
                     writer.rebind(Id::from_bytes(id), InputId(input), &binding)?
                 }
@@ -181,7 +297,51 @@ pub(crate) fn verify(batch: &BatchRecord) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn load(source: &Snapshot<'_>, batch: &BatchRecord) -> Result<Option<Replay>> {
+fn label_heads(db: &crate::binding::ReadOnlyDb<'_>) -> Result<[i64; 2]> {
+    Ok(db.query("SELECT coalesce((SELECT max(id) FROM label_atoms),-1), coalesce((SELECT max(id) FROM label_dict),-1)", [], |r| Ok([r.get(0)?,r.get(1)?]))?[0])
+}
+
+// Class and atom numbers are append-only. A creator may have reserved
+// them outside its batch, after the replay snapshot was taken.
+fn label_suffix(
+    source: &Snapshot<'_>,
+    destination: &Store,
+    end: [i64; 2],
+) -> Result<impl FnOnce(&Writer<'_>) -> Result<()> + use<>> {
+    let prior = label_heads(&destination.db())?;
+    let mut suffix = Vec::new();
+    for (i, table) in ["label_atoms", "label_dict"].into_iter().enumerate() {
+        if end[i] <= prior[i] {
+            continue;
+        }
+        let rows = source.db().query(
+            &format!("SELECT * FROM {table} WHERE id>? AND id<=? ORDER BY id"),
+            params![prior[i], end[i]],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )?;
+        if rows.len() as i64 != end[i] - prior[i] {
+            return Err(Error::Format("Incomplete replay label dictionary"));
+        }
+        suffix.push((table, rows));
+    }
+    Ok(move |writer: &Writer<'_>| {
+        for (table, rows) in suffix {
+            for (id, bytes) in rows {
+                writer.db().execute(
+                    &format!("INSERT INTO {table} VALUES (?,?)"),
+                    params![id, bytes],
+                )?;
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn load(
+    source: &Snapshot<'_>,
+    destination: &Store,
+    batch: &BatchRecord,
+) -> Result<Option<Replay>> {
     let mut records = batch
         .plane_records
         .iter()
@@ -193,31 +353,29 @@ pub(crate) fn load(source: &Snapshot<'_>, batch: &BatchRecord) -> Result<Option<
     let [event] = batch.events.as_slice() else {
         return Err(invalid());
     };
-    let EventOutcome::Invocation {
-        receipt,
-        applied: true,
-    } = &event.outcome
-    else {
+    let EventOutcome::Invocation { receipt, applied } = &event.outcome else {
         return Err(invalid());
     };
-    let Disposition::Committed { positions, .. } = &receipt.disposition else {
+    if let Disposition::Committed { positions, .. } = &receipt.disposition {
+        if !applied || positions.space != batch.header.space_position || positions.user.is_some() {
+            return Err(invalid());
+        }
+    } else if *applied {
         return Err(invalid());
-    };
+    }
     if records.next().is_some()
         || event.plan_hash != [0; 32]
         || event.target.len() != 36
         || event.random_seed != [0; 32]
         || !matches!(event.arguments.as_slice(), [arg] if arg.label == 0 && arg.value.len() == 32)
         || receipt.generation != batch.header.generation
-        || positions.space != batch.header.space_position
-        || positions.user.is_some()
         || event.signer_id.is_some() != event.signature.is_some()
     {
         return Err(invalid());
     }
     let key = receipt.event.clone().ok_or_else(invalid)?;
     verify(batch)?;
-    let changes: Changes = rmp_serde::from_slice(record).map_err(|_| invalid())?;
+    let mut changes: Changes = rmp_serde::from_slice(record).map_err(|_| invalid())?;
     let signer = event
         .signer_id
         .map(|id| {
@@ -229,7 +387,10 @@ pub(crate) fn load(source: &Snapshot<'_>, batch: &BatchRecord) -> Result<Option<
     if signer != changes.signer {
         return Err(invalid());
     }
+    let labels = label_suffix(source, destination, changes.labels)?;
     let mut overlay = EventOverlay::new(event.outcome.clone());
+    overlay.rule_firings = std::mem::take(&mut changes.firings);
+    overlay.outbox = std::mem::take(&mut changes.outbox);
     if !batch.prior_rows.is_empty() {
         // History operations on the reserved instance also write ordinary rows.
         // Rewind later batches before reading their post-images.
@@ -257,6 +418,7 @@ pub(crate) fn load(source: &Snapshot<'_>, batch: &BatchRecord) -> Result<Option<
         overlay,
         provenance: changes.provenance.clone(),
         settle: Box::new(move |writer, event, positions| {
+            labels(writer)?;
             changes.apply(writer, positions.batch, event)
         }),
     }))

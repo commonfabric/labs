@@ -28,6 +28,8 @@ struct Installation {
     #[serde(with = "serde_bytes")]
     bundle: Vec<u8>,
     plans: Vec<Declaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    receipt: Option<crate::kept::SaveReceipt>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +51,7 @@ impl BatchRecord {
 
 /// A checked save whose exact log input can be bounded before submission.
 pub struct SourceInstall<'a> {
+    receipt: Option<crate::kept::SaveReceipt>,
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
     signature: Option<Vec<u8>>,
     event: QueuedEvent,
@@ -64,6 +67,18 @@ impl<'a> SourceInstall<'a> {
         plans: &'a [SourcePlan<'a>],
         record: &'a SourceBundleRecord,
         files: &'a SourceFiles,
+    ) -> Result<Self> {
+        Self::with_receipt(admission, time, plans, record, files, None)
+    }
+
+    /// Includes the caller's private retry entry in the installation batch.
+    pub fn with_receipt(
+        admission: AdmittedEvent,
+        time: i64,
+        plans: &'a [SourcePlan<'a>],
+        record: &'a SourceBundleRecord,
+        files: &'a SourceFiles,
+        receipt: Option<crate::kept::SaveReceipt>,
     ) -> Result<Self> {
         let root = plans.last().ok_or(Error::Format("Missing save root"))?;
         let bundle = SourceBundle {
@@ -83,6 +98,7 @@ impl<'a> SourceInstall<'a> {
             debug_hash: None,
         };
         let evidence = to_bytes(&Installation {
+            receipt: receipt.clone(),
             compiler_version: record.compiler_version.clone(),
             bundle: bundle.encode()?,
             plans: plans
@@ -106,6 +122,7 @@ impl<'a> SourceInstall<'a> {
         );
         event.target = TARGET.to_vec();
         Ok(Self {
+            receipt,
             signer: None,
             signature: None,
             event,
@@ -203,6 +220,7 @@ impl Sequencer<'_> {
             .collect::<Vec<_>>();
         self.commit_source(
             SourceInstall {
+                receipt: saved.receipt,
                 signer,
                 signature: event.signature.clone(),
                 event: QueuedEvent {
@@ -247,6 +265,7 @@ impl Sequencer<'_> {
         image: Option<&mut MemoryImage>,
     ) -> Result<BatchReport> {
         let SourceInstall {
+            receipt,
             signer,
             signature,
             event,
@@ -273,6 +292,9 @@ impl Sequencer<'_> {
                     }
                     Ok(())
                 })?;
+                if let Some(row) = receipt {
+                    row.append(writer)?;
+                }
                 writer.install(
                     imports,
                     std::slice::from_ref(root),
