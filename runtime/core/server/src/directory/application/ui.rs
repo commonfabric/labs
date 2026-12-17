@@ -1331,6 +1331,10 @@ pub(super) fn view_image(
     }
 }
 
+fn count(bytes: &[u8]) -> Option<u32> {
+    Some(u32::from_le_bytes(*bytes.first_chunk()?))
+}
+
 /// The directory publishes every changed subscription in one frame. Each
 /// checked root contributes one policy and may reuse the same label classes.
 /// New provider plans can enter several mounted windows in the same frame.
@@ -1339,10 +1343,36 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
         *tables = next;
         return Some(());
     }
-    fn count(bytes: &[u8]) -> Option<u32> {
-        Some(u32::from_le_bytes(*bytes.first_chunk()?))
-    }
     let policies = count(&tables.identifiers)?.checked_add(count(&next.identifiers)?)?;
+    merge_classes(tables, &next)?;
+    tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
+    tables.identifiers.extend(&next.identifiers[4..]);
+    Some(())
+}
+
+/// Combines checked projections for one author without sharing mount
+/// lifetimes across the subscriptions in the frame.
+pub(in crate::directory) fn include_engine(
+    batch: &mut crate::protocol::FrameMessage,
+    delivery: crate::queue::FrameDelivery,
+    policies: &mut Vec<std::ops::Range<usize>>,
+) -> Option<()> {
+    if batch.deltas.is_empty() {
+        batch.dictionaries = delivery.dictionaries;
+    } else {
+        let (identifiers, ranges) = commonfabric_core_abi::join_frame_policies(
+            &batch.dictionaries.identifiers,
+            &delivery.dictionaries.identifiers,
+        )?;
+        merge_classes(&mut batch.dictionaries, &delivery.dictionaries)?;
+        batch.dictionaries.identifiers = identifiers;
+        *policies = ranges;
+    }
+    batch.deltas.extend(delivery.deltas);
+    Some(())
+}
+
+fn merge_classes(tables: &mut Dictionaries, next: &Dictionaries) -> Option<()> {
     fn merge(left: &mut Vec<u8>, right: &[u8], width: usize) -> Option<()> {
         if left == right {
             return Some(());
@@ -1375,8 +1405,6 @@ fn append_delta(tables: &mut Dictionaries, next: Dictionaries) -> Option<()> {
     }
     merge(&mut tables.labels, &next.labels, 4)?;
     merge(&mut tables.plans, &next.plans, 32)?;
-    tables.identifiers[..4].copy_from_slice(&policies.to_le_bytes());
-    tables.identifiers.extend(&next.identifiers[4..]);
     Some(())
 }
 

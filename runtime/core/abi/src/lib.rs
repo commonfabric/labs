@@ -65,6 +65,8 @@ pub use commonfabric_core_protocol::interaction;
 use commonfabric_core_protocol::wire;
 
 pub use browser::outcome;
+#[cfg(feature = "tooling")]
+pub use browser::server::join_frame_policies;
 pub use browser::server::{encode_first, encode_first_for, encode_frame, encode_frame_for};
 #[cfg(feature = "tooling")]
 pub use browser::source;

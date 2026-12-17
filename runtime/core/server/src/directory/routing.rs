@@ -31,7 +31,7 @@ use crate::{
         ClientMessage, Dictionaries, EventOutcome, FirstMessage, FrameMessage, Refusal,
         ServerMessage, SubscriptionDelta, with_generation,
     },
-    queue::Limits,
+    queue::{FrameDelivery, Limits},
 };
 
 type Packet = (Vec<u8>, OwnedSemaphorePermit);
@@ -794,7 +794,12 @@ impl Shared {
         instance: SpaceId,
     ) -> HostResult<()> {
         self.invalidate_from(live.core.space_id(), Some(RuleCause::session(writer)))?;
-        let release = live.release(replies, changed, None, Publication::Application(instance));
+        let release = live.release(
+            replies,
+            changed,
+            None,
+            Publication::Application(instance, None),
+        );
         let sources = self.finish_sources(live);
         release.and(sources)
     }
@@ -3118,13 +3123,15 @@ impl Shared {
                     if matches!(publication, Some(Publication::Session(..))) {
                         *write = false;
                     }
-                    live.publish(
-                        peer,
-                        event,
-                        publication.is_some(),
-                        branch,
-                        publication.unwrap_or(Publication::Private),
-                    )?;
+                    if event.is_some() || publication.is_some() {
+                        live.publish(
+                            peer,
+                            event,
+                            publication.is_some(),
+                            branch,
+                            publication.unwrap_or(Publication::Private),
+                        )?;
+                    }
                     Ok(live)
                 });
             }
@@ -3181,7 +3188,7 @@ pub(super) enum Publication {
     Space,
     Private,
     Rebind(SpaceId),
-    Application(SpaceId),
+    Application(SpaceId, Option<SpaceId>),
     Session(SpaceId),
 }
 
@@ -3222,7 +3229,7 @@ impl Live {
     }
 
     pub(super) fn publish_response(&mut self, instance: SpaceId) -> HostResult<()> {
-        self.release(None, true, None, Publication::Application(instance))
+        self.release(None, true, None, Publication::Application(instance, None))
     }
 
     pub(super) fn publication_changed(&mut self, installed: bool) -> HostResult<()> {
@@ -3272,6 +3279,21 @@ impl Live {
         branch: Option<u64>,
         publication: Publication,
     ) -> HostResult<()> {
+        self.release_frames(
+            replies.into_iter().map(|(peer, event)| (peer, event, None)),
+            changed,
+            branch,
+            publication,
+        )
+    }
+
+    pub(super) fn release_frames<'a>(
+        &mut self,
+        replies: impl IntoIterator<Item = (&'a Peer, EventOutcome, Option<FrameDelivery>)>,
+        changed: bool,
+        branch: Option<u64>,
+        publication: Publication,
+    ) -> HostResult<()> {
         // Individual events and connector responses can publish from inside
         // execution, before the outer dispatch returns to the directory.
         if branch.is_none()
@@ -3300,7 +3322,7 @@ impl Live {
         let mut authors = BTreeMap::new();
         let mut author_result = Ok(());
         let mut seals = BTreeSet::new();
-        for (caller, event) in replies {
+        for (caller, event, delivery) in replies {
             if caller.verified.live_edits
                 && let Ok(id) = <[u8; 16]>::try_from(event.client_event_id.as_slice())
                 && (matches!(&event.kind, crate::protocol::Outcome::Committed { .. })
@@ -3311,12 +3333,15 @@ impl Live {
             }
             if changed && self.subscribers.contains_key(&caller.id) {
                 // Each socket waits for its reply before submitting another event.
-                authors.insert(caller.id, event);
+                authors.insert(caller.id, (event, delivery));
             } else {
                 let mut batch = frame();
                 batch.replies.push(event);
-                if let Err(error) = self.send_batch(caller, batch, &[], &[], None, &BTreeSet::new())
-                {
+                if let Some(delivery) = delivery {
+                    batch.deltas = delivery.deltas;
+                    batch.dictionaries = delivery.dictionaries;
+                }
+                if let Err(error) = self.send_batch(caller, batch, &[], &[], None, &seals) {
                     caller.closed.cancel();
                     author_result = Err(error);
                 }
@@ -3326,7 +3351,9 @@ impl Live {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
             let mut pending = Vec::new();
-            let mut publish = |subscriber: &mut Subscriber, outcome: Option<EventOutcome>| {
+            let mut publish = |subscriber: &mut Subscriber,
+                               outcome: Option<EventOutcome>,
+                               delivery: Option<FrameDelivery>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
                 };
@@ -3354,10 +3381,20 @@ impl Live {
                                     p.plan.inputs.values().any(|i| i.wish.is_some())
                                 }) => {}
                         (_, Publication::Home(_)) => return true,
-                        (
-                            Some(read),
-                            Publication::Application(instance) | Publication::Session(instance),
-                        ) => {
+                        (Some(read), Publication::Application(instance, destination)) => {
+                            // A delegated write can affect both the caller's
+                            // instance and its destination in one batch.
+                            let affected = |id: &SpaceId| {
+                                read.instance() == *id || read.dependencies.contains(id)
+                            };
+                            if branch != demand.branch
+                                || !affected(instance)
+                                    && !destination.as_ref().is_some_and(affected)
+                            {
+                                return true;
+                            }
+                        }
+                        (Some(read), Publication::Session(instance)) => {
                             if read.instance() != *instance && !read.dependencies.contains(instance)
                                 || branch != demand.branch
                             {
@@ -3384,7 +3421,7 @@ impl Live {
                             ended.push((sub, demand.request));
                             return false;
                         }
-                        (None, Publication::Application(_) | Publication::Session(..)) => {
+                        (None, Publication::Application(..) | Publication::Session(..)) => {
                             return true;
                         }
                         (None, Publication::Releases) if !matches!(demand.view, 15 | 16) => {
@@ -3457,6 +3494,13 @@ impl Live {
                     }
                 });
                 batch.replies.extend(outcome);
+                if let Some(delivery) = delivery
+                    && super::application::include_engine(&mut batch, delivery, &mut policies)
+                        .is_none()
+                {
+                    peer.closed.cancel();
+                    return false;
+                }
                 if batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
                     return !subscriber.demands.is_empty();
                 }
@@ -3474,15 +3518,15 @@ impl Live {
                 !subscriber.demands.is_empty()
             };
             let mut retained = BTreeMap::new();
-            for (id, event) in authors {
+            for (id, (event, delivery)) in authors {
                 if let Some(mut subscriber) = subscribers.remove(&id)
-                    && publish(&mut subscriber, Some(event))
+                    && publish(&mut subscriber, Some(event), delivery)
                 {
                     retained.insert(id, subscriber);
                 }
             }
             if !matches!(publication, Publication::Session(..)) {
-                subscribers.retain(|_, subscriber| publish(subscriber, None));
+                subscribers.retain(|_, subscriber| publish(subscriber, None, None));
             }
             for (peer, sub, job) in pending {
                 let subscriber = subscribers.get_mut(&peer.id).expect("retained subscriber");
@@ -3620,6 +3664,13 @@ impl Live {
             bytes,
             matches!(&message, ServerMessage::Frame(f) if !f.deltas.is_empty()),
         );
+        if let Some(engine) = &self.engine
+            && let ServerMessage::Frame(batch) = &message
+            && !batch.replies.is_empty()
+            && !batch.deltas.is_empty()
+        {
+            engine.published(peer, batch);
+        }
         if !rebased.is_empty() {
             peer.enqueue(frame().encode_live(self.generation, &[], &rebased)?, true);
         }

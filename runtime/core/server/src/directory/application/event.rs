@@ -11,7 +11,7 @@ use crate::{
     exec_core::ExecSpaceCore,
     lifecycle::now,
     protocol::{Disposition, EventMessage, Outcome, ReasonClass, call},
-    queue::rejected,
+    queue::{FrameDelivery, rejected},
 };
 use commonfabric_core_exec::{
     Datum, Value,
@@ -238,16 +238,16 @@ impl Live {
         store: Store,
         report: &BatchReport,
     ) -> HostResult<Store> {
-        Self::install_batch_with_reply(engine, application, store, report, None)
+        Self::install_batch_for(engine, application, store, report, None).map(|(store, _)| store)
     }
 
-    fn install_batch_with_reply(
+    fn install_batch_for(
         engine: &mut Option<super::super::engine::Engine>,
         application: &mut super::Worker,
         store: Store,
         report: &BatchReport,
-        author: Option<(SpaceId, crate::protocol::EventOutcome)>,
-    ) -> HostResult<Store> {
+        author: Option<SpaceId>,
+    ) -> HostResult<(Store, Option<FrameDelivery>)> {
         super::reads::SharedPage::advance(application.page.get_mut(), report);
         application.changed = Some((
             report.durable.batch,
@@ -260,18 +260,18 @@ impl Live {
                 .as_mut()
                 .ok_or("Missing space engine")?
                 .directory_committed(&store, report)?;
-            return Ok(store);
+            return Ok((store, None));
         };
         let delta = BatchReport {
             durable: report.durable.clone(),
             changed: report.changed.clone(),
             ..Default::default()
         };
-        let (queue, store, state) =
+        let (queue, store, state, frame) =
             queue.committed(store, application.sequencing.state.take(), delta, author)?;
         application.sequencing.state = state;
         *engine = Some(queue);
-        Ok(store)
+        Ok((store, frame))
     }
 
     /// Batch plain local row verbs. A retry, a guard, a derived read or
@@ -535,8 +535,7 @@ impl Live {
         Ok((self, replies, changed))
     }
 
-    /// Returns a reply for directory publication unless the Engine sent it
-    /// with the author's confirmed deltas.
+    /// Returns any publication still due after releasing the author's batch.
     pub(in crate::directory) fn application_event(
         mut self,
         peer: &Peer,
@@ -771,13 +770,15 @@ impl Live {
         };
         let mut changed = false;
         let mut session_changed = false;
+        let mut author_frame = None;
+        let mut destination = None;
         let mut outcome = match decision {
             Admission::Redelivery { outcome, .. } => {
                 let EventOutcome::Invocation { receipt, .. } = EventOutcome::decode(&outcome)?
                 else {
                     return Err("Missing invocation receipt".into());
                 };
-                Some(Outcome::Receipt(receipt))
+                Outcome::Receipt(receipt)
             }
             Admission::Refused(_) => return Ok((self, Some(rejected(ReasonClass::Expired)), None)),
             Admission::InFlight { .. } => return Err("Unexpected concurrent admission".into()),
@@ -928,7 +929,7 @@ impl Live {
                     .as_mut()
                     .ok()
                     .map(|(_, _, effects)| std::mem::take(&mut effects.session_columns));
-                let mut destination = prepared
+                destination = prepared
                     .as_ref()
                     .ok()
                     .and_then(|(_, _, effects)| effects.destination.as_ref().map(|(id, _)| *id));
@@ -937,10 +938,10 @@ impl Live {
                         || branch.is_some() && matches!(disposition, Disposition::Undisclosed)
                 };
                 let (mut store, outcome, applied) = match (prepared, installed.branch.take()) {
-                    (Err(class), _) => (self.core.into_store()?, Some(rejected(class)), false),
+                    (Err(class), _) => (self.core.into_store()?, rejected(class), false),
                     (Ok(_), Some(_)) if !peer.active() || peer.verified.live(now()).is_err() => (
                         self.core.into_store()?,
-                        Some(rejected(ReasonClass::Policy)),
+                        rejected(ReasonClass::Policy),
                         false,
                     ),
                     (Ok((mut overlay, _, _)), Some((view, _))) => {
@@ -973,11 +974,7 @@ impl Live {
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
                         let applied = applied(&receipt.disposition);
                         changed = writes_rows && applied;
-                        (
-                            self.core.into_store()?,
-                            Some(Outcome::Receipt(receipt)),
-                            applied,
-                        )
+                        (self.core.into_store()?, Outcome::Receipt(receipt), applied)
                     }
                     (Ok(mut overlay), None) => {
                         if self.core.role(actor) == Some(Role::Sender) {
@@ -1064,35 +1061,15 @@ impl Live {
                         changed = !report.changed.is_empty();
                         self.application.pending |= changed && queue.is_some();
                         let applied = applied(&receipt.disposition);
-                        let mut kind = Outcome::Receipt(receipt);
-                        // CLIENT-16 gives the Engine the author's filtered reply
-                        // for this batch, before any follow-up issue commits.
-                        let (reply, author) =
-                            if self.engine.as_ref().is_some_and(|e| e.has_client(peer)) {
-                                self.application
-                                    .filter_receipt(&store, peer, message, &mut kind)?;
-                                if opened {
-                                    self.core = SpaceInstance::open(store, settings.sender_role)?;
-                                    settings.configure(&mut self.core);
-                                    self.open_reply(peer, &mut kind);
-                                    store = self.core.into_store()?;
-                                }
-                                let event = crate::protocol::EventOutcome {
-                                    client_event_id: message.client_event_id.clone(),
-                                    kind,
-                                };
-                                (None, Some((peer.id, event)))
-                            } else {
-                                (Some(kind), None)
-                            };
-                        let store = Self::install_batch_with_reply(
+                        let (store, frame) = Self::install_batch_for(
                             &mut self.engine,
                             &mut self.application,
                             store,
                             &report,
-                            author,
+                            Some(peer.id),
                         )?;
-                        (store, reply, applied)
+                        author_frame = frame;
+                        (store, Outcome::Receipt(receipt), applied)
                     }
                 };
                 self.application.replenish(&mut store)?;
@@ -1112,32 +1089,49 @@ impl Live {
                         session_changed = true;
                     }
                 }
-                if changed && let Some(target) = destination {
-                    self.publish_response(target)?;
-                }
                 outcome
             }
         };
-        if staged_issues {
+        if staged_issues && author_frame.is_none() {
             let issued;
             (self, issued) = self.drain_issues(Some(peer), settings)?;
             changed |= issued;
         }
-        if let Some(reply) = &mut outcome {
-            self.application
-                .filter_receipt(self.core.store(), peer, message, reply)?;
-            if opened {
-                self.open_reply(peer, reply);
-            }
+        self.application
+            .filter_receipt(self.core.store(), peer, message, &mut outcome)?;
+        if opened {
+            self.open_reply(peer, &mut outcome);
         }
         let publication = if changed {
-            Some(Publication::Application(instance))
+            Some(Publication::Application(instance, destination))
         } else if session_changed {
             Some(Publication::Session(instance))
         } else {
             None
         };
-        Ok((self, outcome, publication))
+        // CLIENT-16 keeps the author's reply with this batch even when
+        // follow-up issues advance the same Engine subscription again.
+        let Some(frame) = author_frame else {
+            return Ok((self, Some(outcome), publication));
+        };
+        let event = crate::protocol::EventOutcome {
+            client_event_id: message.client_event_id.clone(),
+            kind: outcome,
+        };
+        self.release_frames(
+            [(peer, event, Some(frame))],
+            publication.is_some(),
+            branch,
+            publication.unwrap_or(Publication::Private),
+        )?;
+        if staged_issues {
+            let issued;
+            (self, issued) = self.drain_issues(Some(peer), settings)?;
+            if issued {
+                return Ok((self, None, Some(Publication::Application(instance, None))));
+            }
+        }
+        Ok((self, None, None))
     }
 
     fn open_reply(&self, peer: &Peer, outcome: &mut Outcome) {

@@ -9,8 +9,8 @@ use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
     http::PlanAssets,
-    protocol::{ClientMessage, EventOutcome, ServerMessage, with_generation},
-    queue::{EventBatch, Limits, Paused, Queue, Running, SpaceConfig},
+    protocol::{ClientMessage, ServerMessage, with_generation},
+    queue::{EventBatch, FrameDelivery, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
 use commonfabric_core_exec::space_instance::{PrincipalId, SpaceInstance, Subject};
@@ -257,7 +257,13 @@ impl Engine {
             .delivered_file(self.clients.get(&peer.id)?.session.acting.id, at)
     }
 
-    pub(super) fn has_client(&self, peer: &Peer) -> bool {
+    pub(super) fn published(&self, peer: &Peer, frame: &crate::protocol::FrameMessage) {
+        if let Some(client) = self.clients.get(&peer.id) {
+            client.session.published(frame);
+        }
+    }
+
+    fn has_client(&self, peer: &Peer) -> bool {
         self.clients.contains_key(&peer.id)
     }
 
@@ -1037,11 +1043,12 @@ impl Engine {
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: commonfabric_core_store::sequencer::BatchReport,
-        mut author: Option<(SpaceId, EventOutcome)>,
+        author: Option<SpaceId>,
     ) -> HostResult<(
         Self,
         Store,
         Option<commonfabric_core_store::sequencer::SequencerState>,
+        Option<FrameDelivery>,
     )> {
         use commonfabric_core_store::{
             labels::LabelStore,
@@ -1076,6 +1083,7 @@ impl Engine {
                 run()?
             };
             self.paused().replace_labels(labels);
+            let mut author_frame = None;
             for (&peer, client) in &self.clients {
                 let id = client.session.acting.id;
                 if delivery.disconnect.contains(&id) {
@@ -1090,14 +1098,16 @@ impl Engine {
                     .filter_map(|(session, first)| (*session == id).then_some(first))
                     .collect::<Vec<_>>();
                 let frame = delivery.frames.remove(&id);
-                let reply = author.take_if(|(caller, _)| *caller == peer);
-                if frame.is_some() || !ended.is_empty() || reply.is_some() {
+                // CLIENT-16 gives the directory the author's checked deltas
+                // for the same release as its own projections and the reply.
+                if author == Some(peer) && frame.is_some() {
+                    author_frame = frame;
+                } else if frame.is_some() || !ended.is_empty() {
                     let frame = frame.unwrap_or_default();
                     client.session.enqueue(
                         ServerMessage::Frame(crate::protocol::FrameMessage {
                             deltas: frame.deltas,
                             dictionaries: frame.dictionaries,
-                            replies: reply.into_iter().map(|(_, event)| event).collect(),
                             ..Default::default()
                         }),
                         &ended,
@@ -1120,7 +1130,7 @@ impl Engine {
                 }
             }
             let store = self.drain(store, worlds, report.durable.generation, interrupted)?;
-            Ok((self, store, state))
+            Ok((self, store, state, author_frame))
         })
     }
 

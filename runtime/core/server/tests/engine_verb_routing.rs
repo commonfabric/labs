@@ -1,4 +1,4 @@
-//! A directory importer and an Engine browser edit the same board over separate sockets.
+//! Exported verbs share a socket with Engine and directory subscriptions.
 
 #![cfg(not(target_arch = "wasm32"))]
 #![forbid(unsafe_code)]
@@ -18,19 +18,24 @@ mod socket;
 use std::fs;
 
 use commonfabric_core_abi::Core;
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
-use commonfabric_core_exec::{Datum, Value, client};
+use commonfabric_core_compiler::{
+    CompileRequest, CompileResponse, LockMode, PlanLock, compile_in_process,
+};
+use commonfabric_core_exec::{
+    Datum, Value, client,
+    space_instance::{Session, SpaceInstance},
+};
 use commonfabric_core_ir::plan::{
-    FieldId, HandlerId, RelationId, VerbId, decode_hashed_executable,
+    FieldId, HandlerId, PlanHash, RelationId, VerbId, decode_hashed_executable,
 };
 use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
-    protocol::{Outcome, ReasonClass, ServerMessage},
+    protocol::{ClientMessage, Outcome, ReasonClass, ServerMessage, SubscribeMessage, ViewWindow},
 };
 use commonfabric_core_store::{
-    binding::Store,
+    binding::{SourceFiles, SourcePlan, Store},
     events::PrincipalId,
     members::{Role, Subject},
 };
@@ -82,6 +87,15 @@ async fn receipt(tab: &mut socket::Socket, event: &client::Event) -> Outcome {
 }
 
 async fn expect_update(tab: &mut socket::Socket, author: Option<u8>, text: &str) {
+    expect_subscription_update(tab, &[1], author, text).await;
+}
+
+async fn expect_subscription_update(
+    tab: &mut socket::Socket,
+    subscriptions: &[u32],
+    author: Option<u8>,
+    text: &str,
+) {
     let message = socket::receive(tab).await;
     let ServerMessage::Frame(frame) = message else {
         panic!("{message:?}")
@@ -98,23 +112,25 @@ async fn expect_update(tab: &mut socket::Socket, author: Option<u8>, text: &str)
             "{frame:?}"
         );
     }
-    assert_eq!(frame.deltas.len(), 1, "{frame:?}");
-    assert_eq!(frame.deltas[0].sub_id, 1);
+    let mut ids = frame.deltas.iter().map(|d| d.sub_id).collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, subscriptions, "{frame:?}");
+    let written = frame
+        .deltas
+        .iter()
+        .find(|d| d.sub_id == subscriptions[0])
+        .unwrap();
     let expected: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
     assert!(
-        frame.deltas[0]
-            .delta
-            .windows(expected.len())
-            .any(|w| w == expected),
+        written.delta.windows(expected.len()).any(|w| w == expected),
         "{frame:?}"
     );
 }
 
-#[tokio::test]
-async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
+fn compile_board(source: &str) -> Box<commonfabric_core_compiler::CompiledPlan> {
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), BOARD.into())].into(),
+        modules: [("main.tsx".into(), source.into())].into(),
         lock: None,
         edits: Default::default(),
         lock_mode: LockMode::Init,
@@ -127,6 +143,11 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     else {
         panic!("{response:?}")
     };
+    compiled
+}
+
+fn seed_board() -> (tempfile::TempDir, PlanHash, PlanLock, HandlerId) {
+    let compiled = compile_board(BOARD);
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
     let verb = lock.exports.active["verb:entry#Topics.file"];
@@ -146,6 +167,13 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
             ..Default::default()
         },
     );
+    (dir, hash, lock, file_handler)
+}
+
+#[tokio::test]
+async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
+    let (dir, hash, lock, file_handler) = seed_board();
+    let verb = lock.exports.active["verb:entry#Topics.file"];
     let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
     store
         .set_member(
@@ -238,6 +266,125 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     send(&mut browser, &refresh).await;
     expect_update(&mut browser, Some(7), "Draft").await;
     drop((importer, browser, reader));
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn mixed_subscriptions_receive_the_directory_write_and_receipt_together() {
+    let (dir, root_hash, root_lock, _) = seed_board();
+    let source = r#"
+import {
+  handler, pattern, UI, type Default, type PatternState, type Wish,
+} from "@commonfabric/pattern-language";
+type Board = { title: Default<string, "">; topic?: Wish<string, "space", "topic"> };
+const file = handler<void, Pick<Board, "title">>((_, s) => {
+  s.title = "Filed";
+});
+export const Inbox = pattern((s: PatternState<Board>) => ({
+  file: file(s),
+  [UI]: <span>{s.topic ?? s.title}</span>
+}));
+"#;
+    let compiled = compile_board(source);
+    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
+    let lock = compiled.updated_lock;
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    let files = SourceFiles {
+        entry: "main.tsx".into(),
+        modules: [("main.tsx".into(), source.as_bytes().to_vec())].into(),
+        lock: lock.to_json().unwrap().into_bytes(),
+    };
+    store
+        .install_plans_with_source(
+            &[SourcePlan {
+                plan: &plan,
+                entry: "main.tsx",
+                export: "Inbox",
+                debug: Some(&compiled.debug_frame),
+            }],
+            &files.record("test").unwrap(),
+            Some(&files),
+        )
+        .unwrap();
+    let mut core = SpaceInstance::open(store, false).unwrap();
+    let session = Session {
+        principal: PrincipalId(installed::id(1)),
+        session_signing_key: installed::id(1),
+        acts_for: false,
+    };
+    let other = core
+        .instantiate_event(
+            session,
+            plan.header.lineage,
+            &Default::default(),
+            false,
+            9,
+            Some((&[4; 32], 1)),
+        )
+        .unwrap()
+        .instance_id;
+    core.into_store().unwrap().park().unwrap();
+
+    let (addr, stop, task) = installed::serve(dir.path()).await;
+    let view = lock.views.active["entry#Inbox.[UI]"];
+    let (mut browser, _) = socket::connect_view(
+        addr,
+        7,
+        root_hash,
+        1,
+        false,
+        root_lock.views.active["entry#Topics.[UI]"],
+    )
+    .await;
+    let request = ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: 2,
+        request_id: 43,
+        space: installed::id(7).to_vec(),
+        instance: other.as_bytes().to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 10,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    });
+    browser
+        .send(Message::Binary(request.encode().unwrap().into()))
+        .await
+        .unwrap();
+    let first = socket::receive(&mut browser).await;
+    assert!(
+        matches!(&first, ServerMessage::First(f) if f.sub_id == 2),
+        "{first:?}"
+    );
+
+    let mut event = socket::browser_event(&browser, 7, hash, &[8; 32]);
+    event.subscription = 2;
+    event.instance = other.as_bytes().to_vec();
+    event.arguments.clear();
+    event.handler = HandlerId(lock.exports.active["verb:entry#Inbox.file"]);
+    send(&mut browser, &event).await;
+    expect_subscription_update(&mut browser, &[2], Some(8), "Filed").await;
+
+    // The Inbox wish depends on the space root. A root write advances
+    // both subscriptions and settles the event once (CLIENT-16).
+    let mut root = socket::browser_event(&browser, 7, root_hash, &[9; 32]);
+    root.arguments.clear();
+    root.handler = HandlerId(root_lock.exports.active["verb:entry#Topics.file"]);
+    send(&mut browser, &root).await;
+    expect_subscription_update(&mut browser, &[1, 2], Some(9), "Filed").await;
+
+    // Any extra delivery for either write would arrive before the retry.
+    send(&mut browser, &event).await;
+    assert!(matches!(
+        receipt(&mut browser, &event).await,
+        Outcome::Committed { .. }
+    ));
+    drop(browser);
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }

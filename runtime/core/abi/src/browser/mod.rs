@@ -471,6 +471,10 @@ fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>>
     if table.is_empty() {
         return Ok(PlanTable::new());
     }
+    unique(policy_entries(table)?)
+}
+
+fn policy_entries(table: &[u8]) -> Result<Vec<(u32, Option<BrowserPolicy>)>> {
     let mut read = Reader::payload(table);
     let mut entries = list(&mut read, |r| Ok((r.u32()?, Some(read_policy(r)?))))?;
     // Extension tables follow the subscription order on the wire. Attach
@@ -486,7 +490,7 @@ fn frame_policies(table: &[u8]) -> Result<PlanTable<u32, Option<BrowserPolicy>>>
         }
     }
     read.finish()?;
-    unique(entries)
+    Ok(entries)
 }
 
 fn read_slots(extra: &mut Reader, policy: &mut BrowserPolicy) -> Result<()> {
