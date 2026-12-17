@@ -142,9 +142,11 @@ Verification is mandatory. Independent sessions use one generated key per
 represented role and an additional outsider. The verifier rereads the
 checkpoint, checks visibility against its ACL, and compares projected fields,
 issuers and minted references across all pages. Each named note must resolve to
-its recipient. Temporary viewers check that no personal notes are visible. With
-the recipient's own signing key, the comparison also checks names, text and the
-number of occurrences of each note.
+its recipient. Temporary viewers check that no personal notes are visible. They
+cannot read a note's name or text, so each viewer's result lists every carried
+note under `unchecked` and counts none under `matches`. With the recipient's own
+signing key, the comparison also checks names, text and the number of
+occurrences of each note.
 
 ### Large boards
 
