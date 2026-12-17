@@ -202,18 +202,20 @@ async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     expect_update(&mut browser, Some(3), "Closed").await;
     expect_update(&mut reader, None, "Closed").await;
 
-    // Engine publishes the delta before the directory returns the verb receipt.
     let subscribed = event(&browser, 4, HandlerId(verb));
     send(&mut browser, &subscribed).await;
-    expect_update(&mut browser, None, "Filed").await;
-    let outcome = receipt(&mut browser, &subscribed).await;
-    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    expect_update(&mut browser, Some(4), "Filed").await;
     expect_update(&mut reader, None, "Filed").await;
 
     let click = event(&browser, 5, close);
     send(&mut browser, &click).await;
     expect_update(&mut browser, Some(5), "Closed").await;
     expect_update(&mut reader, None, "Closed").await;
+
+    // A retry returns the receipt without replaying the write.
+    send(&mut browser, &subscribed).await;
+    let outcome = receipt(&mut browser, &subscribed).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
 
     let direct = event(&importer, 6, file_handler);
     send(&mut importer, &direct).await;

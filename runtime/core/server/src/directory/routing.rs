@@ -3111,16 +3111,16 @@ impl Shared {
                     let effects = live.application.effects.clone();
                     let (mut live, kind, publication) =
                         live.application_event(peer, m, &self.policy, &effects, branch)?;
-                    let event = EventOutcome {
+                    let event = kind.map(|kind| EventOutcome {
                         client_event_id: m.client_event_id.clone(),
                         kind,
-                    };
+                    });
                     if matches!(publication, Some(Publication::Session(..))) {
                         *write = false;
                     }
                     live.publish(
                         peer,
-                        Some(event),
+                        event,
                         publication.is_some(),
                         branch,
                         publication.unwrap_or(Publication::Private),

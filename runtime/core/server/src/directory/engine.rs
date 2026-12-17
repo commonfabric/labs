@@ -9,7 +9,7 @@ use crate::{
     HostResult,
     exec_core::{ExecSpaceCore, RetrySubscriptions, Worlds, install},
     http::PlanAssets,
-    protocol::{ClientMessage, ServerMessage, with_generation},
+    protocol::{ClientMessage, EventOutcome, ServerMessage, with_generation},
     queue::{EventBatch, Limits, Paused, Queue, Running, SpaceConfig},
     session::{Outbound, Session},
 };
@@ -255,6 +255,10 @@ impl Engine {
         self.core
             .borrow()
             .delivered_file(self.clients.get(&peer.id)?.session.acting.id, at)
+    }
+
+    pub(super) fn has_client(&self, peer: &Peer) -> bool {
+        self.clients.contains_key(&peer.id)
     }
 
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
@@ -632,10 +636,9 @@ pub(super) fn handles(
     match message {
         ClientMessage::Subscribe(m) => m.instance != live.instance,
         ClientMessage::Event(m) => m.instance != live.instance,
-        ClientMessage::Unsubscribe(_) | ClientMessage::Window(_) => live
-            .engine
-            .as_ref()
-            .is_some_and(|e| e.clients.contains_key(&peer.id)),
+        ClientMessage::Unsubscribe(_) | ClientMessage::Window(_) => {
+            live.engine.as_ref().is_some_and(|e| e.has_client(peer))
+        }
         ClientMessage::DesignateRoot { .. } => false,
     }
 }
@@ -1034,6 +1037,7 @@ impl Engine {
         mut store: Store,
         mut state: Option<commonfabric_core_store::sequencer::SequencerState>,
         report: commonfabric_core_store::sequencer::BatchReport,
+        mut author: Option<(SpaceId, EventOutcome)>,
     ) -> HostResult<(
         Self,
         Store,
@@ -1072,7 +1076,7 @@ impl Engine {
                 run()?
             };
             self.paused().replace_labels(labels);
-            for client in self.clients.values() {
+            for (&peer, client) in &self.clients {
                 let id = client.session.acting.id;
                 if delivery.disconnect.contains(&id) {
                     if let Some(peer) = client.peer.upgrade() {
@@ -1086,12 +1090,14 @@ impl Engine {
                     .filter_map(|(session, first)| (*session == id).then_some(first))
                     .collect::<Vec<_>>();
                 let frame = delivery.frames.remove(&id);
-                if frame.is_some() || !ended.is_empty() {
+                let reply = author.take_if(|(caller, _)| *caller == peer);
+                if frame.is_some() || !ended.is_empty() || reply.is_some() {
                     let frame = frame.unwrap_or_default();
                     client.session.enqueue(
                         ServerMessage::Frame(crate::protocol::FrameMessage {
                             deltas: frame.deltas,
                             dictionaries: frame.dictionaries,
+                            replies: reply.into_iter().map(|(_, event)| event).collect(),
                             ..Default::default()
                         }),
                         &ended,
