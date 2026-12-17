@@ -600,9 +600,8 @@ impl Execution<'_> {
                 .map_err(|_| {
                     commonfabric_core_store::binding::Error::Format("Cannot load directory image")
                 })?;
-            // The relation loader populates the shared writer image. Account
-            // its auxiliary reads alongside other engine promotions.
-            live.core.store().add_work(work);
+            // Account cold relation hydration on the request's read work (TGT-5).
+            snapshot.add_work(work);
             let source =
                 root.relation(key)
                     .ok_or(commonfabric_core_store::binding::Error::Format(
