@@ -21,7 +21,8 @@ use commonfabric_core_store::{events::EventTarget, log::EventOutcome, schema::Va
 impl super::Directory {
     pub(crate) async fn branch_recorded(
         &self,
-        peer: &Peer,
+        pool: &crate::http::LookupPool,
+        peer: &std::sync::Arc<Peer>,
         branch: u64,
         event: &EventMessage,
     ) -> HostResult<bool> {
@@ -30,15 +31,6 @@ impl super::Directory {
             return Ok(false);
         }
         let mut turn = self.shared.turn(space).await;
-        turn.slot.wake(&self.shared, space)?;
-        let Some(live) = turn
-            .slot
-            .live
-            .as_ref()
-            .filter(|l| l.can_read_branch_receipt(peer, branch))
-        else {
-            return Ok(false);
-        };
         let actor = peer.session.principal;
         let target = EventTarget {
             instance: event.instance.as_slice().try_into()?,
@@ -49,23 +41,39 @@ impl super::Directory {
                 .map(TryInto::try_into)
                 .transpose()?,
         };
-        if target == live.target(SpaceVerbId::Remove as u32) {
-            return Ok(live
-                .branch_receipt(actor, branch, &event.client_event_id)
+        let id = event.client_event_id.clone();
+        let shared = self.shared.clone();
+        let peer = peer.clone();
+        pool.lookup(move || -> HostResult<bool> {
+            turn.slot.wake(&shared, space)?;
+            let Some(live) = turn
+                .slot
+                .live
+                .as_ref()
+                .filter(|l| l.can_read_branch_receipt(&peer, branch))
+            else {
+                return Ok(false);
+            };
+            if target == live.target(SpaceVerbId::Remove as u32) {
+                return Ok(live
+                    .branch_receipt(actor, branch, &id)
+                    .map_err(|_| "Branch lookup failed")?
+                    .is_some());
+            }
+            Ok(live
+                .core
+                .branch_receipt(actor, branch, target, &id)
                 .map_err(|_| "Branch lookup failed")?
-                .is_some());
-        }
-        Ok(live
-            .core
-            .branch_receipt(actor, branch, target, &event.client_event_id)
-            .map_err(|_| "Branch lookup failed")?
-            .is_some())
+                .is_some())
+        })
+        .await?
     }
 
     /// A duplicate install has no sequence cost, even after the window moves.
     pub(crate) async fn save_recorded(
         &self,
-        peer: &Peer,
+        pool: &crate::http::LookupPool,
+        peer: &std::sync::Arc<Peer>,
         branch: Option<u64>,
         space: [u8; 32],
         event: &[u8],
@@ -77,18 +85,24 @@ impl super::Directory {
             return Ok(false);
         }
         let mut turn = self.shared.turn(space).await;
-        turn.slot.wake(&self.shared, space)?;
-        if let Some(id) = branch
-            && let Some(live) = turn.slot.live.as_ref()
-        {
-            return Ok(live.branch_install(peer, id, event)?.is_some());
-        }
-        Ok(turn.slot.live.as_ref().is_some_and(|live| {
-            matches!(
-                live.core.saved_receipt(peer.session.principal, event),
-                Ok(Some(_)) | Err(AdminError::Save(_))
-            )
-        }))
+        let event = event.to_vec();
+        let shared = self.shared.clone();
+        let peer = peer.clone();
+        pool.lookup(move || -> HostResult<bool> {
+            turn.slot.wake(&shared, space)?;
+            if let Some(id) = branch
+                && let Some(live) = turn.slot.live.as_ref()
+            {
+                return Ok(live.branch_install(&peer, id, &event)?.is_some());
+            }
+            Ok(turn.slot.live.as_ref().is_some_and(|live| {
+                matches!(
+                    live.core.saved_receipt(peer.session.principal, &event),
+                    Ok(Some(_)) | Err(AdminError::Save(_))
+                )
+            }))
+        })
+        .await?
     }
 }
 

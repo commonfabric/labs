@@ -11,10 +11,10 @@ pub use origins::EngineIntent;
 mod parked;
 mod probe;
 #[cfg(feature = "test-support")]
-pub use probe::{ProcessIo, observe_process_io, process_io};
-pub use probe::{ThreadIo, thread_io};
+pub use probe::{ProcessIo, observe_process_io, process_io, watch_entry_pages};
+pub use probe::{ThreadIo, configure_sqlite, thread_io};
 
-/// Configures SQLite before the directory catalog can start the library.
+/// Registers the shared store VFS once, including for concurrent opens.
 pub fn initialize_sqlite() -> Result<()> {
     Ok(probe::register()?)
 }
@@ -462,6 +462,29 @@ fn active_plan_key(lineage: LineageId) -> String {
     format!("active/{}", installation_key(lineage))
 }
 
+#[cfg(feature = "test-support")]
+static TEST_GATES: std::sync::Mutex<BTreeMap<PathBuf, std::sync::Weak<ReadGate>>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+/// Pauses the running server's space until the test releases maintenance.
+#[cfg(feature = "test-support")]
+pub fn pause_space_reads_for_test(
+    path: &Path,
+    blocked: impl FnOnce() + Send + 'static,
+    paused: impl FnOnce(),
+) -> Result<()> {
+    let gate = TEST_GATES
+        .lock()
+        .unwrap()
+        .get(&path.canonicalize()?)
+        .and_then(std::sync::Weak::upgrade)
+        .ok_or(Error::Format("Missing live space"))?;
+    let _pause = gate.pause()?;
+    gate.notify_waiter(blocked);
+    paused();
+    Ok(())
+}
+
 impl Store {
     /// The executable selected by this lineage's latest committed installation.
     pub fn active_plan(&self, lineage: LineageId) -> Result<Option<PlanHash>> {
@@ -632,6 +655,11 @@ impl Store {
             store.ensure_projection_indexes()?;
         }
         store.open_members()?;
+        #[cfg(feature = "test-support")]
+        TEST_GATES
+            .lock()
+            .unwrap()
+            .insert(store.path.clone(), Arc::downgrade(&store.readers));
         Ok((store, head))
     }
 
@@ -1177,6 +1205,13 @@ impl Store {
         Ok(self.read_counted(query)?.0)
     }
 
+    /// Includes the snapshot in this store's request counters.
+    pub fn read_accounted<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {
+        let (value, work) = self.read_counted(query)?;
+        self.add_work(work);
+        Ok(value)
+    }
+
     /// Measures the complete snapshot, including opening a cold connection,
     /// validating its catalog and releasing its mapping.
     pub fn read_counted<T>(
@@ -1423,6 +1458,8 @@ impl Drop for Store {
         self.members.close();
         self.idle_reader.take();
         self.readers.close();
+        #[cfg(feature = "test-support")]
+        TEST_GATES.lock().unwrap().remove(&self.path);
     }
 }
 

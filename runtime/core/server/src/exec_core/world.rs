@@ -121,8 +121,6 @@ pub(super) fn promote_with(
     }
     let arena = image.accounting();
 
-    // A single range costs less to decode locally than opening a new
-    // connection and worker. Use the normal projection after installation.
     let mut account = |work| {
         if let Some(target) = record.as_deref_mut() {
             *target += work;
@@ -150,37 +148,61 @@ pub(super) fn promote_with(
         1
     };
     let pending = relations.into_iter().collect::<Vec<_>>();
-    // Only a complete, durable read can feed a new projection. Larger
-    // requests use the regular image path to bound concurrent readers.
-    let mut hydration = hydration.filter(|h| pending.len() <= width && h.worlds.touched.is_empty());
-    for batch in pending.chunks(width) {
-        let (loaded, prepared) = if let &[r] = batch {
-            let relation = key(plan, r);
-            let mut columns = checked(client::storage_columns(plan, r))?;
-            columns.indexes = store.image_indexes(relation)?;
-            let refs = std::sync::Mutex::new(Vec::new());
-            #[cfg(test)]
-            let loader = std::thread::current().id();
-            #[cfg(test)]
-            let decoders = DECODER_THREADS.with(Arc::clone);
-            let (loaded, work) = store.read_counted(|s| {
-                s.load_inline(&arena, relation, &columns, |batch| {
-                    #[cfg(test)]
-                    observe_decoder(&decoders, loader, &batch);
-                    collect_targets(&refs, &batch);
-                })
-            })?;
-            (
-                vec![(
+    // Inline scans share the caller's connection. Keep visible values until
+    // all headers are known so projection can resolve forward references
+    // without reopening the external blob database.
+    let mut hydration =
+        hydration.filter(|h| h.worlds.touched.is_empty() && (width == 1 || pending.len() <= width));
+    let principal = hydration.as_ref().map(|h| h.query.actor.principal);
+    let batch_size = if width == 1 && hydration.is_some() {
+        pending.len()
+    } else {
+        width
+    };
+    for batch in pending.chunks(batch_size) {
+        let (loaded, prepared) = if width == 1 || batch.len() == 1 {
+            let mut relations = Vec::with_capacity(batch.len());
+            let visible = std::sync::Mutex::new(Vec::new());
+            for &r in batch {
+                let relation = key(plan, r);
+                let mut columns = checked(client::storage_columns(plan, r))?;
+                columns.indexes = store.image_indexes(relation)?;
+                let refs = std::sync::Mutex::new(Vec::new());
+                #[cfg(test)]
+                let loader = std::thread::current().id();
+                #[cfg(test)]
+                let decoders = DECODER_THREADS.with(Arc::clone);
+                let (loaded, work) = store.read_counted(|s| {
+                    s.load_inline(&arena, relation, &columns, |batch| {
+                        #[cfg(test)]
+                        observe_decoder(&decoders, loader, &batch);
+                        collect_targets(&refs, &batch);
+                        if let Some(p) = principal {
+                            let rows = Batch::visible(r, plan.relations[&r].scope, p, batch);
+                            visible.lock().expect("Visible rows").push(rows);
+                        }
+                    })
+                })?;
+                relations.push((
                     relation,
                     loaded,
                     refs.into_inner().expect("load handles"),
                     work,
-                )],
-                None,
-            )
+                ));
+            }
+            let prepared = hydration
+                .as_mut()
+                .map(|h| {
+                    h.collect(
+                        plan,
+                        image.sequenced(),
+                        batch.len(),
+                        visible.into_inner().expect("Visible rows"),
+                    )
+                })
+                .transpose()?;
+            (relations, prepared)
         } else {
-            let principal = hydration.as_ref().map(|h| h.query.actor.principal);
             std::thread::scope(|scope| -> HostResult<_> {
                 let mut tasks = Vec::new();
                 // Bound the backlog when the writer decodes visible values
@@ -301,7 +323,7 @@ impl Hydration<'_, '_> {
         plan: &ExecutablePlan,
         root: &image::Root,
         mut pending: usize,
-        rx: std::sync::mpsc::Receiver<Batch>,
+        batches: impl IntoIterator<Item = Batch>,
     ) -> HostResult<(Projection, Output)> {
         let loaded = loaded_relations(plan, root);
         let mut projection = Projection {
@@ -326,8 +348,9 @@ impl Hydration<'_, '_> {
         // writer alone owns the dictionary and the non-Send World.
         let mut queued = Vec::new();
         let mut remaining = 0usize;
+        let mut batches = batches.into_iter();
         while pending != 0 {
-            match rx.recv()? {
+            match batches.next().ok_or("Missing relation headers")? {
                 Batch::Ids(relation, ids) => {
                     pending -= 1;
                     projection.loaded.insert(relation);
@@ -343,7 +366,7 @@ impl Hydration<'_, '_> {
                 batch => queued.push(batch),
             }
         }
-        let mut batches = queued.into_iter().chain(rx);
+        let mut batches = queued.into_iter().chain(batches);
         while remaining != 0 {
             let Some(Batch::Rows(rows)) = batches.next() else {
                 return Err("Incomplete relation".into());

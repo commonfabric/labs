@@ -349,7 +349,22 @@ pub(super) fn scan_request(instance: Id) -> SubscribeMessage {
 fn cold_scan_and_installed_image_deliver_the_same_rows() {
     let dir = tempfile::tempdir().unwrap();
     let mut plan = fixture();
-    scan_template(&mut plan, REL, ROW);
+    let text = TypeId(plan.types.len() as u32);
+    plan.types.push(TypeDef::String);
+    let mut column = plan.relations[&REL].fields[&KEY].clone();
+    column.ty = field(text);
+    plan.relations
+        .get_mut(&REL)
+        .unwrap()
+        .fields
+        .insert(FieldId(1), column);
+    let TypeDef::Row { fields } = &mut plan.types[ROW.0 as usize] else {
+        unreachable!()
+    };
+    fields.insert(FieldId(1), field(text));
+    scan_template(&mut plan, REL, ROW)
+        .arguments
+        .insert(FieldId(1), EventArgument::Column { field: FieldId(1) });
     let hash = write(dir.path(), &plan);
     let plans = Arc::new(PlanAssets::catalog(dir.path(), hash, &[]).unwrap());
     let actor = ActingSession {
@@ -361,10 +376,7 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
                 .to_bytes(),
         ),
     };
-    let seed =
-        serde_json::from_value(serde_json::json!({"rows":[{"relation":0,"fields":{"0":42}}]}))
-            .unwrap();
-    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], seed);
+    let mut core = ExecSpaceCore::new(plans, vec![actor.principal], Default::default());
     core.bind_deployment(&SigningKey::from_seed(&[99; 32]));
     let mut store = Store::open(dir.path().join("db")).unwrap();
     store
@@ -374,6 +386,20 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
         )
         .unwrap();
     core.open(&mut store).unwrap();
+    let relation = key(&plan, REL);
+    let indexes = store.indexes(relation).unwrap();
+    store
+        .write(|w| {
+            for id in [1, 2] {
+                let mut row = empty([id; 32], actor.principal.0, 0, &indexes);
+                row.version = 1;
+                row.fields.insert(0, Stored::Int(42));
+                row.fields.insert(1, Stored::Text(vec![b'a' + id; 8192]));
+                w.upsert(relation, &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
     let mut labels = LabelStore::open(&store).unwrap();
     let mut subscribe = |sub_id| {
         let mut request = scan_request(store.configured_instance(plan.header.lineage).unwrap());
@@ -387,9 +413,23 @@ fn cold_scan_and_installed_image_deliver_the_same_rows() {
             sequencer: &sequencer,
             labels: &mut labels,
         };
+        sequencer.store().take_work();
+        let before = binding::thread_io();
         let ViewReply::Delivery(first) = core.subscribe(read, actor, request).unwrap() else {
             panic!("Missing delivery")
         };
+        if sub_id == 1 {
+            let work = sequencer.store().take_work();
+            let after = binding::thread_io();
+            assert_eq!(work.rows_decoded, 2);
+            assert!(work.bytes_read >= 2 * 8192, "{work:?}");
+            assert_eq!(work.bytes_read, after.bytes_read - before.bytes_read);
+            assert_eq!(after.opens, before.opens);
+            assert_eq!(
+                core.image.as_ref().unwrap().accounting().blob_cache_bytes(),
+                0
+            );
+        }
         first.rows
     };
     let cold = subscribe(1);

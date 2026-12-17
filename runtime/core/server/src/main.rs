@@ -64,12 +64,13 @@ mod native {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> commonfabric_core_server::HostResult<()> {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
     #[allow(unsafe_code)]
-    // SAFETY: main is still single-threaded, before the Tokio runtime starts.
+    // SAFETY: startup is single-threaded, before SQLite or Tokio starts.
     unsafe {
-        commonfabric_core_store::allocator::configure()
-    };
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        commonfabric_core_store::allocator::configure();
+        commonfabric_core_store::binding::configure_sqlite()?;
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

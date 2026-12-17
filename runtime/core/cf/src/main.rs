@@ -328,12 +328,13 @@ fn main() -> ExitCode {
         return tests_command::run(&paths, root.as_deref(), seed, json, store_dir.as_deref());
     }
     if matches!(cli.command, Command::Serve(_) | Command::Dev(_)) {
-        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         #[allow(unsafe_code)]
-        // SAFETY: main is still single-threaded, before the Tokio runtime starts.
+        // SAFETY: startup is single-threaded, before SQLite or Tokio starts.
         unsafe {
-            commonfabric_core_store::allocator::configure()
-        };
+            #[cfg(all(target_os = "linux", target_env = "gnu"))]
+            commonfabric_core_store::allocator::configure();
+            commonfabric_core_store::binding::configure_sqlite().expect("Configure SQLite");
+        }
         return tokio::runtime::Runtime::new()
             .expect("server runtime")
             .block_on(finish(cli));

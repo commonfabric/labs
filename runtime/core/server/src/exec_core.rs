@@ -3099,6 +3099,9 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
         resources: SpaceResources,
         events: &[AdmittedRequest],
     ) -> HostResult<BatchDelivery> {
+        if self.observer.is_some() {
+            resources.sequencer.store().take_work();
+        }
         self.refresh_installation(resources.sequencer.store())?;
         let mut rejected = BTreeMap::new();
         if let Some(image) = &mut self.image {
@@ -3182,7 +3185,6 @@ impl<B: Bindings> SpaceCore for ExecSpaceCore<B> {
                 resources.worlds,
             )
         };
-        resources.sequencer.store().take_work();
         let queued = events
             .iter()
             .filter(|event| !rejected.contains_key(&event.ingress()))

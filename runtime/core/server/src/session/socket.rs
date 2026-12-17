@@ -373,41 +373,81 @@ impl Drop for Routing {
     }
 }
 
+struct SignedLookup {
+    verified: crate::lifecycle::interaction::VerifiedEvent,
+    recorded: bool,
+    ready: bool,
+}
+
+async fn signed_lookup(
+    state: &HttpState,
+    peer: &Arc<Peer>,
+    verified: crate::lifecycle::interaction::VerifiedEvent,
+) -> Result<SignedLookup, End> {
+    use crate::lifecycle::interaction::Invocation;
+    let directory = &state.directory;
+    let options = &verified.options;
+    let pool = &state.lookups;
+    let actor = peer.session.principal;
+    let recorded = match &verified.message {
+        Invocation::Save(SourceMessage::SavePattern { space, .. }) => {
+            directory
+                .save_recorded(
+                    pool,
+                    peer,
+                    options.branch,
+                    space.as_slice().try_into().map_err(|_| End::Protocol)?,
+                    options.client_event_id.as_deref().ok_or(End::Protocol)?,
+                )
+                .await
+        }
+        Invocation::Save(_) => return Err(End::Protocol),
+        Invocation::Event(event, _) => match options.branch {
+            Some(branch) => directory.branch_recorded(pool, peer, branch, event).await,
+            None => {
+                directory
+                    .predecessor_settled(pool, actor, event, &event.client_event_id)
+                    .await
+            }
+        },
+    }
+    .map_err(|_| Closing::Restart)?;
+    let ready = if !recorded && let Invocation::Event(event, Some(after)) = &verified.message {
+        directory
+            .predecessor_settled(pool, actor, event, after)
+            .await
+            .map_err(|_| Closing::Restart)?
+    } else {
+        true
+    };
+    Ok(SignedLookup {
+        verified,
+        recorded,
+        ready,
+    })
+}
+
 impl Routing {
     /// Check retry identity before spending a sequence number. An unsettled
     /// predecessor or an expired render leaves the sequence available.
     async fn signed_request(
         &self,
-        verified: crate::lifecycle::interaction::VerifiedEvent,
-        _envelope: &[u8],
+        lookup: SignedLookup,
         sequences: &mut crate::lifecycle::interaction::Sequences,
         number: u32,
         seq: &mut u64,
         outgoing: &mpsc::Sender<Packet>,
     ) -> Result<Option<(Request, Options)>, End> {
         use crate::lifecycle::interaction::{Evidence, Invocation, InvocationProof};
+        let SignedLookup {
+            verified,
+            recorded,
+            ready,
+        } = lookup;
         let options = verified.options;
         Ok(match verified.message {
             Invocation::Save(save) => {
-                let commonfabric_core_abi::source::SourceMessage::SavePattern {
-                    request_id,
-                    ref space,
-                    ..
-                } = save
-                else {
-                    return Err(End::Protocol);
-                };
-                let recorded = self
-                    .state
-                    .directory
-                    .save_recorded(
-                        &self.peer,
-                        options.branch,
-                        space.as_slice().try_into().map_err(|_| End::Protocol)?,
-                        options.client_event_id.as_deref().ok_or(End::Protocol)?,
-                    )
-                    .await
-                    .map_err(|_| Closing::Restart)?;
+                let request_id = verified.request_id;
                 if !recorded && !sequences.reserve(verified.ticket, None, request_id) {
                     return Err(End::Protocol);
                 }
@@ -422,23 +462,7 @@ impl Routing {
                 ));
                 Some((Request::Source(save), options))
             }
-            Invocation::Event(event, after) => {
-                let actor = self.peer.session.principal;
-                let directory = &self.state.directory;
-                let recorded = match options.branch {
-                    Some(branch) => directory.branch_recorded(&self.peer, branch, &event).await,
-                    None => {
-                        directory
-                            .predecessor_settled(
-                                &self.state.lookups,
-                                actor,
-                                &event,
-                                &event.client_event_id,
-                            )
-                            .await
-                    }
-                }
-                .map_err(|_| Closing::Restart)?;
+            Invocation::Event(event, _) => {
                 let auth = &self.peer.verified;
                 let now = crate::lifecycle::now();
                 let render = verified.review.as_ref().and_then(|r| {
@@ -475,15 +499,7 @@ impl Routing {
                         .map_err(|_| Closing::Restart)?;
                     return Ok(None);
                 }
-                if !recorded
-                    && let Some(after) = after
-                    && !self
-                        .state
-                        .directory
-                        .predecessor_settled(&self.state.lookups, actor, &event, &after)
-                        .await
-                        .map_err(|_| Closing::Restart)?
-                {
+                if !ready {
                     *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
                     let mut bytes =
                         event_reply(&event.client_event_id, Outcome::Busy { retry_after_ms: 50 })
@@ -982,6 +998,12 @@ async fn run(
     let mut resolutions = BTreeMap::<u32, (_, Option<[u8; 32]>)>::new();
     let mut burst_slots = BTreeMap::new();
     let mut edits = Edits::default();
+    // Keep one request in flight. Delivery and burst deadlines stay live
+    // while maintenance holds the snapshot needed for its receipt.
+    let peer = routing.peer.clone();
+    let mut pending: Option<
+        futures_util::future::BoxFuture<'_, (Bytes, Result<SignedLookup, End>)>,
+    > = None;
     let mut signed_session = lease.signed;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
@@ -999,6 +1021,15 @@ async fn run(
                 biased;
                 _ = tokio::time::sleep(lease.remaining()) => return Err(End::Session(Closing::Expired)),
                 _ = ended.changed() => return Err(ended.borrow().unwrap_or(Closing::Authority).into()),
+                expired=edits.expired()=> {
+                    for (open,event) in expired {
+                        Edits::clear(&routing,&event).await;
+                        seq=seq.checked_add(1).ok_or(Closing::Restart)?;
+                        let bytes=Failure{session:number,seq,request_id:0,client_event_id:event.client_event_id,reason:Reason::ExpiredBurst(open.burst_id)}.encode().map_err(|_|End::Protocol)?;
+                        outgoing.send(Packet{number,bytes,closing:false}).await.map_err(|_|Closing::Restart)?;
+                    }
+                    continue;
+                }
                 packet=routing.next_packet()=> {
                     let mut bytes = packet.map_err(|reason| lease.live().err().unwrap_or(reason))?;
                     sequences.delivered(&bytes);
@@ -1042,17 +1073,16 @@ async fn run(
                     }
                     bytes
                 }
-                expired=edits.expired()=> {
-                    for (open,event) in expired {
-                        Edits::clear(&routing,&event).await;
-                        seq=seq.checked_add(1).ok_or(Closing::Restart)?;
-                        let bytes=Failure{session:number,seq,request_id:0,client_event_id:event.client_event_id,reason:Reason::ExpiredBurst(open.burst_id)}.encode().map_err(|_|End::Protocol)?;
-                        outgoing.send(Packet{number,bytes,closing:false}).await.map_err(|_|Closing::Restart)?;
+                msg=async {
+                    if let Some(lookup) = &mut pending {
+                        let (bytes, result) = lookup.await;
+                        Some((bytes, Some(result)))
+                    } else {
+                        incoming.recv().await.map(|bytes| (bytes, None))
                     }
-                    continue;
-                }
-                msg=incoming.recv()=> {
-                    let Some(bytes) = msg else {return Ok(())};
+                }=> {
+                    let Some((bytes, lookup)) = msg else {return Ok(())};
+                    pending = None;
                     if bytes[5] == commonfabric_core_protocol::presence::PRESENT {
                         lease.live()?;
                         if let Some(relay) = &relay {
@@ -1103,8 +1133,13 @@ async fn run(
                         let decoded = if matches!(bytes[5],41|42) {
                             signed_session=true;
                             lease.live()?;
-                            let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
-                            routing.signed_request(verified,&bytes, &mut sequences, number, &mut seq, &outgoing).await?
+                            let Some(result) = lookup else {
+                                let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
+                                let lookup = signed_lookup(&state, &peer, verified);
+                                pending = Some(Box::pin(async move { (bytes, lookup.await) }));
+                                continue;
+                            };
+                            routing.signed_request(result?, &mut sequences, number, &mut seq, &outgoing).await?
                         } else {
                             let decoded=request(&bytes,&lease.authority)?;
                             if signed_session && matches!(&decoded,

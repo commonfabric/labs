@@ -38,7 +38,7 @@ pub(crate) fn clearance_at(actor: PrincipalId, labels: &LabelStore, time: u64) -
 }
 
 pub(crate) fn visible(store: &Store, actor: PrincipalId, labels: &LabelStore, id: Id) -> bool {
-    match store.read(|s| s.instance_label(id)) {
+    match store.read_accounted(|s| s.instance_label(id)) {
         Ok(None) => true,
         Ok(Some(class)) => labels
             .label(class)

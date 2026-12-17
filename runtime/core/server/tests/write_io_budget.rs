@@ -9,7 +9,7 @@ use client_server::{Server, key};
 use commonfabric_core_client::{Entity, Journal, at, parse_lenient, space};
 use commonfabric_core_exec::space_instance::{ReviewSurface, Role};
 use commonfabric_core_server::{HostResult, directory::sharded_path};
-use commonfabric_core_store::binding::{observe_process_io, process_io};
+use commonfabric_core_store::binding::{observe_process_io, process_io, watch_entry_pages};
 use serde_json::json;
 
 // Process-wide VFS counters require a dedicated integration test binary.
@@ -23,6 +23,17 @@ async fn signed_grant_syncs_the_reservation_and_the_review_before_reply() -> Hos
     let base = parse_lenient(created["address"].as_str().unwrap(), None)?;
     let grant = at(&base, Entity::SpaceInstance, vec!["grant".into()])?;
     let journal = sharded_path(&dir.path().join("spaces/restore"), space(&base)?);
+    let log = rusqlite::Connection::open(journal.with_extension("entries"))?;
+    log.execute_batch(include_str!("../src/directory/entries.sql"))?;
+    // Each empty table's first row dirties its own root page.
+    let offset = |name: &str| {
+        log.query_row(
+            "SELECT (rootpage - 1) * page_size FROM sqlite_schema, pragma_page_size WHERE name=?",
+            [name],
+            |r| r.get::<_, i64>(0),
+        )
+    };
+    let synced = watch_entry_pages(offset("bounds")?, offset("consumed")?);
     let before = process_io().entry_syncs;
     let reply = client
         .call_reviewed(
@@ -33,14 +44,13 @@ async fn signed_grant_syncs_the_reservation_and_the_review_before_reply() -> Hos
             &mut |_| Ok(true),
         )
         .await?;
+    let [reservation, review] = synced();
     assert_eq!(reply.json["status"], "committed");
-    // These are successful main-file syncs on the independent restore
-    // database. Neither space WAL syncs nor rollback journal syncs qualify.
-    assert!(process_io().entry_syncs - before >= 2);
-    let log = rusqlite::Connection::open_with_flags(
-        journal.with_extension("entries"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )?;
+    assert!(reservation > before, "Missing reservation sync");
+    assert!(
+        review > reservation,
+        "Missing separate reviewed-action sync"
+    );
     let (bound, ingress, consumed): (u64, u64, u64) = log.query_row(
         "SELECT (SELECT max(bound) FROM bounds), ingress,
          (SELECT count(*) FROM consumed WHERE consumed IS NOT NULL)

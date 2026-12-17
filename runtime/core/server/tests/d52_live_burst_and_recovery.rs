@@ -1194,7 +1194,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     let (mut second, _) =
         socket::subscription(second, target.0.to_vec(), instance.to_vec(), false, view).await;
     let mut setter = Setter::new(
-        session,
+        session.clone(),
         key(10).public_key(),
         wire::Target {
             instance,
@@ -1207,7 +1207,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     let signer = key(1);
     let args = |text: &str| arguments(&[(0, call::Value::text(&text.into()))].into()).unwrap();
     let t = now();
-    setter
+    let initial = setter
         .edit(&signer, t, [10; 16], 2, 1, args("Initial"))
         .unwrap();
     setter.settled([10; 16]);
@@ -1229,7 +1229,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     )
     .join("space.sqlite");
     let db =
-        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .unwrap();
     let recorded = |id: u8| {
         db.query_row(
@@ -1282,12 +1282,65 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     assert_eq!(pending[0].kind, LiveKind::Provisional);
     let (_, pending) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
     assert_eq!(pending[0].kind, LiveKind::Provisional);
+    // Hold a real signed invocation at snapshot admission on the same
+    // session. Its missing predecessor will produce Busy after maintenance.
+    let mut lookup = wire::Signed::decode(&initial[0]).unwrap();
+    let wire::Body::Invoke(call) = &mut lookup.body else {
+        unreachable!()
+    };
+    let wire::Action::Event(event) = &mut call.action else {
+        unreachable!()
+    };
+    event.after_burst_id = Some([99; 16]);
+    lookup.signature = signer
+        .try_sign(
+            &lookup
+                .payload(session.session_anchor, None, sha256)
+                .unwrap(),
+        )
+        .unwrap()[1952..]
+        .to_vec();
+    let (blocked, waiting) = oneshot::channel();
+    let (paused, ready) = oneshot::channel();
+    let (resume, wait) = std::sync::mpsc::channel();
+    let maintenance = std::thread::spawn(move || {
+        commonfabric_core_store::binding::pause_space_reads_for_test(
+            &path,
+            move || {
+                let _ = blocked.send(());
+            },
+            || {
+                paused.send(()).unwrap();
+                wait.recv_timeout(LIMIT).unwrap();
+            },
+        )
+        .unwrap()
+    });
+    timeout(LIMIT, ready).await.unwrap().unwrap();
+    browser
+        .send(Message::Binary(lookup.encode().unwrap().into()))
+        .await
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = receive(&mut browser) => panic!("Sender received a reply before the lookup blocked"),
+        _ = receive(&mut second) => panic!("Preview reverted before the lookup blocked"),
+        signal = waiting => signal.unwrap(),
+    }
     let (_, rollback) = FrameMessage::decode_live(&receive(&mut second).await).unwrap();
     assert_eq!(rollback[0].kind, LiveKind::Reverted);
     let packets = [receive(&mut browser).await, receive(&mut browser).await];
     assert!(packets.iter().any(|b| {
         wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([12; 16]))
     }));
+    assert!(packets.iter().any(|b| {
+        FrameMessage::decode_live(b)
+            .is_ok_and(|(_, changes)| changes.iter().any(|c| c.kind == LiveKind::Reverted))
+    }));
+    resume.send(()).unwrap();
+    maintenance.join().unwrap();
+    let (reply, _) = FrameMessage::decode_batch(&receive(&mut browser).await).unwrap();
+    assert!(matches!(reply.outcomes[0].kind, Outcome::Busy { .. }));
     assert_eq!(recorded(12), 0);
     // The newer writer remains visible when the older burst commits.
     let mut other = Setter::new(
