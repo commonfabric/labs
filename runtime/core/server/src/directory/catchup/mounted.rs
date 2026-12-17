@@ -180,12 +180,22 @@ impl Shared {
         self.refresh_chain(id, self.discover_chain(id)?)
     }
 
+    #[cfg(test)]
+    pub(in crate::directory) fn paused_catch_up(
+        &self,
+        id: SpaceId,
+    ) -> HostResult<impl FnOnce() -> HostResult<()> + '_> {
+        let chain = self.discover_chain(id)?;
+        Ok(move || self.refresh_chain(id, chain))
+    }
+
     pub(super) fn discover_chain(&self, id: SpaceId) -> HostResult<Chain> {
         // Each projection owns its own engine. Refresh shared ancestors once
         // before any consumer opens a snapshot of their output.
         let mut ordered = Vec::new();
         {
             let cold = self.cold.lock().unwrap();
+            let waves = self.waves.lock().unwrap();
             let mut done = BTreeSet::new();
             let mut pending = vec![(id, 0, false)];
             while let Some((space, depth, visited)) = pending.pop() {
@@ -194,6 +204,11 @@ impl Shared {
                 }
                 if depth > MAX_DERIVATION_HOPS {
                     return Err("Invalid cold chain".into());
+                }
+                // Check the whole chain before refreshing any ancestor,
+                // including inputs whose engine has yet to reattach.
+                if space != id && waves.contains_key(&space) {
+                    return Err("Projection writer busy".into());
                 }
                 let Some(hub) = cold.hubs.get(&space) else {
                     continue;
@@ -227,6 +242,10 @@ impl Shared {
             {
                 return Err("Projection rebound during catch-up".into());
             }
+            // A wave can reserve the turn between discovery and acquisition.
+            if self.waves.lock().unwrap().contains_key(&space) {
+                return Err("Projection writer busy".into());
+            }
             self.refresh_bound(
                 space,
                 &hub,
@@ -235,6 +254,59 @@ impl Shared {
             )?;
         }
         Ok(())
+    }
+
+    // Engines are supplied by the host. Until one is attached, only a
+    // committed watermark covering the entire required cut can stand in
+    // for its refresh. Check each rank after its predecessors commit.
+    fn projection_ready(&self, id: SpaceId, inputs: &BTreeSet<SpaceId>) -> HostResult<bool> {
+        if self.cold.lock().unwrap().hubs.contains_key(&id) {
+            return Ok(true);
+        }
+        let open = |space| -> HostResult<_> {
+            let path = crate::directory::layout::locate(&self.root.join("data"), space)?;
+            Ok(ParkedRead::open(path.join("space.sqlite"))?)
+        };
+        for (source, key) in self.catalog.mounted_exports(id)? {
+            if !inputs.contains(&source) {
+                continue;
+            }
+            let Some(mark) = open(id)?.snapshot().watermark(source, key)? else {
+                return Ok(false);
+            };
+            let read = open(source)?;
+            let head = read.head();
+            if mark.source_gen != head.generation
+                || mark.source_batch != head.batch
+                || mark.source_space_pos != head.space_position
+                || mark.export_rev != read.snapshot().export_rev(key)?
+                || mark
+                    .next_clock_ms
+                    .is_some_and(|at| at <= crate::lifecycle::now())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(in crate::directory) async fn wait_projection(
+        &self,
+        id: SpaceId,
+        inputs: &BTreeSet<SpaceId>,
+    ) -> HostResult<()> {
+        loop {
+            let bound = self.projection_bound.notified();
+            if self.projection_ready(id, inputs)? {
+                return Ok(());
+            }
+            #[cfg(test)]
+            self.awaiting_projection.notify_one();
+            tokio::select! {
+                _ = self.stop.cancelled() => return Err("Directory stopped".into()),
+                _ = bound => (),
+            }
+        }
     }
 
     pub(in crate::directory) fn refresh_open(
@@ -246,6 +318,10 @@ impl Shared {
         let hub = self.cold.lock().unwrap().hubs.get(&id).cloned();
         if let Some(hub) = hub {
             self.refresh_bound(id, &hub, Some(slot), inputs)?;
+        } else if let Some(inputs) = inputs
+            && !self.projection_ready(id, inputs)?
+        {
+            return Err("Projection needs its engine".into());
         }
         Ok(())
     }
@@ -291,7 +367,7 @@ impl Directory {
         inputs: Vec<Input>,
         engine: impl ColdEngine + Send + 'static,
     ) -> HostResult<()> {
-        let _turn = self.shared.available(id).ok_or("Projection writer busy")?;
+        let turn = self.shared.available(id).ok_or("Projection writer busy")?;
         let sources = inputs.iter().map(|i| i.source.0).collect::<BTreeSet<_>>();
         if sources.is_empty() || sources.contains(&id) {
             return Err("Invalid cold inputs".into());
@@ -320,9 +396,16 @@ impl Directory {
             nodes: Arc::new(nodes),
             state: Arc::new(Mutex::new((ColdCatchup::default(), engine))),
         });
-        self.shared
-            .catalog
-            .replace_dependencies(id, &[], &exports)?;
+        // Reattaching the same projection preserves its durable trigger
+        // edges. A recovering wave still depends on the recorded exports.
+        if self.shared.catalog.mounted_exports(id)? != exports.iter().copied().collect() {
+            if self.shared.waves.lock().unwrap().contains_key(&id) {
+                return Err("Projection writer busy".into());
+            }
+            self.shared
+                .catalog
+                .replace_dependencies(id, &[], &exports)?;
+        }
         let mut cold = self.shared.cold.lock().unwrap();
         if cold.hubs.contains_key(&id) {
             cold.downstream.retain(|_, ids| {
@@ -342,6 +425,9 @@ impl Directory {
                 metrics: Default::default(),
             })),
         );
+        drop(cold);
+        drop(turn);
+        self.shared.projection_bound.notify_waiters();
         Ok(())
     }
 }

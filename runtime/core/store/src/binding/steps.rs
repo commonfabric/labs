@@ -52,6 +52,13 @@ impl Dictionary {
         };
         let atoms = head("label_atoms")?;
         let classes = head("label_dict")?;
+        if additions.is_empty() {
+            return Ok(Self {
+                prior: [atoms, classes],
+                atoms: vec![],
+                classes: vec![],
+            });
+        }
         let invalid = |_| Error::Format("Invalid migration label");
         let labels = crate::labels::LabelStore::load_db(&db.read_only()).map_err(invalid)?;
         let mut tx = labels.batch_writer(w).map_err(invalid)?;

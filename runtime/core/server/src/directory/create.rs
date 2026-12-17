@@ -177,6 +177,7 @@ impl Live {
         // A deployment can reopen a space with its connectors disabled.
         // Keep the recovery mark until an enabled dispatcher has settled it.
         let dirty = self.application.pending
+            || !self.application.issue_deadlines.is_empty()
             || commonfabric_core_store::outbox::has_pending(self.core.store())?;
         // Both the projection reader and the receipt reader must close before parking.
         drop(self.engine);
@@ -560,6 +561,9 @@ pub(crate) struct Shared {
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
+    pub(super) projection_bound: tokio::sync::Notify,
+    #[cfg(test)]
+    pub(super) awaiting_projection: tokio::sync::Notify,
     pub(super) federation: super::federation::Federation,
     pub(super) waves: Mutex<BTreeMap<SpaceId, Arc<tokio_util::sync::CancellationToken>>>,
     pub(super) failed_effects: Mutex<BTreeSet<SpaceId>>,
@@ -714,7 +718,8 @@ impl Directory {
             }
         }
         let catalog = Catalog::open(&root, import)?;
-        let resume = reconcile(&root, &policy, &effects, &catalog)?;
+        let mut deadlines = Vec::new();
+        let resume = reconcile(&root, &policy, &effects, &catalog, &mut deadlines)?;
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
@@ -727,6 +732,9 @@ impl Directory {
             heads: homes.heads.clone(),
             homes,
             cold,
+            projection_bound: Default::default(),
+            #[cfg(test)]
+            awaiting_projection: Default::default(),
             federation: Default::default(),
             waves: Default::default(),
             published: Default::default(),
@@ -749,6 +757,9 @@ impl Directory {
             _lock: lock,
         });
         shared.recover_rules()?;
+        for (id, ingress, deadline) in deadlines {
+            shared.schedule_issue(id, ingress, deadline, Default::default());
+        }
         for id in resume {
             let host = shared.clone();
             shared.tasks.spawn(async move {
@@ -845,6 +856,7 @@ fn reconcile(
     policy: &CreationPolicy,
     effects: &Registries,
     catalog: &Catalog,
+    deadlines: &mut Vec<(SpaceId, u64, u64)>,
 ) -> HostResult<Vec<SpaceId>> {
     let mut resume = vec![];
     for active in catalog.recovery()? {
@@ -862,6 +874,12 @@ fn reconcile(
                     }
                     let journal = layout::locate(&root.join("restore"), id)?;
                     catalog.recover_revocations(id, &read_restore(&journal)?.revocations)?;
+                    deadlines.extend(
+                        live.application
+                            .issue_deadlines
+                            .iter()
+                            .map(|(&ingress, &at)| (id, ingress, at)),
+                    );
                     let pending = live.application.pending;
                     let dirty = live.park()?;
                     if pending {

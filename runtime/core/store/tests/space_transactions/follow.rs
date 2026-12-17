@@ -1180,13 +1180,34 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         );
     }
     let follow_id = follow(&mut store);
+    // A writer between pages allocates the only new class. The page
+    // reuses it without interning anything in the migration transaction.
+    let mut labels = LabelStore::open(&store).unwrap();
+    let interleaved = labels
+        .write(&mut store, |tx| {
+            tx.intern_class(Label {
+                confidentiality: vec![vec![Atom::User(
+                    SigningKey::from_seed(&[92; 32]).did().to_string(),
+                )]],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+    assert!(interleaved > joined_id);
     assert!(migration.turn(&mut store, 2, |_, mut inputs, _| {
         let mut row = inputs.remove(&key.relation).unwrap();
         assert_eq!(row.id, [34; 32]);
+        row.field_labels.insert(1, interleaved);
         row.fields.insert(1, Value::Int(86));
         Ok(row)
     })?);
     checkpoint(&store, 7)?;
+    assert_eq!(
+        LabelStore::open(&Store::open(&copy)?)
+            .unwrap()
+            .class_shape(interleaved),
+        labels.class_shape(interleaved)
+    );
     let cutover = fresh(&mut store, OWNER, 11, 7);
     submit(&mut store, &event(&cutover), |tx| {
         let Statement::Upgrade(mut record) = upgrade(&server, follow_id, 1).statement else {

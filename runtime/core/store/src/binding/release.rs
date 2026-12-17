@@ -303,23 +303,16 @@ impl ReleaseMigration {
                 }
                 if !changes.is_empty() {
                     apply_page(w, dest, job.schema.layout, &changes)?;
-                    let step = if additions.is_empty() {
-                        steps::Step::Page(
-                            dest.lineage.0,
-                            dest.relation.0,
-                            job.schema.layout,
-                            changes,
-                        )
-                    } else {
-                        let dictionary = steps::Dictionary::append(w, &additions)?;
-                        steps::Step::LabeledPage(
-                            dest.lineage.0,
-                            dest.relation.0,
-                            job.schema.layout,
-                            changes,
-                            dictionary,
-                        )
-                    };
+                    // Even a page that reuses every class can depend on a
+                    // dictionary prefix allocated since the last page.
+                    let dictionary = steps::Dictionary::append(w, &additions)?;
+                    let step = steps::Step::LabeledPage(
+                        dest.lineage.0,
+                        dest.relation.0,
+                        job.schema.layout,
+                        changes,
+                        dictionary,
+                    );
                     step.record(db)?;
                 }
                 Ok(self.scans.is_empty() && self.dirty(db, 1)?.is_none())

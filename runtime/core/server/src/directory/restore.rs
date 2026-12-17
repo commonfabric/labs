@@ -603,6 +603,10 @@ fn install_origins(database: &Path) -> HostResult<()> {
       DROP TRIGGER IF EXISTS remember_deferred_issue_source;
       DROP TRIGGER IF EXISTS remember_issue_source;
       DROP TABLE IF EXISTS issue_scans;
+      CREATE TABLE IF NOT EXISTS deferred_issue_scans(ingress INTEGER PRIMARY KEY, scan BLOB NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS finish_deferred_scan AFTER UPDATE OF outcome ON events
+      WHEN OLD.outcome IS NULL AND NEW.outcome IS NOT NULL AND OLD.retry_key IS NULL
+      BEGIN DELETE FROM deferred_issue_scans WHERE ingress=NEW.ingress; END;
       CREATE TABLE IF NOT EXISTS issue_writers(target BLOB PRIMARY KEY,writer BLOB NOT NULL);
       DROP TRIGGER IF EXISTS consume_issue_writer;
       CREATE TABLE IF NOT EXISTS queued_issues(
@@ -645,6 +649,35 @@ fn install_origins(database: &Path) -> HostResult<()> {
     Ok(())
 }
 
+// The internal event retains the original batch and plan. Its ingress
+// identifies the exact candidates still eligible on a later projection.
+#[derive(Serialize, Deserialize)]
+pub(super) struct DeferredScan {
+    pub writer: super::routing::RuleWriter,
+    pub deadline: u64,
+    pub targets: std::collections::BTreeSet<Vec<u8>>,
+}
+
+pub(super) fn defer_scan(database: &Path, ingress: u64, scan: &DeferredScan) -> HostResult<()> {
+    space_writer(database)?.execute(
+        "INSERT OR REPLACE INTO deferred_issue_scans VALUES(?,?)",
+        params![ingress, rmp_serde::to_vec(scan)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn deferred_scan(database: &Path, ingress: u64) -> HostResult<Option<DeferredScan>> {
+    use rusqlite::OptionalExtension;
+    let bytes: Option<Vec<u8>> = reader(database)?
+        .query_row(
+            "SELECT scan FROM deferred_issue_scans WHERE ingress=?",
+            [ingress],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(bytes.map(|b| rmp_serde::from_slice(&b)).transpose()?)
+}
+
 /// Pin a marker before checking the interval budget. Later scans may
 /// observe the same key but cannot substitute their own authority.
 pub(super) fn issue_writers(
@@ -653,7 +686,7 @@ pub(super) fn issue_writers(
     cause: Option<i64>,
     writer: &super::routing::RuleWriter,
     targets: impl Iterator<Item = EventTarget>,
-) -> HostResult<Vec<super::routing::RuleWriter>> {
+) -> HostResult<Vec<(super::routing::RuleWriter, bool)>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
     let mut writers = Vec::new();
@@ -678,12 +711,17 @@ pub(super) fn issue_writers(
                 )?;
             }
         }
-        let stored: Vec<u8> = tx.query_row(
-            "SELECT writer FROM issue_writers WHERE target=?",
-            [key],
-            |r| r.get(0),
+        // Even the same principal can have several cuts in flight. A
+        // response scan cannot take ownership of an earlier rule cause.
+        let (stored, owns): (Vec<u8>, bool) = tx.query_row(
+            "SELECT writer,
+                NOT EXISTS(SELECT 1 FROM issue_sources WHERE target=?1 AND source IS NOT ?2)
+                AND NOT EXISTS(SELECT 1 FROM queued_issues WHERE target=?1 AND cause IS NOT ?3)
+             FROM issue_writers WHERE target=?1",
+            params![key, batch, cause],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        writers.push(rmp_serde::from_slice(&stored)?);
+        writers.push((rmp_serde::from_slice(&stored)?, owns));
     }
     tx.commit()?;
     Ok(writers)
@@ -1203,8 +1241,14 @@ mod tests {
                 &writer,
                 markers.into_iter().map(target),
             )?;
-            assert_eq!(writers[0].actor.0, [10; 32]);
-            assert!(writers.iter().skip(1).all(|w| w == &writer));
+            assert_eq!(writers[0].0.actor.0, [10; 32]);
+            assert_eq!(writers[0].1, batch == 10);
+            assert!(
+                writers
+                    .iter()
+                    .skip(1)
+                    .all(|(w, owns)| *owns && w == &writer)
+            );
             db.execute(
                 "UPDATE events SET outcome=? WHERE ingress=?",
                 params![b"delivered", batch + 1],

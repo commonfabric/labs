@@ -64,8 +64,12 @@ pub(super) struct Worker {
     // The queue takes ownership of this core when its first session joins.
     pub space: RefCell<Option<ExecSpaceCore>>,
     page: RefCell<Option<reads::SharedPage>>,
-    // Only a contiguous row batch can carry a destination check forward.
+    pub(super) writer: std::sync::Weak<Peer>,
+    #[cfg(test)]
+    pub(super) issue_time: Option<u64>,
+    pub(super) issue_deadlines: BTreeMap<u64, u64>,
     pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
+    // Only a contiguous row batch can carry a destination check forward.
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
     executable: RefCell<BTreeMap<PlanHash, Executable>>,
@@ -243,6 +247,10 @@ impl Worker {
         Ok(Self {
             space: RefCell::new(Some(core)),
             response_writer: None,
+            writer: Default::default(),
+            issue_deadlines: Default::default(),
+            #[cfg(test)]
+            issue_time: None,
             changed: None,
             page: Default::default(),
             assets: Default::default(),

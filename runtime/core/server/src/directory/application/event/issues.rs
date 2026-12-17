@@ -1,9 +1,19 @@
 //! Evaluate trigger queries with the causing session's projection. Marker
 //! rows and handler writes share the sequencer transaction.
 use super::*;
-use crate::directory::routing::RuleWriter;
+use crate::directory::{
+    restore::{self, DeferredScan},
+    routing::RuleWriter,
+};
 use commonfabric_core_exec::{issues::Candidates, outbox::idempotency_key};
 use commonfabric_core_store::schema::Value as Stored;
+use std::collections::BTreeSet;
+
+struct LocalScan {
+    batch: u64,
+    retained: Option<DeferredScan>,
+    deferred: BTreeSet<Vec<u8>>,
+}
 
 impl super::super::Read {
     pub(in crate::directory) fn user_issues(
@@ -56,7 +66,10 @@ impl Live {
         {
             return Ok(false);
         }
-        let handler = if peer.is_some_and(|p| !p.verified.unrestricted()) {
+        let handler = if RuleWriter::new(PrincipalId(source.principal), peer)
+            .session
+            .is_some()
+        {
             RESTRICTED_SCAN
         } else {
             ISSUE_SCAN
@@ -68,7 +81,16 @@ impl Live {
     /// Complete the scan only after all its marker transactions commit.
     /// A restart partway through skips every already materialized key.
     pub(in crate::directory) fn drain_issues(
+        self,
+        peer: Option<&Peer>,
+        settings: &CreationPolicy,
+    ) -> HostResult<(Self, bool)> {
+        self.drain_issue_scan(None, peer, settings)
+    }
+
+    pub(in crate::directory) fn drain_issue_scan(
         mut self,
+        retry: Option<u64>,
         peer: Option<&Peer>,
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool)> {
@@ -80,15 +102,41 @@ impl Live {
             if !matches!(target.handler, ISSUE_SCAN | RESTRICTED_SCAN) {
                 continue;
             }
+            let ingress = event.ingress();
+            if retry.is_some_and(|id| id != ingress)
+                || retry.is_none() && self.application.issue_deadlines.contains_key(&ingress)
+            {
+                continue;
+            }
+            let retained = restore::deferred_scan(self.core.store().path(), ingress)?;
+            if let Some(scan) = &retained
+                && retry.is_none()
+            {
+                self.application
+                    .issue_deadlines
+                    .insert(ingress, scan.deadline);
+                continue;
+            }
             let actor = event.principal();
             let batch = entry.causing_batch.ok_or("Missing issue source")?;
+            let mut scan = LocalScan {
+                batch,
+                retained,
+                deferred: Default::default(),
+            };
             let hash = PlanHash(target.owning_row.ok_or("Missing issue plan")?);
             let key = commonfabric_core_ir::identity::Id::from_bytes(target.instance);
             let peer = peer.filter(|p| p.session.principal == actor);
+            let writer = RuleWriter::new(actor, peer);
             let installed = installation(&mut self.reader.borrow_mut(), key, actor, hash)?;
             let mut outcome = "refused";
             if let Some(installed) = installed
-                && (target.handler == ISSUE_SCAN || peer.is_some())
+                && scan.retained.as_ref().is_none_or(|s| s.writer == writer)
+                && (target.handler == ISSUE_SCAN
+                    || peer.is_some_and(|p| {
+                        p.access(&self).is_some_and(Role::can_write)
+                            && p.verified.live(now()).is_ok()
+                    }))
                 && self.core.role(actor).is_some_and(Role::can_write)
             {
                 self = self.prepare_actor(actor, target.instance, &installed, settings)?;
@@ -99,18 +147,45 @@ impl Live {
                     actor,
                     (target.instance, &installed),
                     None,
-                    (Some(batch), None),
+                    (Some(&mut scan), None),
                     settings,
                 )?;
                 changed |= fired;
+                if let Some(deadline) = deferred {
+                    restore::defer_scan(
+                        self.core.store().path(),
+                        ingress,
+                        &DeferredScan {
+                            writer,
+                            deadline,
+                            targets: scan.deferred,
+                        },
+                    )?;
+                    self.application.issue_deadlines.insert(ingress, deadline);
+                    if let Some(directory) = self.application.directory.upgrade() {
+                        directory.schedule_issue(
+                            self.core.space_id(),
+                            ingress,
+                            deadline,
+                            self.application.writer.clone(),
+                        );
+                    }
+                }
                 if fired {
+                    if retry.is_some() {
+                        self.application.response_writer = Some(actor);
+                    }
                     self.publish_response(target.instance)?;
+                    if retry.is_some() {
+                        self.application.response_writer = None;
+                    }
                 }
                 if deferred.is_some() {
                     continue;
                 }
                 outcome = "delivered";
             }
+            self.application.issue_deadlines.remove(&ingress);
             let mut store = self.core.into_store()?;
             store.write(|w| {
                 commonfabric_core_store::events::complete_internal(
@@ -276,9 +351,10 @@ impl Live {
         actor: PrincipalId,
         (instance, installed): ([u8; 32], &InstancePlan),
         view: Option<ViewId>,
-        (source, cause): (Option<u64>, Option<i64>),
+        (mut local, cause): (Option<&mut LocalScan>, Option<i64>),
         settings: &CreationPolicy,
     ) -> HostResult<(Self, bool, Option<u64>)> {
+        let source = local.as_ref().map(|scan| scan.batch);
         let mut retry = None;
         let plan = &installed.plan;
         let verified =
@@ -339,6 +415,8 @@ impl Live {
                     relation: RelationId(id.0),
                 };
                 let time = now() as i64;
+                #[cfg(test)]
+                let time = self.application.issue_time.map_or(time, |at| at as i64);
                 let interval = rule.budget.interval_seconds.saturating_mul(1000);
                 let window = time as u64 / interval;
                 // VIEW-69 charges independent intervals for each trigger
@@ -383,6 +461,15 @@ impl Live {
                         handler: rule.handler.0,
                         owning_row: Some(marker),
                     };
+                    // Filter before pinning a writer. A later commit may
+                    // have introduced new keys in this same query.
+                    if local
+                        .as_ref()
+                        .and_then(|scan| scan.retained.as_ref())
+                        .is_some_and(|scan| !scan.targets.contains(&target.encode()))
+                    {
+                        continue;
+                    }
                     unmarked.push((target, marker, row_owner, arg, shape));
                 }
                 if unmarked.is_empty() {
@@ -395,15 +482,18 @@ impl Live {
                     &RuleWriter::new(actor, peer),
                     unmarked.iter().map(|(target, ..)| *target),
                 )?;
-                for ((target, marker, row_owner, arg, shape), writer) in
+                for ((target, marker, row_owner, arg, shape), (writer, owns)) in
                     unmarked.into_iter().zip(writers)
                 {
-                    if writer != RuleWriter::new(actor, peer) {
+                    if !owns || writer != RuleWriter::new(actor, peer) {
                         continue;
                     }
                     let used = usage.entry(shape.clone()).or_default();
                     if *used >= rule.budget.effects as usize {
                         // The cause owns this key until a later interval or refusal.
+                        if let Some(scan) = local.as_mut() {
+                            scan.deferred.insert(target.encode());
+                        }
                         let deadline = (window + 1).saturating_mul(interval);
                         retry = retry.into_iter().chain([deadline]).min();
                         continue;

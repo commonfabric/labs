@@ -108,6 +108,10 @@ impl Catalog {
                 source_space BLOB,export_key BLOB,consumer BLOB,
                 PRIMARY KEY(source_space,export_key,consumer)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS mounted_exports ON export_consumers(consumer);
+            CREATE TABLE IF NOT EXISTS rule_intents(
+                consumer BLOB NOT NULL, source BLOB NOT NULL, generation INTEGER NOT NULL,
+                position INTEGER NOT NULL, writer BLOB NOT NULL,
+                UNIQUE(consumer,source,generation,position));
             CREATE TABLE IF NOT EXISTS rule_queue(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
                 generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
@@ -208,6 +212,10 @@ impl Catalog {
         tx.execute("DELETE FROM active WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM rule_queue WHERE consumer=?1 OR source=?1",
+            [id],
+        )?;
+        tx.execute(
+            "DELETE FROM rule_intents WHERE consumer=?1 OR source=?1",
             [id],
         )?;
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
@@ -563,6 +571,25 @@ impl Catalog {
         )?)
     }
 
+    pub(super) fn mounted_exports(
+        &self,
+        consumer: SpaceId,
+    ) -> HostResult<BTreeSet<(SpaceId, ExportKey)>> {
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT source_space,export_key FROM export_consumers WHERE consumer=?",
+        )?;
+        let mut rows = stmt.query([consumer])?;
+        let mut exports = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            exports.insert((
+                row.get(0)?,
+                rmp_serde::from_slice(&row.get::<_, Vec<u8>>(1)?)?,
+            ));
+        }
+        Ok(exports)
+    }
+
     pub fn replace_dependencies(
         &self,
         consumer: SpaceId,
@@ -608,9 +635,32 @@ impl Catalog {
         let mut db = self.db();
         let tx = db.transaction()?;
         for target in targets {
-            tx.execute("INSERT INTO rule_queue(consumer,source,generation,position,writer) VALUES(?,?,?,?,?)
+            tx.execute("INSERT INTO rule_intents(consumer,source,generation,position,writer) VALUES(?,?,?,?,?)
                 ON CONFLICT(consumer,source,generation,position) DO NOTHING",params![target,source,cut.0,cut.1,bytes])?;
         }
+        // The intent survives a failed queue insertion. Keep the first
+        // writer even if another notification retries the same cut.
+        tx.commit()?;
+        Self::enqueue_intents(&mut db, Some(source))
+    }
+
+    pub(super) fn recover_intents(&self) -> HostResult<()> {
+        Self::enqueue_intents(&mut self.db(), None)
+    }
+
+    fn enqueue_intents(db: &mut Connection, source: Option<SpaceId>) -> HostResult<()> {
+        let tx = db.transaction()?;
+        tx.execute(
+            "INSERT INTO rule_queue(consumer,source,generation,position,writer)
+             SELECT consumer,source,generation,position,writer FROM rule_intents
+             WHERE ?1 IS NULL OR source=?1 ORDER BY rowid
+             ON CONFLICT(consumer,source,generation,position) DO NOTHING",
+            [source],
+        )?;
+        tx.execute(
+            "DELETE FROM rule_intents WHERE ?1 IS NULL OR source=?1",
+            [source],
+        )?;
         tx.commit()?;
         Ok(())
     }
