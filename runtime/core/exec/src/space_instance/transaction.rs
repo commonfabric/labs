@@ -54,7 +54,7 @@ impl SpaceInstance {
 pub(super) struct Invocation {
     pub entry: AdmittedEvent,
     call: Call,
-    pub(super) signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    pub(super) signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
     space: [u8; 32],
     time: i64,
     admission: ReadAdmission,
@@ -115,7 +115,7 @@ impl SpaceInstance {
     pub fn set_authenticated_call(
         &mut self,
         call: Call,
-        signer: Option<commonfabric_core_identity::PublicKey>,
+        signer: Option<commonfabric_core_store::signers::SignedBy>,
     ) {
         self.call = Some(call);
         self.signer = signer.map(Box::new);

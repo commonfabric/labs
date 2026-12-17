@@ -30,6 +30,7 @@ pub use install::{
 };
 mod links;
 pub(crate) trait DirectoryLinks: Send + Sync {
+    fn busy(&self) -> bool;
     fn inside(&self, store: &Store, handle: [u8; 32]) -> Option<String>;
     fn outside(&self, url: &str) -> bool;
 }
@@ -1301,6 +1302,7 @@ impl BrowserBindings {
         let subscription = subscription(request, row)?;
         let mut demand = Demand::new(&self.assets, plan, subscription.clone(), &policy)?;
         demand.request_id = request.request_id;
+        demand.parameters.clone_from(&request.parameters);
         demand.role_revision = self.publication.role_revision;
         if let Some(peer) = self.peers.get(&actor.id) {
             for other in peer
@@ -2729,6 +2731,49 @@ pub struct ExecSpaceCore<B = BrowserBindings> {
 }
 
 impl ExecSpaceCore {
+    pub(crate) fn delivered_file(
+        &self,
+        session: SessionId,
+        at: &crate::directory::files::Location,
+    ) -> Option<(SubscribeMessage, commonfabric_core_store::schema::BlobRef)> {
+        let peer = self.bindings.peers.get(&session)?;
+        peer.demand.iter().find_map(|(&sub, demand)| {
+            let s = &demand.subscription;
+            if s.instance != at.instance {
+                return None;
+            }
+            let file = crate::directory::application::delivered_file(
+                &peer.recipient,
+                sub,
+                at,
+                s.view,
+                false,
+            )?;
+            Some((
+                SubscribeMessage {
+                    sub_id: sub,
+                    request_id: demand.request_id,
+                    space: s.space.clone(),
+                    instance: s.instance.clone(),
+                    view: s.view.0,
+                    parameters: demand.parameters.clone(),
+                    window: crate::protocol::ViewWindow {
+                        cursor: s
+                            .window
+                            .after
+                            .map(|id| id.as_bytes().to_vec())
+                            .unwrap_or_default(),
+                        count: s.window.count?,
+                    },
+                    held_plan_hashes: vec![],
+                    positions: None,
+                    include_changes: false,
+                },
+                file.clone(),
+            ))
+        })
+    }
+
     /// A missing peer after the final unsubscribe needs one empty replacement.
     /// An unchanged peer needs no label dictionary or materialized world.
     pub(crate) fn presence_updates(

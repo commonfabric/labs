@@ -2325,7 +2325,15 @@ fn save_source_fixture(
     }];
     let record = files.record("build-17").unwrap();
     let install = SourceInstall::new(entry, 10, &plans, &record, &files).unwrap();
-    let result = sequencer.save_source(install.with_signer(signer), None);
+    let result = sequencer.save_source(
+        install.with_signer(signer.map(|key| {
+            Box::new(commonfabric_core_store::signers::SignedBy {
+                key: *key,
+                signature: vec![7; commonfabric_core_identity::SIGNATURE_LEN],
+            })
+        })),
+        None,
+    );
     (store, result)
 }
 
@@ -2421,6 +2429,10 @@ fn t_store_24_source_backfill_replay_and_key_relabel_use_only_each_index_key() {
     for db in [&store, &copy] {
         let batch = record(db, pos.generation, pos.batch);
         let id = batch.events[0].signer_id.unwrap();
+        assert_eq!(
+            batch.events[0].signature,
+            Some(vec![7; commonfabric_core_identity::SIGNATURE_LEN])
+        );
         assert_eq!(
             db.read(|snapshot| commonfabric_core_store::signers::by_id(snapshot, id))
                 .unwrap(),

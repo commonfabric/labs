@@ -219,6 +219,53 @@ async fn row_tab(addr: std::net::SocketAddr, instance: [u8; 32], view: u32) -> s
 }
 
 #[tokio::test]
+async fn a_bound_unexported_open_handler_uses_its_directory_mount() {
+    let data = tempfile::tempdir().unwrap();
+    let (lock, plan, hash) = seed(
+        data.path(),
+        7,
+        r#"
+import {pattern,handler,open,UI,type Default,type PatternState} from "@commonfabric/pattern-language";
+type State={rooms:Default<{title:string}[],[]>};
+const add=handler<void,State>((_,s)=>{
+ s.rooms.push({title:"Room"});
+ const room=s.rooms.at(-1);
+ if(room===undefined)throw new Error("Room absent");
+ return open(room);
+});
+export const Board=pattern((s:PatternState<State>)=>({
+ [UI]:<div><button onClick={add(s)}>Add</button>{s.rooms.map(room=><a href={room}>{room.title}</a>)}</div>
+}));
+"#,
+        &[1],
+    );
+    let handler = lock.handlers.active["entry#add"];
+    assert!(plan.interface.opened_handlers.contains(&HandlerId(handler)));
+    assert!(plan.handlers[&HandlerId(handler)].exported_verb.is_none());
+    let (addr, stop, task) = installed::serve(data.path()).await;
+    let (mut browser, _) = socket::connect_view(
+        addr,
+        7,
+        hash,
+        1,
+        false,
+        lock.views.active["entry#Board.[UI]"],
+    )
+    .await;
+    bump(&mut browser, hash, handler, 8).await;
+    let ServerMessage::Frame(frame) = socket::receive(&mut browser).await else {
+        panic!()
+    };
+    assert!(
+        matches!(&frame.replies[0].kind, Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{result:call::Shown::Value(call::Value::Ref(_)),..})),
+        "{frame:?}"
+    );
+    drop(browser);
+    stop.send(()).unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn row_writes_and_browser_writes_keep_the_same_subscriptions() {
     let data = tempfile::tempdir().unwrap();
     let (lock, plan, hash) = seed(data.path(), 7, COUNTER, &[1, 2]);
@@ -293,7 +340,7 @@ fn wish_and_session_windows_are_bounded_for_author_and_peer() {
     assert_eq!(records.len(), 19);
     for (index, record) in records.iter().enumerate() {
         let limit = match index {
-            0 => 50,
+            0 => 54,
             1..=16 => 4,
             _ => 24,
         };

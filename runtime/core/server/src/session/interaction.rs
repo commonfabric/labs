@@ -15,8 +15,15 @@ use super::Lease;
 /// A socket dispatches one invocation at a time. Preserve the authenticated
 /// envelope separately from the optional evidence for a reviewed action.
 pub(crate) enum Evidence {
-    Event(Box<EventMessage>, Vec<u8>),
-    Save(Vec<u8>),
+    Event(Box<EventMessage>, InvocationProof),
+    Save(Vec<u8>, Vec<u8>),
+}
+
+pub(crate) struct InvocationProof {
+    pub envelope: Vec<u8>,
+    pub signature: Vec<u8>,
+    pub seal: bool,
+    pub render_deadline: Option<u64>,
 }
 
 impl super::chain::Verified {
@@ -27,16 +34,49 @@ impl super::chain::Verified {
         self.signed(event, |_| *self.public_key)
     }
 
-    pub(crate) fn signed_bytes(&self, event: &EventMessage) -> Option<Vec<u8>> {
-        self.signed(event, |bytes| bytes.to_vec())
-    }
-
-    pub(crate) fn save_signer(&self, id: &[u8]) -> Option<commonfabric_core_identity::PublicKey> {
+    pub(crate) fn sealing(&self, id: &[u8]) -> bool {
         let guard = self.invocation.lock().expect("socket invocation");
-        matches!(guard.as_ref(), Some(Evidence::Save(key)) if key == id).then(|| *self.public_key)
+        matches!(guard.as_ref(),Some(Evidence::Event(event,proof)) if event.client_event_id==id && proof.seal)
     }
 
-    fn signed<T>(&self, event: &EventMessage, select: impl FnOnce(&[u8]) -> T) -> Option<T> {
+    pub(crate) fn render_deadline(&self, event: &EventMessage) -> Option<u64> {
+        self.signed(event, |proof| proof.render_deadline).flatten()
+    }
+
+    pub(crate) fn signed_bytes(&self, event: &EventMessage) -> Option<Vec<u8>> {
+        self.signed(event, |proof| proof.envelope.clone())
+    }
+
+    pub(crate) fn invocation_proof(
+        &self,
+        event: &EventMessage,
+    ) -> Option<commonfabric_core_store::signers::SignedBy> {
+        self.signed(event, |proof| self.proof(proof.signature.clone()))
+    }
+
+    fn proof(&self, signature: Vec<u8>) -> commonfabric_core_store::signers::SignedBy {
+        commonfabric_core_store::signers::SignedBy {
+            key: *self.public_key,
+            signature,
+        }
+    }
+
+    pub(crate) fn save_signer(
+        &self,
+        id: &[u8],
+    ) -> Option<commonfabric_core_store::signers::SignedBy> {
+        let guard = self.invocation.lock().expect("socket invocation");
+        let Evidence::Save(key, signature) = guard.as_ref()? else {
+            return None;
+        };
+        (key == id).then(|| self.proof(signature.clone()))
+    }
+
+    fn signed<T>(
+        &self,
+        event: &EventMessage,
+        select: impl FnOnce(&InvocationProof) -> T,
+    ) -> Option<T> {
         let guard = self.invocation.lock().expect("socket invocation");
         let Evidence::Event(original, bytes) = guard.as_ref()? else {
             return None;
@@ -77,6 +117,7 @@ pub(crate) enum Invocation {
     Save(SourceMessage),
 }
 pub(crate) struct VerifiedEvent {
+    pub signature: Vec<u8>,
     pub review: Option<Box<commonfabric_core_kernel::trusted::interaction::Review>>,
     pub request_id: u32,
     pub message: Invocation,
@@ -161,6 +202,7 @@ impl Sequences {
             options.branch = i.branch;
             options.client_event_id = Some(i.client_event_id.clone());
             return Some(VerifiedEvent {
+                signature: signed.signature,
                 request_id: signed.request_id,
                 review: None,
                 message: Invocation::Save(msg),
@@ -181,6 +223,7 @@ impl Sequences {
             return None;
         }
         Some(VerifiedEvent {
+            signature: signed.signature,
             request_id: signed.request_id,
             review: match &event.authority {
                 Authority::Reviewed(r) => Some(r.clone()),

@@ -82,6 +82,7 @@ struct Hub {
 
 pub(in crate::directory) struct Mounted {
     sweep: IdleSweep,
+    inputs: BTreeMap<SpaceId, BTreeSet<SpaceId>>,
     downstream: BTreeMap<SpaceId, BTreeSet<SpaceId>>,
     hubs: BTreeMap<SpaceId, Arc<Mutex<Hub>>>,
 }
@@ -89,6 +90,7 @@ impl Mounted {
     pub(in crate::directory) fn new() -> HostResult<Self> {
         Ok(Self {
             sweep: IdleSweep::configured(1, 1)?,
+            inputs: Default::default(),
             downstream: Default::default(),
             hubs: Default::default(),
         })
@@ -142,8 +144,33 @@ impl Mounted {
 
 impl Shared {
     pub(in crate::directory) fn catch_up(&self, id: SpaceId) -> HostResult<()> {
-        let hub = self.cold.lock().unwrap().hubs.get(&id).cloned();
-        if let Some(hub) = hub {
+        // Each projection owns its own engine. Refresh shared ancestors once
+        // before any consumer opens a snapshot of their output.
+        let mut ordered = Vec::new();
+        {
+            let cold = self.cold.lock().unwrap();
+            let mut done = BTreeSet::new();
+            let mut pending = vec![(id, 0, false)];
+            while let Some((space, depth, visited)) = pending.pop() {
+                if done.contains(&space) {
+                    continue;
+                }
+                if depth > MAX_DERIVATION_HOPS {
+                    return Err("Invalid cold chain".into());
+                }
+                let Some(hub) = cold.hubs.get(&space) else {
+                    continue;
+                };
+                if visited {
+                    ordered.push(hub.clone());
+                    done.insert(space);
+                } else {
+                    pending.push((space, depth, true));
+                    pending.extend(cold.inputs[&space].iter().map(|&s| (s, depth + 1, false)));
+                }
+            }
+        }
+        for hub in ordered {
             let mut hub = hub.lock().unwrap();
             // Dropping the permit interrupts a paused worker. The state
             // mutex serializes the foreground read behind any in-flight unit.
@@ -203,6 +230,7 @@ impl Directory {
                 !ids.is_empty()
             });
         }
+        cold.inputs.insert(id, sources.clone());
         for source in sources {
             cold.downstream.entry(source).or_default().insert(id);
         }

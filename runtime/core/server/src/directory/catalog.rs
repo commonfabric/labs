@@ -609,8 +609,15 @@ impl Catalog {
                 |r| r.get::<_, Vec<u8>>(0),
             )
             .optional()?;
+        let mut merged;
+        let mut w = w;
         if let Some(bytes) = prior {
             let old: RuleWatch = rmp_serde::from_slice(&bytes)?;
+            if require_existing && old.same_watch(w) {
+                merged = w.clone();
+                merged.advance_from(&old);
+                w = &merged;
+            }
             if old.latest_state != w.latest_state
                 || old.source_gen > w.source_gen
                 || old.acked_by_gen.iter().any(|(g, a)| {
@@ -686,6 +693,27 @@ impl super::Directory {
 }
 
 impl Catalog {
+    // Registration identity is stable while acknowledgments advance.
+    pub(super) fn registered_watch(
+        &self,
+        peer: SpaceId,
+        watch: &RuleWatch,
+    ) -> HostResult<Option<RuleWatch>> {
+        let bytes = self
+            .db()
+            .query_row(
+                "SELECT registration FROM rule_watches
+             WHERE peer=? AND source_space=? AND consumer=? AND watch=? AND upstream=1",
+                params![peer, watch.source_space, watch.consumer, watch.watch],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        Ok(bytes
+            .map(|b| rmp_serde::from_slice::<RuleWatch>(&b))
+            .transpose()?
+            .filter(|current| current.same_watch(watch)))
+    }
+
     pub fn source_watches(&self, source: SpaceId) -> HostResult<Vec<(SpaceId, RuleWatch)>> {
         let db = self.db();
         let mut stmt = db.prepare(

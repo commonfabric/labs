@@ -110,8 +110,16 @@ fn submit(
 ) -> Result<()> {
     let mut seq = Sequencer::open(store, BatchLimits::default())?;
     seq.store().take_work();
+    let proof = commonfabric_core_store::signers::SignedBy {
+        key: [6; 1952],
+        signature: vec![8; commonfabric_core_identity::SIGNATURE_LEN],
+    };
+    let signed = SpaceEvent {
+        signer: Some(&proof),
+        ..*call
+    };
     let report = seq.submit_space(
-        call,
+        &signed,
         EventOverlay::new(EventOutcome::Accepted(vec![])),
         BatchOptions::default(),
         apply,
@@ -126,6 +134,12 @@ fn submit(
         .read(|s| read_batch(s, report.durable.generation, report.durable.batch))?
         .unwrap();
     assert_eq!(batch.events[0].outcome, *outcome);
+    assert_eq!(batch.events[0].signature.as_ref(), Some(&proof.signature));
+    let id = batch.events[0].signer_id.unwrap();
+    assert_eq!(
+        store.read(|s| commonfabric_core_store::signers::by_id(s, id))?,
+        Some(proof.key)
+    );
     let EventOutcome::Invocation {
         receipt,
         applied: true,

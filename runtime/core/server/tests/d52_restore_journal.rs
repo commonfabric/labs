@@ -201,6 +201,18 @@ async fn t_call_11_restore_replays_authority_and_receipts_without_another_ingres
         ..Default::default()
     })
     .unwrap();
+    let (_, standard) =
+        ServerMessage::decode_restore(&exchange(&mut owner, first.clone()).await).unwrap();
+    assert_eq!(standard.journal_gap_gen, None);
+    let (mut owner, _) = open_features(
+        server.addr,
+        1,
+        vec![],
+        None,
+        vec![],
+        vec!["base".into(), "restore-gap".into()],
+    )
+    .await;
     let (_, restore) = ServerMessage::decode_restore(&exchange(&mut owner, first).await).unwrap();
     assert_eq!(
         (restore.generation, restore.journal_gap_gen),

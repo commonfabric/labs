@@ -3,6 +3,13 @@
 use crate::binding::{Database, Error, Result, Snapshot, Writer};
 use commonfabric_core_identity::PublicKey;
 
+/// Authenticated session proof carried through admission to the batch writer.
+#[derive(Clone)]
+pub struct SignedBy {
+    pub key: PublicKey,
+    pub signature: Vec<u8>,
+}
+
 fn exists(db: &Database) -> Result<bool> {
     Ok(!db
         .query(

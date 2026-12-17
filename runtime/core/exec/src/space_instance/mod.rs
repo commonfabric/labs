@@ -86,7 +86,7 @@ pub struct SpaceInstance {
     changes: Vec<MembershipChange>,
     subjects: BTreeSet<Subject>,
     call: Option<Call>,
-    signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
     fenced: bool,
 }
 

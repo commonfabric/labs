@@ -83,7 +83,7 @@ impl Peer {
     pub fn rule_watch(&self, w: &RuleWatch) -> Outcome<RuleWake> {
         decode(&self.send(Kind::RuleWatch, encode(w)?)?.wait()?)
     }
-    pub(super) fn rule_wake(&self, w: &RuleWake) -> Outcome<RuleWatch> {
+    pub(crate) fn rule_wake(&self, w: &RuleWake) -> Outcome<RuleWatch> {
         decode(&self.send(Kind::RuleWake, encode(w)?)?.wait()?)
     }
     pub fn role_check(&self, q: &RoleCheck) -> Outcome<RoleLease> {

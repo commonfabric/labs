@@ -791,7 +791,7 @@ impl SpaceInstance {
         &mut self,
         session: Session,
         request: SaveRequest<'_>,
-        signer: Option<commonfabric_core_identity::PublicKey>,
+        signer: Option<commonfabric_core_store::signers::SignedBy>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
         self.save_as(session.principal, request, signer.map(Box::new), compile)
@@ -801,7 +801,7 @@ impl SpaceInstance {
         &mut self,
         actor: PrincipalId,
         request: SaveRequest<'_>,
-        signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+        signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
         compile: impl FnOnce() -> std::result::Result<CompiledSave<'a>, Vec<String>>,
     ) -> Result<SaveResult> {
         self.owner(actor)?;

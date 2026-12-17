@@ -435,7 +435,7 @@ impl Live {
                 created: m.created_at_ms as i64,
                 provenance: peer.provenance(),
             },
-            peer.verified.invocation_signer(m),
+            peer.verified.invocation_proof(m),
         );
         let result = self.execute_space(peer, m, branch, compiled, presented);
         self.core.set_call(None);
@@ -464,7 +464,7 @@ impl Live {
                         created: m.created_at_ms as i64,
                         provenance: peer.provenance(),
                     },
-                    peer.verified.invocation_signer(m),
+                    peer.verified.invocation_proof(m),
                 );
                 let refusal = self.core.refuse(actor, verb, class, now() as i64);
                 self.core.set_call(None);

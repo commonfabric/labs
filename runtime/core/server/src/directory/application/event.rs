@@ -55,7 +55,7 @@ pub(super) enum Input<'a> {
     Response(&'a ResponseEvent),
 }
 
-type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
+pub(in crate::directory) type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
 impl Live {
     fn local_setter_rows(
@@ -115,6 +115,7 @@ impl Live {
         peer: &Peer,
         m: &EventMessage,
         settings: &CreationPolicy,
+        prefix: &Prefix,
     ) -> Option<(RelationKey, Row)> {
         let (instance, installed, handler, role) = self.authorize(peer, m, None)?;
         let actor = peer.session.principal;
@@ -196,7 +197,7 @@ impl Live {
                     &queued,
                     &self.application.effects,
                     true,
-                    Some(&Prefix::new()),
+                    Some(prefix),
                 )
             })
             .ok()?
@@ -1549,8 +1550,8 @@ impl Execution<'_> {
             if installed.ui.is_none() {
                 return Err(ReasonClass::Evidence);
             }
-            let action =
-                crate::directory::gesture::challenge(peer, message).ok_or(ReasonClass::Evidence)?;
+            let action = crate::directory::gesture::challenge(peer, message)
+                .ok_or_else(|| review_failure(peer, message))?;
             let live = self.live.ok_or(ReasonClass::Evidence)?;
             let source = if share {
                 super::windows::Review::Shared(installed.hash, &mut projection)
@@ -1684,8 +1685,8 @@ impl Execution<'_> {
                         .as_ref()
                         .map(|(_, t)| (t, installed.hash, handler, event.ingress)),
                 )
-                .map_err(|_| ReasonClass::Evidence)?
-                .ok_or(ReasonClass::Evidence)?;
+                .map_err(|_| review_failure(peer, message))?
+                .ok_or_else(|| review_failure(peer, message))?;
                 let consumed = ConsumedClaim {
                     class: self.application.public,
                     id,
@@ -3375,6 +3376,13 @@ impl Live {
     }
 }
 
+// A signed review passed the socket's render check before admission.
+// Its delivery can expire while queued or while preparing the write.
+fn review_failure(peer: &Peer, message: &EventMessage) -> ReasonClass {
+    writer_refusal(true, peer.verified.render_deadline(message), now())
+        .unwrap_or(ReasonClass::Evidence)
+}
+
 fn invocation(
     generation: u64,
     m: &EventMessage,
@@ -3391,6 +3399,32 @@ fn invocation(
         }),
         applied,
     }
+}
+
+fn writer_refusal(authorized: bool, deadline: Option<u64>, at: u64) -> Option<ReasonClass> {
+    if !authorized {
+        return Some(ReasonClass::Policy);
+    }
+    deadline
+        .is_some_and(|end| at > end)
+        .then_some(ReasonClass::StaleRender)
+}
+
+#[test]
+fn review_expiring_in_the_writer_queue_requests_a_fresh_render() {
+    let rendered = 125;
+    let validity = 60_000;
+    let deadline = Some(rendered + validity);
+    assert_eq!(writer_refusal(true, deadline, rendered + validity), None);
+    assert_eq!(
+        writer_refusal(true, deadline, rendered + validity + 1),
+        Some(ReasonClass::StaleRender)
+    );
+    assert_eq!(writer_refusal(true, None, rendered + validity + 1), None);
+    assert_eq!(
+        writer_refusal(false, deadline, rendered),
+        Some(ReasonClass::Policy)
+    );
 }
 
 /// Admission and evaluation run under the directory lock. The authority
@@ -3530,16 +3564,13 @@ fn commit(
             ..Default::default()
         },
         |_, view| {
+            let at = now().max(time as u64);
             if let Some((peer, message, generation)) = caller
-                && (!peer.active()
-                    || peer.verified.live(now().max(time as u64)).is_err()
-                    // Only signed template invocations carry a render sequence.
-                    // A legacy challenge already consumed its nonce at review.
-                    || (claims.is_some()
-                        && message.is_some_and(|m| {
-                            peer.verified.invocation_signer(m).is_some()
-                                && crate::directory::gesture::challenge(peer, m).is_none()
-                        })))
+                && let Some(reason) = writer_refusal(
+                    peer.active() && peer.verified.live(at).is_ok(),
+                    message.and_then(|m| peer.verified.render_deadline(m)),
+                    at,
+                )
             {
                 let Some(message) = message else {
                     return Ok((
@@ -3554,7 +3585,7 @@ fn commit(
                         generation,
                         message,
                         Disposition::Refused {
-                            reason: call::Reason::new(ReasonClass::Policy),
+                            reason: call::Reason::new(reason),
                         },
                         false,
                     )),

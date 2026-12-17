@@ -966,10 +966,12 @@ mod tests {
         params_digest: [0; 32],
     };
 
+    #[derive(Clone)]
     struct Projection {
         relation: RelationKey,
         live: Option<[PathBuf; 2]>,
         interrupt: bool,
+        publishes: bool,
     }
 
     impl Projection {
@@ -1013,6 +1015,16 @@ mod tests {
                     w.absorb(KEY, &mark)
                 })?;
             }
+            if self.publishes {
+                return Ok([(
+                    KEY,
+                    TransientExportDelta {
+                        full: true,
+                        rows: Default::default(),
+                    },
+                )]
+                .into());
+            }
             Ok(BTreeMap::new())
         }
 
@@ -1044,6 +1056,7 @@ mod tests {
             relation,
             live: None,
             interrupt: false,
+            publishes: false,
         };
         let mut nodes = ids.map(|id| {
             let path = root.join(id[0].to_string());
@@ -1090,6 +1103,51 @@ mod tests {
             while job.resume(Instant::now() + IDLE_BUDGET, || true)?.is_none() {}
             Ok(())
         })
+    }
+
+    #[test]
+    fn parked_chain_refreshes_the_intermediate_export_before_the_leaf_reads() -> HostResult<()> {
+        const END: SpaceId = [4; 32];
+        let root = tempfile::tempdir()?;
+        let directory = crate::directory::Directory::open(root.path(), Default::default())?;
+        let ([source, hub, mut end], engine) = setup_nodes(root.path(), [SOURCE, HUB, END]);
+        let path =
+            |id| crate::directory::sharded_path(&root.path().join("data"), id).join("space.sqlite");
+        for node in [&source, &hub, &end] {
+            std::fs::create_dir_all(path(node.id).parent().unwrap())?;
+            std::fs::rename(&node.path, path(node.id))?;
+        }
+        let first = end.inputs.remove(0);
+        directory.bind_cold_projection(END, end.inputs, engine.clone())?;
+        directory.bind_cold_projection(
+            HUB,
+            vec![first],
+            Projection {
+                publishes: true,
+                ..engine.clone()
+            },
+        )?;
+        directory.shared.catch_up(END)?;
+        assert_eq!(
+            ParkedRead::open(path(END))?
+                .snapshot()
+                .get(engine.relation, &[0; 32])?,
+            Some(engine.row(0, 1))
+        );
+        ParkedRead::open(path(SOURCE))?.catch_up(|w| {
+            w.upsert(engine.relation, &engine.row(0, 2))?;
+            w.advance_export(KEY)?;
+            Ok(())
+        })?;
+        directory.shared.catch_up(END)?;
+        assert_eq!(
+            ParkedRead::open(path(END))?
+                .snapshot()
+                .get(engine.relation, &[0; 32])?,
+            Some(engine.row(0, 2))
+        );
+        assert_eq!(directory.open_spaces(), 0);
+        Ok(())
     }
 
     #[test]

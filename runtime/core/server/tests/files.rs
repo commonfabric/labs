@@ -583,6 +583,95 @@ async fn observe_upload(site: &mut Site) -> (Json, Vec<u8>) {
 }
 
 #[tokio::test]
+async fn engine_client_uploads_and_fetches_through_the_same_plan() {
+    let root = tempfile::tempdir().unwrap();
+    let mut site = Site::start(root.path()).await;
+    let (_, body) = observe_upload(&mut site).await;
+    assert_eq!(body, b"picture");
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn read_only_engine_file_requires_a_delivered_column() {
+    use commonfabric_core_ir::plan::RelationId;
+    use commonfabric_core_store::{binding::Row, schema::RelationKey};
+    let root = tempfile::tempdir().unwrap();
+    let source = r#"
+import { BlobRef, Default, PerSpace, pattern, PatternState, UI } from "@commonfabric/pattern-language";
+type State={ files:PerSpace<Default<{file:BlobRef}[],[]>> };
+export const Files=pattern((s:PatternState<State>)=>({
+ shared:s.files.map(f=>({file:f.file})), [UI]:<div>{s.files.map(f=><img src={f.file} alt="picture"/>)}</div>
+}));
+"#;
+    let compiled = gesture::compile(source);
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let site = Site::install(root.path(), 60000, &compiled).await;
+    let (writer, token, _) = site.connect(1).await;
+    assert_eq!(site.post(token, "upload", b"picture", "").await.0, 200);
+    drop(writer);
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+    let (&relation, fields) = compiled
+        .updated_lock
+        .fields
+        .iter()
+        .find(|(_, f)| f.active.contains_key("file"))
+        .unwrap();
+    let key = RelationKey {
+        lineage: plan.header.lineage,
+        relation: RelationId(relation),
+    };
+    let mut store = Store::open(installed::path(root.path(), 7)).unwrap();
+    let file = Value::Blob(Box::new(BlobRef {
+        space: installed::id(7),
+        hash: commonfabric_core_ir::bundle::content_hash(b"picture"),
+        size: 7,
+        media_type: "image/png".into(),
+        upload: None,
+    }));
+    let row = Row {
+        id: [44; 32],
+        partition: 0,
+        owner: installed::id(1),
+        issuer: None,
+        labels: Default::default(),
+        expiry: None,
+        version: 0,
+        occurrence: Some(1u64.to_be_bytes().to_vec()),
+        fields: [(fields.active["file"], file)].into(),
+        field_labels: Default::default(),
+        reference_labels: Default::default(),
+        visibility: store
+            .indexes(key)
+            .unwrap()
+            .into_iter()
+            .map(|i| (i, 0))
+            .collect(),
+    };
+    store.write(|w| w.upsert(key, &row)).unwrap();
+    store.park().unwrap();
+    let site = Site::install(root.path(), 60000, &compiled).await;
+    let (reader, token, rows) = site.connect(3).await;
+    let mut location = site.locations(&rows).pop().unwrap();
+    let (status, _, data) = site
+        .post(token, "fetch", location.to_string().as_bytes(), "")
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(data, b"picture");
+    location["column"] = json!(u32::MAX);
+    assert_ne!(
+        site.post(token, "fetch", location.to_string().as_bytes(), "")
+            .await
+            .0,
+        200
+    );
+    drop(reader);
+    site.stop.send(()).unwrap();
+    site.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn child_file_fetch_requires_a_delivered_and_current_window() {
     let compiled = gesture::compile(
         r#"

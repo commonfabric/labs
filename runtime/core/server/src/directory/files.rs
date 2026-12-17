@@ -246,33 +246,44 @@ impl Shared {
         if !peer.active() || !peer.read_access(live)?.can_read() {
             return None;
         }
-        let watcher = live.subscribers.get(&peer.id)?;
-        let file = watcher.demands.iter().find_map(|(&sub, demand)| {
-            let sent = demand.application.as_ref()?.file(sub, &at)?;
-            let request = SubscribeMessage {
-                sub_id: sub,
-                request_id: demand.request,
-                space: turn.id.to_vec(),
-                instance: at.instance.to_vec(),
-                view: demand.view,
-                parameters: demand.parameters.clone(),
-                window: demand.window.clone(),
-                held_plan_hashes: vec![],
-                positions: None,
-                include_changes: false,
-            };
-            let mut fresh = Demand::new(
+        let verify = |request: SubscribeMessage, branch, sent: &BlobRef| {
+            let mut fresh =
+                Demand::new(live, peer, &request, &ReadOptions::default(), branch, None)?;
+            fresh.release(
                 live,
                 peer,
-                &request,
-                &ReadOptions::default(),
-                demand.branch,
-                None,
+                request.sub_id,
+                &mut Dictionaries::default(),
+                false,
             )?;
-            fresh.release(live, peer, sub, &mut Dictionaries::default(), false)?;
-            let current = fresh.application.as_ref()?.file(sub, &at)?;
+            let current = fresh.application.as_ref()?.file(request.sub_id, &at)?;
             (current == sent && current.space == turn.id).then(|| current.clone())
-        })?;
+        };
+        let file = live
+            .subscribers
+            .get(&peer.id)
+            .and_then(|watcher| {
+                watcher.demands.iter().find_map(|(&sub, demand)| {
+                    let sent = demand.application.as_ref()?.file(sub, &at)?;
+                    let request = SubscribeMessage {
+                        sub_id: sub,
+                        request_id: demand.request,
+                        space: turn.id.to_vec(),
+                        instance: at.instance.to_vec(),
+                        view: demand.view,
+                        parameters: demand.parameters.clone(),
+                        window: demand.window.clone(),
+                        held_plan_hashes: vec![],
+                        positions: None,
+                        include_changes: false,
+                    };
+                    verify(request, demand.branch, sent)
+                })
+            })
+            .or_else(|| {
+                let (request, sent) = live.engine.as_ref()?.delivered_file(peer, &at)?;
+                verify(request, None, &sent)
+            })?;
         let db = connector(live.core.store()).ok()?;
         let bytes = db
             .query_row(

@@ -453,6 +453,9 @@ impl Read<'_> {
                     &mut result,
                     &mut demand.targets_read,
                 );
+                if resolver.busy() {
+                    demand.links = Default::default();
+                }
             } else {
                 demand.links.release(
                     plan,

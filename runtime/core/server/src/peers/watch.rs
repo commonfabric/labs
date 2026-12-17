@@ -176,6 +176,20 @@ impl RuleWatch {
         Ok(self.clone())
     }
 
+    /// A queued wake can outlive an acknowledgment on another connection.
+    /// Preserve progress on each branch before reading the retained suffix.
+    pub(crate) fn advance_from(&mut self, prior: &Self) {
+        debug_assert!(self.same_watch(prior));
+        self.source_gen = self.source_gen.max(prior.source_gen);
+        for (&generation, previous) in &prior.acked_by_gen {
+            let ack = self.acked_by_gen.entry(generation).or_default();
+            ack.last = ack.last.max(previous.last);
+            ack.verified_through_batch = ack
+                .verified_through_batch
+                .max(previous.verified_through_batch);
+        }
+    }
+
     pub(crate) fn same_watch(&self, other: &Self) -> bool {
         self.source_space == other.source_space
             && self.consumer == other.consumer
@@ -355,9 +369,25 @@ fn replay_verifies_quiet_batches_before_a_failed_firing() {
             .unwrap()
             .unwrap()
     };
+    db.register_consumer(peer, &watch).unwrap();
     let replay = wake(&watch, 5, 0);
     let first = wake(&watch, 1, 0);
     watch.drain(&db, peer, first, |_, _| Ok(())).unwrap();
+    let early = watch.clone();
+    db.acknowledge_watch(peer, &early).unwrap();
+    let current = db
+        .source_watches(watch.source_space)
+        .unwrap()
+        .pop()
+        .unwrap()
+        .1;
+    assert_ne!(current, replay.cursor);
+    assert!(current.same_watch(&replay.cursor));
+    let mut queued = replay.cursor.clone();
+    queued.advance_from(&current);
+    let pending = wake(&queued, 5, 0);
+    assert_eq!(pending.events.len(), 1);
+    assert_eq!(pending.events[0].batch, 5);
     let error = watch
         .drain(&db, peer, replay, |events, _| {
             assert_eq!(events[0].batch, 5);
@@ -373,4 +403,10 @@ fn replay_verifies_quiet_batches_before_a_failed_firing() {
     assert_eq!(retry.events[0].batch, 5);
     saved.drain(&db, peer, retry, |_, _| Ok(())).unwrap();
     assert_eq!(saved.acked_by_gen[&0].verified_through_batch, 5);
+    db.acknowledge_watch(peer, &saved).unwrap();
+    db.acknowledge_watch(peer, &early).unwrap();
+    assert_eq!(
+        db.source_watches(watch.source_space).unwrap(),
+        [(peer, saved)]
+    );
 }

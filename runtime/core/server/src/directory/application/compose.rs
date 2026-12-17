@@ -301,7 +301,11 @@ impl Live {
         Some(head)
     }
 
-    fn record_head(&self, space: Space, head: &Arc<PublishedSpaceHead>) -> Option<()> {
+    pub(in crate::directory) fn record_head(
+        &self,
+        space: Space,
+        head: &Arc<PublishedSpaceHead>,
+    ) -> Option<()> {
         let positions = head.root.positions();
         self.application.record_observation(
             space,

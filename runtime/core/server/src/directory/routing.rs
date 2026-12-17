@@ -346,13 +346,58 @@ use crate::lifecycle::live_root::{Change, Projection, Window};
 use crate::protocol::{LiveChange, LiveKind};
 use commonfabric_core_protocol::interaction::Opening;
 
+type BurstKey = (SpaceId, [u8; 16]);
+
+struct ActiveEdit {
+    key: BurstKey,
+    writer: Weak<Peer>,
+    message: crate::protocol::EventMessage,
+}
+
 pub(super) struct Provisional {
-    writer: SpaceId,
-    burst: [u8; 16],
+    edits: Vec<ActiveEdit>,
     window: Window,
 }
 
 impl Provisional {
+    // Replay independent setters over the current durable rows. Keeping the
+    // order of the last step lets a canceled writer reveal an earlier edit.
+    fn project(&self, live: &Live, viewer: &Peer, demand: &Demand, sub: u32) -> Option<Projection> {
+        if self.edits.is_empty() {
+            return None;
+        }
+        let directory = live.application.directory.upgrade()?;
+        let mut prefix = super::application::Prefix::new();
+        for edit in &self.edits {
+            let Some(writer) = edit.writer.upgrade().filter(|w| w.active()) else {
+                continue;
+            };
+            if let Some((key, row)) =
+                live.speculative_setter(&writer, &edit.message, &directory.policy, &prefix)
+            {
+                prefix.insert((key, row.id), row);
+            }
+        }
+        if prefix.is_empty() {
+            return None;
+        }
+        let rows = demand
+            .application
+            .as_ref()?
+            .preview(live, viewer, demand, sub, prefix)?;
+        Some(Projection {
+            rows,
+            spans: vec![],
+        })
+    }
+
+    fn update(&mut self, preview: Option<Projection>) -> Option<Change> {
+        match preview {
+            Some(p) => self.window.apply_provisional(Some(p)),
+            None => self.window.revert(None),
+        }
+    }
+
     fn change(sub_id: u32, change: Change) -> Option<LiveChange> {
         let (kind, positions, revision, delta) = match change {
             Change::Provisional(o) => (
@@ -404,7 +449,7 @@ impl Shared {
     pub(crate) fn micro(
         &self,
         mut turn: Turn,
-        peer: &Peer,
+        peer: &Arc<Peer>,
         o: &Opening,
         step: &[u8],
     ) -> Option<crate::protocol::EventMessage> {
@@ -426,7 +471,7 @@ impl Shared {
             dependencies: vec![],
             session_values: vec![],
         };
-        let row = live.speculative_setter(peer, &message, &self.policy)?;
+        live.speculative_setter(peer, &message, &self.policy, &Default::default())?;
         let mut subscribers = std::mem::take(&mut live.subscribers);
         for subscriber in subscribers.values_mut() {
             let Some(viewer) = subscriber.peer.upgrade() else {
@@ -440,35 +485,36 @@ impl Shared {
                 let Some(read) = demand.application.as_ref() else {
                     continue;
                 };
-                if read.instance() != o.target.instance
-                    || demand.branch.is_some()
-                    || read
-                        .overlay
-                        .as_ref()
-                        .is_some_and(|p| p.writer != peer.id || p.burst != o.burst_id)
-                {
+                if read.instance() != o.target.instance || demand.branch.is_some() {
                     continue;
                 }
-                let preview = read.preview(live, &viewer, demand, sub, &row);
-                let read = demand.application.as_mut().unwrap();
-                let overlay = read.overlay.get_or_insert_with(|| Provisional {
-                    writer: peer.id,
-                    burst: o.burst_id,
-                    window: Window::new(
-                        read.positions,
-                        Projection {
-                            rows: vec![],
-                            spans: vec![],
-                        },
-                    ),
+                let positions = read.positions;
+                let mut overlay = demand
+                    .application
+                    .as_mut()
+                    .unwrap()
+                    .overlay
+                    .take()
+                    .unwrap_or_else(|| Provisional {
+                        edits: vec![],
+                        window: Window::new(
+                            positions,
+                            Projection {
+                                rows: vec![],
+                                spans: vec![],
+                            },
+                        ),
+                    });
+                let key = (peer.id, o.burst_id);
+                overlay.edits.retain(|e| e.key != key);
+                overlay.edits.push(ActiveEdit {
+                    key,
+                    writer: Arc::downgrade(peer),
+                    message: message.clone(),
                 });
-                let change = match preview {
-                    Some(rows) => overlay.window.apply_provisional(Some(Projection {
-                        rows,
-                        spans: vec![],
-                    })),
-                    None => overlay.window.revert(None),
-                };
+                let preview = overlay.project(live, &viewer, demand, sub);
+                let change = overlay.update(preview);
+                demand.application.as_mut().unwrap().overlay = Some(overlay);
                 changes.extend(change.and_then(|c| Provisional::change(sub, c)));
             }
             if !changes.is_empty() {
@@ -487,19 +533,24 @@ impl Shared {
         let Some(live) = turn.slot.live.as_mut() else {
             return;
         };
-        for subscriber in live.subscribers.values_mut() {
+        let mut subscribers = std::mem::take(&mut live.subscribers);
+        for subscriber in subscribers.values_mut() {
             let Some(viewer) = subscriber.peer.upgrade() else {
                 continue;
             };
             let mut changes = vec![];
             for (&sub, demand) in &mut subscriber.demands {
-                if let Some(read) = demand.application.as_mut()
-                    && let Some(mut p) = read
-                        .overlay
-                        .take_if(|p| p.writer == peer.id && p.burst == burst)
-                    && let Some(change) = p.window.revert(None)
-                {
-                    changes.extend(Provisional::change(sub, change));
+                let Some(mut p) = demand.application.as_mut().and_then(|r| r.overlay.take()) else {
+                    continue;
+                };
+                let n = p.edits.len();
+                p.edits.retain(|e| e.key != (peer.id, burst));
+                if p.edits.len() != n {
+                    let preview = p.project(live, &viewer, demand, sub);
+                    changes.extend(p.update(preview).and_then(|c| Provisional::change(sub, c)));
+                }
+                if !p.edits.is_empty() {
+                    demand.application.as_mut().unwrap().overlay = Some(p);
                 }
             }
             if !changes.is_empty()
@@ -508,6 +559,7 @@ impl Shared {
                 viewer.enqueue(bytes, true);
             }
         }
+        live.subscribers = subscribers;
     }
 }
 
@@ -602,6 +654,19 @@ impl Shared {
         }
     }
 
+    fn publish_group<'a>(
+        self: &Arc<Self>,
+        live: &mut Live,
+        replies: impl IntoIterator<Item = (&'a Peer, EventOutcome)>,
+        changed: bool,
+        instance: SpaceId,
+    ) -> HostResult<()> {
+        let release = live.release(replies, changed, None, Publication::Application(instance));
+        let sources = self.finish_sources(live);
+        self.invalidate_home(live.core.space_id());
+        release.and(sources)
+    }
+
     fn drain_pending(self: &Arc<Self>, mut turn: Turn) {
         let id = turn.id;
         let mut batch = Vec::new();
@@ -655,8 +720,7 @@ impl Shared {
                         )
                     });
                     let instance = calls[0].1.instance.as_slice().try_into()?;
-                    live.release(replies, changed, None, Publication::Application(instance))?;
-                    self.finish_sources(&mut live)?;
+                    self.publish_group(&mut live, replies, changed, instance)?;
                 }
                 if committed > 0
                     && let Some(kind) = recorded
@@ -826,7 +890,11 @@ impl Shared {
                 let bytes = crate::protocol::with_restore(
                     first.encode().ok()?,
                     lane.generation,
-                    lane.journal_gap_gen,
+                    if peer.verified.restore_gap {
+                        lane.journal_gap_gen
+                    } else {
+                        0
+                    },
                 )
                 .ok()?;
                 if let ServerMessage::First(m) = &first {
@@ -1070,7 +1138,7 @@ impl Shared {
                     .unwrap()
                     .extract_if(.., |n| n.space == m.genesis.space_id)
                     .collect();
-                self.create_reviewed(
+                self.create(
                     actor,
                     &m.genesis,
                     turn.ok_or("Missing reservation")?,
@@ -1245,6 +1313,7 @@ impl Shared {
     // last demand while another peer still owns the same engine target.
     pub(super) fn finish_sources(self: &Arc<Self>, live: &mut Live) -> HostResult<()> {
         use crate::exec_core::Target;
+        live.finish_links();
         live.application.sources.get_mut().clear();
         let observed = std::mem::take(live.application.observed.get_mut());
         let dependencies = std::mem::take(live.application.remote_dependencies.get_mut());
@@ -1386,7 +1455,16 @@ impl Shared {
                 let mut targets = if source == home {
                     parked.clone()
                 } else {
-                    BTreeSet::new()
+                    match self.catalog.parked_wakes(source) {
+                        Ok(ids) => {
+                            parked.extend(&ids);
+                            ids.into_iter().collect()
+                        }
+                        Err(e) => {
+                            eprintln!("Cannot read parked dependencies: {e}");
+                            BTreeSet::new()
+                        }
+                    }
                 };
                 let Some(entries) = watchers.get_mut(&source) else {
                     return targets;
@@ -2075,7 +2153,11 @@ impl Shared {
                     let bytes = crate::protocol::with_restore(
                         first.encode()?,
                         live.generation,
-                        live.journal_gap_gen,
+                        if peer.verified.restore_gap {
+                            live.journal_gap_gen
+                        } else {
+                            0
+                        },
                     )?;
                     {
                         let mut ids = peer.ids.lock().unwrap();
@@ -2186,7 +2268,14 @@ impl Shared {
                         positions,
                         delta,
                     });
-                    let result = live.send_batch(peer, batch, &[], &[], Some(&mut subscriber));
+                    let result = live.send_batch(
+                        peer,
+                        batch,
+                        &[],
+                        &[],
+                        Some(&mut subscriber),
+                        &BTreeSet::new(),
+                    );
                     live.subscribers.insert(peer.id, subscriber);
                     result?;
                     return Ok(());
@@ -2656,14 +2745,24 @@ impl Live {
         // without subscriptions can receive the receipt immediately.
         let mut authors = BTreeMap::new();
         let mut author_result = Ok(());
+        let mut seals = BTreeSet::new();
         for (caller, event) in replies {
+            if caller.verified.live_edits
+                && let Ok(id) = <[u8; 16]>::try_from(event.client_event_id.as_slice())
+                && (matches!(&event.kind, crate::protocol::Outcome::Committed { .. })
+                    || matches!(&event.kind,crate::protocol::Outcome::Receipt(r) if matches!(r.disposition,call::Disposition::Committed{..})))
+                && caller.verified.sealing(&id)
+            {
+                seals.insert((caller.id, id));
+            }
             if changed && self.subscribers.contains_key(&caller.id) {
                 // Each socket waits for its reply before submitting another event.
                 authors.insert(caller.id, event);
             } else {
                 let mut batch = frame();
                 batch.replies.push(event);
-                if let Err(error) = self.send_batch(caller, batch, &[], &[], None) {
+                if let Err(error) = self.send_batch(caller, batch, &[], &[], None, &BTreeSet::new())
+                {
                     caller.closed.cancel();
                     author_result = Err(error);
                 }
@@ -2813,7 +2912,7 @@ impl Live {
                     subs.remove(sub);
                 }
                 if self
-                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber))
+                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &seals)
                     .is_err()
                 {
                     peer.closed.cancel();
@@ -2860,7 +2959,7 @@ impl Live {
                     subs.remove(&sub);
                 }
                 if self
-                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber))
+                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber), &seals)
                     .is_err()
                 {
                     peer.closed.cancel();
@@ -2884,31 +2983,47 @@ impl Live {
         ended: &[(u32, u32)],
         policies: &[std::ops::Range<usize>],
         mut subscriber: Option<&mut Subscriber>,
+        seals: &BTreeSet<BurstKey>,
     ) -> HostResult<()> {
         let mut message = ServerMessage::Frame(batch);
         let mut changes = vec![];
-        if let (Some(subscriber), ServerMessage::Frame(frame)) =
-            (subscriber.as_deref_mut(), &message)
+        if peer.verified.live_edits
+            && let (Some(subscriber), ServerMessage::Frame(frame)) =
+                (subscriber.as_deref_mut(), &message)
         {
             for delta in &frame.deltas {
-                if let Some(mut preview) = subscriber
-                    .demands
-                    .get_mut(&delta.sub_id)
-                    .and_then(|d| d.application.as_mut())
-                    .and_then(|r| r.overlay.take())
-                {
-                    let change = preview.window.seal(
+                let Some(demand) = subscriber.demands.get_mut(&delta.sub_id) else {
+                    continue;
+                };
+                let Some(mut p) = demand.application.as_mut().and_then(|r| r.overlay.take()) else {
+                    continue;
+                };
+                let matched = p.edits.len() == 1 && seals.contains(&p.edits[0].key);
+                p.edits.retain(|e| !seals.contains(&e.key));
+                let change = if matched {
+                    Some(p.window.seal(
                         delta.positions,
                         Projection {
                             rows: delta.delta.clone(),
                             spans: vec![],
                         },
                         None,
-                    );
-                    changes.extend(Provisional::change(delta.sub_id, change));
+                    ))
+                } else {
+                    let remaining = p.project(self, peer, demand, delta.sub_id);
+                    p.window.rebase(delta.positions, remaining)
+                };
+                changes.extend(change.and_then(|c| Provisional::change(delta.sub_id, c)));
+                if !p.edits.is_empty() {
+                    demand.application.as_mut().unwrap().overlay = Some(p);
                 }
             }
         }
+        // A frame addresses each subscription once. A rebase follows its
+        // durable delta in the next frame on the same ordered queue.
+        let rebased: Vec<_> = changes
+            .extract_if(.., |c| c.kind != LiveKind::Sealed)
+            .collect();
         let bytes = if !changes.is_empty() {
             let ServerMessage::Frame(mut confirmed) = message.clone() else {
                 unreachable!()
@@ -2951,6 +3066,9 @@ impl Live {
             bytes,
             matches!(&message, ServerMessage::Frame(f) if !f.deltas.is_empty()),
         );
+        if !rebased.is_empty() {
+            peer.enqueue(frame().encode_live(self.generation, &[], &rebased)?, true);
+        }
         Ok(())
     }
 }
@@ -3698,6 +3816,54 @@ export const Form=pattern((s:PatternState<State>)=>({
             assert_eq!(frame.deltas.len(), 1);
             assert_eq!(write, expected, "cross-space invalidation for {name}");
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn grouped_commit_wakes_parked_rule_consumers_at_each_rank() -> HostResult<()> {
+        use super::super::catalog::EdgeKind;
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(3),
+                ..Default::default()
+            },
+        )?;
+        let shared = &directory.shared;
+        let create = |n| -> HostResult<SpaceId> {
+            let key = SigningKey::from_seed(&[n; 32]);
+            let id = key.did().digest();
+            let mut g = commonfabric_core_abi::space::Genesis {
+                space_id: id,
+                first_owner: id,
+                root: None,
+                created_at_ms: 0,
+                signature: vec![],
+            };
+            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            directory.create(PrincipalId(id), &g)?;
+            Ok(id)
+        };
+        let (source, hub, consumer) = (create(7)?, create(8)?, create(9)?);
+        let mut turn = shared.turn(source).await;
+        directory.park_idle(std::time::Duration::ZERO)?;
+        shared
+            .catalog
+            .replace_edges(hub, &[(source, EdgeKind::DerivedExport)])?;
+        shared
+            .catalog
+            .replace_edges(consumer, &[(hub, EdgeKind::RuleTrigger)])?;
+        assert_eq!(directory.open_spaces(), 1);
+        let live = turn.slot.live.as_mut().unwrap();
+        let instance = live.instance;
+        // Start with a durable head whose cut has yet to be announced.
+        shared.published.lock().unwrap().remove(&source);
+        shared.publish_group(live, [], true, instance)?;
+        drop(turn);
+        shared.tasks.close();
+        shared.tasks.wait().await;
+        assert_eq!(directory.open_spaces(), 3);
         Ok(())
     }
 

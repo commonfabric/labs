@@ -227,25 +227,15 @@ fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
             // Only an existing source-side registration can authorize a
             // renewal. The peer cannot select a new stream or rewind it.
             let remote = peer.remote().digest();
-            if !dir
-                .catalog
-                .source_watches(w.source_space)
-                .ok()?
-                .iter()
-                .any(|(id, old)| *id == remote && old.same_watch(&w))
-            {
-                return None;
-            }
+            dir.catalog.registered_watch(remote, &w).ok()??;
             let mut turn = local_turn(dir, w.source_space, None)?;
             turn.slot.wake(dir, w.source_space).ok()?;
             let core = &turn.slot.live.as_ref()?.core;
-            let wake = core
-                .store()
-                .read(|snapshot| Ok(w.renew(snapshot)))
-                .ok()?
-                .ok()?;
-            dir.catalog.acknowledge_watch(remote, &w).ok()?;
-            dir.track_watch(w.source_space, peer);
+            let wake = dir.rule_wake(remote, &w, core.store()).ok()?;
+            if !wake.revoked {
+                dir.catalog.acknowledge_watch(remote, &w).ok()?;
+                dir.track_watch(w.source_space, peer);
+            }
             Some(Reply::RuleWake(wake))
         }
         Request::Releases {

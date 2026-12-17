@@ -213,6 +213,7 @@ pub(super) struct Engine {
     root: commonfabric_core_store::instances::Instance,
     queue: Arc<Queue>,
     clients: BTreeMap<SpaceId, Client>,
+    link_reads: Arc<std::sync::Mutex<LinkReads>>,
     core: std::cell::RefCell<ExecSpaceCore>,
     worlds: Arc<EngineWorlds>,
     members: Option<super::application::Members>,
@@ -245,6 +246,19 @@ impl Drop for Engine {
 }
 
 impl Engine {
+    pub(super) fn delivered_file(
+        &self,
+        peer: &Peer,
+        at: &super::files::Location,
+    ) -> Option<(
+        crate::protocol::SubscribeMessage,
+        commonfabric_core_store::schema::BlobRef,
+    )> {
+        self.core
+            .borrow()
+            .delivered_file(self.clients.get(&peer.id)?.session.acting.id, at)
+    }
+
     pub(super) fn delivered(&self, peer: &Peer, hash: [u8; 32]) -> bool {
         use crate::queue::SpaceCore;
         self.clients.get(&peer.id).is_some_and(|client| {
@@ -314,14 +328,98 @@ fn needs_user_projection(plan: &ExecutablePlan, peer: &Peer) -> bool {
     })
 }
 
+#[derive(Default)]
+struct LinkReads {
+    reserved: BTreeMap<SpaceId, super::create::Turn>,
+    observed: BTreeMap<SpaceId, Arc<crate::exec_core::PublishedSpaceHead>>,
+    busy: std::collections::BTreeSet<SpaceId>,
+}
+
+impl LinkReads {
+    fn target(&mut self, directory: &Shared, space: SpaceId) -> Option<super::create::Turn> {
+        let Some(mut turn) = self
+            .reserved
+            .remove(&space)
+            .or_else(|| directory.available(space))
+        else {
+            self.busy.insert(space);
+            return None;
+        };
+        turn.slot.wake(directory, space).ok()?;
+        if let Some(head) = directory.heads.get(space)
+            && let Some(prior) = self.observed.insert(space, head.clone())
+            && !Arc::ptr_eq(&head, &prior)
+        {
+            self.busy.insert(space);
+        }
+        Some(turn)
+    }
+}
+
+#[tokio::test]
+async fn a_busy_external_destination_is_observed_on_retry() -> HostResult<()> {
+    use commonfabric_core_identity::SigningKey;
+    let root = tempfile::tempdir()?;
+    let directory = super::Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        },
+    )?;
+    let key = SigningKey::from_seed(&[9; 32]);
+    let space = key.did().digest();
+    let mut genesis = commonfabric_core_abi::space::Genesis {
+        space_id: space,
+        first_owner: space,
+        created_at_ms: 0,
+        root: None,
+        signature: vec![],
+    };
+    genesis.signature = key.try_sign(&genesis.signing_bytes())?.to_vec();
+    directory.create(PrincipalId(space), &genesis)?;
+    let host = &directory.shared;
+    let mut first = LinkReads::default();
+    let held = host.turn(space).await;
+    assert!(first.target(host, space).is_none());
+    assert!(first.busy.contains(&space));
+    drop(held);
+    let mut retry = LinkReads::default();
+    assert!(retry.target(host, space).is_some());
+    assert!(Arc::ptr_eq(
+        &retry.observed[&space],
+        &host.heads.get(space).unwrap()
+    ));
+    Ok(())
+}
+
+impl Live {
+    pub(super) fn finish_links(&mut self) {
+        let Some(engine) = &self.engine else { return };
+        let reads = std::mem::take(&mut *engine.link_reads.lock().unwrap());
+        for (space, head) in reads.observed {
+            self.record_head(space, &head);
+        }
+        self.application
+            .remote_dependencies
+            .get_mut()
+            .extend(&reads.busy);
+        self.application.busy_sources.get_mut().extend(reads.busy);
+    }
+}
+
 /// Resolves a link under the receiving session and the writer's current cut.
 struct Destinations {
+    reads: Arc<std::sync::Mutex<LinkReads>>,
     space: SpaceId,
     directory: Weak<Shared>,
     peer: Weak<Peer>,
 }
 
 impl crate::exec_core::DirectoryLinks for Destinations {
+    fn busy(&self) -> bool {
+        !self.reads.lock().unwrap().busy.is_empty()
+    }
     fn inside(&self, store: &Store, handle: SpaceId) -> Option<String> {
         use commonfabric_core_address::{Address, Entity};
         use commonfabric_core_ir::identity::Id;
@@ -338,8 +436,11 @@ impl crate::exec_core::DirectoryLinks for Destinations {
                 return None;
             }
             let directory = self.directory.upgrade()?;
-            let mut turn = directory.available(target.space)?;
-            turn.slot.wake(&directory, target.space).ok()?;
+            let turn = self
+                .reads
+                .lock()
+                .unwrap()
+                .target(&directory, target.space)?;
             let live = turn.slot.live.as_ref()?;
             let role = peer.access(live).filter(|r| r.can_read())?;
             let address = Address::new(
@@ -415,6 +516,35 @@ fn linked_child(live: &Live, installed: &super::views::InstancePlan) -> bool {
     })
 }
 
+// Upload receipts are consumed by the directory at argument admission.
+fn accepts_files(plan: &ExecutablePlan) -> bool {
+    use commonfabric_core_ir::plan::TypeDef;
+    let mut todo: Vec<_> = plan
+        .handlers
+        .values()
+        .map(|h| h.argument_row_type)
+        .collect();
+    let mut seen = std::collections::BTreeSet::new();
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        match &plan.types[id.0 as usize] {
+            TypeDef::Blob => return true,
+            TypeDef::Row { fields } => todo.extend(fields.values().map(|f| f.ty)),
+            TypeDef::Record { fields } => todo.extend(fields.values().map(|f| f.ty)),
+            TypeDef::Optional { value }
+            | TypeDef::Available { value }
+            | TypeDef::Array { element: value }
+            | TypeDef::Set { element: value } => todo.push(*value),
+            TypeDef::Map { key, value } => todo.extend([*key, *value]),
+            TypeDef::Union { cases } => todo.extend(cases.values().copied()),
+            _ => {}
+        }
+    }
+    false
+}
+
 pub(super) fn handles(
     live: &Live,
     peer: &Peer,
@@ -444,6 +574,8 @@ pub(super) fn handles(
         // A reviewed write needs the directory mount from the subscription,
         // including when the instance is the configured root.
         && (!plan.plan.interface.reviewed_writers.is_empty()
+        || !plan.plan.interface.opened_handlers.is_empty()
+        || accepts_files(&plan.plan)
         || linked_child(live,&plan)
         || matches!(message, ClientMessage::Event(m) if policy.reviewed_actions.iter().any(|a| a.matches(plan.hash, m.handler)))
         // An indexed page of plain scalar rows carries confirmed storage
@@ -452,9 +584,6 @@ pub(super) fn handles(
             && plan.plan.relations.values().all(|r| !r.indexes.is_empty())
             && plan.plan.templates.values().flat_map(|t|t.holes.values()).all(|h| !matches!(h.sink, commonfabric_core_ir::plan::SinkClass::InsideLink | commonfabric_core_ir::plan::SinkClass::BlobSource))
             && !super::application::projected_windows(&plan.plan).is_empty())
-        // An opened result is a recipient-specific address on both first
-        // delivery and retry. The directory releases the receipt.
-        || matches!(message, ClientMessage::Event(m) if plan.plan.interface.opened_handlers.contains(&commonfabric_core_ir::plan::HandlerId(m.handler)))
         // A room must be evaluated against the browser's live session image.
         // For that combination the engine carries the reader's members there.
         || (plan.plan.reads_membership()
@@ -696,6 +825,7 @@ impl Live {
             engine.core.get_mut().directory_links().insert(
                 session.acting.id,
                 Box::new(Destinations {
+                    reads: engine.link_reads.clone(),
                     peer: Arc::downgrade(peer),
                     space: id,
                     directory: self.application.directory.clone(),
@@ -756,7 +886,19 @@ impl Live {
                 }
             }
             let store = self.core.into_store()?;
+            engine.link_reads.lock().unwrap().reserved =
+                std::mem::take(self.application.sources.get_mut());
             self.core = Self::pump(&mut self.engine, store, policy, self.generation)?;
+            *self.application.sources.get_mut() = std::mem::take(
+                &mut self
+                    .engine
+                    .as_ref()
+                    .unwrap()
+                    .link_reads
+                    .lock()
+                    .unwrap()
+                    .reserved,
+            );
         }
         self.publish_home(homes)?;
         Ok(self)
@@ -858,6 +1000,7 @@ impl Engine {
                 members,
                 paused: Some(paused),
                 clients: BTreeMap::new(),
+                link_reads: Default::default(),
             },
             writer,
         ))
@@ -1062,7 +1205,11 @@ impl Engine {
                                 crate::protocol::with_restore(
                                     bytes,
                                     generation,
-                                    self.journal_gap_gen,
+                                    if peer.verified.restore_gap {
+                                        self.journal_gap_gen
+                                    } else {
+                                        0
+                                    },
                                 )?
                             } else {
                                 with_generation(bytes, generation)?
@@ -1503,6 +1650,7 @@ fn consecutive_queue_steps_reuse_the_hydrated_projection() -> HostResult<()> {
         },
         queue: queue.clone(),
         clients: Default::default(),
+        link_reads: Default::default(),
         core: core.into(),
         worlds: pool.attach([1; 32])?,
         members: None,
@@ -1596,7 +1744,13 @@ mod recovery {
         exercise(Case::Links)
     }
 
+    #[test]
+    fn links_and_title_use_the_engine_for_peer_edits() -> HostResult<()> {
+        exercise(Case::LinkList)
+    }
+
     enum Case {
+        LinkList,
         Links,
         TwoBatches,
         Harness,
@@ -1607,11 +1761,23 @@ mod recovery {
         Publication,
     }
 
-    fn note(links: bool) -> ExecutablePlan {
+    fn note(case: &Case) -> ExecutablePlan {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        let source = if links {
+        let source = if matches!(case, Case::LinkList) {
+            r#"
+            import {pattern, handler, UI, TITLE, type Default, type PatternState} from "@commonfabric/pattern-language";
+            type State = { entries: Default<{name: string}[], []> };
+            const add = handler<void, State>((_,s)=>{s.entries.push({name:"Added"});});
+            export const LinkList=pattern((s: PatternState<State>)=>({
+                [TITLE]:"LinkList", [UI]:<div><a href="https://example.com">Outside</a>
+                  <button onClick={add(s)}>Add</button>
+                  {s.entries.map(item=><a href={item}>{item.name}</a>)}
+                </div>
+            }));
+            "#
+        } else if matches!(case, Case::Links) {
             r#"
             import {pattern, handler, UI, TITLE, type BlobRef, type Default, type PatternState} from "@commonfabric/pattern-language";
             type State = { entries: Default<{name: string}[], []>, files: Default<{file:BlobRef}[],[]> };
@@ -1749,9 +1915,9 @@ mod recovery {
         let key = SigningKey::from_seed(&[1; 32]);
         let id = key.did().digest();
         let principal = PrincipalId(id);
-        let links = matches!(case, Case::Links);
+        let links = matches!(case, Case::Links | Case::LinkList);
         let plan = if links || matches!(case, Case::Edits) {
-            note(links)
+            note(&case)
         } else {
             let mut plan = fixture();
             scan_template(&mut plan, REL, ROW);
@@ -2001,13 +2167,16 @@ mod recovery {
         }
         if links {
             use commonfabric_core_ir::plan::{SinkClass, TypeDef};
-            assert!(plan.types.iter().any(|t| matches!(t, TypeDef::Blob)));
-            for sink in [
+            let mut sinks = vec![
                 SinkClass::InsideLink,
                 SinkClass::OutsideLink,
                 SinkClass::Title,
-                SinkClass::BlobSource,
-            ] {
+            ];
+            if matches!(case, Case::Links) {
+                assert!(plan.types.iter().any(|t| matches!(t, TypeDef::Blob)));
+                sinks.push(SinkClass::BlobSource);
+            }
+            for sink in sinks {
                 assert!(
                     plan.templates
                         .values()

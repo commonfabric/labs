@@ -12,6 +12,11 @@ use commonfabric_core_kernel::FactoredLabel;
 use commonfabric_core_store::watermarks::Occurrence;
 
 type Commit = dyn Fn(&[Occurrence], &FactoredLabel) -> HostResult<()> + Send + Sync;
+struct Consumer {
+    drain: Mutex<()>,
+    commit: Box<Commit>,
+}
+
 type Stream = (SpaceId, SpaceId, SpaceId, SpaceId);
 
 use crate::{
@@ -46,7 +51,7 @@ type Audience = (SpaceId, SpaceId, SpaceId);
 #[derive(Default)]
 pub(super) struct Federation {
     sources: Mutex<BTreeMap<SpaceId, BTreeMap<SpaceId, WeakPeer>>>,
-    consumers: Mutex<BTreeMap<Stream, Arc<Commit>>>,
+    consumers: Mutex<BTreeMap<Stream, Arc<Consumer>>>,
     paths: Mutex<BTreeMap<(SpaceId, SpaceId), Mounted>>,
     roles: Mutex<BTreeMap<Audience, Arc<Role>>>,
 }
@@ -211,12 +216,13 @@ impl Directory {
         let remote = peer.remote().digest();
         let key = (remote, watch.source_space, watch.consumer, watch.watch);
         self.shared.catalog.save_watch(remote, &watch)?;
-        self.shared
-            .federation
-            .consumers
-            .lock()
-            .unwrap()
-            .insert(key, Arc::new(commit));
+        self.shared.federation.consumers.lock().unwrap().insert(
+            key,
+            Arc::new(Consumer {
+                drain: Mutex::new(()),
+                commit: Box::new(commit),
+            }),
+        );
         let wake = peer
             .rule_watch(&watch)
             .map_err(|_| "Rule watch renewal refused")?;
@@ -228,17 +234,11 @@ impl Directory {
 impl Shared {
     pub(super) fn accept_wake(&self, peer: &Peer, wake: RuleWake) -> HostResult<Reply> {
         let remote = peer.remote().digest();
-        let mut registration = self
-            .catalog
-            .watches(remote)?
-            .into_iter()
-            .find(|w| w.same_watch(&wake.cursor))
-            .ok_or("Unknown remote rule")?;
         let key = (
             remote,
-            registration.source_space,
-            registration.consumer,
-            registration.watch,
+            wake.cursor.source_space,
+            wake.cursor.consumer,
+            wake.cursor.watch,
         );
         let commit = self
             .federation
@@ -248,10 +248,57 @@ impl Shared {
             .get(&key)
             .cloned()
             .ok_or("Unbound rule")?;
+        // Concurrent renewals and pushes must drain from the last durable
+        // cursor, including a cancellation made by the preceding wake.
+        let _guard = commit.drain.lock().unwrap();
+        let mut registration = self
+            .catalog
+            .watches(remote)?
+            .into_iter()
+            .find(|w| w.same_watch(&wake.cursor))
+            .ok_or("Unknown remote rule")?;
+        let revoked = wake.revoked;
         let ack = registration.drain(&self.catalog, remote, wake, |events, label| {
-            commit(events, label)
+            (commit.commit)(events, label)
         })?;
+        if revoked {
+            self.federation.consumers.lock().unwrap().remove(&key);
+        }
         Ok(Reply::RuleAck(ack))
+    }
+
+    /// The registered consumer must still be a reader at the source cut.
+    pub(super) fn rule_wake(
+        &self,
+        remote: SpaceId,
+        watch: &RuleWatch,
+        store: &commonfabric_core_store::binding::Store,
+    ) -> HostResult<RuleWake> {
+        use commonfabric_core_store::events::PrincipalId;
+        let mut current = self
+            .catalog
+            .registered_watch(remote, watch)?
+            .ok_or("RuleWatch canceled")?;
+        current.advance_from(watch);
+        let wake = store.read(|snapshot| {
+            if !snapshot
+                .me(PrincipalId(watch.consumer))?
+                .is_some_and(|m| m.role.can_read())
+            {
+                return Ok(None);
+            }
+            Ok(Some(current.renew(snapshot)))
+        })?;
+        if let Some(wake) = wake {
+            return wake;
+        }
+        self.catalog.cancel_watch(remote, watch, true)?;
+        Ok(RuleWake {
+            cursor: watch.clone(),
+            events: vec![],
+            through: Default::default(),
+            revoked: true,
+        })
     }
 
     pub(super) fn track_watch(&self, source: SpaceId, peer: &Peer) {
@@ -265,57 +312,89 @@ impl Shared {
     }
 
     pub(super) fn push_watches(self: &Arc<Self>, source: SpaceId) {
-        let peers = {
-            let mut sources = self.federation.sources.lock().unwrap();
-            let Some(links) = sources.get_mut(&source) else {
+        let watches = match self.catalog.source_watches(source) {
+            Ok(watches) => watches,
+            Err(error) => {
+                eprintln!("Cannot read rule watches: {error}");
                 return;
-            };
-            let peers = links
-                .iter()
-                .filter_map(|(&id, p)| Some((id, p.upgrade()?)))
-                .collect::<BTreeMap<_, _>>();
-            links.retain(|id, _| peers.contains_key(id));
-            peers
+            }
         };
-        if peers.is_empty() {
-            return;
-        }
-        let host = self.clone();
-        self.tasks.spawn(async move {
-            let turn = host.turn(source).await;
-            let _ = tokio::task::spawn_blocking(move || -> HostResult<()> {
-                let Some(live) = turn.slot.live.as_ref() else {
-                    return Ok(());
-                };
-                let mut outgoing = Vec::new();
-                for (remote, watch) in host.catalog.source_watches(source)? {
-                    if let Some(peer) = peers.get(&remote) {
-                        let wake = live.core.store().read(|s| Ok(watch.renew(s)))??;
-                        if !wake.events.is_empty() {
-                            outgoing.push((peer, watch, wake));
+        for (remote, watch) in watches {
+            let host = self.clone();
+            self.tasks.spawn(async move {
+                let mut turn = host.turn(source).await;
+                let result = tokio::task::spawn_blocking(move || -> HostResult<()> {
+                    turn.slot.wake(&host, source)?;
+                    let Some(live) = turn.slot.live.as_ref() else {
+                        return Ok(());
+                    };
+                    let wake = host.rule_wake(remote, &watch, live.core.store())?;
+                    if !wake.revoked && wake.events.is_empty() {
+                        return Ok(());
+                    }
+                    let peer = host
+                        .federation
+                        .sources
+                        .lock()
+                        .unwrap()
+                        .get(&source)
+                        .and_then(|links| links.get(&remote))
+                        .and_then(WeakPeer::upgrade);
+                    // The receiver can wait for another space to commit.
+                    drop(turn);
+                    if let Some(peer) = peer {
+                        if wake.revoked {
+                            peer.rule_wake(&wake)
+                                .map_err(|_| "Cannot notify revoked consumer")?;
+                        } else if host.catalog.registered_watch(remote, &watch)?.is_some() {
+                            peer.push_watch(&host.catalog, &wake)?;
                         }
                     }
-                }
-                // Peer acknowledgments can wait for another space. Never
-                // hold the source writer across a network round trip.
-                drop(turn);
-                for (peer, watch, wake) in outgoing {
-                    if host
-                        .catalog
-                        .source_watches(source)?
-                        .contains(&(peer.remote().digest(), watch))
-                    {
-                        peer.push_watch(&host.catalog, &wake)?;
-                    }
-                }
-                Ok(())
-            })
-            .await
-            .map(|result| {
-                if let Err(error) = result {
-                    eprintln!("Rule delivery deferred: {error}")
+                    Ok(())
+                })
+                .await;
+                if let Ok(Err(error)) = result {
+                    eprintln!("Rule delivery deferred: {error}");
                 }
             });
-        });
+        }
     }
+}
+
+#[tokio::test]
+async fn revocation_cancels_a_registered_rule_even_on_a_quiet_cut() -> HostResult<()> {
+    use commonfabric_core_store::{
+        binding::Store,
+        events::PrincipalId,
+        members::{Role, Subject},
+    };
+    let dir = tempfile::tempdir()?;
+    let directory = Directory::open(dir.path(), Default::default())?;
+    let host = &directory.shared;
+    let remote = [1; 32];
+    let mut store = Store::open_in_memory()?;
+    let watch = RuleWatch {
+        source_space: [2; 32],
+        consumer: [3; 32],
+        watch: [4; 32],
+        source_gen: 0,
+        acked_by_gen: [(0, Default::default())].into(),
+        latest_state: false,
+    };
+    let reader = Subject::Principal(PrincipalId(watch.consumer));
+    store.set_member(
+        Subject::Principal(PrincipalId(watch.source_space)),
+        Some(Role::Owner),
+    )?;
+    store.set_member(reader, Some(Role::Reader))?;
+    host.catalog.register_consumer(remote, &watch)?;
+    assert!(!host.rule_wake(remote, &watch, &store)?.revoked);
+    store.set_member(reader, None)?;
+    let wake = host.rule_wake(remote, &watch, &store)?;
+    assert!(wake.revoked && wake.events.is_empty());
+    assert!(host.catalog.source_watches(watch.source_space)?.is_empty());
+    assert!(host.catalog.acknowledge_watch(remote, &watch).is_err());
+    store.set_member(reader, Some(Role::Reader))?;
+    assert!(host.rule_wake(remote, &watch, &store).is_err());
+    Ok(())
 }

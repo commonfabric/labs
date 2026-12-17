@@ -97,6 +97,7 @@ async fn authenticate(
     challenge: &[u8],
     slot: u16,
     signer: u8,
+    live: bool,
 ) -> wire::Session {
     let Control::Challenge {
         nonce, identity, ..
@@ -110,7 +111,11 @@ async fn authenticate(
             formats: vec![1],
             profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
         }),
-        understands: vec!["base".into(), "d52".into()],
+        understands: if live {
+            vec!["base".into(), "d52".into(), "live-edits".into()]
+        } else {
+            vec!["base".into(), "d52".into()]
+        },
         requires: vec![],
         client_nonce,
         signing_key: key(signer).did().to_string(),
@@ -141,7 +146,7 @@ async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isol
     let server = Server::start(temp.path(), 99).await;
     let (mut s, a) = signed_socket(&server).await;
     let challenge = exchange(&mut s, Further.encode()).await;
-    let b = authenticate(&mut s, &server, &challenge, 1, 1).await;
+    let b = authenticate(&mut s, &server, &challenge, 1, 1, false).await;
     assert_ne!(a.session_anchor, b.session_anchor);
     assert_ne!(
         a.welcome.as_ref().unwrap().micro_mac_key,
@@ -837,6 +842,9 @@ async fn signed_socket(server: &Server) -> (Socket, wire::Session) {
 }
 
 async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session) {
+    socket_features(server, signer, true).await
+}
+async fn socket_features(server: &Server, signer: u8, live: bool) -> (Socket, wire::Session) {
     let mut request = format!("ws://{}/ws", server.addr)
         .into_client_request()
         .unwrap();
@@ -849,7 +857,7 @@ async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session
         instance: [0; 32],
     };
     let challenge = receive(&mut s).await;
-    let a = authenticate(&mut s, server, &challenge, 0, signer).await;
+    let a = authenticate(&mut s, server, &challenge, 0, signer, live).await;
     (s, a)
 }
 
@@ -1179,7 +1187,10 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, first) =
         socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
-    let (second, _) = signed_socket(&server).await;
+    let (standard, _) = socket_features(&server, 1, false).await;
+    let (mut standard, _) =
+        socket::subscription(standard, target.0.to_vec(), instance.to_vec(), false, view).await;
+    let (second, other_session) = signed_socket(&server).await;
     let (mut second, _) =
         socket::subscription(second, target.0.to_vec(), instance.to_vec(), false, view).await;
     let mut setter = Setter::new(
@@ -1252,6 +1263,16 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         .unwrap(),
         1
     );
+    let ordinary = receive(&mut standard).await;
+    assert_eq!(
+        FrameMessage::decode_batch(&ordinary)
+            .unwrap()
+            .0
+            .deltas
+            .len(),
+        1
+    );
+    assert!(FrameMessage::decode_live(&ordinary).unwrap().1.is_empty());
     setter.settled([11; 16]);
     let micro = setter
         .edit(&signer, t + 2, [12; 16], 3, 3, args("Temporary"))
@@ -1268,6 +1289,67 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         wire::Failure::decode(b).is_ok_and(|f| f.reason == wire::Reason::ExpiredBurst([12; 16]))
     }));
     assert_eq!(recorded(12), 0);
+    // The newer writer remains visible when the older burst commits.
+    let mut other = Setter::new(
+        other_session,
+        key(10).public_key(),
+        wire::Target {
+            instance,
+            handler,
+            owning_row: None,
+        },
+        hash,
+    )
+    .unwrap();
+    let t = now();
+    other
+        .edit(&signer, t, [15; 16], 5, 1, args("Initial"))
+        .unwrap();
+    other.settled([15; 16]);
+    setter.disconnect();
+    setter.settled([12; 16]);
+    setter
+        .edit(&signer, t, [16; 16], 6, 4, args("Initial"))
+        .unwrap();
+    setter.settled([16; 16]);
+    let a = setter
+        .edit(&signer, t + 1, [13; 16], 7, 5, args("Older"))
+        .unwrap();
+    let b = other
+        .edit(&signer, t + 2, [14; 16], 8, 2, args("Newer"))
+        .unwrap();
+    let _ = exchange(&mut browser, a[0].clone()).await;
+    let _ = receive(&mut second).await;
+    let _ = exchange(&mut second, b[0].clone()).await;
+    let latest = FrameMessage::decode_live(&receive(&mut browser).await)
+        .unwrap()
+        .1;
+    assert_eq!(latest[0].kind, LiveKind::Provisional);
+    let commit = exchange(&mut browser, setter.seal(&signer, now()).unwrap()).await;
+    assert_eq!(
+        FrameMessage::decode_batch(&commit).unwrap().0.deltas.len(),
+        1
+    );
+    let rebased = FrameMessage::decode_live(&receive(&mut browser).await)
+        .unwrap()
+        .1;
+    assert_eq!(rebased[0].kind, LiveKind::Provisional);
+    assert!(rebased[0].revision > latest[0].revision);
+    let _ = receive(&mut second).await;
+    let _ = receive(&mut second).await;
+    let final_frame = exchange(&mut second, other.seal(&signer, now()).unwrap()).await;
+    let marks = FrameMessage::decode_live(&final_frame).unwrap().1;
+    assert_eq!(marks[0].kind, LiveKind::Sealed);
+    assert_eq!(marks[0].revision, rebased[0].revision);
+    assert_eq!((recorded(13), recorded(14)), (1, 1));
+    for _ in 0..2 {
+        let frame = receive(&mut standard).await;
+        assert_eq!(
+            FrameMessage::decode_batch(&frame).unwrap().0.deltas.len(),
+            1
+        );
+        assert!(FrameMessage::decode_live(&frame).unwrap().1.is_empty());
+    }
     server.stop().await;
 }
 

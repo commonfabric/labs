@@ -111,6 +111,7 @@ impl QueuedEvent {
             random_seed: self.random_seed,
             outcome,
             signer_id: None,
+            signature: None,
         }
     }
 }
@@ -263,6 +264,8 @@ struct Submission {
 /// Additional inputs and hooks for a single submission.
 #[derive(Default)]
 pub struct BatchOptions<'a> {
+    /// Detached signatures for calls whose sanitized log omits the wire envelope.
+    pub signatures: BTreeMap<u64, Vec<u8>>,
     /// Verified invocation keys indexed by this submission's ingress IDs.
     pub signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
     pub coarse_time_ms: i64,
@@ -541,6 +544,9 @@ impl<'a> Sequencer<'a> {
                 let key = crate::signers::by_id(source, id)?
                     .ok_or(Error::Format("Missing replay signer"))?;
                 signer_keys.insert(event.ingress, Box::new(key));
+                if let Some(signature) = &event.signature {
+                    options.signatures.insert(event.ingress, signature.clone());
+                }
             }
             if event.outcome.applied()
                 && let Entry::Vacant(entry) = plans.entry(event.plan_hash)
@@ -620,6 +626,11 @@ impl<'a> Sequencer<'a> {
         } else {
             return Err(Error::Format("Conflicting signer sources"));
         };
+        if options.signatures.iter().any(|(id, s)| {
+            !signer_keys.contains_key(id) || s.len() != commonfabric_core_identity::SIGNATURE_LEN
+        }) {
+            return Err(Error::Format("Invalid event signature"));
+        }
         self.validate_inputs(&mut events, &mut options)?;
         if signer_keys
             .keys()
@@ -642,6 +653,7 @@ impl<'a> Sequencer<'a> {
         if let BatchMode::Replay(record, _) = mode {
             for ((event, _), source) in prepared.events.iter_mut().zip(&record.events) {
                 event.signer_id = source.signer_id;
+                event.signature.clone_from(&source.signature);
             }
             if !prepared
                 .events
@@ -740,6 +752,7 @@ impl<'a> Sequencer<'a> {
                             return Err(Error::Format("Replay signer identifier mismatch"));
                         }
                         event.signer_id = Some(id);
+                        event.signature = options.signatures.get(&event.ingress).cloned();
                     }
                 }
                 if let Some(through) = through {
@@ -854,7 +867,9 @@ impl<'a> Sequencer<'a> {
     ) -> Result<()> {
         if events.len() > self.state.limits.max_events
             || events.iter().fold(0_usize, |bytes, event| {
-                bytes.saturating_add(event.byte_len())
+                bytes
+                    .saturating_add(event.byte_len())
+                    .saturating_add(options.signatures.get(&event.ingress).map_or(0, Vec::len))
             }) > self.state.limits.max_bytes
         {
             return Err(Error::Format(

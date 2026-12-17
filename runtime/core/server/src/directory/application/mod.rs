@@ -47,7 +47,10 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
-pub(super) use read::{Fanout, Read, Released};
+pub(super) use event::Prefix;
+pub(super) use read::Read;
+pub(crate) use read::delivered_file;
+pub(super) use read::{Fanout, Released};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 /// Occurrence flags are scoped to a single authenticated connection.

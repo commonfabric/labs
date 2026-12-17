@@ -162,7 +162,7 @@ impl Shared {
                 created: m.created_at_ms as i64,
                 provenance: peer.provenance(),
             },
-            peer.verified.invocation_signer(m),
+            peer.verified.invocation_proof(m),
         );
         let result = (|| -> HostResult<_> {
             Ok(match command {

@@ -50,6 +50,7 @@ impl BatchRecord {
 /// A checked save whose exact log input can be bounded before submission.
 pub struct SourceInstall<'a> {
     signer: Option<Box<commonfabric_core_identity::PublicKey>>,
+    signature: Option<Vec<u8>>,
     event: QueuedEvent,
     plans: &'a [SourcePlan<'a>],
     checked: source::CheckedBundle<'a>,
@@ -106,22 +107,25 @@ impl<'a> SourceInstall<'a> {
         event.target = TARGET.to_vec();
         Ok(Self {
             signer: None,
+            signature: None,
             event,
             plans,
             checked: record.validate(plans, Some(files))?,
         })
     }
 
-    pub fn with_signer(
-        mut self,
-        signer: Option<Box<commonfabric_core_identity::PublicKey>>,
-    ) -> Self {
-        self.signer = signer;
+    pub fn with_signer(mut self, signer: Option<Box<crate::signers::SignedBy>>) -> Self {
+        if let Some(proof) = signer {
+            self.signer = Some(Box::new(proof.key));
+            self.signature = Some(proof.signature);
+        }
         self
     }
 
     pub fn byte_len(&self) -> usize {
-        self.event.byte_len()
+        self.event
+            .byte_len()
+            .saturating_add(self.signature.as_ref().map_or(0, Vec::len))
     }
 }
 
@@ -200,6 +204,7 @@ impl Sequencer<'_> {
         self.commit_source(
             SourceInstall {
                 signer,
+                signature: event.signature.clone(),
                 event: QueuedEvent {
                     ingress: event.ingress,
                     principal: event.principal,
@@ -243,6 +248,7 @@ impl Sequencer<'_> {
     ) -> Result<BatchReport> {
         let SourceInstall {
             signer,
+            signature,
             event,
             plans,
             checked,
@@ -252,6 +258,7 @@ impl Sequencer<'_> {
             .ok_or(Error::Format("Missing save root"))?;
         let ingress = event.ingress;
         let options = BatchOptions {
+            signatures: signature.into_iter().map(|s| (ingress, s)).collect(),
             signer_keys: signer.into_iter().map(|key| (ingress, key)).collect(),
             coarse_time_ms: event.admitted_at_ms,
             write_plane: Some(Box::new(|writer, _| {

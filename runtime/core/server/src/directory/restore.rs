@@ -436,8 +436,12 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     }
     for record in &state.authority {
         if !log.query_row(
-            "SELECT EXISTS(SELECT 1 FROM history WHERE position=? AND record=?)",
-            params![record.position, rmp_serde::to_vec_named(record)?],
+            "SELECT EXISTS(SELECT 1 FROM history WHERE position=? AND record IN (?,?))",
+            params![
+                record.position,
+                rmp_serde::to_vec_named(record)?,
+                rmp_serde::to_vec(record)?
+            ],
             |r| r.get::<_, bool>(0),
         )? {
             return Ok(false);
@@ -455,12 +459,14 @@ fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
     for attempt in &state.attempts {
         if !log.query_row(
             "SELECT EXISTS(SELECT 1 FROM dispatch
-                WHERE id=? AND attempt=? AND terminal=? AND record=?)",
+                WHERE id IN (?,?) AND attempt=? AND terminal=? AND record IN (?,?))",
             params![
                 rmp_serde::to_vec_named(&attempt.reservation.idempotency_key)?,
+                rmp_serde::to_vec(&attempt.reservation.idempotency_key)?,
                 attempt.number,
                 attempt.egress.is_some(),
-                rmp_serde::to_vec_named(attempt)?
+                rmp_serde::to_vec_named(attempt)?,
+                rmp_serde::to_vec(attempt)?
             ],
             |row| row.get::<_, bool>(0),
         )? {
@@ -834,28 +840,25 @@ fn install(
     Ok(())
 }
 
+pub(super) fn remember_genesis(
+    root: &Path,
+    genesis: &commonfabric_core_abi::space::Genesis,
+) -> HostResult<()> {
+    let Some(public) = genesis.signature.first_chunk::<1952>() else {
+        return Ok(());
+    };
+    if commonfabric_core_identity::did_from_public_key(public).digest() != genesis.space_id {
+        return Ok(());
+    }
+    let path =
+        super::layout::locate(&root.join("restore"), genesis.space_id)?.with_extension("pub");
+    if path.with_extension("").is_file() && !path.try_exists()? {
+        replace(&path, public)?;
+    }
+    Ok(())
+}
+
 impl super::Directory {
-    fn key_path(&self, id: super::SpaceId) -> HostResult<PathBuf> {
-        Ok(super::layout::locate(&self.shared.root.join("restore"), id)?.with_extension("pub"))
-    }
-
-    pub(crate) fn remember_genesis(
-        &self,
-        genesis: &commonfabric_core_abi::space::Genesis,
-    ) -> HostResult<()> {
-        let Some(public) = genesis.signature.first_chunk::<1952>() else {
-            return Ok(());
-        };
-        if commonfabric_core_identity::did_from_public_key(public).digest() != genesis.space_id {
-            return Ok(());
-        }
-        let path = self.key_path(genesis.space_id)?;
-        if path.with_extension("").is_file() && !path.try_exists()? {
-            replace(&path, public)?;
-        }
-        Ok(())
-    }
-
     pub(crate) fn public_key(&self, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
         public_key(&self.shared.root, id)
     }
@@ -1171,4 +1174,24 @@ mod tests {
         );
         Ok(())
     }
+}
+
+#[test]
+fn legacy_history_covers_the_authority_checkpoint() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let log = entries(&dir.path().join("log"))?;
+    let record: AuthorityRecord = serde_json::from_value(
+        serde_json::json!({"origin": vec![0u8;32], "position":1, "change":null, "invitation":null}),
+    )?;
+    let state = Restore {
+        authority: vec![record.clone()],
+        ..Default::default()
+    };
+    assert!(!covers(&log, &state)?);
+    log.execute(
+        "INSERT INTO history VALUES(?,?)",
+        params![record.position, rmp_serde::to_vec(&record)?],
+    )?;
+    assert!(covers(&log, &state)?);
+    Ok(())
 }

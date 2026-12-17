@@ -506,6 +506,42 @@ pub(super) enum Review<'a> {
     Shared(PlanHash, &'a mut Projection),
 }
 
+// The wire slot is the ordinal of the containing list window. Region
+// templates inherit their parent's slot and the subscription root uses zero.
+fn review_slot(plan: &ExecutablePlan, root: ViewId, target: TemplateId) -> Option<views::Slot> {
+    let mut work = vec![(plan.views.get(&root)?.template?, 0)];
+    let mut seen = std::collections::BTreeSet::new();
+    let mut found = None;
+    while let Some((id, slot)) = work.pop() {
+        if !seen.insert((id, slot)) {
+            continue;
+        }
+        let template = plan.templates.get(&id)?;
+        if id == target {
+            if found.replace((template.view, slot)).is_some() {
+                return None;
+            }
+            continue;
+        }
+        let mut nodes = vec![&template.root];
+        while let Some(node) = nodes.pop() {
+            match node {
+                TemplateNode::Element { children, .. }
+                | TemplateNode::Component { children, .. }
+                | TemplateNode::Fragment { children } => nodes.extend(children),
+                TemplateNode::List { window, item, .. } => {
+                    work.push((*item, views::window_id(plan, window).ok()?))
+                }
+                TemplateNode::Region { arms, default, .. } => {
+                    work.extend(arms.values().chain(default).map(|id| (*id, slot)))
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
 impl Live {
     pub(in crate::directory) fn template_action(
         &self,
@@ -634,6 +670,8 @@ impl Live {
         if selected.next().is_some() {
             return None;
         }
+        let output = image.get(&review_slot(plan, request.view, id)?)?;
+        let delivered = output.rows.iter().find(|r| r.id == row.id)?;
         let mut disclosed = BTreeMap::new();
         let mut bindings = BTreeMap::new();
         for hole in discloses {
@@ -641,16 +679,6 @@ impl Live {
             let value = row.field(column).ok()?;
             // The browser receives canonical, viewer-specific labels. Bind the
             // field and its containing row and view, including optional wrappers.
-            let (output, delivered) = image
-                .iter()
-                .filter(|((view, _), _)| *view == template.view)
-                .find_map(|(_, output)| {
-                    output
-                        .rows
-                        .iter()
-                        .find(|r| r.id == row.id)
-                        .map(|r| (output, r))
-                })?;
             let field = delivered.fields.get(&column.0)?;
             let mut record = commonfabric_core_protocol::wire::Writer::payload();
             for label in [&output.existence, &delivered.label]
@@ -763,4 +791,40 @@ fn child_captures_keep_only_selected_rows_and_their_labeled_order() {
     assert_eq!(parent.rows.len(), 4);
     let empty = captured_world(&parent, &Default::default());
     assert!(empty.rows.is_empty() && empty.row_order.is_empty());
+}
+
+#[test]
+fn reviewed_templates_sharing_a_view_select_their_own_list_windows() {
+    use crate::exec_core::fixture::{VIEW, fixture};
+    let mut plan = fixture();
+    let item = plan.templates[&TemplateId(0)].clone();
+    let mut lists = vec![];
+    for n in [1, 2] {
+        let mut child = item.clone();
+        child.view = ViewId(1);
+        child.holes.get_mut(&HoleId(0)).unwrap().field = FieldId(n);
+        plan.templates.insert(TemplateId(n), child);
+        lists.push(TemplateNode::List {
+            view: ViewId(1),
+            item: TemplateId(n),
+            key: ElementIdentity::Untraced,
+            window: Window {
+                order: vec![],
+                anchor: WindowAnchor::Start,
+                direction: Direction::Ascending,
+                offset: None,
+                count: QueryArgument::Constant { id: ConstantId(n) },
+            },
+        });
+    }
+    plan.templates.get_mut(&TemplateId(0)).unwrap().root =
+        TemplateNode::Fragment { children: lists };
+    assert_eq!(
+        review_slot(&plan, VIEW, TemplateId(1)),
+        Some((ViewId(1), 2))
+    );
+    assert_eq!(
+        review_slot(&plan, VIEW, TemplateId(2)),
+        Some((ViewId(1), 1))
+    );
 }

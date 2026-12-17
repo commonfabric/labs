@@ -829,11 +829,7 @@ impl Directory {
                 retry_after_ms: 1000,
             });
         };
-        let result = self.shared.create(actor, g, turn)?;
-        if matches!(result, CreateResult::Created { .. }) {
-            self.remember_genesis(g)?;
-        }
-        Ok(result)
+        self.shared.create(actor, g, turn, Vec::new())
     }
 }
 
@@ -1243,15 +1239,6 @@ impl Shared {
         &self,
         actor: PrincipalId,
         g: &Genesis,
-        turn: Turn,
-    ) -> HostResult<CreateResult> {
-        self.create_reviewed(actor, g, turn, Vec::new())
-    }
-
-    pub(super) fn create_reviewed(
-        &self,
-        actor: PrincipalId,
-        g: &Genesis,
         mut turn: Turn,
         reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
     ) -> HostResult<CreateResult> {
@@ -1266,9 +1253,27 @@ impl Shared {
         let digest = content_hash(&bytes);
         let slot = &mut turn.slot;
         slot.discover(&self.root, id)?;
-        if !matches!(slot.record, Registration::Unknown) {
-            return slot.retry(id, digest);
+        let result = if !matches!(slot.record, Registration::Unknown) {
+            slot.retry(id, digest)?
+        } else {
+            self.create_new(actor, g, digest, slot, reviews)?
+        };
+        if matches!(result, Created { .. }) {
+            super::restore::remember_genesis(&self.root, g)?;
         }
+        Ok(result)
+    }
+
+    fn create_new(
+        &self,
+        actor: PrincipalId,
+        g: &Genesis,
+        digest: [u8; 32],
+        slot: &mut SpaceSlot,
+        reviews: Vec<commonfabric_core_store::space::ReviewNonce>,
+    ) -> HostResult<CreateResult> {
+        use CreateResult::*;
+        let id = g.space_id;
         let Some(&limit) = self
             .policy
             .creators
