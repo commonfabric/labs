@@ -682,6 +682,11 @@ impl Store {
     ) -> Result<SpacePositions> {
         transaction(db, page_size, |db| {
             db.batch(METADATA)?;
+            db.execute(
+                "INSERT OR IGNORE INTO meta (k, v)
+                     VALUES ('store_instance_id', randomblob(32))",
+                [],
+            )?;
             crate::members::prepare(db)?;
             db.batch(crate::space::SCHEMA)?;
             db.batch(crate::space::follow::SCHEMA)?;
@@ -708,11 +713,6 @@ impl Store {
                 "CREATE INDEX IF NOT EXISTS plans_files ON plans(bundle_hash) WHERE has_files = 1",
             )?;
             db.batch(LABEL_DEADLINES)?;
-            db.execute(
-                "INSERT OR IGNORE INTO meta (k, v)
-                     VALUES ('store_instance_id', randomblob(32))",
-                [],
-            )?;
             if db
                 .query("SELECT 1 FROM plans LIMIT 1", [], |_| Ok(()))?
                 .is_empty()
