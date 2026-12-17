@@ -119,7 +119,7 @@ impl super::Directory {
         }
         let remove = live.target(SpaceVerbId::Remove as u32);
         let event = event.to_vec();
-        self.read_receipts(pool, turn, move |s, _| {
+        self.read_receipts(pool, turn, false, move |s, _| {
             let Some(events) = Branch::receipt_events(s, actor, id)? else {
                 return Ok(false);
             };
@@ -136,6 +136,7 @@ impl super::Directory {
             })
         })
         .await
+        .map(|(recorded, _)| recorded)
     }
 
     async fn receipt_turn(
@@ -160,8 +161,9 @@ impl super::Directory {
         &self,
         pool: &crate::http::LookupPool,
         turn: Turn,
+        keep_turn: bool,
         read: impl FnOnce(&Snapshot<'_>, &mut Receipts) -> HostResult<T> + Send + 'static,
-    ) -> HostResult<T> {
+    ) -> HostResult<(T, Option<Turn>)> {
         let space = turn.id;
         let generation = turn
             .slot
@@ -173,18 +175,20 @@ impl super::Directory {
         // Keep the space resident until the worker releases the lane, even
         // if the requesting socket disconnects while the work is queued.
         let lease = self.shared.lease(space);
-        drop(turn);
+        let held = keep_turn.then_some(turn);
         let readers = self.shared.readers(space).ok_or("Missing branch reader")?;
-        pool.lookup(move || {
-            let _lease = lease;
-            let mut readers = readers.lock().unwrap();
-            let lane = readers
-                .as_mut()
-                .filter(|r| r.generation == generation)
-                .ok_or("Branch reader changed")?;
-            lane.reader.read(|s| Ok(read(s, &mut lane.receipts)))?
-        })
-        .await?
+        let result = pool
+            .lookup(move || {
+                let _lease = lease;
+                let mut readers = readers.lock().unwrap();
+                let lane = readers
+                    .as_mut()
+                    .filter(|r| r.generation == generation)
+                    .ok_or("Branch reader changed")?;
+                lane.reader.read(|s| Ok(read(s, &mut lane.receipts)))?
+            })
+            .await??;
+        Ok((result, held))
     }
 
     /// Matches private journal targets before dispatch. Delivery checks the
@@ -202,6 +206,9 @@ impl super::Directory {
             return Ok(self.shared.turn(space).await);
         }
         let mut turn = self.receipt_turn(pool, space).await?;
+        // A busy writer can invalidate every off-turn snapshot. Keep the
+        // turn for a single retry using the same reader and receipt index.
+        let mut on_turn = false;
         loop {
             let Some(live) = turn.slot.live.as_ref().filter(|l| peer.access(l).is_some()) else {
                 return Ok(turn);
@@ -218,7 +225,7 @@ impl super::Directory {
             }
             let generation = live.generation;
             let unchanged = live.core.store().unchanged();
-            let result = if let Some(Some(id)) = install {
+            let (result, held) = if let Some(Some(id)) = install {
                 if !peer.verified.permits(super::views::LINEAGE.0, "save")
                     || peer.verified.bounded()
                     || !live.can_read_branch_receipt(peer, id)
@@ -226,7 +233,7 @@ impl super::Directory {
                     admission.branch_outcome = Some(Box::new(BranchOutcome::Denied));
                     return Ok(turn);
                 }
-                self.read_receipts(pool, turn, move |s, _| {
+                self.read_receipts(pool, turn, on_turn, move |s, _| {
                     let Some(events) = Branch::receipt_events(s, actor, id)? else {
                         return Ok(JournalRead::Changed);
                     };
@@ -258,7 +265,7 @@ impl super::Directory {
                     event,
                 };
                 let path = live.core.store().path().to_owned();
-                self.read_receipts(pool, turn, move |s, receipts| {
+                self.read_receipts(pool, turn, on_turn, move |s, receipts| {
                     let Some(trimmed_before_ms) = receipts.missing_before(s, key)? else {
                         return Ok(JournalRead::Ordinary);
                     };
@@ -316,7 +323,10 @@ impl super::Directory {
                 })
                 .await?
             };
-            turn = self.receipt_turn(pool, space).await?;
+            turn = match held {
+                Some(turn) => turn,
+                None => self.receipt_turn(pool, space).await?,
+            };
             let Some(current) = turn
                 .slot
                 .live
@@ -328,17 +338,20 @@ impl super::Directory {
             };
             let outcome = match result {
                 JournalRead::Changed => {
-                    if unchanged(current.core.store()) {
+                    if on_turn || unchanged(current.core.store()) {
                         return Err("Branch journal disagrees with space metadata".into());
                     }
+                    on_turn = true;
                     continue;
                 }
                 JournalRead::Ordinary => return Ok(turn),
                 JournalRead::Resolved(outcome) => outcome,
             };
-            if let BranchOutcome::Application { valid, .. } = &outcome
+            if !on_turn
+                && let BranchOutcome::Application { valid, .. } = &outcome
                 && (!unchanged(current.core.store()) || !valid.contains(&(now() / 1000)))
             {
+                on_turn = true;
                 continue;
             }
             admission.branch_outcome = Some(Box::new(outcome));

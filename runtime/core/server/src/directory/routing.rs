@@ -406,9 +406,10 @@ impl Provisional {
     }
 
     fn cached(&self, live: &Live, viewer: &Peer, demand: &Demand, sub: u32) -> Option<Projection> {
+        let now = crate::lifecycle::now();
         if !self.viewer_role?.can_read()
             || viewer.read_access(live) != self.viewer_role
-            || viewer.verified.live(crate::lifecycle::now()).is_err()
+            || viewer.verified.live(now).is_err()
         {
             return None;
         }
@@ -430,7 +431,7 @@ impl Provisional {
         let rows = self
             .base
             .as_ref()?
-            .render(live, viewer, demand, sub, prefix)?;
+            .render(live, viewer, demand, sub, prefix, now / 1000)?;
         Some(Projection {
             rows,
             spans: vec![],
@@ -4279,15 +4280,23 @@ mod tests {
     }
 
     fn install_title(live: &mut Live, writer: &Peer) -> HostResult<(SpaceId, u32, u32, [u8; 32])> {
-        use commonfabric_core_compiler::{
-            CompileRequest, CompileResponse, LockMode, compile_in_process,
-        };
         let source = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State = {title: Default<string, "Room">};
 const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
 export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}));
 "#;
+        install_setter(live, writer, source)
+    }
+
+    fn install_setter(
+        live: &mut Live,
+        writer: &Peer,
+        source: &str,
+    ) -> HostResult<(SpaceId, u32, u32, [u8; 32])> {
+        use commonfabric_core_compiler::{
+            CompileRequest, CompileResponse, LockMode, compile_in_process,
+        };
         let request = CompileRequest {
             entry: "main.tsx".into(),
             modules: [("main.tsx".into(), source.into())].into(),
@@ -4329,6 +4338,131 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             plan.interface.outputs.first_key_value().unwrap().0.0,
             hash,
         ))
+    }
+
+    #[test]
+    fn surviving_preview_omits_collection_rows_that_expired_after_capture() -> HostResult<()> {
+        use commonfabric_core_protocol::payload::{Edit, decode_projection};
+        use commonfabric_core_store::{
+            TimestampSecs,
+            schema::{RelationKey, Value},
+        };
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let mut turn = directory.shared.available(id).unwrap();
+        turn.slot.wake(&directory.shared, id)?;
+        let mut live = turn.slot.live.take().unwrap();
+        let (instance, handler, view, hash) = install_setter(
+            &mut live,
+            &peer,
+            r#"
+import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">, items: Default<{text:string}[], []>};
+const save = handler<{value:string},State>(({value},s)=>{s.title=value;});
+export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + String(s.items.length)}));
+"#,
+        )?;
+        let event = crate::protocol::EventMessage {
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            handler,
+            client_event_id: vec![42; 32],
+            plan: Some(hash),
+            created_at_ms: crate::lifecycle::now() as f64,
+            arguments: commonfabric_core_abi::space::arguments(
+                &[(0, Value::text(&"Survivor".into()))].into(),
+            )
+            .unwrap(),
+            evidence: None,
+            session_values: vec![],
+            owning_row: None,
+            dependencies: vec![],
+        };
+        let mut prefix = super::super::application::Prefix::new();
+        peer.ids.lock().unwrap().sent(id, instance);
+        live.speculative_setter(&peer, &event, &directory.shared.policy)
+            .unwrap()
+            .apply(&mut prefix);
+        let plan = live.instance_plan(&peer, instance, None).unwrap().plan;
+        let singleton = prefix.keys().next().unwrap().0.relation;
+        let (&relation, def) = plan
+            .relations
+            .iter()
+            .find(|(r, _)| **r != singleton)
+            .unwrap();
+        let key = RelationKey {
+            lineage: plan.header.lineage,
+            relation,
+        };
+        let (mut store, resume) = live.core.pause_rows()?;
+        let expiry = crate::lifecycle::now() / 1000 + 60;
+        let mut row = crate::exec_core::empty([45; 32], instance, 0, &store.indexes(key)?);
+        row.occurrence = Some(1u64.to_be_bytes().to_vec());
+        row.expiry = Some(TimestampSecs(expiry as i64));
+        row.fields.insert(
+            def.fields.first_key_value().unwrap().0.0,
+            Value::text(&"item".into()),
+        );
+        store.write(|w| w.upsert(key, &row))?;
+        live.core = resume(store)?;
+        // The fixture wrote the row outside the sequencer.
+        live.with_space_engine(|engine| engine.open_directory(live.core.store(), id))?;
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            view,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 10,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        let mut demand =
+            Demand::new(&live, &peer, &request, &Default::default(), None, None).unwrap();
+        demand
+            .release(&live, &peer, 1, &mut Dictionaries::default(), false)
+            .unwrap();
+        let base = demand
+            .application
+            .as_ref()
+            .unwrap()
+            .preview(&live, &peer)
+            .unwrap();
+        let note = |time| {
+            let delta = base
+                .render(&live, &peer, &demand, 1, prefix.clone(), time)
+                .unwrap();
+            let changes = decode_projection(&delta, true).unwrap();
+            changes
+                .values()
+                .flatten()
+                .find_map(|edit| match edit {
+                    Edit::Update { fields, .. } => fields
+                        .values()
+                        .flatten()
+                        .find_map(|field| field.value.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert_eq!(note(expiry), Value::text(&"Survivor1".into()));
+        assert_eq!(note(expiry + 1), Value::text(&"Survivor0".into()));
+        Ok(())
     }
 
     fn grant_role(
@@ -4411,7 +4545,13 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         check_branch_outcome(BranchChange::Trim).await
     }
 
+    #[tokio::test]
+    async fn branch_outcome_finishes_under_continuous_unrelated_writes() -> HostResult<()> {
+        check_branch_outcome(BranchChange::UnrelatedWrites).await
+    }
+
     enum BranchChange {
+        UnrelatedWrites,
         Timed,
         RemoveInstance,
         Demote,
@@ -4598,8 +4738,46 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                 )
                 .unwrap();
         }
-        drop(held);
-        let mut turn = lookup.await?;
+        let mut turn = if matches!(change, BranchChange::UnrelatedWrites) {
+            // Commit a fresh nonce after every off-turn snapshot. A lookup
+            // requiring a quiet space would keep yielding to this writer.
+            let mut writes = 0;
+            loop {
+                tokio::time::timeout(std::time::Duration::from_secs(10), finished.0.notified())
+                    .await?;
+                held.slot
+                    .live
+                    .as_mut()
+                    .unwrap()
+                    .core
+                    .reviews()
+                    .issue_nonce(
+                        id,
+                        SpaceVerbId::Grant,
+                        owner.session.principal,
+                        false,
+                        crate::lifecycle::now() as i64,
+                        1000,
+                    )
+                    .unwrap();
+                writes += 1;
+                drop(held);
+                if let std::task::Poll::Ready(result) =
+                    lookup.as_mut().poll(&mut Context::from_waker(&waker))
+                {
+                    drop(lookup);
+                    break result?;
+                }
+                assert!(writes < 4, "unrelated writes starved the lookup");
+                let Some(next) = shared.available(id) else {
+                    break lookup.await?;
+                };
+                held = next;
+            }
+        } else {
+            drop(held);
+            lookup.await?
+        };
         if matches!(change, BranchChange::Timed) {
             let Some(super::super::receipts::BranchOutcome::Application { valid, .. }) =
                 admission.branch_outcome.as_deref()
@@ -4619,7 +4797,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             &owner,
             admission.branch_outcome.map(|b| *b),
         )?;
-        if matches!(change, BranchChange::Timed) {
+        if matches!(change, BranchChange::Timed | BranchChange::UnrelatedWrites) {
             assert!(
                 matches!(
                     state,

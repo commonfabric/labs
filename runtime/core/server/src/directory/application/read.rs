@@ -1068,20 +1068,23 @@ impl Preview {
         demand: &Demand,
         sub: u32,
         rows: super::Prefix,
+        time: u64,
     ) -> Option<Vec<u8>> {
         let read = demand.application.as_ref()?;
         let request = read.subscription(live, demand, sub)?;
         let verified = self.checked.verified();
         let plan = verified.executable();
+        let mut policy = self.policy.clone();
+        policy.time = time;
         let mut labels = commonfabric_core_kernel::LabelDictionary::new();
-        labels.advance_positions(self.policy.position).ok()?;
+        labels.advance_positions(policy.position).ok()?;
         let classes = self
             .classes
             .iter()
             .map(|(&id, shape)| Some((id, labels.intern(shape.clone()).ok()?)))
             .collect::<Option<BTreeMap<_, _>>>()?;
         let mut world = client::materialize(
-            &self.policy,
+            &policy,
             plan,
             self.rows.iter().cloned(),
             &mut labels,
@@ -1089,12 +1092,12 @@ impl Preview {
         )
         .ok()?;
         world.issue_instance = Some(Id::from_bytes(read.instance));
-        super::inputs::attach(plan, &self.policy, &mut world)?;
+        super::inputs::attach(plan, &policy, &mut world)?;
         crate::exec_core::composition::Frame::prepare(plan, &mut world, &mut labels).ok()?;
         world.wishes.reset(live.core.space_id());
         client::update_rows(
             &mut world,
-            &self.policy,
+            &policy,
             plan,
             rows.into_iter()
                 .map(|((key, _), row)| client::ConfirmedRow {
@@ -1107,7 +1110,7 @@ impl Preview {
             &Default::default(),
         )
         .ok()?;
-        let (caller, display) = self.policy.session(&self.session, 0, &labels).ok()?;
+        let (caller, display) = policy.session(&self.session, 0, &labels).ok()?;
         let bindings = BTreeMap::new();
         let authority = BTreeMap::new();
         let eval = Evaluator::new(
@@ -1136,7 +1139,6 @@ impl Preview {
             return None;
         }
         // Speculative setters require per-space state and no policy bindings.
-        let mut policy = self.policy.clone();
         policy.inputs.clear();
         let release = Release {
             plan: &verified,

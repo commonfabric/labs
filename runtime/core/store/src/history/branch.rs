@@ -124,7 +124,7 @@ impl Branch {
     /// Loads a branch in this space and restore generation.
     pub fn open(store: &Store, actor: PrincipalId, id: u64) -> Result<Self> {
         authorize(store, actor, Role::Writer)?;
-        let (batch, entries) = Self::entries(store.db(), id)?;
+        let (batch, entries) = Self::entries(store.db(), id)?.ok_or(Error::StaleBranch)?;
         let mut branch = Self::base(store, id, batch)?;
         branch.next = 1;
         for entry in entries {
@@ -133,10 +133,12 @@ impl Branch {
         Ok(branch)
     }
 
+    // A restore retains the journal but advances the space generation.
+    // Only a prior generation has a base that is present yet unusable.
     fn entries(
         db: binding::ReadOnlyDb<'_>,
         id: u64,
-    ) -> Result<(u64, impl Iterator<Item = Result<Entry>> + use<>)> {
+    ) -> Result<Option<(u64, impl Iterator<Item = Result<Entry>> + use<>)>> {
         let entries = db.query(
             "SELECT k,v FROM meta WHERE k BETWEEN ? AND ? ORDER BY k",
             params![key(id, 0), key(id, u64::MAX)],
@@ -154,15 +156,16 @@ impl Branch {
         let Some(Entry::Base { generation, batch }) = entries.next().transpose()? else {
             return Err(Error::InvalidBranch);
         };
-        if db.identity()?.generation != generation {
+        let current = db.identity()?.generation;
+        if generation > current {
             return Err(Error::StaleBranch);
         }
-        Ok((batch, entries))
+        Ok((generation == current).then_some((batch, entries)))
     }
 
     /// Reads the private journal for receipt matching without rebuilding
-    /// the branch overlay. Returns `None` when the selected owner or branch
-    /// is no longer current, distinct from a journal with no events.
+    /// the branch overlay. A prior generation has no eligible receipts.
+    /// Returns `None` if the selected owner or branch disappeared.
     pub fn receipt_events(
         snapshot: &binding::Snapshot<'_>,
         actor: PrincipalId,
@@ -177,7 +180,8 @@ impl Branch {
         }
         let invalid = binding::Error::Format("Invalid branch journal");
         let (_, entries) = match Self::entries(snapshot.db().read_only(), id) {
-            Ok(entries) => entries,
+            Ok(Some(entries)) => entries,
+            Ok(None) => return Ok(Some(Vec::new())),
             Err(Error::StaleBranch) => return Ok(None),
             Err(Error::Store(error)) => return Err(error),
             Err(_) => return Err(invalid),
