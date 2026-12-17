@@ -1133,9 +1133,11 @@ pub async fn serve_directory(
     if data.starts_with(&public) || public.starts_with(&data) {
         return Err("Space files must be private".into());
     }
-    let directory =
-        tokio::task::spawn_blocking(move || crate::directory::Directory::open(&data, policy))
-            .await??;
+    let gate = auth.interconnect.as_ref().map(|i| i.gate.clone());
+    let directory = tokio::task::spawn_blocking(move || {
+        crate::directory::Directory::gated(&data, policy, gate)
+    })
+    .await??;
     serve(listener, public, auth, directory, compile, shutdown).await
 }
 
@@ -1163,6 +1165,11 @@ pub async fn serve(
         auth.deployment.config.builds.clone_from(&builds.listed);
     }
     let interconnect = auth.interconnect.take();
+    if let Some(interconnect) = &interconnect
+        && !directory.shared.answers_to(&interconnect.gate)
+    {
+        return Err("The directory must answer to the interconnect's gate".into());
+    }
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -1736,7 +1743,9 @@ async fn upload(State(state): State<Arc<HttpState>>, request: Request) -> Respon
     let Ok(bytes) = axum::body::to_bytes(request.into_body(), limit).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
-    let turn = directory.turn(space).await;
+    let Ok(turn) = directory.turn(space).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match state
         .lookup(move || directory.upload(turn, &peer, media, &bytes))
         .await
@@ -1795,7 +1804,7 @@ async fn file_response(state: &HttpState, headers: &HeaderMap, body: &[u8]) -> O
         path: request.path,
     };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(decode(&request.space)?).await;
+    let turn = directory.turn(decode(&request.space)?).await.ok()?;
     let (media, bytes) = state
         .lookup(move || directory.fetch(turn, &peer, at))
         .await
@@ -1863,7 +1872,9 @@ async fn bootstrap(
         return StatusCode::NOT_FOUND.into_response();
     };
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(id).await;
+    let Ok(turn) = directory.turn(id).await else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
     match state.lookup(move || directory.bootstrap(turn, &peer)).await {
         Ok(Some(body)) => ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response(),
         _ => StatusCode::NOT_FOUND.into_response(),

@@ -379,13 +379,20 @@ struct LinkReads {
 
 impl LinkReads {
     fn target(&mut self, directory: &Shared, space: SpaceId) -> Option<super::create::Turn> {
-        let Some(mut turn) = self
-            .reserved
-            .remove(&space)
-            .or_else(|| directory.available(space))
-        else {
-            self.busy.insert(space);
-            return None;
+        let mut turn = match self.reserved.remove(&space) {
+            Some(turn) => turn,
+            None => match directory.available(space) {
+                Ok(turn) => turn,
+                // A space this host has no view of is absent here, as a
+                // space of another server is.
+                Err(super::create::Unavailable::Refused(
+                    crate::interconnect::GateRefusal::GateClosed { current: None },
+                )) => return None,
+                Err(_) => {
+                    self.busy.insert(space);
+                    return None;
+                }
+            },
         };
         turn.slot.wake(directory, space).ok()?;
         if let Some(head) = directory.heads.get(space)
@@ -1839,7 +1846,9 @@ impl Peer {
             let directory = shared.clone();
             let state = state.clone();
             shared.tasks.spawn(async move {
-                let mut turn = directory.turn(space).await;
+                let Some(mut turn) = directory.turn_once_admitted(space).await else {
+                    return;
+                };
                 if turn
                     .slot
                     .live
@@ -2668,7 +2677,7 @@ mod recovery {
             if uploads {
                 Some(shared.blocking_turn(id))
             } else {
-                shared.available(id)
+                shared.available(id).ok()
             }
         };
         let dispatch = |peer: &Arc<Peer>, message| {
@@ -3293,7 +3302,7 @@ mod recovery {
             // The writer is unavailable throughout the Home read. Pin
             // the same exported artifact through both directory paths.
             let held = shared.available(id).unwrap();
-            assert!(shared.available(id).is_none());
+            assert!(shared.available(id).is_err());
             shared.load_home(id)?;
             let head = shared.heads.get(id).unwrap();
             assert!(head.attach_home(principal, &mut Default::default()));

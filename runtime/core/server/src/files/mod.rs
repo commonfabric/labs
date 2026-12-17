@@ -55,7 +55,7 @@ async fn read(state: &HttpState, headers: &HeaderMap, address: Option<Address>) 
     }
     let hash = PlanHash(decode_hex(&plan)?);
     let directory = state.directory.shared.clone();
-    let turn = directory.turn(decode_hex(&space)?).await;
+    let turn = directory.turn(decode_hex(&space)?).await.ok()?;
     state
         .lookup(move || directory.plan_file(turn, &peer, hash, &specifier))
         .await

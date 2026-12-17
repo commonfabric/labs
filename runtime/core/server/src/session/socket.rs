@@ -3,7 +3,8 @@
 use super::*;
 use crate::directory::{DeliveryQueue, Peer};
 use crate::interconnect::{
-    GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader, read_frame, write_frame,
+    GateRefusal, HostMsg, InterconnectGate, REFUSED, StreamOpenHeader, WritePermit, read_frame,
+    write_frame,
 };
 use crate::lifecycle::chain::Verified;
 use crate::protocol::{Outcome, ReadOptions};
@@ -374,8 +375,9 @@ struct Routing {
     state: Arc<HttpState>,
     peer: Arc<Peer>,
     output: DeliveryQueue,
-    /// What an interconnect stream's session may act on.
-    scope: Option<Arc<Scope>>,
+    /// What an interconnect stream's session may act on, and the gate's
+    /// changes since it opened.
+    scope: Option<(Arc<Scope>, watch::Receiver<()>)>,
 }
 impl Drop for Routing {
     fn drop(&mut self) {
@@ -438,6 +440,41 @@ async fn signed_lookup(
 }
 
 impl Routing {
+    /// The gate's admission of `request`. Serving even a read can open the
+    /// space's database and recover it, so every request needs one.
+    fn admit(
+        state: &HttpState,
+        peer: &Peer,
+        scope: Option<&Scope>,
+        request: &Request,
+    ) -> Result<Option<WritePermit>, GateRefusal> {
+        if let Some(scope) = scope {
+            return scope
+                .gate
+                .admit_write(scope.space.as_str(), scope.epoch)
+                .map(Some);
+        }
+        match peer.target(request) {
+            Some(space) => state.directory.shared.admit_local(space),
+            None => Ok(None),
+        }
+    }
+
+    /// Answers a request the gate refused: a routed stream ends with the
+    /// refusal, while a session on the socket can reach other spaces.
+    fn refuse(
+        peer: &Peer,
+        scope: Option<&Scope>,
+        request: &Request,
+        refusal: GateRefusal,
+    ) -> Result<(), End> {
+        if scope.is_some() {
+            return Err(refusal.into());
+        }
+        peer.defer(request);
+        Ok(())
+    }
+
     /// Check retry identity before spending a sequence number. An unsettled
     /// predecessor or an expired render leaves the sequence available.
     async fn signed_request(
@@ -572,14 +609,19 @@ impl Routing {
 
     async fn dispatch(
         peer: &Arc<Peer>,
+        scope: Option<&Scope>,
         state: &Arc<HttpState>,
         token: [u8; 32],
         request: Request,
         extensions: Options,
-    ) -> Result<(), Closing> {
+    ) -> Result<(), End> {
         let directory = state.directory.shared.clone();
         let peer = peer.clone();
         let mut request = request;
+        let mut permit = match Self::admit(state, &peer, scope, &request) {
+            Ok(permit) => permit,
+            Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+        };
         let Some(mut admission) = directory.admit(&peer, &mut request, true) else {
             return Ok(());
         };
@@ -589,7 +631,7 @@ impl Routing {
         ) || matches!(&request, Request::View(crate::protocol::ClientMessage::Event(m), _)
                 if m.handler == commonfabric_core_exec::space_instance::SpaceVerbId::Merge as u32);
         let (request, extensions, compiled) = if prepare
-            && let Some(turn) = directory.route(&peer, &request).await
+            && let Some(turn) = directory.route(&peer, &request, permit.take()).await
         {
             let host = directory.clone();
             let sender = peer.clone();
@@ -605,6 +647,12 @@ impl Routing {
                 Some(work) => work.finish(&state.compiler, &peer).await,
                 None => Default::default(),
             };
+            // The snapshot's permit settled with its turn, so that a slow
+            // compilation does not hold up a seal.
+            permit = match Self::admit(state, &peer, scope, &request) {
+                Ok(permit) => permit,
+                Err(refusal) => return Self::refuse(&peer, scope, &request, refusal),
+            };
             (request, extensions, compiled)
         } else {
             (request, extensions, Default::default())
@@ -614,9 +662,9 @@ impl Routing {
             && matches!(&request, Request::View(ClientMessage::Event(_), _))
         {
             return directory
-                .enqueue(state, peer, admission, request, extensions)
+                .enqueue(state, peer, (admission, permit), request, extensions)
                 .await
-                .map_err(|_| Closing::Restart);
+                .map_err(|_| Closing::Restart.into());
         }
         let request = if extensions.branch.is_none()
             && (matches!(request, Request::Describe(_) | Request::Resolve(..))
@@ -644,12 +692,12 @@ impl Routing {
             Some(
                 state
                     .directory
-                    .outcome_turn(&state.lookups, &peer, query, &mut admission)
+                    .outcome_turn(&state.lookups, &peer, query, &mut admission, permit)
                     .await
                     .map_err(|_| Closing::Restart)?,
             )
         } else {
-            directory.route(&peer, &request).await
+            directory.route(&peer, &request, permit).await
         };
         let sessions = state.auth.sessions();
         state
@@ -718,7 +766,7 @@ struct Scope {
 }
 
 impl Scope {
-    fn admit(&self) -> Result<(), GateRefusal> {
+    fn check(&self) -> Result<(), GateRefusal> {
         self.gate.check(self.space.as_str(), self.epoch)
     }
 
@@ -949,7 +997,9 @@ impl Edits {
             return Ok(Some(id.to_vec()));
         };
         let directory = state.directory.shared.clone();
-        let turn = directory.turn(space).await;
+        let Ok(turn) = directory.turn(space).await else {
+            return Ok(Some(id.to_vec()));
+        };
         let peer = routing.peer.clone();
         let binding = session.clone();
         let mut chains = std::mem::take(&mut self.chains);
@@ -1172,8 +1222,10 @@ impl Edits {
                 render_deadline: None,
             },
         ));
+        // Signed sessions are local: no routed stream carries one.
         let result = Routing::dispatch(
             peer,
+            None,
             state,
             token,
             Request::View(ClientMessage::Event(event.clone()), Default::default()),
@@ -1191,7 +1243,7 @@ impl Edits {
 }
 
 enum Lookup {
-    Outcome(Result<(), Closing>),
+    Outcome(Result<(), End>),
     Invocation(Result<Box<SignedLookup>, End>),
     Seal(Result<bool, BurstError>),
 }
@@ -1221,7 +1273,7 @@ async fn run(
     mut incoming: mpsc::Receiver<Bytes>,
     outgoing: mpsc::Sender<Packet>,
 ) -> Option<()> {
-    let scope = routing.scope.clone();
+    let (scope, mut changes) = routing.scope.clone().unzip();
     let mut seq = 0u64;
     let mut descriptions = BTreeMap::new();
     let mut resolutions = BTreeMap::<u32, (_, Option<[u8; 32]>)>::new();
@@ -1232,7 +1284,6 @@ async fn run(
     let peer = routing.peer.clone();
     let mut pending: Option<MaybeDone<BoxFuture<'_, (Bytes, Lookup)>>> = None;
     let mut sequences = crate::lifecycle::interaction::Sequences::default();
-    let mut changes = scope.as_ref().map(|s| s.gate.changes(s.space.as_str()));
     let mut ended = lease.ended.clone();
     let mut waiting = None;
     let relay = routing.peer.presence.get().cloned();
@@ -1251,7 +1302,7 @@ async fn run(
                 changed = gate_changed(&mut changes) => {
                     changed?;
                     if let Some(scope) = &scope {
-                        scope.admit()?;
+                        scope.check()?;
                     }
                     continue;
                 }
@@ -1443,9 +1494,6 @@ async fn run(
                             bytes[10..18].copy_from_slice(&seq.to_le_bytes());
                             bytes
                         } else {
-                            if let Some(scope) = &scope {
-                                scope.admit()?;
-                            }
                             if let Request::View(ClientMessage::Event(event), _) = &request {
                                 waiting = Some(event.client_event_id.clone());
                             }
@@ -1470,7 +1518,7 @@ async fn run(
                                 }
                                 _=>()
                             };
-                            let dispatch = Routing::dispatch(&peer, &state, lease.token, request, extensions);
+                            let dispatch = Routing::dispatch(&peer, scope.as_deref(), &state, lease.token, request, extensions);
                             if bytes[5] == OUTCOME {
                                 pending = Some(maybe_done(Box::pin(async move {
                                     (bytes, Lookup::Outcome(dispatch.await))
@@ -1784,12 +1832,21 @@ pub(super) async fn routed(
         gate,
         refused: Default::default(),
     });
-    if let Err(refusal) = scope.admit() {
-        let _ = write_frame(&mut send, &HostMsg::Refused(refusal).encode()).await;
-        let _ = send.finish();
-        let _ = recv.stop(refused);
-        return;
-    }
+    // Subscribe between two checks, so that a refusal on either side of the
+    // subscription is seen, and an unknown space gains no subscription.
+    let admitted = scope.check().and_then(|()| {
+        let changes = scope.gate.changes(scope.space.as_str());
+        scope.check().map(|()| changes)
+    });
+    let changes = match admitted {
+        Ok(changes) => changes,
+        Err(refusal) => {
+            let _ = write_frame(&mut send, &HostMsg::Refused(refusal).encode()).await;
+            let _ = send.finish();
+            let _ = recv.stop(refused);
+            return;
+        }
+    };
     let authority = state
         .auth
         .deployment
@@ -1810,7 +1867,7 @@ pub(super) async fn routed(
                 acts_for: verified.acts_for(),
             };
             let mut routing = register(&state, &lease, session, verified)?;
-            routing.scope = Some(scope.clone());
+            routing.scope = Some((scope.clone(), changes));
             Some((lease, routing))
         });
     let Some((lease, routing)) = opened else {

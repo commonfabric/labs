@@ -23,11 +23,12 @@ use std::{
     collections::BTreeMap,
     io,
     net::SocketAddr,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use commonfabric_core_identity::MlDsa65Did;
 use commonfabric_core_store::events::PrincipalId;
+use futures_util::future::BoxFuture;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::watch,
@@ -167,8 +168,8 @@ impl StreamOpenHeader {
     }
 }
 
-/// Why a gate refuses a stream. It mirrors the write gate of the control
-/// plane that places spaces on hosts.
+/// Why a gate refuses a stream or a write. It mirrors the write gate of the
+/// control plane that places spaces on hosts.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GateRefusal {
     /// The stream's epoch is older than the host's for the space.
@@ -178,6 +179,18 @@ pub enum GateRefusal {
     /// no view of it at all.
     GateClosed { current: Option<u64> },
 }
+
+impl std::fmt::Display for GateRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StaleEpoch { current } => write!(f, "Stale epoch: the host serves {current}"),
+            Self::GateClosed { current: Some(at) } => write!(f, "Gate closed at epoch {at}"),
+            Self::GateClosed { current: None } => f.write_str("Gate closed: no view of the space"),
+        }
+    }
+}
+
+impl std::error::Error for GateRefusal {}
 
 /// A frame from the host to the router.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -256,36 +269,106 @@ pub async fn read_frame(
     Ok(Some(payload))
 }
 
-/// Decides whether a stream may act on a space. The host asks when a
-/// stream opens and before each request on it, so a refusal stops a stream
-/// before the next write it carries.
+/// A gate's admission of one write, held until the write has committed,
+/// failed or been abandoned. Holds whatever guard the gate counts by, and
+/// drops it with itself.
+#[must_use = "dropping a permit tells the gate that its write has settled"]
+pub struct WritePermit(#[expect(dead_code, reason = "held for its drop")] Box<dyn Send>);
+
+impl WritePermit {
+    pub fn new(guard: impl Send + 'static) -> Self {
+        Self(Box::new(guard))
+    }
+}
+
+impl std::fmt::Debug for WritePermit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("WritePermit")
+    }
+}
+
+/// Decides whether this host may act on a space. A server that accepts
+/// routers holds one gate for every path to its spaces: a routed stream is
+/// admitted at its epoch, and everything else at whatever epoch the host
+/// serves the space.
+///
+/// Admission and refusal are ordered: once a gate refuses a space, every
+/// write it admitted there holds a [`WritePermit`] until it settles. A host
+/// therefore seals the space, awaits [`drained`](Self::drained), and then
+/// takes its final cut, after which nothing commits.
 pub trait InterconnectGate: Send + Sync + 'static {
-    /// Admits a stream at `epoch` on `space`, a canonical space DID.
+    /// Whether a stream at `epoch` may stay open on `space`, a canonical
+    /// space DID. The answer admits nothing.
     fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal>;
 
-    /// Changes whenever `check`'s answer for `space` may have changed, so an
+    /// Admits one request of a stream at `epoch` on `space`.
+    fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal>;
+
+    /// Admits one write to `space` that no routed stream carries, such as a
+    /// request on the session socket or a connector's response.
+    fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal>;
+
+    /// Changes whenever the gate's answer for `space` may have changed, so an
     /// idle stream is refused too. Its sender lives as long as the gate.
     fn changes(&self, space: &str) -> watch::Receiver<()>;
+
+    /// Resolves once no admitted write to `space` is outstanding. It means
+    /// something only while the gate refuses the space, since an open gate
+    /// goes on admitting.
+    fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()>;
 }
 
 /// An [`InterconnectGate`] the operator sets directly, one space at a time.
-/// Epochs only grow.
+/// Epochs only grow, including across [`forget`](Self::forget).
 #[derive(Default)]
 pub struct GateTable(Mutex<BTreeMap<String, GateSlot>>);
 
 struct GateSlot {
     /// Whether the gate is open, and the epoch the host serves the space
-    /// at; `None` before the host has any view of the space.
+    /// at; `None` while the host has no view of the space.
     view: Option<(bool, u64)>,
+    /// The newest epoch the gate has opened at.
+    high_water: u64,
     changed: watch::Sender<()>,
+    /// How many permits are outstanding.
+    writes: watch::Sender<usize>,
+}
+
+impl Default for GateSlot {
+    fn default() -> Self {
+        Self {
+            view: None,
+            high_water: 0,
+            changed: watch::Sender::new(()),
+            writes: watch::Sender::new(0),
+        }
+    }
 }
 
 impl GateSlot {
-    fn new() -> Self {
-        Self {
-            view: None,
-            changed: watch::Sender::new(()),
+    fn closed(&self) -> GateRefusal {
+        GateRefusal::GateClosed {
+            current: self.view.map(|(_, current)| current),
         }
+    }
+
+    fn check(&self, epoch: u64) -> Result<(), GateRefusal> {
+        match self.view {
+            Some((true, current)) if current == epoch => Ok(()),
+            Some((_, current)) if current > epoch => Err(GateRefusal::StaleEpoch { current }),
+            _ => Err(self.closed()),
+        }
+    }
+
+    fn admit(&self) -> WritePermit {
+        struct Counted(watch::Sender<usize>);
+        impl Drop for Counted {
+            fn drop(&mut self) {
+                self.0.send_modify(|writes| *writes -= 1);
+            }
+        }
+        self.writes.send_modify(|writes| *writes += 1);
+        WritePermit::new(Counted(self.writes.clone()))
     }
 }
 
@@ -294,62 +377,97 @@ impl GateTable {
     ///
     /// # Panics
     ///
-    /// If `epoch` is older than one the table already holds for `space`.
+    /// If `epoch` is older than one the table has ever opened `space` at.
     pub fn open(&self, space: &str, epoch: u64) {
-        self.set(space, Some((true, epoch)));
+        self.slot(space, |slot| {
+            let newest = slot.high_water;
+            assert!(
+                epoch >= newest,
+                "Gate epochs only grow: {epoch} after {newest}"
+            );
+            slot.high_water = epoch;
+            slot.view = Some((true, epoch));
+            slot.changed.send_replace(());
+        });
     }
 
     /// Closes `space` at its current epoch.
     pub fn seal(&self, space: &str) {
-        let mut slots = self.0.lock().expect("gate table");
-        let slot = slots.entry(space.to_owned()).or_insert_with(GateSlot::new);
-        if let Some((open, _)) = &mut slot.view {
-            *open = false;
-        }
-        slot.changed.send_replace(());
+        self.slot(space, |slot| {
+            if let Some((open, _)) = &mut slot.view {
+                *open = false;
+            }
+            slot.changed.send_replace(());
+        });
     }
 
-    /// Forgets `space`: the host no longer has any view of it.
+    /// Forgets `space`: the host no longer has any view of it. The table
+    /// still refuses to reopen it at an older epoch.
     pub fn forget(&self, space: &str) {
-        self.set(space, None);
+        self.slot(space, |slot| {
+            slot.view = None;
+            slot.changed.send_replace(());
+        });
     }
 
-    fn set(&self, space: &str, view: Option<(bool, u64)>) {
-        let mut slots = self.0.lock().expect("gate table");
-        let slot = slots.entry(space.to_owned()).or_insert_with(GateSlot::new);
-        if let (Some((_, old)), Some((_, new))) = (slot.view, view) {
-            assert!(new >= old, "Gate epochs only grow: {new} after {old}");
-        }
-        slot.view = view;
-        slot.changed.send_replace(());
+    /// How many admitted writes to `space` have not settled.
+    pub fn in_flight(&self, space: &str) -> usize {
+        self.slots()
+            .get(space)
+            .map_or(0, |slot| *slot.writes.borrow())
+    }
+
+    fn slots(&self) -> MutexGuard<'_, BTreeMap<String, GateSlot>> {
+        // A refused `open` panics before it changes its slot, so a poisoned
+        // table still holds a whole answer for every space.
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn slot<T>(&self, space: &str, act: impl FnOnce(&mut GateSlot) -> T) -> T {
+        act(self.slots().entry(space.to_owned()).or_default())
+    }
+
+    /// Answers for `space` from its slot. Clients choose the spaces they ask
+    /// about, so a space without a slot is refused without adding one.
+    fn ask<T>(
+        &self,
+        space: &str,
+        answer: impl FnOnce(&GateSlot) -> Result<T, GateRefusal>,
+    ) -> Result<T, GateRefusal> {
+        self.slots()
+            .get(space)
+            .map_or(Err(GateRefusal::GateClosed { current: None }), answer)
     }
 }
 
 impl InterconnectGate for GateTable {
     fn check(&self, space: &str, epoch: u64) -> Result<(), GateRefusal> {
-        let view = self
-            .0
-            .lock()
-            .expect("gate table")
-            .get(space)
-            .and_then(|slot| slot.view);
-        match view {
-            Some((true, current)) if current == epoch => Ok(()),
-            Some((_, current)) if current > epoch => Err(GateRefusal::StaleEpoch { current }),
-            _ => Err(GateRefusal::GateClosed {
-                current: view.map(|(_, current)| current),
-            }),
-        }
+        self.ask(space, |slot| slot.check(epoch))
+    }
+
+    fn admit_write(&self, space: &str, epoch: u64) -> Result<WritePermit, GateRefusal> {
+        self.ask(space, |slot| slot.check(epoch).map(|()| slot.admit()))
+    }
+
+    fn admit_local(&self, space: &str) -> Result<WritePermit, GateRefusal> {
+        self.ask(space, |slot| match slot.view {
+            Some((true, _)) => Ok(slot.admit()),
+            _ => Err(slot.closed()),
+        })
     }
 
     fn changes(&self, space: &str) -> watch::Receiver<()> {
-        self.0
-            .lock()
-            .expect("gate table")
-            .entry(space.to_owned())
-            .or_insert_with(GateSlot::new)
-            .changed
-            .subscribe()
+        self.slot(space, |slot| slot.changed.subscribe())
+    }
+
+    fn drained<'a>(&'a self, space: &str) -> BoxFuture<'a, ()> {
+        let writes = self.slots().get(space).map(|slot| slot.writes.subscribe());
+        Box::pin(async move {
+            if let Some(mut writes) = writes {
+                // The table keeps every slot, so the sender outlives the wait.
+                let _ = writes.wait_for(|writes| *writes == 0).await;
+            }
+        })
     }
 }
 
@@ -410,9 +528,10 @@ pub fn server_config(
     Ok(config)
 }
 
-/// A bound interconnect endpoint and the gate its streams answer to. A
-/// server given one with [`crate::auth::Auth::with_interconnect`] accepts
-/// routers on it until shutdown.
+/// A bound interconnect endpoint and the gate that every path to the
+/// server's spaces answers to. A server given one with
+/// [`crate::auth::Auth::with_interconnect`] accepts routers on it until
+/// shutdown.
 pub struct Interconnect {
     pub(crate) endpoint: quinn::Endpoint,
     pub(crate) gate: Arc<dyn InterconnectGate>,

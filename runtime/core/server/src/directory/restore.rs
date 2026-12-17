@@ -1759,7 +1759,7 @@ async fn independent_journal_writers_schedule_checkpoints() -> HostResult<()> {
     let root = tempfile::tempdir()?;
     let (directory, id) = super::application::test_directory(root.path())?;
     let shared = &directory.shared;
-    let mut turn = shared.turn(id).await;
+    let mut turn = shared.turn(id).await.unwrap();
     turn.slot.wake(shared, id)?;
     let live = turn.slot.live.as_mut().unwrap();
     let worker = &mut live.application;

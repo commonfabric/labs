@@ -3,8 +3,10 @@
 
 use super::*;
 use crate::{
+    directory::create::Unavailable,
     exec_core::composition::{Declaration, Frame},
     http::PlanAssets,
+    interconnect::GateRefusal,
 };
 use commonfabric_core_exec::{Reference, Value};
 
@@ -401,9 +403,20 @@ impl Live {
         let directory = worker.directory.upgrade()?;
         let reservation = worker.sources.borrow_mut().remove(&space);
         let reserved = reservation.is_some();
-        let Some(mut turn) = reservation.or_else(|| directory.available(space)) else {
-            worker.busy_sources.borrow_mut().insert(space);
-            return None;
+        let mut turn = match reservation {
+            Some(turn) => turn,
+            None => match directory.available(space) {
+                Ok(turn) => turn,
+                // A space this host has no view of is absent here, as a
+                // space of another server is.
+                Err(Unavailable::Refused(GateRefusal::GateClosed { current: None })) => {
+                    return None;
+                }
+                Err(_) => {
+                    worker.busy_sources.borrow_mut().insert(space);
+                    return None;
+                }
+            },
         };
         turn.slot.wake(&directory, space).ok()?;
         Some((turn, reserved))
@@ -1702,8 +1715,8 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     };
     let target = create(1);
     let provider = create(2);
-    let mut turn = directory.shared.turn(target).await;
-    let held = directory.shared.turn(provider).await;
+    let mut turn = directory.shared.turn(target).await.unwrap();
+    let held = directory.shared.turn(provider).await.unwrap();
     let live = turn.slot.live.as_mut().unwrap();
     assert!(live.source(provider).is_none());
     assert!(live.application.busy_sources.borrow().contains(&provider));
@@ -1715,7 +1728,7 @@ async fn a_busy_provider_is_a_dependency_even_when_it_cannot_be_projected() {
     );
     drop(held);
     assert_eq!(live.source(provider).unwrap().id, provider);
-    assert!(directory.shared.available(provider).is_some());
+    assert!(directory.shared.available(provider).is_ok());
 }
 
 #[cfg(test)]
@@ -2123,7 +2136,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
             confidentiality: vec![pair(2), pair(3)],
             ..Default::default()
         })?;
-        let mut turn = shared.turn(space).await;
+        let mut turn = shared.turn(space).await.unwrap();
         turn.slot.update(|mut live| {
             configure_demand(&mut live, desc.plan_hash, *id, ceiling)?;
             let mut store = live.core.into_store()?;
@@ -2187,7 +2200,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
             titles(exchange(&mut socket, request.clone()).await),
             [if issued { "accepted" } else { "Denied" }]
         );
-        let mut turn = shared.turn(space).await;
+        let mut turn = shared.turn(space).await.unwrap();
         if issued {
             turn.slot.update(|live| {
                 live.drive_connectors(
@@ -2247,7 +2260,7 @@ async fn foreign_windows(provider: &str, check: Check) -> HostResult<()> {
                 titles(exchange(&mut second, request.clone()).await),
                 ["accepted"]
             );
-            let mut turn = shared.turn(space).await;
+            let mut turn = shared.turn(space).await.unwrap();
             turn.slot.update(|live| {
                 live.drive_connectors(
                     &shared.policy,
@@ -2360,7 +2373,7 @@ export const Rooms = pattern((s:PatternState<State>)=>{
         let Some(Entity::Row(id)) = note.entity() else {
             panic!()
         };
-        let mut turn = shared.turn(space(&note)?).await;
+        let mut turn = shared.turn(space(&note)?).await.unwrap();
         configure_demand(turn.slot.live.as_mut().unwrap(), hash, *id, vec![])?;
     }
     let diamond = matches!(check, Check::Diamond | Check::Wave);
@@ -2639,7 +2652,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             assert!(watches[&leaf].keys().any(|(space, _)| *space == id));
             assert!(watches[&id].keys().any(|(space, _)| *space == join));
         }
-        let mut inactive = shared.turn(parked).await;
+        let mut inactive = shared.turn(parked).await.unwrap();
         assert!(inactive.slot.park_idle(
             std::time::Duration::ZERO,
             &shared.catalog,
@@ -2682,7 +2695,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             };
             assert_eq!(frame.deltas.len(), 1);
         }
-        assert!(shared.turn(parked).await.slot.live.is_none());
+        assert!(shared.turn(parked).await.unwrap().slot.live.is_none());
         stop.cancel();
         server.await??;
         return Ok(());
@@ -2692,10 +2705,10 @@ export const Book = pattern((s:PatternState<State>)=>({
         let leaf = space(&replacement)?;
         let first = exchange(&mut socket, subscribe("headings", false, 1)).await;
         assert_eq!(titles(first), ["Empty", "Empty"]);
-        let mut consumer = shared.turn(space(&book)?).await;
+        let mut consumer = shared.turn(space(&book)?).await.unwrap();
         let mut turns = BTreeMap::new();
         for source in [shelf, leaf] {
-            let mut turn = shared.turn(source).await;
+            let mut turn = shared.turn(source).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
             live.application.foreign.get_mut().clear();
             turns.insert(source, turn);
@@ -2713,7 +2726,10 @@ export const Book = pattern((s:PatternState<State>)=>({
             Ok(live)
         })?;
         drop(consumer);
-        let held = [shared.turn(shelf).await, shared.turn(leaf).await];
+        let held = [
+            shared.turn(shelf).await.unwrap(),
+            shared.turn(leaf).await.unwrap(),
+        ];
         let warm = exchange(&mut socket, subscribe("headings", true, 2)).await;
         assert_eq!(titles(warm), ["Empty", "Empty"]);
         drop(held);
@@ -2753,8 +2769,8 @@ export const Book = pattern((s:PatternState<State>)=>({
         }
         let reply = exchange(&mut socket, subscribe("headings", false, 1)).await;
         assert!(matches!(reply, ServerMessage::First(_)), "{reply:?}");
-        let expires = deadline(&shared.turn(consumer).await);
-        let held = shared.turn(source).await;
+        let expires = deadline(&shared.turn(consumer).await?);
+        let held = shared.turn(source).await?;
         // The last whole second in this bucket still uses the cached answer.
         tokio::time::sleep(std::time::Duration::from_millis(
             (expires - 1000).saturating_sub(now()),
@@ -2775,12 +2791,12 @@ export const Book = pattern((s:PatternState<State>)=>({
             matches!(&reply, ServerMessage::Frame(f) if f.deltas.iter().any(|d| d.request_id == Some(42))),
             "{reply:?}"
         );
-        assert!(deadline(&shared.turn(consumer).await) > expires);
+        assert!(deadline(&shared.turn(consumer).await?) > expires);
         stop.cancel();
         server.await??;
         return Ok(());
     }
-    let held = shared.turn(space(&note)?).await;
+    let held = shared.turn(space(&note)?).await?;
     busy(
         exchange(&mut socket, subscribe("available", true, 2)).await,
         2,
@@ -2792,7 +2808,7 @@ export const Book = pattern((s:PatternState<State>)=>({
         41,
     );
     {
-        let turn = shared.turn(space(&book)?).await;
+        let turn = shared.turn(space(&book)?).await?;
         let live = turn.slot.live.as_ref().unwrap();
         assert!(live.application.busy_sources.borrow().is_empty());
     }
@@ -2811,7 +2827,7 @@ export const Book = pattern((s:PatternState<State>)=>({
     let retry = exchange(&mut socket, subscribe("headings", false, 1)).await;
     assert!(matches!(retry, ServerMessage::First(m) if m.sub_id == 1));
 
-    let held = shared.turn(space(&note)?).await;
+    let held = shared.turn(space(&note)?).await?;
     if matches!(check, Check::Clock) {
         // The directory uses wall-clock seconds for demand response selection.
         tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
@@ -2831,7 +2847,7 @@ export const Book = pattern((s:PatternState<State>)=>({
         // The diamond needs a warm first edge. Start the linear cases cold.
         if !diamond {
             for id in std::iter::once(space(&book)?).chain(sources.iter().copied()) {
-                let mut turn = shared.turn(id).await;
+                let mut turn = shared.turn(id).await.unwrap();
                 let live = turn.slot.live.as_mut().unwrap();
                 live.application.foreign.get_mut().clear();
             }
@@ -2841,7 +2857,7 @@ export const Book = pattern((s:PatternState<State>)=>({
             // The second commit must reuse every source while its writer is held.
             if nonce == 34 {
                 for &source in &sources {
-                    writers.push(shared.turn(source).await);
+                    writers.push(shared.turn(source).await.unwrap());
                 }
             }
             let message = ClientMessage::Event(event(
@@ -2864,7 +2880,7 @@ export const Book = pattern((s:PatternState<State>)=>({
                 let batch = || shared.heads.get(consumer).unwrap().root.positions().batch;
                 let initial = batch();
                 {
-                    let mut turn = shared.turn(consumer).await;
+                    let mut turn = shared.turn(consumer).await.unwrap();
                     let live = turn.slot.live.as_mut().unwrap();
                     let cached = live.application.foreign.get_mut();
                     assert_eq!(cached.len(), 2);
@@ -2905,7 +2921,7 @@ export const Book = pattern((s:PatternState<State>)=>({
                 matches!(&reply,ServerMessage::Frame(f) if matches!(f.outcomes[0].kind, crate::protocol::Outcome::Committed{..})),
                 "{reply:?}"
             );
-            let turn = shared.turn(space(&book)?).await;
+            let turn = shared.turn(space(&book)?).await.unwrap();
             let store = turn.slot.live.as_ref().unwrap().core.store();
             let record = store
                 .read(|s| {
@@ -2971,6 +2987,7 @@ export const Book = pattern((s:PatternState<State>)=>({
         instance: shared
             .turn(consumer)
             .await
+            .unwrap()
             .slot
             .live
             .as_ref()
@@ -3005,7 +3022,7 @@ export const Book = pattern((s:PatternState<State>)=>({
         )
         .await?;
     assert_eq!(reply["status"], "committed", "{reply}");
-    let barrier = shared.turn(consumer).await;
+    let barrier = shared.turn(consumer).await.unwrap();
     assert!(!watched(source));
     let source = space(&replacement)?;
     assert!(watched(source));
@@ -3039,7 +3056,7 @@ export const Book = pattern((s:PatternState<State>)=>({
                 break;
             }
         }
-        let _turn = shared.turn(consumer).await;
+        let _turn = shared.turn(consumer).await.unwrap();
         assert_eq!(watched(source), sub_id == 1);
     }
     stop.cancel();

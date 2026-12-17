@@ -306,12 +306,27 @@ a space the session cannot see. The router renews the client's session, so a
 renewal on a stream ends it. A session that ends for another reason ends the
 stream without a CRAB `closing`, since the router's client session goes on.
 
-The `InterconnectGate` the `Interconnect` holds decides whether a stream may act
-on its space at its epoch. The server asks when the stream opens, before each
-request, and whenever the gate reports a change for the space, so an idle
-stream is refused too. A refused stream receives the refusal and ends; other
-streams on the connection carry on. A request the gate admitted before a
-refusal can still commit. `GateTable` is a gate the operator sets directly.
+The `InterconnectGate` the `Interconnect` holds decides which spaces the server
+may act on. The server asks when a stream opens, before each request, and
+whenever the gate reports a change for the space, so an idle stream is refused
+too. A refused stream receives the refusal and ends; other streams on the
+connection carry on.
+
+Every other path to a space answers to the same gate, at whatever epoch the
+host serves the space: the session socket, uploads and downloads, followers'
+releases, connectors' responses and the parking sweep. The socket answers a
+refused event, subscription or creation as busy, HTTP answers 503 (a download,
+404), and work that nobody is waiting on keeps until the gate admits the space.
+A server without an interconnect has no gate.
+
+Each admission is a `WritePermit`, which the server holds until the request has
+committed, failed or been abandoned. To move a space, seal its gate, await
+`drained`, and then take the final cut: the cut holds every write the gate
+admitted, and nothing commits after it. `GateTable` is a gate the operator sets
+directly. Its epochs only grow, including after it forgets a space.
+
+Opening a directory recovers the spaces that were open when the last process
+exited, before the gate is asked about any of them.
 
 A router verifies its client's `open` with
 `lifecycle::chain::verify_routed_open`, given the statement the client signed

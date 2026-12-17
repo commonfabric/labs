@@ -184,7 +184,7 @@ impl Mounted {
             let Some(reservation) = Reservation::capture(host, id) else {
                 return Ok(false);
             };
-            let Some(turn) = host.available(id) else {
+            let Ok(turn) = host.available(id) else {
                 return Ok(false);
             };
             let mut hub = hub.lock().unwrap();
@@ -268,7 +268,7 @@ impl Shared {
             // The caller owns the leaf turn. Reserve each ancestor before
             // deciding which writer owns its projection.
             let mut ancestor = (space != id)
-                .then(|| self.available(space).ok_or_else(busy))
+                .then(|| self.available(space).map_err(|_| busy()))
                 .transpose()?;
             if !self
                 .cold
@@ -450,7 +450,7 @@ impl Directory {
         inputs: Vec<Input>,
         engine: impl ColdEngine + Send + 'static,
     ) -> HostResult<()> {
-        let turn = self.shared.available(id).ok_or_else(busy)?;
+        let turn = self.shared.available(id).map_err(|_| busy())?;
         let sources = inputs.iter().map(|i| i.source.0).collect::<BTreeSet<_>>();
         if sources.is_empty() || sources.contains(&id) {
             return Err("Invalid cold inputs".into());

@@ -16,6 +16,7 @@ use commonfabric_core_exec::space_instance::{self, PrincipalId, SpaceInstance};
 use commonfabric_core_identity::{PRINCIPAL_SIGNATURE_LEN, verify_principal_signature};
 use commonfabric_core_ir::bundle::content_hash;
 use commonfabric_core_store::binding::{Error as StoreError, SenderLimits, Store};
+use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex as SpaceMutex, OwnedMutexGuard};
 
@@ -25,6 +26,7 @@ use crate::{
     HostResult,
     auth::{decode_hex, did, hex},
     connectors::{OutboxDispatcher, Registry as Effects},
+    interconnect::{GateRefusal, InterconnectGate, WritePermit},
     resolve::space_instance,
 };
 use commonfabric_core_ir::plan::LineageId;
@@ -413,12 +415,36 @@ impl Drop for Lease {
     }
 }
 
+/// The right to write one space. Its permit drops after its slot, so a gate
+/// that counts the permit out finds the writer already released.
 pub(crate) struct Turn {
     pub(super) id: SpaceId,
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
     lease: Lease,
     sweeping: bool,
+    /// The gate's admission of what this turn writes, or `None` in a
+    /// directory that answers to no gate.
+    pub(super) permit: Option<WritePermit>,
 }
+
+/// Why a space's writer has no turn to give.
+#[derive(Debug)]
+pub(super) enum Unavailable {
+    /// Another turn holds the writer.
+    Busy,
+    Refused(GateRefusal),
+}
+
+impl std::fmt::Display for Unavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy => f.write_str("Space busy"),
+            Self::Refused(refusal) => refusal.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for Unavailable {}
 
 impl Drop for Turn {
     fn drop(&mut self) {
@@ -486,12 +512,8 @@ impl Lease {
             slot,
             lease: self,
             sweeping: false,
+            permit: None,
         }
-    }
-
-    fn try_turn(self) -> Option<Turn> {
-        let guard = self.slot.clone().try_lock_owned().ok()?;
-        Some(self.turn(guard))
     }
 }
 
@@ -734,6 +756,8 @@ impl Registries {
 pub(crate) struct Shared {
     pub(super) columns: Arc<crate::exec_core::columns::Sessions>,
     weak: std::sync::Weak<Self>,
+    /// Decides which spaces this host may write. Every turn answers to it.
+    gate: Option<Arc<dyn InterconnectGate>>,
     pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
@@ -857,7 +881,22 @@ impl Directory {
                 shared: effects,
                 spaces: BTreeMap::new(),
             },
+            None,
         )
+    }
+
+    /// Opens a directory that writes a space only while `gate` admits it.
+    /// Opening still recovers the spaces that were open at the last exit.
+    pub(crate) fn gated(
+        path: &Path,
+        policy: CreationPolicy,
+        gate: Option<Arc<dyn InterconnectGate>>,
+    ) -> HostResult<Self> {
+        let effects = Registries {
+            shared: Arc::default(),
+            spaces: BTreeMap::new(),
+        };
+        Self::open_with(path, policy, effects, gate)
     }
 
     pub(crate) fn with_space_effects(
@@ -875,10 +914,16 @@ impl Directory {
                     .map(|(id, effects)| (id, Arc::new(effects)))
                     .collect(),
             },
+            None,
         )
     }
 
-    fn open_with(path: &Path, policy: CreationPolicy, effects: Registries) -> HostResult<Self> {
+    fn open_with(
+        path: &Path,
+        policy: CreationPolicy,
+        effects: Registries,
+        gate: Option<Arc<dyn InterconnectGate>>,
+    ) -> HostResult<Self> {
         let workers = crate::launch::directory_workers()?;
         let mut policy = policy;
         policy.reviewed_actions.extend(super::system::decisions());
@@ -952,6 +997,7 @@ impl Directory {
         let shared = Arc::new_cyclic(|weak| Shared {
             failed_effects: Default::default(),
             weak: weak.clone(),
+            gate,
             file_deadlines: Default::default(),
             #[cfg(test)]
             collected: Default::default(),
@@ -1010,10 +1056,7 @@ impl Directory {
             shared.schedule_issue(id, ingress, deadline, Default::default());
         }
         for id in resume {
-            let host = shared.clone();
-            shared.tasks.spawn(async move {
-                host.deliver(host.turn(id).await);
-            });
+            shared.deliver_once_admitted(id);
         }
         let sweeper = Sweeper::start(shared.clone())?;
         Ok(Self { shared, sweeper })
@@ -1094,7 +1137,7 @@ impl Directory {
 
     /// Verifies and publishes a signed genesis, including idempotent retries.
     pub fn create(&self, actor: PrincipalId, g: &Genesis) -> HostResult<CreateResult> {
-        let Some(turn) = self.shared.lease(g.space_id).try_turn() else {
+        let Ok(turn) = self.shared.available(g.space_id) else {
             return Ok(CreateResult::Busy {
                 retry_after_ms: 1000,
             });
@@ -1438,19 +1481,58 @@ impl Shared {
         }
     }
 
+    /// Whether this directory answers to `gate`.
+    pub(crate) fn answers_to(&self, gate: &Arc<dyn InterconnectGate>) -> bool {
+        self.gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, gate))
+    }
+
+    /// Admits a write to `id` that no routed stream carries. A directory
+    /// without a gate admits everything and has no permit to give.
+    pub(crate) fn admit_local(&self, id: SpaceId) -> Result<Option<WritePermit>, GateRefusal> {
+        self.gate
+            .as_ref()
+            .map(|gate| gate.admit_local(&did(&id)))
+            .transpose()
+    }
+
+    /// Resolves at the gate's next change for `id` after this call, or never
+    /// without a gate.
+    pub(crate) fn gate_changed(&self, id: SpaceId) -> BoxFuture<'static, ()> {
+        let changes = self.gate.as_ref().map(|gate| gate.changes(&did(&id)));
+        Box::pin(async move {
+            if let Some(mut changes) = changes
+                && changes.changed().await.is_ok()
+            {
+                return;
+            }
+            std::future::pending().await
+        })
+    }
+
+    /// Waits for the writer, then asks the gate to admit its turn.
+    pub(crate) async fn turn(&self, id: SpaceId) -> Result<Turn, GateRefusal> {
+        let mut turn = self.turn_holding(id, None).await;
+        turn.permit = self.admit_local(id)?;
+        Ok(turn)
+    }
+
+    /// Waits for the writer on behalf of work the gate has already admitted,
+    /// whose permit the turn then holds.
     // A source cannot publish the next writer's rows until its rule
     // consumers have evaluated the current cut. Projection reads still
     // need the source turn while that wave is in flight.
-    pub(crate) async fn turn(&self, id: SpaceId) -> Turn {
-        loop {
+    pub(super) async fn turn_holding(&self, id: SpaceId, permit: Option<WritePermit>) -> Turn {
+        let mut turn = loop {
             let turn = self.projection_turn(id).await;
             let wave = self.waves.lock().unwrap().reserved.get(&id).cloned();
             let Some(wave) = wave else {
-                return turn;
+                break turn;
             };
             drop(turn);
             wave.cancelled().await;
-        }
+        };
+        turn.permit = permit;
+        turn
     }
 
     pub(super) async fn projection_turn(&self, id: SpaceId) -> Turn {
@@ -1461,10 +1543,23 @@ impl Shared {
 
     // Queue behind earlier writers so a continuous stream cannot starve
     // ingress replenishment. Shutdown must also release a waiting sweeper.
+    // Maintenance writes the space, so a space the gate refuses keeps its
+    // maintenance until a turn the gate admits asks for it again.
     pub(super) async fn maintenance_turn(&self, id: SpaceId) -> Option<Turn> {
-        self.stop
+        let mut turn = self
+            .stop
             .run_until_cancelled(self.projection_turn(id))
-            .await
+            .await?;
+        match self.admit_local(id) {
+            Ok(permit) => {
+                turn.permit = permit;
+                Some(turn)
+            }
+            Err(_) => {
+                turn.sweeping = true;
+                None
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1474,12 +1569,31 @@ impl Shared {
         lease.turn(guard)
     }
 
-    pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {
-        self.lease(id).try_turn()
+    /// The turn for work nobody is waiting on, which keeps until the gate
+    /// admits the space. `None` if the directory stops first.
+    pub(super) async fn turn_once_admitted(&self, id: SpaceId) -> Option<Turn> {
+        loop {
+            let changed = self.gate_changed(id);
+            if let Ok(turn) = self.turn(id).await {
+                return Some(turn);
+            }
+            tokio::select! {
+                _ = self.stop.cancelled() => return None,
+                _ = changed => (),
+            }
+        }
+    }
+
+    pub(super) fn available(&self, id: SpaceId) -> Result<Turn, Unavailable> {
+        let lease = self.lease(id);
+        let guard = lease.slot.clone().try_lock_owned();
+        let mut turn = lease.turn(guard.map_err(|_| Unavailable::Busy)?);
+        turn.permit = self.admit_local(id).map_err(Unavailable::Refused)?;
+        Ok(turn)
     }
 
     fn published(&self, id: SpaceId) -> HostResult<Turn> {
-        let mut turn = self.lease(id).try_turn().ok_or("Space busy")?;
+        let mut turn = self.available(id)?;
         turn.slot.discover(&self.root, id)?;
         if !matches!(turn.slot.record, Registration::Active { .. }) {
             return Err("Missing active registration".into());
@@ -1491,7 +1605,7 @@ impl Shared {
         let mut count = 0;
         let mut failure = None;
         for id in self.catalog.due(now)? {
-            let Some(mut turn) = self.lease(id).try_turn() else {
+            let Ok(mut turn) = self.available(id) else {
                 continue;
             };
             if !self.catalog.is_due(id, now)? {
@@ -1525,7 +1639,7 @@ impl Shared {
         let mut parked = 0;
         let mut failure = None;
         for id in ids {
-            let Some(mut turn) = self.lease(id).try_turn() else {
+            let Ok(mut turn) = self.available(id) else {
                 continue;
             };
             // A caller can acquire a reader lease after the candidate scan
@@ -1573,8 +1687,14 @@ impl Shared {
             if self.heads.get(id).is_some() {
                 return Ok(());
             }
-            let Some(mut turn) = self.lease(id).try_turn() else {
-                return Err("Home writer busy".into());
+            let mut turn = match self.available(id) {
+                Ok(turn) => turn,
+                // A home this host has no view of is another host's.
+                Err(Unavailable::Refused(GateRefusal::GateClosed { current: None })) => {
+                    self.homes.unregistered(id);
+                    return Ok(());
+                }
+                Err(reason) => return Err(format!("Home writer: {reason}").into()),
             };
             turn.slot.discover(&self.root, id)?;
             if turn.slot.home(id) {

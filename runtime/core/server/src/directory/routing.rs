@@ -9,7 +9,7 @@ use std::{
 use crate::{compile::CompilePool, lifecycle::chain::Verified, protocol::call};
 use commonfabric_core_abi::{
     administration::Options,
-    outcome_query::Settled,
+    outcome_query::{OutcomeQuery, Settled},
     resolve::ResolvedMessage,
     space::{CreateResult, Created, reviewed_verb},
 };
@@ -27,9 +27,10 @@ use crate::{
     HostResult,
     exec_core::Retry,
     http::socket::Request,
+    interconnect::WritePermit,
     protocol::{
-        ClientMessage, Dictionaries, EventOutcome, FirstMessage, FrameMessage, Refusal,
-        ServerMessage, SubscriptionDelta, with_generation,
+        ClientMessage, Dictionaries, EventMessage, EventOutcome, FirstMessage, FrameMessage,
+        Refusal, ServerMessage, SubscriptionDelta, with_generation,
     },
     queue::{FrameDelivery, Limits},
 };
@@ -145,6 +146,15 @@ impl Peer {
     /// session's own subscriptions, or `None` if it names none.
     pub(crate) fn space_of(&self, request: &Request) -> Option<Vec<u8>> {
         request.space(&self.subs.lock().expect("session subscriptions"))
+    }
+
+    /// The space whose writer serves `request`: the one it creates, or the
+    /// one it acts on.
+    pub(crate) fn target(&self, request: &Request) -> Option<SpaceId> {
+        match request {
+            Request::Create(m) => Some(m.genesis.space_id),
+            _ => self.space_of(request)?.try_into().ok(),
+        }
     }
 
     pub fn channel(
@@ -301,6 +311,55 @@ impl Peer {
 
     pub(super) fn refuse(&self, request: &Request) {
         self.refuse_with(request, Refusal::NotFound);
+    }
+
+    /// Answers a request the gate refused, which ran nothing: its sender may
+    /// retry it here or find the space's other host. An outcome query learns
+    /// nothing about the event, rather than that the event is absent.
+    pub(crate) fn defer(&self, request: &Request) {
+        let retry_after_ms = self.limits.retry_after_ms;
+        match request {
+            Request::View(
+                ClientMessage::Event(EventMessage {
+                    client_event_id, ..
+                })
+                | ClientMessage::DesignateRoot {
+                    client_event_id, ..
+                },
+                _,
+            ) => {
+                let mut f = frame();
+                f.outcomes.push(EventOutcome {
+                    client_event_id: client_event_id.clone(),
+                    kind: crate::protocol::Outcome::Busy { retry_after_ms },
+                });
+                self.send(
+                    ServerMessage::Frame(f)
+                        .encode()
+                        .expect("bounded busy outcome"),
+                );
+            }
+            Request::Create(m) => self.send(
+                Created {
+                    seq: 1,
+                    request_id: m.request_id,
+                    result: CreateResult::Busy { retry_after_ms },
+                }
+                .encode()
+                .expect("bounded busy creation"),
+            ),
+            Request::Outcome(OutcomeQuery { request_id, .. }) => self.send(
+                ServerMessage::Refusal(crate::protocol::RefusalMessage {
+                    seq: 1,
+                    sub_id: 0,
+                    request_id: *request_id,
+                    reason: Refusal::Busy { retry_after_ms },
+                })
+                .encode()
+                .expect("bounded outcome refusal"),
+            ),
+            _ => self.busy(request),
+        }
     }
 
     fn busy(&self, request: &Request) {
@@ -709,7 +768,9 @@ impl Shared {
     }
 
     pub(crate) async fn clear_micro(&self, space: SpaceId, peer: &Peer, burst: [u8; 16]) {
-        let mut turn = self.turn(space).await;
+        let Ok(mut turn) = self.turn(space).await else {
+            return;
+        };
         let Some(live) = turn.slot.live.as_mut() else {
             return;
         };
@@ -892,6 +953,9 @@ struct RuleTurn {
 }
 
 struct Waiting {
+    /// The gate's admission of this event, which its commit still needs when
+    /// the space is sealed in the meantime.
+    permit: Option<WritePermit>,
     admission: Admission,
     peer: Arc<Peer>,
     request: Request,
@@ -931,7 +995,7 @@ impl Shared {
         self: &Arc<Self>,
         state: &Arc<crate::http::HttpState>,
         peer: Arc<Peer>,
-        admission: Admission,
+        (admission, permit): (Admission, Option<WritePermit>),
         request: Request,
         extensions: Options,
     ) -> HostResult<()> {
@@ -948,18 +1012,12 @@ impl Shared {
                 if start {
                     pending.remove(&id);
                 }
-                let mut f = frame();
-                f.outcomes.push(EventOutcome {
-                    client_event_id: m.client_event_id.clone(),
-                    kind: crate::protocol::Outcome::Busy {
-                        retry_after_ms: peer.limits.retry_after_ms,
-                    },
-                });
-                peer.send(ServerMessage::Frame(f).encode()?);
+                peer.defer(&request);
                 return Ok(());
             };
             lane.bytes += bytes;
             lane.queue.push_back(Waiting {
+                permit,
                 admission,
                 peer,
                 request,
@@ -980,7 +1038,8 @@ impl Shared {
 
     async fn run_pending(self: Arc<Self>, id: SpaceId, state: Arc<crate::http::HttpState>) {
         loop {
-            let turn = self.turn(id).await;
+            // Every queued event brings its own permit.
+            let turn = self.turn_holding(id, None).await;
             let shared = self.clone();
             let result = state.lookup(move || shared.drain_pending(turn)).await;
             let mut pending = self.pending.lock().unwrap();
@@ -1028,6 +1087,9 @@ impl Shared {
                 batch.push(lane.queue.pop_front().unwrap());
             }
         }
+        // The first event settles in this turn whichever way the batch goes,
+        // and delivery of its effects can go on past it.
+        turn.permit = batch[0].permit.take();
         let mut committed = 0;
         if batch.len() > 1
             && batch.iter().all(|w| !w.admission.deferred)
@@ -1310,15 +1372,14 @@ impl Shared {
     }
 
     /// Queue on the destination before consuming a blocking worker permit.
-    pub(crate) async fn route(&self, peer: &Peer, request: &Request) -> Option<Turn> {
-        let id = match request {
-            Request::Create(m) => m.genesis.space_id,
-            _ => request
-                .space(&peer.subs.lock().expect("session subscriptions"))?
-                .try_into()
-                .ok()?,
-        };
-        Some(self.turn(id).await)
+    /// The gate has admitted the request, and the turn holds its `permit`.
+    pub(crate) async fn route(
+        &self,
+        peer: &Peer,
+        request: &Request,
+        permit: Option<WritePermit>,
+    ) -> Option<Turn> {
+        Some(self.turn_holding(peer.target(request)?, permit).await)
     }
 
     // Snapshot the compiler inputs under the writer. The socket waits only
@@ -2153,7 +2214,10 @@ impl Shared {
                 return;
             }
             for id in participants.difference(&blocked).copied() {
-                let turn = directory.turn(id).await;
+                let Ok(turn) = directory.turn(id).await else {
+                    directory.deliver_once_admitted(id);
+                    continue;
+                };
                 if turn
                     .slot
                     .live
@@ -2229,7 +2293,15 @@ impl Shared {
                 spaces.insert(id);
                 let mut turns = BTreeMap::new();
                 for space in spaces {
-                    turns.insert(space, directory.projection_turn(space).await);
+                    let mut turn = directory.projection_turn(space).await;
+                    // Waiting here for a space the gate refuses could hold up a
+                    // mover draining it, behind a wave that holds its writers,
+                    // so the refresh fails as it would on any other error.
+                    match directory.admit_local(space) {
+                        Ok(permit) => turn.permit = permit,
+                        Err(_) => return None,
+                    }
+                    turns.insert(space, turn);
                 }
                 let permit = directory
                     .deliveries
@@ -2237,14 +2309,14 @@ impl Shared {
                     .acquire_owned()
                     .await
                     .expect("delivery pool");
-                (turns, permit)
+                Some((turns, permit))
             };
             let (mut turns, permit) = match directory
                 .wait_projection(id, wake.then_some(&homes), upstream, acquire)
                 .await
             {
-                Ok(Some(ready)) => ready,
-                Ok(None) => return false,
+                Ok(Some(Some(ready))) => ready,
+                Ok(Some(None) | None) => return false,
                 Err(error) => {
                     eprintln!("Cannot recover projection: {error}");
                     return false;
@@ -2301,6 +2373,16 @@ impl Shared {
         })
     }
 
+    /// Delivers a space's pending effects once the gate admits the space.
+    pub(super) fn deliver_once_admitted(self: &Arc<Self>, id: SpaceId) {
+        let shared = self.clone();
+        self.tasks.spawn(async move {
+            if let Some(turn) = shared.turn_once_admitted(id).await {
+                shared.deliver(turn);
+            }
+        });
+    }
+
     // One dispatcher owns the live reservations even between writer turns.
     pub(super) fn deliver(self: &Arc<Self>, mut turn: Turn) {
         if self.failed_effects.lock().unwrap().contains(&turn.id) {
@@ -2315,8 +2397,9 @@ impl Shared {
             let id = turn.id;
             drop(turn);
             self.tasks.spawn(async move {
-                let turn = shared.turn(id).await;
-                shared.deliver(turn);
+                if let Some(turn) = shared.turn_once_admitted(id).await {
+                    shared.deliver(turn);
+                }
             });
             return;
         }
@@ -2354,10 +2437,10 @@ impl Shared {
         tokio::select! {
             _ = self.stop.cancelled() => Err("Directory stopped".into()),
             pair = async {
-                let turn = self.turn(id).await;
+                let turn = self.turn_once_admitted(id).await?;
                 let permit = self.deliveries.clone().acquire_owned().await.expect("delivery pool");
-                (turn, permit)
-            } => Ok(pair),
+                Some((turn, permit))
+            } => pair.ok_or_else(|| "Directory stopped".into()),
         }
     }
 
@@ -2451,7 +2534,11 @@ impl Shared {
         };
         for notice in notices {
             let home = notice.requester;
-            let mut destination = self.turn(home).await;
+            // A notice that cannot be written stays in its outbox, and the
+            // space's next delivery finds it there.
+            let Ok(mut destination) = self.turn(home).await else {
+                continue;
+            };
             let shared = self.clone();
             let (notice, delivered) = tokio::task::spawn_blocking(move || -> HostResult<_> {
                 destination.slot.wake(&shared, home)?;
@@ -2465,7 +2552,9 @@ impl Shared {
             })
             .await??;
             if delivered {
-                let mut origin = self.turn(id).await;
+                let Ok(mut origin) = self.turn(id).await else {
+                    break;
+                };
                 let shared = self.clone();
                 tokio::task::spawn_blocking(move || -> HostResult<()> {
                     origin.slot.wake(&shared, id)?;
@@ -2493,12 +2582,15 @@ impl Shared {
         self.tasks.spawn(async move {
             let mut delay = at.saturating_sub(crate::lifecycle::now());
             loop {
-                let mut turn = tokio::select! {
+                let turn = tokio::select! {
                     _ = shared.stop.cancelled() => return,
                     turn = async {
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        shared.turn(id).await
+                        shared.turn_once_admitted(id).await
                     } => turn,
+                };
+                let Some(mut turn) = turn else {
+                    return;
                 };
                 let host = shared.clone();
                 let writer = writer.clone();
@@ -2566,12 +2658,15 @@ impl Shared {
             let shared = self.clone();
             let timer = self.tasks.spawn(async move {
                 let delay = at.saturating_sub(crate::lifecycle::now() as i64).max(0) as u64;
-                let mut turn = tokio::select! {
+                let turn = tokio::select! {
                     _ = shared.stop.cancelled() => return,
                     turn = async {
                         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-                        shared.turn(id).await
+                        shared.turn_once_admitted(id).await
                     } => turn,
+                };
+                let Some(mut turn) = turn else {
+                    return;
                 };
                 if let Some(live) = &mut turn.slot.live {
                     live.application.pending = true;
@@ -4536,7 +4631,7 @@ pub(super) mod tests {
             .deliveries
             .acquire_many((directory.delivery_permits() - 1) as u32)
             .await?;
-        let mut turn = shared.turn(id).await;
+        let mut turn = shared.turn(id).await?;
         turn.slot.wake(shared, id)?;
         let signal = Arc::new(tokio::sync::Notify::new());
         turn.slot.delivering = Some(signal.clone());
@@ -4553,6 +4648,66 @@ pub(super) mod tests {
         assert_eq!(turn.id, id);
         assert_eq!(directory.delivery_permits(), 0);
         turn.slot.delivering = None;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn background_writers_keep_until_the_gate_admits_their_space() -> HostResult<()> {
+        use crate::interconnect::{GateRefusal, GateTable, InterconnectGate};
+        use std::time::Duration;
+        const LIMIT: Duration = Duration::from_secs(10);
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let gate = Arc::new(GateTable::default());
+        let directory = super::super::Directory::gated(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+            Some(gate.clone()),
+        )?;
+        let shared = &directory.shared;
+        let name = crate::auth::did(&SigningKey::from_seed(&[3; 32]).did().digest());
+        gate.open(&name, 1);
+        let (id, _) = create_space(&directory, &peer)?;
+        assert_eq!(gate.in_flight(&name), 0);
+
+        // A connector's response waits out the seal, then takes its turn.
+        let signal = Arc::new(tokio::sync::Notify::new());
+        shared.turn(id).await?.slot.delivering = Some(signal.clone());
+        gate.seal(&name);
+        let due = crate::lifecycle::now() as i64;
+        let mut waiting = Box::pin(shared.wait_delivery(id, &signal, due));
+        signal.notify_one();
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        // A refresh of its projections fails instead, since a rule wave
+        // holding writers behind it would hold up the drain.
+        let refresh = shared.refresh_sources(id, [[7; 32]].into(), BTreeSet::new(), false, None);
+        assert!(!tokio::time::timeout(LIMIT, refresh).await??);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        tokio::time::timeout(LIMIT, gate.drained(&name)).await?;
+
+        // Neither sweeps, timers nor the directory's own calls write it.
+        let refusal = GateRefusal::GateClosed { current: Some(1) };
+        assert_eq!(shared.turn(id).await.err(), Some(refusal));
+        assert_eq!(directory.park_idle(Duration::ZERO)?, 0);
+        directory.collect_files()?;
+        assert!(directory.reschedule(id, None).is_err());
+        assert!(directory.replace_follows(id, &[]).is_err());
+        assert_eq!(gate.in_flight(&name), 0);
+
+        gate.open(&name, 2);
+        let (mut turn, permit) = tokio::time::timeout(LIMIT, waiting).await??;
+        assert_eq!(turn.id, id);
+        turn.slot.delivering = None;
+        assert_eq!(gate.in_flight(&name), 1);
+        drop((turn, permit));
+        shared.tasks.close();
+        tokio::time::timeout(LIMIT, shared.tasks.wait()).await?;
+        assert_eq!(gate.in_flight(&name), 0);
+        assert_eq!(directory.park_idle(Duration::ZERO)?, 1);
         Ok(())
     }
 
@@ -4594,7 +4749,7 @@ pub(super) mod tests {
             include_changes: false,
         };
         shared.dispatch(
-            Some(shared.turn(id).await),
+            Some(shared.turn(id).await?),
             Default::default(),
             &peer,
             Request::View(ClientMessage::Subscribe(request), Default::default()),
@@ -4605,7 +4760,7 @@ pub(super) mod tests {
             ServerMessage::decode(&out.try_recv()?.0)?,
             ServerMessage::First(_)
         ));
-        let turn = shared.turn(id).await;
+        let turn = shared.turn(id).await?;
         let path = turn
             .slot
             .live
@@ -4622,7 +4777,7 @@ pub(super) mod tests {
         let modified = marker.metadata()?.modified()?;
         // Re-arm the idle job twice with exactly the same marker timestamp.
         for bytes in [b"first".as_slice(), b"second"] {
-            let result = shared.upload(shared.turn(id).await, &peer, "text/plain".into(), bytes);
+            let result = shared.upload(shared.turn(id).await?, &peer, "text/plain".into(), bytes);
             assert!(matches!(result, Some(Ok(_))));
             assert_eq!(marker.metadata()?.modified()?, modified);
             assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
@@ -4669,7 +4824,7 @@ pub(super) mod tests {
             })
         };
         shared.dispatch(
-            shared.available(id),
+            shared.available(id).ok(),
             Default::default(),
             &peer,
             describe(1),
@@ -4703,7 +4858,7 @@ pub(super) mod tests {
             )
         };
         shared.dispatch(
-            shared.available(id),
+            shared.available(id).ok(),
             Default::default(),
             &peer,
             me(),
@@ -4712,7 +4867,7 @@ pub(super) mod tests {
         )?;
         let baseline = output.try_recv()?.0;
         let held = shared.available(id).unwrap();
-        assert!(shared.available(id).is_none());
+        assert!(shared.available(id).is_err());
         shared.read_metadata(&peer, &me()).unwrap();
         assert_eq!(output.try_recv()?.0, baseline);
         shared.read_metadata(&peer, &describe(2)).unwrap();
@@ -4742,7 +4897,7 @@ pub(super) mod tests {
         )?;
         let (id, _) = create_space(&directory, &peer)?;
         let pool = crate::http::lookup_pool()?;
-        let mut turn = directory.shared.turn(id).await;
+        let mut turn = directory.shared.turn(id).await.unwrap();
         turn.slot.wake(&directory.shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
         let base = live.core.store().read(|s| s.image_positions())?.batch;
@@ -4770,7 +4925,7 @@ pub(super) mod tests {
             Box::pin(directory.save_recorded(&pool, &peer, Some(branch), id, &[9; 32]));
         assert!(futures_util::poll!(&mut lookup).is_pending());
         tokio::time::timeout(limit, waiting).await??;
-        assert!(directory.shared.available(id).is_some());
+        assert!(directory.shared.available(id).is_ok());
         assert_eq!(directory.park_idle(Duration::ZERO)?, 0);
         resume.send(())?;
         assert!(!lookup.await?);
@@ -6620,7 +6775,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         let (id, space_instance) = create_space(&directory, &owner)?;
         let shared = &directory.shared;
         let pool = crate::http::lookup_pool()?;
-        let mut turn = shared.turn(id).await;
+        let mut turn = shared.turn(id).await.unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
         let (instance, handler, _, hash) = install_title(live, &owner)?;
@@ -6651,7 +6806,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
                 let q = query(branch_target(remove, id));
                 let mut admission = Admission::default();
                 let mut turn = directory
-                    .outcome_turn(&pool, &other, &q, &mut admission)
+                    .outcome_turn(&pool, &other, &q, &mut admission, None)
                     .await?;
                 let key = Retry {
                     principal: other.session.principal.0,
@@ -6747,7 +6902,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         let finished = Arc::new(Finished(Default::default()));
         let waker = Waker::from(finished.clone());
         let mut admission = Admission::default();
-        let mut lookup = Box::pin(directory.outcome_turn(&pool, &owner, &q, &mut admission));
+        let mut lookup = Box::pin(directory.outcome_turn(&pool, &owner, &q, &mut admission, None));
         let mut held = {
             let readers = shared.readers(id).unwrap();
             let _guard = readers.lock().unwrap();
@@ -6811,7 +6966,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
                     break result?;
                 }
                 assert!(writes < 4, "unrelated writes starved the lookup");
-                let Some(next) = shared.available(id) else {
+                let Ok(next) = shared.available(id) else {
                     break lookup.await?;
                 };
                 held = next;
@@ -6895,7 +7050,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         let (id, _) = create_space(&directory, &writer)?;
         let shared = &directory.shared;
         let pool = crate::http::lookup_pool()?;
-        let mut turn = shared.turn(id).await;
+        let mut turn = shared.turn(id).await.unwrap();
         turn.slot.wake(shared, id)?;
         let live = turn.slot.live.as_mut().unwrap();
         let (instance, handler, view, hash) = install_title(live, &writer)?;
@@ -6983,7 +7138,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),note:s.title + S
         ready.await?;
         // Queue the lookup first, then expire the burst and queue cleanup
         // behind it before releasing the space to either waiter.
-        let held = shared.turn(id).await;
+        let held = shared.turn(id).await.unwrap();
         let mut lookup = Box::pin(directory.branch_recorded(&pool, &writer, branch, &event));
         assert!(poll!(&mut lookup).is_pending());
         let expired = bursts.drop_due(Some(deadline));
@@ -7942,7 +8097,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         };
         let target;
         {
-            let mut turn = shared.turn(id).await;
+            let mut turn = shared.turn(id).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(first.session, lineage, request, compiled)?;
             target = *live
@@ -7967,7 +8122,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
             Some(Role::Writer),
         )?;
         store.park()?;
-        let mut turn = shared.turn(id).await;
+        let mut turn = shared.turn(id).await.unwrap();
         turn.slot.wake(shared, id)?;
         // Hold the writer and fix the first interval across all three commits.
         let start = crate::lifecycle::now();
@@ -8181,7 +8336,7 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         let shared = &directory.shared;
         shared.tasks.close();
         shared.tasks.wait().await;
-        let mut turn = shared.turn(id).await;
+        let mut turn = shared.turn(id).await.unwrap();
         if matches!(case, LocalRetry::Legacy) {
             turn.slot.wake(shared, id)?;
         }
@@ -8684,7 +8839,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         };
         let target;
         {
-            let mut turn = shared.turn(consumer).await;
+            let mut turn = shared.turn(consumer).await.unwrap();
             let live = turn.slot.live.as_mut().unwrap();
             live.save_system(actor, lineage, request, compiled)?;
             target = *live
@@ -8924,7 +9079,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 store.park()?;
                 let dispatch = |message| {
                     shared.dispatch(
-                        shared.available(source),
+                        shared.available(source).ok(),
                         Default::default(),
                         &peer,
                         Request::View(message, Default::default()),
@@ -9034,12 +9189,12 @@ export const Work=pattern((s:PatternState<State>)=>{
                 db.execute_batch("DROP TRIGGER refuse_intent")?;
             } else if restart {
                 // Persist the projected input and the cause, then park before evaluation.
-                let mut turn = shared.turn(consumer).await;
+                let mut turn = shared.turn(consumer).await.unwrap();
                 turn.slot.wake(shared, consumer)?;
                 drop(turn);
                 directory.park_idle(std::time::Duration::ZERO)?;
                 if matches!(case, AuthorityCase::QueueFailure) {
-                    let mut turn = shared.turn(source).await;
+                    let mut turn = shared.turn(source).await.unwrap();
                     turn.slot.wake(shared, source)?;
                     shared.published.lock().unwrap().insert(source, (0, 0));
                     let db = rusqlite::Connection::open(dir.path().join("catalog.sqlite"))?;
@@ -9089,9 +9244,9 @@ export const Work=pattern((s:PatternState<State>)=>{
                 )?;
                 // Both heads exist before either consumer turn can run.
                 let resume = shared.paused_catch_up(subscriber)?;
-                let hold = shared.turn(consumer).await;
+                let hold = shared.turn(consumer).await.unwrap();
                 for (space, actor) in [(source, first), (hub, second)] {
-                    let mut turn = shared.turn(space).await;
+                    let mut turn = shared.turn(space).await.unwrap();
                     turn.slot.wake(shared, space)?;
                     shared.published.lock().unwrap().insert(space, (0, 0));
                     shared.invalidate_from(
@@ -9106,7 +9261,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 drop(hold);
                 // The current-thread executor has reserved both waves but
                 // has yet to poll either. The ancestor turn itself is free.
-                assert!(shared.available(consumer).is_some());
+                assert!(shared.available(consumer).is_ok());
                 let mut downstream = shared.available(subscriber).unwrap();
                 assert_eq!(resume().unwrap_err().to_string(), "Projection writer busy");
                 assert_eq!(
@@ -9121,7 +9276,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                 let snapshot = binding::ParkedRead::open(path(consumer))?;
                 assert!(snapshot.snapshot().watermark(hub, EXPORT)?.is_none());
                 drop(snapshot);
-                let turn = shared.turn(consumer).await;
+                let turn = shared.turn(consumer).await.unwrap();
                 let live = turn.slot.live.as_ref().unwrap();
                 let markers = RelationKey {
                     lineage,
@@ -9220,7 +9375,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             } else {
                 assert!(pending.is_empty());
             }
-            let turn = reopened.shared.turn(consumer).await;
+            let turn = reopened.shared.turn(consumer).await.unwrap();
             let live = turn.slot.live.as_ref().expect("startup scheduled consumer");
             if deferred {
                 let event = live
@@ -9253,7 +9408,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             Stage::Double(numbers),
         )?;
         if open_hub {
-            let mut turn = shared.turn(hub).await;
+            let mut turn = shared.turn(hub).await.unwrap();
             turn.slot.wake(shared, hub)?;
             assert_eq!(
                 turn.slot
@@ -9276,7 +9431,7 @@ export const Work=pattern((s:PatternState<State>)=>{
                     .refresh_sources(hub, [source].into(), None, BTreeSet::new(), true, None)
                     .await?
             );
-            let turn = shared.turn(hub).await;
+            let turn = shared.turn(hub).await.unwrap();
             let live = turn.slot.live.as_ref().unwrap();
             assert_eq!(
                 live.core
@@ -9315,7 +9470,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             &[(consumer, EXPORT)],
         )?;
         write(source, 21, 3, peer.session.principal.0)?;
-        let mut turn = shared.turn(source).await;
+        let mut turn = shared.turn(source).await.unwrap();
         turn.slot.wake(shared, source)?;
         let live = turn.slot.live.as_mut().unwrap();
         let instance = live.instance;
@@ -9329,7 +9484,7 @@ export const Work=pattern((s:PatternState<State>)=>{
         drop(turn);
         shared.tasks.close();
         shared.tasks.wait().await;
-        let turn = shared.turn(consumer).await;
+        let turn = shared.turn(consumer).await.unwrap();
         let live = turn.slot.live.as_ref().unwrap();
         let rows = live.core.store().read(|s| s.scan_relation(key))?;
         assert_eq!(rows.len(), 1);
