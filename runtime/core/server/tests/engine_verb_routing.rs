@@ -27,7 +27,12 @@ use commonfabric_core_kernel::LabelDictionary;
 use commonfabric_core_server::{
     exec_core::Bootstrap,
     http::PlanAssets,
-    protocol::{Outcome, ServerMessage},
+    protocol::{Outcome, ReasonClass, ServerMessage},
+};
+use commonfabric_core_store::{
+    binding::Store,
+    events::PrincipalId,
+    members::{Role, Subject},
 };
 use futures_util::SinkExt;
 use tokio_tungstenite::tungstenite::Message;
@@ -66,6 +71,16 @@ async fn send(tab: &mut socket::Socket, event: &client::Event) {
         .unwrap();
 }
 
+async fn receipt(tab: &mut socket::Socket, event: &client::Event) -> Outcome {
+    let ServerMessage::Frame(frame) = socket::receive(tab).await else {
+        panic!("Expected a receipt")
+    };
+    assert!(frame.deltas.is_empty(), "{frame:?}");
+    assert_eq!(frame.outcomes.len(), 1, "{frame:?}");
+    assert_eq!(frame.outcomes[0].client_event_id, event.id);
+    frame.outcomes.into_iter().next().unwrap().kind
+}
+
 async fn expect_update(tab: &mut socket::Socket, author: Option<u8>, text: &str) {
     let message = socket::receive(tab).await;
     let ServerMessage::Frame(frame) = message else {
@@ -96,7 +111,7 @@ async fn expect_update(tab: &mut socket::Socket, author: Option<u8>, text: &str)
 }
 
 #[tokio::test]
-async fn publishes_an_unsubscribed_verb_to_the_browser_and_accepts_its_handler_and_refresh() {
+async fn routes_exported_verbs_and_browser_handlers_on_the_same_board() {
     let response = compile_in_process(&CompileRequest {
         entry: "main.tsx".into(),
         modules: [("main.tsx".into(), BOARD.into())].into(),
@@ -115,7 +130,7 @@ async fn publishes_an_unsubscribed_verb_to_the_browser_and_accepts_its_handler_a
     let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
     let lock = compiled.updated_lock;
     let verb = lock.exports.active["verb:entry#Topics.file"];
-    assert!(plan.interface.verbs.contains_key(&VerbId(verb)));
+    let file_handler = plan.interface.verbs[&VerbId(verb)].handler;
     assert!(!plan.handlers.contains_key(&HandlerId(verb)));
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(format!("{}.plan", socket::hex(&hash.0)));
@@ -131,16 +146,34 @@ async fn publishes_an_unsubscribed_verb_to_the_browser_and_accepts_its_handler_a
             ..Default::default()
         },
     );
+    let mut store = Store::open(installed::path(dir.path(), 7)).unwrap();
+    store
+        .set_member(
+            Subject::Principal(PrincipalId(installed::id(3))),
+            Some(Role::Reader),
+        )
+        .unwrap();
+    store.park().unwrap();
     let (addr, stop, task) = installed::serve(dir.path()).await;
-    let (mut browser, _) = socket::connect_view(
-        addr,
-        7,
-        hash,
-        1,
-        false,
-        lock.views.active["entry#Topics.[UI]"],
-    )
-    .await;
+    let view = lock.views.active["entry#Topics.[UI]"];
+    let event = |tab: &socket::Socket, id, handler| {
+        let mut event = socket::browser_event(tab, 7, hash, &[id; 32]);
+        event.arguments.clear();
+        event.handler = handler;
+        event
+    };
+
+    let (mut reader, before) = socket::connect_view(addr, 7, hash, 3, false, view).await;
+    let denied = event(&reader, 1, HandlerId(verb));
+    send(&mut reader, &denied).await;
+    let outcome = receipt(&mut reader, &denied).await;
+    assert!(
+        matches!(&outcome, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        "{outcome:?}"
+    );
+    let (mut browser, after) = socket::connect_view(addr, 7, hash, 1, false, view).await;
+    assert_eq!(before.positions.space, after.positions.space);
+
     let (mut importer, token) = socket::open_engine(format!("ws://{addr}/ws"), 2).await;
     let (status, body) = socket::get_with_bearer(
         addr,
@@ -155,23 +188,41 @@ async fn publishes_an_unsubscribed_verb_to_the_browser_and_accepts_its_handler_a
         socket::hex(&browser.instance)
     );
     importer.instance = browser.instance;
-    let mut file = socket::browser_event(&importer, 7, hash, &[1; 32]);
-    file.arguments.clear();
-    file.handler = HandlerId(verb);
+
+    let file = event(&importer, 2, HandlerId(verb));
     send(&mut importer, &file).await;
-    let outcome = socket::outcome(&mut importer, &file.id).await;
+    let outcome = receipt(&mut importer, &file).await;
     assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
     expect_update(&mut browser, None, "Filed").await;
+    expect_update(&mut reader, None, "Filed").await;
 
-    let mut close = socket::browser_event(&browser, 7, hash, &[2; 32]);
-    close.arguments.clear();
-    close.handler = HandlerId(lock.handlers.active["entry#close"]);
-    send(&mut browser, &close).await;
-    expect_update(&mut browser, Some(2), "Closed").await;
+    let close = HandlerId(lock.handlers.active["entry#close"]);
+    let click = event(&browser, 3, close);
+    send(&mut browser, &click).await;
+    expect_update(&mut browser, Some(3), "Closed").await;
+    expect_update(&mut reader, None, "Closed").await;
 
-    let mut refresh = socket::browser_event(&browser, 7, hash, &[3; 32]);
-    refresh.arguments.clear();
-    refresh.handler = client::views::REFRESH;
+    // Engine publishes the delta before the directory returns the verb receipt.
+    let subscribed = event(&browser, 4, HandlerId(verb));
+    send(&mut browser, &subscribed).await;
+    expect_update(&mut browser, None, "Filed").await;
+    let outcome = receipt(&mut browser, &subscribed).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    expect_update(&mut reader, None, "Filed").await;
+
+    let click = event(&browser, 5, close);
+    send(&mut browser, &click).await;
+    expect_update(&mut browser, Some(5), "Closed").await;
+    expect_update(&mut reader, None, "Closed").await;
+
+    let direct = event(&importer, 6, file_handler);
+    send(&mut importer, &direct).await;
+    let outcome = receipt(&mut importer, &direct).await;
+    assert!(matches!(outcome, Outcome::Committed { .. }), "{outcome:?}");
+    expect_update(&mut browser, None, "Filed").await;
+    expect_update(&mut reader, None, "Filed").await;
+
+    let mut refresh = event(&browser, 7, client::views::REFRESH);
     refresh.target = Some(client::Target::Refresh);
     let relation = lock.relations.active["entry#Topics/PerSession"];
     let partition = u32::from_le_bytes(installed::id(1)[..4].try_into().unwrap()).max(1);
@@ -183,8 +234,8 @@ async fn publishes_an_unsubscribed_verb_to_the_browser_and_accepts_its_handler_a
         Datum::new(Value::Text("Draft".into()), LabelDictionary::new().public()),
     );
     send(&mut browser, &refresh).await;
-    expect_update(&mut browser, Some(3), "Draft").await;
-    drop((importer, browser));
+    expect_update(&mut browser, Some(7), "Draft").await;
+    drop((importer, browser, reader));
     stop.send(()).unwrap();
     task.await.unwrap().unwrap();
 }
