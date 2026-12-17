@@ -31,7 +31,7 @@ pub(super) fn reference(
     })))
 }
 
-pub(super) fn records(
+pub fn records(
     plan: &ir::ExecutablePlan,
     space: Option<[u8; 32]>,
 ) -> Result<Vec<ModulePolicy>, Refusal> {
@@ -75,4 +75,75 @@ pub(super) fn records(
         });
     }
     Ok(records)
+}
+
+impl crate::client::BrowserPolicy {
+    /// Binds a decoded delivery to its authenticated subscription. A frame
+    /// inherits the space, but its membership evidence replaces the old role.
+    pub(crate) fn bind_space(&mut self, space: &[u8], viewer: &str) -> Result<(), Refusal> {
+        let space = space.try_into().map_err(|_| Refusal::Refused)?;
+        if let Some(bound) = self.policy_space {
+            return (bound == space).then_some(()).ok_or(Refusal::Refused);
+        }
+        self.policy_space = Some(space);
+        if let Some(fact) = reader_fact(space, viewer, self.viewer_role) {
+            self.access.facts.push(fact.clone());
+            self.access.display.push(fact);
+        }
+        Ok(())
+    }
+}
+
+/// Resolves one authenticated subject's HasRole facts (LABEL-110, §4.9.3,
+/// §18.4.5). The kernel applies the installed rules to each alternative.
+/// Facts belong to the clearance and never enter the stored label.
+pub fn reader_fact(
+    space: [u8; 32],
+    principal: &str,
+    role: Option<commonfabric_core_store::schema::Role>,
+) -> Option<Atom> {
+    (role.is_some_and(|r| r >= commonfabric_core_store::schema::Role::Reader)
+        && !principal.is_empty())
+    .then(|| Atom::SpaceReader {
+        space,
+        principal: principal.to_owned(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static RELEASE_READER: std::cell::RefCell<Option<Atom>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Supplies the authenticated point fact for one synchronous release check.
+/// The checked policy itself carries only portable evidence.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn with_release_reader<T>(reader: Option<Atom>, check: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Atom>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RELEASE_READER.replace(self.0.take());
+        }
+    }
+    let _scope = Restore(RELEASE_READER.replace(reader));
+    check()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn release_reader(facts: &[Atom]) -> Option<Atom> {
+    RELEASE_READER.with_borrow(|reader| {
+        let fact @ Atom::SpaceReader { principal, .. } = reader.as_ref()? else {
+            return None;
+        };
+        // BrowserPolicy::session appends the authenticated viewer after
+        // any delegated subjects in the transport evidence.
+        match facts {
+            [.., Atom::User(user), Atom::DisplayableToUser(display)]
+                if user == principal && display == principal =>
+            {
+                Some(fact.clone())
+            }
+            _ => None,
+        }
+    })
 }

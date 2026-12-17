@@ -81,13 +81,20 @@ impl Read<'_> {
     fn positions(&self, plan: &ExecutablePlan, demand: &Demand, view: ViewId) -> Positions {
         let pos = self.root.positions();
         let revision = |r| self.revisions.get(&key(plan, r)).copied().unwrap_or(0);
-        let inputs = plan.views[&view]
-            .inputs
+        let inputs = demand::dependencies(plan, plan.views[&view].inputs.iter().cloned())
             .iter()
             .map(|input| {
                 let version = match input {
                     ViewInput::Relation { relation }
                     | ViewInput::BindingRelation { relation, .. } => revision(*relation),
+                    ViewInput::Binding { input } | ViewInput::MirrorPosition { input }
+                        if plan.inputs[input].wish.is_some()
+                            && !self.policy.inputs.contains_key(input) =>
+                    {
+                        demand.bindings.position(*input)
+                    }
+                    ViewInput::PolicyPosition => self.policy.position.policy,
+                    ViewInput::GrantPosition => self.policy.position.grants,
                     ViewInput::Binding { input } => {
                         self.policy.inputs.get(input).map_or(pos.batch, |field| {
                             demand
@@ -99,7 +106,8 @@ impl Read<'_> {
                     ViewInput::ThroughField { field, target } => {
                         revision(field.relation).max(revision(*target))
                     }
-                    ViewInput::NextExpiry { .. } | ViewInput::Viewer => 0,
+                    ViewInput::Override { field } => revision(field.relation),
+                    ViewInput::NextExpiry { .. } | ViewInput::Viewer | ViewInput::View { .. } => 0,
                     _ => pos.batch,
                 };
                 (input.clone(), version)
@@ -134,7 +142,7 @@ impl Read<'_> {
         if demand.remote.is_empty() {
             return Ok(Default::default());
         }
-        let projection = worlds.project(
+        let projection = &mut *worlds.project(
             verified,
             self.actor.principal,
             self.policy,
@@ -164,6 +172,7 @@ impl Read<'_> {
     ) -> HostResult<world::Output> {
         if demand.position != self.policy.position {
             demand.cache.park();
+            demand.links = Default::default();
             demand.position = self.policy.position;
         }
         let plan = verified.executable();
@@ -182,9 +191,8 @@ impl Read<'_> {
         let dictionary = &mut projection.dictionary;
         let world = &mut projection.world;
         let homes = self.roots.attach(self.actor, plan, world);
-        if !plan.interface.text_contracts.is_empty()
-            || plan.inputs.values().any(|input| input.wish.is_some())
-        {
+        homes.track(self.roots, self.actor, plan, self.policy, demand);
+        if !plan.interface.text_contracts.is_empty() {
             demand.cache.park();
         }
         let result = (|| {
@@ -206,7 +214,14 @@ impl Read<'_> {
                 row.fields.insert(field.field, value);
             }
             let (session, display) = checked(self.policy.session(self.session, 0, dictionary))?;
-            homes.bind(verified, world, &session, self.identity, dictionary)?;
+            homes.bind_selected(
+                verified,
+                world,
+                &session,
+                self.identity,
+                dictionary,
+                Some(&demand.wishes),
+            )?;
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let request = &demand.subscription.clone();
@@ -350,12 +365,12 @@ impl Read<'_> {
                     };
                     let rows = if demand.remote.contains(&id) {
                         let mut current = self.positions(plan, demand, id);
-                        for input in &view.inputs {
+                        for input in current.inputs.keys().cloned().collect::<Vec<_>>() {
                             if let ViewInput::NextExpiry { relation } = input {
                                 current
                                     .schedule_expiry(
                                         snapshot,
-                                        key(plan, *relation),
+                                        key(plan, relation),
                                         self.policy.time as i64,
                                     )
                                     .map_err(|_| Refusal::Missing)?;
@@ -427,6 +442,13 @@ impl Read<'_> {
             );
             views::check(evaluator, request, display, &result, dictionary)
                 .map_err(|e| Failure::new("check_sinks", e).at("projection", request.view))?;
+            demand.links.release(
+                plan,
+                self.actor,
+                self.host.links.as_deref(),
+                &mut result,
+                &mut demand.targets_read,
+            );
             // The browser overlays its local drafts on direct editor copies.
             // Release reconstructs session singletons at their declared defaults.
             // After checking the live sinks, send that baseline for private
@@ -493,7 +515,7 @@ pub(super) fn indexed(
         return Ok(false);
     }
     let mut worlds = Worlds::default();
-    let projection = worlds.project(verified, actor.principal, policy, labels, root, None)?;
+    let projection = &mut *worlds.project(verified, actor.principal, policy, labels, root, None)?;
     projection.classes.insert(0, projection.dictionary.public());
     let (reader, _) = checked(policy.session(session, 0, &projection.dictionary))?;
     let bindings = BTreeMap::new();
@@ -606,7 +628,7 @@ fn retained_image(
 impl ExecSpaceCore {
     /// Computes a catch-up frame against the newly admitted, checked window.
     /// The historical read has private demand and cannot advance the live peer.
-    pub(crate) fn resume(
+    pub fn resume(
         &self,
         read: CoreRead,
         actor: ActingSession,
@@ -614,8 +636,12 @@ impl ExecSpaceCore {
         requested: crate::protocol::Positions,
     ) -> HostResult<crate::protocol::FrameMessage> {
         let host = &self.bindings;
-        let peer = &host.peers[&actor.id];
-        let current = &peer.demand[&sub];
+        let peer = host
+            .peers
+            .get(&actor.id)
+            .filter(|peer| peer.actor == actor && host.roots.can_read(actor))
+            .ok_or("Unknown session")?;
+        let current = peer.demand.get(&sub).ok_or("Unknown subscription")?;
         let subscription = current.subscription.clone();
         let verified = host.assets.entries[&subscription.plan].installed.verified();
         let plan = verified.executable();
@@ -656,6 +682,7 @@ impl ExecSpaceCore {
         let mut classes = table(read.labels, &policy, &rows)?;
         classes.extend(table(read.labels, &policy, &support)?);
         let classes = classes.into_iter().collect::<Vec<_>>();
+        let reader = take_reader(&mut policy);
         let baseline = client::First {
             policy: policy.clone(),
             session: peer.session.clone(),
@@ -672,7 +699,9 @@ impl ExecSpaceCore {
             session: &peer.session,
             policy: &policy,
         };
-        let first = checked(release.first_views(&baseline, &support, &classes, false, views))?;
+        let first = checked(with_release_reader(reader.clone(), || {
+            release.first_views(&baseline, &support, &classes, false, views)
+        }))?;
         let mut prior = Recipient::new(peer.session.clone());
         checked(prior.admit(&first))?;
         let next_views = peer.recipient.views(sub).ok_or("Missing current window")?;
@@ -749,16 +778,18 @@ impl ExecSpaceCore {
             classes.extend(table(read.labels, &policy, std::slice::from_ref(row))?);
         }
         let classes = classes.into_iter().collect::<Vec<_>>();
-        let delivery = checked(CheckedFrame::check_views(
-            &frame,
-            &classes,
-            &prior,
-            &[(sub, release)].into(),
-            projections,
-        ))?;
+        let delivery = checked(with_release_reader(reader.clone(), || {
+            CheckedFrame::check_views(
+                &frame,
+                &classes,
+                &prior,
+                &[(sub, release)].into(),
+                projections,
+            )
+        }))?;
         let bytes = commonfabric_core_abi::encode_frame_for(
             &delivery,
-            &host.roots.projection(actor, &peer.session.principal)?,
+            &BrowserBindings::delivery_labels(&host.roots, &host.assets, peer, reader)?,
         )
         .ok_or("Invalid resume frame")?;
         let ServerMessage::Frame(frame) = ServerMessage::decode(&bytes)? else {

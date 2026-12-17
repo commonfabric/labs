@@ -4,6 +4,7 @@ use super::*;
 
 pub(super) struct Demand {
     pub subscription: BrowserSubscription,
+    pub request_id: u32,
     pub caller_digest: Option<[u8; 32]>,
     pub relations: BTreeSet<RelationId>,
     pub targets: BTreeSet<RelationId>,
@@ -18,6 +19,13 @@ pub(super) struct Demand {
     pub remote: BTreeSet<ViewId>,
     pub controls: BTreeMap<FieldUse, (u64, views::Field)>,
     pub position: commonfabric_core_kernel::MemoPosition,
+    pub viewer_role: Option<Role>,
+    pub role_revision: u64,
+    pub links: links::LinkWindow,
+    pub bindings: commonfabric_core_exec::eval::invalidation::Bindings,
+    pub wishes: BTreeSet<InputId>,
+    pub predicted: BTreeSet<(RelationId, [u8; 32])>,
+    pub targets_read: BTreeSet<Target>,
     pub cache: commonfabric_core_exec::demand::Views<
         Result<views::Output, commonfabric_core_exec::Refusal>,
     >,
@@ -193,6 +201,23 @@ impl Demand {
             })
             .collect();
         remote.extend(text_properties.keys());
+        remote.extend(
+            plan.templates
+                .values()
+                .filter(|t| {
+                    mounted.contains(&t.view)
+                        && t.holes.values().any(|h| {
+                            matches!(
+                                h.sink,
+                                SinkClass::InsideLink
+                                    | SinkClass::OutsideLink
+                                    | SinkClass::Title
+                                    | SinkClass::BlobSource
+                            )
+                        })
+                })
+                .map(|t| t.view),
+        );
         if mounted
             .iter()
             .any(|v| plan.interface.text_editors.contains_key(v))
@@ -201,8 +226,28 @@ impl Demand {
             // server image. The browser receives that column as version steps.
             remote.extend(&mounted);
         }
+        let wishes = dependencies(
+            plan,
+            mounted
+                .iter()
+                .flat_map(|v| plan.views[v].inputs.iter().cloned()),
+        )
+        .into_iter()
+        .filter_map(|it| match it {
+            ViewInput::Binding { input }
+            | ViewInput::BindingRelation { input, .. }
+            | ViewInput::MirrorPosition { input }
+                if plan.inputs[&input].wish.is_some() =>
+            {
+                Some(input)
+            }
+            _ => None,
+        })
+        .collect();
         slots.retain(|(id, _)| remote.contains(id));
         Ok(Self {
+            wishes,
+            predicted: Default::default(),
             children: children_plans,
             applied: BTreeMap::new(),
             member_interfaces,
@@ -214,9 +259,15 @@ impl Demand {
             remote,
             controls: Default::default(),
             position: policy.position,
+            viewer_role: policy.viewer_role,
+            role_revision: 0,
+            links: Default::default(),
+            bindings: Default::default(),
+            targets_read: Default::default(),
             cache: commonfabric_core_exec::demand::Views::new(0, 0),
             caller_digest: None,
             subscription,
+            request_id: 0,
             relations,
         })
     }
@@ -306,6 +357,93 @@ pub(crate) fn include_type_targets(
 }
 
 impl Demand {
+    /// Direct scan windows preserve storage identities. Pin only those
+    /// rows, then pass them through the ordinary recipient clearance check.
+    /// A projection that withheld a field must not leak it via prediction.
+    pub(super) fn prediction(
+        &self,
+        store: &Store,
+        root: &image::Root,
+        plan: &ExecutablePlan,
+        principal: PrincipalId,
+        projected: &views::Image,
+    ) -> HostResult<Vec<ConfirmedRow>> {
+        let mut rows = Vec::new();
+        let mut seen = BTreeSet::new();
+        store.read(|snapshot| {
+            for (&(view, _), output) in projected {
+                let Some(def) = plan.views.get(&view) else {
+                    continue;
+                };
+                let query = &plan.queries[&def.query];
+                let [scan, rest @ ..] = query.nodes.as_slice() else {
+                    continue;
+                };
+                let Operator::Scan { relation } = scan.operator else {
+                    continue;
+                };
+                if self.relations.contains(&relation)
+                    || self.targets.contains(&relation)
+                    || !rest
+                        .iter()
+                        .all(|n| matches!(n.operator, Operator::Window { .. }))
+                    || (rest.is_empty() && self.subscription.window.count.is_none())
+                    || plan.relations[&relation].row_type != def.row_type
+                {
+                    continue;
+                }
+                let k = key(plan, relation);
+                for shown in &output.rows {
+                    let id = *shown.id.as_bytes();
+                    if !seen.insert((relation, id)) {
+                        continue;
+                    }
+                    let current = match root.relation(k) {
+                        Some(source) => {
+                            source.slot(&id).and_then(|slot| source.unindexed_row(slot))
+                        }
+                        None => snapshot.get(k, &id)?.map(image::Row::from),
+                    };
+                    let Some(row) = current else { continue };
+                    if !visible(plan, relation, &row, principal)
+                        || row.labels.declared != 0
+                        || row.labels.integrity != 0
+                        || row.labels.link != 0
+                        || !row.reference_labels.is_empty()
+                    {
+                        continue;
+                    }
+                    let released = row.fields.iter().all(|(field, value)| {
+                        let delivered = shown.fields.get(field).and_then(|f| f.value.as_ref());
+                        if delivered == Some(value) {
+                            return true;
+                        }
+                        // Link release replaces an admitted destination with an
+                        // opaque address. A refusal always has an empty payload.
+                        matches!(delivered, Some(Stored::Opaque(bytes)) if !bytes.is_empty())
+                            && plan
+                                .templates
+                                .values()
+                                .filter(|t| t.view == view)
+                                .flat_map(|t| t.holes.values())
+                                .any(|h| {
+                                    h.field.0 == *field
+                                        && matches!(
+                                            h.sink,
+                                            SinkClass::InsideLink | SinkClass::OutsideLink
+                                        )
+                                })
+                    });
+                    if released {
+                        rows.push(confirmed_row(relation, row));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
     /// Follow only references reachable from the local handler image.
     /// Merely declaring a reference does not subscribe to every target.
     pub fn support(
@@ -315,25 +453,6 @@ impl Demand {
         actor: PrincipalId,
         rows: &[ConfirmedRow],
     ) -> HostResult<Vec<ConfirmedRow>> {
-        fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
-            match value {
-                Stored::Ref(id) => {
-                    ids.insert(*id);
-                }
-                Stored::Array(items) => {
-                    for item in items.iter().flatten() {
-                        collect(item, ids)
-                    }
-                }
-                Stored::Record(fields) => {
-                    for item in fields.values() {
-                        collect(item, ids)
-                    }
-                }
-                Stored::Union(_, Some(item)) => collect(item, ids),
-                _ => {}
-            }
-        }
         if self.targets.is_empty() {
             return Ok(vec![]);
         }
@@ -377,13 +496,8 @@ pub(crate) fn collections(
     plan: &ExecutablePlan,
     inputs: impl IntoIterator<Item = ViewInput>,
 ) -> BTreeSet<RelationId> {
-    let mut pending = inputs.into_iter().collect::<Vec<_>>();
-    let mut visited = BTreeSet::new();
     let mut relations = BTreeSet::new();
-    while let Some(input) = pending.pop() {
-        if !visited.insert(input.clone()) {
-            continue;
-        }
+    for input in dependencies(plan, inputs) {
         match input {
             ViewInput::Relation { relation }
             | ViewInput::BindingRelation { relation, .. }
@@ -398,6 +512,25 @@ pub(crate) fn collections(
             ViewInput::Override { field } => {
                 relations.insert(field.relation);
             }
+            _ => {}
+        }
+    }
+    relations
+}
+
+/// A nested view carries its own wish and clock dependencies. Its consumer
+/// must advance on changes to those inputs even without a local batch.
+pub(super) fn dependencies(
+    plan: &ExecutablePlan,
+    inputs: impl IntoIterator<Item = ViewInput>,
+) -> BTreeSet<ViewInput> {
+    let mut pending = inputs.into_iter().collect::<Vec<_>>();
+    let mut visited = BTreeSet::new();
+    while let Some(input) = pending.pop() {
+        if !visited.insert(input.clone()) {
+            continue;
+        }
+        match input {
             ViewInput::View { view } => pending.extend(plan.views[&view].inputs.iter().cloned()),
             ViewInput::Members {
                 collection: CollectionSource::Query { query },
@@ -406,5 +539,25 @@ pub(crate) fn collections(
             _ => {}
         }
     }
-    relations
+    visited
+}
+
+pub(super) fn collect(value: &Stored, ids: &mut BTreeSet<[u8; 32]>) {
+    match value {
+        Stored::Ref(id) => {
+            ids.insert(*id);
+        }
+        Stored::Array(items) => {
+            for item in items.iter().flatten() {
+                collect(item, ids)
+            }
+        }
+        Stored::Record(fields) => {
+            for item in fields.values() {
+                collect(item, ids)
+            }
+        }
+        Stored::Union(_, Some(item)) => collect(item, ids),
+        _ => {}
+    }
 }

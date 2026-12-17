@@ -1,5 +1,6 @@
 //! Per-frame recomputation, viewer-class sharing, and output deltas.
 
+pub mod handles;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 
 use commonfabric_core_ir::{identity::Id, plan::*};

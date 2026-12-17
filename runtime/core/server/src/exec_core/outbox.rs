@@ -240,7 +240,7 @@ impl Activation {
         let demand = peer.demand.get(&self.sub).ok_or("Missing demand")?;
         let policy = host.policy(plan, context.labels, self.actor, time)?;
         let mut worlds = Worlds::default();
-        let source = worlds.project(
+        let source = &mut *worlds.project(
             verified,
             self.actor.principal,
             &policy,
@@ -373,7 +373,7 @@ impl Invocation<'_> {
         }
         let policy = host.policy(plan, labels, self.actor, event.admitted_at_ms)?;
         let mut worlds = Worlds::default();
-        let projection = worlds.project(
+        let projection = &mut *worlds.project(
             verified,
             self.actor.principal,
             &policy,
@@ -585,7 +585,13 @@ impl ExecSpaceCore {
                 plan.queries[&query].inputs.iter().cloned(),
             ));
         }
-        world::promote(image, seq.store(), plan, required)?;
+        world::promote(
+            &self.bindings.publication.dependencies,
+            image,
+            seq.store(),
+            plan,
+            required,
+        )?;
         self.bindings.publish(image.sequenced());
         let check = OutboxCheck {
             sinks: call.registry.specs(),
@@ -609,26 +615,14 @@ impl ExecSpaceCore {
                         .unwrap_or(binding::Error::Format("Cannot stage effect"))
                 })
         })?;
-        // OutboxCheck submits to the durable sequencer. Install only the
-        // accepted rows, including their store-assigned versions.
-        let changes = seq.store().reader()?.read(|snapshot| {
-            report
-                .changed
-                .iter()
-                .filter(|(k, _)| image.sequenced().relation(*k).is_some())
-                .map(|&(relation, id)| {
-                    Ok(match snapshot.get(relation, &id)? {
-                        Some(row) => image::RowChange::Upsert {
-                            relation,
-                            row: Box::new(row.into()),
-                        },
-                        None => image::RowChange::Delete { relation, id },
-                    })
-                })
-                .collect::<binding::Result<Vec<_>>>()
-        })?;
-        self.publish_effect(&report, changes)?;
-        *resources.worlds = Worlds::default();
+        engine::install_report(image, seq, &report)?;
+        self.bindings.stage_release(image.sequenced());
+        resources
+            .worlds
+            .mark_changed(report.changed.iter().copied());
+        resources
+            .worlds
+            .committed(report.durable.generation, report.durable.batch);
         let events = match call.input {
             Input::Client(request) => std::slice::from_ref(request),
             _ => &[][..],

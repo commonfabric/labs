@@ -6,6 +6,8 @@ mod evidence;
 pub mod following;
 mod invitations;
 mod projection;
+mod published;
+pub use published::PublishedRoles;
 mod sender;
 mod transaction;
 mod verbs;

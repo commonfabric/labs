@@ -11,14 +11,28 @@ use std::sync::RwLock;
 enum Home {
     Unregistered,
     Ready(Arc<Snapshot>),
+    Published(HeadReader),
 }
 
 #[derive(Clone, Default)]
 pub(crate) struct Homes(Arc<RwLock<BTreeMap<[u8; 32], Home>>>);
 
 impl Homes {
+    pub(super) fn mount(&self, id: [u8; 32], reader: HeadReader) {
+        self.0
+            .write()
+            .expect("home snapshots")
+            .insert(id, Home::Published(reader));
+    }
+
     pub fn get(&self, id: [u8; 32]) -> Option<Arc<Snapshot>> {
         match self.0.read().expect("home snapshots").get(&id) {
+            Some(Home::Published(reader)) => {
+                let head = reader.load()?;
+                (head.space == id && head.roles.role(PrincipalId(id)) == Some(Role::Owner))
+                    .then(|| head.home().cloned())
+                    .flatten()
+            }
             Some(Home::Ready(snapshot)) => Some(snapshot.clone()),
             _ => None,
         }
@@ -121,13 +135,23 @@ impl Homes {
                 self.remove(id);
                 return Ok(());
             }
+            let pos = store.read(|s| s.image_positions())?;
             let snapshot = Snapshot {
+                generation: pos.generation,
+                role_revision: 0,
+                refused: BTreeSet::new(),
+                revisions: plan
+                    .interface
+                    .outputs
+                    .values()
+                    .map(|o| (o.name.current.clone(), pos.batch))
+                    .collect(),
                 assets,
                 hash: root.plan,
                 identity: store.space_identity()?,
                 classes: table(&labels, &policy, &rows)?,
                 policy,
-                rows,
+                rows: SnapshotRows::Parked(rows),
             };
             self.0
                 .write()
@@ -233,8 +257,10 @@ impl Homes {
         if let Some((person, root)) =
             verified.and_then(|auth| self.fallback(own.as_deref(), auth, plan))
         {
-            world.wishes.designate(address, root);
+            world.wishes.designate(address, root.clone());
             return WishInputs {
+                root: Some(root),
+                local: None,
                 empty_home: false,
                 person: Some(person),
                 profile: own.map(|root| (address, root)),
@@ -243,7 +269,11 @@ impl Homes {
         if let Some(root) = own
             && verified.is_none_or(|v| root.classes.values().all(|label| v.admits_label(label)))
         {
-            world.wishes.designate(address, root)
+            world.wishes.designate(address, root.clone());
+            return WishInputs {
+                root: Some(root),
+                ..Default::default()
+            };
         } else {
             world.wishes.no_root(address)
         }
@@ -256,6 +286,8 @@ impl Homes {
 /// arguments. Only absent names reach the person's root.
 #[derive(Default)]
 pub(crate) struct WishInputs {
+    root: Option<Arc<Snapshot>>,
+    local: Option<Arc<Snapshot>>,
     empty_home: bool,
     pub person: Option<PrincipalId>,
     profile: Option<([u8; 32], Arc<Snapshot>)>,
@@ -268,7 +300,66 @@ fn optional_home(plan: &ExecutablePlan, def: &InputDef) -> bool {
         && matches!(plan.types[def.ty.0 as usize], TypeDef::Optional { .. })
 }
 
+#[derive(Debug)]
+pub(super) struct WishRefused;
+
+impl std::fmt::Display for WishRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Unavailable published export")
+    }
+}
+
+impl std::error::Error for WishRefused {}
+
 impl WishInputs {
+    /// Uses exactly the roots pinned during attachment, including a profile
+    /// override of a delegated home. An explicit binding shadows the wish.
+    pub(super) fn track(
+        &self,
+        roots: &Roots,
+        actor: ActingSession,
+        plan: &ExecutablePlan,
+        policy: &BrowserPolicy,
+        demand: &mut Demand,
+    ) {
+        use commonfabric_core_exec::eval::invalidation::ExportRevision;
+        demand.targets_read.clear();
+        for (&input, def) in &plan.inputs {
+            let Some(wish) = &def.wish else { continue };
+            if policy.inputs.contains_key(&input) || !demand.wishes.contains(&input) {
+                continue;
+            }
+            let (space, source) = match wish.source {
+                WishSource::Space => (roots.space, roots.local.get(&actor.principal.0)),
+                WishSource::Home => {
+                    let (person, root) = match &self.profile {
+                        Some((_, profile)) if profile.exports(&wish.name) => {
+                            (actor.principal, Some(profile))
+                        }
+                        _ => (self.person.unwrap_or(actor.principal), self.root.as_ref()),
+                    };
+                    demand.targets_read.insert(Target::Wish {
+                        space: person.0,
+                        instance: root.map(|r| r.policy.instance),
+                        name: wish.name.clone(),
+                    });
+                    (person.0, root)
+                }
+            };
+            let revision = source.map(|root| ExportRevision {
+                space,
+                generation: root.generation,
+                instance: root.policy.instance,
+                plan: root.hash,
+                export_rev: root.revisions.get(&wish.name).copied().unwrap_or_default(),
+                authority: root.policy.position,
+                roles: root.role_revision,
+                clock: root.clock(&wish.name, policy.time),
+            });
+            demand.bindings.bind(input, revision);
+        }
+    }
+
     pub(crate) fn needs_binding(&self) -> bool {
         self.empty_home || self.profile.is_some()
     }
@@ -281,9 +372,45 @@ impl WishInputs {
         identity: &SpaceIdentity,
         labels: &mut LabelDictionary,
     ) -> HostResult<BTreeMap<InputId, Datum>> {
+        self.bind_selected(plan, world, caller, identity, labels, None)
+    }
+
+    pub(super) fn bind_selected(
+        &self,
+        plan: &VerifiedPlan,
+        world: &mut World,
+        caller: &commonfabric_core_exec::cfc::Session,
+        identity: &SpaceIdentity,
+        labels: &mut LabelDictionary,
+        selected: Option<&BTreeSet<InputId>>,
+    ) -> HostResult<BTreeMap<InputId, Datum>> {
+        let inputs = || {
+            plan.inputs
+                .iter()
+                .filter(|(id, _)| selected.is_none_or(|ids| ids.contains(id)))
+        };
+        // A versioned refusal takes precedence over the materializable
+        // rows from the source. Do not fall back to a different supplier.
+        for (input, def) in inputs() {
+            let Some(wish) = &def.wish else { continue };
+            let supplier = match wish.source {
+                WishSource::Space => self.local.as_ref(),
+                WishSource::Home => self
+                    .profile
+                    .as_ref()
+                    .map(|(_, root)| root)
+                    .filter(|s| s.exports(&wish.name))
+                    .or(self.root.as_ref()),
+            };
+            if !world.inputs.contains_key(input)
+                && supplier.is_some_and(|s| s.refused.contains(&wish.name))
+            {
+                return Err(WishRefused.into());
+            }
+        }
         let mut values = BTreeMap::new();
         if self.empty_home {
-            for (&input, def) in &plan.inputs {
+            for (&input, def) in inputs() {
                 if optional_home(plan.executable(), def) && !world.inputs.contains_key(&input) {
                     values.insert(input, Datum::new(Value::Undefined, labels.public()));
                 }
@@ -294,17 +421,13 @@ impl WishInputs {
             let bindings = BTreeMap::new();
             let authority = BTreeMap::new();
             let eval = Evaluator::new(plan, &source, caller, identity, &bindings, &authority);
-            for (&input, def) in &plan.inputs {
+            for (&input, def) in inputs() {
                 if let Some(wish) = &def.wish
                     && wish.source == WishSource::Home
                     && !world.inputs.contains_key(&input)
                     && profile.exports(&wish.name)
                 {
-                    values.insert(
-                        input,
-                        eval.wish(input, labels)
-                            .map_err(|_| "Unavailable profile export")?,
-                    );
+                    values.insert(input, eval.wish(input, labels).map_err(|_| WishRefused)?);
                 }
             }
         } else {
@@ -334,19 +457,108 @@ pub(super) struct Roots {
     pub homes: Homes,
     pub sessions: BTreeMap<SessionId, Verified>,
     pub standalone_redaction: Option<[u8; 32]>,
-    pub(super) local: BTreeMap<[u8; 32], Arc<Snapshot>>,
+    pub(super) local: Arc<BTreeMap<[u8; 32], Arc<Snapshot>>>,
+}
+
+enum SnapshotRows {
+    Parked(Vec<ConfirmedRow>),
+    Resident {
+        root: Arc<image::Root>,
+        principal: PrincipalId,
+        relations: BTreeSet<RelationId>,
+        classes: BTreeMap<u32, usize>,
+    },
+}
+
+/// Maintains the exact class set used by delegated reads. Dropping the
+/// final occurrence of a private class must also retire its access check.
+fn class_counts(
+    prior: Option<&Snapshot>,
+    changed: Option<&[commonfabric_core_store::sequencer::RowKey]>,
+    image: &image::Root,
+    principal: PrincipalId,
+    plan: &ExecutablePlan,
+    relations: &BTreeSet<RelationId>,
+) -> HostResult<BTreeMap<u32, usize>> {
+    if let (Some(SnapshotRows::Resident { root, classes, .. }), Some(changed)) =
+        (prior.map(|s| &s.rows), changed)
+    {
+        let mut counts = classes.clone();
+        for &(k, id) in changed {
+            if k.lineage != plan.header.lineage || !relations.contains(&k.relation) {
+                continue;
+            }
+            let row = |root: &image::Root| {
+                let source = root.relation(k)?;
+                source
+                    .unindexed_row(source.slot(&id)?)
+                    .filter(|r| visible(plan, k.relation, r, principal))
+            };
+            if let Some(old) = row(root) {
+                for id in row_classes(&old) {
+                    let count = counts.get_mut(&id).ok_or("Missing class count")?;
+                    *count -= 1;
+                    if *count == 0 {
+                        counts.remove(&id);
+                    }
+                }
+            }
+            if let Some(new) = row(image) {
+                for id in row_classes(&new) {
+                    *counts.entry(id).or_default() += 1;
+                }
+            }
+        }
+        return Ok(counts);
+    }
+    let mut counts = BTreeMap::new();
+    for row in world::rows(image, plan, principal, relations.iter().copied())? {
+        for id in row_classes(&row.row) {
+            *counts.entry(id).or_default() += 1;
+        }
+    }
+    Ok(counts)
 }
 
 pub(crate) struct Snapshot {
+    generation: u64,
+    role_revision: u64,
+    pub(super) revisions: BTreeMap<Text, u64>,
+    pub(super) refused: BTreeSet<Text>,
     assets: Arc<PlanAssets>,
     hash: PlanHash,
     identity: SpaceIdentity,
     policy: BrowserPolicy,
     classes: BTreeMap<u32, Label>,
-    rows: Vec<ConfirmedRow>,
+    rows: SnapshotRows,
 }
 
 impl Snapshot {
+    // An ambient input can change between publications. The most recent
+    // boundary advances when any one of the export's time buckets advances.
+    fn clock(&self, name: &Text, now: u64) -> u64 {
+        let plan = wish::Root::plan(self);
+        let Some((id, _)) = plan
+            .interface
+            .outputs
+            .iter()
+            .find(|(_, o)| &o.name.current == name)
+        else {
+            return 0;
+        };
+        plan.views[id]
+            .inputs
+            .iter()
+            .map(|input| match input {
+                ViewInput::CurrentDate => now - now % 86400,
+                ViewInput::TimeBucket { seconds } if *seconds > 0 => now - now % seconds,
+                ViewInput::NextExpiry { .. } => now,
+                _ => 0,
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
     pub(crate) fn exports(&self, name: &Text) -> bool {
         wish::Root::plan(self)
             .interface
@@ -357,6 +569,10 @@ impl Snapshot {
 }
 
 impl wish::Root for Snapshot {
+    fn refused(&self, name: &Text) -> bool {
+        self.refused.contains(name)
+    }
+
     fn plan(&self) -> VerifiedPlan<'_> {
         self.assets.entries[&self.hash].installed.verified()
     }
@@ -373,13 +589,17 @@ impl wish::Root for Snapshot {
         }
         let mut policy = self.policy.clone();
         policy.time = time;
-        client::materialize(
-            &policy,
-            &self.plan(),
-            self.rows.iter().cloned(),
-            labels,
-            &classes,
-        )
+        let rows = match &self.rows {
+            SnapshotRows::Parked(rows) => rows.clone(),
+            SnapshotRows::Resident {
+                root,
+                principal,
+                relations,
+                ..
+            } => world::rows(root, &self.plan(), *principal, relations.iter().copied())
+                .map_err(|_| Refusal::Refused)?,
+        };
+        client::materialize(&policy, &self.plan(), rows, labels, &classes)
     }
 }
 
@@ -498,8 +718,11 @@ impl Roots {
         } else {
             world.wishes.no_root(self.space);
         }
-        self.homes
-            .attach(actor.principal, self.sessions.get(&actor.id), plan, world)
+        let mut inputs =
+            self.homes
+                .attach(actor.principal, self.sessions.get(&actor.id), plan, world);
+        inputs.local = self.local.get(&actor.principal.0).cloned();
+        inputs
     }
 }
 
@@ -563,7 +786,8 @@ impl BrowserBindings {
     }
 
     pub(super) fn root_required(&self) -> bool {
-        self.principals.contains(&PrincipalId(self.roots.space))
+        self.publication.tracks_exports()
+            || self.principals.contains(&PrincipalId(self.roots.space))
             || self.assets.installed_plans().any(|(_, asset)| {
                 asset.installed.verified().inputs.values().any(|i| {
                     i.wish
@@ -573,18 +797,89 @@ impl BrowserBindings {
             })
     }
 
+    fn export_reads(&self, plan: &ExecutablePlan, id: ViewId) -> BTreeSet<RelationId> {
+        let inputs = &plan.views[&id].inputs;
+        let mut reads = demand::collections(plan, inputs.iter().cloned());
+        for dependency in demand::dependencies(plan, inputs.iter().cloned()) {
+            if let ViewInput::Binding { input } = dependency
+                && let Some(field) = self.installations[&plan.header.lineage].inputs.get(&input)
+            {
+                reads.insert(field.relation);
+            }
+        }
+        demand::include_targets(plan, &mut reads);
+        reads
+    }
+
+    fn latest_write(&self, plan: &ExecutablePlan, reads: &BTreeSet<RelationId>) -> u64 {
+        reads
+            .iter()
+            .filter_map(|&r| self.revisions.get(&key(plan, r)))
+            .copied()
+            .max()
+            .unwrap_or_default()
+    }
+
+    /// Loads a producer's export inputs when its first artifact arrives.
+    pub(super) fn prepare_exports(&self, store: &Store, image: &mut MemoryImage) -> HostResult<()> {
+        let Some(root) = store.read(|s| s.root_instance())? else {
+            return Ok(());
+        };
+        let plan = self
+            .assets
+            .root(root.plan)
+            .ok_or("Unknown root")?
+            .installed
+            .verified();
+        let mut relations = plan
+            .interface
+            .outputs
+            .keys()
+            .flat_map(|&id| self.export_reads(&plan, id))
+            .collect::<BTreeSet<_>>();
+        relations.extend(
+            self.installations[&plan.header.lineage]
+                .inputs
+                .values()
+                .map(|f| f.relation),
+        );
+        world::promote(
+            &self.publication.dependencies,
+            image,
+            store,
+            &plan,
+            relations,
+        )
+    }
+
     pub(super) fn publish_roots(
         &mut self,
         store: &Store,
         labels: &LabelStore,
         image: &image::Root,
+        changed: Option<&[commonfabric_core_store::sequencer::RowKey]>,
     ) -> HostResult<()> {
         if !self.root_required() {
             return Ok(());
         }
-        self.roots.local.clear();
+        let previous = std::mem::take(&mut self.roots.local);
         let home = self.principals.contains(&PrincipalId(self.roots.space));
         let Some(instance) = store.read(|s| s.root_instance())? else {
+            // A row producer can publish before a local root is designated.
+            // Invalidate its artifacts even when there is no root to attach.
+            if self.publication.tracks_exports() {
+                for (_, asset) in self.assets.installed_plans() {
+                    let plan = asset.installed.verified();
+                    for (&id, output) in &plan.interface.outputs {
+                        let name = &output.name.current;
+                        if self.publication.tracks_export(name) {
+                            let reads = self.export_reads(&plan, id);
+                            let latest = self.latest_write(&plan, &reads);
+                            self.publication.export_revision(name, latest)?;
+                        }
+                    }
+                }
+            }
             if home {
                 self.roots.homes.remove(self.roots.space);
             }
@@ -599,6 +894,33 @@ impl BrowserBindings {
             .verified();
         let plan = verified.executable();
         let mut published = None;
+        let mut relations = BTreeSet::new();
+        let mut revisions = BTreeMap::new();
+        let mut refused = BTreeSet::new();
+        for (&id, output) in &plan.interface.outputs {
+            let reads = self.export_reads(plan, id);
+            let latest = self.latest_write(plan, &reads);
+            let name = &output.name.current;
+            let revision = self.publication.export_revision(name, latest)?;
+            if self
+                .publication
+                .exports
+                .get(name)
+                .is_some_and(|e| e.output.is_err())
+            {
+                refused.insert(name.clone());
+            }
+            revisions.insert(name.clone(), revision);
+            relations.extend(reads);
+        }
+        relations.extend(
+            self.installations[&plan.header.lineage]
+                .inputs
+                .values()
+                .map(|f| f.relation),
+        );
+        demand::include_targets(plan, &mut relations);
+        let root = Arc::new(image.clone());
         for &principal in &self.principals {
             if !role(principal, &self.roots.roles).is_some_and(Role::can_read) {
                 continue;
@@ -612,16 +934,40 @@ impl BrowserBindings {
                 },
                 0,
             )?;
-            let rows = world::rows(image, plan, principal, plan.relations.keys().copied())?;
+            let prior = previous
+                .get(&principal.0)
+                .filter(|s| s.hash == hash && s.policy.instance == policy.instance);
+            let counts = class_counts(
+                prior.map(Arc::as_ref),
+                changed,
+                image,
+                principal,
+                plan,
+                &relations,
+            )?;
+            let mut classes = table(labels, &policy, &[])?;
+            for &id in counts.keys() {
+                classes.insert(id, portable_class(labels, id)?);
+            }
+            let rows = SnapshotRows::Resident {
+                root: root.clone(),
+                principal,
+                relations: relations.clone(),
+                classes: counts,
+            };
             let snapshot = Arc::new(Snapshot {
+                generation: image.positions().generation,
+                role_revision: self.publication.role_revision,
+                revisions: revisions.clone(),
+                refused: refused.clone(),
                 assets: self.assets.clone(),
                 hash,
                 identity: store.space_identity()?,
-                classes: table(labels, &policy, &rows)?,
+                classes,
                 policy,
                 rows,
             });
-            self.roots.local.insert(principal.0, snapshot.clone());
+            Arc::make_mut(&mut self.roots.local).insert(principal.0, snapshot.clone());
             if principal.0 == self.roots.space
                 && role(principal, &self.roots.roles) == Some(Role::Owner)
             {

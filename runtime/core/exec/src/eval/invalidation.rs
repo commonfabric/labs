@@ -260,3 +260,45 @@ impl<K: Ord + Clone> Registry<K> {
         result
     }
 }
+
+/// The exact published cut of a mounted input. A new generation or a
+/// change of authority invalidates even a byte-identical export (XSPACE-57).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportRevision {
+    pub space: [u8; 32],
+    pub generation: u64,
+    pub instance: [u8; 32],
+    pub plan: commonfabric_core_ir::plan::PlanHash,
+    pub export_rev: u64,
+    pub authority: commonfabric_core_kernel::MemoPosition,
+    pub roles: u64,
+    pub clock: u64,
+}
+
+/// Local serials let positions distinguish a retarget even when the two
+/// sources happen to have the same durable revision.
+#[derive(Default)]
+pub struct Bindings {
+    inputs: BTreeMap<commonfabric_core_ir::plan::InputId, (Option<ExportRevision>, u64)>,
+}
+
+impl Bindings {
+    /// Records presence as well as absence so a first grant wakes a miss.
+    pub fn bind(
+        &mut self,
+        id: commonfabric_core_ir::plan::InputId,
+        revision: Option<ExportRevision>,
+    ) -> bool {
+        let entry = self.inputs.entry(id).or_default();
+        if entry.0 == revision {
+            return false;
+        }
+        *entry = (revision, entry.1.checked_add(1).expect("binding revision"));
+        true
+    }
+
+    /// Returns the serial of this input alone.
+    pub fn position(&self, id: commonfabric_core_ir::plan::InputId) -> u64 {
+        self.inputs.get(&id).map_or(0, |entry| entry.1)
+    }
+}

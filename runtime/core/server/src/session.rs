@@ -12,7 +12,8 @@ use tokio::sync::{OwnedSemaphorePermit, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::protocol::{
-    FrameMessage, Identifier, Positions, ServerMessage, SubscribeMessage, WindowMessage,
+    FirstMessage, FrameMessage, Identifier, Positions, ServerMessage, SubscribeMessage,
+    WindowMessage,
 };
 
 /// A connection identifier unique within the space worker.
@@ -52,6 +53,7 @@ struct Output {
     messages: mpsc::Sender<Outbound>,
     handoff: Option<mpsc::OwnedPermit<Outbound>>,
     pending: VecDeque<Packet>,
+    clearing: usize,
     bytes: usize,
     max_bytes: usize,
     max_messages: usize,
@@ -61,13 +63,27 @@ struct Output {
 
 impl Output {
     fn fits(&self, size: usize) -> bool {
-        self.pending.len() < self.max_messages && size <= self.max_bytes - self.bytes
+        self.pending.len() - self.clearing < self.max_messages
+            && size <= self.max_bytes - self.bytes
     }
 
-    /// Keeps request replies and schedules replacements for discarded deltas.
-    fn invalidate(&mut self) {
+    /// Keeps replies and the history required by checked removals. A removal
+    /// can name a row introduced by an earlier packet in the same queue.
+    fn invalidate(&mut self, ending: &[u32]) {
+        let mut keep = self
+            .pending
+            .iter()
+            .rposition(|packet| {
+                packet.kind == PacketKind::Terminal
+                    || packet.positions.iter().any(|(id, _)| ending.contains(id))
+            })
+            .map_or(0, |index| index + 1);
         self.pending.retain_mut(|packet| {
-            if packet.replaceable {
+            if keep != 0 {
+                keep -= 1;
+                return true;
+            }
+            if packet.kind == PacketKind::Delta {
                 return false;
             }
             // A settlement can follow an earlier, discarded delta. Advancing
@@ -81,20 +97,24 @@ impl Output {
             }
             true
         });
-        self.bytes = self.pending.iter().map(|p| p.bytes.len()).sum();
+        self.bytes = self.pending.iter().map(Packet::queued_bytes).sum();
         for sub in self.subscriptions.values_mut() {
             sub.needs_resync = true;
         }
         self.notify();
     }
 
-    fn push(&mut self, bytes: Vec<u8>, replaceable: bool, positions: Vec<(u32, Positions)>) {
-        self.bytes += bytes.len();
-        self.pending.push_back(Packet {
+    fn push(&mut self, bytes: Vec<u8>, kind: PacketKind, positions: Vec<(u32, Positions)>) {
+        let packet = Packet {
             bytes,
-            replaceable,
+            kind,
             positions,
-        });
+        };
+        self.bytes += packet.queued_bytes();
+        if kind == PacketKind::Terminal {
+            self.clearing += 1;
+        }
+        self.pending.push_back(packet);
         self.notify();
     }
 
@@ -103,7 +123,7 @@ impl Output {
         writer.send(Outbound(Some(Packet {
             bytes,
             positions,
-            replaceable: false,
+            kind: PacketKind::Reply,
         })));
     }
 
@@ -113,10 +133,29 @@ impl Output {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum PacketKind {
+    Delta,
+    Reply,
+    Terminal,
+}
+
 struct Packet {
     bytes: Vec<u8>,
-    replaceable: bool,
+    kind: PacketKind,
     positions: Vec<(u32, Positions)>,
+}
+
+impl Packet {
+    // A terminal frame occupies a retiring subscription's slot until the
+    // writer takes it. Like a resync, it can exceed the normal byte budget.
+    fn queued_bytes(&self) -> usize {
+        if self.kind == PacketKind::Terminal {
+            0
+        } else {
+            self.bytes.len()
+        }
+    }
 }
 
 fn positions(message: &ServerMessage) -> Vec<(u32, Positions)> {
@@ -176,6 +215,7 @@ impl Session {
                 max_messages,
                 handoff: None,
                 pending: VecDeque::new(),
+                clearing: 0,
                 replies_due: 0,
                 subscriptions: BTreeMap::new(),
             }),
@@ -295,7 +335,7 @@ impl Session {
 
     pub(crate) fn editor(&self, message: commonfabric_core_abi::collaborative::Delivery) {
         let mut output = self.output.lock().expect("session output lock");
-        self.deliver(&mut output, message.encode(), false, vec![]);
+        self.deliver(&mut output, message.encode(), PacketKind::Reply, vec![]);
     }
 
     // A waiter or retry can have different clearance from the session
@@ -330,7 +370,17 @@ impl Session {
         kind
     }
 
-    pub fn send(&self, mut message: ServerMessage) {
+    /// Counts subscription slots held until the writer takes a terminal frame.
+    pub fn clearing(&self) -> usize {
+        self.output.lock().expect("session output lock").clearing
+    }
+
+    pub fn send(&self, message: ServerMessage) {
+        self.enqueue(message, &[]);
+    }
+
+    /// Keeps the checked removals for subscriptions the core has retired.
+    pub fn enqueue(&self, mut message: ServerMessage, replacements: &[&FirstMessage]) {
         let mut output = self.output.lock().expect("session output lock");
         let replies = match &message {
             ServerMessage::Frame(frame) => {
@@ -355,24 +405,37 @@ impl Session {
             ServerMessage::Refusal(_) => 1,
         };
         output.replies_due = output.replies_due.saturating_sub(replies);
+        let mut kind = if replies == 0 {
+            PacketKind::Delta
+        } else {
+            PacketKind::Reply
+        };
         message.set_sequence(1);
         if let ServerMessage::Frame(frame) = &message
             && !frame.deltas.is_empty()
             && frame.deltas.iter().all(|delta| delta.request_id.is_none())
         {
-            if !frame.deltas.iter().any(|delta| {
+            let invalidated = frame.deltas.iter().any(|delta| {
                 output
                     .subscriptions
                     .get(&delta.sub_id)
                     .is_some_and(|sub| sub.needs_resync)
-            }) {
+            });
+            if !invalidated {
+                if !replacements.is_empty() {
+                    kind = PacketKind::Terminal;
+                }
                 if let Ok(bytes) = message.encode()
                     && output.fits(bytes.len())
                 {
-                    output.push(bytes, replies == 0, positions(&message));
+                    output.push(bytes, kind, positions(&message));
                     return;
                 }
-                output.invalidate();
+                let ended = replacements
+                    .iter()
+                    .map(|first| first.sub_id)
+                    .collect::<Vec<_>>();
+                output.invalidate(&ended);
             }
             // A frame can advance several subscriptions atomically. If one
             // needs a replacement, all of its sibling deltas need one too.
@@ -381,18 +444,41 @@ impl Session {
                     sub.needs_resync = true;
                 }
             }
-            if frame.outcomes.is_empty() && frame.replies.is_empty() {
-                return;
-            }
-            let ServerMessage::Frame(frame) = message else {
+            let ServerMessage::Frame(mut frame) = message else {
                 unreachable!()
             };
-            message = outcomes_only(frame);
+            // Only a contiguous queue has the history for an incremental
+            // removal. After a gap each retiring slot carries its own reset.
+            if invalidated {
+                for &first in replacements {
+                    let mut first = first.clone();
+                    first.request_id = first.request_id.saturating_add(1);
+                    let message = ServerMessage::First(first);
+                    self.deliver(
+                        &mut output,
+                        message.encode().ok(),
+                        PacketKind::Terminal,
+                        positions(&message),
+                    );
+                }
+            }
+            if kind == PacketKind::Terminal {
+                frame.deltas.retain(|delta| {
+                    replacements
+                        .iter()
+                        .any(|first| first.sub_id == delta.sub_id)
+                });
+                message = ServerMessage::Frame(frame);
+            } else if replies == 0 {
+                return;
+            } else {
+                message = outcomes_only(frame);
+            }
         }
         self.deliver(
             &mut output,
             message.encode().ok(),
-            replies == 0,
+            kind,
             positions(&message),
         );
     }
@@ -401,7 +487,7 @@ impl Session {
         &self,
         output: &mut Output,
         bytes: Option<Vec<u8>>,
-        replaceable: bool,
+        kind: PacketKind,
         positions: Vec<(u32, Positions)>,
     ) {
         if self.closed.is_cancelled() {
@@ -415,13 +501,13 @@ impl Session {
             self.closed.cancel();
             return;
         };
-        if output.handoff.is_some() && !replaceable {
+        if output.handoff.is_some() && kind == PacketKind::Reply {
             output.hand_off(bytes, positions);
             return;
         }
-        if !output.fits(bytes.len()) {
-            output.invalidate();
-            if replaceable {
+        if kind != PacketKind::Terminal && !output.fits(bytes.len()) {
+            output.invalidate(&[]);
+            if kind == PacketKind::Delta {
                 return;
             }
             if !output.fits(bytes.len()) {
@@ -429,7 +515,7 @@ impl Session {
                 return;
             }
         }
-        output.push(bytes, replaceable, positions);
+        output.push(bytes, kind, positions);
     }
 
     /// Assigns the ordinal only when the socket owns the packet. A dropped
@@ -440,7 +526,10 @@ impl Session {
             packet
         } else {
             let packet = output.pending.pop_front()?;
-            output.bytes -= packet.bytes.len();
+            output.bytes -= packet.queued_bytes();
+            if packet.kind == PacketKind::Terminal {
+                output.clearing -= 1;
+            }
             packet
         };
         for (id, position) in packet.positions {

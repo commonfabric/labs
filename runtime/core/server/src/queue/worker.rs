@@ -84,9 +84,35 @@ pub struct FrameDelivery {
 pub struct BatchDelivery {
     /// Recipients whose next image could not be released safely.
     pub disconnect: Vec<SessionId>,
+    /// Checked empty replacements for refused subscriptions, keyed by the last request.
+    pub refusals: Vec<(SessionId, FirstMessage)>,
     pub outcomes: Vec<Outcome>,
     pub frames: BTreeMap<SessionId, FrameDelivery>,
     pub streams: Vec<(SessionId, StreamMessage)>,
+}
+
+impl BatchDelivery {
+    /// Groups active subscription ends into one sequenced frame per session.
+    pub fn subscription_ends(&self, generation: u64) -> HostResult<BTreeMap<SessionId, Vec<u8>>> {
+        let mut sessions = BTreeMap::<_, Vec<_>>::new();
+        for (id, first) in &self.refusals {
+            sessions
+                .entry(*id)
+                .or_default()
+                .push((first.sub_id, first.request_id));
+        }
+        sessions
+            .into_iter()
+            .map(|(id, ended)| {
+                // The socket assigns the delivery ordinal when it takes the packet.
+                let frame = FrameMessage {
+                    seq: 1,
+                    ..Default::default()
+                };
+                Ok((id, frame.encode_batch(generation, &ended)?))
+            })
+            .collect()
+    }
 }
 
 /// A trusted compiled-row execution adapter for one space.
@@ -820,8 +846,9 @@ impl<C: SpaceCore + 'static> Worker<'_, '_, C> {
                     .or_insert_with(|| (acting, HashSet::new()));
                 if message.space != queue.id {
                     refusal(sub_id, request_id, Refusal::Refused)
-                } else if active.len() >= queue.limits.max_subscriptions_per_session
-                    && !active.contains(&sub_id)
+                } else if !active.contains(&sub_id)
+                    && active.len() + session.clearing()
+                        >= queue.limits.max_subscriptions_per_session
                 {
                     refusal(
                         sub_id,
@@ -1059,7 +1086,7 @@ impl Subscriptions {
 
     /// Publishes checked deltas and completes only the submitted client events.
     fn deliver(
-        &self,
+        &mut self,
         queue: &Queue,
         delivery: BatchDelivery,
         sessions: &[Arc<Session>],
@@ -1067,6 +1094,7 @@ impl Subscriptions {
     ) -> HostResult<()> {
         let BatchDelivery {
             disconnect,
+            refusals,
             outcomes,
             frames,
             streams,
@@ -1121,9 +1149,16 @@ impl Subscriptions {
                 session.closed.cancel();
             }
         }
+        let mut ended = HashMap::<_, Vec<_>>::new();
+        for (id, first) in &refusals {
+            ended.entry(*id).or_default().push(first);
+        }
         for (id, frame) in frames {
             if let Some(session) = active.get(&id) {
-                session.send(ServerMessage::Frame(frame));
+                session.enqueue(
+                    ServerMessage::Frame(frame),
+                    ended.get(&id).map_or(&[], Vec::as_slice),
+                );
             }
         }
         for (session, outcome) in overflow {
@@ -1135,6 +1170,18 @@ impl Subscriptions {
         for (id, stream) in streams {
             if let Some(session) = active.get(&id) {
                 session.send(ServerMessage::Stream(stream));
+            }
+        }
+        for (id, first) in refusals {
+            let sub = first.sub_id;
+            if let Some((_, subscriptions)) = self.sessions.get_mut(&id)
+                && subscriptions.remove(&sub)
+            {
+                self.editors.forget(id, Some(sub));
+                self.demand_changed = true;
+                if let Some(session) = active.get(&id) {
+                    session.unsubscribed(sub);
+                }
             }
         }
         for (event, outcome) in events.iter().zip(&outcomes) {
@@ -1198,6 +1245,147 @@ fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.as_os_str().to_owned();
     name.push(suffix);
     PathBuf::from(name)
+}
+
+impl SpaceConfig {
+    /// Runs checked engine deliveries through a paused writer, then drains
+    /// its queue and all requested replacements in socket order.
+    #[doc(hidden)]
+    pub fn drain_for_testing_only(
+        &self,
+        principal: commonfabric_core_store::events::PrincipalId,
+        baselines: Vec<(SubscribeMessage, FirstMessage)>,
+        batches: Vec<BatchDelivery>,
+        core: &mut ExecSpaceCore,
+        resources: SpaceResources,
+    ) -> HostResult<Vec<ServerMessage>> {
+        let queue = self.queue(true)?;
+        let (session, mut output) = queue.connect(principal, principal).ok_or("Session limit")?;
+        let actor = session.acting;
+        let mut subscribed = Subscriptions::default();
+        let mut messages = Vec::new();
+        let mut active = HashSet::new();
+        for (request, first) in baselines {
+            active.insert(request.sub_id);
+            session.subscribed(request);
+            session.send(ServerMessage::First(first));
+            let bytes = session
+                .next_write(Some(output.try_recv()?))
+                .ok_or("Missing first")?;
+            messages.push(ServerMessage::decode(&bytes)?);
+        }
+        subscribed.sessions.insert(actor.id, (actor, active));
+        for batch in batches {
+            subscribed.deliver(&queue, batch, &[], &[])?;
+        }
+        let mut worker = Worker {
+            core,
+            worlds: resources.worlds,
+            sequencer: resources.sequencer,
+            labels: resources.labels,
+            subscribed: &mut subscribed,
+        };
+        loop {
+            while let Ok(wake) = output.try_recv() {
+                if let Some(bytes) = session.next_write(Some(wake)) {
+                    messages.push(ServerMessage::decode(&bytes)?);
+                }
+            }
+            if session.closed.is_cancelled() {
+                return Err("Writer closed under backpressure".into());
+            }
+            if !session.begin_resync() {
+                assert_eq!(
+                    session.clearing(),
+                    0,
+                    "drained terminal frames must release their slots"
+                );
+                return Ok(messages);
+            }
+            let request = session.resync_request().ok_or("Missing replacement")?;
+            worker.view(
+                &queue,
+                Request {
+                    session: session.clone(),
+                    message: ClientMessage::Subscribe(request),
+                    size: 0,
+                },
+                true,
+            )?;
+        }
+    }
+}
+
+#[test]
+fn supplier_refusal_ends_only_its_subscription_on_the_connection() -> HostResult<()> {
+    use commonfabric_core_store::events::PrincipalId;
+    let dir = tempfile::tempdir()?;
+    let queue = SpaceConfig {
+        id: vec![1; 32],
+        database: dir.path().join("space.sqlite"),
+        limits: Default::default(),
+    }
+    .queue(true)?;
+    let actor = PrincipalId([2; 32]);
+    let (session, mut output) = queue.connect(actor, actor).unwrap();
+    let id = session.acting.id;
+    let mut subscriptions = Subscriptions::default();
+    subscriptions
+        .sessions
+        .insert(id, (session.acting, [1, 2].into()));
+    let mut send = |sub_id, refusals| -> HostResult<()> {
+        let delta = SubscriptionDelta {
+            sub_id,
+            request_id: None,
+            positions: crate::protocol::Positions {
+                space: u64::from(sub_id),
+                user: None,
+            },
+            delta: vec![42],
+        };
+        subscriptions.deliver(
+            &queue,
+            BatchDelivery {
+                refusals,
+                frames: [(
+                    id,
+                    FrameDelivery {
+                        deltas: vec![delta.clone()],
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                ..Default::default()
+            },
+            &[],
+            &[],
+        )?;
+        let packet = session.next_write(Some(output.try_recv()?)).unwrap();
+        let (frame, _) = FrameMessage::decode_batch(&packet)?;
+        assert_eq!(frame.seq, u64::from(sub_id));
+        assert_eq!(frame.deltas, [delta]);
+        assert!(session.next_write(None).is_none());
+        Ok(())
+    };
+    let empty = FirstMessage {
+        seq: 1,
+        sub_id: 1,
+        request_id: 7,
+        positions: crate::protocol::Positions {
+            space: 1,
+            user: None,
+        },
+        dictionaries: Default::default(),
+        rows: vec![],
+        support_rows: vec![],
+        changes: None,
+    };
+    send(1, vec![(id, empty)])?;
+    send(2, vec![])?;
+    assert!(!subscriptions.is_subscribed(id, 1));
+    assert!(subscriptions.is_subscribed(id, 2));
+    assert!(!session.closed.is_cancelled());
+    Ok(())
 }
 
 #[test]
