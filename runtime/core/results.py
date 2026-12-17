@@ -20,12 +20,15 @@ SECTIONS = {
 }
 LARGE_STORE_SECTION = "Large-store targets"
 LARGE_STORE_FLOORS = {f"F{n}" for n in range(30, 38)}
-BOUND_FLOORS = {"F42"}
-BOUND_MAPPINGS = {
-    "Server memory per additional active viewer class on an open 10,000-row board",
+VIEWER_MEMORY_BOUND = (
+    "Server memory per additional active viewer class on an open 10,000-row board"
+)
+WIRE_WAKE_BOUND = (
     "Wire overhead of opening and continuation micro-frames, wire bytes of a key-indexed "
-    "ML-DSA-65 signature, and zero foreground wakes of parked derived-export spaces",
-}
+    "ML-DSA-65 signature, and zero foreground wakes of parked derived-export spaces"
+)
+BOUND_FLOORS = {"F42"}
+BOUND_MAPPINGS = {VIEWER_MEMORY_BOUND, WIRE_WAKE_BOUND}
 POST_GATE_A_TARGETS = {
     "Reviewed action, durable confirmation",
     "Reviewed action, second viewer",
@@ -401,6 +404,16 @@ def live_targets(spec=SPEC, plan=PLAN):
                 f"Bound floor mappings mismatch: missing "
                 f"{sorted(BOUND_MAPPINGS - set(bound_mappings))}"
             )
+        if not re.match(r"^F42\b", bound_mappings[VIEWER_MEMORY_BOUND]):
+            raise ValueError(
+                f"{VIEWER_MEMORY_BOUND}: expected F42 bound mapping, got "
+                f"{bound_mappings[VIEWER_MEMORY_BOUND]!r}"
+            )
+        if not bound_mappings[WIRE_WAKE_BOUND].startswith("None."):
+            raise ValueError(
+                f"{WIRE_WAKE_BOUND}: expected None bound mapping, got "
+                f"{bound_mappings[WIRE_WAKE_BOUND]!r}"
+            )
         used |= BOUND_FLOORS
     if definitions.keys() != used:
         raise ValueError(
@@ -480,6 +493,10 @@ def required_target_counts(target):
         counts.add("vectorsRead")
     if "F26" in operations:
         counts.add("storeBytesWritten")
+    if "F38" in operations:
+        counts.add("signaturesVerified")
+    if "F41" in operations:
+        counts.add("digestsComputed")
     if target.category == "Mixed-kind targets":
         counts |= MIXED_COUNTS
     return counts

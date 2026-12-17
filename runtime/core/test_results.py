@@ -256,6 +256,30 @@ class ResultsTest(unittest.TestCase):
                     record["counts"][missing] = 1
         report(floors, controls, {label: engine})
 
+    def test_signed_targets_require_crypto_counts_and_f42_bound_is_checked(self):
+        floors, controls = fixture()
+        signed = results.PLAN_LABELS["One discrete signed event (non-reviewed)"]
+        reviewed = results.PLAN_LABELS[
+            "One reviewed gesture (`TrustedActionWrite`), through the space and directory commits"
+        ]
+        for label, missing in ((signed, "signaturesVerified"), (reviewed, "digestsComputed")):
+            with self.subTest(label=label, missing=missing):
+                counts = results.required_target_counts(TARGETS[label])
+                figure = observation(counts - {missing})
+                with self.assertRaisesRegex(ValueError, f"engine: missing counts {missing}"):
+                    report(floors, controls, {label: figure})
+                figure["counts"][missing] = 1
+                report(floors, controls, {label: figure})
+        with tempfile.TemporaryDirectory() as directory:
+            plan = Path(directory) / "plan.md"
+            text = results.PLAN.read_text()
+            plan.write_text(text.replace(
+                "F42, asserted against the 64 KiB bound by T-TGT-15",
+                "F41, wrong floor",
+            ))
+            with self.assertRaisesRegex(ValueError, "expected F42 bound mapping"):
+                results.live_targets(plan=plan)
+
     def test_publication_requires_controls_from_the_pinned_main_commit(self):
         floors, controls = fixture()
         with tempfile.TemporaryDirectory() as directory:
