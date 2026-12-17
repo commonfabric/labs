@@ -3543,7 +3543,7 @@ impl Receipts {
         authority: &crate::lifecycle::chain::Verified,
         target_bytes: &[u8],
         receipt: &mut call::Outcome,
-    ) -> HostResult<()> {
+    ) -> HostResult<std::ops::RangeInclusive<u64>> {
         let instance = target_bytes
             .first_chunk()
             .ok_or(binding::Error::Format("Invalid event target"))?;
@@ -3581,17 +3581,19 @@ impl Receipts {
             .reader
             .as_mut()
             .ok_or("Missing dedicated receipt reader")?;
-        reader.read(|s| {
-            Ok(check_delivery(
-                s,
-                &self.roles,
-                authority,
-                instance,
-                target,
-                &self.policies,
-                receipt,
-            ))
-        })?
+        reader
+            .read(|s| {
+                Ok(check_delivery(
+                    s,
+                    &self.roles,
+                    authority,
+                    instance,
+                    target,
+                    &self.policies,
+                    receipt,
+                ))
+            })?
+            .map(|_| ())
     }
 
     pub(crate) fn deliver_in(
@@ -3602,17 +3604,19 @@ impl Receipts {
         target: [u8; 32],
         receipt: &mut call::Outcome,
     ) -> HostResult<()> {
-        store.read(|s| {
-            Ok(check_delivery(
-                s,
-                &self.roles,
-                authority,
-                instance,
-                target,
-                &self.policies,
-                receipt,
-            ))
-        })?
+        store
+            .read(|s| {
+                Ok(check_delivery(
+                    s,
+                    &self.roles,
+                    authority,
+                    instance,
+                    target,
+                    &self.policies,
+                    receipt,
+                ))
+            })?
+            .map(|_| ())
     }
 }
 
@@ -3773,11 +3777,26 @@ fn check_delivery(
     target: [u8; 32],
     policies: &BTreeMap<[u8; 32], OutcomePolicy>,
     receipt: &mut call::Outcome,
-) -> HostResult<()> {
+) -> HostResult<std::ops::RangeInclusive<u64>> {
     let observation = receipt.observation.take();
     let actor = authority.access_principal();
     let mut labels = LabelStore::load(snapshot)?;
     let now = crate::lifecycle::now() / 1000;
+    // A branch lookup can wait for the writer after this snapshot closes.
+    // Carry the interval over which these time checks remain valid.
+    let through = std::cell::Cell::new(u64::MAX);
+    let limit = |last: u64| {
+        if last >= now {
+            through.set(through.get().min(last));
+        }
+    };
+    let observe = |clauses: &[commonfabric_core_kernel::Clause]| {
+        for atom in clauses.iter().flatten() {
+            if let Atom::Expires(last) = atom {
+                limit(*last);
+            }
+        }
+    };
     let policy = BrowserPolicy {
         time: now,
         position: labels.position(),
@@ -3794,9 +3813,15 @@ fn check_delivery(
     let instance = Id::from_bytes(instance);
     let Some(installed) = snapshot.instance(instance)? else {
         receipt.disposition = Disposition::Undisclosed;
-        return Ok(());
+        return Ok(now..=through.get());
     };
     let allows = |label: &FactoredLabel| {
+        observe(label.confidentiality());
+        for unit in label.exchange_units() {
+            for clauses in unit.components() {
+                observe(clauses);
+            }
+        }
         viewer.allows(label)
             && authority.admits_label(&Label {
                 confidentiality: label.confidentiality().to_vec(),
@@ -3810,7 +3835,13 @@ fn check_delivery(
                 grant.kind == "read"
                     && grant.resource == target
                     && grant.grantee == Atom::User(name.clone())
-                    && grant.deadline.is_none_or(|deadline| now < deadline.0)
+                    && grant.deadline.is_none_or(|deadline| {
+                        if now >= deadline.0 {
+                            return false;
+                        }
+                        limit(deadline.0 - 1);
+                        true
+                    })
             })
         });
         granted
@@ -3833,7 +3864,7 @@ fn check_delivery(
         })
     {
         receipt.disposition = Disposition::Undisclosed;
-        return Ok(());
+        return Ok(now..=through.get());
     }
     let mut label = observation.map(|o| o.label).unwrap_or_default();
     if let Some(id) = requirements.detail.policy
@@ -3885,7 +3916,13 @@ fn check_delivery(
             };
             return Ok(access
                 .effective(snapshot, &mut labels, key, &row, &plan, None)
-                .is_some());
+                .is_some_and(|label| {
+                    observe(&label.confidentiality);
+                    if let Some(expiry) = row.expiry {
+                        limit(expiry.0 as u64);
+                    }
+                    true
+                }));
         }
         Ok(false)
     };
@@ -3914,7 +3951,7 @@ fn check_delivery(
         _ => {}
     }
     authority.bind_observation(receipt, label);
-    Ok(())
+    Ok(now..=through.get())
 }
 
 fn references_visible(

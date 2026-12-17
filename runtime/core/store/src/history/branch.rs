@@ -142,6 +142,9 @@ impl Branch {
             params![key(id, 0), key(id, u64::MAX)],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?)),
         )?;
+        if entries.is_empty() {
+            return Err(Error::StaleBranch);
+        }
         let mut entries = entries.into_iter().enumerate().map(move |(i, (k, v))| {
             if k != key(id, i as u64) {
                 return Err(Error::InvalidBranch);
@@ -158,22 +161,27 @@ impl Branch {
     }
 
     /// Reads the private journal for receipt matching without rebuilding
-    /// the branch overlay. Check ownership in the same snapshot as the log.
+    /// the branch overlay. Returns `None` when the selected owner or branch
+    /// is no longer current, distinct from a journal with no events.
     pub fn receipt_events(
         snapshot: &binding::Snapshot<'_>,
         actor: PrincipalId,
         id: u64,
-    ) -> binding::Result<Vec<BranchEvent>> {
+    ) -> binding::Result<Option<Vec<BranchEvent>>> {
         if !snapshot
             .me(actor)?
             .and_then(|m| m.personal)
             .is_some_and(|e| e.member.role.is_owner())
         {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let invalid = binding::Error::Format("Invalid branch journal");
-        let (_, entries) = Self::entries(snapshot.db().read_only(), id)
-            .map_err(|_| binding::Error::Format("Invalid branch journal"))?;
+        let (_, entries) = match Self::entries(snapshot.db().read_only(), id) {
+            Ok(entries) => entries,
+            Err(Error::StaleBranch) => return Ok(None),
+            Err(Error::Store(error)) => return Err(error),
+            Err(_) => return Err(invalid),
+        };
         let mut events = Vec::new();
         for entry in entries {
             match entry {
@@ -182,7 +190,7 @@ impl Branch {
                 _ => return Err(invalid),
             }
         }
-        Ok(events)
+        Ok(Some(events))
     }
 
     fn current(&self, store: &Store) -> Result<()> {

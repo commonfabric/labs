@@ -1283,11 +1283,34 @@ async fn preview(
 
 #[tokio::test]
 async fn expiration_reveals_the_surviving_setter_during_maintenance() {
+    check_surviving_setter(false).await;
+}
+
+#[tokio::test]
+async fn expiration_keeps_the_survivor_after_an_unrelated_durable_edit() {
+    check_surviving_setter(true).await;
+}
+
+async fn check_surviving_setter(durable_edit: bool) {
     use commonfabric_core_abi::space::arguments;
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(dir.path(), 99).await;
     let (mut owner, target) = setup(&server).await;
-    let (instance, handler, view, hash) = install_setter(&mut owner, target).await;
+    let (instance, handlers, view, hash) = install_setters(
+        &mut owner,
+        target,
+        r#"
+import { pattern, handler, type PatternState, type Default } from "@commonfabric/pattern-language";
+type State = {title: Default<string, "Room">, body: Default<string, "Empty">, items: Default<{text:string}[], []>};
+const title = handler<{value:string},State>(({value},s)=>{s.title=value;});
+const body = handler<{value:string},State>(({value},s)=>{s.body=value;});
+export default pattern((s: PatternState<State>)=>({
+  title:title(s), body:body(s), note:s.title + String(s.items.length)
+}));
+"#,
+    )
+    .await;
+    let handler = handlers["title"];
     let (browser, session) = signed_socket(&server).await;
     let (mut browser, _) =
         socket::subscription(browser, target.0.to_vec(), instance.to_vec(), false, view).await;
@@ -1296,12 +1319,33 @@ async fn expiration_reveals_the_surviving_setter_during_maintenance() {
     let t = now();
     preview(&mut browser, &mut first, t, 1, "First").await;
     let survivor = preview(&mut browser, &mut second, t, 2, "Survivor").await;
+    assert!(survivor.positions.space > 0);
     // The earliest deadline belongs to the writer whose step is now visible.
     let args = arguments(&[(0, call::Value::text(&"Cover".into()))].into()).unwrap();
     let step = first.edit(&key(1), t + 2, [1; 16], 1, 3, args).unwrap();
     let (_, cover) =
         FrameMessage::decode_live(&exchange(&mut browser, step[0].clone()).await).unwrap();
     assert_ne!(cover[0].delta, survivor.delta);
+    if durable_edit {
+        let frame = invoke(
+            &mut owner,
+            EventMessage {
+                space: target.0.to_vec(),
+                instance: instance.to_vec(),
+                handler: handlers["body"],
+                client_event_id: vec![42; 32],
+                plan: Some(hash),
+                created_at_ms: now() as f64,
+                arguments: arguments(&[(0, call::Value::text(&"Hidden".into()))].into()).unwrap(),
+                evidence: None,
+                session_values: vec![],
+                owning_row: None,
+                dependencies: vec![],
+            },
+        )
+        .await;
+        assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    }
     let path = commonfabric_core_server::directory::sharded_path(
         &dir.path().join("directory/data"),
         target.0,

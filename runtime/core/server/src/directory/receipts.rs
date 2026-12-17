@@ -27,9 +27,21 @@ use commonfabric_core_store::{
 
 pub(super) enum BranchOutcome {
     Install(Installation),
-    Settled(u64, call::Outcome),
+    Removal(u64, call::Outcome),
+    Application {
+        id: u64,
+        instance: Id,
+        valid: std::ops::RangeInclusive<u64>,
+        receipt: Box<call::Outcome>,
+    },
     NotFound(i64),
     Denied,
+}
+
+enum JournalRead {
+    Changed,
+    Ordinary,
+    Resolved(BranchOutcome),
 }
 
 impl super::Directory {
@@ -108,7 +120,9 @@ impl super::Directory {
         let remove = live.target(SpaceVerbId::Remove as u32);
         let event = event.to_vec();
         self.read_receipts(pool, turn, move |s, _| {
-            let events = Branch::receipt_events(s, actor, id)?;
+            let Some(events) = Branch::receipt_events(s, actor, id)? else {
+                return Ok(false);
+            };
             Ok(match target {
                 None => branch_save(&events, actor, &event).is_some(),
                 Some(target) => {
@@ -187,114 +201,149 @@ impl super::Directory {
         if !peer.verified.covers(&space) {
             return Ok(self.shared.turn(space).await);
         }
-        let turn = self.receipt_turn(pool, space).await?;
-        let Some(live) = turn.slot.live.as_ref().filter(|l| peer.access(l).is_some()) else {
-            return Ok(turn);
-        };
-        let actor = peer.session.principal;
-        let target = query.target;
-        let event = query.client_event_id;
-        let install = installation_branch(target);
-        if install == Some(None)
-            || target == content_hash(b"cf-save-v2\0")
-            || live.space_handler(target).is_some()
-        {
-            return Ok(turn);
-        }
-        let generation = live.generation;
-        let result = if let Some(Some(id)) = install {
-            if !peer.verified.permits(super::views::LINEAGE.0, "save")
-                || peer.verified.bounded()
-                || !live.can_read_branch_receipt(peer, id)
+        let mut turn = self.receipt_turn(pool, space).await?;
+        loop {
+            let Some(live) = turn.slot.live.as_ref().filter(|l| peer.access(l).is_some()) else {
+                return Ok(turn);
+            };
+            let actor = peer.session.principal;
+            let target = query.target;
+            let event = query.client_event_id;
+            let install = installation_branch(target);
+            if install == Some(None)
+                || target == content_hash(b"cf-save-v2\0")
+                || live.space_handler(target).is_some()
             {
-                admission.branch_outcome = Some(Box::new(BranchOutcome::Denied));
                 return Ok(turn);
             }
-            self.read_receipts(pool, turn, move |s, _| {
-                let events = Branch::receipt_events(s, actor, id)?;
-                Ok(Some(
-                    branch_installation_receipt(&events, actor, &event)?
-                        .map_or(BranchOutcome::NotFound(0), BranchOutcome::Install),
-                ))
-            })
-            .await?
-        } else {
-            // A branch target hashes the entire invocation site and branch ID.
-            // An unknown digest can also be an ordinary application retry.
-            let owner = if live.admits_branch_receipts(peer) {
-                actor
+            let generation = live.generation;
+            let unchanged = live.core.store().unchanged();
+            let result = if let Some(Some(id)) = install {
+                if !peer.verified.permits(super::views::LINEAGE.0, "save")
+                    || peer.verified.bounded()
+                    || !live.can_read_branch_receipt(peer, id)
+                {
+                    admission.branch_outcome = Some(Box::new(BranchOutcome::Denied));
+                    return Ok(turn);
+                }
+                self.read_receipts(pool, turn, move |s, _| {
+                    let Some(events) = Branch::receipt_events(s, actor, id)? else {
+                        return Ok(JournalRead::Changed);
+                    };
+                    Ok(JournalRead::Resolved(
+                        branch_installation_receipt(&events, actor, &event)?
+                            .map_or(BranchOutcome::NotFound(0), BranchOutcome::Install),
+                    ))
+                })
+                .await?
             } else {
-                live.journal_owner()?
-            };
-            let ids: Vec<_> = live
-                .core
-                .branch_ids(owner)
-                .map_err(|_| "Cannot list branches")?
-                .collect();
-            let remove = EventMessage::target_for(live.instance, SpaceVerbId::Remove as u32, None);
-            let authority = peer.verified.clone();
-            let key = Retry {
-                principal: actor.0,
-                target,
-                event,
-            };
-            let path = live.core.store().path().to_owned();
-            self.read_receipts(pool, turn, move |s, receipts| {
-                let Some(trimmed_before_ms) = receipts.missing_before(s, key)? else {
-                    return Ok(None);
+                // A branch target hashes the entire invocation site and branch ID.
+                // An unknown digest can also be an ordinary application retry.
+                let owner = if live.admits_branch_receipts(peer) {
+                    actor
+                } else {
+                    live.journal_owner()?
                 };
-                for id in ids {
-                    let events = Branch::receipt_events(s, owner, id)?;
-                    if branch_target(remove, id) == target {
-                        let Some(mut receipt) =
-                            branch_invocation(&events, actor, b"cf-space/remove", &event).cloned()
-                        else {
-                            return Ok(Some(BranchOutcome::NotFound(0)));
+                let ids: Vec<_> = live
+                    .core
+                    .branch_ids(owner)
+                    .map_err(|_| "Cannot list branches")?
+                    .collect();
+                let remove =
+                    EventMessage::target_for(live.instance, SpaceVerbId::Remove as u32, None);
+                let authority = peer.verified.clone();
+                let key = Retry {
+                    principal: actor.0,
+                    target,
+                    event,
+                };
+                let path = live.core.store().path().to_owned();
+                self.read_receipts(pool, turn, move |s, receipts| {
+                    let Some(trimmed_before_ms) = receipts.missing_before(s, key)? else {
+                        return Ok(JournalRead::Ordinary);
+                    };
+                    for id in ids {
+                        let Some(events) = Branch::receipt_events(s, owner, id)? else {
+                            return Ok(JournalRead::Changed);
                         };
-                        authority.bind_observation(&mut receipt, Default::default());
-                        return Ok(Some(BranchOutcome::Settled(id, receipt)));
-                    }
-                    for entry in events {
-                        if entry.principal == actor.0
-                            && let EventOutcome::Invocation { mut receipt, .. } = entry.outcome
-                            && receipt.event.as_deref() == Some(&event)
-                            && matches!(entry.target.len(), 36 | 68)
-                            && branch_target(content_hash(&entry.target), id) == target
-                        {
-                            receipts.deliver_snapshot(
-                                s,
-                                key,
-                                &authority,
-                                &entry.target,
-                                &mut receipt,
-                            )?;
-                            return Ok(Some(BranchOutcome::Settled(id, *receipt)));
+                        if branch_target(remove, id) == target {
+                            let Some(mut receipt) =
+                                branch_invocation(&events, actor, b"cf-space/remove", &event)
+                                    .cloned()
+                            else {
+                                return Ok(JournalRead::Resolved(BranchOutcome::NotFound(
+                                    trimmed_before_ms,
+                                )));
+                            };
+                            authority.bind_observation(&mut receipt, Default::default());
+                            return Ok(JournalRead::Resolved(BranchOutcome::Removal(id, receipt)));
+                        }
+                        for entry in events {
+                            if entry.principal == actor.0
+                                && let EventOutcome::Invocation { mut receipt, .. } = entry.outcome
+                                && receipt.event.as_deref() == Some(&event)
+                                && matches!(entry.target.len(), 36 | 68)
+                                && branch_target(content_hash(&entry.target), id) == target
+                            {
+                                let valid = receipts.deliver_snapshot(
+                                    s,
+                                    key,
+                                    &authority,
+                                    &entry.target,
+                                    &mut receipt,
+                                )?;
+                                let instance =
+                                    *entry.target.first_chunk().ok_or("Invalid event target")?;
+                                return Ok(JournalRead::Resolved(BranchOutcome::Application {
+                                    id,
+                                    instance: Id::from_bytes(instance),
+                                    valid,
+                                    receipt,
+                                }));
+                            }
                         }
                     }
+                    // Only a matching ordinary retry may return to writer retention.
+                    if generation > 0
+                        && let Some(path) = super::restore::location(&path)?
+                        && super::restore::restored_receipt(&path, key)?.is_some()
+                    {
+                        return Ok(JournalRead::Ordinary);
+                    }
+                    Ok(JournalRead::Resolved(BranchOutcome::NotFound(
+                        trimmed_before_ms,
+                    )))
+                })
+                .await?
+            };
+            turn = self.receipt_turn(pool, space).await?;
+            let Some(current) = turn
+                .slot
+                .live
+                .as_ref()
+                .filter(|l| l.generation == generation)
+            else {
+                admission.branch_outcome = Some(Box::new(BranchOutcome::Denied));
+                return Ok(turn);
+            };
+            let outcome = match result {
+                JournalRead::Changed => {
+                    if unchanged(current.core.store()) {
+                        return Err("Branch journal disagrees with space metadata".into());
+                    }
+                    continue;
                 }
-                // Only a matching ordinary retry may return to writer retention.
-                if generation > 0
-                    && let Some(path) = super::restore::location(&path)?
-                    && super::restore::restored_receipt(&path, key)?.is_some()
-                {
-                    return Ok(None);
-                }
-                Ok(Some(BranchOutcome::NotFound(trimmed_before_ms)))
-            })
-            .await?
-        };
-        let turn = self.receipt_turn(pool, space).await?;
-        admission.branch_outcome = if turn
-            .slot
-            .live
-            .as_ref()
-            .is_some_and(|l| l.generation == generation)
-        {
-            result.map(Box::new)
-        } else {
-            Some(Box::new(BranchOutcome::Denied))
-        };
-        Ok(turn)
+                JournalRead::Ordinary => return Ok(turn),
+                JournalRead::Resolved(outcome) => outcome,
+            };
+            if let BranchOutcome::Application { valid, .. } = &outcome
+                && (!unchanged(current.core.store()) || !valid.contains(&(now() / 1000)))
+            {
+                continue;
+            }
+            admission.branch_outcome = Some(Box::new(outcome));
+            return Ok(turn);
+        }
     }
 }
 
@@ -392,7 +441,22 @@ impl Live {
             Some(BranchOutcome::NotFound(trimmed_before_ms)) => {
                 return Ok(self.not_recorded(trimmed_before_ms));
             }
-            Some(BranchOutcome::Settled(id, mut receipt)) => {
+            Some(BranchOutcome::Application {
+                id,
+                instance,
+                valid,
+                mut receipt,
+            }) => {
+                if !self.can_read_branch_receipt(peer, id)
+                    || !self.core.live_instance(instance)
+                    || !valid.contains(&(now() / 1000))
+                {
+                    return Ok(self.undisclosed(key));
+                }
+                receipt.generation = self.generation;
+                return Ok(SettledState::Found(*receipt));
+            }
+            Some(BranchOutcome::Removal(id, mut receipt)) => {
                 if !self.can_read_branch_receipt(peer, id) {
                     return Ok(self.undisclosed(key));
                 }

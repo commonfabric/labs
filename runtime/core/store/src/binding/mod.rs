@@ -1200,6 +1200,14 @@ impl Store {
         move |store| readers.ptr_eq(&Arc::downgrade(&store.readers))
     }
 
+    /// Detects intervening writes, including changes outside the sequencer,
+    /// without opening a snapshot behind the maintenance barrier.
+    pub fn unchanged(&self) -> impl FnOnce(&Self) -> bool + use<> {
+        let same_writer = self.same_writer();
+        let epoch = self.readers.combined.epoch();
+        move |store| same_writer(store) && store.readers.combined.epoch() == epoch
+    }
+
     /// Runs a fresh read transaction on a connection local to this store.
     /// A nested read opens its own snapshot. Only one idle connection survives.
     pub fn read<T>(&self, query: impl FnOnce(&Snapshot<'_>) -> Result<T>) -> Result<T> {

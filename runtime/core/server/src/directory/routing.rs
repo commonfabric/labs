@@ -364,9 +364,36 @@ pub(super) struct Provisional {
     window: Window,
 }
 
+impl Demand {
+    fn suppress_unchanged(&mut self, live: &Live, peer: &Peer) -> bool {
+        let Some(read) = self.application.as_mut().filter(|read| read.unchanged) else {
+            return false;
+        };
+        // The recipient keeps its last announced positions. Expiration
+        // still needs the current rows and positions behind that image.
+        if let Some(mut overlay) = read.overlay.take() {
+            overlay.refresh(live, peer, read);
+            read.overlay = Some(overlay);
+        }
+        true
+    }
+}
+
 impl Provisional {
     // Refresh the checked base and independent replacements together on
     // each edit and durable rebase. Expiration can remove any subset.
+    fn refresh(&mut self, live: &Live, viewer: &Peer, read: &super::application::Read) {
+        self.base = read.preview(live, viewer).map(Box::new);
+        self.viewer_role = viewer.read_access(live);
+        let directory = live.application.directory.upgrade();
+        for edit in &mut self.edits {
+            edit.setter = edit.writer.upgrade().and_then(|writer| {
+                edit.role = writer.access(live);
+                live.speculative_setter(&writer, &edit.message, &directory.as_ref()?.policy)
+            });
+        }
+    }
+
     fn project(
         &mut self,
         live: &Live,
@@ -374,19 +401,7 @@ impl Provisional {
         demand: &Demand,
         sub: u32,
     ) -> Option<Projection> {
-        self.base = demand
-            .application
-            .as_ref()?
-            .preview(live, viewer)
-            .map(Box::new);
-        self.viewer_role = viewer.read_access(live);
-        let directory = live.application.directory.upgrade()?;
-        for edit in &mut self.edits {
-            edit.setter = edit.writer.upgrade().and_then(|writer| {
-                edit.role = writer.access(live);
-                live.speculative_setter(&writer, &edit.message, &directory.policy)
-            });
-        }
+        self.refresh(live, viewer, demand.application.as_ref()?);
         self.cached(live, viewer, demand, sub)
     }
 
@@ -3467,9 +3482,7 @@ impl Live {
                     };
                     if let Some(delta) = released {
                         // Do not announce writes that changed no visible row.
-                        if outcome.is_none()
-                            && demand.application.as_ref().is_some_and(|r| r.unchanged)
-                        {
+                        if outcome.is_none() && demand.suppress_unchanged(self, &peer) {
                             tables.plans.truncate(before.0);
                             tables.identifiers.truncate(before.1);
                             tables.labels.truncate(before.2);
@@ -3530,7 +3543,7 @@ impl Live {
                     demand.application.as_mut().expect("browser"),
                     &mut batch.dictionaries,
                 ) {
-                    if demand.application.as_ref().is_some_and(|r| r.unchanged) {
+                    if demand.suppress_unchanged(self, &peer) {
                         continue;
                     }
                     policies.push(0..batch.dictionaries.identifiers.len());
@@ -4265,34 +4278,10 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn branch_lookup_yields_the_space_to_expiration_during_maintenance() -> HostResult<()> {
-        use crate::{http::socket::during_lookup, lifecycle::burst::Bursts};
-        use commonfabric_core_client::burst::Setter;
+    fn install_title(live: &mut Live, writer: &Peer) -> HostResult<(SpaceId, u32, u32, [u8; 32])> {
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
-        use commonfabric_core_protocol::interaction::Target;
-        use futures_util::{future::maybe_done, poll};
-        use std::time::Duration;
-
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (lease, mut writer, mut output) = connect(&host);
-        Arc::get_mut(&mut writer).unwrap().verified.live_edits = true;
-        let root = tempfile::tempdir()?;
-        let directory = super::super::Directory::open(
-            root.path(),
-            super::super::CreationPolicy {
-                default: Some(1),
-                ..Default::default()
-            },
-        )?;
-        let (id, _) = create_space(&directory, &writer)?;
-        let shared = &directory.shared;
-        let pool = crate::http::lookup_pool()?;
-        let mut turn = shared.turn(id).await;
-        turn.slot.wake(shared, id)?;
-        let live = turn.slot.live.as_mut().unwrap();
         let source = r#"
 import {pattern, handler, type PatternState, type Default} from "@commonfabric/pattern-language";
 type State = {title: Default<string, "Room">};
@@ -4334,6 +4323,362 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
         for label in crate::exec_core::principal_labels(writer.session.principal) {
             live.core.admin_class(label).unwrap();
         }
+        Ok((
+            instance,
+            plan.interface.verbs.first_key_value().unwrap().0.0,
+            plan.interface.outputs.first_key_value().unwrap().0.0,
+            hash,
+        ))
+    }
+
+    fn grant_role(
+        live: &mut Live,
+        owner: &Peer,
+        seed: u8,
+        recipient: &Peer,
+        role: Role,
+    ) -> HostResult<()> {
+        use commonfabric_core_exec::space_instance::{
+            Review, ReviewEvidence, ReviewSurface, SpaceVerb, Subject, space_review_signing_bytes,
+        };
+        let verb = SpaceVerb::Grant(Subject::Principal(recipient.session.principal), role);
+        let space_id = live.core.space_id();
+        let time = crate::lifecycle::now() as i64;
+        let issued = live
+            .core
+            .reviews()
+            .issue_nonce(
+                space_id,
+                verb.id(),
+                owner.session.principal,
+                false,
+                time,
+                1000,
+            )
+            .unwrap();
+        let review = Review {
+            space_id,
+            verb_id: verb.id(),
+            args_digest: verb.args_digest(),
+            nonce: issued.nonce,
+            gesture_time_ms: time,
+            surface: ReviewSurface::Terminal,
+        };
+        let proof = ReviewEvidence {
+            review,
+            signature: SigningKey::from_seed(&[seed; 32])
+                .try_sign(&space_review_signing_bytes(&review))
+                .unwrap()
+                .to_vec(),
+        };
+        let outcome = live.core.invoke(
+            &crate::plans::ReviewCrypto,
+            owner.session,
+            &issued.nonce,
+            verb,
+            Some(&proof),
+            time,
+        )?;
+        assert!(
+            matches!(outcome.disposition, call::Disposition::Committed { .. }),
+            "{outcome:?}"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_outcome_rechecks_the_instance_after_the_snapshot() -> HostResult<()> {
+        check_branch_outcome(BranchChange::RemoveInstance).await
+    }
+
+    #[tokio::test]
+    async fn branch_outcome_releases_the_value_only_through_its_label_deadline() -> HostResult<()> {
+        check_branch_outcome(BranchChange::Timed).await
+    }
+
+    #[tokio::test]
+    async fn branch_outcome_survives_owner_demotion_before_the_snapshot() -> HostResult<()> {
+        check_branch_outcome(BranchChange::Demote).await
+    }
+
+    #[tokio::test]
+    async fn branch_outcome_retries_after_discard_before_the_snapshot() -> HostResult<()> {
+        check_branch_outcome(BranchChange::Discard).await
+    }
+
+    #[tokio::test]
+    async fn branch_outcome_hides_private_removal_misses_after_trimming() -> HostResult<()> {
+        check_branch_outcome(BranchChange::Trim).await
+    }
+
+    enum BranchChange {
+        Timed,
+        RemoveInstance,
+        Demote,
+        Discard,
+        Trim,
+    }
+
+    async fn check_branch_outcome(change: BranchChange) -> HostResult<()> {
+        use crate::protocol::{EventMessage, SettledState};
+        use commonfabric_core_protocol::outcome_query::{OutcomeQuery, branch_target};
+        use std::task::{Context, Wake, Waker};
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, owner, _) = connect(&host);
+        let (_other_lease, other, _) = connect_as(&host, AuthorityCase::Direct, 4);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, space_instance) = create_space(&directory, &owner)?;
+        let shared = &directory.shared;
+        let pool = crate::http::lookup_pool()?;
+        let mut turn = shared.turn(id).await;
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, _, hash) = install_title(live, &owner)?;
+        let trim = matches!(change, BranchChange::Trim);
+        grant_role(
+            live,
+            &owner,
+            2,
+            &other,
+            if trim { Role::Reader } else { Role::Owner },
+        )?;
+        let base = live.core.store().read(|s| Ok(s.image_positions()?.batch))?;
+        let branch = live.core.branch(owner.session, base).unwrap();
+        let query = |target| OutcomeQuery {
+            request_id: 1,
+            space_id: id,
+            client_event_id: [42; 32],
+            target,
+        };
+        if trim {
+            for _ in 0..3 {
+                live.core.retain_outcomes(i64::MAX, 0)?;
+            }
+            drop(turn);
+            let remove = EventMessage::target_for(space_instance, SpaceVerbId::Remove as u32, None);
+            let mut states = vec![];
+            for id in [branch + 1, branch] {
+                let q = query(branch_target(remove, id));
+                let mut admission = Admission::default();
+                let mut turn = directory
+                    .outcome_turn(&pool, &other, &q, &mut admission)
+                    .await?;
+                let key = Retry {
+                    principal: other.session.principal.0,
+                    target: q.target,
+                    event: q.client_event_id,
+                };
+                states.push(turn.slot.live.as_mut().unwrap().lookup(
+                    key,
+                    &other,
+                    admission.branch_outcome.map(|b| *b),
+                )?);
+            }
+            assert!(
+                matches!(states[0], SettledState::NotRecorded { trimmed_before_ms } if trimmed_before_ms > 0),
+                "{states:?}"
+            );
+            assert_eq!(states[0], states[1]);
+            return Ok(());
+        }
+
+        let q = query(branch_target(
+            EventMessage::target_for(instance, handler, None),
+            branch,
+        ));
+        use commonfabric_core_store::{
+            events::EventTarget,
+            log::EventOutcome,
+            schema::Value,
+            sequencer::{EventOverlay, QueuedEvent},
+        };
+        let event = QueuedEvent {
+            ingress: live.core.branch_ingress(owner.session.principal)?,
+            principal: owner.session.principal.0,
+            target: EventTarget {
+                instance,
+                handler,
+                owning_row: None,
+            }
+            .encode(),
+            retry_key: Some(q.client_event_id.to_vec()),
+            plan_hash: hash,
+            arguments: vec![],
+            evidence: None,
+            admitted_at_ms: crate::lifecycle::now() as i64,
+            random_seed: [0; 32],
+        };
+        let deadline = crate::lifecycle::now() / 1000 + 60;
+        let receipt = call::Outcome {
+            observation: matches!(change, BranchChange::Timed).then(|| {
+                Box::new(call::ObservationLabel {
+                    id: 0,
+                    label: commonfabric_core_kernel::Label {
+                        confidentiality: vec![vec![commonfabric_core_kernel::Atom::Expires(
+                            deadline,
+                        )]],
+                        ..Default::default()
+                    },
+                })
+            }),
+            generation: live.generation,
+            event: Some(q.client_event_id.to_vec()),
+            request: None,
+            disposition: call::Disposition::Committed {
+                positions: call::Positions {
+                    space: 1,
+                    user: None,
+                },
+                result: call::Shown::Value(Value::Int(77)),
+                minted: vec![],
+            },
+        };
+        live.core
+            .branch_event(
+                owner.session,
+                branch,
+                event,
+                EventOverlay::new(EventOutcome::Invocation {
+                    applied: true,
+                    receipt: Box::new(receipt),
+                }),
+            )
+            .unwrap();
+        drop(turn);
+
+        // Hold the reader until the lookup yields its first turn. The
+        // worker wakes its caller when the snapshot has closed.
+        struct Finished(tokio::sync::Notify);
+        impl Wake for Finished {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        let finished = Arc::new(Finished(Default::default()));
+        let waker = Waker::from(finished.clone());
+        let mut admission = Admission::default();
+        let mut lookup = Box::pin(directory.outcome_turn(&pool, &owner, &q, &mut admission));
+        let mut held = {
+            let readers = shared.readers(id).unwrap();
+            let _guard = readers.lock().unwrap();
+            assert!(
+                lookup
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            let mut held = shared.available(id).unwrap();
+            let live = held.slot.live.as_mut().unwrap();
+            match change {
+                BranchChange::Demote => grant_role(live, &other, 4, &owner, Role::Reader)?,
+                BranchChange::Discard => live.core.discard_branch(owner.session, branch).unwrap(),
+                _ => {}
+            }
+            held
+        };
+        if matches!(change, BranchChange::RemoveInstance) {
+            tokio::time::timeout(std::time::Duration::from_secs(10), finished.0.notified()).await?;
+            held.slot
+                .live
+                .as_mut()
+                .unwrap()
+                .core
+                .remove(
+                    owner.session,
+                    commonfabric_core_ir::identity::Id::from_bytes(instance),
+                    crate::lifecycle::now() as i64,
+                )
+                .unwrap();
+        }
+        drop(held);
+        let mut turn = lookup.await?;
+        if matches!(change, BranchChange::Timed) {
+            let Some(super::super::receipts::BranchOutcome::Application { valid, .. }) =
+                admission.branch_outcome.as_deref()
+            else {
+                panic!("Expected a checked application receipt");
+            };
+            assert!(valid.contains(&deadline));
+            assert!(!valid.contains(&(deadline + 1)));
+        }
+        let key = Retry {
+            principal: owner.session.principal.0,
+            target: q.target,
+            event: q.client_event_id,
+        };
+        let state = turn.slot.live.as_mut().unwrap().lookup(
+            key,
+            &owner,
+            admission.branch_outcome.map(|b| *b),
+        )?;
+        if matches!(change, BranchChange::Timed) {
+            assert!(
+                matches!(
+                    state,
+                    SettledState::Found(call::Outcome {
+                        disposition: call::Disposition::Committed {
+                            result: call::Shown::Value(Value::Int(77)),
+                            ..
+                        },
+                        ..
+                    })
+                ),
+                "{state:?}"
+            );
+        } else if matches!(change, BranchChange::Discard) {
+            assert!(
+                matches!(state, SettledState::NotRecorded { .. }),
+                "{state:?}"
+            );
+        } else {
+            assert!(
+                matches!(
+                    state,
+                    SettledState::Found(call::Outcome {
+                        disposition: call::Disposition::Undisclosed,
+                        ..
+                    })
+                ),
+                "{state:?}"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_lookup_yields_the_space_to_expiration_during_maintenance() -> HostResult<()> {
+        use crate::{http::socket::during_lookup, lifecycle::burst::Bursts};
+        use commonfabric_core_client::burst::Setter;
+        use commonfabric_core_protocol::interaction::Target;
+        use futures_util::{future::maybe_done, poll};
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (lease, mut writer, mut output) = connect(&host);
+        Arc::get_mut(&mut writer).unwrap().verified.live_edits = true;
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &writer)?;
+        let shared = &directory.shared;
+        let pool = crate::http::lookup_pool()?;
+        let mut turn = shared.turn(id).await;
+        turn.slot.wake(shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let (instance, handler, view, hash) = install_title(live, &writer)?;
         let base = live.core.store().read(|s| Ok(s.image_positions()?.batch))?;
         let branch = live.core.branch(writer.session, base).unwrap();
         let reader = live.core.store().reader()?;
@@ -4346,7 +4691,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
                     request_id: 1,
                     space: id.to_vec(),
                     instance: instance.to_vec(),
-                    view: plan.interface.outputs.first_key_value().unwrap().0.0,
+                    view,
                     parameters: vec![],
                     window: ViewWindow {
                         cursor: vec![],
@@ -4375,7 +4720,7 @@ export default pattern((s: PatternState<State>)=>({save:save(s),title:s.title}))
             SigningKey::from_seed(&[3; 32]).public_key(),
             Target {
                 instance,
-                handler: plan.interface.verbs.first_key_value().unwrap().0.0,
+                handler,
                 owning_row: None,
             },
             hash,
