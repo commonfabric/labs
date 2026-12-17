@@ -217,6 +217,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
         Evidence,
         Budget,
         Unavailable,
+        StaleRender,
     ]
     .get(code as usize)
     .copied() else {
@@ -253,7 +254,7 @@ fn read_reason(r: &mut Reader) -> Result<(Reason, bool)> {
                 true,
             ));
         }
-        NotFound | Unavailable => return Err(Error::Encoding),
+        NotFound | Unavailable | StaleRender => return Err(Error::Encoding),
     };
     d.finish()?;
     Ok((Reason::detailed(detail), true))

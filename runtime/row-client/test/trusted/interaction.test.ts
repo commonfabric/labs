@@ -10,7 +10,9 @@ import vectors from "../../../core/abi/vectors/interactions.json" with {
 };
 import { SigningKey } from "../../src/identity/mod.ts";
 import type { Bytes } from "../../src/protocol/binary.ts";
+import { decodeSettled, encodeSettled } from "../../src/protocol/codec.ts";
 import { decodeControl, encodeControl } from "../../src/protocol/session.ts";
+import { spaceArguments } from "../../src/protocol/space.ts";
 import * as codec from "../../src/trusted/interaction.ts";
 
 const hex = Uint8Array.fromHex;
@@ -54,8 +56,67 @@ describe("Session interactions", () => {
       expect(() => roundTrip(hex(v.hex))).toThrow();
     }
   });
+  it("routes failures in server sequence order", () => {
+    const failures = vectors.accepted.map((v) => hex(v.hex)).filter((b) =>
+      b[5] === 43
+    ).map(codec.decodeFailure);
+    expect(failures.map((f) => [f.session, f.seq, f.reason])).toEqual([
+      [3, 1n, "expired-burst"],
+      [3, 2n, "stale-render"],
+      [3, 3n, "budget"],
+    ]);
+  });
+  it("retains restore evidence and settled stale renders", () => {
+    for (
+      const state of [
+        { kind: "not-recorded", trimmedBeforeMs: -1n },
+        { kind: "not-recorded", trimmedBeforeMs: -1n, generation: 5n },
+        {
+          kind: "not-recorded",
+          trimmedBeforeMs: -1n,
+          generation: 5n,
+          journalGapGen: 3n,
+        },
+        {
+          kind: "found",
+          outcome: {
+            kind: "refused",
+            clientEventId: "01".repeat(32),
+            generation: 5n,
+            reason: { class: "stale-render" },
+          },
+        },
+      ] as const
+    ) {
+      const reply = { kind: "settled", seq: 9n, requestId: 7, state } as const;
+      expect(decodeSettled(encodeSettled(reply), true)).toEqual(reply);
+    }
+  });
+  it("signs the replay burst alone under its original identifier", () => {
+    const event = codec.decodeSigned(
+      hex(vectors.accepted.find((v) => v.name === "replay")!.hex),
+    );
+    if (event.kind !== "event" || event.sealedBurst?.kind !== "replay") {
+      throw new Error("Expected replay");
+    }
+    const recovered = codec.recover(event, event.sealedBurst, event.eventSeq);
+    const signed = codec.sign(
+      recovered,
+      anchor,
+      new SigningKey(hex(vectors.seed)),
+    );
+    const decoded = codec.decodeSigned(codec.encodeSigned(signed));
+    expect(codec.verify(decoded, session, key, space)).toBe(true);
+    expect(decoded).toMatchObject({
+      kind: "event",
+      clientEventId: event.sealedBurst.burstId,
+      arguments: event.sealedBurst.coalescedArgument,
+    });
+    expect(recovered.sealedBurst).toBeUndefined();
+  });
   it("advances independent chains over the exact step bytes", () => {
     const heads = new Map<number, Bytes>();
+    let previous: codec.Opening | undefined;
     for (const v of vectors.accepted) {
       if (!v.step) continue;
       const bytes = hex(v.hex);
@@ -63,6 +124,17 @@ describe("Session interactions", () => {
       expect(() => codec.decodeMicro(bytes, 0, new Uint8Array(32))).toThrow();
       expect(codec.authenticate(m, mac).mac).toEqual(m.mac);
       expect(m.stepBytes.toHex()).toEqual(v.step);
+      const value =
+        [["abc", "d"], ["XYZ", "!"]][m.burstSlot - 1][m.burstSeq - 1];
+      expect(m.stepBytes).toEqual(
+        spaceArguments(new Map([[1, { kind: "text", value }]])),
+      );
+      if (m.opening) {
+        expect(m.opening.target.owningRow).toBeDefined();
+        expect(m.opening.afterBurstId).toEqual(previous?.burstId);
+        if (previous) expect(m.opening.target).toEqual(previous.target);
+        previous = m.opening;
+      }
       expect(bytes.length - m.stepBytes.length).toBeLessThanOrEqual(
         m.opening ? 256 : 36,
       );

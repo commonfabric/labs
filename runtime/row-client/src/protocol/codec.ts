@@ -28,7 +28,13 @@ import type {
   UnknownMessage,
   ViewWindow,
 } from "./messages.ts";
-import { limits, readResponse, writeResponse } from "./outcome.ts";
+import {
+  limits,
+  type Outcome,
+  readResponse,
+  type StaleRender,
+  writeResponse,
+} from "./outcome.ts";
 import {
   branchField,
   lockModes,
@@ -870,7 +876,7 @@ export function decodeOutcomeQuery(bytes: Bytes): OutcomeQuery {
 }
 
 /** Encodes a query response using the same receipt as a frame. */
-export function encodeSettled(message: Settled): Bytes {
+export function encodeSettled(message: Settled<Outcome | StaleRender>): Bytes {
   const w = new FrameWriter();
   w.messageKind(SETTLED);
   w.u64(positive(message.seq));
@@ -891,24 +897,47 @@ export function encodeSettled(message: Settled): Bytes {
         throw new RangeError("Invalid retry boundary");
       }
       state.u64(BigInt.asUintN(64, reply.trimmedBeforeMs));
+      if (
+        reply.journalGapGen !== undefined &&
+        (reply.generation === undefined ||
+          reply.journalGapGen > reply.generation)
+      ) throw new RangeError("Invalid journal gap");
+      if (reply.generation !== undefined) {
+        const metadata = new FrameWriter("payload");
+        metadata.u64(reply.generation);
+        if (reply.journalGapGen !== undefined) {
+          metadata.u64(reply.journalGapGen);
+        }
+        return queryFields(w, message, [state.finish(), metadata.finish()]);
+      }
       break;
   }
   return queryFields(w, message, [state.finish()]);
 }
 
 /** Decodes a settlement, rejecting admission responses inside a receipt. */
-export function decodeSettled(bytes: Bytes): Settled {
+export function decodeSettled(bytes: Bytes): Settled;
+export function decodeSettled(
+  bytes: Bytes,
+  reviewed: true,
+): Settled<Outcome | StaleRender>;
+export function decodeSettled(
+  bytes: Bytes,
+  reviewed = false,
+): Settled<Outcome | StaleRender> {
   const { kind, body } = readEnvelope(bytes);
   if (kind !== SETTLED) throw new TypeError("Expected settled reply");
   const r = new FrameReader(body, "payload");
   const seq = positive(r.u64());
-  const { requestId, fields, route } = readQueryFields(r, 2);
+  const { requestId, fields, route } = readQueryFields(r, 2, 3);
   const payload = new FrameReader(fields.get(2)!, "payload");
-  let state: SettledState;
+  let state: SettledState<Outcome | StaleRender>;
   switch (payload.u8()) {
     case 0: {
       const clientEventId = payload.bytes(32).toHex();
-      const outcome = readResponse(payload);
+      const outcome = reviewed
+        ? readResponse(payload, true)
+        : readResponse(payload);
       if (outcome.kind === "busy" || outcome.kind === "rejected") {
         throw new TypeError("Expected durable outcome");
       }
@@ -928,5 +957,23 @@ export function decodeSettled(bytes: Bytes): Settled {
       throw new TypeError("Invalid settlement state");
   }
   payload.end();
+  const metadata = fields.get(3);
+  if (metadata) {
+    if (
+      state.kind !== "not-recorded" ||
+      (metadata.length !== 8 && metadata.length !== 16)
+    ) throw new TypeError("Invalid restore metadata");
+    const m = new FrameReader(metadata, "payload");
+    const generation = m.u64();
+    const journalGapGen = metadata.length === 16 ? m.u64() : undefined;
+    if (journalGapGen !== undefined && journalGapGen > generation) {
+      throw new TypeError("Invalid journal gap");
+    }
+    state = {
+      ...state,
+      generation,
+      ...(journalGapGen !== undefined && { journalGapGen }),
+    };
+  }
   return { ...route, kind: "settled", seq, requestId, state };
 }

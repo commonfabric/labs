@@ -137,6 +137,25 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
         admitted_at_ms: 100,
         random_seed: [4; 32],
     };
+    let ordinary = |n, view: &OverlayView<'_>, overlay: &mut EventOverlay| {
+        let (base, from, to, insert) = match n {
+            7 => (None, 2, 2, "M"),
+            9 => (Some(2), 1, 3, ""),
+            _ => unreachable!(),
+        };
+        view.edit_text(
+            overlay,
+            FIELD,
+            base,
+            vec![Change {
+                from,
+                to,
+                insert: utf16(insert),
+            }],
+        )
+        .unwrap()
+        .unwrap();
+    };
     let mut token = None;
     for (index, n) in std::iter::once(0).chain(order.iter().copied()).enumerate() {
         let mut store = Store::open(&path).unwrap();
@@ -153,6 +172,8 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
                     if n == 0 {
                         token = Some(t);
                         overlay.upserts.push((RELATION, row()));
+                    } else if matches!(n, 7 | 9) {
+                        ordinary(n, view, &mut overlay);
                     } else if n == 6 {
                         view.edit_text(
                             &mut overlay,
@@ -188,7 +209,16 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
                         };
                         let action = match n {
                             1 => parent.clone(),
-                            2 => insertion("Y", anchor(coord)),
+                            2 => insertion(
+                                if order.contains(&7) { "YW" } else { "Y" },
+                                anchor(coord),
+                            ),
+                            8 => {
+                                let mut c = Coalescer::default();
+                                c.splice(1, 0..0, &utf16("Y"), anchor(1)).unwrap();
+                                c.splice(1, 0..0, &utf16("W"), anchor(0)).unwrap();
+                                c.spans()
+                            }
                             3 if independent => insertion("MW", None),
                             3 => insertion("W", anchor(0)),
                             _ => unreachable!(),
@@ -197,6 +227,33 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
                             .edit_burst(&mut overlay, FIELD, 0, input, action)?
                             .unwrap();
                         assert_eq!(version, index as u64);
+                        if matches!(n, 1 | 3) && order == [2, 3, 1] && !independent {
+                            let shift = if n == 1 { 2 } else { 0 };
+                            for (slot, offset) in [
+                                (1 + shift, 2),
+                                (2 + shift, 3),
+                                (5 + shift, 1),
+                                (6 + shift, 2),
+                            ] {
+                                view.anchor_text(
+                                    &mut overlay,
+                                    FIELD,
+                                    Some(2),
+                                    text::Anchor {
+                                        holder: Field {
+                                            field: if slot <= 4 { 5 + shift } else { 9 + shift },
+                                            ..FIELD
+                                        },
+                                        slot,
+                                        offset,
+                                        right: false,
+                                        writer_label: 8,
+                                        field_label: 8,
+                                    },
+                                )?
+                                .unwrap();
+                            }
+                        }
                         if n == 2 && !independent && order.len() == 3 {
                             view.anchor_text(
                                 &mut overlay,
@@ -222,7 +279,7 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
         assert_eq!(result.physical_row_writes, 1);
     }
     let store = Store::open(path).unwrap();
-    if independent && order.iter().all(|&n| n <= 3) {
+    if (independent && order.iter().all(|&n| n <= 3)) || order.iter().any(|n| *n >= 7) {
         let mut copy = Store::open(dir.path().join("replay")).unwrap();
         copy.install_plan(&schema).unwrap();
         let mut replay = Sequencer::open(&mut copy, BatchLimits::default()).unwrap();
@@ -240,6 +297,8 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
                             let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
                             if batch == 1 {
                                 overlay.upserts.push((RELATION, row()))
+                            } else if matches!(order[batch as usize - 2], 7 | 9) {
+                                ordinary(order[batch as usize - 2], view, &mut overlay);
                             } else {
                                 view.replay_burst(&mut overlay, FIELD, &log.plane_records[0])?
                                     .unwrap();
@@ -276,11 +335,45 @@ fn run(order: &[u8], parent: Vec<Span>, coord: u32, independent: bool) -> String
                     }
                 }
             }
-            assert_eq!(ties, if independent { 1 } else { order.len() - 1 });
+            assert_eq!(
+                ties,
+                if order.contains(&8) || order.contains(&9) {
+                    2
+                } else if independent {
+                    1
+                } else {
+                    order.len() - 1
+                }
+            );
+            if order.contains(&7) {
+                let ordinary = ops[1].provisional.as_ref().unwrap();
+                assert_eq!(
+                    ordinary.spans[0]
+                        .deltas(ordinary.span_token)
+                        .next()
+                        .unwrap()
+                        .coord_start,
+                    0
+                );
+            }
             if !independent && order.len() == 3 {
                 let last = ops.last().unwrap();
                 assert_eq!(last.provisional.as_ref().unwrap().relocations.len(), 2);
-                assert_eq!(text::anchors(s, FIELD)?[0].offset, 4);
+                let anchors = text::anchors(s, FIELD)?;
+                let at = |slot| anchors.iter().find(|a| a.slot == slot).unwrap().offset;
+                assert_eq!(at(0), 4);
+                assert_eq!(
+                    (
+                        last.position(2, false).unwrap(),
+                        last.position(3, false).unwrap()
+                    ),
+                    (2, 3)
+                );
+                assert_eq!((at(1), at(2)), (2, 3));
+                assert_eq!((at(3), at(4)), (2, 3));
+                assert_eq!((at(5), at(6)), (4, 5));
+                assert_eq!((at(7), at(8)), (4, 5));
+                assert_eq!(&units[at(1) as usize..at(2) as usize], utf16("W"));
                 let pending = Edit::new(
                     4,
                     vec![Change {
@@ -372,4 +465,24 @@ fn ordinary_edits_share_the_same_position_history() {
     assert_eq!(run(&[2, 4, 1], insertion("XZ", None), 0, true), "aXYZMWb");
     assert_eq!(run(&[2, 5, 1], insertion("XZ", None), 0, true), "ZaXYZb");
     assert_eq!(run(&[5, 1, 2], insertion("XZ", None), 0, true), "ZaXYZb");
+}
+
+#[test]
+fn pending_deletion_follows_both_relocated_children() {
+    assert_eq!(
+        run(&[2, 3, 1, 9], insertion("XZT", None), 1, false),
+        "aXZTb"
+    );
+}
+
+#[test]
+fn ordinary_insertion_travels_inside_an_orphan() {
+    assert_eq!(run(&[2, 7, 1], insertion("XZ", None), 0, true), "aXYMWZb");
+}
+
+#[test]
+fn one_burst_can_attach_at_two_coordinates_of_the_same_site() {
+    for order in [[1, 8], [8, 1]] {
+        assert_eq!(run(&order, insertion("XZT", None), 1, false), "aXWZYTb");
+    }
 }

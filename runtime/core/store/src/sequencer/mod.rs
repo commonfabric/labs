@@ -110,6 +110,7 @@ impl QueuedEvent {
             admitted_at_ms: self.admitted_at_ms,
             random_seed: self.random_seed,
             outcome,
+            signer_id: None,
         }
     }
 }
@@ -252,6 +253,12 @@ pub trait DeriveHook {
 /// The hook writes through the supplied writer and leaves publication to the
 /// durable commit. Ordinary relation writes belong in the overlay.
 pub type PlaneWriter<'a> = Box<dyn FnOnce(&Writer<'_>, &[PlaneRecord]) -> Result<()> + 'a>;
+
+#[derive(Default)]
+struct Submission {
+    events: Vec<QueuedEvent>,
+    signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
+}
 
 /// Additional inputs and hooks for a single submission.
 #[derive(Default)]
@@ -449,7 +456,29 @@ impl<'a> Sequencer<'a> {
         handler: &mut (impl BatchHandler + ?Sized),
         options: BatchOptions<'_>,
     ) -> Result<BatchReport> {
-        self.submit_batch(events, handler, options, BatchMode::Live, None, None)
+        self.submit_with_signers(events, BTreeMap::new(), handler, options)
+    }
+
+    /// Associates verified session keys by ingress. Signature evidence stays
+    /// on each event and the log references the key by its space-local ID.
+    pub fn submit_with_signers(
+        &mut self,
+        events: Vec<QueuedEvent>,
+        signer_keys: BTreeMap<u64, Box<commonfabric_core_identity::PublicKey>>,
+        handler: &mut (impl BatchHandler + ?Sized),
+        options: BatchOptions<'_>,
+    ) -> Result<BatchReport> {
+        self.submit_batch(
+            Submission {
+                events,
+                signer_keys,
+            },
+            handler,
+            options,
+            BatchMode::Live,
+            None,
+            None,
+        )
     }
 
     pub fn submit_with_image(
@@ -459,7 +488,17 @@ impl<'a> Sequencer<'a> {
         options: BatchOptions<'_>,
         image: &mut MemoryImage,
     ) -> Result<BatchReport> {
-        self.submit_batch(events, handler, options, BatchMode::Live, Some(image), None)
+        self.submit_batch(
+            Submission {
+                events,
+                ..Default::default()
+            },
+            handler,
+            options,
+            BatchMode::Live,
+            Some(image),
+            None,
+        )
     }
 
     /// Replays a retained batch into a destination at the preceding state.
@@ -494,7 +533,13 @@ impl<'a> Sequencer<'a> {
         options.remote_basis.clone_from(&record.remote_basis);
         options.check = None;
         let mut plans = BTreeMap::new();
+        let mut signer_keys = BTreeMap::new();
         for event in &record.events {
+            if let Some(id) = event.signer_id {
+                let key = crate::signers::by_id(source, id)?
+                    .ok_or(Error::Format("Missing replay signer"))?;
+                signer_keys.insert(event.ingress, Box::new(key));
+            }
             if event.outcome.applied()
                 && let Entry::Vacant(entry) = plans.entry(event.plan_hash)
             {
@@ -503,7 +548,10 @@ impl<'a> Sequencer<'a> {
         }
         let mut logged_events = record.events.iter();
         self.submit_batch(
-            record.events.iter().map(QueuedEvent::from_logged).collect(),
+            Submission {
+                events: record.events.iter().map(QueuedEvent::from_logged).collect(),
+                signer_keys,
+            },
             &mut |event: &QueuedEvent, view: &mut OverlayView<'_>| {
                 let logged = logged_events
                     .next()
@@ -534,7 +582,10 @@ impl<'a> Sequencer<'a> {
     ) -> Result<BatchReport> {
         let mut overlay = Some(overlay);
         self.submit_batch(
-            vec![event],
+            Submission {
+                events: vec![event],
+                ..Default::default()
+            },
             &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
                 overlay.take().ok_or(Error::Format("Space event ran twice"))
             },
@@ -547,7 +598,10 @@ impl<'a> Sequencer<'a> {
 
     fn submit_batch(
         &mut self,
-        mut events: Vec<QueuedEvent>,
+        Submission {
+            mut events,
+            signer_keys,
+        }: Submission,
         handler: &mut (impl BatchHandler + ?Sized),
         mut options: BatchOptions<'_>,
         mode: BatchMode<'_>,
@@ -558,6 +612,12 @@ impl<'a> Sequencer<'a> {
             return Err(Error::Format("Reopen the store after a failed batch write"));
         }
         self.validate_inputs(&mut events, &mut options)?;
+        if signer_keys
+            .keys()
+            .any(|id| events.binary_search_by_key(id, |e| e.ingress).is_err())
+        {
+            return Err(Error::Format("Signer has no event in this batch"));
+        }
         if events.is_empty() {
             return Ok(BatchReport {
                 durable: self.state.durable.clone(),
@@ -568,9 +628,12 @@ impl<'a> Sequencer<'a> {
         let mut prefix = Vec::new();
         let mut prepared = self.store.read(|snapshot| {
             verify_head(snapshot.db(), self.state.epoch, &self.state.durable)?;
-            self.prepare(snapshot, events, handler, &mut options, &mut prefix)
+            self.prepare(snapshot, events, handler, &mut options, &mut prefix, mode)
         })?;
         if let BatchMode::Replay(record, _) = mode {
+            for ((event, _), source) in prepared.events.iter_mut().zip(&record.events) {
+                event.signer_id = source.signer_id;
+            }
             if !prepared
                 .events
                 .iter()
@@ -660,6 +723,15 @@ impl<'a> Sequencer<'a> {
                         }
                         Ok(())
                     })?;
+                }
+                for (event, _) in &mut prepared.events {
+                    if let Some(key) = signer_keys.get(&event.ingress) {
+                        let id = crate::signers::intern(writer, key)?;
+                        if event.signer_id.is_some_and(|source| source != id) {
+                            return Err(Error::Format("Replay signer identifier mismatch"));
+                        }
+                        event.signer_id = Some(id);
+                    }
                 }
                 if let Some(through) = through {
                     crate::events::record_limit(writer, prepared.positions.batch, through)?;
@@ -758,6 +830,7 @@ impl<'a> Sequencer<'a> {
                             },
                             &mut options,
                             &mut prefix,
+                            mode,
                         )
                     })?;
                 }
@@ -803,6 +876,7 @@ impl<'a> Sequencer<'a> {
         handler: &mut (impl BatchHandler + ?Sized),
         options: &mut BatchOptions<'_>,
         prefix: &mut Vec<EventOverlay>,
+        mode: BatchMode<'_>,
     ) -> Result<PreparedBatch> {
         let mut pending = PreparedBatch {
             rows: BatchRows::default(),
@@ -817,6 +891,11 @@ impl<'a> Sequencer<'a> {
         let count = events.len();
         for mut event in events {
             let mut view = OverlayView {
+                current: &event,
+                replay_text: match mode {
+                    BatchMode::Live => None,
+                    BatchMode::Replay(record, _) => Some(&record.plane_records),
+                },
                 text: &pending.text,
                 predecessors: &pending.events,
                 base: BatchView {

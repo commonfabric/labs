@@ -396,6 +396,7 @@ export function recover(
 ): Event {
   return {
     ...common,
+    sealedBurst: undefined,
     kind: "event",
     eventSeq,
     clientEventId: b.burstId,
@@ -766,7 +767,7 @@ export function verify(
 }
 
 export type Failure =
-  & { requestId: number; clientEventId: Bytes }
+  & { session?: number; seq: bigint; requestId: number; clientEventId: Bytes }
   & (
     | { reason: "expired-burst"; burstId: Bytes }
     | { reason: "stale-render" }
@@ -779,6 +780,8 @@ export type Failure =
 export function encodeFailure(f: Failure) {
   const w = new FrameWriter();
   w.messageKind(43);
+  check(f.seq > 0n);
+  w.u64(f.seq);
   w.u32(f.requestId);
   check(f.clientEventId.length >= 16);
   w.blob(f.clientEventId);
@@ -789,13 +792,14 @@ export function encodeFailure(f: Failure) {
     w.u8(1);
     w.bytes(fixed(f.burstId, 16));
   } else w.u8(2);
-  return w.finishMessage();
+  return w.finishMessage([], f.session);
 }
 export function decodeFailure(bytes: Bytes): Failure {
   const { kind, body } = readEnvelope(bytes);
   check(kind === 43);
   const r = new FrameReader(body, "payload");
-  const f = { requestId: r.u32(), clientEventId: r.blob() };
+  const f = { seq: r.u64(), requestId: r.u32(), clientEventId: r.blob() };
+  check(f.seq > 0n);
   const tag = r.u8();
   check(tag >= 1 && tag <= 3 && f.clientEventId.length >= 16);
   const result: Failure = tag === 3
@@ -803,8 +807,7 @@ export function decodeFailure(bytes: Bytes): Failure {
     : tag === 1
     ? { ...f, reason: "expired-burst", burstId: r.bytes(16) }
     : { ...f, reason: "stale-render" };
-  check(!r.endMessage((tag) => check(tag !== 6)).session);
-  return result;
+  return { ...result, ...r.endMessage((tag) => check(tag !== 6)) };
 }
 
 /** Checks the confirmed session delivery and the current disclosed bindings. */

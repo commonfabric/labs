@@ -83,6 +83,8 @@ pub(super) enum Operation {
     Anchor {
         field: Field,
         anchor: Anchor,
+        #[serde(skip)]
+        original: Option<(u64, u32)>,
     },
 }
 
@@ -279,7 +281,85 @@ impl OverlayView<'_> {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
-        Self::stage_edit(overlay, field, head, row, &units, edit, None)
+        // Admission keys are absent on replay. Recover the original identity
+        // from the source operation and rebuild the slices from handler output.
+        let (token, key) = if let Some(records) = self.replay_text {
+            let record = records
+                .iter()
+                .filter_map(|r| match r {
+                    PlaneRecord::Text { record } => Some(record),
+                    _ => None,
+                })
+                .nth(self.text.len() + overlay.text.len())
+                .ok_or(Error::Format("Missing replay edit"))?;
+            let Operation::Edit { provisional, .. } =
+                rmp_serde::from_slice(record).map_err(|_| Error::Format("Invalid replay edit"))?
+            else {
+                return Err(Error::Format("Expected replay edit"));
+            };
+            let Some(p) = provisional else {
+                return Self::stage_edit(overlay, field, head, row, &units, edit, None);
+            };
+            (p.span_token, p.burst_id)
+        } else {
+            let event = self.current;
+            let key = event
+                .retry_key
+                .clone()
+                .unwrap_or_else(|| event.ingress.to_be_bytes().to_vec());
+            (
+                span_token(
+                    &self.base.snapshot.db().identity()?.instance_id,
+                    &event.principal,
+                    &event.target,
+                    &key,
+                ),
+                key,
+            )
+        };
+        let mut p = Provisional {
+            base_version: head,
+            span_token: token,
+            burst_id: key,
+            spans: Vec::new(),
+            mapped_offsets: Vec::new(),
+            ties: Vec::new(),
+            relocations: Vec::new(),
+            ordinary: true,
+        };
+        let mut coord = 0u32;
+        for op in &overlay.text {
+            if let Operation::Edit {
+                field: target,
+                provisional: Some(previous),
+                ..
+            } = op
+                && *target == field
+                && previous.span_token == token
+            {
+                for span in &previous.spans {
+                    for delta in span.deltas(token) {
+                        coord = coord.max(delta.coord_start + delta.len);
+                    }
+                }
+            }
+        }
+        for c in edit.changes().iter().filter(|c| !c.insert.is_empty()) {
+            p.mapped_offsets.push(c.from);
+            p.spans.push(Span {
+                base_offset: c.from,
+                anchor: None,
+                slices: vec![spans::Slice::Surviving {
+                    coord_start: coord,
+                    text: c.insert.clone(),
+                }],
+            });
+            let Some(next) = coord.checked_add(c.insert.len() as u32) else {
+                return Ok(Err(Invalid::Limit));
+            };
+            coord = next;
+        }
+        Self::stage_edit(overlay, field, head, row, &units, edit, Some(Box::new(p)))
     }
 
     fn stage_edit(
@@ -332,13 +412,39 @@ impl OverlayView<'_> {
             Ok(v) => v,
             Err(e) => return Ok(Err(e)),
         };
+        let row = self.text_row(overlay, field)?;
+        self.text_row(overlay, anchor.holder)?;
+        let original = base.map(|version| (version, anchor.offset));
+        let mut partner = match overlay.text.last_mut() {
+            Some(Operation::Anchor {
+                field: source,
+                anchor: first,
+                original: Some((version, offset)),
+            }) if *source == field
+                && Some(*version) == base
+                && first.holder == anchor.holder
+                && first.slot != anchor.slot
+                && !first.right
+                && !anchor.right =>
+            {
+                Some((first, *offset))
+            }
+            _ => None,
+        };
         for kept in edits {
-            anchor.offset = match kept.position(anchor.offset, anchor.right) {
+            let mapped = if let Some((_, offset)) = &mut partner {
+                kept.range(*offset, anchor.offset).map(|(a, b)| {
+                    *offset = a;
+                    b
+                })
+            } else {
+                kept.position(anchor.offset, anchor.right)
+            };
+            anchor.offset = match mapped {
                 Ok(v) => v,
                 Err(e) => return Ok(Err(e)),
             };
         }
-        let row = self.text_row(overlay, field)?;
         if anchor.offset as usize > field.value(&row)?.len() {
             return Ok(Err(Invalid::Invalid));
         }
@@ -347,8 +453,14 @@ impl OverlayView<'_> {
             .get(&field.field)
             .copied()
             .unwrap_or(row.labels.declared);
-        self.text_row(overlay, anchor.holder)?;
-        overlay.text.push(Operation::Anchor { field, anchor });
+        if let Some((first, offset)) = partner {
+            first.offset = offset;
+        }
+        overlay.text.push(Operation::Anchor {
+            field,
+            anchor,
+            original,
+        });
         Ok(Ok(anchor))
     }
 }
@@ -390,7 +502,38 @@ pub(super) fn write(db: &Database, batch: i64, op: &Operation) -> Result<()> {
                 "INSERT OR REPLACE INTO text_heads VALUES (?,?,?)",
                 params![key, row_key(field.relation, field.row), version],
             )?;
-            for mut a in positions(db, *field, 0)? {
+            let mut anchors = positions(db, *field, 0)?;
+            let mut paired = BTreeSet::new();
+            if kept
+                .provisional
+                .as_ref()
+                .is_some_and(|p| !p.relocations.is_empty())
+            {
+                // A shared boundary alone cannot say which child a range
+                // selects. Translate both slots of the holding field together.
+                let mut holders = BTreeMap::<_, Vec<usize>>::new();
+                for (i, a) in anchors.iter().enumerate() {
+                    if !a.right {
+                        holders.entry(a.holder.key()).or_default().push(i);
+                    }
+                }
+                for indices in holders.values() {
+                    if let &[i, j] = indices.as_slice() {
+                        let (from, to) = kept
+                            .range(anchors[i].offset, anchors[j].offset)
+                            .map_err(|_| Error::Format("Invalid stored range"))?;
+                        anchors[i].offset = from;
+                        anchors[j].offset = to;
+                        paired.extend([i, j]);
+                    }
+                }
+            }
+            for (i, mut a) in anchors.into_iter().enumerate() {
+                if paired.contains(&i) {
+                    a.field_label = *label;
+                    save(db, *field, a)?;
+                    continue;
+                }
                 if edit
                     .changes()
                     .first()
@@ -406,7 +549,7 @@ pub(super) fn write(db: &Database, batch: i64, op: &Operation) -> Result<()> {
                 save(db, *field, a)?;
             }
         }
-        Operation::Anchor { field, anchor } => save(db, *field, *anchor)?,
+        Operation::Anchor { field, anchor, .. } => save(db, *field, *anchor)?,
         Operation::Clear { holder } => {
             let mut from = holder.key();
             let mut to = from.clone();
@@ -502,51 +645,97 @@ pub struct Provisional {
     pub mapped_offsets: Vec<u32>,
     pub ties: Vec<Tie>,
     pub relocations: Vec<Relocation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ordinary: bool,
 }
 
 impl KeptEdit {
     pub fn position(&self, offset: u32, right: bool) -> std::result::Result<u32, Invalid> {
         if let Some(p) = &self.provisional {
+            // Prefer the child starting here at a shared boundary. A paired
+            // end instead follows the last selected unit through range().
+            let mut left_end = None;
             for r in &p.relocations {
                 let start = r.old_child_start;
                 let end = start + r.len;
-                if (offset > start || (offset == start && right))
-                    && (offset < end || (offset == end && !right))
-                {
+                if (start..end).contains(&offset) {
                     return Ok(r.new_child_start + (offset - start));
                 }
+                if offset == end && !right {
+                    left_end = Some(r.new_child_start + r.len);
+                }
+            }
+            if let Some(at) = left_end {
+                return Ok(at);
             }
         }
         self.edit.position(offset, right)
     }
 
-    /// A pending change wholly inside a moved child travels with the child.
+    /// Ordinary mapping retains the parts outside the replaced group. Each
+    /// intersected child contributes its own deletion in destination order.
     pub fn map(&self, edit: &Edit) -> std::result::Result<Edit, Invalid> {
-        let Some(p) = &self.provisional else {
+        let Some(p) = self
+            .provisional
+            .as_ref()
+            .filter(|p| !p.relocations.is_empty())
+        else {
             return edit.map(&self.edit, false);
         };
-        if p.relocations.is_empty() {
-            return edit.map(&self.edit, false);
-        }
+        let mut ordinary = edit.changes().to_vec();
         let mut mapped = Vec::new();
-        for c in edit.changes() {
-            if let Some(r) = p
-                .relocations
-                .iter()
-                .find(|r| c.from >= r.old_child_start && c.to <= r.old_child_start + r.len)
-            {
-                mapped.push(Change {
-                    from: r.new_child_start + (c.from - r.old_child_start),
-                    to: r.new_child_start + (c.to - r.old_child_start),
-                    insert: c.insert.clone(),
-                });
-            } else {
-                let single = Edit::new(edit.input_len(), vec![c.clone()])?;
-                mapped.extend_from_slice(single.map(&self.edit, false)?.changes());
+        for c in &mut ordinary {
+            for r in &p.relocations {
+                let start = r.old_child_start;
+                let end = start + r.len;
+                let from = c.from.max(start);
+                let to = c.to.min(end);
+                if from < to || (c.from == c.to && from == to && !c.insert.is_empty()) {
+                    mapped.push(Change {
+                        from: r.new_child_start + (from - start),
+                        to: r.new_child_start + (to - start),
+                        insert: if from == c.from {
+                            std::mem::take(&mut c.insert)
+                        } else {
+                            vec![]
+                        },
+                    });
+                }
             }
         }
-        mapped.sort_by_key(|c| c.from);
+        let rest = Edit::new(edit.input_len(), ordinary)?.map(&self.edit, false)?;
+        mapped.extend_from_slice(rest.changes());
+        mapped.sort_by_key(|c| (c.from, c.to));
         Edit::new(self.edit.output_len(), mapped)
+    }
+
+    fn range(&self, from: u32, to: u32) -> std::result::Result<(u32, u32), Invalid> {
+        if from > to {
+            return self.range(to, from).map(|(a, b)| (b, a));
+        }
+        if !self.provisional.as_ref().is_some_and(|p| {
+            p.relocations
+                .iter()
+                .any(|r| from < r.old_child_start + r.len && to > r.old_child_start)
+        }) {
+            return Ok((self.position(from, false)?, self.position(to, false)?));
+        }
+        let selection = Edit::new(
+            self.edit.input_len(),
+            vec![Change {
+                from,
+                to,
+                insert: vec![],
+            }],
+        )?;
+        let relocated = self.map(&selection)?;
+        match (relocated.changes().first(), relocated.changes().last()) {
+            (Some(first), Some(last)) => Ok((first.from, last.to)),
+            _ => {
+                let at = self.position(from, false)?;
+                Ok((at, at))
+            }
+        }
     }
 }
 
@@ -608,6 +797,7 @@ impl OverlayView<'_> {
             spans,
             ties: vec![],
             relocations: vec![],
+            ordinary: false,
         };
         let units = field.value(&row)?;
         let edit = match compose(&units, &history, &mut p) {
@@ -637,7 +827,7 @@ impl OverlayView<'_> {
         else {
             return Err(Error::Format("Expected logged burst"));
         };
-        if stored != field {
+        if p.ordinary || stored != field {
             return Err(Error::Format("Wrong replay field"));
         }
         let (head, history) = match self.history(overlay, field, Some(p.base_version))? {
@@ -666,7 +856,7 @@ fn resolve_tie(sites: &[Span], site: &Span, anchor: spans::Anchor) -> Option<(u3
     let (ordinal, offset) = site.resolve(anchor)?;
     let prior = sites
         .iter()
-        .take_while(|s| s.base_offset < site.base_offset)
+        .take_while(|s| !std::ptr::eq(*s, site))
         .map(|s| s.slices.len())
         .sum::<usize>();
     Some((ordinal.checked_add(prior.try_into().ok()?)?, offset))
@@ -680,19 +870,19 @@ fn compose(
     if !spans::valid(&p.spans)
         || p.spans
             .windows(2)
-            .any(|w| w[0].base_offset >= w[1].base_offset)
+            .any(|w| w[0].base_offset > w[1].base_offset)
     {
         return Err(Invalid::Invalid);
     }
     let mut changes = Vec::new();
     let mut shift = 0u32;
-    for span in &p.spans {
-        let mut start = span.base_offset;
+    for sites in p.spans.chunk_by(|a, b| a.base_offset == b.base_offset) {
+        let mut start = sites[0].base_offset;
         let mut end = start;
         let mut members = Vec::new();
         let mut erased = BTreeSet::new();
         for kept in history {
-            if let Some(prior) = &kept.provisional {
+            if let Some(prior) = kept.provisional.as_ref().filter(|p| !p.ordinary) {
                 if prior.span_token == p.span_token {
                     return Err(Invalid::Invalid);
                 }
@@ -700,23 +890,27 @@ fn compose(
                     if !(start..=end).contains(&at) {
                         continue;
                     }
-                    let mut other = other.clone();
-                    if let Some(a) = span.anchor
-                        && a.span_token == prior.span_token
-                    {
-                        let (span_ordinal, sub_offset) =
-                            resolve_tie(&prior.spans, &other, a).ok_or(Invalid::Invalid)?;
-                        p.ties.push(Tie {
-                            child: p.span_token,
-                            anchor_burst_id: prior.burst_id.clone(),
-                            span_ordinal,
-                            sub_offset,
-                        });
+                    for span in sites {
+                        if let Some(a) = span.anchor
+                            && a.span_token == prior.span_token
+                            && let Some((span_ordinal, sub_offset)) =
+                                resolve_tie(&prior.spans, other, a)
+                        {
+                            p.ties.push(Tie {
+                                child: p.span_token,
+                                anchor_burst_id: prior.burst_id.clone(),
+                                span_ordinal,
+                                sub_offset,
+                            });
+                        }
                     }
+                    let mut other = other.clone();
                     if let Some(a) = other.anchor
                         && a.span_token == p.span_token
                     {
-                        if let Some((span_ordinal, sub_offset)) = resolve_tie(&p.spans, span, a) {
+                        if let Some((span_ordinal, sub_offset)) =
+                            sites.iter().find_map(|span| resolve_tie(&p.spans, span, a))
+                        {
                             p.ties.push(Tie {
                                 child: prior.span_token,
                                 anchor_burst_id: p.burst_id.clone(),
@@ -731,46 +925,46 @@ fn compose(
                     members.push((prior.span_token, other));
                 }
             } else {
-                // A committed deletion can remove an orphan before its parent
-                // arrives. Filter by identity so equal text cannot be revived.
-                if kept
-                    .edit
-                    .changes()
-                    .iter()
-                    .any(|c| c.from < end && c.to > start && c.from < c.to)
-                {
-                    let visible = visible_group(&members, &erased)?;
-                    for c in kept.edit.changes() {
-                        let from = c.from.saturating_sub(start) as usize;
-                        let to = c.to.saturating_sub(start) as usize;
-                        erased.extend(
-                            visible
-                                .iter()
-                                .take(to)
-                                .skip(from)
-                                .map(|u| (u.token, u.coord)),
-                        );
-                    }
-                }
-                // Ordinary inserts have a unique local position in history.
-                // They participate in ordering without a public token.
+                let visible = visible_group(&members, &erased)?;
+                let mut coord = kept
+                    .provisional
+                    .as_ref()
+                    .and_then(|p| p.spans.first()?.deltas(p.span_token).next())
+                    .map_or(0, |d| d.coord_start);
+                let mut legacy = [0; 16];
+                legacy[..8].copy_from_slice(&kept.version.to_be_bytes());
+                let token = kept.provisional.as_ref().map_or(legacy, |p| p.span_token);
                 for c in kept.edit.changes() {
-                    if c.from == c.to && (start..=end).contains(&c.from) {
-                        let mut local = [0; 16];
-                        local[..8].copy_from_slice(&kept.version.to_be_bytes());
-                        local[8..12].copy_from_slice(&c.from.to_be_bytes());
+                    let from = c.from.saturating_sub(start) as usize;
+                    let to = c.to.saturating_sub(start) as usize;
+                    erased.extend(
+                        visible
+                            .iter()
+                            .take(to)
+                            .skip(from)
+                            .map(|u| (u.token, u.coord)),
+                    );
+                    if !c.insert.is_empty() && (start..=end).contains(&c.from) {
+                        // A current-version insertion between two orphan units
+                        // travels with the unit immediately to its right.
+                        let anchor = visible.get(from).map(|u| spans::Anchor {
+                            span_token: u.token,
+                            coord: u.coord,
+                            side: spans::Side::Before,
+                        });
                         members.push((
-                            local,
+                            token,
                             Span {
                                 base_offset: c.from,
-                                anchor: None,
+                                anchor,
                                 slices: vec![spans::Slice::Surviving {
-                                    coord_start: 0,
+                                    coord_start: coord,
                                     text: c.insert.clone(),
                                 }],
                             },
                         ));
                     }
+                    coord += c.insert.len() as u32;
                 }
             }
             start = kept.edit.position(start, false)?;
@@ -779,10 +973,11 @@ fn compose(
         if end as usize > units.len() {
             return Err(Invalid::Invalid);
         }
-        p.mapped_offsets.push(end);
+        p.mapped_offsets
+            .extend(std::iter::repeat_n(end, sites.len()));
         let mut group: Vec<_> = members.iter().map(|(token, s)| (*token, s)).collect();
         let before = visible_group(&members, &erased)?;
-        group.push((p.span_token, span));
+        group.extend(sites.iter().map(|s| (p.span_token, s)));
         let mut after = spans::layout(&group).ok_or(Invalid::Invalid)?;
         after.retain(|u| !erased.contains(&(u.token, u.coord)));
         let added = u32::try_from(after.len() - before.len()).map_err(|_| Invalid::Limit)?;

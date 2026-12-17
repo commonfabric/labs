@@ -693,6 +693,8 @@ pub enum Reason {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Failure {
+    pub session: u32,
+    pub seq: u64,
     pub request_id: u32,
     pub client_event_id: Vec<u8>,
     pub reason: Reason,
@@ -701,6 +703,8 @@ pub struct Failure {
 impl Failure {
     pub fn encode(&self) -> Result<Vec<u8>> {
         let mut w = Writer::message(43);
+        check(self.seq > 0)?;
+        w.u64(self.seq)?;
         w.u32(self.request_id)?;
         check(self.client_event_id.len() >= 16)?;
         blob(&mut w, &self.client_event_id)?;
@@ -715,12 +719,21 @@ impl Failure {
                 w.u64(bound)?
             }
         }
-        w.finish_message()
+        if self.session == 0 {
+            return w.finish_message();
+        }
+        w.u32(1)?;
+        w.byte(13)?;
+        w.u32(4)?;
+        w.u32(self.session)?;
+        Ok(w.finish_fields())
     }
 
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let (k, mut r) = Reader::message(bytes)?;
         check(k == 43)?;
+        let seq = r.u64()?;
+        check(seq > 0)?;
         let request_id = r.u32()?;
         let client_event_id = read_blob(&mut r)?;
         check(client_event_id.len() >= 16)?;
@@ -730,8 +743,26 @@ impl Failure {
             3 => Reason::BudgetBatchPair(r.u64()?),
             _ => return Err(Error::Encoding),
         };
-        finish(r)?;
+        let mut session = 0;
+        for _ in 0..r.count(65536, 5)? {
+            let tag = r.byte()?;
+            let len = r.u32()?;
+            match tag {
+                13 => {
+                    check(session == 0 && len == 4)?;
+                    session = r.u32()?;
+                    check(session > 0)?;
+                }
+                6 => return Err(Error::Encoding),
+                _ => {
+                    r.take(len as usize)?;
+                }
+            }
+        }
+        r.finish()?;
         Ok(Self {
+            session,
+            seq,
             request_id,
             client_event_id,
             reason,

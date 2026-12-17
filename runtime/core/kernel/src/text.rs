@@ -79,7 +79,7 @@ struct Pending {
 #[derive(Default)]
 pub struct Coalescer {
     next: u32,
-    sites: BTreeMap<u32, Pending>,
+    sites: BTreeMap<u32, Vec<Pending>>,
 }
 
 impl Coalescer {
@@ -96,10 +96,13 @@ impl Coalescer {
             return None;
         }
         let next = self.next.checked_add(insert.len().try_into().ok()?)?;
-        let units = self
-            .sites
-            .get(&base_offset)
-            .map_or(&[][..], |s| s.units.as_slice());
+        // Each attachment has its own visible range at the shared offset.
+        let sites = self.sites.get(&base_offset).map_or(&[][..], Vec::as_slice);
+        let index = sites
+            .iter()
+            .position(|site| site.anchor == anchor)
+            .or_else(|| (anchor.is_none() && sites.len() == 1).then_some(0));
+        let units = index.map_or(&[][..], |i| sites[i].units.as_slice());
         let boundary = |index: u32| {
             let mut visible = 0;
             for (i, (_, value)) in units.iter().enumerate() {
@@ -117,12 +120,17 @@ impl Coalescer {
         if from == to && insert.is_empty() {
             return Some(());
         }
-        let site = self.sites.entry(base_offset).or_default();
-        if site.units.is_empty() {
-            site.anchor = anchor
-        } else if anchor.is_some() && site.anchor != anchor {
-            return None;
-        }
+        let sites = self.sites.entry(base_offset).or_default();
+        let site = match index {
+            Some(i) => &mut sites[i],
+            None => {
+                sites.push(Pending {
+                    anchor,
+                    units: Vec::new(),
+                });
+                sites.last_mut()?
+            }
+        };
         for (_, v) in &mut site.units[from..to] {
             *v = None
         }
@@ -137,35 +145,37 @@ impl Coalescer {
     pub fn spans(&self) -> Vec<Span> {
         self.sites
             .iter()
-            .map(|(&base_offset, s)| {
-                let mut slices = Vec::new();
-                for &(coord, value) in &s.units {
-                    match (slices.last_mut(), value) {
-                        (Some(Slice::Surviving { coord_start, text }), Some(v))
-                            if *coord_start + text.len() as u32 == coord =>
-                        {
-                            text.push(v)
+            .flat_map(|(&base_offset, sites)| {
+                sites.iter().map(move |s| {
+                    let mut slices = Vec::new();
+                    for &(coord, value) in &s.units {
+                        match (slices.last_mut(), value) {
+                            (Some(Slice::Surviving { coord_start, text }), Some(v))
+                                if *coord_start + text.len() as u32 == coord =>
+                            {
+                                text.push(v)
+                            }
+                            (Some(Slice::Deleted { coord_start, len }), None)
+                                if *coord_start + *len == coord =>
+                            {
+                                *len += 1
+                            }
+                            (_, Some(v)) => slices.push(Slice::Surviving {
+                                coord_start: coord,
+                                text: vec![v],
+                            }),
+                            (_, None) => slices.push(Slice::Deleted {
+                                coord_start: coord,
+                                len: 1,
+                            }),
                         }
-                        (Some(Slice::Deleted { coord_start, len }), None)
-                            if *coord_start + *len == coord =>
-                        {
-                            *len += 1
-                        }
-                        (_, Some(v)) => slices.push(Slice::Surviving {
-                            coord_start: coord,
-                            text: vec![v],
-                        }),
-                        (_, None) => slices.push(Slice::Deleted {
-                            coord_start: coord,
-                            len: 1,
-                        }),
                     }
-                }
-                Span {
-                    base_offset,
-                    anchor: s.anchor,
-                    slices,
-                }
+                    Span {
+                        base_offset,
+                        anchor: s.anchor,
+                        slices,
+                    }
+                })
             })
             .collect()
     }
@@ -242,21 +252,46 @@ pub struct Unit {
 /// Orders one shared offset in commit order. Missing parents are virtual
 /// roots shared by all their children. The explicit stack bounds call depth.
 pub fn layout(commits: &[(SpanToken, &Span)]) -> Option<Vec<Unit>> {
-    let mut by_token = BTreeMap::new();
-    for &(token, span) in commits {
-        if by_token.insert(token, span).is_some() {
-            return None;
+    // A token identifies an action. Its coordinate selects the parent
+    // among the action's possibly distinct attachments at this offset.
+    let mut by_token: BTreeMap<SpanToken, Vec<usize>> = BTreeMap::new();
+    for (i, &(token, _)) in commits.iter().enumerate() {
+        by_token.entry(token).or_default().push(i);
+    }
+    #[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+    enum Node {
+        Site(usize),
+        Missing(SpanToken),
+    }
+    let mut parents = BTreeMap::new();
+    type Attachments = BTreeMap<(u32, u32, u32, Side), Vec<Node>>;
+    let mut children: BTreeMap<usize, Attachments> = BTreeMap::new();
+    let mut orphans: BTreeMap<SpanToken, Vec<Node>> = BTreeMap::new();
+    for (index, &(_, span)) in commits.iter().enumerate() {
+        let Some(a) = span.anchor else { continue };
+        let child = Node::Site(index);
+        if let Some(sites) = by_token.get(&a.span_token) {
+            let (parent, (i, offset)) = sites
+                .iter()
+                .find_map(|&j| Some((j, commits[j].1.resolve(a)?)))?;
+            parents.insert(child, Node::Site(parent));
+            children
+                .entry(parent)
+                .or_default()
+                .entry((i, offset, a.coord, a.side))
+                .or_default()
+                .push(child);
+        } else {
+            parents.insert(child, Node::Missing(a.span_token));
+            orphans.entry(a.span_token).or_default().push(child);
         }
     }
     let mut roots = BTreeMap::new();
     let mut groups = Vec::new();
-    type Attachments = BTreeMap<(u32, u32, u32, Side), Vec<SpanToken>>;
-    let mut children: BTreeMap<SpanToken, Attachments> = BTreeMap::new();
-    let mut orphans: BTreeMap<SpanToken, Vec<SpanToken>> = BTreeMap::new();
-    for &(token, span) in commits {
-        let mut root = token;
+    for index in 0..commits.len() {
+        let mut root = Node::Site(index);
         let mut path = BTreeSet::new();
-        while let Some(parent) = by_token.get(&root).and_then(|s| s.anchor) {
+        while let Some(&parent) = parents.get(&root) {
             if let Some(&known) = roots.get(&root) {
                 root = known;
                 break;
@@ -264,7 +299,7 @@ pub fn layout(commits: &[(SpanToken, &Span)]) -> Option<Vec<Unit>> {
             if !path.insert(root) {
                 return None;
             }
-            root = parent.span_token;
+            root = parent;
         }
         if !roots.contains_key(&root) {
             groups.push(root)
@@ -273,41 +308,28 @@ pub fn layout(commits: &[(SpanToken, &Span)]) -> Option<Vec<Unit>> {
         for member in path {
             roots.insert(member, root);
         }
-        if let Some(a) = span.anchor {
-            if let Some(parent) = by_token.get(&a.span_token) {
-                let (i, offset) = parent.resolve(a)?;
-                children
-                    .entry(a.span_token)
-                    .or_default()
-                    .entry((i, offset, a.coord, a.side))
-                    .or_default()
-                    .push(token);
-            } else {
-                orphans.entry(a.span_token).or_default().push(token)
-            }
-        }
     }
     enum Task {
-        Visit(SpanToken),
+        Visit(Node),
         Emit(Unit),
     }
     let mut stack: Vec<_> = groups.into_iter().rev().map(Task::Visit).collect();
     let mut out = Vec::new();
     while let Some(task) = stack.pop() {
-        let token = match task {
+        let index = match task {
             Task::Emit(unit) => {
                 out.push(unit);
                 continue;
             }
-            Task::Visit(t) => t,
+            Task::Visit(Node::Missing(token)) => {
+                stack.extend(orphans.remove(&token)?.into_iter().rev().map(Task::Visit));
+                continue;
+            }
+            Task::Visit(Node::Site(index)) => index,
         };
-        if let Some(roots) = orphans.remove(&token) {
-            stack.extend(roots.into_iter().rev().map(Task::Visit));
-            continue;
-        }
-        let span = by_token.get(&token)?;
+        let (token, span) = commits[index];
         let mut attachments = children
-            .remove(&token)
+            .remove(&index)
             .unwrap_or_default()
             .into_iter()
             .rev()

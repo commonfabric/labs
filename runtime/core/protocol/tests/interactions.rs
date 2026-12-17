@@ -24,6 +24,7 @@ fn c1_interactions() {
     assert_eq!(space_digest(&[12; 1952]).as_slice(), bytes(&v["space"]));
     let mut heads = [[0; 32]; 3];
     let mut target = None;
+    let mut predecessor = None;
     for c in v["accepted"].as_array().unwrap() {
         let f = bytes(&c["hex"]);
         let encoded = match f[5] {
@@ -69,6 +70,18 @@ fn c1_interactions() {
                 let m = Micro::verified(&f, 0, &[8; 32]).unwrap();
                 assert!(Micro::verified(&f, 0, &[9; 32]).is_err());
                 assert_eq!(m.step_bytes, bytes(&c["step"]));
+                use commonfabric_core_ir::plan::Text;
+                use commonfabric_core_protocol::argument::{Argument, encode_arguments};
+                let value = match (m.burst_slot, m.burst_seq) {
+                    (1, 1) => "abc",
+                    (1, 2) => "d",
+                    (2, 1) => "XYZ",
+                    (2, 2) => "!",
+                    _ => unreachable!(),
+                };
+                let arg =
+                    Argument::Text(Text::from_utf16(&value.encode_utf16().collect::<Vec<_>>()));
+                assert_eq!(m.step_bytes, encode_arguments(&[(1, arg)].into()).unwrap());
                 let slot = m.burst_slot as usize;
                 let head = &mut heads[slot];
                 let trace = |seq: u16| {
@@ -80,6 +93,12 @@ fn c1_interactions() {
                         .unwrap()
                 };
                 if let Some(o) = &m.opening {
+                    assert!(o.target.owning_row.is_some());
+                    assert_eq!(o.after_burst_id, predecessor);
+                    if let Some(t) = &target {
+                        assert_eq!(&o.target, t);
+                    }
+                    predecessor = Some(o.burst_id);
                     target = Some(o.target.clone());
                     *head = o.initial_head(anchor, sha256).unwrap();
                     assert_eq!(head.as_slice(), bytes(&trace(0)["head"]));
@@ -89,7 +108,25 @@ fn c1_interactions() {
                 assert_eq!(head.as_slice(), bytes(&trace(m.burst_seq)["head"]));
                 m.encode().unwrap()
             }
-            43 => Failure::decode(&f).unwrap().encode().unwrap(),
+            43 => {
+                let failure = Failure::decode(&f).unwrap();
+                assert_eq!(failure.session, 3);
+                assert_eq!(
+                    commonfabric_core_protocol::session::Routing::decode(&f)
+                        .unwrap()
+                        .session,
+                    3
+                );
+                assert_eq!(
+                    failure.seq,
+                    match failure.reason {
+                        Reason::ExpiredBurst(_) => 1,
+                        Reason::StaleRender => 2,
+                        Reason::BudgetBatchPair(_) => 3,
+                    }
+                );
+                failure.encode().unwrap()
+            }
             _ => {
                 let msg = Signed::decode(&f).unwrap();
                 let payload = msg.payload(anchor, target.as_ref(), sha256).unwrap();
@@ -185,4 +222,47 @@ fn c1_interactions() {
             c["name"]
         );
     }
+}
+
+#[test]
+fn call_18_restore_evidence_and_settled_stale_render() {
+    use commonfabric_core_protocol::{
+        outcome::{Disposition, Outcome, Reason, ReasonClass},
+        outcome_query::{RestoreGeneration, Settled, SettledState},
+    };
+    let mut reply = Settled {
+        seq: 9,
+        request_id: 7,
+        state: SettledState::NotRecorded {
+            trimmed_before_ms: -1,
+        },
+    };
+    for restore in [
+        None,
+        Some(RestoreGeneration {
+            generation: 5,
+            journal_gap_gen: None,
+        }),
+        Some(RestoreGeneration {
+            generation: 5,
+            journal_gap_gen: Some(3),
+        }),
+    ] {
+        let encoded = reply.encode_with_restore(restore).unwrap();
+        assert_eq!(
+            Settled::decode_with_restore(&encoded),
+            Some((reply.clone(), restore))
+        );
+        assert_eq!(Settled::decode(&encoded), Some(reply.clone()));
+    }
+    reply.state = SettledState::Found(Outcome {
+        event: Some(vec![1; 32]),
+        request: None,
+        generation: 5,
+        disposition: Disposition::Refused {
+            reason: Reason::new(ReasonClass::StaleRender),
+        },
+        observation: None,
+    });
+    assert_eq!(Settled::decode(&reply.encode().unwrap()), Some(reply));
 }
