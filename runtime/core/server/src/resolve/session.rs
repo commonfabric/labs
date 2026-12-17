@@ -311,9 +311,15 @@ impl Visible {
         Some(fields)
     }
 
-    fn insert(&mut self, key: (Source, Identifier), fields: References) {
+    fn insert(
+        &mut self,
+        key: (Source, Identifier),
+        fields: References,
+        delivered: &mut Vec<Identifier>,
+    ) {
         for &id in std::iter::once(&key.1).chain(fields.values().flatten()) {
             *self.counts.entry(id).or_default() += 1;
+            delivered.push(id);
         }
         self.rows.insert(key, fields);
     }
@@ -321,6 +327,7 @@ impl Visible {
     fn edits(
         &mut self,
         input: &mut commonfabric_core_protocol::wire::Reader<'_>,
+        delivered: &mut Vec<Identifier>,
     ) -> commonfabric_core_protocol::Result<()> {
         use commonfabric_core_protocol::payload::{Edit, Field, read_edits};
         for ((view, slot), edits) in read_edits::<Field>(input)? {
@@ -334,7 +341,7 @@ impl Visible {
                     Edit::Place { id, .. } => {
                         let key = (source, *id.as_bytes());
                         if !self.rows.contains_key(&key) {
-                            self.insert(key, Default::default());
+                            self.insert(key, Default::default(), delivered);
                         }
                     }
                     Edit::Update {
@@ -364,7 +371,7 @@ impl Visible {
                                 }
                             }
                         }
-                        self.insert(key, refs);
+                        self.insert(key, refs, delivered);
                     }
                 }
             }
@@ -372,7 +379,12 @@ impl Visible {
         Ok(())
     }
 
-    fn apply(&mut self, bytes: &[u8], delta: bool) -> commonfabric_core_protocol::Result<()> {
+    fn apply(
+        &mut self,
+        bytes: &[u8],
+        delta: bool,
+        delivered: &mut Vec<Identifier>,
+    ) -> commonfabric_core_protocol::Result<()> {
         use commonfabric_core_protocol::{
             Error,
             payload::{MAX_ITEMS, optional, stored},
@@ -385,7 +397,7 @@ impl Visible {
         for _ in 0..input.count(MAX_ITEMS, 1)? {
             let tag = if delta { input.byte()? } else { 0 };
             if tag == 3 {
-                self.edits(&mut input)?;
+                self.edits(&mut input, delivered)?;
                 continue;
             }
             let key = (Source::Relation(input.u32()?), input.fixed()?);
@@ -411,10 +423,10 @@ impl Visible {
                     }
                 }
             }
-            self.insert(key, fields);
+            self.insert(key, fields, delivered);
         }
         if !delta && !input.remaining().is_empty() {
-            self.edits(&mut input)?;
+            self.edits(&mut input, delivered)?;
         }
         input.finish()
     }
@@ -422,6 +434,7 @@ impl Visible {
 
 impl SessionIds {
     pub(crate) fn target(&mut self, space: Identifier, sub: u32, instance: Identifier) {
+        self.sent(space, instance);
         if let Some(view) = self.live.get_mut(&(space, sub)) {
             view.instance = Some(instance);
         }
@@ -475,6 +488,7 @@ impl SessionIds {
         match message {
             ServerMessage::First(m) => {
                 let table = &m.dictionaries.identifiers;
+                let mut delivered = Vec::new();
                 let mut view = Visible {
                     instance: first_target(table)
                         .filter(|(actual, _)| *actual == space)
@@ -485,13 +499,22 @@ impl SessionIds {
                         .collect(),
                     ..Default::default()
                 };
+                if let Some(instance) = view.instance {
+                    delivered.push(instance);
+                }
+                delivered.extend(view.mounts.iter().copied());
                 for rows in [&m.rows, &m.support_rows] {
-                    if view.apply(rows, false).is_err() {
-                        view.mounts.extend(
-                            commonfabric_core_abi::resolve::released_rows(rows, false)
-                                .unwrap_or_default(),
-                        );
+                    if view.apply(rows, false, &mut delivered).is_err() {
+                        for id in commonfabric_core_abi::resolve::released_rows(rows, false)
+                            .unwrap_or_default()
+                        {
+                            view.mounts.insert(id);
+                            delivered.push(id);
+                        }
                     }
+                }
+                for id in delivered {
+                    self.sent(space, id);
                 }
                 self.live.insert((space, m.sub_id), view);
             }
@@ -501,6 +524,7 @@ impl SessionIds {
                     .is_empty()
                     .then(|| released_mounts(table, true))
                     .flatten();
+                let mut delivered = Vec::new();
                 for (index, delta) in m.deltas.iter().enumerate() {
                     if let Some(view) = self.live.get_mut(&(space, delta.sub_id)) {
                         if let Some(range) = policies.get(index) {
@@ -511,19 +535,27 @@ impl SessionIds {
                                 let mut single = 1u32.to_le_bytes().to_vec();
                                 single.extend(policy);
                                 if let Some(ids) = released_mounts(&single, true) {
+                                    delivered.extend(ids.iter().copied());
                                     view.mounts = ids.into_iter().collect();
                                 }
                             }
                         } else if let Some(ids) = &mounts {
+                            delivered.extend(ids.iter().copied());
                             view.mounts = ids.iter().copied().collect();
                         }
-                        if view.apply(&delta.delta, true).is_err() {
-                            view.mounts.extend(
+                        if view.apply(&delta.delta, true, &mut delivered).is_err() {
+                            for id in
                                 commonfabric_core_abi::resolve::released_rows(&delta.delta, true)
-                                    .unwrap_or_default(),
-                            );
+                                    .unwrap_or_default()
+                            {
+                                view.mounts.insert(id);
+                                delivered.push(id);
+                            }
                         }
                     }
+                }
+                for id in delivered {
+                    self.sent(space, id);
                 }
                 for reply in &m.replies {
                     if let Outcome::Receipt(receipt) = &reply.kind
@@ -687,5 +719,31 @@ mod visibility_tests {
         assert!(ids.contains(space, instance));
         ids.end(space, 1);
         assert!(!ids.contains(space, instance));
+    }
+
+    #[test]
+    fn recently_delivered_targets_remain_permitted_after_unsubscribe() {
+        let space = [1; 32];
+        let instance = [3; 32];
+        let mut ids = SessionIds::default();
+        ids.delivery(
+            space,
+            &ServerMessage::First(FirstMessage {
+                seq: 1,
+                sub_id: 1,
+                request_id: 1,
+                positions: Positions {
+                    space: 1,
+                    user: None,
+                },
+                dictionaries: Default::default(),
+                rows: vec![],
+                support_rows: vec![],
+                changes: None,
+            }),
+        );
+        ids.target(space, 1, instance);
+        ids.end(space, 1);
+        assert!(ids.contains(space, instance));
     }
 }
