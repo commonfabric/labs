@@ -471,17 +471,22 @@ impl Live {
                 refusal?
             }
         };
+        let positions = self.core.store().reader()?.read(|s| s.image_positions())?;
         if branch.is_none()
             && matches!(m.handler, 1..=8 | 19 | 20)
             && matches!(receipt.disposition, call::Disposition::Committed { .. })
         {
-            super::restore::capture(self.core.store(), self.instance)?;
+            if verb == SpaceVerbId::Leave {
+                super::restore::Journal::append(
+                    &mut self.application.journal,
+                    self.core.store(),
+                    positions.batch,
+                )?;
+            } else {
+                super::restore::capture(self.core.store(), self.instance)?;
+            }
         }
-        self.position = self
-            .core
-            .store()
-            .reader()?
-            .read(|s| Ok(s.image_positions()?.space_position + 1))?;
+        self.position = positions.space_position + 1;
         Ok(Outcome::Receipt(Box::new(receipt)))
     }
 
@@ -528,9 +533,20 @@ impl Live {
                         time,
                     )?);
                 }
-                Ok(self
-                    .core
-                    .invoke(&ReviewCrypto, session, key, verb, evidence.as_ref(), time)?)
+                let writer = if verb.id() == SpaceVerbId::Leave {
+                    self.application.writer_turn(self.core.store())?
+                } else {
+                    None
+                };
+                Ok(self.core.invoke_in(
+                    &ReviewCrypto,
+                    session,
+                    key,
+                    verb,
+                    evidence.as_ref(),
+                    time,
+                    writer,
+                )?)
             }
             6 if m.evidence.as_deref().is_some_and(|b| {
                 commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()

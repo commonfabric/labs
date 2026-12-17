@@ -101,9 +101,9 @@ pub(super) fn local_fields(plan: &ExecutablePlan, relation: RelationId) -> bool 
         .all(|field| field.relation != relation)
 }
 
-/// A member collection supplied by a binding or a field can reach
-/// arbitrary rows. Follow view and query references from this request
-/// so an unrelated member list does not disable a local index.
+/// A typed Members binding reads its own interface index. Indirect fields
+/// and other bindings can reach arbitrary rows. Follow view references so
+/// an unrelated list does not disable a local index.
 fn sources<'a>(
     plan: &'a ExecutablePlan,
     inputs: impl IntoIterator<Item = &'a ViewInput>,
@@ -115,6 +115,15 @@ fn sources<'a>(
             continue;
         }
         match input {
+            ViewInput::Members {
+                collection: CollectionSource::Binding { input },
+                ..
+            } if matches!(
+                plan.types[plan.inputs.get(input)?.ty.0 as usize],
+                TypeDef::Reference {
+                    kind: RefKind::Members { .. }
+                }
+            ) => {}
             ViewInput::Members {
                 collection: CollectionSource::Binding { .. } | CollectionSource::Field { .. },
                 ..
@@ -430,14 +439,24 @@ pub(super) fn handler(
     }
     let mut mandatory = arguments.iter().copied().collect::<BTreeSet<_>>();
     include_type_targets(plan, parameters, &mut mandatory)?;
-    if reviewed {
-        // Review selects the owning row from the mounted image with live
-        // controls. The writer can also inspect rows outside that window.
-        let root = crate::http::root_view(plan)?;
-        mandatory.extend(view(plan, root, &[], None, &BTreeMap::new())?.relations);
-    }
     for query in &effects.reads.queries {
         mandatory.extend(sources(plan, &plan.queries.get(query)?.inputs)?);
+    }
+    // A relation used solely by the review can use the mounted view's
+    // index. Keep the complete relation for every independent writer use.
+    let mut windows = BTreeMap::new();
+    if reviewed {
+        let root = crate::http::root_view(plan)?;
+        let display = view(plan, root, &[], None, &projected_windows(plan))?;
+        windows = display.windows;
+        windows.retain(|r, w| {
+            w.first.is_none()
+                && w.rows.is_some()
+                && !mandatory.contains(r)
+                && !relations.contains(r)
+                && !effects.creates.contains(r)
+        });
+        mandatory.extend(display.relations);
     }
     let mut seeks = commonfabric_core_exec::eval::indexed::handler_seeks(plan, handler)?;
     seeks.retain(|(r, _)| {
@@ -452,7 +471,7 @@ pub(super) fn handler(
         seeks,
         appends: effects.creates.difference(&relations).copied().collect(),
         relations,
-        windows: Default::default(),
+        windows,
         search: None,
     })
 }
@@ -519,7 +538,14 @@ pub(super) fn loaded(
     // Configured roots use an explicit binding table and own every author
     // partition. Owner-scoped event and posting indexes cannot cover them.
     if let Some(inputs) = inputs {
-        relations.extend(inputs.iter().map(|[_, r, _]| RelationId(*r)));
+        // An installation also carries its providers' singleton bindings.
+        // Their relation numbers belong to those providers' plans.
+        relations.extend(
+            inputs
+                .iter()
+                .filter(|[input, _, _]| plan.inputs.contains_key(&InputId(*input)))
+                .map(|[_, r, _]| RelationId(*r)),
+        );
         relations.extend(seeks.iter().map(|(r, _)| *r));
         relations.extend(&appends);
         relations.extend(search.map(|(_, r)| r));
@@ -817,6 +843,16 @@ fn scanned(
                 } => {
                     named.insert(*relation);
                 }
+                RelationSource::Interface {
+                    collection: CollectionSource::Binding { input },
+                    ..
+                } if configured
+                    && matches!(
+                        plan.types[plan.inputs.get(input)?.ty.0 as usize],
+                        TypeDef::Reference {
+                            kind: RefKind::Members { .. }
+                        }
+                    ) => {}
                 RelationSource::Interface { .. } => return None,
             }
         }

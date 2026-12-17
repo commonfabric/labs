@@ -88,53 +88,7 @@ async fn xspace_61_downgrade_ends_only_the_members_window() {
     server.stop().await;
 }
 
-use commonfabric_core_identity::{session_anchor, sha256};
-use commonfabric_core_protocol::interaction as wire;
-
-async fn authenticate(
-    s: &mut Socket,
-    server: &Server,
-    challenge: &[u8],
-    slot: u16,
-    signer: u8,
-    live: bool,
-) -> wire::Session {
-    let Control::Challenge {
-        nonce, identity, ..
-    } = Control::decode(challenge).unwrap()
-    else {
-        panic!("challenge")
-    };
-    let client_nonce = [11; 16];
-    let open = Control::Open(Open {
-        kind: ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
-            formats: vec![1],
-            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
-        }),
-        understands: if live {
-            vec!["base".into(), "d52".into(), "live-edits".into()]
-        } else {
-            vec!["base".into(), "d52".into()]
-        },
-        requires: vec![],
-        client_nonce,
-        signing_key: key(signer).did().to_string(),
-        signature: key(signer)
-            .try_sign(&open_bytes(&nonce, &identity, &server.addr.to_string()))
-            .unwrap()
-            .to_vec(),
-        chain: vec![],
-        scope: None,
-        client: None,
-    });
-    let binding = wire::Session::decode(&exchange(s, open.encode().unwrap()).await).unwrap();
-    assert_eq!(binding.session_slot, slot);
-    assert_eq!(
-        binding.session_anchor,
-        session_anchor(&identity, &nonce, &client_nonce, key(signer).public_key())
-    );
-    binding
-}
+include!("support/signed.rs");
 
 #[tokio::test]
 async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isolated() {
@@ -835,30 +789,6 @@ async fn installing_saves_require_a_signed_invocation() {
     assert_eq!(exchange(&mut s, raw).await[5], 19);
     drop(s);
     server.stop().await;
-}
-
-async fn signed_socket(server: &Server) -> (Socket, wire::Session) {
-    signed_socket_as(server, 1).await
-}
-
-async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session) {
-    socket_features(server, signer, true).await
-}
-async fn socket_features(server: &Server, signer: u8, live: bool) -> (Socket, wire::Session) {
-    let mut request = format!("ws://{}/ws", server.addr)
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
-    let (inner, _) = connect_async(request).await.unwrap();
-    let mut s = Socket {
-        inner,
-        instance: [0; 32],
-    };
-    let challenge = receive(&mut s).await;
-    let a = authenticate(&mut s, server, &challenge, 0, signer, live).await;
-    (s, a)
 }
 
 async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32] {

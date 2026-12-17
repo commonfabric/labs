@@ -491,6 +491,11 @@ impl Read {
             let mut dependencies = BTreeSet::new();
             let mut scan = None;
             let mut evaluate = |named, scan: &mut Option<super::TextRead>| {
+                if delta {
+                    crate::directory::measurement::record(
+                        crate::directory::measurement::Observation::Refresh(live.core.space_id()),
+                    );
+                }
                 let mut projection =
                     live.projection_of(peer, self.instance, &installed, skip, named, &windows)?;
                 if !self.preview.is_empty() {
@@ -918,6 +923,8 @@ impl Read {
         self.dependencies = dependencies;
         self.positions = positions;
         self.recipient = next;
+        self.recipient
+            .share_views(sub, &mut live.application.last_view.borrow_mut());
         Some(Released::Ready(bytes))
     }
 

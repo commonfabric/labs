@@ -344,6 +344,27 @@ mod routing;
 mod views;
 mod work;
 
+/// Optional observation points for isolated end-to-end work measurements.
+#[doc(hidden)]
+pub mod measurement {
+    pub enum Observation {
+        Rows(usize),
+        DisclosureChanged,
+        Message(u8),
+        Verify,
+        Wake(super::SpaceId),
+        Refresh(super::SpaceId),
+        Checkpoint(usize),
+    }
+    pub static OBSERVER: std::sync::OnceLock<fn(Observation)> = std::sync::OnceLock::new();
+
+    pub(crate) fn record(event: Observation) {
+        if let Some(f) = OBSERVER.get() {
+            f(event)
+        }
+    }
+}
+
 pub(crate) mod restore;
 pub use create::{CompositionPolicy, CreationPolicy, Directory};
 pub(crate) use routing::{DeliveryQueue, Peer};

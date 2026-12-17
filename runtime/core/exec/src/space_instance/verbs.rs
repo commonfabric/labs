@@ -30,6 +30,32 @@ impl SpaceInstance {
         evidence: Option<&ReviewEvidence>,
         now_ms: i64,
     ) -> binding::Result<Outcome> {
+        self.invoke_in(
+            crypto,
+            session,
+            client_event_id,
+            verb,
+            evidence,
+            now_ms,
+            None,
+        )
+    }
+
+    /// A directory can lend its active admission and sequencer for this turn.
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_in(
+        &mut self,
+        crypto: &dyn SessionCrypto,
+        session: Session,
+        client_event_id: &[u8],
+        verb: SpaceVerb,
+        evidence: Option<&ReviewEvidence>,
+        now_ms: i64,
+        writer: Option<(
+            &mut commonfabric_core_store::events::ReadAdmission,
+            &mut commonfabric_core_store::sequencer::SequencerState,
+        )>,
+    ) -> binding::Result<Outcome> {
         use commonfabric_core_store::{events::EventTarget, space::AdminChange};
         let actor = session.principal;
         let id = verb.id();
@@ -80,7 +106,25 @@ impl SpaceInstance {
             return Ok(previous);
         }
         let digest = verb.args_digest();
-        let call = self.invocation(actor, id, Some(client_event_id), digest, now_ms)?;
+        let (call, state) = if let Some((admission, state)) = writer {
+            let call = self.admit_call(
+                actor,
+                id as u32,
+                Some(client_event_id),
+                digest,
+                now_ms,
+                admission,
+            )?;
+            // The exclusive borrow lasts through settlement. There can be
+            // no competing admission before this method returns.
+            admission.release(&call.entry);
+            (call, Some(state))
+        } else {
+            (
+                self.invocation(actor, id, Some(client_event_id), digest, now_ms)?,
+                None,
+            )
+        };
         let decision = if verb == SpaceVerb::Leave {
             self.check(session, verb, None).map(|_| None)
         } else if !role.is_owner() {
@@ -110,7 +154,7 @@ impl SpaceInstance {
         if let SpaceVerb::Invite(args) = verb {
             return self.issue(&call, actor, args, review);
         }
-        let result = call.submit(&mut self.store, review, None, |tx| {
+        let result = call.submit_in(&mut self.store, review, None, state, |tx| {
             match verb {
                 SpaceVerb::Grant(s, r) => tx.set_member(s, Some(r))?,
                 SpaceVerb::Revoke(s) => tx.set_member(s, None)?,

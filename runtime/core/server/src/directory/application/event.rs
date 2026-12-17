@@ -117,6 +117,19 @@ impl Live {
         settings: &CreationPolicy,
         prefix: &Prefix,
     ) -> Option<(RelationKey, Row)> {
+        self.prepare_setter(peer, m, settings, prefix)?
+            .1
+            .upserts
+            .pop()
+    }
+
+    fn prepare_setter(
+        &self,
+        peer: &Peer,
+        m: &EventMessage,
+        settings: &CreationPolicy,
+        prefix: &Prefix,
+    ) -> Option<(QueuedEvent, EventOverlay)> {
         let (instance, installed, handler, role) = self.authorize(peer, m, None)?;
         let actor = peer.session.principal;
         let plan = &installed.plan;
@@ -132,7 +145,9 @@ impl Live {
             || !plan.rules.is_empty()
             || !plan.effects.is_empty()
             || !plan.sub_plans.is_empty()
-            || !plan.policies.is_empty()
+            // Reviewed siblings can disclose a public setter's value. The
+            // setter itself must pass verification and the public-row check.
+            || plan.policies.values().any(|p| p.condition(atom_kind::REVIEWED_HANDLER).is_none())
             || !plan.interface.requires.is_empty()
             || plan.inputs.values().any(|i| i.wish.is_some())
             || plan.interface.reviewed_writers.contains(&handler)
@@ -187,7 +202,7 @@ impl Live {
             admitted_at_ms: time as i64,
             random_seed: [0; 32],
         };
-        let (mut overlay, requests, effects) =
+        let (overlay, requests, effects) =
             binding::Reader::with_snapshot(&self.reader, time / 1000, || {
                 self.execution().prepare(
                     Input::Verb(peer, &message, role, Some(settings)),
@@ -207,7 +222,7 @@ impl Live {
         {
             return None;
         }
-        overlay.upserts.pop()
+        Some((queued, overlay))
     }
 
     /// Installs the net row keys only after the sequencer has synced the batch.
@@ -724,6 +739,46 @@ impl Live {
             settings.configure(&mut self.core);
         }
         self = self.with_ingress(settings)?;
+        let mut prefix = Prefix::new();
+        let mut paired = None;
+        if let Some(edit) = peer.verified.paired(message) {
+            if branch.is_some()
+                || !installed.plan.interface.reviewed_writers.contains(&handler)
+                || !installed.plan.interface.listing_reads.is_empty()
+                || installed.plan.relations.values().any(|r| r.allow_skip)
+            {
+                return Ok((self, rejected(ReasonClass::Invalid), None));
+            }
+            let Some((mut queued, overlay)) = self.prepare_setter(peer, &edit, settings, &prefix)
+            else {
+                return Ok((self, rejected(ReasonClass::Invalid), None));
+            };
+            let edit_target = EventTarget {
+                instance,
+                handler: edit.handler,
+                owning_row: None,
+            };
+            let held = self.application.reserved()?;
+            match held.admit(
+                actor,
+                edit_target,
+                Some(edit.client_event_id.clone()),
+                edit.created_at_ms as i64,
+                time,
+            )? {
+                Some(Admission::New(entry)) => {
+                    queued.ingress = entry.ingress();
+                    held.release(&entry);
+                    queued.admitted_at_ms = time;
+                    getrandom::fill(&mut queued.random_seed)?;
+                    let (key, row) = &overlay.upserts[0];
+                    prefix.insert((*key, row.id), row.clone());
+                    paired = Some((queued, overlay));
+                }
+                _ => return Ok((self, rejected(ReasonClass::Invalid), None)),
+            }
+            self = self.with_ingress(settings)?;
+        }
         let Some(decision) = self.application.reserved()?.admit(
             actor,
             target,
@@ -856,6 +911,19 @@ impl Live {
                     Err(ReasonClass::Budget)
                 } else if missing_evidence || branch.is_some() && message.evidence.is_some() {
                     Err(ReasonClass::Evidence)
+                } else if paired.is_some() {
+                    binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
+                        execution.prepare(
+                            Input::Verb(peer, message, required, Some(settings)),
+                            &installed,
+                            instance,
+                            handler,
+                            &queued,
+                            registry,
+                            true,
+                            Some(&prefix),
+                        )
+                    })?
                 } else {
                     execution.run(
                         Input::Verb(peer, message, required, Some(settings)),
@@ -986,8 +1054,14 @@ impl Live {
                         // How much a handler wrote depends on what it read
                         // (LABEL-34). A caller who may not learn whether the
                         // event committed does not learn why it did not.
+                        let consumes_claim = overlay
+                            .0
+                            .plane_records
+                            .iter()
+                            .any(|p| matches!(p, PlaneRecord::ConsumedClaim { .. }));
                         let mut decision = overlay.0.commit_decision.clone();
-                        let report = match commit(
+                        let report = match commit_batch(
+                            paired,
                             &mut store,
                             &mut self.application.sequencing,
                             registry,
@@ -1013,6 +1087,15 @@ impl Live {
                             }
                             report => report?,
                         };
+                        if consumes_claim
+                            && report.outcomes.last().is_some_and(|(_, o)| o.applied())
+                        {
+                            crate::directory::restore::Journal::append(
+                                &mut self.application.journal,
+                                &store,
+                                report.durable.batch,
+                            )?;
+                        }
                         let store = Self::install_batch(
                             &mut self.engine,
                             &mut self.application,
@@ -1020,7 +1103,7 @@ impl Live {
                             &report,
                         )?;
                         let Some((_, EventOutcome::Invocation { receipt, .. })) =
-                            report.outcomes.into_iter().next()
+                            report.outcomes.into_iter().last()
                         else {
                             return Err("Missing application receipt".into());
                         };
@@ -1131,7 +1214,7 @@ impl Live {
         Ok(message)
     }
 
-    fn filter_receipt(
+    pub(in crate::directory) fn filter_receipt(
         &mut self,
         peer: &Peer,
         m: &EventMessage,
@@ -1544,11 +1627,37 @@ impl Execution<'_> {
                 } else {
                     None
                 };
-                live.projection_of(peer, instance, installed, share, named, &Default::default())
+                let windows = named
+                    .iter()
+                    .flat_map(super::reads::Named::window_relations)
+                    .collect();
+                live.projection_of(peer, instance, installed, share, named, &windows)
             }
             None => self.project_for(actor, peer, instance, installed, false),
         }
         .ok_or(ReasonClass::NotFound)?;
+        if let Some(rows) = prefix {
+            if !projection.seeks.is_empty()
+                || !projection.borrowed.is_empty()
+                || !projection.external_fields.is_empty()
+            {
+                return Err(ReasonClass::Invalid);
+            }
+            client::update_rows(
+                &mut projection.world,
+                &projection.policy,
+                plan,
+                rows.iter()
+                    .map(|((key, _), row)| client::ConfirmedRow {
+                        relation: key.relation,
+                        row: row.clone().into(),
+                    })
+                    .collect(),
+                &Default::default(),
+                &projection.labels.public(),
+                &Default::default(),
+            )?;
+        }
         let mut template = None;
         if reviewed && let Input::Verb(peer, message, ..) = input {
             // An exported verb invocation does not carry a mounted binding.
@@ -1585,25 +1694,6 @@ impl Execution<'_> {
             mut contextual,
             ..
         } = projection;
-        if let Some(rows) = prefix {
-            if !seeks.is_empty() || !borrowed.is_empty() || !external_fields.is_empty() {
-                return Err(ReasonClass::Invalid);
-            }
-            client::update_rows(
-                &mut world,
-                &policy,
-                plan,
-                rows.iter()
-                    .map(|((key, _), row)| client::ConfirmedRow {
-                        relation: key.relation,
-                        row: row.clone().into(),
-                    })
-                    .collect(),
-                &Default::default(),
-                &labels.public(),
-                &Default::default(),
-            )?;
-        }
         if let Some(request) = &self.request {
             request
                 .bind(&mut world, &mut labels)
@@ -3460,6 +3550,29 @@ fn commit(
     (overlay, requests, effects): Prepared,
     caller: Option<(&Peer, Option<&EventMessage>, u64)>,
 ) -> binding::Result<BatchReport> {
+    commit_batch(
+        None,
+        store,
+        sequencing,
+        registry,
+        plan,
+        queued,
+        (overlay, requests, effects),
+        caller,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_batch(
+    paired: Option<(QueuedEvent, EventOverlay)>,
+    store: &mut Store,
+    sequencing: &mut super::Sequencing,
+    registry: &Registry,
+    plan: Option<&ExecutablePlan>,
+    queued: QueuedEvent,
+    (overlay, requests, effects): Prepared,
+    caller: Option<(&Peer, Option<&EventMessage>, u64)>,
+) -> binding::Result<BatchReport> {
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
     if !effects.file_labels.is_empty() {
@@ -3536,19 +3649,27 @@ fn commit(
         .or_else(|| effects.refused_writer.clone());
     let signed = caller.and_then(|(peer, message, _)| peer.verified.invocation_proof(message?));
     let mut prepare = text.prepare();
+    let mut events = vec![];
+    let paired_ingress = paired.as_ref().map(|(e, _)| e.ingress);
+    let mut first = paired.map(|(event, overlay)| {
+        events.push(event);
+        overlay
+    });
+    events.push(queued);
+    let mut signatures = BTreeMap::new();
+    let mut signer_keys = BTreeMap::new();
+    if let Some(proof) = signed {
+        for event in &events {
+            signatures.insert(event.ingress, proof.signature.clone());
+            signer_keys.insert(event.ingress, Box::new(proof.key));
+        }
+    }
     let report = check.submit(
         &mut sequencer,
-        vec![queued],
+        events,
         BatchOptions {
-            signatures: signed
-                .as_ref()
-                .map(|proof| (ingress, proof.signature.clone()))
-                .into_iter()
-                .collect(),
-            signer_keys: signed
-                .map(|proof| (ingress, Box::new(proof.key)))
-                .into_iter()
-                .collect(),
+            signatures,
+            signer_keys,
             remote_basis: effects.basis.clone(),
             derive: Some(&mut prepare),
             write_plane: Some(Box::new(|writer, records| {
@@ -3559,6 +3680,10 @@ fn commit(
                     if records != [PlaneRecord::ConsumedClaim { claim: *id }] {
                         return Err(binding::Error::Format("Mismatched claim"));
                     }
+                    if let Some(first) = paired_ingress {
+                        writer.record_reviewed_origin(first)?;
+                    }
+                    writer.record_reviewed_origin(ingress)?;
                     labels
                         .consume_in_batch(writer, ConsumedClaim { class: 0, id: *id })
                         .map_err(|_| binding::Error::Format("Cannot consume review nonce"))?;
@@ -3573,6 +3698,9 @@ fn commit(
                     ));
                 }
                 if let Some(proof) = proof {
+                    if let Some(first) = paired_ingress {
+                        writer.record_provenance(first, &proof)?;
+                    }
                     writer.record_provenance(ingress, &proof)?;
                 }
                 if let Some((peer, _, _)) = caller {
@@ -3590,6 +3718,14 @@ fn commit(
         },
         |_, view| {
             let at = now().max(time as u64);
+            if let Some(edit) = first.take() {
+                if caller
+                    .is_none_or(|(peer, _, _)| !peer.active() || peer.verified.live(at).is_err())
+                {
+                    return Err(binding::Error::Format("Expired paired writer"));
+                }
+                return Ok((edit, vec![]));
+            }
             if let Some((peer, message, generation)) = caller
                 && let Some(reason) = writer_refusal(
                     peer.active() && peer.verified.live(at).is_ok(),
@@ -3631,7 +3767,7 @@ fn commit(
         },
     );
     if let (Ok(batch), Some((id, _)), Some((peer, _, _))) = (&report, claims, caller)
-        && batch.accepted == 1
+        && batch.outcomes.last().is_some_and(|(_, o)| o.applied())
         && let Ok(mut reviews) = peer.reviews.lock()
     {
         reviews.remove(&crate::auth::hex(&id));

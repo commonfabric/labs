@@ -24,6 +24,8 @@ pub(super) struct Restore {
     pub authority: Vec<AuthorityRecord>,
     pub revocations: Vec<Vec<u8>>,
     attempts: Vec<Attempt>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    streaming: bool,
     retry_ingresses: std::collections::BTreeSet<i64>,
 }
 
@@ -279,6 +281,20 @@ fn capture_plane(db: &Connection, log: &Connection) -> HostResult<()> {
 }
 
 fn capture_retries(db: &Connection, log: &Connection, instance: [u8; 32]) -> HostResult<()> {
+    if db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='reviewed_origins')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        let mut query = db.prepare(
+            "SELECT ingress,principal,target,retry_key,batch,outcome
+            FROM reviewed_origins JOIN events USING(ingress)",
+        )?;
+        let mut rows = query.query([])?;
+        while let Some(row) = rows.next()? {
+            Origin::read(row)?.capture(log)?;
+        }
+    }
     let mut query = db.prepare(
         "SELECT ingress,principal,target,retry_key,batch,outcome FROM events
         WHERE retry_key IS NOT NULL AND outcome IS NOT NULL AND substr(target,1,32)=?",
@@ -362,6 +378,15 @@ fn capture_changes(
     instance: [u8; 32],
     authority: &[AuthorityRecord],
 ) -> HostResult<()> {
+    capture_records(db, log, authority)?;
+    capture_retries(db, log, instance)
+}
+
+fn capture_records(
+    db: &Connection,
+    log: &Connection,
+    authority: &[AuthorityRecord],
+) -> HostResult<()> {
     let identity: [u8; 32] =
         db.query_row("SELECT v FROM meta WHERE k='store_instance_id'", [], |r| {
             r.get(0)
@@ -405,8 +430,7 @@ fn capture_changes(
             claim(row)?,
         )?;
     }
-    capture_plane(db, log)?;
-    capture_retries(db, log, instance)
+    capture_plane(db, log)
 }
 
 // Compare the independent checkpoint before the active database can repair
@@ -531,6 +555,76 @@ fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
         }
     }
     Ok(())
+}
+
+/// Holds the journal WAL open across a writer's turns. The independent
+/// checkpoint marks the live interval before the first append and records
+/// the complete retry set when the writer closes.
+pub(super) struct Journal {
+    path: PathBuf,
+    log: Connection,
+}
+
+impl Journal {
+    pub(super) fn append(
+        slot: &mut Option<Self>,
+        store: &binding::Store,
+        batch: u64,
+    ) -> HostResult<()> {
+        let journal = match slot {
+            Some(journal) => journal,
+            None => {
+                let Some(path) = location(store.path())? else {
+                    return Ok(());
+                };
+                let mut state = checkpoint_state(&path)?;
+                state.streaming = true;
+                replace(&path, &serde_json::to_vec(&state)?)?;
+                let log = entries(&path)?;
+                log.execute_batch(
+                    "PRAGMA journal_mode=WAL; PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;",
+                )?;
+                slot.insert(Self { path, log })
+            }
+        };
+        let db = reader(store.path())?;
+        let tx = journal.log.transaction()?;
+        capture_records(&db, &tx, &store.authority_records()?)?;
+        // The completed_batch index covers both invocations of a paired
+        // commit. Recovery can also find them by the durable ingress marks.
+        let mut count = 0;
+        {
+            let mut query = db.prepare(
+                "SELECT ingress,principal,target,retry_key,batch,outcome FROM events
+                WHERE batch=? AND retry_key IS NOT NULL AND outcome IS NOT NULL",
+            )?;
+            let mut rows = query.query([batch])?;
+            while let Some(row) = rows.next()? {
+                Origin::read(row)?.capture(&tx)?;
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Err("Missing retry record for restore journal".into());
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn finish(&self) -> HostResult<()> {
+        let mut state = checkpoint_state(&self.path)?;
+        merge(&self.log, &mut state)?;
+        state.streaming = false;
+        replace(&self.path, &serde_json::to_vec(&state)?)
+    }
+}
+
+impl Drop for Journal {
+    fn drop(&mut self) {
+        if let Err(error) = self.finish() {
+            eprintln!("Cannot checkpoint restore journal: {error}");
+        }
+    }
 }
 
 /// Mirrors the committed authority change before the directory publishes it.
@@ -1139,6 +1233,7 @@ impl super::Directory {
                 && state.journal_gap_gen == 0
         };
         let stale = !covered
+            || state.streaming && !present
             || counter(&source, "ingress_bound")? > state.ingress
             || counter(&source, "generation")? > generation
             || !path.try_exists()?;
@@ -1171,6 +1266,7 @@ impl super::Directory {
             state.retry_ingresses.clear();
         }
         merge(&log, &mut state)?;
+        state.streaming = false;
         let last: u64 = log.query_row("SELECT coalesce(max(generation),0) FROM gaps", [], |r| {
             r.get(0)
         })?;

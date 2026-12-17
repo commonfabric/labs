@@ -16,13 +16,9 @@ mod installed;
 mod socket;
 
 use commonfabric_core_abi::session::ClientKind;
-use commonfabric_core_compiler::{CompileRequest, CompileResponse, LockMode, compile_in_process};
 use commonfabric_core_ir::plan::*;
-use commonfabric_core_server::{auth::hex, exec_core::Bootstrap, http::PlanAssets, protocol::*};
-use commonfabric_core_store::{
-    binding::{Row, Store},
-    schema::{RelationKey, Value},
-};
+use commonfabric_core_server::{exec_core::Bootstrap, http::PlanAssets, protocol::*};
+use commonfabric_core_store::{binding::Store, schema::Value};
 use futures_util::SinkExt;
 use std::{fs, path::Path, process::Command};
 use tokio_tungstenite::tungstenite::Message;
@@ -68,60 +64,9 @@ export const Board=pattern((s:PatternState<State>)=>({
 }));
 "#;
 
-fn seed(
-    dir: &Path,
-    n: u8,
-    source: &str,
-    people: &[u8],
-) -> (
-    commonfabric_core_compiler::PlanLock,
-    ExecutablePlan,
-    PlanHash,
-) {
-    let response = compile_in_process(&CompileRequest {
-        entry: "main.tsx".into(),
-        modules: [("main.tsx".into(), source.into())].into(),
-        lock: None,
-        edits: Default::default(),
-        lock_mode: LockMode::Init,
-        limits: Default::default(),
-    });
-    let CompileResponse::Analyzed {
-        executable: Some(compiled),
-        ..
-    } = response
-    else {
-        panic!("{response:?}")
-    };
-    let (plan, hash) = decode_hashed_executable(&compiled.plan_bytes).unwrap();
-    let path = dir.join(format!("{}.plan", hex(&hash.0)));
-    fs::write(&path, &compiled.plan_bytes).unwrap();
-    let assets = PlanAssets::with_libraries(&[path], &[]).unwrap();
-    let mut inputs = bundle::singleton_inputs(&compiled.updated_lock);
-    let wishes = inputs
-        .iter()
-        .filter_map(|&[i, r, f]| {
-            plan.inputs
-                .get(&InputId(i))
-                .is_some_and(|def| def.wish.is_some())
-                .then_some((r, f))
-        })
-        .collect::<Vec<_>>();
-    inputs.retain(|[_, r, f]| !wishes.contains(&(*r, *f)));
-    installed::seed(
-        dir,
-        n,
-        &plan,
-        assets,
-        people,
-        Bootstrap {
-            inputs,
-            ..Default::default()
-        },
-    );
-    (compiled.updated_lock, plan, hash)
-}
-
+#[path = "support/board.rs"]
+mod board;
+use board::seed;
 async fn bump(tab: &mut socket::Socket, hash: PlanHash, handler: u32, nonce: u8) {
     let mut event = socket::browser_event(tab, 7, hash, &[nonce; 32]);
     event.handler = HandlerId(handler);
@@ -370,88 +315,7 @@ async fn windows(dir: &Path) {
     assert!(!plan.interface.reviewed_writers.is_empty());
     assert!(!plan.interface.requires.is_empty());
     assert!(plan.inputs.values().any(|i| i.wish.is_some()));
-    let relation = *plan
-        .relations
-        .iter()
-        .find(|(_, d)| !d.indexes.is_empty())
-        .unwrap()
-        .0;
-    let key = RelationKey {
-        lineage: plan.header.lineage,
-        relation,
-    };
-    let rank = lock.fields[&relation.0].active["rank"];
-    let mut store = Store::open(installed::path(dir, 7)).unwrap();
-    let indexes = store.indexes(key).unwrap();
-    let owner = installed::id(1);
-    for start in (1..=10_000u64).step_by(256) {
-        store
-            .write(|w| {
-                for n in start..=10_000.min(start + 255) {
-                    let mut id = [0; 32];
-                    id[..8].copy_from_slice(&n.to_be_bytes());
-                    w.upsert(
-                        key,
-                        &Row {
-                            id,
-                            partition: 0,
-                            owner,
-                            issuer: None,
-                            labels: Default::default(),
-                            expiry: None,
-                            version: 0,
-                            occurrence: Some(n.to_be_bytes().to_vec()),
-                            fields: [(rank, Value::number(n as f64))].into(),
-                            field_labels: Default::default(),
-                            reference_labels: Default::default(),
-                            visibility: indexes.iter().map(|&i| (i, 0)).collect(),
-                        },
-                    )?;
-                }
-                Ok(())
-            })
-            .unwrap();
-    }
-    let (&files, fields) = lock
-        .fields
-        .iter()
-        .find(|(_, fields)| fields.active.contains_key("file"))
-        .unwrap();
-    let files = RelationKey {
-        lineage: plan.header.lineage,
-        relation: RelationId(files),
-    };
-    let indexes = store.indexes(files).unwrap();
-    let file = Value::Blob(Box::new(commonfabric_core_store::schema::BlobRef {
-        space: installed::id(7),
-        hash: [33; 32],
-        media_type: "image/png".into(),
-        size: 10,
-        upload: None,
-    }));
-    store
-        .write(|w| {
-            w.upsert(
-                files,
-                &Row {
-                    id: [44; 32],
-                    partition: 0,
-                    owner,
-                    issuer: None,
-                    labels: Default::default(),
-                    expiry: None,
-                    version: 0,
-                    occurrence: Some(1u64.to_be_bytes().to_vec()),
-                    fields: [(fields.active["file"], file.clone())].into(),
-                    field_labels: Default::default(),
-                    reference_labels: Default::default(),
-                    visibility: indexes.iter().map(|&i| (i, 0)).collect(),
-                },
-            )?;
-            Ok(())
-        })
-        .unwrap();
-    store.park().unwrap();
+    let file = board::populate(dir, &lock, &plan, 10_000);
     let (addr, stop, task) = installed::serve(dir).await;
     let mut tabs = vec![];
     for person in 1..=16 {

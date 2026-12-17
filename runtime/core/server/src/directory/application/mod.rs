@@ -62,8 +62,10 @@ pub(super) type SessionColumns = BTreeMap<
 
 pub(super) struct Worker {
     // The queue takes ownership of this core when its first session joins.
+    pub(super) journal: Option<super::restore::Journal>,
     pub space: RefCell<Option<ExecSpaceCore>>,
     page: RefCell<Option<reads::SharedPage>>,
+    last_view: RefCell<std::sync::Weak<commonfabric_core_exec::client::views::Image>>,
     pub(super) writer: std::sync::Weak<Peer>,
     #[cfg(test)]
     pub(super) issue_time: Option<u64>,
@@ -191,6 +193,26 @@ impl Worker {
         crate::http::PlanAssets::load_retained(store, hash, &mut self.assets.borrow_mut())
     }
 
+    pub(super) fn writer_turn(
+        &mut self,
+        store: &Store,
+    ) -> commonfabric_core_store::binding::Result<
+        Option<(
+            &mut ReadAdmission,
+            &mut commonfabric_core_store::sequencer::SequencerState,
+        )>,
+    > {
+        if let (Some(a), Some(state)) = (&mut self.admission, &mut self.sequencing.state)
+            && !a.needs_ingress()
+            && a.ingress_bound() == commonfabric_core_store::events::reserved_bound(store)?
+            && state.holds(store)?
+        {
+            a.forget_retries();
+            return Ok(Some((a, state)));
+        }
+        Ok(None)
+    }
+
     fn reserved(&mut self) -> HostResult<&mut ReadAdmission> {
         self.admission
             .as_mut()
@@ -245,6 +267,7 @@ impl Worker {
         // needs no new ingress, and other writers may advance the bound.
         reservations(store)?;
         Ok(Self {
+            journal: None,
             space: RefCell::new(Some(core)),
             response_writer: None,
             writer: Default::default(),
@@ -253,6 +276,7 @@ impl Worker {
             issue_time: None,
             changed: None,
             page: Default::default(),
+            last_view: Default::default(),
             assets: Default::default(),
             executable: Default::default(),
             mounts: Default::default(),
@@ -1465,6 +1489,7 @@ impl Execution<'_> {
             && plan.rules.is_empty()
             && plan.inputs.values().all(|d| d.wish.is_none()))
         .then(|| rows.clone());
+        super::measurement::record(super::measurement::Observation::Rows(rows.len()));
         let mut world = client::materialize(&policy, plan, rows, &mut labels, &classes).ok()?;
         world.issue_instance = Some(Id::from_bytes(instance));
         for (relation, id) in grouped_labels {

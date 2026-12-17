@@ -338,11 +338,42 @@ impl Live {
     }
 }
 
-pub(super) fn collection(
+pub(super) enum Members<'a> {
+    Configured(crate::exec_core::Provider<'a>),
+    Directory(crate::exec_core::composition::Collection),
+}
+impl Members<'_> {
+    pub(super) fn bindings(&self) -> &dyn commonfabric_core_exec::eval::QueryBindings {
+        match self {
+            Self::Configured(p) => p,
+            Self::Directory(c) => c,
+        }
+    }
+}
+
+pub(super) fn collection<'a>(
     live: &Live,
     installed: &InstancePlan,
-    labels: &LabelDictionary,
-) -> Option<Option<crate::exec_core::composition::Collection>> {
+    labels: &mut LabelDictionary,
+    eval: &Evaluator<'a>,
+    assets: &'a crate::http::PlanAssets,
+) -> Option<Option<Members<'a>>> {
+    if installed.ui.as_ref().is_some_and(Ui::configured)
+        && inputs::member_input(&installed.plan).is_some()
+    {
+        let seed = install::bindings(live.core.store(), &installed.plan).ok()?;
+        let provider = live
+            .reader
+            .borrow_mut()
+            .read(|snapshot| {
+                Ok(
+                    crate::exec_core::Provider::configured(eval, assets, snapshot, labels, &seed)
+                        .ok(),
+                )
+            })
+            .ok()??;
+        return Some(Some(Members::Configured(provider)));
+    }
     if !is_directory(installed) {
         return Some(None);
     }
@@ -350,14 +381,14 @@ pub(super) fn collection(
         return Some(None);
     };
     let program = compose::Program::load(live, installed)?;
-    Some(Some(
+    Some(Some(Members::Directory(
         crate::exec_core::composition::Collection::new(
             &program.declaration(),
             input,
             labels.public(),
         )
         .ok()?,
-    ))
+    )))
 }
 
 type Defaults = BTreeMap<FieldUse, (views::Field, Option<commonfabric_core_exec::Datum>)>;
@@ -851,9 +882,18 @@ impl Browser {
         );
         eval.prepared_search = prepared.as_ref();
         let project = project_windows(installed, assets)?;
-        let members = collection(live, installed, labels)?;
+        let assets_for_members;
+        let members = if inputs::member_input(plan).is_some() {
+            assets_for_members = live
+                .application
+                .assets(live.core.store(), installed.hash)
+                .ok()?;
+            collection(live, installed, labels, &eval, &assets_for_members)?
+        } else {
+            None
+        };
         if let Some(members) = &members {
-            eval.query_bindings = Some(members);
+            eval.query_bindings = Some(members.bindings());
         }
         let mut image = projection
             .mounted

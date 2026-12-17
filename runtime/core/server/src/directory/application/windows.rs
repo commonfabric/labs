@@ -642,9 +642,9 @@ impl Live {
             &bindings,
             &authority,
         );
-        let members = ui::collection(self, &installed, labels)?;
+        let members = ui::collection(self, &installed, labels, &eval, &assets)?;
         if let Some(members) = &members {
-            eval.query_bindings = Some(members);
+            eval.query_bindings = Some(members.bindings());
         }
         let image = projection
             .mounted

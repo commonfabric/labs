@@ -57,7 +57,7 @@ pub(super) struct Invocation {
     pub(super) signer: Option<Box<commonfabric_core_store::signers::SignedBy>>,
     space: [u8; 32],
     time: i64,
-    admission: ReadAdmission,
+    admission: Option<ReadAdmission>,
 }
 
 impl Invocation {
@@ -80,11 +80,26 @@ impl Invocation {
         refusal: Option<ReasonClass>,
         run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
     ) -> binding::Result<Outcome> {
+        self.submit_in(store, review, refusal, None, run)
+    }
+
+    pub(super) fn submit_in(
+        &self,
+        store: &mut Store,
+        review: Option<VerifiedReview>,
+        refusal: Option<ReasonClass>,
+        state: Option<&mut commonfabric_core_store::sequencer::SequencerState>,
+        run: impl FnOnce(&SpaceTransaction<'_, '_>) -> binding::Result<Value>,
+    ) -> binding::Result<Outcome> {
         let decision = refusal.map_or_else(
             || EventOutcome::Accepted(vec![]),
             |r| EventOutcome::Refused(RefusalReason::class(r)),
         );
-        let report = Sequencer::open(store, Default::default())?.submit_space(
+        let mut seq = match state {
+            Some(state) => Sequencer::resume(store, state),
+            None => Sequencer::open(store, Default::default())?,
+        };
+        let report = seq.submit_space(
             &self.event(review),
             EventOverlay::new(decision),
             BatchOptions::default(),
@@ -99,7 +114,9 @@ impl Invocation {
 
 impl Drop for Invocation {
     fn drop(&mut self) {
-        self.admission.release(&self.entry);
+        if let Some(admission) = &mut self.admission {
+            admission.release(&self.entry);
+        }
     }
 }
 
@@ -141,6 +158,20 @@ impl SpaceInstance {
         time: i64,
     ) -> binding::Result<Invocation> {
         let mut admission = self.reserve()?;
+        let mut invocation = self.admit_call(actor, handler, key, digest, time, &mut admission)?;
+        invocation.admission = Some(admission);
+        Ok(invocation)
+    }
+
+    pub(super) fn admit_call(
+        &mut self,
+        actor: PrincipalId,
+        handler: u32,
+        key: Option<&[u8]>,
+        digest: [u8; 32],
+        time: i64,
+        admission: &mut ReadAdmission,
+    ) -> binding::Result<Invocation> {
         let mut call = self.call.clone().unwrap_or_else(|| Call {
             instance: content_hash(super::SPACE_INSTANCE.as_bytes()),
             key: key.unwrap_or_default().to_vec(),
@@ -172,7 +203,7 @@ impl SpaceInstance {
             call,
             time,
             space: self.space_id(),
-            admission,
+            admission: None,
         })
     }
 

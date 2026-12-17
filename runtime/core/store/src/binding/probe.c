@@ -38,14 +38,23 @@ typedef struct {
     int wal_abort_unconfirmed;
     int wal_pad_commit;
     int wal_commit_reserved;
-#if defined(__APPLE__) || defined(__linux__)
     const char *path;
+    int passthrough;
+#if defined(__APPLE__) || defined(__linux__)
     sqlite3_int64 last_synced_wal_size;
     sqlite3_int64 wal_write_end;
 #endif
 } ObservedFile;
 
 static sqlite3_vfs vfs;
+static sqlite3_vfs passthrough;
+typedef void (*IoObserver)(const char *, int, int);
+static IoObserver observer;
+
+static void observe(sqlite3_file *file, int read, int written) {
+    if (observer && ((ObservedFile *)file)->path)
+        observer(((ObservedFile *)file)->path, read, written);
+}
 static sqlite3_vfs *original_vfs;
 static _Thread_local uint64_t bytes_read;
 static _Thread_local uint64_t bytes_written;
@@ -70,8 +79,11 @@ static sqlite3_file *underlying(sqlite3_file *file) {
     }
 
 FORWARD(Close, (sqlite3_file *file), (underlying(file)))
-FORWARD(Truncate, (sqlite3_file *file, sqlite3_int64 size),
-        (underlying(file), size))
+static int Truncate(sqlite3_file *file, sqlite3_int64 size) {
+    /* A negative count marks a file mutation without a byte payload. */
+    observe(file, 0, -1);
+    return ((ObservedFile *)file)->methods->xTruncate(underlying(file), size);
+}
 FORWARD(FileSize, (sqlite3_file *file, sqlite3_int64 *size),
         (underlying(file), size))
 FORWARD(Lock, (sqlite3_file *file, int flags), (underlying(file), flags))
@@ -95,7 +107,10 @@ static void ShmBarrier(sqlite3_file *file) {
 
 static int Read(sqlite3_file *file, void *buffer, int size, sqlite3_int64 offset) {
     int result = ((ObservedFile *)file)->methods->xRead(underlying(file), buffer, size, offset);
-    if (result == SQLITE_OK) bytes_read += (uint64_t)size;
+    if (result == SQLITE_OK) {
+        observe(file, size, 0);
+        if (!((ObservedFile *)file)->passthrough) bytes_read += (uint64_t)size;
+    }
     return result;
 }
 
@@ -131,6 +146,9 @@ static int exceeds_wal_budget(ObservedFile *file, const unsigned char *buffer,
 
 static int Write(sqlite3_file *file, const void *buffer, int size, sqlite3_int64 offset) {
     ObservedFile *observed = (ObservedFile *)file;
+    observe(file, 0, size);
+    if (observed->passthrough)
+        return observed->methods->xWrite(underlying(file), buffer, size, offset);
     if (exceeds_wal_budget(observed, buffer, size, offset)) {
         observed->wal_limit_hit = 1;
         return SQLITE_FULL;
@@ -217,6 +235,9 @@ static int discard_unsynced_wal(ObservedFile *file, int fd) {
 static int Sync(sqlite3_file *file, int flags) {
     ObservedFile *observed = (ObservedFile *)file;
     int full = (flags & 0x0f) == SQLITE_SYNC_FULL;
+    observe(file, 0, 0);
+    if (observed->passthrough)
+        return observed->methods->xSync(underlying(file), flags);
     syncs++;
 #if defined(__APPLE__) || defined(__linux__)
     // SQLite can request SQLITE_SYNC_NORMAL for a FULL synchronous WAL.
@@ -274,7 +295,10 @@ static const sqlite3_io_methods methods_v2 = {
  * successful mappings just like reads. SQLite falls back to xRead on NULL. */
 static int Fetch(sqlite3_file *file, sqlite3_int64 offset, int size, void **page) {
     int result = ((ObservedFile *)file)->methods->xFetch(underlying(file), offset, size, page);
-    if (result == SQLITE_OK && *page != NULL) bytes_read += (uint64_t)size;
+    if (result == SQLITE_OK && *page != NULL) {
+        observe(file, size, 0);
+        if (!((ObservedFile *)file)->passthrough) bytes_read += (uint64_t)size;
+    }
     return result;
 }
 
@@ -296,10 +320,9 @@ static int Open(sqlite3_vfs *wrapper, const char *path, sqlite3_file *file, int 
             inner->pMethods->iVersion >= 3 && inner->pMethods->xFetch && inner->pMethods->xUnfetch) {
             file->pMethods = &reader_methods;
         }
-#if defined(__APPLE__) || defined(__linux__)
         // SQLite keeps a named xOpen filename alive until xClose.
         ((ObservedFile *)file)->path = path;
-#endif
+        ((ObservedFile *)file)->passthrough = wrapper == &passthrough;
     }
     return result;
 }
@@ -331,6 +354,18 @@ int cf_store_install_probe(void) {
     vfs.szOsFile += sizeof(ObservedFile);
     vfs.xOpen = Open;
     return sqlite3_vfs_register(&vfs, 0);
+}
+
+/* For isolated measurements only. Install before starting any workers.
+ * Include SQLite connections outside the store without changing their
+ * write and sync policies or charging them to the store writer. */
+int cf_store_observe_io(IoObserver callback) {
+    if (observer || !original_vfs) return SQLITE_MISUSE;
+    observer = callback;
+    passthrough = vfs;
+    passthrough.zName = "cf_measure_default";
+    passthrough.pNext = NULL;
+    return sqlite3_vfs_register(&passthrough, 1);
 }
 
 void cf_store_probe_counts(uint64_t counts[4]) {

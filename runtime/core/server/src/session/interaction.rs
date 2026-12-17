@@ -22,13 +22,19 @@ pub(crate) enum Evidence {
 pub(crate) struct InvocationProof {
     pub signature: Vec<u8>,
     pub seal: bool,
+    pub paired: Option<Box<EventMessage>>,
     pub render_deadline: Option<u64>,
 }
 
 impl super::chain::Verified {
+    pub(crate) fn paired(&self, event: &EventMessage) -> Option<EventMessage> {
+        self.signed(event, |proof| proof.paired.as_deref().cloned())
+            .flatten()
+    }
+
     pub(crate) fn sealing(&self, id: &[u8]) -> bool {
         let guard = self.invocation.lock().expect("socket invocation");
-        matches!(guard.as_ref(),Some(Evidence::Event(event,proof)) if event.client_event_id==id && proof.seal)
+        matches!(guard.as_ref(),Some(Evidence::Event(event,proof)) if event.client_event_id==id && proof.seal || proof.paired.as_ref().is_some_and(|m|m.client_event_id==id))
     }
 
     pub(crate) fn render_deadline(&self, event: &EventMessage) -> Option<u64> {
@@ -111,6 +117,8 @@ pub(crate) struct VerifiedEvent {
     pub message: Invocation,
     pub options: Options,
     pub ticket: Ticket,
+    pub burst: Option<commonfabric_core_protocol::interaction::LiveBurst>,
+    pub digest: [u8; 32],
 }
 
 fn dependencies(bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
@@ -167,6 +175,9 @@ impl Sequences {
             &payload,
             &signed.signature,
             |message, sig| {
+                crate::directory::measurement::record(
+                    crate::directory::measurement::Observation::Verify,
+                );
                 commonfabric_core_identity::verify_indexed(
                     &key,
                     verifier.slot,
@@ -193,6 +204,8 @@ impl Sequences {
                 signature: signed.signature,
                 request_id: signed.request_id,
                 review: None,
+                burst: None,
+                digest: verifier.space_digest,
                 message: Invocation::Save(msg),
                 options,
                 ticket,
@@ -201,7 +214,18 @@ impl Sequences {
         let Action::Event(event) = &i.action else {
             return None;
         };
-        if matches!(event.authority, Authority::Guest(_)) || event.sealed_burst.is_some() {
+        let burst = match &event.sealed_burst {
+            None => None,
+            Some(commonfabric_core_protocol::interaction::SealedBurst::Live(b))
+                if i.branch.is_none()
+                    && matches!(event.authority, Authority::Reviewed(_))
+                    && b.plan_hash == event.plan_hash =>
+            {
+                Some(b.clone())
+            }
+            _ => return None,
+        };
+        if matches!(event.authority, Authority::Guest(_)) {
             return None;
         }
         if matches!(event.authority, Authority::Space(_))
@@ -213,6 +237,8 @@ impl Sequences {
         Some(VerifiedEvent {
             signature: signed.signature,
             request_id: signed.request_id,
+            burst,
+            digest: verifier.space_digest,
             review: match &event.authority {
                 Authority::Reviewed(r) => Some(r.clone()),
                 _ => None,

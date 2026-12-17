@@ -1809,7 +1809,15 @@ impl Shared {
                             return None;
                         }
                         let inputs = if current { inputs } else { BTreeSet::new() };
-                        Some(directory.refresh_sources(id, inputs, BTreeSet::new(), wake, cause))
+                        // A join can race a sibling's retry on their common
+                        // source. Reserve the input turns in space order before
+                        // evaluating it so both branches use one stable cut.
+                        let reservations = if inputs.len() > 1 && !wake {
+                            inputs.clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        Some(directory.refresh_sources(id, inputs, reservations, wake, cause))
                     })
                     .collect::<Vec<_>>();
                 for turn in turns {
@@ -2991,6 +2999,7 @@ impl Shared {
                 }
                 if committed
                     && live.position > previous
+                    && verb != SpaceVerbId::Leave
                     && matches!(m.handler, 1..=3 | 5 | 7 | 8 | 20)
                     && let Err(error) = super::create::checkpoint(&self.root, id, live.core.store())
                 {
@@ -3118,9 +3127,32 @@ impl Shared {
                     if matches!(publication, Some(Publication::Session(..))) {
                         *write = false;
                     }
-                    live.publish(
-                        peer,
-                        Some(event),
+                    let mut replies = vec![];
+                    if let Some(edit) = peer.verified.paired(m) {
+                        let target = commonfabric_core_store::events::EventTarget {
+                            instance: edit.instance.as_slice().try_into()?,
+                            handler: edit.handler,
+                            owning_row: None,
+                        };
+                        if let Some(receipt) =
+                            live.core
+                                .store()
+                                .space_receipt(actor, target, &edit.client_event_id)?
+                        {
+                            let mut kind = crate::protocol::Outcome::Receipt(Box::new(receipt));
+                            live.filter_receipt(peer, &edit, &mut kind)?;
+                            replies.push((
+                                peer.as_ref(),
+                                EventOutcome {
+                                    client_event_id: edit.client_event_id,
+                                    kind,
+                                },
+                            ));
+                        }
+                    }
+                    replies.push((peer.as_ref(), event));
+                    live.release(
+                        replies,
                         publication.is_some(),
                         branch,
                         publication.unwrap_or(Publication::Private),
@@ -3311,7 +3343,10 @@ impl Live {
             }
             if changed && self.subscribers.contains_key(&caller.id) {
                 // Each socket waits for its reply before submitting another event.
-                authors.insert(caller.id, event);
+                authors
+                    .entry(caller.id)
+                    .or_insert_with(Vec::new)
+                    .push(event);
             } else {
                 let mut batch = frame();
                 batch.replies.push(event);
@@ -3326,7 +3361,7 @@ impl Live {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
             let mut pending = Vec::new();
-            let mut publish = |subscriber: &mut Subscriber, outcome: Option<EventOutcome>| {
+            let mut publish = |subscriber: &mut Subscriber, outcome: Option<Vec<EventOutcome>>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
                 };
@@ -3456,7 +3491,7 @@ impl Live {
                         false
                     }
                 });
-                batch.replies.extend(outcome);
+                batch.replies.extend(outcome.into_iter().flatten());
                 if batch.replies.is_empty() && batch.deltas.is_empty() && ended.is_empty() {
                     return !subscriber.demands.is_empty();
                 }

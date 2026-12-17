@@ -324,6 +324,9 @@ fn confirmation(
         || discloses_digest(&disclosed, sha256)? != review.discloses_digest
         || discloses_digest(&inputs, sha256)? != review.inputs_digest
     {
+        if discloses_digest(&disclosed, sha256)? != review.discloses_digest {
+            super::measurement::record(super::measurement::Observation::DisclosureChanged);
+        }
         return None;
     }
     let record = NonceRecord {
