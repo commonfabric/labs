@@ -137,7 +137,7 @@ impl Step {
         Ok(())
     }
 
-    fn apply(&self, w: &Writer<'_>) -> Result<()> {
+    fn apply(&self, w: &Writer<'_>, source: &Snapshot<'_>) -> Result<()> {
         match self {
             Self::Begin(plan, work) => {
                 let candidate = commonfabric_core_ir::plan::decode_executable(plan)?;
@@ -171,16 +171,13 @@ impl Step {
             Self::Fork(id, base) => w.fork_branch(*id, *base)?,
             Self::Branch(id, sequence, entry, blobs)
             | Self::ReservedBranch(id, sequence, entry, blobs, _) => {
+                let ingress = crate::history::replay_branch_inputs(w, source, entry, blobs)?;
                 let bound = if let Self::ReservedBranch(.., bound) = self {
                     *bound
                 } else {
-                    crate::history::branch_ingress(entry)?
+                    ingress
                 };
                 advance_ingress(w.db(), bound)?;
-                for bytes in blobs {
-                    let hash = external_hash(bytes).ok_or(Error::Format("Invalid branch blob"))?;
-                    retain_blob(w.db(), &hash, bytes)?;
-                }
                 w.append_branch(*id, *sequence, entry)?;
             }
         }
@@ -247,7 +244,7 @@ pub(crate) fn replay(
                 if let Some(prefix) = prefix {
                     prefix(w)?;
                 }
-                step.apply(w)?;
+                step.apply(w, source)?;
                 w.db()
                     .execute("INSERT INTO meta VALUES (?,?)", params![key, bytes])?;
                 Ok(())

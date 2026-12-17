@@ -32,6 +32,7 @@ use commonfabric_core_store::{
         BatchLimits, BatchOptions, BatchReport, EventOverlay, QueuedEvent, Sequencer,
         SequencerState,
     },
+    signers::SignedBy,
 };
 use std::collections::BTreeMap;
 
@@ -299,7 +300,7 @@ impl Live {
         let mut signatures = BTreeMap::new();
         let mut overlays = Vec::new();
         let mut prefix = Prefix::new();
-        let mut bytes = 0;
+        let mut bytes = 0usize;
         let time = (now() / 1000 * 1000) as i64;
         for &(peer, m) in calls {
             let actor = peer.session.principal;
@@ -388,7 +389,12 @@ impl Live {
                 admitted_at_ms: time,
                 random_seed,
             };
-            bytes += queued.byte_len();
+            let signed = peer.verified.invocation_proof(m);
+            bytes = bytes.saturating_add(submission_len(queued.byte_len(), signed.as_ref()));
+            if bytes > BatchLimits::default().max_bytes {
+                self.application.reserved()?.release(&entry);
+                break;
+            }
             let prepared =
                 binding::Reader::with_snapshot(&self.reader, time as u64 / 1000, || {
                     self.execution().prepare(
@@ -406,9 +412,7 @@ impl Live {
                 self.application.reserved()?.release(&entry);
                 break;
             };
-            if bytes > BatchLimits::default().max_bytes
-                || !self.local_setter_rows(instance, &overlay, &requests, &effects)
-            {
+            if !self.local_setter_rows(instance, &overlay, &requests, &effects) {
                 self.application.reserved()?.release(&entry);
                 break;
             }
@@ -416,7 +420,7 @@ impl Live {
                 prefix.insert((*key, row.id), row.clone());
             }
             entries.push(entry);
-            if let Some(proof) = peer.verified.invocation_proof(m) {
+            if let Some(proof) = signed {
                 signer_keys.insert(queued.ingress, Box::new(proof.key));
                 signatures.insert(queued.ingress, proof.signature);
             }
@@ -826,11 +830,17 @@ impl Live {
                         label: capture_class.unwrap_or(label),
                     });
                 }
-                // The log holds an event's inputs whole, so an event over the
-                // batch bound cannot settle. It is rejected before it runs,
-                // and its identifier stays unused.
+                // Merge admits the branch input under a 32-byte retry key.
+                // Reserve its space now so the event can settle on replay.
                 let limits = BatchLimits::default();
-                if entry.queued_len(&arguments, message.evidence.as_deref()) > limits.max_bytes {
+                let signed = peer.verified.invocation_proof(message);
+                let evidence = message.evidence.as_deref();
+                let queued_len = if branch.is_some() {
+                    entry.queued_len_with_retry_key(&arguments, evidence, Some(&[0; 32]))
+                } else {
+                    entry.queued_len(&arguments, evidence)
+                };
+                if submission_len(queued_len, signed.as_ref()) > limits.max_bytes {
                     self.application.reserved()?.release(&entry);
                     let reason = call::Reason::detailed(call::Detail::Limit {
                         limit: call::Limit::EventBytes,
@@ -845,16 +855,14 @@ impl Live {
                     time,
                     seed,
                 );
-                let limits = BatchLimits::default();
                 let missing_evidence = message.evidence.is_none()
                     && (installed.plan.interface.reviewed_writers.contains(&handler)
                         || settings
                             .reviewed_actions
                             .iter()
                             .any(|s| s.matches(installed.hash, message.handler)));
-                let prepared = if queued.byte_len() > limits.max_bytes {
-                    Err(ReasonClass::Budget)
-                } else if missing_evidence || branch.is_some() && message.evidence.is_some() {
+                let prepared = if missing_evidence || branch.is_some() && message.evidence.is_some()
+                {
                     Err(ReasonClass::Evidence)
                 } else {
                     execution.run(
@@ -930,7 +938,7 @@ impl Live {
                             label: 0,
                         });
                         self.core
-                            .branch_event(peer.session, id, queued, overlay)
+                            .branch_event_with_signer(peer.session, id, queued, overlay, signed)
                             .map_err(|_| "Branch commit failed")?;
                         // The store can refuse a proposed overlay under live floors.
                         let receipt = lookup(&self, id)?.ok_or("Missing branch receipt")?;
@@ -981,7 +989,12 @@ impl Live {
                             )?;
                         }
                         let mut store = self.core.into_store()?;
-                        let caller = Some((peer, Some(message), self.generation));
+                        let caller = Some(Caller {
+                            peer,
+                            message: Some(message),
+                            generation: self.generation,
+                            signed: signed.as_ref(),
+                        });
                         let plan = Some(&*installed.plan);
                         // How much a handler wrote depends on what it read
                         // (LABEL-34). A caller who may not learn whether the
@@ -3449,6 +3462,21 @@ fn review_expiring_in_the_writer_queue_requests_a_fresh_render() {
     );
 }
 
+/// The sequencer charges the detached signature and interns the key separately.
+fn submission_len(queued: usize, signed: Option<&SignedBy>) -> usize {
+    queued.saturating_add(signed.map_or(0, |proof| proof.signature.len()))
+}
+
+/// The live caller authorizes the commit. On merge, the original branch
+/// writer supplies the signature even when a different owner merges.
+#[derive(Clone, Copy)]
+struct Caller<'a> {
+    peer: &'a Peer,
+    message: Option<&'a EventMessage>,
+    generation: u64,
+    signed: Option<&'a SignedBy>,
+}
+
 /// Admission and evaluation run under the directory lock. The authority
 /// registry can also change independently between evaluation and commit.
 fn commit(
@@ -3458,7 +3486,7 @@ fn commit(
     plan: Option<&ExecutablePlan>,
     queued: QueuedEvent,
     (overlay, requests, effects): Prepared,
-    caller: Option<(&Peer, Option<&EventMessage>, u64)>,
+    caller: Option<Caller<'_>>,
 ) -> binding::Result<BatchReport> {
     let limits = BatchLimits::default();
     let time = queued.admitted_at_ms;
@@ -3488,7 +3516,7 @@ fn commit(
         _ => return Err(binding::Error::Format("Invalid application claims")),
     };
     if let Some(child) = &effects.child
-        && let Some((peer, _, _)) = caller
+        && let Some(Caller { peer, .. }) = caller
     {
         child.prepare(store, peer.session.principal)?;
     }
@@ -3532,16 +3560,15 @@ fn commit(
     // Check its actual validity at commit, including any durable clock floor.
     let ingress = queued.ingress;
     let proof = caller
-        .and_then(|(peer, _, _)| peer.provenance())
+        .and_then(|caller| caller.peer.provenance())
         .or_else(|| effects.refused_writer.clone());
-    let signed = caller.and_then(|(peer, message, _)| peer.verified.invocation_proof(message?));
+    let signed = caller.and_then(|caller| caller.signed);
     let mut prepare = text.prepare();
     let report = check.submit(
         &mut sequencer,
         vec![queued],
         BatchOptions {
             signatures: signed
-                .as_ref()
                 .map(|proof| (ingress, proof.signature.clone()))
                 .into_iter()
                 .collect(),
@@ -3575,7 +3602,7 @@ fn commit(
                 if let Some(proof) = proof {
                     writer.record_provenance(ingress, &proof)?;
                 }
-                if let Some((peer, _, _)) = caller {
+                if let Some(Caller { peer, .. }) = caller {
                     effects.commit(
                         writer,
                         ingress,
@@ -3590,7 +3617,12 @@ fn commit(
         },
         |_, view| {
             let at = now().max(time as u64);
-            if let Some((peer, message, generation)) = caller
+            if let Some(Caller {
+                peer,
+                message,
+                generation,
+                ..
+            }) = caller
                 && let Some(reason) = writer_refusal(
                     peer.active() && peer.verified.live(at).is_ok(),
                     message.and_then(|m| peer.verified.render_deadline(m)),
@@ -3630,7 +3662,7 @@ fn commit(
             Ok((overlay, requests))
         },
     );
-    if let (Ok(batch), Some((id, _)), Some((peer, _, _))) = (&report, claims, caller)
+    if let (Ok(batch), Some((id, _)), Some(Caller { peer, .. })) = (&report, claims, caller)
         && batch.accepted == 1
         && let Ok(mut reviews) = peer.reviews.lock()
     {
@@ -3682,6 +3714,16 @@ impl super::Worker {
         if matches!(receipt.disposition, Disposition::PlanChanged) {
             return Ok(event.outcome.clone());
         }
+        let signed = match (event.signer_id, &event.signature) {
+            (Some(id), Some(signature)) => Some(SignedBy {
+                key: store
+                    .read(|s| commonfabric_core_store::signers::by_id(s, id))?
+                    .ok_or(binding::Error::Format("Missing branch signer"))?,
+                signature: signature.clone(),
+            }),
+            (None, None) => None,
+            _ => return Err(invalid.into()),
+        };
         let actor = PrincipalId(event.principal);
         let hash = PlanHash(event.plan_hash);
         let id = commonfabric_core_ir::identity::Id::from_bytes(instance);
@@ -3809,7 +3851,12 @@ impl super::Worker {
             Some(&installed.plan),
             queued,
             prepared,
-            Some((peer, Some(&message), generation)),
+            Some(Caller {
+                peer,
+                message: Some(&message),
+                generation,
+                signed: signed.as_ref(),
+            }),
         )?;
         self.pending |= !report.outbox.is_empty();
         self.replenish(store)

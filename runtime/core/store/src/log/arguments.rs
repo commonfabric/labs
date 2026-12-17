@@ -6,7 +6,7 @@ use std::ops::Range;
 use commonfabric_core_oplib::text::Text;
 use serde::{Deserialize, Serialize};
 
-use super::{BatchRecord, codec};
+use super::{BatchRecord, LoggedEvent, codec};
 use crate::binding::{
     BLOB_THRESHOLD, Database, Error, Result, external_hash, fetch_blob, retain_blob,
 };
@@ -231,24 +231,9 @@ const INVALID: Error = Error::Format("Invalid logged argument reference");
 
 /// Encodes the durable record, keeping standalone batch encodings self-contained.
 pub(crate) fn store(db: &Database, record: &mut BatchRecord) -> Result<Vec<u8>> {
-    if !record
-        .events
-        .iter()
-        .flat_map(|event| &event.arguments)
-        .any(|arg| arg.value.len() > 2 * INLINE_UNITS)
-    {
+    let Some(inputs) = externalize(db, &mut record.events)? else {
         return Ok(record.encode()?);
-    }
-    let mut inputs = Vec::new();
-    for arg in record
-        .events
-        .iter_mut()
-        .flat_map(|event| &mut event.arguments)
-    {
-        let stored =
-            rmp_serde::to_vec(&(arg.value.len(), pieces(db, &arg.value)?)).map_err(|_| INVALID)?;
-        inputs.push(std::mem::replace(&mut arg.value, stored));
-    }
+    };
     let encoded = codec::encode_external(record)?;
     for (arg, input) in record
         .events
@@ -261,14 +246,32 @@ pub(crate) fn store(db: &Database, record: &mut BatchRecord) -> Result<Vec<u8>> 
     Ok(encoded)
 }
 
-/// Rehydrates argument bytes for replay and identifies each reference for trim.
-pub(super) fn restore(db: Option<&Database>, record: &mut BatchRecord) -> Result<Vec<[u8; 32]>> {
-    let mut hashes = Vec::new();
-    for arg in record
-        .events
-        .iter_mut()
-        .flat_map(|event| &mut event.arguments)
+/// Replaces large inputs with shared blob references for the durable
+/// encoding and returns the original values for the live batch.
+pub(crate) fn externalize(
+    db: &Database,
+    events: &mut [LoggedEvent],
+) -> Result<Option<Vec<Vec<u8>>>> {
+    if !events
+        .iter()
+        .flat_map(|event| &event.arguments)
+        .any(|arg| arg.value.len() > 2 * INLINE_UNITS)
     {
+        return Ok(None);
+    }
+    let mut inputs = Vec::new();
+    for arg in events.iter_mut().flat_map(|event| &mut event.arguments) {
+        let stored =
+            rmp_serde::to_vec(&(arg.value.len(), pieces(db, &arg.value)?)).map_err(|_| INVALID)?;
+        inputs.push(std::mem::replace(&mut arg.value, stored));
+    }
+    Ok(Some(inputs))
+}
+
+/// Rehydrates argument bytes for replay and identifies each reference for trim.
+pub(crate) fn restore(db: Option<&Database>, events: &mut [LoggedEvent]) -> Result<Vec<[u8; 32]>> {
+    let mut hashes = Vec::new();
+    for arg in events.iter_mut().flat_map(|event| &mut event.arguments) {
         let (len, pieces): (usize, Vec<Piece>) =
             rmp_serde::from_slice(&arg.value).map_err(|_| INVALID)?;
         if rmp_serde::to_vec(&(len, &pieces)).map_err(|_| INVALID)? != arg.value {

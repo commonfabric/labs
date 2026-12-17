@@ -1012,3 +1012,52 @@ fn recovery_observes_the_exact_expiry_millisecond() {
         assert_eq!(report.restored, if expired { 0 } else { 1 });
     }
 }
+
+#[test]
+fn branch_step_replay_restores_the_signer_and_shared_argument() {
+    use commonfabric_core_store::signers::{self, SignedBy};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut source = setup(&dir.path().join("source"));
+    let mut dest = setup(&dir.path().join("dest"));
+    submit(&mut source, 1, writes(vec![], &[]));
+    let mut branch = Branch::fork(&mut source, WRITER, 7, 1).unwrap();
+    let mut input = event(2);
+    input.arguments[0].value = vec![9; 8192];
+    let mut local = row(3, 30);
+    local
+        .fields
+        .insert(3, Value::Bytes(input.arguments[0].value.clone()));
+    let proof = SignedBy {
+        key: [5; commonfabric_core_identity::PUBLIC_KEY_LEN],
+        signature: vec![6; commonfabric_core_identity::SIGNATURE_LEN],
+    };
+    branch
+        .record_with_signer(
+            &mut source,
+            input,
+            writes(vec![local], &[]),
+            Some(proof.clone()),
+        )
+        .unwrap();
+    source
+        .read(|snapshot| {
+            Sequencer::open(&mut dest, BatchLimits::default())?.replay_batch(
+                snapshot,
+                0,
+                1,
+                &mut |_, _, _| Ok(writes(vec![], &[])),
+                BatchOptions::default(),
+            )
+        })
+        .unwrap();
+    let restored = Branch::open(&dest, WRITER, 7).unwrap();
+    assert_eq!(restored.events(), branch.events());
+    let event = &restored.events()[0];
+    assert_eq!(event.signature.as_ref(), Some(&proof.signature));
+    assert_eq!(
+        dest.read(|s| signers::by_id(s, event.signer_id.unwrap()))
+            .unwrap(),
+        Some(proof.key)
+    );
+}

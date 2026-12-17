@@ -660,7 +660,12 @@ impl Live {
                         Some(plan),
                         queued,
                         prepared,
-                        peer.map(|p| (p, None, self.generation)),
+                        peer.map(|peer| Caller {
+                            peer,
+                            message: None,
+                            generation: self.generation,
+                            signed: None,
+                        }),
                     )?;
                     if report.outcomes.iter().any(|(_, o)| o.applied()) {
                         crate::directory::restore::materialized_issue(store.path(), target)?;

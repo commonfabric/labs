@@ -565,3 +565,176 @@ async fn upload_receipt_commits_and_fetches_exact_file_bytes() {
     assert_eq!(fs::read(&dest).unwrap(), data);
     server.stop().await;
 }
+
+#[tokio::test]
+async fn detached_signature_counts_toward_the_event_byte_limit() {
+    use commonfabric_core_store::sequencer::BatchLimits;
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup(&mut client).await;
+    let limit = BatchLimits::default().max_bytes;
+    // Five UTF-16 strings leave room for framing but not the signature.
+    let body = "a".repeat((limit - 1024) / 10);
+    let reply = client
+        .call(
+            &export(&app, "append"),
+            json!({"messages": vec![json!({"0":body}); 5]}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "rejected", "{reply}");
+    assert_eq!(
+        reply["detail"],
+        json!({"Limit":{"limit":"event-bytes","value":limit}})
+    );
+    // A fresh journal lets the server decide whether the ID is still free.
+    let mut client = server.connect(Journal(dir.path().join("retry")), 1).await;
+    let retry = client
+        .call(
+            &export(&app, "append"),
+            json!({"messages":[{"0":"small"}]}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(retry["status"], "committed", "{retry}");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn detached_signature_survives_branch_reopen_and_merge_with_one_body_blob() {
+    use commonfabric_core_store::{
+        binding::Store, events::PrincipalId, history::Branch, log::read_batch, signers,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), None, 99).await;
+    let mut client = server.connect(Journal(dir.path().join("journal")), 1).await;
+    let (app, _) = setup(&mut client).await;
+    let admin = |name: &str| at(&app, Entity::SpaceInstance, vec![name.into()]).unwrap();
+    let grant = client
+        .call(
+            &admin("grant"),
+            json!({"subject":hex::encode(key(2).did().digest()), "role":3}),
+            [7; 32],
+            &mut |_| Ok(true),
+        )
+        .await
+        .unwrap();
+    assert_eq!(grant["status"], "committed", "{grant}");
+    let fork = client
+        .call(
+            &admin("branch"),
+            json!({"position":hex::encode(2u64.to_le_bytes())}),
+            [4; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    let id = fork["branch"].as_u64().unwrap_or_else(|| panic!("{fork}"));
+    let mut writer = Client::connect(
+        &format!("ws://{}", server.addr),
+        credentials(1),
+        Journal(dir.path().join("branch")),
+        Some(id),
+    )
+    .await
+    .unwrap();
+    let body = "mail".repeat(1 << 18);
+    let reply = writer
+        .call(
+            &export(&app, "add"),
+            json!({"title":body}),
+            [5; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reply["status"], "committed", "{reply}");
+    let addr = server.addr;
+    drop((writer, client));
+    server.stop().await;
+
+    let path = commonfabric_core_server::directory::sharded_path(
+        &dir.path().join("spaces/data"),
+        space(&app).unwrap(),
+    )
+    .join("space.sqlite");
+    let original = {
+        let store = Store::open(&path).unwrap();
+        let branch = Branch::open(&store, PrincipalId(key(1).did().digest()), id).unwrap();
+        let [event] = branch.events() else {
+            panic!("Expected one branch event")
+        };
+        assert!(event.evidence.is_none());
+        assert_eq!(
+            event.signature.as_ref().map(Vec::len),
+            Some(commonfabric_core_identity::SIGNATURE_LEN)
+        );
+        let signer = store
+            .read(|s| signers::by_id(s, event.signer_id.unwrap()))
+            .unwrap();
+        assert_eq!(signer.as_ref(), Some(key(1).public_key()));
+        event.clone()
+    };
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let largest: usize = db
+            .query_row(
+                "SELECT max(length(v)) FROM meta WHERE k LIKE 'branch/%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(largest < body.len(), "{largest}");
+    }
+    let server = Server::start(dir.path(), Some(addr), 99).await;
+    let mut client = server.connect(Journal(dir.path().join("merge")), 2).await;
+    let merge = client
+        .call(
+            &admin("merge"),
+            json!({"branch":hex::encode(id.to_le_bytes())}),
+            [6; 32],
+            &mut |_| Ok(false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(merge["status"], "committed", "{merge}");
+    server.stop().await;
+    let store = Store::open(&path).unwrap();
+    store
+        .read(|s| {
+            let head = s.image_positions()?;
+            let batch = read_batch(s, head.generation, head.batch - 1)?.unwrap();
+            let [event] = batch.events.as_slice() else {
+                panic!("Expected one replayed event")
+            };
+            assert_eq!(event.target, original.target);
+            assert!(event.outcome.applied());
+            assert_eq!(event.signature, original.signature);
+            assert_eq!(event.signer_id, original.signer_id);
+            assert!(event.evidence.is_none());
+            assert_eq!(event.arguments[0], original.arguments[0]);
+            Ok(())
+        })
+        .unwrap();
+    let db = rusqlite::Connection::open(path).unwrap();
+    let largest: usize = db
+        .query_row("SELECT max(length(record)) FROM batch_log", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert!(largest < body.len(), "{largest}");
+    let blobs: usize = db
+        .query_row(
+            "SELECT count(*) FROM blobs WHERE length(bytes) >= ?",
+            [body.len()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(blobs, 1);
+}

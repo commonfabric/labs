@@ -12,8 +12,9 @@ use std::collections::BTreeMap;
 
 use super::Lease;
 
-/// A socket dispatches one invocation at a time. Preserve the authenticated
-/// envelope separately from the optional evidence for a reviewed action.
+/// A socket dispatches one invocation at a time. Ordinary calls retain the
+/// parsed event and detached signature. Reviewed and space gestures also
+/// carry the signed envelope in the event's evidence.
 pub(crate) enum Evidence {
     Event(Box<EventMessage>, InvocationProof),
     Save(Vec<u8>, Vec<u8>),

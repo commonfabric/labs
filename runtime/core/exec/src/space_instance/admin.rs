@@ -1856,6 +1856,18 @@ impl SpaceInstance {
         event: QueuedEvent,
         overlay: EventOverlay,
     ) -> Result<()> {
+        self.branch_event_with_signer(session, id, event, overlay, None)
+    }
+
+    /// Records the verified invocation proof alongside the branch decision.
+    pub fn branch_event_with_signer(
+        &mut self,
+        session: Session,
+        id: u64,
+        event: QueuedEvent,
+        overlay: EventOverlay,
+        signed: Option<commonfabric_core_store::signers::SignedBy>,
+    ) -> Result<()> {
         let actor = session.principal;
         if !self.require_role(actor)?.can_write()
             || actor.0 != event.principal
@@ -1864,7 +1876,7 @@ impl SpaceInstance {
             return Err(ReasonClass::Policy.into());
         }
         let mut branch = self.open_branch(actor, id)?;
-        branch.record(&mut self.store, event, overlay)?;
+        branch.record_with_signer(&mut self.store, event, overlay, signed)?;
         Ok(())
     }
 
