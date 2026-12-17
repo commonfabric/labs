@@ -2953,45 +2953,65 @@ impl Live {
         Ok(self)
     }
 
-    pub(in crate::directory) fn deliver(
+    /// Apply admitted responses in this turn, including when another
+    /// connector still has an open channel.
+    pub(in crate::directory) fn drive_connectors(
+        mut self,
+        settings: &CreationPolicy,
+        suspended: &mut Option<(OutboxDispatcher, u64)>,
+        waker: &std::task::Waker,
+        deadline: &mut Option<i64>,
+        worker_deadline: &mut Option<i64>,
+    ) -> HostResult<Self> {
+        use commonfabric_core_store::events::reserved_bound;
+        let registry = self.application.effects.clone();
+        let mut spare = None;
+        let mut store = self.core.into_store()?;
+        let mut dispatcher = if let Some((mut dispatcher, bound)) = suspended.take() {
+            if reserved_bound(&store)? != bound {
+                let (bound, append) = crate::queue::journal(&store)?;
+                dispatcher.outbox().rebase_responses(bound, append);
+            }
+            std::mem::swap(dispatcher.store_mut(), &mut store);
+            spare = Some(store);
+            dispatcher
+        } else {
+            OutboxDispatcher::open(store, registry.specs().clone())?
+        };
+        *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
+        let publications = dispatcher.take_publications();
+        let replies = Response::pending(&dispatcher)?;
+        // A failed final attempt can leave a retry ready with no active
+        // channel. Start it on the next tick through the same handoff.
+        self.application.pending =
+            deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
+        let store = if deadline.is_some() {
+            // The dispatcher's channels and cancellation tokens stay
+            // alive while its writer is checked out by the directory.
+            let bound = reserved_bound(dispatcher.outbox().store())?;
+            let mut store = match spare.take() {
+                Some(s) => s,
+                None => Store::open_in_memory()?,
+            };
+            std::mem::swap(dispatcher.store_mut(), &mut store);
+            *suspended = Some((dispatcher, bound));
+            store
+        } else {
+            dispatcher.into_store()
+        };
+        self.core = SpaceInstance::open(store, settings.sender_role)?;
+        settings.configure(&mut self.core);
+
+        self.apply_responses(settings, &registry, publications, replies)
+    }
+
+    fn apply_responses(
         mut self,
         settings: &CreationPolicy,
         registry: &Registry,
-        stop: &tokio_util::sync::CancellationToken,
-        worker_deadline: &mut Option<i64>,
+        publications: std::collections::BTreeSet<[u8; 32]>,
+        replies: Vec<Response>,
     ) -> HostResult<Self> {
-        let mut dispatcher =
-            OutboxDispatcher::open(self.core.into_store()?, registry.specs().clone())?;
-        let handle = tokio::runtime::Handle::current();
-        let mut timer = None;
-        let drive = std::future::poll_fn(|cx| {
-            use std::task::Poll;
-            let deadline = dispatcher.drive(registry, now() as i64, cx.waker())?;
-            if let Some(expires) = deadline {
-                let delay = expires.saturating_sub(now() as i64).max(0) as u64;
-                let sleep = timer.insert(Box::pin(tokio::time::sleep(
-                    std::time::Duration::from_millis(delay),
-                )));
-                if sleep.as_mut().poll(cx).is_ready() {
-                    cx.waker().wake_by_ref();
-                }
-            } else if dispatcher.waiting_for_workers(registry, worker_deadline)? {
-                return Poll::Ready(HostResult::Ok(()));
-            }
-            Poll::Pending
-        });
-        handle.block_on(async {
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => Err("Directory stopped".into()),
-                result = drive => result,
-            }
-        })?;
-        let publications = dispatcher.take_publications();
-        let replies = Response::pending(&dispatcher)?;
-        self.core = SpaceInstance::open(dispatcher.into_store(), settings.sender_role)?;
-        settings.configure(&mut self.core);
-        self.application.pending = false;
         for instance in publications {
             self.retire_engine();
             self.publish_response(instance)?;

@@ -846,11 +846,27 @@ async fn signed_directory_recovers_one_logical_delivery_and_releases_the_receive
 
 #[tokio::test]
 async fn directory_writer_commits_before_the_http_response_arrives() {
+    overlapping_requests(false).await;
+}
+
+#[tokio::test]
+async fn retry_releases_the_writer_and_fast_reply_precedes_slow_retry() {
+    overlapping_requests(true).await;
+}
+
+async fn overlapping_requests(retry: bool) {
     timeout(LIMIT, async {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let mut sink = Sink::new().await;
         let hash = directory_config(root, &sink);
+        if retry {
+            let path = root.join("server.json");
+            let mut config: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            config["sinks"][0]["max_retries"] = json!(1);
+            fs::write(path, config.to_string()).unwrap();
+        }
         let (child, addr) = binary(root).await;
         let (space, entity) = create_root(addr, 10).await;
         drop(child);
@@ -860,7 +876,12 @@ async fn directory_writer_commits_before_the_http_response_arrives() {
         store.park().unwrap();
         let (_child, addr) = binary(root).await;
         let mut owner = directory_event(addr, space, entity, hash, true).await;
-        let first = sink.accept().await;
+        let mut first = sink.accept().await;
+        if retry {
+            drop(first);
+            first = sink.accept().await;
+            assert_eq!(sink.attempts[0], sink.attempts[1]);
+        }
         let mut event = browser_event(&owner, 1, hash, &[8; 32]);
         event.space = space.to_vec();
         let reply = exchange(
@@ -876,8 +897,12 @@ async fn directory_writer_commits_before_the_http_response_arrives() {
             matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
             "{frame:?}"
         );
-        Sink::reply(first).await;
+        // Leave the first request blocked until the second receiver's
+        // committed change reaches the subscription.
         Sink::reply(sink.accept().await).await;
+        assert_eq!(sink.keys.len(), 2);
+        settled(&mut owner).await;
+        Sink::reply(first).await;
         settled(&mut owner).await;
     })
     .await

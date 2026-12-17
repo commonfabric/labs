@@ -4961,6 +4961,15 @@ export const Inbox=pattern((s:PatternState<State>,{viewer})=>{
 
 #[tokio::test]
 async fn concurrent_socket_writers_share_syncs_and_receive_their_own_counter_outcomes() {
+    concurrent_counter(false).await;
+}
+
+#[tokio::test]
+async fn group_callers_receive_their_own_outcomes_when_a_middle_socket_disconnects() {
+    concurrent_counter(true).await;
+}
+
+async fn concurrent_counter(disconnect: bool) {
     const COUNTER: &str = r#"
 import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
 type State = {value:Default<number,0>};
@@ -5023,21 +5032,41 @@ export const Counter=pattern((s:PatternState<State>)=>({increment:increment(s),v
     let path = dir.path().join("work.jsonl");
     fs::write(&path, "").unwrap();
     let retry = senders[0].1.clone();
-    let mut values =
-        futures_util::future::join_all(senders.into_iter().map(|(mut socket, m)| async move {
+    let middle = usize::from(N / 2);
+    let interrupted = senders[middle].1.clone();
+    let replies = futures_util::future::join_all(senders.into_iter().enumerate().map(
+        |(index, (mut socket, m))| async move {
+            if disconnect && index == middle {
+                let request = ClientMessage::Event(m).encode().unwrap();
+                socket.send(Message::Binary(request.into())).await.unwrap();
+                drop(socket);
+                return None;
+            }
             let reply = invoke(&mut socket, m.clone()).await;
             assert_eq!(reply.replies.len(), 1);
             assert_eq!(reply.replies[0].client_event_id, m.client_event_id);
             let Value::Number(bits) = result(&reply) else {
                 panic!("{reply:?}")
             };
-            f64::from_bits(*bits) as u8
-        }))
-        .await;
+            Some(f64::from_bits(*bits) as u8)
+        },
+    ))
+    .await;
+    let mut values = replies.into_iter().flatten().collect::<Vec<_>>();
+    assert_eq!(values.len(), usize::from(N) - usize::from(disconnect));
+    let work = fs::read_to_string(path).unwrap();
+    if disconnect {
+        // Replay covers both disconnects before admission and lost replies.
+        // In either case every increment must appear exactly once.
+        let reply = invoke(&mut warm, interrupted).await;
+        let Value::Number(bits) = result(&reply) else {
+            panic!("{reply:?}")
+        };
+        values.push(f64::from_bits(*bits) as u8);
+    }
     let expected = values[0];
     values.sort();
     assert_eq!(values, (2..=N + 1).collect::<Vec<_>>());
-    let work = fs::read_to_string(path).unwrap();
     let syncs = work
         .lines()
         .map(|l| {

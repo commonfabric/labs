@@ -516,7 +516,7 @@ impl Shared {
         let readers = self.readers(id)?;
         let mut guard = readers.lock().ok()?;
         let lane = guard.as_mut()?;
-        let (head, position) = lane
+        let (head, position, me) = lane
             .reader
             .read(|s| {
                 let p = s.image_positions()?;
@@ -528,15 +528,16 @@ impl Shared {
                         return Ok(None);
                     }
                 }
-                Ok(Some(((p.generation, p.batch), p.space_position)))
+                Ok(Some((
+                    (p.generation, p.batch),
+                    p.space_position,
+                    s.me(peer.session.principal)?,
+                )))
             })
             .ok()??;
-        let role = commonfabric_core_exec::space_instance::role(
-            &lane.members,
-            peer.session.principal,
-            self.policy.sender_role,
-        )?;
-        if !peer.direct() {
+        let me = me?;
+        let role = me.role;
+        if (role == Role::Sender && !self.policy.sender_role) || !peer.direct() {
             return None;
         }
         match request {
@@ -562,10 +563,6 @@ impl Shared {
                     return None;
                 }
                 drop(subs);
-                let me = lane.members.me(peer.session.principal)?;
-                if me.role != role {
-                    return None;
-                }
                 let values = [
                     Some(Value::Enum(role as u32)),
                     Some(Value::Bool(me.from_own_entry)),
@@ -615,7 +612,9 @@ impl Shared {
                     changes: None,
                 });
                 let bytes = with_generation(first.encode().ok()?, lane.generation).ok()?;
-                peer.ids.lock().ok()?.delivery(id, &first);
+                if let ServerMessage::First(m) = &first {
+                    peer.ids.lock().ok()?.once(id, m);
+                }
                 peer.send(bytes);
             }
             Request::Describe(m) => {
@@ -972,7 +971,16 @@ impl Shared {
             live.reader.borrow().take_work();
             live.core.store().take_work();
         }
+        let unsubscribe = match &request {
+            Request::View(ClientMessage::Unsubscribe(m), _) => Some(m.sub_id),
+            _ => None,
+        };
         let result = self.serve(slot, peer, request, extensions, compiled, admission);
+        if let Some(sub) = unsubscribe
+            && !peer.subs.lock().unwrap().contains_key(&sub)
+        {
+            peer.ids.lock().unwrap().end(id, sub);
+        }
         if let Some(live) = slot.live.as_mut() {
             self.finish_sources(live);
         }
@@ -1116,8 +1124,7 @@ impl Shared {
                 permit = shared.deliveries.clone().acquire_owned() => permit.expect("delivery pool"),
             };
             let _ = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                if let Err(error) = shared.drain(turn)
+                if let Err(error) = shared.drain(turn, permit)
                     && !shared.stop.is_cancelled()
                 {
                     eprintln!("Directory effect delivery failed: {error}");
@@ -1127,133 +1134,81 @@ impl Shared {
         });
     }
 
-    /// A deferred connector registers its receiver waker under the turn.
-    /// Return the writer to the space before waiting for data or timeout.
-    fn drive_deferred(self: &Arc<Self>, mut turn: Turn) -> HostResult<Turn> {
-        use crate::connectors::OutboxDispatcher;
-        use commonfabric_core_exec::space_instance::SpaceInstance;
-        use commonfabric_core_store::{binding::Store, events::reserved_bound};
+    // Refresh and delivery acquire the space turns before the worker.
+    // A sleeping connector owns neither resource.
+    async fn wait_delivery(
+        &self,
+        turn: Turn,
+        permit: OwnedSemaphorePermit,
+        signal: &tokio::sync::Notify,
+        at: i64,
+    ) -> HostResult<(Turn, OwnedSemaphorePermit)> {
         let id = turn.id;
-        let signal = turn.slot.delivering.clone().expect("delivery owner");
-        let registry = turn.slot.live.as_ref().unwrap().application.effects.clone();
-        // Recovery of an active non-idempotent attempt fences it. The
-        // dispatcher can rebase its ingress only across resumable attempts.
-        if registry.specs().is_empty()
-            || registry
-                .specs()
-                .iter()
-                .any(|(id, spec)| !spec.idempotent || registry.is_harness(id))
-        {
-            return Ok(turn);
+        drop(permit);
+        drop(turn);
+        let delay = at.saturating_sub(crate::lifecycle::now() as i64).max(0) as u64;
+        tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => return Err("Directory stopped".into()),
+            _ = signal.notified() => (),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => (),
         }
-        let handle = tokio::runtime::Handle::current();
-        let mut suspended: Option<(OutboxDispatcher, u64)> = None;
-        let mut spare = None;
-        loop {
-            if turn.slot.live.is_none() {
-                return Ok(turn);
-            }
-            let mut deadline = None;
-            let wake = signal.clone();
-            struct Wake(Arc<tokio::sync::Notify>);
-            impl std::task::Wake for Wake {
-                fn wake(self: Arc<Self>) {
-                    self.0.notify_one();
-                }
-            }
-            let waker = std::task::Waker::from(Arc::new(Wake(wake)));
-            turn.slot.update(|mut live| {
-                let mut store = live.core.into_store()?;
-                let mut dispatcher = if let Some((mut dispatcher, bound)) = suspended.take() {
-                    let advanced = reserved_bound(&store)? != bound;
-                    std::mem::swap(dispatcher.store_mut(), &mut store);
-                    spare = Some(store);
-                    if advanced {
-                        dispatcher.reserve_browser_block()?.0
-                    } else {
-                        dispatcher
-                    }
-                } else {
-                    let dispatcher = OutboxDispatcher::open(store, registry.specs().clone())?;
-                    // Check the original binding as well as today's registry.
-                    for id in dispatcher.outbox().ready()? {
-                        if let Some(request) = dispatcher.outbox().request(id)?
-                            && !commonfabric_core_exec::outbox::can_resume(
-                                &request,
-                                registry.specs(),
-                            )
-                        {
-                            live.core = SpaceInstance::open(
-                                dispatcher.into_store(),
-                                self.policy.sender_role,
-                            )?;
-                            self.policy.configure(&mut live.core);
-                            return Ok(live);
-                        }
-                    }
-                    dispatcher
-                };
-                deadline = dispatcher.drive(&registry, crate::lifecycle::now() as i64, &waker)?;
-                let store = if deadline.is_some() {
-                    // The dispatcher's channels and cancellation tokens stay
-                    // alive while its writer is checked out by the directory.
-                    let bound = reserved_bound(dispatcher.outbox().store())?;
-                    let mut store = match spare.take() {
-                        Some(s) => s,
-                        None => Store::open_in_memory()?,
-                    };
-                    std::mem::swap(dispatcher.store_mut(), &mut store);
-                    suspended = Some((dispatcher, bound));
-                    store
-                } else {
-                    dispatcher.into_store()
-                };
-                live.core = SpaceInstance::open(store, self.policy.sender_role)?;
-                self.policy.configure(&mut live.core);
-                Ok(live)
-            })?;
-            let Some(at) = deadline else { return Ok(turn) };
-            drop(turn);
-            handle.block_on(async {
-                let delay = at.saturating_sub(crate::lifecycle::now() as i64).max(0) as u64;
-                tokio::select! {
-                    biased;
-                    _=self.stop.cancelled()=>Err("Directory stopped"),
-                    _=signal.notified()=>Ok(()),
-                    _=tokio::time::sleep(std::time::Duration::from_millis(delay))=>Ok(()),
-                }
-            })?;
-            turn = handle.block_on(self.turn(id));
+        tokio::select! {
+            _ = self.stop.cancelled() => Err("Directory stopped".into()),
+            pair = async {
+                let turn = self.turn(id).await;
+                let permit = self.deliveries.clone().acquire_owned().await.expect("delivery pool");
+                (turn, permit)
+            } => Ok(pair),
         }
     }
 
-    fn drain(self: &Arc<Self>, mut turn: Turn) -> HostResult<()> {
-        turn.slot.wake(self, turn.id)?;
+    fn drain(self: &Arc<Self>, mut turn: Turn, mut permit: OwnedSemaphorePermit) -> HostResult<()> {
+        struct Wake(Arc<tokio::sync::Notify>);
+        impl std::task::Wake for Wake {
+            fn wake(self: Arc<Self>) {
+                self.0.notify_one();
+            }
+        }
+        let id = turn.id;
+        turn.slot.wake(self, id)?;
+        let signal = turn.slot.delivering.clone().expect("delivery owner");
+        let waker = std::task::Waker::from(Arc::new(Wake(signal.clone())));
+        let handle = tokio::runtime::Handle::current();
+        let mut suspended = None;
         let mut deadline = None;
         while turn
             .slot
             .live
             .as_ref()
-            .is_some_and(|l| l.application.pending)
+            .is_some_and(|l| l.application.pending || suspended.is_some())
         {
-            turn = self.drive_deferred(turn)?;
-            if turn.slot.live.is_none() {
-                break;
+            if self.stop.is_cancelled() {
+                return Err("Directory stopped".into());
             }
+            let mut next = None;
             turn.slot.update(|live| {
-                let effects = live.application.effects.clone();
-                live.deliver(&self.policy, &effects, &self.stop, &mut deadline)
+                live.drive_connectors(
+                    &self.policy,
+                    &mut suspended,
+                    &waker,
+                    &mut next,
+                    &mut deadline,
+                )
             })?;
+            let Some(at) = next else { continue };
+            if turn.slot.live.as_ref().unwrap().application.pending {
+                continue;
+            }
+            (turn, permit) = handle.block_on(self.wait_delivery(turn, permit, &signal, at))?;
         }
         turn.slot.delivering = None;
         let notices = match turn.slot.live.as_ref() {
             Some(live) => live.notices()?,
             None => vec![],
         };
-        let source = turn.id;
         // Keep one wake-up per space, including while its writer is parked.
         // A completed request must not keep either a timer or the writer alive.
-        let id = source;
         let mut timers = self.worker_timers.lock().expect("worker timers");
         if let Some(previous) = timers.remove(&id) {
             previous.abort();
@@ -1277,6 +1232,7 @@ impl Shared {
             timers.insert(id, timer.abort_handle());
         }
         drop(timers);
+        drop(permit);
         drop(turn);
         for notice in notices {
             let home = notice.requester;
@@ -1292,8 +1248,8 @@ impl Shared {
             if !delivered {
                 continue;
             }
-            let mut origin = tokio::runtime::Handle::current().block_on(self.turn(source));
-            origin.slot.wake(self, source)?;
+            let mut origin = handle.block_on(self.turn(id));
+            origin.slot.wake(self, id)?;
             if origin.slot.live.is_some() {
                 origin
                     .slot
@@ -1714,7 +1670,6 @@ impl Shared {
                             peer.busy(&request);
                             return Ok(());
                         }
-                        peer.ids.lock().unwrap().sent(id, app.instance());
                     }
                     let first = ServerMessage::First(FirstMessage {
                         seq: 1,
@@ -1726,8 +1681,23 @@ impl Shared {
                         support_rows: vec![],
                         changes: demand.application.as_mut().and_then(|app| app.paint()),
                     });
-                    peer.ids.lock().unwrap().delivery(id, &first);
                     let bytes = with_generation(first.encode()?, live.generation)?;
+                    {
+                        let mut ids = peer.ids.lock().unwrap();
+                        if options.once {
+                            if let ServerMessage::First(m) = &first {
+                                ids.once(id, m);
+                            }
+                            if let Some(app) = &demand.application {
+                                ids.sent(id, app.instance());
+                            }
+                        } else {
+                            ids.delivery(id, &first);
+                            if let Some(app) = &demand.application {
+                                ids.target(id, m.sub_id, app.instance());
+                            }
+                        }
+                    }
                     let issues = demand
                         .application
                         .as_ref()
@@ -1818,7 +1788,8 @@ impl Shared {
                         positions,
                         delta,
                     });
-                    Some(batch.encode_batch(live.generation, &[])?)
+                    live.send_batch(peer, batch, &[], &[])?;
+                    return Ok(());
                 } else {
                     peer.refuse_bound(&request, bound);
                     return Ok(());
@@ -2283,7 +2254,7 @@ impl Live {
             } else {
                 let mut batch = frame();
                 batch.replies.push(event);
-                if let Err(error) = self.send_batch(caller, batch, &[]) {
+                if let Err(error) = self.send_batch(caller, batch, &[], &[]) {
                     caller.closed.cancel();
                     author_result = Err(error);
                 }
@@ -2299,6 +2270,7 @@ impl Live {
 
                 let mut batch = frame();
                 let mut ended = Vec::new();
+                let mut policies = Vec::new();
                 subscriber.demands.retain(|&sub, demand| {
                     if branch.is_some() && branch != demand.branch {
                         return true;
@@ -2372,6 +2344,9 @@ impl Live {
                             tables.labels.truncate(before.2);
                             return true;
                         }
+                        // The wire combines policies from several subscriptions.
+                        // Keep the boundaries for per-subscription mount lifetimes.
+                        policies.push(before.1..tables.identifiers.len());
                         batch.deltas.push(SubscriptionDelta {
                             sub_id: sub,
                             request_id: None,
@@ -2395,7 +2370,7 @@ impl Live {
                 for (sub, _) in &ended {
                     subs.remove(sub);
                 }
-                if self.send_batch(&peer, batch, &ended).is_err() {
+                if self.send_batch(&peer, batch, &ended, &policies).is_err() {
                     peer.closed.cancel();
                 }
                 !subscriber.demands.is_empty()
@@ -2417,7 +2392,13 @@ impl Live {
 
     /// Registers exactly the frame being queued. Only a subscription end
     /// needs the consuming batch encoder for its additional extension.
-    fn send_batch(&self, peer: &Peer, batch: FrameMessage, ended: &[(u32, u32)]) -> HostResult<()> {
+    fn send_batch(
+        &self,
+        peer: &Peer,
+        batch: FrameMessage,
+        ended: &[(u32, u32)],
+        policies: &[std::ops::Range<usize>],
+    ) -> HostResult<()> {
         let mut message = ServerMessage::Frame(batch);
         let bytes = if ended.is_empty() {
             with_generation(message.encode()?, self.generation)?
@@ -2430,10 +2411,13 @@ impl Live {
         if let ServerMessage::Frame(frame) = &mut message {
             frame.normalize_replies();
         }
-        peer.ids
-            .lock()
-            .unwrap()
-            .delivery(self.core.space_id(), &message);
+        {
+            let mut ids = peer.ids.lock().unwrap();
+            ids.batch(self.core.space_id(), &message, policies);
+            for &(sub, _) in ended {
+                ids.end(self.core.space_id(), sub);
+            }
+        }
         peer.send(bytes);
         Ok(())
     }
@@ -2682,18 +2666,10 @@ mod tests {
         (lease, peer, rx)
     }
 
-    #[test]
-    fn description_reads_a_committed_snapshot_while_the_writer_holds_the_turn() -> HostResult<()> {
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, peer, mut output) = connect(&host);
-        let dir = tempfile::tempdir()?;
-        let directory = super::super::Directory::open(
-            dir.path(),
-            super::super::CreationPolicy {
-                default: Some(2),
-                ..Default::default()
-            },
-        )?;
+    fn create_space(
+        directory: &super::super::Directory,
+        peer: &Peer,
+    ) -> HostResult<(SpaceId, SpaceId)> {
         let key = SigningKey::from_seed(&[3; 32]);
         let id = key.did().digest();
         let mut genesis = commonfabric_core_abi::space::Genesis {
@@ -2709,6 +2685,148 @@ mod tests {
         else {
             panic!()
         };
+        Ok((id, space_instance))
+    }
+
+    #[tokio::test]
+    async fn cross_space_refresh_can_run_during_a_connector_wait_with_one_permit() -> HostResult<()>
+    {
+        use std::time::Duration;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let _others = shared
+            .deliveries
+            .acquire_many((directory.delivery_permits() - 1) as u32)
+            .await?;
+        let mut turn = shared.turn(id).await;
+        turn.slot.wake(shared, id)?;
+        let signal = Arc::new(tokio::sync::Notify::new());
+        turn.slot.delivering = Some(signal.clone());
+        let permit = shared.deliveries.clone().acquire_owned().await?;
+        let waiting = shared.wait_delivery(
+            turn,
+            permit,
+            &signal,
+            crate::lifecycle::now() as i64 + 60_000,
+        );
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        shared.refresh_sources(id, [7; 32], BTreeSet::new());
+        shared.tasks.close();
+        tokio::time::timeout(Duration::from_secs(10), shared.tasks.wait()).await?;
+        signal.notify_one();
+        let (mut turn, _permit) = tokio::time::timeout(Duration::from_secs(10), waiting).await??;
+        assert_eq!(turn.id, id);
+        assert_eq!(directory.delivery_permits(), 0);
+        turn.slot.delivering = None;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn upload_wakes_collection_in_an_already_subscribed_space() -> HostResult<()> {
+        use std::time::Duration;
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut out) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("parking.json"),
+            r#"{"idle_ms":3600000,"sweep_ms":10}"#,
+        )?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                max_file_bytes: 10,
+                max_pending_file_bytes: 10,
+                upload_lifetime_ms: 50,
+                ..Default::default()
+            },
+        )?;
+        let (id, instance) = create_space(&directory, &peer)?;
+        let shared = &directory.shared;
+        let request = SubscribeMessage {
+            sub_id: 1,
+            request_id: 1,
+            space: id.to_vec(),
+            instance: instance.to_vec(),
+            view: 1,
+            parameters: vec![],
+            window: ViewWindow {
+                cursor: vec![],
+                count: 1,
+            },
+            held_plan_hashes: vec![],
+            positions: None,
+            include_changes: false,
+        };
+        shared.dispatch(
+            Some(shared.turn(id).await),
+            Default::default(),
+            &peer,
+            Request::View(ClientMessage::Subscribe(request), Default::default()),
+            Default::default(),
+            Default::default(),
+        )?;
+        assert!(matches!(
+            ServerMessage::decode(&out.try_recv()?.0)?,
+            ServerMessage::First(_)
+        ));
+        let turn = shared.turn(id).await;
+        let path = turn
+            .slot
+            .live
+            .as_ref()
+            .unwrap()
+            .core
+            .store()
+            .path()
+            .with_file_name("files.sqlite");
+        let result = shared.upload(turn, &peer, "text/plain".into(), b"expired");
+        assert!(matches!(result, Some(Ok(_))));
+        assert!(shared.file_deadlines.lock().unwrap().contains_key(&id));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                shared.collected.notified().await;
+                if shared.file_deadlines.lock().unwrap().get(&id) == Some(&u64::MAX) {
+                    break;
+                }
+            }
+        })
+        .await?;
+        let db = rusqlite::Connection::open(path)?;
+        for table in ["pending", "files"] {
+            assert_eq!(
+                db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
+                    .get::<_, u64>(0))?,
+                0
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn description_reads_a_committed_snapshot_while_the_writer_holds_the_turn() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, mut output) = connect(&host);
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (id, space_instance) = create_space(&directory, &peer)?;
         let shared = &directory.shared;
         let describe = |request_id| {
             Request::Describe(crate::protocol::Describe {
@@ -2772,6 +2890,58 @@ mod tests {
         drop(held);
         assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
         assert!(shared.read_metadata(&peer, &describe(3)).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn group_publication_continues_when_a_caller_disconnects_between_outcomes() -> HostResult<()> {
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let dir = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(2),
+                ..Default::default()
+            },
+        )?;
+        let (_writer, author, _out) = connect(&host);
+        let (id, _) = create_space(&directory, &author)?;
+        let mut turn = directory.shared.available(id).unwrap();
+        turn.slot.wake(&directory.shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        // Disconnect the middle caller exactly as the committed batch
+        // starts publishing, after the first socket received its outcome.
+        let (_first, first, before) = connect(&host);
+        let (_lost, lost, disconnected) = connect(&host);
+        let (_last, last, after) = connect(&host);
+        let mut disconnected = Some(disconnected);
+        let replies = [&first, &lost, &last]
+            .into_iter()
+            .enumerate()
+            .map(|(i, peer)| {
+                if i == 1 {
+                    assert_eq!(before.len(), 1);
+                    drop(disconnected.take());
+                }
+                (
+                    &**peer,
+                    EventOutcome {
+                        client_event_id: vec![i as u8; 32],
+                        kind: Outcome::Committed {
+                            allocations: vec![],
+                        },
+                    },
+                )
+            });
+        live.release(replies, false, None, Publication::Space)
+            .unwrap();
+        assert!(lost.closed.is_cancelled());
+        for (mut output, n) in [(before, 0), (after, 2)] {
+            let (bytes, _) = output.try_recv().unwrap();
+            let (batch, _) = FrameMessage::decode_batch(&bytes).unwrap();
+            assert_eq!(batch.outcomes.len(), 1);
+            assert_eq!(batch.outcomes[0].client_event_id, vec![n; 32]);
+        }
         Ok(())
     }
 

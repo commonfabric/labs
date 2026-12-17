@@ -587,5 +587,35 @@ export default pattern((s: PatternState<State>) => ({rename: rename(s), request:
             refused(&reply);
         }
     }
+    drop(owner);
+    server.stop().await;
+
+    let server = Server::start(dir.path(), 99).await;
+    let mut owner = server.connect(1).await;
+    let view = |field: &str| {
+        *compiled
+            .updated_lock
+            .views
+            .active
+            .iter()
+            .find(|(name, _)| name.ends_with(field))
+            .unwrap()
+            .1
+    };
+    let app = (target.0, instance);
+    let request = subscribe(&mut owner, app, view(".request")).await;
+    let encoded = arguments(&[(1, Value::text(&"renamed".into()))].into()).unwrap();
+    assert!(
+        request
+            .rows
+            .windows(encoded.len() - 8)
+            .any(|v| v == &encoded[8..])
+    );
+    let receipts = subscribe(&mut owner, app, view(".receipts")).await;
+    let changes = commonfabric_core_abi::decode_projection(&receipts.rows, false).unwrap();
+    assert!(changes.values().flatten().any(|edit| matches!(edit,
+        commonfabric_core_exec::client::views::Edit::Update { fields, .. }
+        if fields.values().flatten().any(|field| matches!(&field.value,
+            Some(commonfabric_core_store::schema::Value::Array(entries)) if matches!(entries.as_slice(),[Some(commonfabric_core_store::schema::Value::Ref(_))]))))));
     server.stop().await;
 }

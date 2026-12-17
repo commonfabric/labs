@@ -1784,6 +1784,41 @@ pub struct Snapshot<'a> {
 }
 
 impl Snapshot<'_> {
+    /// Resolves the caller's personal and public grants at this snapshot's
+    /// position, including the stable identity of a continuous grant.
+    pub fn me(&self, actor: crate::events::PrincipalId) -> Result<Option<crate::members::Me>> {
+        use crate::members::{Me, Member, MemberEntry, Role, Subject};
+        let mut personal = None;
+        let mut public = None;
+        self.db.scan(
+            "SELECT subject,role,changed_at,entry_id FROM members
+             JOIN authority_log ON changed_at=position WHERE subject IN (?,x'')",
+            [actor.0],
+            |row| {
+                let role = Role::decode(row.get(1)?)?;
+                if row.get::<_, Vec<u8>>(0)?.is_empty() {
+                    public = Some(role);
+                } else {
+                    personal = Some(MemberEntry {
+                        id: row.get(3)?,
+                        member: Member {
+                            subject: Subject::Principal(actor),
+                            role,
+                            changed_at: row.get(2)?,
+                        },
+                    });
+                }
+                Ok(true)
+            },
+        )?;
+        let own = personal.map(|entry| entry.member.role);
+        Ok(own.max(public).map(|role| Me {
+            role,
+            personal,
+            from_own_entry: own == Some(role),
+        }))
+    }
+
     /// A local write without a sequencer entry can also invalidate a view.
     /// Never reuse an order across a racing commit at the same log position.
     pub fn stable_epoch(&self) -> Option<u64> {
@@ -2578,6 +2613,39 @@ mod tests {
             .query("SELECT v FROM meta WHERE k = 'position'", [], |row| {
                 row.get(0)
             })
+    }
+
+    #[test]
+    fn membership_stays_at_the_pinned_position_across_a_concurrent_grant() -> Result<()> {
+        use crate::{
+            events::PrincipalId,
+            members::{Role, Subject},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path().join("space"))?;
+        let actor = PrincipalId([2; 32]);
+        store.set_member(Subject::Principal(PrincipalId([1; 32])), Some(Role::Owner))?;
+        store.set_member(Subject::Everyone, Some(Role::Reader))?;
+        let mut reader = store.reader()?;
+        let old = store.members().me(actor);
+        reader.read(|snapshot| {
+            let position = snapshot.image_positions()?;
+            std::thread::scope(|scope| {
+                scope
+                    .spawn(|| store.set_member(Subject::Principal(actor), Some(Role::Writer)))
+                    .join()
+                    .unwrap()
+            })?;
+            assert_ne!(old, store.members().me(actor));
+            assert_eq!(snapshot.me(actor)?, old);
+            assert_eq!(snapshot.image_positions()?, position);
+            Ok(())
+        })?;
+        assert_eq!(
+            reader.read(|snapshot| snapshot.me(actor))?,
+            store.members().me(actor)
+        );
+        Ok(())
     }
 
     #[test]

@@ -187,14 +187,46 @@ impl Live {
 
 pub(super) struct ReadLane {
     pub reader: commonfabric_core_store::binding::Reader,
-    pub members: commonfabric_core_store::members::Members,
     pub generation: u64,
     pub instance: SpaceId,
 }
 
 type Readers = Arc<Mutex<Option<ReadLane>>>;
 
+type FileDeadlines = Arc<Mutex<BTreeMap<SpaceId, u64>>>;
+
+// An upload rewrites its durable job marker under the space turn. Observe
+// that marker at release, even when residency and subscriptions did not
+// change. Collection reads the exact minimum expiry from the file store.
+struct FileJob {
+    marker: PathBuf,
+    modified: Option<SystemTime>,
+    deadlines: FileDeadlines,
+    retention: u64,
+}
+
+impl FileJob {
+    fn schedule(&mut self, id: SpaceId) -> bool {
+        let Ok(modified) = self.marker.metadata().and_then(|m| m.modified()) else {
+            return false;
+        };
+        if self.modified == Some(modified) {
+            return false;
+        }
+        self.modified = Some(modified);
+        let at = crate::lifecycle::now().saturating_add(self.retention);
+        let mut deadlines = self.deadlines.lock().unwrap();
+        let next = deadlines.entry(id).or_insert(u64::MAX);
+        if at >= *next {
+            return false;
+        }
+        *next = at;
+        true
+    }
+}
+
 pub(crate) struct SpaceSlot {
+    file_job: Option<FileJob>,
     readers: Readers,
     record: Registration,
     pub(super) live: Option<Box<Live>>,
@@ -206,6 +238,7 @@ impl SpaceSlot {
     fn new(record: Registration) -> Self {
         Self {
             record,
+            file_job: None,
             readers: Default::default(),
             live: None,
             last_activity: Instant::now(),
@@ -347,7 +380,6 @@ impl Drop for Turn {
             {
                 *readers = Some(ReadLane {
                     reader,
-                    members: live.core.store().members().clone(),
                     generation: live.generation,
                     instance: live.instance,
                 });
@@ -361,6 +393,12 @@ impl Drop for Turn {
                 .any(|s| s.peer.strong_count() != 0)
                 || live.engine.as_ref().is_some_and(|e| e.active() > 0)
         });
+        let uploaded = self.slot.live.is_some()
+            && self
+                .slot
+                .file_job
+                .as_mut()
+                .is_some_and(|job| job.schedule(self.id));
         let mut registry = self.lease.registry.lock().expect("directory registry");
         let resident = registry.slots.get_mut(&self.id).unwrap();
         let changed = resident.open != self.slot.live.is_some()
@@ -370,7 +408,9 @@ impl Drop for Turn {
         resident.activity = self.slot.last_activity;
         resident.open = self.slot.live.is_some();
         resident.fenced = matches!(self.slot.record, Registration::Fenced);
-        if changed && let Some(signal) = &registry.signal {
+        if (uploaded || changed)
+            && let Some(signal) = &registry.signal
+        {
             let _ = signal.try_send(());
         }
     }
@@ -430,6 +470,8 @@ impl Sweeper {
                         if let Err(error) = shared.collect_files() {
                             eprintln!("File collection failed: {error}");
                         }
+                        #[cfg(test)]
+                        shared.collected.notify_one();
                         if let Err(error) = shared.sweep(idle) {
                             eprintln!("Directory parking failed: {error}");
                         }
@@ -539,7 +581,9 @@ impl Registries {
 }
 
 pub(crate) struct Shared {
-    pub(super) file_deadlines: Mutex<BTreeMap<SpaceId, u64>>,
+    pub(super) file_deadlines: FileDeadlines,
+    #[cfg(test)]
+    pub(super) collected: tokio::sync::Notify,
     pub(super) homes: crate::exec_core::roots::Homes,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -694,6 +738,8 @@ impl Directory {
         let resume = reconcile(&root, &policy, &effects, &catalog)?;
         let shared = Arc::new(Shared {
             file_deadlines: Default::default(),
+            #[cfg(test)]
+            collected: Default::default(),
             homes: Default::default(),
             watchers: Default::default(),
             authority: Default::default(),
@@ -1000,6 +1046,18 @@ impl SpaceSlot {
 
     pub(super) fn wake(&mut self, directory: &Shared, id: SpaceId) -> HostResult<()> {
         self.discover(&directory.root, id)?;
+        if directory.policy.max_file_bytes > 0 && self.file_job.is_none() {
+            let marker = directory.root.join("file-jobs").join(hex(&id));
+            self.file_job = Some(FileJob {
+                modified: marker.metadata().and_then(|m| m.modified()).ok(),
+                marker,
+                deadlines: directory.file_deadlines.clone(),
+                retention: directory
+                    .policy
+                    .upload_lifetime_ms
+                    .saturating_add(directory.policy.file_retention_ms),
+            });
+        }
         if self.live.is_none() {
             match self.record {
                 Registration::Active { owner, .. } => directory.catalog.mark_open(id, owner)?,
@@ -1012,7 +1070,6 @@ impl SpaceSlot {
                 directory.prepare_live(id, &live, self.home(id))?;
                 let mut live = live;
                 directory.following.watch(&mut live)?;
-                directory.file_deadlines.lock().unwrap().remove(&id);
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -1105,7 +1162,9 @@ impl Shared {
             .expect("directory registry")
             .slots
             .iter()
-            .filter_map(|(&id, r)| (r.open && r.callers == 0).then_some(id))
+            .filter_map(|(&id, r)| {
+                (r.open && r.callers == 0 && r.activity.elapsed() >= idle).then_some(id)
+            })
             .collect();
         let mut parked = 0;
         let mut failure = None;
@@ -1175,6 +1234,8 @@ impl Shared {
         self.ingress.lock().unwrap().remove(&id);
         publish(&self.root, id, &Registration::Deleted)?.sync_all()?;
         slot.record = Registration::Deleted;
+        self.following.deleted(id);
+        self.file_deadlines.lock().unwrap().remove(&id);
         remove_data(&self.root, id)?;
         self.catalog.release(id)
     }
