@@ -108,8 +108,11 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
   [Rulings needed](../../specs/compiled-row-runtime/08-labels-and-policy.md#rulings-needed).
 - **Read first.** Client and rendering: "Trusted actions". Labels and
   policy: LABEL-25 to LABEL-28.
-- **Files owned.** `runtime/row-client/src/trusted/` and the matching
-  checks in `runtime/core/kernel/`, under the correspondence gate.
+- **Files owned.** `runtime/row-client/src/trusted/`, the matching checks
+  in `runtime/core/kernel/` under the correspondence gate, and the D52
+  signer-table, speculative `live_root`, `apply_provisional`, and burst-seal
+  hooks in `runtime/core/store/`, `runtime/core/exec/`, and
+  `runtime/core/server/src/session/` (after C.2).
 - **Tests.** T-LABEL-11, T-CLIENT-24, T-CLIENT-27, T-CLIENT-32, T-STORE-30,
   T-STORE-31's speculative-burst cases, T-VIEW-28's provisional-delta
   cases, and T-LABEL-43's speculative-bound cases, and the cases of
@@ -258,8 +261,9 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 
 ### M8.7 The figures
 
-- [ ] **Goal.** Every end-to-end target, on compiled patterns, in browsers,
-      through the proxy.
+- [ ] **Goal.** Every end-to-end target on compiled patterns in browsers
+      through the proxy, together with the signed-interaction and
+      speculative-burst server targets and wire bounds of D52 (T-TGT-15).
 - **Role.** The measurer.
 
 ## Gate
@@ -288,4 +292,6 @@ M8.4, M8.12, and [M7.10](m7-compiler.md). M8.7 last.
 - The WebAssembly build is within its size and start budget, and the
   JavaScript loaded before the first screen is under its ceiling
   (T-CLIENT-15).
-- M8.6 is merged with T-CLIENT-24 and T-CLIENT-27 passing in a browser.
+- M8.6 is merged with T-CLIENT-24, T-CLIENT-27, and T-CLIENT-32 passing in
+  a browser, and D52's signed-interaction and speculative-burst targets and
+  wire bounds hold (M8.7, T-TGT-15).

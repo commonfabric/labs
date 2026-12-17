@@ -182,7 +182,7 @@ One library of generators serves every test, in `runtime/core/testgen/`:
 | Correspondence | `check-cfc-correspondence` over the kernel | The same |
 | Deep generation | The same properties with many more cases and larger sizes | On `main`, and before a gate |
 | Browser | The client's integration tests | Pull requests that touch the client or the protocol |
-| Two servers | The two-process harness | Pull requests that touch what crosses servers |
+| Two servers | The multi-server harness (two and four processes) | Pull requests that touch what crosses servers |
 | Parity | Each rewritten pattern against its original's tests | Pull requests that touch a pattern or the compiler |
 | Results | The results script on the reference machine | Before each gate |
 

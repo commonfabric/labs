@@ -120,8 +120,12 @@ named features.
 
 A client connects to the socket. The server sends `challenge` at once.
 The client responds with `open`, and the server with `welcome` or
-`refused`. A client may send its first subscriptions and events directly
-after `open`, and the server reads them only after it has sent `welcome`.
+`refused`. Because `session_anchor` is derived from `challenge` and `open`
+and the initial session on a connection deterministically uses
+`session_slot = 0` (CONN-26), a client may pipeline its first `subscribe`
+and signed `event` messages directly after `open` (while `micro` frames
+wait for `welcome`'s `micro_mac_key` and burst limits), and the server
+reads them only after it has sent `welcome`.
 
 | Message | Direction | Carries |
 | --- | --- | --- |
@@ -205,14 +209,18 @@ after `open`, and the server reads them only after it has sent `welcome`.
   client_nonce || signing_key_bytes)`) that every discrete event signature,
   gesture signature, and batch-seal signature binds to this session
   ([CLIENT-65, CLIENT-112, CLIENT-115](09-client-and-rendering.md)).
-  `welcome` assigns the session a 16-bit `session_slot` indexing its
-  authenticated public key on the connection so event frames omit the
-  1,952-byte public key, supplies a 32-byte per-session transport key for
-  16-byte `micro` frame keyed hashes (CLIENT-113, LABEL-79), and states
-  `max_unsealed_frames`, `max_unsealed_bytes`, and `seal_deadline_ms`
-  (CLIENT-115, CLIENT-116). A renewal (CONN-14) keeps `session_anchor` and
-  `session_slot`, and a new session on a reconnect derives a fresh
-  `session_anchor`.
+  `session_slot` is deterministic per connection (`0` for the initial
+  `open`, and `1, 2, ...` in order for subsequent sessions opened via
+  `further` on the same connection under CONN-24, echoed in `welcome`)
+  indexing the session's authenticated public key on that connection so
+  pipelined and steady-state event frames omit the 1,952-byte public key;
+  `welcome` also supplies a 32-byte per-session `micro_mac_key` for
+  16-byte `micro` frame keyed hashes (CLIENT-113, LABEL-79) and states
+  `seal_age_ms`, `max_unsealed_frames`, `max_unsealed_bytes`, and
+  `seal_deadline_ms` (CLIENT-115, CLIENT-116). A renewal (CONN-14) keeps
+  `session_anchor` and `session_slot`, and a new session on a reconnect
+  may reuse `session_slot = 0` on the new connection with a fresh
+  `session_anchor` and `micro_mac_key`.
 
 ```rust
 // Shown for illustration only.
@@ -253,11 +261,13 @@ struct Welcome {
 - **CONN-15.** A new connection is a new session with a new challenge.
   Nothing of an earlier session is restored by the server. The client
   subscribes again with the generation and the positions it last applied
-  ([SERVER-18](11-server-host.md#sessions)) and sends its unsettled
-  events again with the same identifiers
-  ([CLIENT-17](09-client-and-rendering.md#the-protocol)). The recorded
-  outcomes are found because a retry key is scoped to the principal and
-  not to the session
+  ([SERVER-18](11-server-host.md#sessions)); it re-signs and resends its
+  unsettled ordinary events with the same identifiers and retained logical
+  invocations ([CLIENT-17, CLIENT-112](09-client-and-rendering.md#the-protocol),
+  [CALL-10](20-invocation-and-outcomes.md#the-states-of-an-event)), and for
+  any uncertain reviewed action queries `outcome` first (CALL-18) without
+  re-signing gesture evidence. The recorded outcomes are found because a
+  retry key is scoped to the principal and not to the session
   ([CALL-20](20-invocation-and-outcomes.md#finding-an-outcome-again)).
 - **CONN-24.** A connection carries one session or several. After a
   `welcome`, a client sends `further`, the server sends a `challenge` with a
@@ -434,7 +444,8 @@ struct Welcome {
 - **T-CONN-12. Nothing about spaces.** The description, the liveness
   check, `challenge`, `welcome`, and every `refused` are compared between
   two deployments that differ only in the spaces they hold: they are
-  equal apart from nonces, times, and signatures.
+  equal apart from nonces, per-session transport keys and tokens, times,
+  and signatures.
 - **T-CONN-13. One form.** Start `cf serve` with the documented
   configuration. For each setting in
   [SERVER-42](11-server-host.md#configuration-deployment-and-backup),
@@ -465,13 +476,16 @@ struct Welcome {
   transitively on the server, executor, compiler or SQLite. The command
   line links source preparation separately.
 - **T-CONN-16. Session anchor, key slots, and micro-frame transport keys.**
-  Two sessions opened on one connection (CONN-24), and a third opened after
-  a reconnect, derive distinct `session_anchor` values, `session_slot`
-  assignments, and `micro_mac_key` secrets. An event or batch seal signed
-  under the first session's anchor is refused on the second and on the
-  reconnected session, a `renew` keeps the first session's `session_anchor`
-  and `session_slot` valid, and a `micro` frame authenticated with another
-  session's `micro_mac_key` is refused.
+  Two sessions opened on one connection (CONN-24) receive distinct
+  `session_slot` values (`0` and `1`), `session_anchor` digests, and
+  `micro_mac_key` secrets, and an event pipelined directly after the
+  initial `open` on `session_slot = 0` verifies once `welcome` is sent. A
+  third session opened after a reconnect reuses `session_slot = 0` on the
+  new connection with a fresh `session_anchor` and `micro_mac_key`: an
+  event or batch seal signed under the first session's anchor is refused on
+  the second session and on the reconnected session, a `renew` keeps the
+  first session's `session_anchor` and `session_slot` valid, and a `micro`
+  frame authenticated with another session's `micro_mac_key` is refused.
 
 ## Interfaces to other modules
 

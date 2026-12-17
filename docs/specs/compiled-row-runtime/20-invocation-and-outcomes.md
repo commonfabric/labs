@@ -43,6 +43,7 @@ success the sender may not observe, and retrieval.
   | Created time | The client | Used for the refusal of STORE-17 and for nothing else |
 | Plan | The client | The hash of the plan the client formed the event against. Used to decide `plan-changed` (CALL-8) and for nothing else |
   | Dependencies, session-scope values | A predicting client | As CLIENT-44 and CLIENT-53 define |
+  | Optional sealed burst | A client sealing an open micro-frame chain | `(burst_slot, burst_id, burst_created_at_ms, from_seq..=to_seq, chain_head)` (CLIENT-115); when present, the coalesced burst commits first under `retry_key = burst_id` and the invocation runs second in the same batch under `client_event_id` |
   | Key slot, chain sequence, previous chain head, and signature | The client or the shell | The session's key-indexed ML-DSA-65 interaction signature (CLIENT-112), or signed gesture evidence where the action is trusted (CLIENT-65, SPACE-25) |
   | Request identifier | The client | Carried to the outcome and the deltas for tracing (SERVER-10). It identifies nothing durable. |
 
@@ -120,20 +121,24 @@ A client holds an event in one of these states:
 | --- | --- | --- |
 | Sent | The message left and no response has arrived | Waits |
 | Waiting | The last response was `busy` | Sends the same message after the stated time (CLIENT-24) |
-| Uncertain | The connection ended while the event was sent or waiting | Sends the same message again on a new session, or asks with a query (CALL-18) |
+| Uncertain | The connection ended while the event was sent or waiting | For an ordinary event, re-signs under the new session's anchor and sends again, or queries `outcome` (CALL-18); for a reviewed action, queries `outcome` first without re-signing gesture evidence (CLIENT-112) |
 | Settled | An outcome arrived | Acts on it, and may forget the event |
 | Rejected | The response was `rejected` | Reports the reason. A corrected action is a new event with a new identifier. |
 | Unknowable | The event is uncertain and the retry window has passed | Reports that it cannot tell whether the action took effect, and reads the state the action would have changed |
 
-- **CALL-10.** A client that may need to find an outcome after its process
-  ends keeps the client event identifier, the target, the created time,
-  and the arguments (or the signed message bytes on the same session; on a
-  new session, ordinary events re-sign under the new `session_anchor` with
-  the same identifier and created time, while uncertain reviewed gestures
-  query `outcome` first, CLIENT-112) until the event is settled or
-  rejected. A client that sends an action again under a new identifier has
-  asked for the action twice (STORE-16), and no rule of the server
-  protects it from that.
+- **CALL-10.** A client that may need to find an outcome or resend after
+  its process ends retains the complete logical invocation of CALL-2:
+  `client_event_id`, `target`, `created_at_ms`, `plan` hash, `arguments`,
+  any predicting-client `dependencies` and `session-scope values`, and any
+  unsettled `sealed_burst` payload (or the signed message bytes while on
+  the same session). On a new session, ordinary events regenerate only the
+  connection-specific fields (`session_slot`, `chain_seq`,
+  `prev_chain_head`, and the signature over the new `session_anchor`) while
+  keeping every logical field unchanged, whereas uncertain reviewed actions
+  query `outcome` first (CALL-18, CLIENT-112) until settled or rejected. A
+  client that sends an action again under a new identifier has asked for
+  the action twice (STORE-16), and no rule of the server protects it from
+  that.
 
 ### What an outcome holds
 
@@ -494,10 +499,15 @@ identifier and the step, and it keeps no journal.
   arrives, and its row is written. An agent's run continues after its
   starter disconnects and ends when `stop` is called from another session
   of the same principal.
-- **T-CALL-11. A reviewed action sent twice.** Evidence for one gesture is
-  sent, the response is dropped, and the same message is sent again. The
-  gesture digest is consumed once, the handler ran once, and both sendings
-  end with the same outcome.
+- **T-CALL-11. A reviewed action sent twice, and logical invocation across
+  restart.** Evidence for one gesture is sent, the response is dropped, and
+  the same message is sent again on the same session: the gesture digest is
+  consumed once, the handler ran once, and both sendings end with the same
+  outcome. After a client process restarts following a plan upgrade while
+  holding an unsettled ordinary event with a pending dependency and a
+  session-scope input, reconnecting replays the retained logical invocation
+  (`plan` hash, dependency, and session-scope input intact) and settles
+  under CALL-8 and CLIENT-44.
 - **T-CALL-12. References in arguments.** An address in a reference
   position of an event type is resolved and the handler receives the
   reference. The same text in a string position is a string, and no row

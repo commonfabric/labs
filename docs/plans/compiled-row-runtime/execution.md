@@ -175,7 +175,7 @@ of the specification is named neither by a work package nor here.
 | T-SERVER-18 | M6.4 and M6.5 for wave scheduling, wake policy, and cold-chain telemetry |
 | T-XSPACE-16, T-XSPACE-17 | M6.2 for derived reads and stored references, M6.7 for T-XSPACE-16's dynamic-wish cases, M6.4 for T-XSPACE-17's parked catch-up and read-only wakes, and M10 for the cross-server cases |
 | T-XSPACE-18 | M10.1 writes it, for M10.2's parked rule watches, M10.4's multi-hop mirrors, diamond coalescing, and role leases, and M10.5's role-lease commit fence |
-| T-TGT-15 | M6.6 for multi-hop waves and wake counts, and M8.7 for zero-round-trip signed actions and burst seals |
+| T-TGT-15 | M6.6 for multi-hop waves, viewer-class memory, and zero parked wakes, and M8.7 for zero-round-trip signed actions, burst seals, and wire bounds |
 | T-LABEL-18 | M3.4 for the slice's policies, and M5.1 for the rest, until M12 removes today's runtime |
 | T-STORE-22 | M2, in the package that writes the event record, and M8.6 for evidence of a gesture |
 | T-STORE-23, T-STORE-24 | M2.1 |

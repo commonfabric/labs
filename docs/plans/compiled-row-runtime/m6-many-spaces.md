@@ -157,10 +157,13 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 
 ### M6.6 The figures, and Gate A's record
 
-- [ ] **Goal.** The server targets across spaces are reported beside floors
-      and controls, and one record states every target of
+- [ ] **Goal.** The server targets across spaces (including multi-hop waves,
+      revocation waves, cold catch-up, viewer-class memory, and zero parked
+      derived-export wakes of T-TGT-15) are reported beside floors and
+      controls, and one record states every target of
       [the gate](../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
-      apart from those across servers.
+      apart from those across servers, the large-store targets, and M8's
+      signed-interaction and speculative-burst targets.
 - **Role.** One implementer for the benchmarks, the measurer for the
   record.
 - **Rules.** The record is the results script's table at one commit on the
@@ -183,10 +186,11 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   workload, compared with each other and not only each against its own
   tests.
 - Every target holds at median and at the 95th percentile on hand-written
-  plans, apart from the targets across servers, which
-  [M10](m10-two-servers.md) decides. A target that does not hold is a
-  missed gate: the record says which and by how much, and the owner
-  decides what follows.
+  plans, apart from the targets across servers ([M10](m10-two-servers.md)),
+  the large-store targets ([the large-store lane](large-store-lane.md)), and
+  the signed-interaction and speculative-burst targets ([M8](m8-client.md)).
+  A target that does not hold is a missed gate: the record says which and
+  by how much, and the owner decides what follows.
 - For every read target, the read after a write and another viewer's
   first read hold it as the repeated read does.
 - Each target holds as unrelated history grows by a factor of ten and of

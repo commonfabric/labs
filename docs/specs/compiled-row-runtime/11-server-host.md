@@ -84,7 +84,9 @@ One process serves many spaces. Its threads are of five kinds:
   to the outcome and to the deltas the event caused, so one gesture can be
   traced through the queue, the turn, the sync, and the send.
 - **SERVER-11.** The server sends an outcome only after the batch that holds
-  the event is durable, and sends a delta only for a durable position.
+  the event is durable, and sends a confirmed delta only for a durable
+  position (while speculative live-root deltas are tagged `provisional` or
+  `reverted` with no durable position change, VIEW-93).
 - **SERVER-12.** Each session has a bounded outbound buffer. When a session
   does not read, the server drops that session's queued deltas, marks its
   subscriptions for resynchronization, and continues. A slow session never
@@ -298,8 +300,11 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   reads, then parks the least recently used spaces that have no
   subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
-  due rules, its expiries that fire rules, and its lease renewals. The timer
-  loads the due times at start and wakes a space when its time comes. Parking
+  due rules, its expiries that fire rules, and its space-owned lease
+  renewals (peer `RuleWatch` registrations for parked cross-space rules are
+  renewed by the host's peer directory timer without waking the space,
+  [XSPACE-64](12-across-spaces-and-servers.md)). The timer loads the due
+  times at start and wakes a space when its time comes. Parking
   also writes the source and the lineage of each follow of the space, which
   an operator's command reads to wake the spaces that follow a publication
   ([FOLLOW-54](25-releases-and-following.md#learning-of-a-release)).
@@ -318,28 +323,36 @@ CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space
   row client updates the open space's memory image in place and never
   retires or resets browser subscriptions. When a batch's sync returns
   (SERVER-11), the host atomically publishes an immutable
-  `Arc<PublishedSpaceHead>` holding the space's generation, durable
-  positions, persistent memory-image root, role snapshot, and exported
-  artifacts with their `export_rev` counters into a lock-free process
-  table, so cross-space readers never wait for the source space's writer
-  turn.
+  `Arc<PublishedSpaceHead>` holding the space's generation, durable batch
+  and partition positions, `policy_pos` and `grant_pos`, persistent
+  memory-image root, role snapshot, and exported artifacts with their
+  durable `export_rev` counters into a lock-free process table, so
+  cross-space readers never wait for the source space's writer turn.
 - **SERVER-61.** The host maintains the active cross-space demand graph
-  over open spaces ([XSPACE-58](12-across-spaces-and-servers.md)) and keeps
-  each open space's topological rank (`0` with no open upstream, or one
-  above the maximum rank of its open upstreams). When a space publishes a
-  head whose `export_rev` or role snapshot changed, the wave coordinator
-  schedules dirty open consumers in rank order: spaces at equal rank run
-  in parallel across the space workers (SERVER-1), and a space downstream
-  of multiple paths in a diamond runs once after its dirty predecessors in
-  the wave have published.
+  over open spaces ([XSPACE-58](12-across-spaces-and-servers.md)) and
+  computes topological ranks over synchronous `DerivedExport` edges alone
+  (`0` with no open derived upstream, or one above the maximum rank of its
+  open derived upstreams; asynchronous `RuleTrigger` edges are excluded so
+  reciprocal cross-space rules never form a rank cycle). When a space
+  publishes a head whose `export_rev`, `policy_pos`, `grant_pos`, or role
+  snapshot changed, the wave coordinator schedules dirty open consumers
+  (including authority-only consumers, XSPACE-57) in rank order: spaces at
+  equal rank run in parallel across the space workers (SERVER-1), and
+  overlapping upstream commits coalesce at each rank barrier so a diamond
+  consumer runs against a causally consistent cut where every dirty
+  predecessor path reflects at least the wave's target upstream position.
 - **SERVER-62.** `dep_edges` records each cross-space dependency by kind:
-  `RuleTrigger` for a space with a rule watching the source, and
-  `DerivedExport` for a derived view, wish, or stored foreign handle with
-  no rule trigger. When `source_space` commits, the host wakes parked
-  spaces that match `(source_space, RuleTrigger)` and wakes zero parked
-  spaces that hold only `DerivedExport` edges. When `source_space` is on
-  another server, the directory maintains a server-level `RuleWatch`
-  registration without keeping the parked consumer space open in memory
+  `RuleTrigger` for a space with a rule watching the source (and
+  transitively `rule_backed` `DerivedExport` hops upstream of a parked
+  `RuleTrigger` consumer, such as $C \to B \to R$), and `DerivedExport` for
+  a derived view, wish, or stored foreign handle with no downstream rule
+  consumer. When `source_space` commits, the host wakes parked spaces that
+  match `(source_space, RuleTrigger)` (so in $C \to B \to R$ a commit in
+  $C$ wakes $B$ to refresh its export and wake $R$ if triggered) and wakes
+  zero parked spaces that hold only non-rule-backed `DerivedExport` edges.
+  When `source_space` is on another server, the directory maintains a
+  server-level `RuleWatch` registration without keeping the parked consumer
+  space open in memory
   ([XSPACE-64](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)).
 - **SERVER-63.** Operator observability (SERVER-40, SERVER-41) records
   cross-space graph and cold-chain metrics with no row field values:
@@ -602,7 +615,13 @@ relies on are taken outside the code they measure:
   parked `RuleTrigger` consumers, and 2,000 parked `DerivedExport`
   consumers: a commit in $C$ wakes the two `RuleTrigger` spaces, opens
   zero of the 2,000 `DerivedExport` files, and runs $A$ once after $B_1$
-  and $B_2$ run in parallel. Opening a cold 3-hop chain records wake
+  and $B_2$ run in parallel. Two rapid commits in $C$ while $B_2$ is
+  delayed never show $A$ reading $B_1$ at $p + 1$ with $B_2$ at $p - 1$,
+  reciprocal `RuleTrigger` edges alongside a `DerivedExport` edge form no
+  rank cycle, and in a parked chain $C \to B \to R$ where $R$'s rule watches
+  $B$'s derived export with `background_catchup = measure-only`, a commit in
+  $C$ wakes $B$ and fires $R$'s rule once before both re-park. Opening a
+  cold 3-hop chain records wake
   depth, delta spans, and hub catch-up time in operator metrics with zero
   row values; switching `background_catchup` to `budgeted` refreshes a
   shared parked hub during idle capacity without exceeding `T-SERVER-2`

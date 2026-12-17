@@ -636,17 +636,27 @@ an outcome, a retry key, and a place in the batch log
   | When it is tested | After the compile, before any event | At commit, in the installing event's transaction |
   | Sees a change of a comment only | No. The plan hash is equal | Yes. The revision was raised |
 
-- **LIFE-66.** A `save` carries a client event identifier, and the
-  installing event is the event of that identifier
-  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)). A save
-  sent again returns the recorded `saved` and compiles nothing. A client
+- **LIFE-66.** An installing `save` (without `check`) carries a client
+  event identifier, `created_at_ms`, `session_slot`, `chain_seq`,
+  `prev_chain_head`, and an inline key-indexed ML-DSA-65 signature
+  (`"cf-save-v2\0"`, [CLIENT-112](09-client-and-rendering.md#trusted-actions))
+  over `session_anchor`, the space (and branch where present), the client
+  event identifier, the chain fields, `created_at_ms`, the SHA-256 digest
+  of the bundle and compile options, any expected plan hash (LIFE-54), and
+  any condition (LIFE-64). The server verifies the signature before
+  queueing the compile ([SERVER-55](11-server-host.md)), and the installing
+  event is the event of that identifier
+  ([CALL-8](20-invocation-and-outcomes.md#the-states-of-an-event)),
+  recording `(signer_id, signature)` in `batch_log` (STORE-86). A save
+  sent again (including re-signed under a new `session_anchor` after a
+  reconnect) returns the recorded `saved` and compiles nothing. A client
   that lost the response to a save never installs twice and never needs
   the condition to protect a retry.
 - **LIFE-67.** A `save` with the flag `check` compiles, compares the
   result with what the space runs (LIFE-10), tests the condition, and
   returns the diagnostics, the list of changes, and whether an install
-  would be refused and why. It admits no event and writes nothing. It is
-  admitted from whoever a save is admitted from.
+  would be refused and why. It admits no event, writes nothing, and carries
+  no event signature. It is admitted from whoever a save is admitted from.
 - **LIFE-68.** The space instance exports these views, readable by an
   owner:
 

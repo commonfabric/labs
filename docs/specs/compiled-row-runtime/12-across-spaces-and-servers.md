@@ -95,41 +95,55 @@ cross-space queries (D51).
 
 - **XSPACE-57.** Each exported output, wished export, and referenced
   interface row in a space's published head
-  ([SERVER-60](11-server-host.md#the-directory)) carries a monotonic
-  `export_rev` that advances only when its value, availability reason, or
-  canonical label record changes. A commit in space $C$ that leaves an
-  export's `export_rev` and role snapshot unchanged schedules zero
-  downstream evaluations in consumers of that export.
+  ([SERVER-60](11-server-host.md#the-directory)) carries a durable monotonic
+  `export_rev` (STORE-87) that advances whenever its value, availability
+  reason, or canonical label record changes, alongside the head's
+  `policy_pos`, `grant_pos`, and role snapshot. Every derived hop also
+  tracks the transitive set of `authority_spaces` referenced by its inputs
+  and carried labels. A commit in space $C$ schedules zero downstream work
+  in a consumer only when every subscribed `export_rev` and the
+  `(policy_pos, grant_pos)` and role snapshot of every `authority_spaces`
+  dependency are unchanged.
 - **XSPACE-58.** An open space $B$ holds a demand lease on an upstream
   space $C$ while $B$ has a local subscriber, an armed rule reading $C$,
   or a downstream open space $A$ holding a demand lease on $B$
   ([VIEW-40](07-queries-views-and-rules.md#demand)). When $A$'s last
-  consumer leaves and $A$ parks, transitive demand leases release in
-  reverse topological order so idle intermediate spaces park as well. While
-  hot, a wave originating at $C$ propagates in topological rank order
-  (SERVER-61), evaluating each dirty space at most once per wave so a
-  diamond consumer $A$ never emits an intermediate glitch frame seeing
-  $B_1$ updated without $B_2$.
+  consumer leaves and $A$ parks, non-rule-backed transitive demand leases
+  release in reverse topological order so idle intermediate spaces park as
+  well (while any chain upstream of a parked `RuleTrigger` consumer retains
+  its `rule_backed` directory registration under SERVER-62 and XSPACE-64).
+  While hot, a wave originating at $C$ propagates in topological rank order
+  over synchronous `DerivedExport` edges (SERVER-61), evaluating each dirty
+  space against a causally consistent cut of upstream heads so a diamond
+  consumer $A$ never emits an intermediate glitch frame seeing $B_1$
+  updated without $B_2$.
 - **XSPACE-59.** Multi-hop derived reads across spaces are bounded by
   `MAX_DERIVATION_HOPS`, fixed at `16`. Adding or retargeting a derived
   dependency edge that creates a cycle or exceeds `16` hops marks that
   foreign input `Unavailable` with reason `Error` (VIEW-79, VIEW-80) at
   once, without recursion or waiting.
-- **XSPACE-60.** Parked spaces with only `DerivedExport` edges stay parked
-  when an upstream space commits (SERVER-62). When a parked consumer $A$
-  wakes at the head of a cold chain $C \to B \to A$, the host opens any
-  parked upstream spaces in parallel under read-only leases (XSPACE-8,
-  STORE-90) and catches up in topological order against each space's
-  `upstream_watermarks` (STORE-87):
-  - Where `source_gen` and `export_rev` (or `source_pos`) equal the
-    stored watermark, zero rows are read and the consumer's durable
-    `interface_relation` rows (VIEW-77, VIEW-86) are current.
-  - Where `source_gen` matches and `watermark.source_pos` is at or above
-    the source's `history_floor` (STORE-64), catch-up seeks only
-    `change_index` entries in `watermark.source_pos ..= source.durable_pos`
-    for the bound key ranges (VIEW-58), updates affected derived rows, and
-    advances the watermark.
-  - Where `source_gen` differs (SERVER-46) or `watermark.source_pos` lies
+- **XSPACE-60.** Parked spaces with only non-rule-backed `DerivedExport`
+  edges stay parked when an upstream space commits (SERVER-62). When a
+  parked consumer $A$ wakes at the head of a cold chain $C \to B \to A$,
+  the host opens any parked upstream spaces in parallel in read-only mode
+  (XSPACE-8, STORE-90) and catches up in topological order against each
+  space's `upstream_watermarks` (STORE-87):
+  - Where `source_gen`, `source_space_pos`, and durable `export_rev` equal
+    the stored watermark, depended-on `authority_spaces` positions match,
+    and `next_expiry_ms` is either `NULL` or later than the read's time,
+    zero rows are read and the consumer's durable `interface_relation` rows
+    (VIEW-77, VIEW-86) are current.
+  - Where `next_expiry_ms` has passed with no new writes in `C`, catch-up
+    seeks expired rows through the source's `expiry` index (VIEW-38) and
+    advances `next_expiry_ms` and `export_rev`.
+  - Where `source_gen` matches and `watermark.source_batch` is at or above
+    the source's `history_floor` batch number (STORE-64), catch-up seeks
+    only `change_index` entries in `watermark.source_space_pos ..=
+    source.space_pos` for the bound key ranges (VIEW-58), promotes the
+    consumer to writer mode once to commit affected derived rows and the
+    updated watermark (STORE-90), and leaves the read-only upstream source
+    at zero syncs.
+  - Where `source_gen` differs (SERVER-46) or `watermark.source_batch` lies
     below `history_floor` (STORE-67), cached label translations for that
     source are dropped (XSPACE-44) and the export is refreshed from the
     source's current indexes.
@@ -138,13 +152,15 @@ cross-space queries (D51).
   the old target, releasing its demand lease at zero, and mounts the new
   target's published export with its link-carried label and supplier
   integrity (DATA-12, LABEL-46). Revoking membership, a grant, or a
-  delegation in $C$ advances $C$'s grant position and propagates an
-  authority invalidation along every hot derived hop ($C \to B \to A$):
-  each hop invalidates memoized point-membership checks for $C$
-  ([LABEL-110](08-labels-and-policy.md#the-acting-principal-and-evidence)),
-  recomputes affected derived outputs to `Unavailable` with reason
-  `Refused` (XSPACE-51, XSPACE-56), and removes withheld rows from open
-  subscriptions on the next frame tick (CLIENT-21).
+  delegation in $C$ advances $C$'s `grant_pos` (or `policy_pos`) and
+  propagates an authority invalidation along every hot derived or
+  `authority_spaces` hop ($C \to B \to A$), even when $C$'s exported row
+  values and member roles are unchanged: each hop invalidates memoized
+  clearance and `LABEL-110` checks for affected viewer classes (VIEW-37),
+  recomputes affected outputs to `Unavailable` with reason `Refused`
+  (XSPACE-51, XSPACE-56) without touching unaffected viewer classes, and
+  removes withheld rows from open subscriptions on the next frame tick
+  (CLIENT-21).
 
 ### Chains, diamonds, parked rules, and membership across servers
 
@@ -158,70 +174,84 @@ over authenticated peer connections as follows:
   durable `interface_relation` mounts (XSPACE-27, VIEW-77), whereas an
   unmirrored one-shot query remains bounded to one remote stage (XSPACE-29,
   XSPACE-30). Every `LeaseRequest`, remote-stage request, and `PathUpdate`
-  (sent when a new downstream consumer attaches to an already-open mirror)
-  carries the active consumer spine `visited_path` (at most `16` `SpaceId`
-  entries), and every `Lease` and topology-changing delta reports the
-  export's `max_upstream_hops` (`0..=16`). When intermediate space $B$ on
-  server $S_2$ requests or updates an upstream mirror on $C$ at $S_3$ for a
-  downstream spine, $S_2$ appends $B$ to `visited_path`. A hop is refused at
-  once, and the consumer marks that foreign input `Unavailable` with reason
-  `Error` (VIEW-79, VIEW-80), whenever the target space appears in
-  `visited_path` or `visited_path.len() + max_upstream_hops` exceeds
-  `MAX_DERIVATION_HOPS` (`16`, XSPACE-59), including when a dynamic retarget
-  closes a cross-server cycle.
+  (sent when a new downstream consumer attaches to an already-open shared
+  mirror, paired with `PathRelease` when that consumer leaves) carries the
+  active consumer spine `visited_path` (at most `16` `SpaceId` entries).
+  Every `Lease`, delta header, and `TopologyUpdate` (sent when a retarget
+  changes upstream topology even at unchanged depth and output rows)
+  reports `max_upstream_hops` (`0..=16`), `origins_complete`, and
+  `upstream_origins` (up to `MAX_TRACKED_ORIGINS = 64` `(SpaceId,
+  generation, position)` entries). When intermediate space $B@S_2$ requests
+  or updates an upstream mirror on $C@S_3$ for a downstream spine, $S_2$
+  appends $B$ to `visited_path`. A hop is refused at once, and the consumer
+  marks that foreign input `Unavailable` with reason `Error` (VIEW-79,
+  VIEW-80), whenever the target space appears in `visited_path` or
+  `visited_path.len() + max_upstream_hops` exceeds `MAX_DERIVATION_HOPS`
+  (`16`, XSPACE-59), including when a dynamic retarget closes a
+  cross-server cycle.
 - **XSPACE-63.** Across servers, a consumer never blocks indefinitely on a
   slow or unreachable peer (XSPACE-25, XSPACE-56). To coalesce cross-server
   diamond waves ($C@S_1 \to \{B_1@S_2, B_2@S_3\} \to A@S_4$) under normal
-  link skew without sacrificing liveness, each `Lease` reports its bounded
-  active upstream source set and each pushed mirror delta carries the wave's
-  causal-origin stamp `(origin_space, origin_gen, origin_pos)` when driven
-  by an upstream commit. When consumer $A@S_4$ receives a delta carrying
-  `(origin_space, origin_gen, origin_pos)` and holds another current mirror
-  whose upstream source set contains `origin_space` at an earlier position
-  of `origin_gen`, $S_4$ coalesces delivery of $A$'s recomputed frame until
-  either the sibling mirror reaches `>= origin_pos` or the server's next
-  frame-tick bound (`16 ms`, LABEL-54) elapses, whichever comes first. If
-  skew exceeds one frame tick, $A$ emits its current state on the tick and
+  link skew without sacrificing liveness, each pushed mirror delta carries
+  its wave's causal-origin stamp `(origin_space, origin_gen, origin_pos)`
+  when driven by an upstream commit. When consumer $A@S_4$ receives a delta
+  carrying `(origin_space, origin_gen, origin_pos)` and holds another
+  current mirror whose `upstream_origins` lists `(origin_space, origin_gen)`
+  at an earlier position (where `origins_complete` holds or `origin_space`
+  is among the 64 tracked origins), $S_4$ holds $A$'s recomputed frame in a
+  coalescing window of at most `16 ms` measured from that first delta's
+  arrival at $S_4$ until either the sibling mirror reaches `>= origin_pos`
+  or the `16 ms` arrival window expires on the frame tick (LABEL-54),
+  whichever comes first. If skew exceeds `16 ms` (or fan-in overflowed
+  `MAX_TRACKED_ORIGINS`), $A$ emits its current state at the bound and
   converges when the slower push arrives.
-- **XSPACE-64.** While `DerivedExport` mirrors release when their last
-  consumer parks (XSPACE-26), a parked space $R@S_1$ with an armed
-  cross-space rule watching `source_space` $C@S_2$ (`RuleTrigger`,
-  SERVER-62) keeps a lightweight server-level `RuleWatch` registration in
-  $S_1$'s directory and on $S_2$ while holding zero open-space memory for
-  $R$ on $S_1$ (SERVER-35). Establishing or renewing a `RuleWatch` checks
-  the rule's authority against $C$'s grants (XSPACE-20, VIEW-67), tracks
-  $R$'s `last_seen_pos` (STORE-87) in $S_1$'s directory, and renews on
-  $S_1$'s directory timer (SERVER-31). When $C@S_2$ commits a batch that
-  advances the watched export's `export_rev` (XSPACE-57), $S_2$ pushes
-  `RuleWake(source_space, generation, export, durable_pos)` to $S_1$, which
-  wakes $R$ to catch up from `upstream_watermarks` (XSPACE-60) and run its
-  rule once (VIEW-63, XSPACE-13). When a peer connection between $S_1$ and
-  $S_2$ reconnects after a drop, $S_1$ re-presents its active `RuleWatch`
-  entries with `last_seen_pos` and $S_2$ responds with `RuleWake` for any
-  watched export that advanced while disconnected. On revocation
-  (XSPACE-49), $S_2$ cancels the watch and notifies $S_1$.
+- **XSPACE-64.** While non-rule-backed `DerivedExport` mirrors release when
+  their last consumer parks (XSPACE-26), a parked space $R@S_1$ with an
+  armed cross-space rule watching `source_space` $C@S_2$ (`RuleTrigger`,
+  SERVER-62)—and any parked intermediate derived space $B@S_2$ in a
+  `rule_backed` chain $C@S_3 \to B@S_2 \to R@S_1$—keeps a server-level
+  `RuleWatch` registration in the consumer server's directory and on the
+  upstream server while holding zero open-space memory for the parked
+  spaces (SERVER-35). The peer directory timer renews `RuleWatch` entries
+  without waking $R$ (SERVER-31). For an _occurrence rule_ (VIEW-64), the
+  source space persists each matching trigger occurrence under its
+  `(source_space, source_pos, ordinal)` retry key with its before-and-after
+  trigger labels (XSPACE-10, XSPACE-13, LABEL-82, VIEW-68); `RuleWake`
+  notifies $S_1$, which wakes $R$ and drains every unacknowledged
+  occurrence above `last_acked_pos` in `(VIEW-65, VIEW-66)` order (so a
+  `0 -> 1 -> 0` batch or multiple offline commits fire every occurrence
+  once and deduplicate redeliveries, reporting a trim-overflow fault if
+  `history_floor` passed an unacknowledged watch cursor), whereas a
+  _latest-state rule_ (VIEW-64) coalesces to one run against the caught-up
+  state with joined trigger labels. On peer reconnect, $S_1$ re-presents
+  each `RuleWatch` with `last_acked_pos` and $S_2$ immediately delivers any
+  pending `RuleWake`. On revocation (XSPACE-49), $S_2$ cancels the watch
+  and notifies $S_1$.
 - **XSPACE-65.** When the kernel on server $S_1$ checks point space
   membership `(principal, Space(C))`
   ([LABEL-110](08-labels-and-policy.md#the-acting-principal-and-evidence))
   for a row stored in or passing through $S_1$ and space $C$ is hosted on
   another server $S_2$, $S_1$ evaluates against a per-principal
   role-membership lease signed by $S_2$ (XSPACE-21). $S_1$ requests the
-  lease with `principal`'s viewer proof (XSPACE-17), and $S_2$ returns a
-  signed statement over `(C, generation, policy_pos, grant_pos, principal,
+  lease with `principal`'s viewer proof naming `(consumer_server = S_1,
+  resource = RoleCheck(C), expiry)` (XSPACE-17), and $S_2$ returns a signed
+  statement over `(C, generation, policy_pos, grant_pos, principal,
   reader_or_higher, valid_until)` (`reader` or higher satisfies a space
   clause under [SPACE-10](21-spaces-and-membership.md#members-and-roles))
   without exposing $C$'s full member list
   ([SPACE-16](21-spaces-and-membership.md#the-space-instance)). While the
-  lease is current (XSPACE-21), $S_1$ memoizes the decision in `O(1)` for
-  display reads with no round trip (XSPACE-36). Revoking `principal`'s role
-  in $C$ sends a revocation message to $S_1$ (XSPACE-49) that drops the role
-  lease, invalidates `LABEL-110` memo entries, and removes withheld rows on
-  the next frame tick (XSPACE-61), with exposure bounded by lease expiry
-  when the message does not arrive (XSPACE-50). Any commit on $S_1$ whose
-  admission depends on `(acting_principal, Space(C))` takes the freshness
-  fence against `(C, generation, grant_pos)` on $S_2$ before committing
-  (XSPACE-33, XSPACE-34). Where $S_1$ holds no current role lease for
-  `(principal, C)`, `LABEL-110` fails closed (LABEL-74).
+  lease is current (XSPACE-21), $S_1$ memoizes the point fact in `O(1)` for
+  display reads with no round trip (XSPACE-36); when no current lease is
+  held, `LABEL-110` fails closed (LABEL-74) and initiates an asynchronous
+  lease fetch that reactively reevaluates open subscriptions upon arrival
+  (§18.4.5). Revoking `principal`'s role in $C$ sends a revocation message
+  to $S_1$ (XSPACE-49) that drops the role lease, invalidates `LABEL-110`
+  memo entries, and removes withheld rows on the next local frame tick
+  after $S_1$ receives the revocation or reaches lease expiry (XSPACE-50,
+  XSPACE-61). Any commit on $S_1$ whose admission depends on
+  `(acting_principal, Space(C))` takes the freshness fence against `(C,
+  generation, grant_pos)` on $S_2$ before committing (XSPACE-33,
+  XSPACE-34).
 
 ### Writes across spaces
 
@@ -268,16 +298,17 @@ commits, and they run one after the other.
   on a persistent connection.
 - **XSPACE-17.** A request made for a viewer carries proof that the viewer
   asked: a statement signed by the viewer's key that names the consumer
-  server, the export, and an expiry. The source evaluates with the principal
-  that proof establishes, and never with a viewer the consumer server
-  merely names.
+  server, the export (or `RoleCheck(space)` for a standalone membership
+  lease of XSPACE-65), and an expiry. The source evaluates with the
+  principal that proof establishes, and never with a viewer the consumer
+  server merely names.
 - **XSPACE-18.** Every message between servers has one specified byte
-  encoding in the `abi` crate: a lease request, a lease, a path update, a
-  delta, a heartbeat, a release, a rule watch and a rule wake, a
-  role-membership lease request and its lease, a revocation and its
-  acknowledgment, a remote stage request and its response, a fence request
-  and its confirmation, a cross-space event, and a material request and its
-  response
+  encoding in the `abi` crate: a lease request, a lease, a path update and
+  a path release, a topology update, a delta, a heartbeat, a release, a
+  rule watch and a rule wake, a role-membership lease request and its
+  lease, a revocation and its acknowledgment, a remote stage request and
+  its response, a fence request and its confirmation, a cross-space event,
+  and a material request and its response
   ([FOLLOW-41](25-releases-and-following.md#across-spaces-and-servers)).
   A reported size is the encoded length.
 - **XSPACE-19.** A message names the source space's generation
@@ -291,6 +322,12 @@ space exports to a grant holder. A _lease_ is the source's signed statement
 that the mirror is current until a stated time.
 
 ```rust
+struct OriginCursor {
+    space: SpaceId,
+    generation: u64,
+    position: u64,
+}
+
 struct Lease {
     mirror: MirrorId,
     space: SpaceId,
@@ -299,6 +336,9 @@ struct Lease {
     params_digest: [u8; 32], // the bound parameters
     viewer_class: Vec<u8>,   // canonical record of who the rows are for
     position: u64,           // the source position the mirror reflects
+    max_upstream_hops: u8,   // 0..=16 (XSPACE-62)
+    origins_complete: bool,  // false only when fan-in > 64 roots (XSPACE-63)
+    upstream_origins: Vec<OriginCursor>, // at most 64 tracked causal roots
     valid_until: u64,        // seconds
     signature: Signature,    // by the source server's key
 }
@@ -585,45 +625,57 @@ Label identifiers are local to a space
   `export_rev` and runs neither $B_1$, $B_2$, nor $A$. Updating a dynamic
   wish or stored reference to form a cycle $A \to C$ or a 17-hop chain marks
   that input `Unavailable` with reason `Error` without hanging, and
-  retargeting it to valid space $D$ restores a value with $D$'s labels. Tightening a row's
-  label or revoking the viewer's role in $C$ propagates through $B_1$ and
-  $B_2$ to $A$, removing withheld rows from $A$'s open subscription in one
-  wave.
+  retargeting it to valid space $D$ restores a value with $D$'s labels.
+  Tightening a row's label, revoking the viewer's role, or revoking a grant
+  or delegation in $C$ while $B_1$'s and $B_2$'s exported data values and
+  member lists stay unchanged propagates through $B_1$ and $B_2$ to $A$,
+  removing withheld rows from the affected viewer's open subscription in
+  one wave while leaving an unaffected viewer class untouched.
 - **T-XSPACE-17. Parked multi-hop catch-up.** Spaces $C \to B \to A$ are
   populated with 10,000 rows in $C$ and parked, alongside 500 other parked
   spaces derived from $C$. While $B$, $A$, and the 500 siblings stay
-  parked, $C$ commits 10,000 unrelated writes and 50 writes matching $B$'s
-  bound key range: zero of the 502 parked spaces open. When a viewer opens
-  $A$, $C$ and $B$ open in parallel under read-only leases (`syncs` equals
-  0 on $C$), $B$ catches up by reading `change_index` entries proportional
-  to 50, $A$ returns the updated result, and a second park and wake with no
-  new writes in $C$ reads zero rows from $C$. After $C$'s history floor
-  trims past $B$'s watermark, or $C$ is restored with a higher generation,
-  waking $A$ drops $B$'s cached label translations for $C$ and refreshes
-  from $C$'s current index to the exact recomputed result.
+  parked, $C$ commits 10,000 unrelated writes, 999 user-partition batches,
+  and 50 writes matching $B$'s bound key range: zero of the 502 parked
+  spaces open. When a viewer opens $A$, $C$ and $B$ open in parallel in
+  read-only mode (`syncs` equals 0 on $C$), $B$ compares `source_batch`
+  against `history_floor`, reads `change_index` entries proportional to 50,
+  and promotes once to commit its updated `interface_relation` and
+  watermark, $A$ returns the updated result, and a second park and wake
+  with no new writes and no elapsed `next_expiry_ms` reads zero rows from
+  $C$. Advancing the clock past `next_expiry_ms` while parked with zero row
+  writes in $C$ refreshes the expired rows through $C$'s `expiry` index on
+  wake. After $C$'s `history_floor` batch trims past $B$'s `source_batch`,
+  or $C$ is restored with a higher generation, waking $A$ drops $B$'s
+  cached label translations for $C$ and refreshes from $C$'s current index
+  to the exact recomputed result.
 - **T-XSPACE-18. Multi-server chains, diamonds, parked rule watches, and
   remote space membership.** Across four separate server processes connected
   through the delay proxy:
   1. A 3-server derived chain $C@S_3 \to B@S_2 \to A@S_1$ propagates an
-     export commit from $C$ through leased mirrors to $A$; dynamically
-     retargeting $C$ to read $A@S_1$ or extending a chain to a 17th hop
-     across shared mirrors refuses the hop via `visited_path` and
-     `max_upstream_hops` and marks that input `Unavailable` with reason
-     `Error` without spinning traffic.
-  2. In a 4-server diamond $C@S_1 \to \{B_1@S_2, B_2@S_3\} \to A@S_4$, a 5 ms
-     link skew between $S_2$ and $S_3$ coalesces by causal origin into one
-     frame at $A@S_4$, while pausing $S_3$ past `16 ms` never stalls $A@S_4$
-     beyond one frame tick and converges once $S_3$ releases its delta.
-  3. Space $R@S_1$ with a rule watching $C@S_2$ parks to zero open-space
-     memory on $S_1$ while keeping a directory `RuleWatch`; a commit in
-     $C@S_2$ wakes $R@S_1$ and fires its rule once, including when the peer
-     socket between $S_1$ and $S_2$ dropped before $C$'s commit and
-     reconnected afterward.
-  4. A row stored in $A@S_1$ whose label carries `Space(C)` for $C@S_2$ is
-     shown to a proved member of $C$ under a per-principal role lease (with
-     zero member-list rows sent to $S_1$), fails closed for a non-member or
-     expired lease, disappears on the next frame tick after role revocation
-     on $S_2$, and refuses a dependent commit on $S_1$ when `C`'s role is
+     export commit from $C$ through leased mirrors to $A$, propagates a
+     `TopologyUpdate` on a same-value retarget with a second consumer
+     attached, removes a departing consumer's spine on `PathRelease`, and
+     refuses a retarget cycle $C \to A@S_1$ or a 17th hop across shared
+     mirrors as `Unavailable(Error)` without spinning traffic.
+  2. In a 4-server diamond $C@S_1 \to \{B_1@S_2, B_2@S_3\} \to A@S_4$,
+     releasing $B_2$'s delta 5 ms after $B_1$'s arrival at $S_4$ coalesces
+     into one frame across both tick phases under XSPACE-63's arrival
+     window, while holding $B_2$ at the proxy past `16 ms` releases $A$'s
+     first frame on the tick after the window and converges when the proxy
+     releases $B_2$.
+  3. Both direct ($C@S_2 \to R@S_1$) and indirect ($C@S_3 \to B@S_2 \to
+     R@S_1$) occurrence-rule chains park to zero open-space memory with
+     `background_catchup = measure-only`, renew `RuleWatch` via the peer
+     directory timer without waking $R$, preserve both firings and trigger
+     labels of a `0 -> 1 -> 0` multi-commit disconnect upon peer reconnect,
+     deduplicate duplicate `RuleWake` deliveries, and report trim overflow
+     when `history_floor` passes an unacknowledged watch cursor.
+  4. A row stored in $A@S_1$ whose label carries `Space(C)` for $C@S_2$
+     starts fail-closed, upgrades reactively when $S_2$ issues a
+     per-principal `RoleCheck(C)` lease (with zero member-list rows sent to
+     $S_1$), disappears on the next local frame tick after $S_1$ receives a
+     revocation or reaches lease expiry, restores on regrant with no row
+     write, and refuses a dependent commit on $S_1$ when `C`'s role is
      revoked ahead of the freshness fence.
 
 ## Interfaces to other modules

@@ -330,15 +330,21 @@ Checks run in four places:
   asymmetric signature verified through `@commonfabric/identity`. A keyed
   hash is called a keyed hash, and the holders of its key are named as
   trusted.
-- **LABEL-110.** A confidentiality clause or policy check that names a
-  space evaluates membership by a point lookup of `(principal, space)`
-  against that space's published role snapshot (`reader` or higher under
+- **LABEL-110.** When evaluating exchange rules and policy clauses that
+  name a space, the kernel generates the `HasRole` point fact (`reader` or
+  higher under
   [SPACE-10, SPACE-15](21-spaces-and-membership.md#members-and-roles),
-  §4.9.3, §18.4.5), memoized under LABEL-5 and LABEL-63 with `(space,
-  policy_pos, grant_pos)`. When the named space is hosted on another server,
-  the check evaluates against a current per-principal role-membership lease
-  from that server for display, takes the freshness fence for a dependent
-  commit, and fails closed under LABEL-74 when no current lease is held
+  §4.9.3, §18.4.5) in `O(1)` per cached `(principal, space)` pair against
+  that space's published role snapshot before running fixed-point clause
+  and alternative evaluation (§§4.3.4, 4.4.5), memoizing decisions under
+  LABEL-5 and LABEL-63 with `(space, policy_pos, grant_pos)`. When the
+  named space is hosted on another server, the lookup reads a current
+  per-principal role-membership lease from that server for display,
+  triggers an asynchronous lease fetch and reactive subscription
+  reevaluation (§18.4.5) when a lease is initially absent so an arriving or
+  renewed grant upgrades without a row write, takes the freshness fence for
+  a dependent commit, and fails closed under LABEL-74 whenever no current
+  lease is held
   ([XSPACE-65](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)).
   A space's member list is never expanded into a disjunction
   of per-principal atoms inside an interned or stored label, so dictionary
@@ -1057,7 +1063,11 @@ requirements are changed to say so when this engine implements D13.
   serialized size of the stored label class is equal at 2 members and at
   10,000 members, and revoking one reader invalidates that reader's access
   in a local view and across a two-hop cross-space derived view without
-  adding or rewriting any row label identifier. An unsealed micro-frame
+  adding or rewriting any row label identifier. With no row write, an
+  initial role miss fails closed, upgrades reactively on grant, withholds
+  on grant expiry, and restores on regrant, and a disjunctive label with
+  two space alternatives (`Space(C_1) ∨ Space(C_2)`) remains readable when
+  one space revokes and the other remains valid. An unsealed micro-frame
   sent to a `TrustedActionWrite` handler, a pattern-reference release under
   LABEL-94, a `~space` membership verb, a handler that enqueues an outbox
   entry, or a handler whose flow fails a confidentiality or integrity check
@@ -1152,7 +1162,7 @@ correspondence procedure, which is where its text and its proof belong.
 | Delivering a person's gestures without a per-pattern cap, and rule wakes that are not shaped | A person's gestures have no cap per pattern and a bound per principal. Input a machine paces stays capped (D13). |
 | Release on a frame tick to cleared viewers | Deltas to cleared viewers are released on a frame tick (LABEL-54). |
 | A request issued by a derived value | Permitted where the sink's binding allows requests that demand triggers. A response is keyed by the instance, the call site, the digest, the label class of the request, and the freshness bucket, within the budget of EFFECT-29 and charged to the payer of EFFECT-53 (D14). |
-| Verifying a trusted action by recomputing its disclosure set | The disclosure set is recomputed. |
+| Verifying a trusted action by recomputing its disclosure set | The gesture signs `snapshot_digest` over the action's canonical labeled render slice at `rendered_positions` and `discloses_digest`, and at commit the core reconstructs that labeled slice from `(template_hash, action_node, instance, owning_row)` in the memory image (with prior values at `rendered_positions` retrievable from `batch_log` under STORE-31) in place of storing a full-page VDOM snapshot (§3.8.1, §6.3.1); filed with `commonfabric/specs` under the correspondence procedure (CLIENT-65, CLIENT-72). |
 | Gesture evidence signed by the session's signing key | Accepted as evidence at the assurance of the client shell and the session's key. It is recorded as that, and the server never mints it. |
 | A label check performed by the kernel in the browser | Accepted for a value derived from session-scope rows, from redacted label entries. |
 | Guest frames as opaque functions | A guest frame's output carries the join of everything delivered to it. |
@@ -1184,7 +1194,7 @@ correspondence procedure, which is where its text and its proof belong.
 | What a guest frame's label starts from, and who is looking | A frame's label is empty when the frame is made and grows with each thing delivered. The handle of the viewer's own principal adds nothing to it. The frame's label is the label of each argument a guest sends and of each presence value it publishes (LABEL-107). |
 | Following a link | A link's URL leaves by a release that the label kernel decides under a release ceiling, by the integrity of where the URL came from. No surface of the host reviews it, `mailto` and `tel` follow the same rule, and nothing is opened with no gesture (LABEL-109). |
 | The acting principal of a firing that a person's write caused | A rule that issues an event once runs as its writer: the firing has the acting principal of the event whose commit caused it, is checked for access when it runs, and carries no evidence of a gesture and no new authorship (VIEW-90, LABEL-108). |
-| Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership in labels is checked by point lookup against published space roles (LABEL-110, §4.9.3, §18.4.5). Discrete events and reviewed gestures sign the session anchor with no pre-flight server nonce, recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
+| Point space membership in labels, and zero-round-trip signed interactions with speculative burst overlays | Space membership generates the `HasRole` point fact per cached `(principal, space)` pair from published space roles before fixed-point evaluation (LABEL-110, §4.9.3, §18.4.5). Discrete events, installing saves, and reviewed gestures sign the session anchor with no pre-flight server nonce, reconstructing the labeled action render slice and recomputing current-value disclosure digests at commit (CLIENT-65, CLIENT-72, pending `commonfabric/specs` filing for compact template-slice reconstruction), and burst micro-frames reflect only non-reviewed, side-effect-free checked overlays that revert if unsealed by their deadline (LABEL-111, CLIENT-113 to CLIENT-116). |
 
 ### Parked
 
@@ -1232,7 +1242,7 @@ proposed.
 | A name readable by every reader of a space | [ADDR-17](18-addresses.md#resolution) makes a bound name, and the identifier it is bound to, readable by every reader. A name says that an entity exists, so binding one releases that fact. |
 | One result for everything not found | [ADDR-15](18-addresses.md#resolution) and [SPACE-23](21-spaces-and-membership.md#the-end-of-a-space) give a deleted space the result a missing one gets, for every principal. §8.2.7 requires one normalized outcome and does not say that a former member is included. |
 | A role that admits a write without a read | [SPACE-10](21-spaces-and-membership.md#members-and-roles) and [SHARE-14 to SHARE-16](23-sharing-and-invitations.md#sending-without-reading) add `sender` below the three capabilities of §4.9.3, and bound the label of what a sender writes. Behind `sender_role`. |
-| A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry. §4.9.3 says the entry applies to every principal and not how the two combine. |
+| A principal's role where `everyone` has an entry | SPACE-11 takes the greater of the principal's own entry and the `everyone` entry, whereas §4.9.3 resolves `acl[principal] ?? acl["*"]` (taking an explicit entry first and falling back to `"*"` only when absent). How the two combine when an explicit entry is lower than `everyone` has to be ruled. |
 | Several owners, the last owner, and no owner by configuration | SPACE-12 to SPACE-14 make owners equal, refuse a change that leaves none, and give no role to a service principal or to the key that names a space. §4.9.3 gives the owner capability to service principals without defining them. |
 | Evidence for a verb with no template | [SPACE-25](21-spaces-and-membership.md#the-space-instance) defines evidence for the reviewed verbs of the space instance as a zero-round-trip signature over the session anchor, the space, the verb, its arguments, the client event identifier, the chain sequence, the time, and the surface, and counts the command line's prompt on a terminal as a surface. §6 defines a reviewed surface as a rendered tree with a disclosure set, and has no surface for an act that no pattern draws. Whether a terminal's prompt gives the assurance a policy asks for is not stated. The record states the kind of surface, so a policy can refuse `terminal`. |
 | Adding a member as a release | [SPACE-18](21-spaces-and-membership.md#the-space-instance) admits a `grant` only with a gesture that showed what the member will read, and treats a grant to `everyone` the same way. §3.6.5 says a new member reads existing data, and §5.3.1 says a wider audience is a new release judgment. |
