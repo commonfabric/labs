@@ -4460,7 +4460,14 @@ export const Form=pattern((s:PatternState<State>)=>({
         check_local_retry(LocalRetry::Revoke).await
     }
 
+    #[tokio::test]
+    async fn a_failed_trigger_query_keeps_the_deferred_key_pinned_to_its_writer() -> HostResult<()>
+    {
+        check_local_retry(LocalRetry::ExhaustFuel).await
+    }
+
     enum LocalRetry {
+        ExhaustFuel,
         Revoke,
         Live,
         Restart,
@@ -4525,6 +4532,10 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         };
         let mut plan = plan::decode_executable(&compiled.plan_bytes)?;
         let budget = &mut plan.rules.values_mut().next().unwrap().budget;
+        const QUERY_FUEL: u64 = 256;
+        if matches!(case, LocalRetry::ExhaustFuel) {
+            budget.fuel = QUERY_FUEL;
+        }
         budget.effects = 1;
         budget.interval_seconds = 1;
         let mut full = plan::decode_plan(&compiled.with_debug())?;
@@ -4617,21 +4628,50 @@ export const Tasks=pattern((s:PatternState<State>)=>{
         };
         submit(&mut turn, 1, &first, "seed")?;
         submit(&mut turn, 2, &first, "x")?;
-        if matches!(case, LocalRetry::Revoke) {
+        if matches!(case, LocalRetry::Revoke | LocalRetry::ExhaustFuel) {
             let live = turn.slot.live.as_ref().unwrap();
             let (&ingress, &at) = live.application.issue_deadlines.first_key_value().unwrap();
             let scan = super::super::restore::deferred_scan(&path, ingress)?.unwrap();
             assert_eq!(scan.targets.len(), 1);
             let key = scan.targets.first().unwrap();
+            // Expand the input beyond the query budget only during A's retry.
+            let resize = |turn: &mut Turn, expand: bool| {
+                turn.slot.update(|mut live| {
+                    let mut store = live.core.into_store()?;
+                    let mut row = store.read(|s| s.scan_relation(tasks))?.pop().unwrap();
+                    store.write(|w| {
+                        for n in 0..QUERY_FUEL {
+                            row.id = [0; 32];
+                            row.id[..8].copy_from_slice(&n.to_le_bytes());
+                            if expand {
+                                w.upsert(tasks, &row)?;
+                            } else {
+                                w.delete(tasks, &row.id)?;
+                            }
+                        }
+                        Ok(())
+                    })?;
+                    live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                    shared.policy.configure(&mut live.core);
+                    live.application.clear_page();
+                    live.with_space_engine(|engine| engine.open_directory(live.core.store(), id))?;
+                    Ok(live)
+                })
+            };
+            if matches!(case, LocalRetry::ExhaustFuel) {
+                resize(&mut turn, true)?;
+            }
             turn.slot.update(|mut live| {
-                let mut store = live.core.into_store()?;
-                store.set_member(
-                    Subject::Principal(second.session.principal),
-                    Some(Role::Owner),
-                )?;
-                store.set_member(Subject::Principal(first.session.principal), None)?;
-                live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
-                shared.policy.configure(&mut live.core);
+                if matches!(case, LocalRetry::Revoke) {
+                    let mut store = live.core.into_store()?;
+                    store.set_member(
+                        Subject::Principal(second.session.principal),
+                        Some(Role::Owner),
+                    )?;
+                    store.set_member(Subject::Principal(first.session.principal), None)?;
+                    live.core = SpaceInstance::open(store, shared.policy.sender_role)?;
+                    shared.policy.configure(&mut live.core);
+                }
                 live.application.issue_time = Some(at);
                 Ok(live
                     .drain_issue_scan(Some(ingress), Some(&first), &shared.policy)?
@@ -4643,8 +4683,16 @@ export const Tasks=pattern((s:PatternState<State>)=>{
                 [ingress],
                 |r| r.get(0),
             )?;
-            assert_eq!(outcome, b"refused");
+            if matches!(case, LocalRetry::ExhaustFuel) {
+                assert_eq!(outcome, b"delivered");
+                resize(&mut turn, false)?;
+            } else {
+                assert_eq!(outcome, b"refused");
+            }
             assert!(super::super::restore::deferred_scan(&path, ingress)?.is_none());
+            let live = turn.slot.live.as_ref().unwrap();
+            let before = live.core.store().read(|s| s.scan_relation(markers))?;
+            assert_eq!(before.len(), 1, "Only the seed should have fired");
             submit(&mut turn, 3, &second, "y")?;
             let live = turn.slot.live.as_ref().unwrap();
             let rows = live.core.store().read(|s| s.scan_relation(markers))?;

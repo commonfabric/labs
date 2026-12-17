@@ -13,6 +13,7 @@ struct LocalScan {
     batch: u64,
     retained: Option<DeferredScan>,
     deferred: BTreeSet<Vec<u8>>,
+    unseen: BTreeSet<Vec<u8>>,
 }
 
 impl super::super::Read {
@@ -121,6 +122,10 @@ impl Live {
             let batch = entry.causing_batch.ok_or("Missing issue source")?;
             let mut scan = LocalScan {
                 batch,
+                unseen: retained
+                    .as_ref()
+                    .map(|s| s.targets.clone())
+                    .unwrap_or_default(),
                 retained,
                 deferred: Default::default(),
             };
@@ -151,13 +156,8 @@ impl Live {
                     settings,
                 )?;
                 changed |= fired;
-                if let Some(retained) = &scan.retained {
-                    restore::settle_withdrawn(
-                        self.core.store().path(),
-                        batch,
-                        retained,
-                        &scan.deferred,
-                    )?;
+                if !scan.unseen.is_empty() {
+                    restore::settle_withdrawn(self.core.store().path(), batch, &scan.unseen)?;
                 }
                 if let Some(deadline) = deferred {
                     restore::defer_scan(
@@ -371,6 +371,8 @@ impl Live {
             commonfabric_core_verify::verify_plan(plan).map_err(|_| "Invalid issue plan")?;
 
         let mut changed = false;
+        let checking_withdrawal = local.as_ref().is_some_and(|scan| scan.retained.is_some());
+        let mut incomplete = BTreeMap::new();
         const HOP_LIMIT: u32 = 32;
         for depth in 1..=HOP_LIMIT + 1 {
             let mut fired = false;
@@ -386,6 +388,13 @@ impl Live {
                 }) {
                     continue;
                 }
+                // A durable target names the handler. Every writer rule sharing
+                // it must complete on every pass to establish withdrawal.
+                let attempt = checking_withdrawal.then(|| {
+                    let count = incomplete.entry(rule.handler).or_insert(0usize);
+                    *count += 1;
+                    count
+                });
                 let Some(mut projected) = (match peer {
                     Some(peer) => self.projection(peer, instance, installed, false),
                     None => self
@@ -420,6 +429,9 @@ impl Live {
                 ) else {
                     continue;
                 };
+                if let Some(count) = attempt {
+                    *count -= 1;
+                }
                 let relation = RelationKey {
                     lineage: plan.header.lineage,
                     relation: RelationId(id.0),
@@ -444,6 +456,22 @@ impl Live {
                 let mut unmarked = Vec::new();
                 for (key, (row_owner, mut arg)) in candidates.events.take() {
                     let marker = *key.as_bytes();
+                    let target = EventTarget {
+                        instance,
+                        handler: rule.handler.0,
+                        owning_row: Some(marker),
+                    };
+                    // A returned candidate remains present even if disclosure
+                    // or admission later prevents it from firing.
+                    if let Some(scan) = local.as_mut()
+                        && let Some(retained) = &scan.retained
+                    {
+                        let key = target.encode();
+                        if !retained.targets.contains(&key) {
+                            continue;
+                        }
+                        scan.unseen.remove(&key);
+                    }
                     if self
                         .reader
                         .borrow_mut()
@@ -466,20 +494,6 @@ impl Live {
                         arg.label = projected.labels.join_ids(&arg.label, &bound)?;
                     }
                     let shape = projected.labels.resolve(&arg.label)?.clone();
-                    let target = EventTarget {
-                        instance,
-                        handler: rule.handler.0,
-                        owning_row: Some(marker),
-                    };
-                    // Filter before pinning a writer. A later commit may
-                    // have introduced new keys in this same query.
-                    if local
-                        .as_ref()
-                        .and_then(|scan| scan.retained.as_ref())
-                        .is_some_and(|scan| !scan.targets.contains(&target.encode()))
-                    {
-                        continue;
-                    }
                     unmarked.push((target, marker, row_owner, arg, shape));
                 }
                 if unmarked.is_empty() {
@@ -668,6 +682,24 @@ impl Live {
             if !fired {
                 break;
             }
+        }
+        if let Some(scan) = local
+            && !scan.unseen.is_empty()
+        {
+            let complete: Vec<_> = incomplete
+                .into_iter()
+                .filter(|(_, count)| *count == 0)
+                .map(|(handler, _)| {
+                    EventTarget {
+                        instance,
+                        handler: handler.0,
+                        owning_row: None,
+                    }
+                    .encode()
+                })
+                .collect();
+            scan.unseen
+                .retain(|key| complete.iter().any(|prefix| key.starts_with(prefix)));
         }
         Ok((self, changed, retry))
     }

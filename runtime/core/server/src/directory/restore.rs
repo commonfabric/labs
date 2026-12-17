@@ -729,12 +729,11 @@ pub(super) struct DeferredScan {
 pub(super) fn settle_withdrawn(
     database: &Path,
     batch: u64,
-    retained: &DeferredScan,
-    deferred: &std::collections::BTreeSet<Vec<u8>>,
+    withdrawn: &std::collections::BTreeSet<Vec<u8>>,
 ) -> HostResult<()> {
     let mut db = space_writer(database)?;
     let tx = db.transaction()?;
-    for key in retained.targets.difference(deferred) {
+    for key in withdrawn {
         if tx.execute(
             "DELETE FROM issue_sources WHERE target=? AND source=?",
             params![key, batch],
