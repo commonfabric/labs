@@ -17,6 +17,10 @@ enum Piece {
     Bytes(#[serde(with = "serde_bytes")] [u8; 32]),
     Utf16(#[serde(with = "serde_bytes")] [u8; 32]),
     JsonText(#[serde(with = "serde_bytes")] [u8; 32]),
+    EscapedJson(
+        #[serde(with = "serde_bytes")] [u8; 32],
+        Vec<(usize, String)>,
+    ),
 }
 
 // A UTF-16 code unit can occupy up to three bytes in a row.
@@ -214,7 +218,7 @@ fn pieces(
                 && let Some(strings) = strings.as_deref_mut()
                 && let Ok(value) = std::str::from_utf8(stored)
             {
-                strings.insert(serde_json::to_vec(value).map_err(|_| INVALID)?, hash);
+                strings.insert(value.as_bytes().to_vec(), hash);
             }
             output.push(if utf16 {
                 Piece::Utf16(hash)
@@ -228,9 +232,71 @@ fn pieces(
     Ok(output)
 }
 
-// The signed transcript includes JSON input strings. Share their argument
-// blobs only for byte-exact encodings, retaining the original signature even
-// when a client uses a different escape spelling.
+// Keep only noncanonical spellings at their decoded UTF-8 offsets. The
+// signed text has already decoded to exactly the referenced argument.
+fn json_piece(hash: [u8; 32], raw: &[u8], text: &str) -> Result<Piece> {
+    if serde_json::to_vec(text).map_err(|_| INVALID)? == raw {
+        return Ok(Piece::JsonText(hash));
+    }
+    let mut escapes = Vec::new();
+    let mut pos = 1;
+    for (offset, ch) in text.char_indices() {
+        if raw[pos] != b'\\' {
+            pos += ch.len_utf8();
+            continue;
+        }
+        let end = pos
+            + if raw[pos + 1] == b'u' {
+                6 * ch.len_utf16()
+            } else {
+                2
+            };
+        let spelling = std::str::from_utf8(&raw[pos..end]).map_err(|_| INVALID)?;
+        let canonical = serde_json::to_string(&ch).map_err(|_| INVALID)?;
+        if spelling != &canonical[1..canonical.len() - 1] {
+            escapes.push((offset, spelling.to_owned()));
+        }
+        pos = end;
+    }
+    Ok(Piece::EscapedJson(hash, escapes))
+}
+
+fn restore_json(bytes: &mut Vec<u8>, data: &[u8], escapes: &[(usize, String)]) -> Result<()> {
+    let text = std::str::from_utf8(data).map_err(|_| INVALID)?;
+    bytes.push(b'"');
+    let mut start = 0;
+    for (offset, spelling) in escapes {
+        let prefix = text.get(start..*offset).ok_or(INVALID)?;
+        let ch = text[*offset..].chars().next().ok_or(INVALID)?;
+        if !spelling.starts_with('\\')
+            || spelling.len() > 12
+            || serde_json::from_str::<char>(&format!("\"{spelling}\"")).ok() != Some(ch)
+        {
+            return Err(INVALID);
+        }
+        let part = serde_json::to_vec(prefix).map_err(|_| INVALID)?;
+        bytes.extend(&part[1..part.len() - 1]);
+        bytes.extend(spelling.as_bytes());
+        start = offset + ch.len_utf8();
+    }
+    let tail = serde_json::to_vec(&text[start..]).map_err(|_| INVALID)?;
+    bytes.extend(&tail[1..]);
+    Ok(())
+}
+
+#[test]
+fn signed_json_preserves_escape_case_and_surrogate_pairs() -> Result<()> {
+    let raw = br#""\u006c\t\/\\\u00eF\uD83d\uDE00\"""#;
+    let text = serde_json::from_slice::<String>(raw).unwrap();
+    let Piece::EscapedJson(_, escapes) = json_piece([0; 32], raw, &text)? else {
+        panic!()
+    };
+    let mut recovered = Vec::new();
+    restore_json(&mut recovered, text.as_bytes(), &escapes)?;
+    assert_eq!(recovered, raw);
+    Ok(())
+}
+
 fn evidence_pieces(
     db: &Database,
     bytes: &[u8],
@@ -241,19 +307,19 @@ fn evidence_pieces(
     let mut quote = None;
     let mut escaped = false;
     for (i, &byte) in bytes.iter().enumerate() {
-        if byte == b'"' && !escaped {
-            if let Some(begin) = quote
-                && let Some(hash) = strings.get(&bytes[begin..=i])
-            {
-                append(db, &mut output, &bytes[start..begin])?;
-                let data = fetch_blob(db, hash)?.ok_or(INVALID)?;
-                retain(db, hash, &data)?;
-                output.push(Piece::JsonText(*hash));
-                start = i + 1;
-                quote = None;
-            } else {
-                quote = Some(i);
-            }
+        if byte == b'"'
+            && !escaped
+            && !strings.is_empty()
+            && let Some(begin) = quote.replace(i)
+            && i - begin > BLOB_THRESHOLD
+            && let Ok(value) = serde_json::from_slice::<String>(&bytes[begin..=i])
+            && let Some(hash) = strings.get(value.as_bytes())
+        {
+            append(db, &mut output, &bytes[start..begin])?;
+            retain(db, hash, value.as_bytes())?;
+            output.push(json_piece(*hash, &bytes[begin..=i], &value)?);
+            start = i + 1;
+            quote = None;
         }
         escaped = byte == b'\\' && !escaped;
     }
@@ -341,12 +407,17 @@ pub(super) fn restore(
         for piece in pieces {
             match piece {
                 Piece::Inline(data) => bytes.extend(data),
-                Piece::Bytes(hash) | Piece::Utf16(hash) | Piece::JsonText(hash) => {
+                Piece::Bytes(hash)
+                | Piece::Utf16(hash)
+                | Piece::JsonText(hash)
+                | Piece::EscapedJson(hash, _) => {
                     hashes.push(hash);
                     // Trimming needs only the references, even for a large batch.
                     let Some(db) = db else { continue };
                     let data = fetch_blob(db, &hash)?.ok_or(INVALID)?;
-                    if matches!(piece, Piece::JsonText(_)) {
+                    if let Piece::EscapedJson(_, escapes) = piece {
+                        restore_json(&mut bytes, &data, &escapes)?;
+                    } else if matches!(piece, Piece::JsonText(_)) {
                         let text = std::str::from_utf8(&data).map_err(|_| INVALID)?;
                         serde_json::to_writer(&mut bytes, text).map_err(|_| INVALID)?;
                     } else if matches!(piece, Piece::Utf16(_)) {

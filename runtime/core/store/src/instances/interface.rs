@@ -91,7 +91,7 @@ pub struct InterfaceSource {
 }
 
 impl InterfaceSource {
-    fn key(&self) -> RelationKey {
+    pub fn key(&self) -> RelationKey {
         RelationKey {
             lineage: LineageId(self.lineage),
             relation: RelationId(self.relation),
@@ -335,7 +335,7 @@ impl Snapshot<'_> {
         order: Option<FieldId>,
         batch: Option<u64>,
         removed: &[[u8; 32]],
-        mut resolve: impl FnMut(RelationKey, &[u8; 32]) -> Result<Option<crate::binding::Row>>,
+        mut resolve: impl FnMut(&InterfaceSource, &mut InterfaceRow) -> Result<bool>,
         mut evaluate: impl FnMut(u32, &BTreeMap<u32, u32>, &mut InterfaceRow) -> Result<bool>,
     ) -> Result<Vec<(Id, InterfaceRow)>> {
         let mut entries = BTreeMap::new();
@@ -349,11 +349,10 @@ impl Snapshot<'_> {
         } else if order.is_none() {
             // Live text has no usable packed order. Return every occurrence
             // for the provider to authorize and sort with the resolved keys.
-            "SELECT r.occurrence,v.projection,r.payload,X'' FROM interface_rows r
-             LEFT JOIN interface_versions v USING(collection,occurrence)
-             WHERE r.collection=?1 AND ?2 IS NULL AND (v.batch IS NULL OR
-                v.batch=(SELECT max(batch) FROM interface_versions
-                    WHERE collection=r.collection AND occurrence=r.occurrence))"
+            "SELECT r.occurrence,(SELECT projection FROM interface_versions
+                WHERE collection=r.collection AND occurrence=r.occurrence
+                ORDER BY batch DESC LIMIT 1),r.payload,X'' FROM interface_rows r
+             WHERE r.collection=?1 AND ?2 IS NULL"
         } else {
             "SELECT k.occurrence,v.projection,r.payload,k.asc_key FROM interface_keys k
              JOIN interface_rows r USING(collection,occurrence)
@@ -399,11 +398,11 @@ impl Snapshot<'_> {
                         InterfaceBinding::Stored => {}
                     }
                 }
-                if let (InterfaceBinding::Stored, Some(source)) = (&binding, source) {
-                    let Some(current) = resolve(source.key(), &source.row)? else {
-                        return Ok(true);
-                    };
-                    source.project(&current, &mut row)?;
+                // The evaluator must authorize absence before dropping an occurrence.
+                if let (InterfaceBinding::Stored, Some(source)) = (&binding, source)
+                    && !resolve(&source, &mut row)?
+                {
+                    return Ok(true);
                 }
                 let Some(order) = order else {
                     entries.insert((Vec::new(), id), row);

@@ -334,18 +334,26 @@ pub(crate) fn project_field(
     let mut value = stored
         .cloned()
         .unwrap_or_else(|| Datum::new(Value::Undefined, declared.clone()));
+    value.label = project_label(world, ty, &value.label, declared, labels)?;
+    Ok(value)
+}
+
+/// Applies field policy to an encoded value without decoding its payload.
+pub(crate) fn project_label(
+    world: &World,
+    ty: &ir::FieldType,
+    stored: &TimedLabel,
+    declared: &TimedLabel,
+    labels: &mut LabelDictionary,
+) -> Result<TimedLabel, Refusal> {
     if let Some(floor) = ty.requires_integrity
         && !labels
-            .satisfies_integrity_id(
-                world.integrity.get(&floor).ok_or(Refusal::Refused)?,
-                &value.label,
-            )
+            .satisfies_integrity_id(world.integrity.get(&floor).ok_or(Refusal::Refused)?, stored)
             .map_err(|_| Refusal::Refused)?
     {
         return Err(Cause::Integrity.refused());
     }
-    value.label = observe(labels, &value.label, declared)?;
-    Ok(value)
+    observe(labels, stored, declared)
 }
 
 /// Compares trusted worlds for a conservative viewer class at the current position.

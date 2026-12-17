@@ -219,6 +219,7 @@ fn reviewed(
         "user_inputs":{"detail":value},"nonce":hex::encode(key_bytes),"gesture_time":created
     })
     .to_string();
+    let payload = payload.replacen("large reviewed input", r"\u006carge reviewed input", 1);
     let mut path = first.sub_id.to_le_bytes().to_vec();
     path.extend(template.view.0.to_le_bytes());
     path.extend(payload.as_bytes());
@@ -2069,6 +2070,64 @@ async fn sustained_reviewed_commits_keep_one_sync_per_wal() -> HostResult<()> {
 }
 
 #[tokio::test]
+async fn reviewed_handler_refusal_retains_the_signed_render_slice_after_trim() -> HostResult<()> {
+    use commonfabric_core_store::log::{read_batch, trim_batch_log};
+    let tmp = tempfile::tempdir()?;
+    let dir = tmp.path();
+    let source = BOARD.replace(
+        "s.saved=detail.value;",
+        r#"if(detail.value==="committed") throw new Error("Declined"); s.saved=detail.value;"#,
+    );
+    let (lock, plan, hash) = setup_source(dir, 100, &[1], 1, &source).await;
+    let instance = installed::root(dir, 7, &key(1), &plan);
+    let server = Server::start(dir, 99).await;
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        id(7).to_vec(),
+        instance.to_vec(),
+        false,
+        lock.views.active["entry#default.[UI]"],
+    )
+    .await;
+    let signed = reviewed(&first, &session, instance, &plan, hash.0, 77, None);
+    let frame = FrameMessage::decode_batch(&exchange(&mut browser, signed).await)?.0;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Refused { .. }),
+        "{frame:?}"
+    );
+    drop(browser);
+    server.stop().await;
+    let file = installed::path(dir, 7);
+    let batch: u64 = rusqlite::Connection::open(&file)?.query_row(
+        "SELECT batch FROM events WHERE retry_key=?",
+        [[77u8; 32]],
+        |r| r.get(0),
+    )?;
+    let mut store = Store::open(&file)?;
+    while trim_batch_log(&mut store, batch)? < batch {}
+    let record = store
+        .read(|s| read_batch(s, s.image_positions()?.generation, batch))?
+        .unwrap();
+    let evidence = record.events[0]
+        .evidence
+        .as_ref()
+        .unwrap()
+        .strip_prefix(b"CFRE\x01")
+        .unwrap();
+    let (payload, slice) =
+        evidence[4..].split_at(u32::from_le_bytes(evidence[..4].try_into()?) as usize);
+    assert_eq!(
+        sha256(slice),
+        payload[payload.len() - 96..payload.len() - 64]
+    );
+    assert!(slice.windows(4).any(|w| w == b"Room"));
+    assert!(slice.ends_with(&hash.0));
+    store.park()?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery() -> HostResult<()>
 {
     use commonfabric_core_server::directory::Directory;
@@ -2185,6 +2244,7 @@ async fn reviewed_slice_survives_history_trim_and_missing_claim_blocks_recovery(
         sha256(slice),
         payload[payload.len() - 96..payload.len() - 64]
     );
+    assert!(payload.windows(6).any(|w| w == br"\u006c"));
     assert!(slice.windows(4).any(|w| w == b"Room"));
     assert!(slice.ends_with(&hash.0));
     store.park()?;
@@ -2371,7 +2431,11 @@ async fn live_text_order_requires_access_on_main_and_branch() -> HostResult<()> 
         labels::LabelStore,
         schema::{Value, key::Kind},
     };
-    for hidden in [false, true] {
+    if !measure::child() {
+        return Ok(());
+    }
+    let mut baseline = None;
+    for (hidden, versions) in [(false, 0), (false, 10_000), (true, 0)] {
         let temp = tempfile::tempdir()?;
         let dir = temp.path();
         let source = BOARD
@@ -2447,6 +2511,11 @@ async fn live_text_order_requires_access_on_main_and_branch() -> HostResult<()> 
         );
         let position = db.reader()?.read(|s| Ok(s.image_positions()?.batch))?;
         db.park()?;
+        if versions > 0 {
+            let conn = rusqlite::Connection::open(installed::path(dir, 7))?;
+            conn.execute("WITH RECURSIVE history(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM history WHERE n<?1)
+                INSERT INTO interface_versions SELECT collection,occurrence,-n,NULL FROM interface_rows CROSS JOIN history", [versions])?;
+        }
         let server = Server::start(dir, 99).await;
         let mut admin = server.connect(1).await;
         let fork = event(
@@ -2469,14 +2538,27 @@ async fn live_text_order_requires_access_on_main_and_branch() -> HostResult<()> 
         };
         let branch = Some(u64::from_le_bytes(bytes.as_slice().try_into()?));
 
-        for scope in [None, branch] {
+        for (index, scope) in [None, None, branch].into_iter().enumerate() {
             let mut tab = socket::authenticate_url(format!("ws://{}/ws", server.addr), 1).await;
             let request = ClientMessage::decode(&subscription(
                 id(7),
                 instance,
                 lock.views.active["entry#default.[UI]"],
             ))?;
+            measure::start();
             let reply = exchange(&mut tab, request.encode_scoped(scope)?).await;
+            let work = measure::take();
+            if index == 1 && !hidden {
+                assert_eq!(work.plan_scans, 0, "{work:?}");
+                assert!(
+                    work.interface_steps > 0 && work.interface_steps < 1000,
+                    "{work:?}"
+                );
+                assert_eq!(
+                    *baseline.get_or_insert(work.interface_steps),
+                    work.interface_steps
+                );
+            }
             match ServerMessage::decode(&reply)? {
                 ServerMessage::First(first) if !hidden => {
                     use commonfabric_core_protocol::payload::{Edit, decode_projection};

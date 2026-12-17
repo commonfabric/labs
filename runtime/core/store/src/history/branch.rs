@@ -315,10 +315,13 @@ impl Branch {
         use labels::LabelPosition::*;
         self.current(store)?;
         authorize(store, actor, Role::Reader)?;
+        let mut policy = Policy::load(store, &self.overrides)?;
         let Some(mut row) = self.lookup(relation, id).cloned() else {
+            if !policy.public_absence(relation, *id)? {
+                return Err(Error::Unauthorized(actor));
+            }
             return Ok(None);
         };
-        let mut policy = Policy::load(store, &self.overrides)?;
         policy.prepare(relation, &mut row, None, None, Action::Inspect)?;
         if !policy.failures.is_empty() {
             return Err(Error::Floors(policy.failures));

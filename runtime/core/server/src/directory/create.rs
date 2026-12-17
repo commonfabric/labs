@@ -353,6 +353,7 @@ pub(crate) struct Turn {
     pub(super) id: SpaceId,
     pub(super) slot: OwnedMutexGuard<SpaceSlot>,
     lease: Lease,
+    sweeping: bool,
 }
 
 impl Drop for Turn {
@@ -388,11 +389,12 @@ impl Drop for Turn {
         resident.open = self.slot.live.is_some();
         resident.fenced = matches!(self.slot.record, Registration::Fenced);
         // The lease drops after the writer unlocks. Wake maintenance then.
-        self.lease.maintenance = self
-            .slot
-            .live
-            .as_ref()
-            .is_some_and(|live| live.application.needs_maintenance());
+        self.lease.maintenance = !self.sweeping
+            && self
+                .slot
+                .live
+                .as_ref()
+                .is_some_and(|live| live.application.needs_maintenance());
         if changed && let Some(signal) = &registry.signal {
             let _ = signal.try_send(());
         }
@@ -405,6 +407,7 @@ impl Lease {
             id: self.id,
             slot,
             lease: self,
+            sweeping: false,
         }
     }
 
@@ -440,27 +443,47 @@ impl Sweeper {
         let interval = Duration::from_millis(settings.sweep_ms.get());
         let (signal, receiver) = mpsc::sync_channel(1);
         shared.registry.lock().unwrap().signal = Some(signal.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread().build()?;
         let thread = thread::Builder::new()
             .name("directory-parking".into())
             .spawn(move || {
                 let mut swept = Instant::now();
                 let mut signaled = false;
+                let mut deferred = BTreeSet::new();
                 if let Err(error) = shared.collect_files() {
                     eprintln!("File collection failed: {error}");
                 }
                 while !shared.stop.is_cancelled() {
                     let next = shared.registry.lock().unwrap().maintenance.pop_first();
                     if let Some(id) = next
-                        && let Some(mut turn) = shared.available(id)
-                        && let Some(live) = turn.slot.live.as_mut()
+                        && let Some(mut turn) = runtime.block_on(shared.maintenance_turn(id))
                     {
+                        turn.sweeping = true;
+                        let Some(live) = turn.slot.live.as_mut() else {
+                            continue;
+                        };
                         #[cfg(feature = "measure")]
                         super::measurement::record(
                             super::measurement::Observation::JournalMaintenance(true),
                         );
-                        if let Err(error) = live.application.maintain(&mut live.core) {
-                            eprintln!("Restore journal maintenance failed: {error}");
-                            turn.slot.fence();
+                        let passive = match live.application.maintain(&mut live.core) {
+                            Ok(passive) => {
+                                if live.application.needs_maintenance() {
+                                    deferred.insert(id);
+                                }
+                                passive
+                            }
+                            Err(error) => {
+                                eprintln!("Restore journal maintenance failed: {error}");
+                                turn.slot.fence();
+                                None
+                            }
+                        };
+                        drop(turn);
+                        if let Some(job) = passive
+                            && let Err(error) = job.run()
+                        {
+                            eprintln!("Passive restore checkpoint failed: {error}");
                         }
                         #[cfg(feature = "measure")]
                         super::measurement::record(
@@ -468,6 +491,12 @@ impl Sweeper {
                         );
                     }
                     if swept.elapsed() >= interval {
+                        shared
+                            .registry
+                            .lock()
+                            .unwrap()
+                            .maintenance
+                            .append(&mut deferred);
                         if let Err(error) = shared.collect_files() {
                             eprintln!("File collection failed: {error}");
                         }
@@ -483,7 +512,7 @@ impl Sweeper {
                         }
                         swept = Instant::now();
                     }
-                    if next.is_some() {
+                    if next.is_some() || !shared.registry.lock().unwrap().maintenance.is_empty() {
                         continue;
                     }
                     // A socket's last strong reference wakes the sweeper.
@@ -498,6 +527,9 @@ impl Sweeper {
                         .filter(|s| s.open && (signaled || !s.subscribed))
                         .map(|s| idle.saturating_sub(s.activity.elapsed()).max(retry))
                         .min();
+                    if !deferred.is_empty() {
+                        delay = Some(delay.map_or(retry, |d| d.min(retry)));
+                    }
                     if let Some(at) = shared.file_deadlines.lock().unwrap().values().min() {
                         let files =
                             Duration::from_millis(at.saturating_sub(crate::lifecycle::now()))
@@ -1211,6 +1243,14 @@ impl Shared {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)
+    }
+
+    // Queue behind earlier writers so a continuous stream cannot starve
+    // ingress replenishment. Shutdown must also release a waiting sweeper.
+    pub(super) async fn maintenance_turn(&self, id: SpaceId) -> Option<Turn> {
+        self.stop
+            .run_until_cancelled(self.projection_turn(id))
+            .await
     }
 
     pub(super) fn available(&self, id: SpaceId) -> Option<Turn> {

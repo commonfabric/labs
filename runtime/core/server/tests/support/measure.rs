@@ -36,6 +36,8 @@ pub struct Work {
     pub journal_rows: usize,
     pub space_rows: usize,
     pub all_space_rows: usize,
+    pub interface_steps: usize,
+    pub plan_scans: usize,
     pub directory_bytes: usize,
     pub other_syncs: usize,
     pub wakes: Vec<[u8; 32]>,
@@ -100,8 +102,28 @@ extern "C" fn io(path: *const c_char, read: i32, write: i32) {
 use rusqlite::ffi;
 use std::ffi::{c_int, c_void};
 
-unsafe extern "C" fn trace(_: u32, _: *mut c_void, stmt: *mut c_void, _: *mut c_void) -> c_int {
+unsafe extern "C" fn trace(kind: u32, _: *mut c_void, stmt: *mut c_void, _: *mut c_void) -> c_int {
     if let Some(work) = WORK.lock().unwrap().as_mut() {
+        if kind == ffi::SQLITE_TRACE_PROFILE as u32 {
+            // SQLite keeps the statement and SQL text alive through the profile callback.
+            unsafe {
+                let sql = ffi::sqlite3_sql(stmt.cast());
+                if !sql.is_null() {
+                    let sql = CStr::from_ptr(sql).to_bytes();
+                    work.plan_scans += usize::from(sql == b"SELECT hash, executable FROM plans");
+                    if sql.starts_with(b"SELECT r.occurrence,")
+                        && sql.windows(18).any(|s| s == b"interface_versions")
+                    {
+                        work.interface_steps += ffi::sqlite3_stmt_status(
+                            stmt.cast(),
+                            ffi::SQLITE_STMTSTATUS_VM_STEP,
+                            1,
+                        ) as usize;
+                    }
+                }
+            }
+            return 0;
+        }
         // SQLITE_TRACE_ROW provides a live statement. The connection owns the
         // filename for the duration of this callback.
         unsafe {
@@ -129,7 +151,7 @@ unsafe extern "C" fn observe(
     unsafe {
         ffi::sqlite3_trace_v2(
             db,
-            ffi::SQLITE_TRACE_ROW as u32,
+            (ffi::SQLITE_TRACE_ROW | ffi::SQLITE_TRACE_PROFILE) as u32,
             Some(trace),
             std::ptr::null_mut(),
         )

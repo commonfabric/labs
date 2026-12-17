@@ -263,24 +263,21 @@ impl Worker {
     }
 
     pub(super) fn needs_maintenance(&self) -> bool {
-        self.journal.as_ref().is_some_and(|j| {
-            j.pending
-                || self
-                    .admission
-                    .as_ref()
-                    .is_some_and(|a| a.remaining_ingress() <= 8)
-        })
+        self.journal.as_ref().is_some_and(|j| j.pending) || self.low_ingress()
+    }
+
+    fn low_ingress(&self) -> bool {
+        let threshold = (admission_config().block_size.get() / 2).min(8);
+        self.admission
+            .as_ref()
+            .is_some_and(|a| a.remaining_ingress() <= threshold)
     }
 
     pub(super) fn maintain(
         &mut self,
         core: &mut commonfabric_core_exec::space_instance::SpaceInstance,
-    ) -> HostResult<()> {
-        if self
-            .admission
-            .as_ref()
-            .is_some_and(|a| a.remaining_ingress() <= 8)
-        {
+    ) -> HostResult<Option<super::restore::Passive>> {
+        if self.low_ingress() {
             self.admission = Some(core.reserve_application(admission_config())?);
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::IngressReplenished);
@@ -288,9 +285,9 @@ impl Worker {
         if let Some(journal) = &mut self.journal
             && journal.pending
         {
-            journal.maintain(4096)?;
+            return journal.maintain(4096);
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(super) fn engine(policy: &CreationPolicy) -> HostResult<ExecSpaceCore> {
@@ -414,6 +411,8 @@ pub(crate) fn owner(instance: [u8; 32], principal: [u8; 32], scope: Scope) -> [u
 /// During merge the sequencer owns the main writer. Only branch reads
 /// need the space journal in addition to the current committed snapshot.
 struct Execution<'a> {
+    // Gesture evidence belongs to the admission even when the handler refuses.
+    render_slice: std::cell::Cell<Option<Vec<u8>>>,
     windows: Option<&'a std::collections::BTreeSet<RelationId>>,
     capture_provider: bool,
     request: Option<crate::connectors::RequestWrite>,
@@ -527,6 +526,7 @@ impl Live {
 
     fn execution(&self) -> Execution<'_> {
         Execution {
+            render_slice: Default::default(),
             windows: None,
             capture_provider: false,
             request: None,
@@ -1898,6 +1898,69 @@ pub(crate) fn bind_locked_inputs(
         }
     }
     (resolved == bindings.len()).then_some(())
+}
+
+#[tokio::test]
+async fn queued_writers_cannot_starve_ingress_replenishment() -> HostResult<()> {
+    use commonfabric_core_abi::space::Genesis;
+    use commonfabric_core_exec::space_instance::PrincipalId;
+    use commonfabric_core_identity::SigningKey;
+
+    let root = tempfile::tempdir()?;
+    let directory = super::Directory::open(
+        root.path(),
+        CreationPolicy {
+            default: Some(1),
+            ..Default::default()
+        },
+    )?;
+    let key = SigningKey::from_seed(&[3; 32]);
+    let id = key.did().digest();
+    let mut genesis = Genesis {
+        space_id: id,
+        first_owner: id,
+        root: None,
+        created_at_ms: 0,
+        signature: vec![],
+    };
+    genesis.signature = key.try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    directory.create(PrincipalId(id), &genesis)?;
+    let shared = &directory.shared;
+    let mut first = shared.turn(id).await;
+    first.slot.wake(shared, id)?;
+    let live = first.slot.live.as_mut().unwrap();
+    let short = live.core.reserve_application(AdmissionConfig {
+        block_size: 4.try_into()?,
+        ..Default::default()
+    })?;
+    let bound = short.ingress_bound();
+    live.application.admission = Some(short);
+    assert!(live.application.needs_maintenance());
+
+    let earlier = shared.turn(id);
+    let maintenance = shared.maintenance_turn(id);
+    let later = shared.turn(id);
+    tokio::pin!(earlier, maintenance, later);
+    assert!(futures_util::poll!(&mut earlier).is_pending());
+    assert!(futures_util::poll!(&mut maintenance).is_pending());
+    assert!(futures_util::poll!(&mut later).is_pending());
+    drop(first);
+    drop(earlier.await);
+    let mut turn = maintenance.await.unwrap();
+    assert!(futures_util::poll!(&mut later).is_pending());
+    let live = turn.slot.live.as_mut().unwrap();
+    live.application.maintain(&mut live.core)?;
+    drop(turn);
+    let next = later.await;
+    let live = next.slot.live.as_ref().unwrap();
+    let block = live.application.admission.as_ref().unwrap();
+    assert!(block.ingress_bound() > bound);
+    assert_eq!(
+        block.ingress_bound(),
+        commonfabric_core_store::events::reserved_bound(live.core.store())?
+    );
+    assert!(!live.application.needs_maintenance());
+    Ok(())
 }
 
 fn admission_config() -> AdmissionConfig {

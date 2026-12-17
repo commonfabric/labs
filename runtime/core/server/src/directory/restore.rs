@@ -616,6 +616,29 @@ pub(super) struct Journal {
     incomplete: bool,
     frame_bytes: u64,
     pub(super) pending: bool,
+    backfilled: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+/// One nonblocking checkpoint attempt on a separate connection. SQLite can
+/// backfill the entire log in one call, so run it outside the space turn.
+pub(super) struct Passive {
+    db: Connection,
+    backfilled: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Passive {
+    pub(super) fn run(self) -> HostResult<()> {
+        let (busy, frames, done): (i32, i64, i64) =
+            self.db
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+        if busy == 0 && frames >= 0 && done == frames {
+            self.backfilled
+                .store(done as u64, std::sync::atomic::Ordering::Release);
+        }
+        Ok(())
+    }
 }
 
 impl Journal {
@@ -642,6 +665,7 @@ impl Journal {
                         .pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?
                         + 24,
                     pending: false,
+                    backfilled: Default::default(),
                     log,
                     source: reader(store.path())?,
                     incomplete,
@@ -653,7 +677,7 @@ impl Journal {
 
     pub(super) fn complete(slot: &mut Option<Self>, previous: bool) {
         if let Some(journal) = slot {
-            journal.pending = journal.frames().is_ok_and(|frames| frames >= 512);
+            journal.pending |= journal.frames().is_ok_and(|frames| frames >= 512);
             journal.incomplete = previous;
         }
     }
@@ -708,13 +732,28 @@ impl Journal {
         Ok(size.saturating_sub(32).div_ceil(self.frame_bytes))
     }
 
-    /// The sweeper owns the space turn. SQLite checkpoints a whole WAL, so
-    /// reserve its full physical size before starting and never wait for a reader.
-    pub(super) fn maintain(&mut self, budget: u64) -> HostResult<()> {
-        self.pending = false;
+    /// Bounds the remaining checkpoint work under the space turn. A pinned
+    /// reader leaves maintenance pending for the next sweep.
+    pub(super) fn maintain(&mut self, budget: u64) -> HostResult<Option<Passive>> {
         let frames = self.frames()?;
-        if frames == 0 || frames > budget {
-            return Ok(());
+        self.pending = frames != 0;
+        if !self.pending {
+            return Ok(None);
+        }
+        let done = self
+            .backfilled
+            .swap(0, std::sync::atomic::Ordering::Acquire);
+        if frames.saturating_sub(done) > budget {
+            let db = Connection::open_with_flags(
+                self.path.with_extension("entries"),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?;
+            db.busy_timeout(std::time::Duration::ZERO)?;
+            db.execute_batch("PRAGMA fullfsync=ON; PRAGMA synchronous=FULL;")?;
+            return Ok(Some(Passive {
+                db,
+                backfilled: self.backfilled.clone(),
+            }));
         }
         self.log.busy_timeout(std::time::Duration::ZERO)?;
         let result = self
@@ -724,13 +763,14 @@ impl Journal {
             });
         self.log.busy_timeout(std::time::Duration::from_secs(5))?;
         if result? == 0 {
+            self.pending = false;
             // Pay the new WAL header sync in the same maintenance turn.
             self.log
                 .execute("INSERT OR REPLACE INTO origin SELECT * FROM origin", [])?;
             #[cfg(feature = "measure")]
             super::measurement::record(super::measurement::Observation::JournalFrames(frames));
         }
-        Ok(())
+        Ok(None)
     }
 
     fn finish(&self) -> HostResult<()> {
@@ -1638,17 +1678,56 @@ fn restore_checkpoint_respects_the_frame_budget() -> HostResult<()> {
         source: Connection::open_in_memory()?,
         incomplete: true,
         pending: true,
+        backfilled: Default::default(),
     };
     let frames = journal.frames()?;
     assert!(frames > 1);
-    journal.maintain(frames - 1)?;
+    journal.maintain(frames - 1)?.unwrap().run()?;
+    assert!(journal.pending);
     assert_eq!(journal.frames()?, frames);
-    journal.maintain(frames)?;
+    assert!(journal.maintain(frames - 1)?.is_none());
+    assert!(!journal.pending);
     assert_eq!(journal.frames()?, 1);
     assert_eq!(
         other.query_row("SELECT length(record) FROM history", [], |r| r
             .get::<_, u32>(0))?,
         65536
+    );
+    Ok(())
+}
+
+#[test]
+fn oversized_journal_recovers_after_a_pinned_reader() -> HostResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("restore");
+    let log = entries(&path)?;
+    log.execute_batch("PRAGMA journal_mode=WAL; INSERT INTO origin VALUES(1,zeroblob(32));")?;
+    let reader = entries(&path)?;
+    reader.execute_batch("BEGIN; SELECT * FROM origin;")?;
+    let page = log.pragma_query_value(None, "page_size", |r| r.get::<_, u64>(0))?;
+    log.execute("INSERT INTO history VALUES(1,zeroblob(?))", [page * 4100])?;
+    let mut journal = Journal {
+        path,
+        log,
+        source: Connection::open_in_memory()?,
+        incomplete: true,
+        frame_bytes: page + 24,
+        pending: true,
+        backfilled: Default::default(),
+    };
+    assert!(journal.frames()? > 4096);
+    journal.maintain(4096)?.unwrap().run()?;
+    assert!(journal.pending);
+    let retry = journal.maintain(4096)?.unwrap();
+    journal.log.execute("INSERT INTO bounds VALUES(42)", [])?;
+    reader.execute_batch("COMMIT")?;
+    retry.run()?;
+    assert!(journal.maintain(4096)?.is_none());
+    assert!(!journal.pending);
+    assert_eq!(journal.frames()?, 1);
+    assert_eq!(
+        reader.query_row("SELECT bound FROM bounds", [], |r| r.get::<_, u64>(0))?,
+        42
     );
     Ok(())
 }

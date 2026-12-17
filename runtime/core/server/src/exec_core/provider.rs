@@ -173,7 +173,11 @@ impl<'a> Provider<'a> {
         views: &BTreeSet<ViewId>,
         labels: &mut LabelDictionary,
         seed: &Bootstrap,
-        project: impl Fn(Id, Option<FieldId>, &LabelStore) -> binding::Result<Vec<(Id, InterfaceRow)>>,
+        mut project: impl FnMut(
+            Id,
+            Option<FieldId>,
+            &mut LabelDictionary,
+        ) -> binding::Result<Vec<(Id, InterfaceRow)>>,
         check: impl Fn(&LabelStore, u32) -> HostResult<()>,
         text: &mut MemberText<'_>,
     ) -> HostResult<Self> {
@@ -215,7 +219,7 @@ impl<'a> Provider<'a> {
                         let rows = project(
                             Id::from_bytes(binding.collection),
                             (!live_order).then_some(FieldId(binding.order)),
-                            classes,
+                            labels,
                         )?;
                         provider.load_members(
                             evaluator,

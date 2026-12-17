@@ -354,6 +354,21 @@ impl Policy {
         Ok(declared)
     }
 
+    /// Checks live and rehearsal floors when a source lookup misses.
+    pub fn public_absence(&mut self, relation: RelationKey, id: [u8; 32]) -> Result<bool> {
+        let floor = self.check(
+            Location {
+                relation,
+                id,
+                field: None,
+            },
+            &[],
+            &FactoredLabel::default(),
+            false,
+        )?;
+        Ok(self.failures.is_empty() && floor.confidentiality.is_empty())
+    }
+
     pub fn delete(
         &mut self,
         relation: RelationKey,

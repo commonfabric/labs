@@ -331,7 +331,7 @@ fn project_card(
                     Some(field),
                     Some(batch),
                     &[],
-                    |k, id| s.get(k, id),
+                    |source, _| Ok(s.get(source.key(), &source.row)?.is_some()),
                     |_, _, _| panic!(),
                 )
             })

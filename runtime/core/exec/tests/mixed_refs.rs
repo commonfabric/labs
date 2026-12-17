@@ -453,6 +453,119 @@ mod durable {
     }
 
     #[test]
+    fn stored_members_guard_present_and_absent_rows_on_main_and_fork() -> Result<()> {
+        use commonfabric_core_store::{
+            instances::{Instance, InterfaceSource},
+            labels::LabelStore,
+        };
+        let dir = Directory::new();
+        let mut store = dir.open("stored");
+        let plan = plan(0);
+        store.install_plan(&plan)?;
+        let verified = commonfabric_core_verify::verify_plan(&plan).unwrap();
+        let member = Instance {
+            id: id(1),
+            plan: executable_hash(&plan).unwrap(),
+            owner: None,
+            lineage: SOURCE.lineage,
+        };
+        let mut classes = LabelStore::open(&store).unwrap();
+        let private = Label {
+            confidentiality: vec![vec![Atom::User("team".into())]],
+            ..Default::default()
+        };
+        let declared = Label {
+            confidentiality: vec![vec![Atom::User("reader".into())]],
+            ..Default::default()
+        };
+        let mut combined = private.clone();
+        combined
+            .confidentiality
+            .extend(declared.confidentiality.clone());
+        let ids = classes
+            .intern_labels(
+                &mut store,
+                &[
+                    Label::default(),
+                    private.clone(),
+                    declared.clone(),
+                    combined,
+                ],
+            )
+            .unwrap();
+        store.write(|writer| {
+            put(writer, member.id, 1)?;
+            writer.project_interface(
+                id(55),
+                id(2),
+                &member,
+                InterfaceSource {
+                    lineage: SOURCE.lineage.0,
+                    relation: REL.0,
+                    row: *member.id.as_bytes(),
+                    columns: [(TITLE.0, KEY.0)].into(),
+                },
+                &[(TITLE, commonfabric_core_store::schema::key::Kind::Text)].into(),
+            )
+        })?;
+        let mut labels = LabelDictionary::new();
+        let public = labels.public();
+        let session = Session::authenticated(
+            "reader".into(),
+            public.clone(),
+            viewer(&[]),
+            vec![],
+            vec![],
+            0,
+        );
+        let world = World {
+            existence: [(REL, public)].into(),
+            existence_ceilings: [(REL, labels.intern(private).unwrap())].into(),
+            field_labels: [((REL, KEY), labels.intern(declared).unwrap())].into(),
+            ..Default::default()
+        };
+        let identity = commonfabric_core_ir::identity::SpaceIdentity::new(&[1; 32]);
+        let bindings = Default::default();
+        let authority = Default::default();
+        let evaluator = Evaluator::new(
+            &verified, &world, &session, &identity, &bindings, &authority,
+        );
+        store.read(|s| {
+            for batch in [None, Some(s.image_positions()?.batch)] {
+                let mut read = |present: bool| {
+                    s.projected_interfaces(
+                        id(55),
+                        Some(TITLE),
+                        batch,
+                        &[],
+                        |source, row| {
+                            let current = if present {
+                                s.get(source.key(), &source.row)?
+                            } else {
+                                None
+                            };
+                            Projection::stored(
+                                &evaluator,
+                                &mut labels,
+                                &classes,
+                                source,
+                                current.as_ref(),
+                                row,
+                            )
+                        },
+                        |_, _, _| panic!(),
+                    )
+                };
+                let rows = read(true)?;
+                assert_eq!(rows[0].1.existence, ids[1]);
+                assert_eq!(rows[0].1.fields[&TITLE.0].label(), ids[3]);
+                assert!(read(false).is_err());
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
     fn branch_scan_preserves_membership_ceiling_and_declared_field_class() -> Result<()> {
         use commonfabric_core_store::labels::LabelStore;
         let dir = Directory::new();

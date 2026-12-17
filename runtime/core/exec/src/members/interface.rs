@@ -527,6 +527,80 @@ impl Projection {
         .ok_or(Error::Format("Missing member projection"))
     }
 
+    /// Resolves a direct binding in the authenticated source world. An omitted
+    /// occurrence has no output label, so only public absence can be released.
+    pub fn stored(
+        evaluator: &crate::eval::Evaluator<'_>,
+        labels: &mut LabelDictionary,
+        classes: &commonfabric_core_store::labels::LabelStore,
+        source: &commonfabric_core_store::instances::InterfaceSource,
+        current: Option<&commonfabric_core_store::binding::Row>,
+        row: &mut InterfaceRow,
+    ) -> Result<bool> {
+        let denied = || Error::Format("Unavailable stored member");
+        let plan = evaluator.plan();
+        let relation = RelationId(source.relation);
+        let definition = plan.relations.get(&relation).ok_or_else(denied)?;
+        if source.lineage != plan.header.lineage.0
+            || definition.scope != Scope::PerSpace
+            || source.columns.is_empty()
+            || source.columns.keys().ne(row.fields.keys())
+        {
+            return Err(denied());
+        }
+        let shape = |id| classes.class_shape(id).ok_or_else(denied);
+        let world = evaluator.world;
+        let membership = crate::cfc::membership(world, relation, labels).map_err(|_| denied())?;
+        let mut existence =
+            shape(row.existence)?.join(labels.resolve(&membership).map_err(|_| denied())?);
+        let Some(current) = current else {
+            return if existence == Default::default() {
+                Ok(false)
+            } else {
+                Err(denied())
+            };
+        };
+        if current.partition != 0 || current.expiry.is_some() || current.id != source.row {
+            return Err(denied());
+        }
+        existence = existence.join(shape(current.labels.existence)?);
+        row.existence = classes.find_class(&existence).ok_or_else(denied)?;
+        for (&field, &column) in &source.columns {
+            let cell = row.fields.get_mut(&field).ok_or_else(denied)?;
+            let key = FieldId(column);
+            let ty = &definition.fields.get(&key).ok_or_else(denied)?.ty;
+            let declared = world
+                .field_labels
+                .get(&(relation, key))
+                .ok_or_else(denied)?;
+            let physical = current
+                .field_labels
+                .get(&column)
+                .copied()
+                .unwrap_or(current.labels.derived);
+            let stored = labels
+                .intern(shape(physical)?.clone())
+                .map_err(|_| denied())?;
+            let effective = crate::cfc::project_label(world, ty, &stored, declared, labels)
+                .map_err(|_| denied())?;
+            let combined = existence
+                .join(shape(cell.label())?)
+                .join(labels.resolve(&effective).map_err(|_| denied())?);
+            let label = classes.find_class(&combined).ok_or_else(denied)?;
+            *cell = match current.fields.get(&column) {
+                Some(value) => InterfaceCell::Value(Labeled {
+                    value: value.clone(),
+                    label,
+                }),
+                None => InterfaceCell::Mark {
+                    label,
+                    terminal: Some(Terminal::Refused),
+                },
+            };
+        }
+        Ok(true)
+    }
+
     /// Recomputes the export with the same CFC checks as maintenance. Empty
     /// results can disappear only when the caller may observe their absence.
     pub fn reproject(

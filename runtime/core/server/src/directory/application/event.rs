@@ -1041,7 +1041,7 @@ impl Live {
                     )),
                     ok => ok,
                 };
-                if let Ok((_, _, effects)) = &prepared
+                if prepared.is_ok()
                     && let Some((_, anchor)) = peer.verified.interaction
                     && let Some(bytes) = message.evidence.as_deref()
                     && let Ok(envelope) =
@@ -1053,7 +1053,7 @@ impl Live {
                     if let Some(outcome) = admit_review(
                         &mut queued,
                         &payload,
-                        effects.render_slice.as_deref().unwrap_or_default(),
+                        execution.render_slice.take().as_deref().unwrap_or_default(),
                         paired.as_ref().map(|(e, _)| e.byte_len()),
                         signature,
                     ) {
@@ -1863,7 +1863,6 @@ impl Execution<'_> {
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
         }
         let mut claim = None;
-        let mut render_slice = None;
         if let Input::Verb(peer, message, _, settings) = input {
             use commonfabric_core_exec::cfc::ReviewTarget;
             caller.bind_session_key(did(&peer.session.session_signing_key).as_str().into());
@@ -1914,7 +1913,7 @@ impl Execution<'_> {
                 .map_err(|_| review_failure(peer, message))?
                 .ok_or_else(|| review_failure(peer, message))?;
                 let id = approval.id;
-                render_slice = approval.slice;
+                self.render_slice.set(approval.slice);
                 let consumed = ConsumedClaim {
                     class: self.application.public,
                     id,
@@ -2358,7 +2357,6 @@ impl Execution<'_> {
             });
         }
         let mut effects = Effects::default();
-        effects.render_slice = render_slice;
         if let Input::Issue(_, rule, ..) = input
             && let RulePrincipal::Writer {
                 agent: false,
@@ -4046,6 +4044,7 @@ impl super::Worker {
             event.random_seed,
         );
         let execution = Execution {
+            render_slice: Default::default(),
             windows: None,
             capture_provider: false,
             request: None,
