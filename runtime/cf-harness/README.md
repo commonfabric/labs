@@ -286,13 +286,27 @@ What works today:
     up to sixteen, derives its effect from host metadata (missing effects are
     writes), and measures each answer like a retrieval row; a row may declare a
     `sink`, the label of the place its writes land (`confidentiality`, the most
-    a written value may carry, and `integrity`, what it must carry), and under
-    `observe` and `enforce-explicit` a write whose input label's confidentiality
-    fits every sink its calls name runs without a direct command, whatever slot
-    the run's prompt fills, with `cfc_enforce_explicit_write_fits_sink`; a side
-    effect, a command with no sink, a sink that requires integrity (the model
-    context does not accumulate the integrity of what the run read), and every
-    call under `enforce-strict` still need one)
+    a written value may carry, and `integrity`, what it must carry), beside a
+    `write` or `change` effect; under `observe` and `enforce-explicit` a write
+    whose label fits every sink its calls name runs without a direct command,
+    whatever slot the run's prompt fills, with
+    `cfc_enforce_explicit_write_fits_sink` (`cfc_observe_write_fits_sink` under
+    `observe`, which also warns that `enforce-strict` would refuse it), and the
+    call posts that label to the host as `ifc`, which the host promises to check
+    against the real target, store and return on later reads. The label is the
+    model context's observations joined with `cfc.promptConfidentiality`, the
+    label the run manifest declares for the prompt; it is unknown, and the write
+    is refused with `cfc_enforce_explicit_write_label_unknown`, when the
+    manifest declares none or the run has read an answer labeled only by its
+    query, and a label that does not fit is refused with
+    `cfc_enforce_explicit_write_exceeds_sink`. A write admitted this way may
+    have been asked for by text the run read; its label is what keeps that
+    text's readers from widening. A side effect, a command with no sink, a sink
+    that requires integrity (the model context does not accumulate the integrity
+    of what the run read), and every call under `enforce-strict` still need a
+    direct command. This rule is proposed in
+    [specs#131](https://github.com/commonfabric/specs/pull/131) and lands ahead
+    of its ruling.)
   - `research` (present when the run resolves a documentation corpus or pattern
     index; performs bounded, iterative Common Fabric research over exact docs,
     skills, published pattern source and dependencies, and safe handle shapes,
@@ -2770,8 +2784,9 @@ no kind admitted. The kinds are recorded in `fabricSessionCfc` as
 `readCaveatKinds`; a resume under other kinds, or none, is refused like one
 under another ceiling, and a delegated child runs under its parent's policy.
 What a tool call may do does not depend on the policy: its effect and the task's
-prompt-slot binding decide that, so writes, external deliveries and unknown
-effects still need a direct command under the enforce modes.
+prompt-slot binding decide that, so external deliveries, unknown effects and
+writes into no declared sink still need a direct command under the enforce modes
+(a write into a declared sink is described under `run_command`).
 
 The tool takes `sourceText` (inline pattern source, at most 256 KiB — an
 over-cap source is a structured tool error), an optional `inputs` object, and an

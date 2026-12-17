@@ -85,6 +85,7 @@ import {
   type CfcPostureReport,
   type IFCLabel,
   inheritedCfcPostureReport,
+  joinCfcObservedConfidentiality,
   mergeCfcLabelViews,
 } from "@commonfabric/runner/cfc";
 import { mergeLabel } from "@commonfabric/runner/cfc/label-view-core";
@@ -2987,32 +2988,44 @@ export class CfHarnessEngine {
   }
 
   /**
-   * Whether the labels admit what one call writes: the tool declares the
-   * label of the place the call writes into (`HarnessTool.sinkOf`), and what
-   * the call writes, which may carry everything the run's model context has
-   * observed and its prompt slot's influence (the label a tool sees as its
-   * input's), has a confidentiality that fits the place's. A place that
-   * requires integrity is not admitted: the model context accumulates the
-   * confidentiality of what the run read but not its integrity, so nothing
-   * here can show that a written value carries what such a place requires.
-   * `false` when the tool declares no such place for the call.
+   * What the labels say of what one call writes, for a call the prompt slot
+   * alone does not authorize. `none`: the tool declares no place the call
+   * writes into (`HarnessToolDefinition.sinkOf`), or declares one that
+   * requires integrity, which nothing here can show a written value
+   * carries, since the model context accumulates the confidentiality of
+   * what the run read but not its integrity. `unknown`: the label of what
+   * the call writes is not known, because the host declared no label for
+   * the run's prompt (`LoomRunManifestCfc.promptConfidentiality`) or an
+   * answer reached the model labeled only by its query (`cfcLabelAssumed`).
+   * `exceeds`: the label of the call's input (`toolInputCfcLabel`: the
+   * prompt's declared confidentiality, everything the model context has
+   * observed, and the prompt slot's influence) does not fit the place's
+   * confidentiality. `fits`: it does.
    */
-  async builtinToolWriteFitsSink(
+  async builtinToolWriteSinkVerdict(
     toolId: BuiltinToolId,
     input: Record<string, unknown>,
     signal?: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<"none" | "unknown" | "exceeds" | "fits"> {
     const tool = getBuiltinTool(toolId) ?? getBrowsingTool(toolId);
     if (tool === undefined) throw new Error(`unknown builtin tool: ${toolId}`);
     const sink = await tool.sinkOf?.(
       input,
       this.#createToolContext(signal, false),
     );
-    if (sink === undefined || sink.integrity.length > 0) return false;
+    if (sink === undefined || sink.integrity.length > 0) return "none";
+    if (
+      this.#runState.runManifest?.cfc?.promptConfidentiality === undefined ||
+      this.#runState.cfcLabelAssumed === true
+    ) {
+      return "unknown";
+    }
     return cfcObservationFitsCeiling(
-      this.#researchTaskCfcLabel()?.confidentiality ?? [],
-      sink.confidentiality,
-    );
+        this.#researchTaskCfcLabel()?.confidentiality ?? [],
+        sink.confidentiality,
+      )
+      ? "fits"
+      : "exceeds";
   }
 
   /**
@@ -3422,10 +3435,19 @@ export class CfHarnessEngine {
         paths,
       }),
     ]);
-    return view?.entries.reduce<IFCLabel | undefined>(
+    const label = view?.entries.reduce<IFCLabel | undefined>(
       (label, entry) => mergeLabel(label, entry.label),
       undefined,
     );
+    // What the host declared the prompt holds is part of what any
+    // model-authored argument can carry.
+    const declared = this.#runState.runManifest?.cfc?.promptConfidentiality;
+    return declared === undefined || declared.length === 0 ? label : {
+      ...label,
+      confidentiality: [
+        ...joinCfcObservedConfidentiality([label?.confidentiality, declared]),
+      ],
+    };
   }
 
   #createToolContext(
@@ -3549,6 +3571,15 @@ export class CfHarnessEngine {
       researchRuns: this.#runState.researchRuns ?? [],
       researchGoal: this.#runState.researchGoal,
       wellKnownGrants: this.#runState.wellKnownGrants ?? [],
+      noteCfcLabelAssumed: () => {
+        if (this.#runState.cfcLabelAssumed !== true) {
+          this.#runState = patchHarnessRunState(
+            this.#runState,
+            { cfcLabelAssumed: true },
+            this.#now(),
+          );
+        }
+      },
       ...(researchTaskCfcLabel !== undefined
         ? {
           researchTaskCfcLabel,

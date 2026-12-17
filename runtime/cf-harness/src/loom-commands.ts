@@ -13,7 +13,7 @@
 
 import type { JSONObject, JSONValue } from "@commonfabric/api";
 import type { CfcAtom } from "@commonfabric/api/cfc";
-import type { CfcConfClause } from "@commonfabric/runner/cfc";
+import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 import { isCfcAtomShape, isCfcClauseShape } from "./cfc-label-shape.ts";
@@ -72,9 +72,17 @@ export interface LoomCommandEntry extends HarnessCallableDescriptor {
    * The label of what the command writes into, as the host declares it on
    * the row (`sink`): `confidentiality` is the most a value written there
    * may carry, the readers of the place it lands, and `integrity` is what a
-   * value must carry to be written there. A row that declares none, or one
-   * that cannot be read, has no sink, and its writes are authorized by the
-   * prompt slot alone.
+   * value must carry to be written there. Kept only on a row that declares
+   * its effect a write (`write` or `change`). A row that declares none, or
+   * one that cannot be read, has no sink, and its writes are authorized by
+   * the prompt slot alone.
+   *
+   * Declaring a sink is the host's promise for every call to the command:
+   * each one is sent the label of what it writes (`ifc` on the call, see
+   * `runLoomCommand`), and the host checks that label against the place
+   * the call really writes (the loom and record its arguments name, which
+   * the static sink cannot know), stores it with the written value, and
+   * gives it back as that row's `ifc` when the value is read again.
    */
   sink?: LoomCommandSink;
 }
@@ -115,7 +123,7 @@ const loomCommandSinkOf = (value: unknown): LoomCommandSink | undefined => {
   }
   return {
     confidentiality: structuredClone(confidentiality),
-    integrity: structuredClone((integrity ?? []) as CfcAtom[]),
+    integrity: structuredClone(integrity ?? []),
   };
 };
 
@@ -131,6 +139,13 @@ export interface LoomCommandCatalog {
 export interface LoomCommandInvocation {
   command: string;
   args: JSONObject;
+
+  /**
+   * The label of what the call writes, sent to a command that declares a
+   * sink (`LoomCommandEntry.sink`) so the host can check it against the
+   * place written and store it there.
+   */
+  ifc?: IFCLabel;
 
   /** The loom it acts on, passed to the command layer as its context. */
   loomId?: string;
@@ -270,7 +285,9 @@ export const loomCommandEntryOfRow = (
       )
       .map(([name]) => name)
     : [];
-  const declaredSink = loomCommandSinkOf(sink);
+  const declaredSink = effect === "write" || effect === "change"
+    ? loomCommandSinkOf(sink)
+    : undefined;
   return {
     name: id,
     ...(title !== undefined ? { title } : {}),
@@ -452,6 +469,7 @@ export const runLoomCommand = async (
       args: invocation.args,
       ...(Object.keys(context).length > 0 ? { context } : {}),
       actor: config.actor,
+      ...(invocation.ifc !== undefined ? { ifc: invocation.ifc } : {}),
       reads: true,
     }, signal));
   } catch {

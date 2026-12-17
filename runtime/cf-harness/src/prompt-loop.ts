@@ -3201,11 +3201,13 @@ const hasDirectCommandBinding = (
 ): boolean => promptSlotBinding?.role === "direct-command";
 
 /**
- * Decides whether a call runs. `writeFitsSink` says the labels admit what the
- * call writes into the place it writes (`builtinToolWriteFitsSink`): under
- * `observe` and `enforce-explicit` such a `write` needs no direct command,
- * since what the labels allow is a legal flow whichever slot asked for it.
- * A side effect, and every call under `enforce-strict`, still needs one.
+ * Decides whether a call runs. `sinkVerdict` is what the labels say of what a
+ * `write` writes into the place it writes (`builtinToolWriteSinkVerdict`):
+ * under `observe` and `enforce-explicit` a write they admit (`fits`) needs
+ * no direct command, since what the labels allow is a legal flow whichever
+ * slot asked for it, and one they refuse is refused for that reason. A side
+ * effect, and every call under `enforce-strict`, still needs a direct
+ * command.
  */
 const evaluateToolPolicy = (
   cfcEnforcementMode: CfcEnforcementMode,
@@ -3213,11 +3215,15 @@ const evaluateToolPolicy = (
   effectClass: HarnessToolEffectClass,
   promptSlotBinding?: PromptSlotBinding,
   input?: Record<string, unknown>,
-  writeFitsSink = false,
+  sinkVerdict: "none" | "unknown" | "exceeds" | "fits" = "none",
 ): ToolPolicyDecision => {
   const directCommand = hasDirectCommandBinding(promptSlotBinding);
-  const labelledWrite = effectClass === "write" && writeFitsSink &&
-    !directCommand;
+  // SPEC-PENDING https://github.com/commonfabric/specs/pull/131 A write from a
+  // slot that is not a direct command, admitted because its known label fits
+  // the sink its host declares (§14.2.2, proposed).
+  const labelled = effectClass === "write" && !directCommand
+    ? sinkVerdict
+    : "none";
   if (descriptor.toolId === "write_file") {
     const decision = evaluateHarnessWriteFileAuthorization({
       enforcementMode: cfcEnforcementMode,
@@ -3281,10 +3287,12 @@ const evaluateToolPolicy = (
     case "disabled":
       return { allowed: true, reasonCodes: ["cfc_disabled"] };
     case "observe":
-      if (labelledWrite) {
+      if (labelled === "fits") {
         return {
           allowed: true,
           reasonCodes: ["cfc_observe_write_fits_sink"],
+          warningDetail:
+            `${descriptor.toolId} writes what its sink admits; enforce-strict would require direct-command authorization`,
         };
       }
       if (!directCommand && effectClass !== "read") {
@@ -3304,10 +3312,30 @@ const evaluateToolPolicy = (
         ],
       };
     case "enforce-explicit":
-      if (labelledWrite) {
+      if (labelled === "fits") {
         return {
           allowed: true,
           reasonCodes: ["cfc_enforce_explicit_write_fits_sink"],
+        };
+      }
+      if (labelled === "exceeds") {
+        return {
+          allowed: false,
+          reasonCodes: ["cfc_enforce_explicit_write_exceeds_sink"],
+          denial: makeObservationDenied("not-authorized", {
+            detail:
+              `${descriptor.toolId} would write what this run has read into a place whose readers may not see it`,
+          }),
+        };
+      }
+      if (labelled === "unknown") {
+        return {
+          allowed: false,
+          reasonCodes: ["cfc_enforce_explicit_write_label_unknown"],
+          denial: makeObservationDenied("not-authorized", {
+            detail:
+              `${descriptor.toolId} requires direct-command authorization in enforce-explicit, since the label of what it would write is not known`,
+          }),
         };
       }
       if (effectClass === "read" || directCommand) {
@@ -5578,8 +5606,13 @@ export class CfHarnessPromptLoop {
           promptSlotBinding,
           input,
           callEffectClass === "write" &&
-            !hasDirectCommandBinding(promptSlotBinding) &&
-            await this.engine.builtinToolWriteFitsSink(toolId, input, signal),
+            !hasDirectCommandBinding(promptSlotBinding)
+            ? await this.engine.builtinToolWriteSinkVerdict(
+              toolId,
+              input,
+              signal,
+            )
+            : "none",
         );
     let policyDecision: HarnessToolPolicyDecision = "allowed";
     const policyDecisionReasonCodes = [...decision.reasonCodes];

@@ -354,6 +354,8 @@ export const measureLoomRows = async (
   omitted: number;
   truncated: boolean;
   labels: IFCLabel[];
+  /** Whether an admitted row is labeled only by its query (`"query"`). */
+  assumed: boolean;
 }> => {
   const entries: LoomRetrievalEntry[] = [];
   const labels: IFCLabel[] = [];
@@ -427,7 +429,15 @@ export const measureLoomRows = async (
     }
   }
   const omitted = rows.length - entries.length;
-  return { entries, omitted, truncated: truncated || omitted > 0, labels };
+  return {
+    entries,
+    omitted,
+    truncated: truncated || omitted > 0,
+    labels,
+    assumed: entries.some((entry) =>
+      entry.status === "admitted" && entry.labelSource === "query"
+    ),
+  };
 };
 
 /**
@@ -538,6 +548,7 @@ const invoke = async <C extends LoomRetrievalCommand>(
     undefined,
     policy,
   );
+  if (measured.assumed) context.noteCfcLabelAssumed?.();
   const observedLabel = mergeConfidentialityOnlyLabels(measured.labels);
   return {
     ...skeleton,

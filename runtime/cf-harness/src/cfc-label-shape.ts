@@ -4,11 +4,12 @@
  * values, so both ingress and resume use this one fail-closed rule.
  */
 
+import type { CfcAtom } from "@commonfabric/api/cfc";
 import type { CfcConfClause, IFCLabel } from "@commonfabric/runner/cfc";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 
 /** Whether a decoded value has the supported shape of one CFC atom. */
-export const isCfcAtomShape = (value: unknown): boolean =>
+export const isCfcAtomShape = (value: unknown): value is CfcAtom =>
   typeof value === "string" ||
   (isObjectNotArray(value) && typeof value.type === "string" &&
     !Object.hasOwn(value, "anyOf"));

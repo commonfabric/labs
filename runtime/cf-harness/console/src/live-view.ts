@@ -1193,7 +1193,7 @@ const EVEN_LOOKING =
 
 /** A write that the labels allow, whoever asked for it. */
 const WRITE_FITS =
-  "This step writes only what the place it writes to may hold.";
+  "This step writes only what the place it writes to may hold, though text the run read may have asked for it.";
 
 /** A step whose effect is only to read. */
 const LOOKING = "This step only looks at information.";
@@ -1232,6 +1232,9 @@ const REASONS: ReadonlyMap<string, Reason> = new Map(Object.entries(
     cfc_enforce_explicit_direct_command: (task) => `${task} ${WHY}`,
     cfc_enforce_explicit_requires_direct_command: (task) => `${task} ${WHY}`,
     cfc_enforce_explicit_write_fits_sink: () => WRITE_FITS,
+    cfc_enforce_explicit_write_exceeds_sink: () =>
+      "This step would write what the run has read where others may see it.",
+    cfc_enforce_explicit_write_label_unknown: (task) => `${task} ${WHY}`,
     cfc_enforce_strict_direct_command: (task) => `${task} ${WHY}`,
     cfc_enforce_strict_requires_direct_command: (task) =>
       `${task} ${WHY} ${EVEN_LOOKING}`,

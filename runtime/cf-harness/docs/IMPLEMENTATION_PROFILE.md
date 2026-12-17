@@ -454,13 +454,22 @@ placeholders resolve only at the SQLite query boundary.
    each call (`effectClassOf`): `finish_task` is `side-effect` when it carries
    client actions and `read` otherwise, so an answer, question or give-up keeps
    the read path while actions need a direct-command binding. The decision is
-   recorded before the tool runs, so it is not a commit point, and it consults
-   no sink and no label. `run_pattern` is the exception and shows the shape the
-   rest want: a named sink, an explicit ceiling, and the runner's commit
-   boundary deciding. Owner: `cf-harness` and the CFC runtime. Retirement: each
-   side-effecting tool's effect is declared as a named sink whose ceiling the
-   runner's boundary commit evaluates, so that a refusal comes back as
-   structured evidence rather than as an allow recorded in advance.
+   recorded before the tool runs, so it is not a commit point. One case consults
+   a label: under `observe` and `enforce-explicit`, a `run_command` write whose
+   catalog row declares a `write` or `change` effect and a `sink` is admitted
+   without a direct command when the run's label is known and fits the sink's
+   confidentiality (proposed in specs#131). The label is the model context's
+   observations joined with the prompt confidentiality the host declares in the
+   run manifest (`cfc.promptConfidentiality`); a run with no declared prompt
+   label, or one that has read a row labeled only by its query, is refused. The
+   harness posts the label as `ifc` with the call, and the sink's host promises
+   to check it against the real target, store it and return it on later reads;
+   the harness does not verify that promise. `run_pattern` is the exception and
+   shows the shape the rest want: a named sink, an explicit ceiling, and the
+   runner's commit boundary deciding. Owner: `cf-harness` and the CFC runtime.
+   Retirement: each side-effecting tool's effect is declared as a named sink
+   whose ceiling the runner's boundary commit evaluates, so that a refusal comes
+   back as structured evidence rather than as an allow recorded in advance.
 7. **Direct-command bindings not bound to a subject or a submitted value.** Both
    minting surfaces produce a binding from constants: the console's is a
    module-level value reused for every turn of every session, and the CLI's

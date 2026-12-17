@@ -7,6 +7,7 @@ import {
   isCfcEnforcementMode,
 } from "@commonfabric/runner/cfc";
 import { describeFailure } from "@commonfabric/js-values/describe-failure";
+import { isCfcClauseShape } from "../cfc-label-shape.ts";
 import { isObjectNotArray } from "@commonfabric/js-values/types";
 import {
   normalizePromptSlotBinding,
@@ -46,6 +47,19 @@ export interface LoomRunManifestCfc {
    * the row. Needs `maxConfidentiality` beside it.
    */
   onExceed?: CfcReadOnExceed;
+
+  /**
+   * The confidentiality of what the host wrote into the run's prompt: its
+   * task, the context it hands, and the messages it adds while the run goes
+   * on. The prompt records no observation of its own, so without this the
+   * harness cannot know what the prompt holds. A write admitted by the label
+   * of what it carries (a command's `sink`) from a prompt that is not a
+   * direct command needs it: a run whose host declared none is refused
+   * such a write. An empty list says the prompt holds nothing confidential;
+   * a host that handed the run text no one screened includes the caveat
+   * that says so.
+   */
+  promptConfidentiality?: readonly CfcConfClause[];
 }
 
 /**
@@ -221,9 +235,23 @@ const normalizeLoomRunManifestCfc = (
       onExceed: "run manifest cfc.onExceed",
     },
   );
+  if (
+    input.promptConfidentiality !== undefined &&
+    (!Array.isArray(input.promptConfidentiality) ||
+      !input.promptConfidentiality.every(isCfcClauseShape))
+  ) {
+    throw new Error(
+      "run manifest cfc.promptConfidentiality must be a list of confidentiality clauses",
+    );
+  }
   return {
     ...(input.enforcementMode !== undefined
       ? { enforcementMode: input.enforcementMode }
+      : {}),
+    ...(input.promptConfidentiality !== undefined
+      ? {
+        promptConfidentiality: structuredClone(input.promptConfidentiality),
+      }
       : {}),
     ...(input.labelSource !== undefined
       ? { labelSource: input.labelSource }

@@ -245,24 +245,40 @@ describe("loom-commands", () => {
       ).toEqual({ type: "object", properties: { title: { type: "string" } } });
     });
 
-    it("keeps the sink a row declares, with no integrity when it names none", () => {
+    it("keeps the sink a writing row declares, with no integrity when it names none", () => {
       const reader = "https://cfc.test/atom/owner";
       const vouched = { type: "https://cfc.test/atom/vouched", by: "host" };
+      for (const effect of ["write", "change"]) {
+        expect(
+          loomCommandEntryOfRow({
+            id: "a.b",
+            effect,
+            sink: { confidentiality: [reader, { anyOf: [reader, "x"] }] },
+          })?.sink,
+        ).toEqual({
+          confidentiality: [reader, { anyOf: [reader, "x"] }],
+          integrity: [],
+        });
+      }
       expect(
         loomCommandEntryOfRow({
           id: "a.b",
-          sink: { confidentiality: [reader, { anyOf: [reader, "x"] }] },
-        })?.sink,
-      ).toEqual({
-        confidentiality: [reader, { anyOf: [reader, "x"] }],
-        integrity: [],
-      });
-      expect(
-        loomCommandEntryOfRow({
-          id: "a.b",
+          effect: "write",
           sink: { confidentiality: [], integrity: [vouched] },
         })?.sink,
       ).toEqual({ confidentiality: [], integrity: [vouched] });
+    });
+
+    it("leaves out a sink on a row that does not declare a write", () => {
+      for (const effect of [undefined, "read", "external", "maybe"]) {
+        const entry = loomCommandEntryOfRow({
+          id: "a.b",
+          effect,
+          sink: { confidentiality: [] },
+        });
+        expect(entry).toBeDefined();
+        expect(entry?.sink).toBeUndefined();
+      }
     });
 
     it("leaves out a sink it cannot read: no confidentiality list, a malformed clause or atom, or a field it does not know", () => {
@@ -281,7 +297,11 @@ describe("loom-commands", () => {
           { confidentiality: [], readers: [] },
         ]
       ) {
-        const entry = loomCommandEntryOfRow({ id: "a.b", sink });
+        const entry = loomCommandEntryOfRow({
+          id: "a.b",
+          effect: "write",
+          sink,
+        });
         expect(entry).toBeDefined();
         expect(entry?.sink).toBeUndefined();
       }

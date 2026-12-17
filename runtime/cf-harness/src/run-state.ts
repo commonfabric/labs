@@ -272,6 +272,15 @@ export interface HarnessRunState {
   policyTrace?: HarnessPolicyTrace;
   policyTracePath?: string;
   cfcModelContext?: HarnessCfcModelContext;
+
+  /**
+   * Set once an answer reached the model labeled only by the query that
+   * asked for it (a loom row or command answer with no `ifc` and no declared
+   * reads), whose real label is unknown. Writes admitted by the label of
+   * what they carry are refused from then on, since that label may be wider
+   * than the model context says.
+   */
+  cfcLabelAssumed?: true;
   /** CFC-released image references delivered to this run, keyed by tool output ID. */
   observedImageFrames?: Readonly<Record<string, HarnessImageAttachment>>;
   cfcInvocationContexts?: HarnessCfcInvocationContext[];

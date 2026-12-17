@@ -1,6 +1,9 @@
 import { expect } from "@std/expect";
 import { CFC_CONCEPT_KIND, cfcAtom } from "@commonfabric/api/cfc";
-import type { CfcEnforcementMode } from "@commonfabric/runner/cfc";
+import type {
+  CfcConfClause,
+  CfcEnforcementMode,
+} from "@commonfabric/runner/cfc";
 import {
   afterAll,
   beforeAll,
@@ -290,6 +293,7 @@ const engineWith = (
     caveatKinds?: readonly string[];
     cfcEnforcementMode?: CfcEnforcementMode;
     manifest?: () => string;
+    promptConfidentiality?: readonly unknown[];
   } = {},
 ) => {
   const processes: ProcessRunRequest[] = [];
@@ -304,6 +308,19 @@ const engineWith = (
     loomCommands: configFor(host.url),
     ...(options.cfcEnforcementMode !== undefined
       ? { cfcEnforcementMode: options.cfcEnforcementMode }
+      : {}),
+    ...(options.promptConfidentiality !== undefined
+      ? {
+        runManifest: {
+          type: "cf-harness.loom-run-manifest" as const,
+          version: 1 as const,
+          source: "loom" as const,
+          cfc: {
+            promptConfidentiality: options
+              .promptConfidentiality as CfcConfClause[],
+          },
+        },
+      }
       : {}),
     ...(options.ceiling !== undefined
       ? {
@@ -2526,8 +2543,25 @@ describe("loom-commands tools", () => {
       decision: "denied",
       reasonCodes: ["cfc_enforce_explicit_requires_direct_command"],
     };
+    const EXCEEDS = {
+      decision: "denied",
+      reasonCodes: ["cfc_enforce_explicit_write_exceeds_sink"],
+    };
+    const UNKNOWN = {
+      decision: "denied",
+      reasonCodes: ["cfc_enforce_explicit_write_label_unknown"],
+    };
 
-    it("admits a write from a task that is not a direct command when its label fits the sink the command declares", async () => {
+    /** An answer whose label the host declares: it read nothing. */
+    const LABELLED = JSON.stringify({ ok: true, reads: [] });
+
+    /** The `ifc` each `POST /command` carried, in order. */
+    const postedLabels = (calls: CommandHost["requests"]) =>
+      calls.filter((call) => call.path === "/command").map((call) =>
+        (call.body as Record<string, unknown>).ifc
+      );
+
+    it("admits a write from a task that is not a direct command when its label fits the sink the command declares, and sends the host that label", async () => {
       for (
         const binding of [
           contextTask,
@@ -2535,9 +2569,10 @@ describe("loom-commands tools", () => {
           undefined,
         ]
       ) {
-        for (const effect of ["write", "change", undefined]) {
-          const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+        for (const effect of ["write", "change"]) {
+          const { engine, calls } = engineWith(LABELLED, {
             cfcEnforcementMode: "enforce-explicit",
+            promptConfidentiality: [OWNER],
             manifest: () =>
               JSON.stringify({
                 commands: [{
@@ -2553,11 +2588,35 @@ describe("loom-commands tools", () => {
             "/commands",
             "/command",
           ]);
+          const [posted] = postedLabels(calls) as {
+            confidentiality: unknown[];
+            integrity: unknown[];
+          }[];
+          expect(posted.confidentiality).toEqual([OWNER]);
+          // The prompt slot's influence travels with the value.
+          expect(posted.integrity).toEqual(
+            binding === undefined ? [] : [expect.objectContaining({
+              role: binding.role,
+            })],
+          );
         }
       }
     });
 
-    it("still refuses what the sink does not cover: a side effect, a command with no readable sink, an integrity the run cannot show, and every call under enforce-strict", async () => {
+    it("sends no label to a command that declares no sink", async () => {
+      const { engine, calls } = engineWith(LABELLED, {
+        cfcEnforcementMode: "enforce-explicit",
+        promptConfidentiality: [OWNER],
+        manifest: () =>
+          JSON.stringify({
+            commands: [{ id: "loom.compose", effect: "write" }],
+          }),
+      });
+      await composeOnce(engine, directPromptSlotBindingFor("loom-commands"));
+      expect(postedLabels(calls)).toEqual([undefined]);
+    });
+
+    it("still refuses what no sink covers: a side effect, a row with no write effect or no readable sink, an integrity the run cannot show, and every call under enforce-strict", async () => {
       const cases: {
         row: Record<string, unknown>;
         mode?: CfcEnforcementMode;
@@ -2565,6 +2624,10 @@ describe("loom-commands tools", () => {
       }[] = [
         {
           row: { effect: "external", sink: { confidentiality: [OWNER] } },
+          expected: NEEDS_COMMAND,
+        },
+        {
+          row: { sink: { confidentiality: [OWNER] } },
           expected: NEEDS_COMMAND,
         },
         { row: { effect: "write" }, expected: NEEDS_COMMAND },
@@ -2600,8 +2663,9 @@ describe("loom-commands tools", () => {
         },
       ];
       for (const { row, mode, expected } of cases) {
-        const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+        const { engine, calls } = engineWith(LABELLED, {
           cfcEnforcementMode: mode ?? "enforce-explicit",
+          promptConfidentiality: [],
           manifest: () =>
             JSON.stringify({ commands: [{ id: "loom.compose", ...row }] }),
         });
@@ -2609,6 +2673,81 @@ describe("loom-commands tools", () => {
         expect(runCommandDecisions(result)).toEqual([expected]);
         expect(calls.map((call) => call.path)).toEqual(["/commands"]);
       }
+    });
+
+    it("refuses a write whose label is not known: the host declared no label for the prompt", async () => {
+      const { engine, calls } = engineWith(LABELLED, {
+        cfcEnforcementMode: "enforce-explicit",
+        manifest: () =>
+          JSON.stringify({
+            commands: [{
+              id: "loom.compose",
+              effect: "write",
+              sink: { confidentiality: [OWNER] },
+            }],
+          }),
+      });
+      const result = await composeOnce(engine, contextTask);
+      expect(runCommandDecisions(result)).toEqual([UNKNOWN]);
+      expect(calls.map((call) => call.path)).toEqual(["/commands"]);
+    });
+
+    it("refuses a write whose prompt holds what the sink may not, and admits it where the sink may", async () => {
+      for (
+        const [sink, expected] of [
+          [[OWNER], EXCEEDS],
+          [[OWNER, HEALTH], FITS],
+        ] as const
+      ) {
+        const { engine } = engineWith(LABELLED, {
+          cfcEnforcementMode: "enforce-explicit",
+          promptConfidentiality: [OWNER, HEALTH],
+          manifest: () =>
+            JSON.stringify({
+              commands: [{
+                id: "loom.compose",
+                effect: "write",
+                sink: { confidentiality: sink },
+              }],
+            }),
+        });
+        const result = await composeOnce(engine, contextTask);
+        expect(runCommandDecisions(result)).toEqual([expected]);
+      }
+    });
+
+    it("refuses every later write once an answer reached the model labeled only by its query", async () => {
+      const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+        cfcEnforcementMode: "enforce-explicit",
+        promptConfidentiality: [],
+        manifest: () =>
+          JSON.stringify({
+            commands: [
+              { id: "loom.inspect", effect: "read" },
+              {
+                id: "loom.compose",
+                effect: "write",
+                sink: { confidentiality: [OWNER] },
+              },
+            ],
+          }),
+      });
+      const result = await callEach(engine, contextTask, [
+        { command: "loom.compose", args: {} },
+        { command: "loom.inspect", args: {} },
+        { command: "loom.compose", args: {} },
+      ]);
+      expect(runCommandDecisions(result)).toEqual([
+        FITS,
+        { decision: "allowed", reasonCodes: ["cfc_enforce_explicit_read"] },
+        UNKNOWN,
+      ]);
+      expect(engine.getRunState().cfcLabelAssumed).toBe(true);
+      expect(calls.map((call) => call.path)).toEqual([
+        "/commands",
+        "/command",
+        "/command",
+      ]);
     });
 
     it("refuses a write once the run has read what the sink may not hold, and admits it where the sink may", async () => {
@@ -2628,6 +2767,7 @@ describe("loom-commands tools", () => {
             ceiling: [OWNER],
             caveatKinds: [UNSCREENED],
             cfcEnforcementMode: "enforce-explicit",
+            promptConfidentiality: [],
             manifest: () =>
               JSON.stringify({
                 commands: [
@@ -2651,7 +2791,7 @@ describe("loom-commands tools", () => {
         expect(runCommandDecisions(result)).toEqual([
           FITS,
           { decision: "allowed", reasonCodes: ["cfc_enforce_explicit_read"] },
-          admitted ? FITS : NEEDS_COMMAND,
+          admitted ? FITS : EXCEEDS,
         ]);
         expect(calls.map((call) => call.path)).toEqual([
           "/commands",
@@ -2662,7 +2802,7 @@ describe("loom-commands tools", () => {
       }
     });
 
-    it("admits a batch only when every call that writes declares a sink its label fits", async () => {
+    it("decides a batch by the meet of the sinks its writing calls name", async () => {
       const manifest = JSON.stringify({
         commands: [
           { id: "loom.inspect", effect: "read" },
@@ -2677,17 +2817,26 @@ describe("loom-commands tools", () => {
             sink: { confidentiality: [OWNER, HEALTH] },
           },
           { id: "loom.replace", effect: "write" },
+          {
+            id: "loom.send",
+            effect: "external",
+            sink: { confidentiality: [OWNER, HEALTH] },
+          },
         ],
       });
       for (
-        const [names, expected] of [
-          [["loom.inspect", "loom.compose"], FITS],
-          [["loom.compose", "loom.revise"], FITS],
-          [["loom.compose", "loom.replace"], NEEDS_COMMAND],
+        const [names, prompt, expected] of [
+          [["loom.inspect", "loom.compose"], [OWNER], FITS],
+          [["loom.compose", "loom.revise"], [OWNER], FITS],
+          [["loom.revise"], [HEALTH], FITS],
+          [["loom.compose", "loom.revise"], [HEALTH], EXCEEDS],
+          [["loom.compose", "loom.replace"], [OWNER], NEEDS_COMMAND],
+          [["loom.revise", "loom.send"], [OWNER], NEEDS_COMMAND],
         ] as const
       ) {
-        const { engine, calls } = engineWith(JSON.stringify({ ok: true }), {
+        const { engine, calls } = engineWith(LABELLED, {
           cfcEnforcementMode: "enforce-explicit",
+          promptConfidentiality: prompt,
           manifest: () => manifest,
         });
         const result = await composeOnce(engine, contextTask, {
@@ -2696,16 +2845,17 @@ describe("loom-commands tools", () => {
         expect(runCommandDecisions(result)).toEqual([expected]);
         expect(calls.map((call) => call.path)).toEqual(
           expected === FITS
-            ? ["/commands", "/command", "/command"]
+            ? ["/commands", ...names.map(() => "/command")]
             : ["/commands"],
         );
       }
     });
 
-    it("notes nothing under observe for a write whose label fits its sink, and still notes one that does not", async () => {
+    it("warns under observe for a write whose label fits its sink that enforce-strict would refuse it, and still warns for one with no sink", async () => {
       for (const sink of [{ confidentiality: [OWNER] }, undefined]) {
-        const { engine } = engineWith(JSON.stringify({ ok: true }), {
+        const { engine } = engineWith(LABELLED, {
           cfcEnforcementMode: "observe",
+          promptConfidentiality: [],
           manifest: () =>
             JSON.stringify({
               commands: [{
@@ -2717,15 +2867,14 @@ describe("loom-commands tools", () => {
         });
         const result = await composeOnce(engine, contextTask);
         expect(runCommandDecisions(result)).toEqual([
-          sink !== undefined
-            ? {
-              decision: "allowed",
-              reasonCodes: ["cfc_observe_write_fits_sink"],
-            }
-            : {
-              decision: "warned",
-              reasonCodes: ["cfc_observe_requires_direct_command"],
-            },
+          {
+            decision: "warned",
+            reasonCodes: [
+              sink !== undefined
+                ? "cfc_observe_write_fits_sink"
+                : "cfc_observe_requires_direct_command",
+            ],
+          },
         ]);
       }
     });

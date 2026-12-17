@@ -211,6 +211,13 @@ export interface HarnessToolContext {
    */
   toolInputCfcLabel?: IFCLabel;
 
+  /**
+   * Records that an answer the model is shown is labeled only by the query
+   * that asked for it, its real label unknown (`HarnessRunState`'s
+   * `cfcLabelAssumed`).
+   */
+  noteCfcLabelAssumed?(): void;
+
   /** Pattern attachments resolved by the host before the first model turn. */
   patternRefs?: readonly HarnessPatternRef[];
 
@@ -519,7 +526,7 @@ export interface HarnessToolDefinition<Input = unknown, Output = unknown> {
   invoke(context: HarnessToolContext, input: Input): Promise<Output>;
 }
 
-/** The label a call's writes land under (see `HarnessTool.sinkOf`). */
+/** The label a call's writes land under (see `HarnessToolDefinition.sinkOf`). */
 export interface HarnessToolSink {
   confidentiality: readonly CfcConfClause[];
   integrity: readonly CfcAtom[];

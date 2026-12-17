@@ -923,9 +923,22 @@ const sendCall = async (
       "The turn was cancelled before the command.",
     );
   }
+  // A command that declares a sink is sent the label of what the call
+  // writes, so the host can check it against the place it really writes
+  // and store it there (`LoomCommandEntry.sink`).
   const answered = await runLoomCommand(config, {
     ...invocation,
     args: resolved,
+    ...(entry?.sink !== undefined
+      ? {
+        ifc: {
+          confidentiality: [
+            ...(context.toolInputCfcLabel?.confidentiality ?? []),
+          ],
+          integrity: [...(context.toolInputCfcLabel?.integrity ?? [])],
+        },
+      }
+      : {}),
   }, context.signal);
   if (answered.status === "error") {
     return {
@@ -1036,6 +1049,7 @@ const measureAnswer = async (
       : labelOfReads(reads, context.toolInputCfcLabel),
     context,
   );
+  if (measured.assumed) context.noteCfcLabelAssumed?.();
   const observedLabel = mergeConfidentialityOnlyLabels(measured.labels);
   const [entry] = measured.entries;
   return {
