@@ -1,5 +1,7 @@
 //! T-SERVER-18 and T-XSPACE-16/17 on pinned heads and file-backed spaces.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 use commonfabric_core_ir::plan::{
     Direction, ExecutablePlan, FieldDef, FieldId, FieldType, Header, IndexDef, LineageId,
     OrderColumn, OrderKey, RelationDef, RelationId, RelationSource, RowKind, Scope, SearchIndexId,

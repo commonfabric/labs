@@ -1,5 +1,7 @@
 //! T-XSPACE-18 peer processes connected only through authenticated relays.
 
+#![cfg(not(target_arch = "wasm32"))]
+
 #[path = "../src/peers/proxy.rs"]
 #[allow(dead_code)]
 mod proxy;
