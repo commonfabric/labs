@@ -50,7 +50,7 @@ const box = (fields: Partial<Box> & { id: string }): Box => ({
   jobs: [],
   idle: [],
   booting: [],
-  finishing: [],
+  held: [],
   requested: 0,
   ...fields,
 });
@@ -144,17 +144,27 @@ describe("runner-layout", () => {
       idle = ["a", "b"],
       booting = ["c"],
       requested = 4,
-      finishing = ["d", "e", "f"],
+      occupants: Slot["occupant"][] = ["finishing", "finishing", "finishing", "vm", null],
     ) =>
       fleetSummary(pool({
         id: "cf-spot",
         fleet: fields === null ? null : controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 0, ...fields }),
-        boxes: [box({ id: "cf-spot", idle, booting, finishing, requested })],
+        boxes: [box({
+          id: "cf-spot",
+          idle,
+          booting,
+          requested,
+          slots: occupants.map((occupant, k) => slot(`p${k}`, null, { place: true, occupant })),
+        })],
       }));
 
     it("returns how many runners are idle, and how many VMs are booting, finishing, and requested but not yet made", () => {
       expect(summary({})).toBe(" · 2 idle · 1 booting · 3 finishing · 4 requested");
       expect(summary({}, [], [], 0, [])).toBe(" · 0 idle · 0 booting · 0 finishing · 0 requested");
+    });
+
+    it("returns how many VMs are held, after those finishing, only while any are", () => {
+      expect(summary({}, [], [], 0, ["finishing", "held", "held"])).toBe(" · 0 idle · 0 booting · 1 finishing · 2 held · 0 requested");
     });
 
     it("leaves out the VMs requested when the controller does not say how many", () => {
@@ -451,7 +461,14 @@ describe("runner-layout", () => {
           id: "cf-spot",
           capacity: 300,
           fleet: controllerReport({ idleVms: [], bootingVms: [], otherVms: [], requested: 4 }),
-          boxes: [box({ id: "cf-spot", idle: ["a", "b"], booting: ["c"], finishing: ["d"], requested: 4 })],
+          boxes: [box({
+            id: "cf-spot",
+            idle: ["a", "b"],
+            booting: ["c"],
+            held: ["d"],
+            requested: 4,
+            slots: [slot("d", null, { place: true, occupant: "finishing" })],
+          })],
         });
 
         expect(textsOf(layoutBoard(board([fleet]), 800, 600, 16, measure))).toContain(

@@ -711,14 +711,15 @@ export class RunnersView {
       // A runner out of service is dashed, and an offline one in service red
       // and crossed out. A place holding an idle runner is outlined most
       // strongly, one holding a VM with no runner online yet less so, in
-      // dashes around a dot, one holding a VM finishing as strongly, around
-      // a cross, and one held for a VM requested least, in dashes.
+      // dashes around a dot, one holding a VM finishing or held as strongly,
+      // solid, the first around a cross, and one held for a VM requested
+      // least, in dashes.
       const offline = !slot.online && !slot.outOfService;
       context.strokeStyle = offline
         ? OUTCOME_COLORS.failed
         : slot.occupant === "runner"
         ? text
-        : slot.occupant === "vm" || slot.occupant === "finishing"
+        : slot.occupant === "vm" || slot.occupant === "finishing" || slot.occupant === "held"
         ? color("text-muted")
         : color("text-faint");
       context.setLineDash(slot.outOfService || slot.occupant === "vm" || slot.occupant === "requested" ? [2, 2] : []);
@@ -954,6 +955,7 @@ export class RunnersView {
     if (slot.job !== null) return "running a job";
     if (slot.occupant === "vm") return "VM starting up";
     if (slot.occupant === "finishing") return "VM finishing";
+    if (slot.occupant === "held") return "VM held, running no job known";
     if (slot.occupant === "requested") return "VM requested";
     return slot.place && slot.occupant === null ? "free" : "idle";
   }
