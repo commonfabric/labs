@@ -384,6 +384,7 @@ impl Demand {
                 };
                 if self.relations.contains(&relation)
                     || self.targets.contains(&relation)
+                    || !plan.templates.values().any(|t| t.view == view)
                     || !rest
                         .iter()
                         .all(|n| matches!(n.operator, Operator::Window { .. }))
