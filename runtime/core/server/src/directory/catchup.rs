@@ -9,7 +9,7 @@ use super::{
 use crate::HostResult;
 use commonfabric_core_store::{
     binding::{self, ParkedRead, Row, Snapshot, Window, Work, Writer},
-    log::history_floor,
+    log::{history_floor, read_batch},
     schema::{Index, RelationKey, Value},
     sequencer::ChangeWindow,
     watermarks::{Authority, ExportKey, Watermark},
@@ -103,6 +103,9 @@ pub struct Refresh {
     pub watermark: Watermark,
 }
 
+/// First and last indexed change for each identity in the pinned snapshot.
+type ChangeSpans = BTreeMap<[u8; 32], (u64, u64)>;
+
 impl Refresh {
     fn seek(
         &mut self,
@@ -112,7 +115,8 @@ impl Refresh {
         delta: Option<&TransientExportDelta>,
         now: u64,
         turns: Option<&Turns>,
-    ) -> HostResult<()> {
+    ) -> HostResult<ChangeSpans> {
+        let mut spans = ChangeSpans::new();
         let plan = self.invalidation;
         for range in ranges {
             let relation = range.relation;
@@ -158,6 +162,12 @@ impl Refresh {
                         &mut cursor,
                     )?;
                     for change in changes {
+                        if turns.is_some() {
+                            let p = change.position;
+                            let span = spans.entry(change.id).or_insert((p, p));
+                            span.0 = span.0.min(p);
+                            span.1 = span.1.max(p);
+                        }
                         let stamp = latest.entry(change.id).or_insert((0, false));
                         *stamp = (*stamp).max((change.position, change.present));
                     }
@@ -245,8 +255,99 @@ impl Refresh {
         if plan.full {
             self.rows.retain(|_, r| r.is_some());
         }
-        Ok(())
+        Ok(spans)
     }
+
+    /// Splits off complete source cuts. Only the final value of a row is
+    /// available, so a cut must include every change to each row it touches.
+    fn split_prefixes(
+        &mut self,
+        snapshot: &Snapshot<'_>,
+        old: &Watermark,
+        spans: ChangeSpans,
+        turns: &Turns,
+    ) -> HostResult<Vec<Refresh>> {
+        let mut prefixes = Vec::new();
+        // Revisions, clock invalidations and authority changes are known
+        // only at the head. Publish them with the complete projection.
+        if spans.len() < 2
+            || self.invalidation.auth_changed
+            || self.invalidation.expiry_from.is_some()
+            || self.watermark.export_rev != old.export_rev
+            || self.watermark.next_clock_ms != old.next_clock_ms
+        {
+            return Ok(prefixes);
+        }
+
+        let mut ordered = BTreeMap::new();
+        for (i, (id, (first, last))) in spans.into_iter().enumerate() {
+            if i % CHUNK == 0 {
+                checkpoint(Some(turns))?;
+            }
+            ordered.insert((first, id), last);
+        }
+        let mut through = old.source_space_pos;
+        let mut batch = old.source_batch;
+        let mut rows = Rows::new();
+        for (i, ((first, id), last)) in ordered.into_iter().enumerate() {
+            if i % CHUNK == 0 {
+                checkpoint(Some(turns))?;
+            }
+            if first > through && !rows.is_empty() {
+                batch = source_batch(
+                    snapshot,
+                    old.source_gen,
+                    batch,
+                    self.watermark.source_batch,
+                    through,
+                    turns,
+                )?;
+                prefixes.push(Refresh {
+                    input: self.input,
+                    invalidation: self.invalidation,
+                    rows: std::mem::take(&mut rows),
+                    watermark: Watermark {
+                        source_batch: batch,
+                        source_space_pos: through,
+                        ..old.clone()
+                    },
+                });
+                self.invalidation.changes_after = Some(through);
+            }
+            through = through.max(last);
+            rows.insert(
+                id,
+                self.rows.remove(&id).ok_or("Missing indexed row change")?,
+            );
+        }
+        self.rows = rows;
+        Ok(prefixes)
+    }
+}
+
+/// Finds the first retained batch at a space position. User-partition
+/// batches can leave the space position unchanged for an arbitrary span.
+fn source_batch(
+    snapshot: &Snapshot<'_>,
+    generation: u64,
+    after: u64,
+    mut end: u64,
+    position: u64,
+    turns: &Turns,
+) -> HostResult<u64> {
+    let mut start = after + 1;
+    while start < end {
+        checkpoint(Some(turns))?;
+        let batch = start.midpoint(end);
+        let record = read_batch(snapshot, generation, batch)?
+            .ok_or("Missing source batch for background catch-up")?;
+        if record.header.space_position < position {
+            start = batch + 1;
+        } else {
+            end = batch;
+        }
+    }
+    Ok(start)
 }
 
 pub struct Node {
@@ -481,7 +582,8 @@ impl ColdCatchup {
         let mut transient = BTreeMap::new();
         let mut work = BTreeMap::new();
         let mut pending = nodes.iter().peekable();
-        while let Some(&node) = pending.peek() {
+        'nodes: while let Some(&node) = pending.peek() {
+            let mut prefixes = vec![];
             let mut updates = vec![];
             let start = Instant::now();
             for input in &node.inputs {
@@ -504,10 +606,11 @@ impl ColdCatchup {
                 // worker still holds this source's pinned snapshot.
                 if turns.is_some()
                     && old.as_ref().is_some_and(|w| {
-                        w.source_gen == mark.source_gen
-                            && (w.source_space_pos > mark.source_space_pos
-                                || w.source_batch > mark.source_batch
-                                || w.export_rev > mark.export_rev)
+                        w.source_gen > mark.source_gen
+                            || (w.source_gen == mark.source_gen
+                                && (w.source_space_pos > mark.source_space_pos
+                                    || w.source_batch > mark.source_batch
+                                    || w.export_rev > mark.export_rev))
                     })
                 {
                     continue;
@@ -553,56 +656,62 @@ impl ColdCatchup {
                     watermark: mark,
                 };
                 checkpoint(turns)?;
-                update.seek(&snapshot, &input.ranges, &derived, delta, now, turns)?;
+                let spans = update.seek(&snapshot, &input.ranges, &derived, delta, now, turns)?;
+                if let (Some(turns), Some(old)) = (turns, &old) {
+                    prefixes.extend(update.split_prefixes(&snapshot, old, spans, turns)?);
+                }
                 updates.push(update);
             }
             if updates.is_empty() {
                 pending.next();
                 continue;
             }
-            checkpoint(turns)?;
-            let outputs = engine.reevaluate(node.id, &reads[&node.id].snapshot(), &updates)?;
-            match demand {
-                Demand::Once => {
-                    for (key, d) in outputs {
-                        transient.insert((node.id, key), d);
-                    }
-                }
-                Demand::Sustained => {
-                    let read = reads.remove(&node.id).unwrap();
-                    let total = work.entry(node.id).or_default();
-                    if let Some(turns) = turns {
-                        let (next, complete) =
-                            persist_background(node, engine, read, updates, outputs, turns, total)?;
-                        reads.insert(node.id, next);
-                        if !complete {
-                            // Replan against the live turn's hub and upstream
-                            // cuts, including any generation changes.
-                            for source in nodes
-                                .iter()
-                                .filter(|n| node.inputs.iter().any(|i| i.source.0 == n.id))
-                            {
-                                checkpoint(Some(turns))?;
-                                let upstream = reads.get_mut(&source.id).unwrap();
-                                *work.entry(source.id).or_default() += upstream.take_work();
-                                *upstream = ParkedRead::open(&source.path)?;
-                            }
-                            continue;
+            for updates in prefixes.into_iter().map(|u| vec![u]).chain([updates]) {
+                checkpoint(turns)?;
+                let outputs = engine.reevaluate(node.id, &reads[&node.id].snapshot(), &updates)?;
+                match demand {
+                    Demand::Once => {
+                        for (key, d) in outputs {
+                            transient.insert((node.id, key), d);
                         }
-                    } else {
-                        *total += read.take_work();
-                        *total += read.catch_up(|writer| {
-                            engine.persist(node.id, writer, &updates)?;
-                            writer.trim_export_changes()?;
-                            for u in &updates {
-                                writer.absorb(u.input.1, &u.watermark)?;
+                    }
+                    Demand::Sustained => {
+                        let read = reads.remove(&node.id).unwrap();
+                        let total = work.entry(node.id).or_default();
+                        if let Some(turns) = turns {
+                            let (next, complete) = persist_background(
+                                node, engine, read, updates, outputs, turns, total,
+                            )?;
+                            reads.insert(node.id, next);
+                            if !complete {
+                                // Replan against the live turn's hub and upstream
+                                // cuts, including any generation changes.
+                                for source in nodes
+                                    .iter()
+                                    .filter(|n| node.inputs.iter().any(|i| i.source.0 == n.id))
+                                {
+                                    checkpoint(Some(turns))?;
+                                    let upstream = reads.get_mut(&source.id).unwrap();
+                                    *work.entry(source.id).or_default() += upstream.take_work();
+                                    *upstream = ParkedRead::open(&source.path)?;
+                                }
+                                continue 'nodes;
                             }
-                            for (&key, delta) in &outputs {
-                                publish(writer, key, delta)?;
-                            }
-                            Ok(())
-                        })?;
-                        reads.insert(node.id, ParkedRead::open(&node.path)?);
+                        } else {
+                            *total += read.take_work();
+                            *total += read.catch_up(|writer| {
+                                engine.persist(node.id, writer, &updates)?;
+                                writer.trim_export_changes()?;
+                                for u in &updates {
+                                    writer.absorb(u.input.1, &u.watermark)?;
+                                }
+                                for (&key, delta) in &outputs {
+                                    publish(writer, key, delta)?;
+                                }
+                                Ok(())
+                            })?;
+                            reads.insert(node.id, ParkedRead::open(&node.path)?);
+                        }
                     }
                 }
             }
@@ -649,8 +758,9 @@ fn publish(
     Ok(())
 }
 
-/// Pages group rows by identity, so only the complete refresh has a
-/// corresponding source position. Publish it in one transaction (STORE-87).
+/// Publishes a complete source cut with its watermarks and downstream
+/// revisions (STORE-87). An indivisible cut that exceeds the maintenance
+/// WAL budget rolls back and returns an error to the scheduler.
 fn persist_background(
     node: &Node,
     engine: &impl ColdEngine,
@@ -661,31 +771,45 @@ fn persist_background(
     total: &mut Work,
 ) -> HostResult<(ParkedRead, bool)> {
     let head = read.head().clone();
-    let version = read.writer_version()?;
+    let (file, epoch) = read.writer_version()?;
     *total += read.take_work();
     drop(read);
 
-    // Stage pages between permits with no hub reader or writer held.
+    // Stage between permits with neither a hub reader nor a writer held.
+    // Cap both the number of calls under the lock and their input payload.
+    // Indexes, overflow pages and engine writes determine actual WAL use,
+    // which the store enforces independently inside catch_up.
+    const MAX_ATOMIC_PAGES: usize = 64;
+    let mut pages_left = MAX_ATOMIC_PAGES;
+    let mut bytes_left = binding::WAL_BATCH_FRAMES as usize * 4096;
     let mut staged = Vec::with_capacity(updates.len());
     for mut update in updates {
         let mut pages = Vec::new();
         loop {
             checkpoint(Some(turns))?;
-            if update.rows.len() <= CHUNK {
-                pages.push(std::mem::take(&mut update.rows));
+            pages_left = pages_left
+                .checked_sub(1)
+                .ok_or("Background refresh exceeds the atomic page budget")?;
+            let page: Rows = std::iter::from_fn(|| update.rows.pop_first())
+                .take(CHUNK)
+                .collect();
+            for row in page.values().flatten() {
+                let bytes = row.occurrence.as_ref().map_or(0, Vec::len)
+                    + rmp_serde::to_vec(&row.fields)?.len();
+                bytes_left = bytes_left
+                    .checked_sub(bytes)
+                    .ok_or("Background refresh exceeds the atomic payload budget")?;
+            }
+            pages.push(page);
+            if update.rows.is_empty() {
                 break;
             }
-            pages.push(
-                std::iter::from_fn(|| update.rows.pop_first())
-                    .take(CHUNK)
-                    .collect(),
-            );
         }
         staged.push((update, pages));
     }
     checkpoint(Some(turns))?;
     let read = ParkedRead::open(&node.path)?;
-    if read.head() != &head || read.writer_version()? != version {
+    if read.head() != &head || read.writer_version()? != (file, epoch) {
         return Ok((read, false));
     }
     *total += read.take_work();
@@ -712,7 +836,9 @@ fn persist_background(
         Ok(())
     })?;
     checkpoint(Some(turns))?;
-    Ok((ParkedRead::open(&node.path)?, true))
+    let read = ParkedRead::open(&node.path)?;
+    let complete = read.head() == &head && read.writer_version()? == (file, epoch + 1);
+    Ok((read, complete))
 }
 
 pub const IDLE_BUDGET: Duration = Duration::from_millis(1);
@@ -923,6 +1049,204 @@ mod tests {
             while job.resume(Instant::now() + IDLE_BUDGET, || true)?.is_none() {}
             Ok(())
         })
+    }
+
+    #[test]
+    fn background_preserves_a_restore_between_source_and_hub_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let (nodes, mut engine) = setup(root.path());
+        let relation = engine.relation;
+        let restored = engine.row(0, 2);
+        let mut cold = ColdCatchup::default();
+        thread::scope(|scope| {
+            let mut job = cold.background(scope, &nodes, 100, &mut engine).unwrap();
+            // The first permit pins just the source.
+            job.permit
+                .send(Instant::now() + Duration::from_secs(60))
+                .unwrap();
+            assert!(job.result.recv().unwrap().unwrap().is_none());
+            ParkedRead::open(&nodes[0].path)
+                .unwrap()
+                .catch_up(|w| {
+                    w.fork_generation(1)?;
+                    w.upsert(relation, &restored)
+                })
+                .unwrap();
+            ParkedRead::open(&nodes[1].path)
+                .unwrap()
+                .catch_up(|w| {
+                    w.upsert(relation, &restored)?;
+                    w.absorb(
+                        KEY,
+                        &Watermark {
+                            source_space: SOURCE,
+                            source_gen: 1,
+                            export_rev: 1,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .unwrap();
+            while job
+                .resume(Instant::now() + IDLE_BUDGET, || true)
+                .unwrap()
+                .is_none()
+            {}
+        });
+        let hub = ParkedRead::open(&nodes[1].path).unwrap();
+        assert_eq!(
+            hub.snapshot()
+                .watermark(SOURCE, KEY)
+                .unwrap()
+                .unwrap()
+                .source_gen,
+            1
+        );
+        assert_eq!(
+            hub.snapshot().get(relation, &restored.id).unwrap(),
+            Some(restored)
+        );
+    }
+
+    #[test]
+    fn background_yields_between_complete_source_positions_within_the_wal_budget() {
+        use commonfabric_core_store::{
+            events::{Admission, EventTarget, PrincipalId},
+            log::EventOutcome,
+            sequencer::{BatchOptions, EventOverlay, OverlayView, QueuedEvent},
+            two_commit::Space,
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let (nodes, mut engine) = setup(root.path());
+        run(&nodes, &mut engine).unwrap();
+        let relation = engine.relation;
+        let live = engine.row(250, 99);
+        let store = Store::open(&nodes[0].path).unwrap();
+        let mut source = Space::open(SOURCE, store, 0, |_| Ok(())).unwrap();
+        // An empty batch separates batch numbers from space positions.
+        // Reverse identity order so a key page cannot stand in for a cut.
+        for batch in 0..=4u8 {
+            let target = EventTarget {
+                instance: KEY.instance,
+                handler: 1,
+                owning_row: None,
+            };
+            let Admission::New(event) = source
+                .admit(PrincipalId(SOURCE), target, None, 100)
+                .unwrap()
+            else {
+                panic!("Expected new event")
+            };
+            let report = source
+                .submit(
+                    vec![event.queue([9; 32], vec![], None, 100, [batch; 32])],
+                    &mut |_: &QueuedEvent, _: &mut OverlayView<'_>| {
+                        let mut edit = EventOverlay::new(EventOutcome::Accepted(vec![]));
+                        // The snapshot has only the final value for this row.
+                        if matches!(batch, 2 | 3) {
+                            edit.upserts.push((relation, engine.row(42, batch.into())));
+                        }
+                        if batch > 0 {
+                            for i in 0..CHUNK as u8 {
+                                let mut row =
+                                    engine.row(128 - batch * CHUNK as u8 + i, batch.into());
+                                row.occurrence = Some(vec![i; 48 * 1024]);
+                                edit.upserts.push((relation, row));
+                            }
+                        }
+                        Ok(edit)
+                    },
+                    BatchOptions {
+                        coarse_time_ms: 100,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            assert_eq!(report.accepted, 1);
+        }
+        source.park().unwrap();
+
+        let mut cold = ColdCatchup::default();
+        let mut observed = vec![];
+        let mut version = None;
+        thread::scope(|scope| {
+            let mut job = cold.background(scope, &nodes, 100, &mut engine).unwrap();
+            loop {
+                let result = job.resume(Instant::now() + IDLE_BUDGET, || true).unwrap();
+                if job.running() {
+                    continue;
+                }
+                let hub = ParkedRead::open(&nodes[1].path).unwrap();
+                let current = hub.writer_version().unwrap();
+                if version.replace(current) != Some(current) {
+                    let mark = hub.snapshot().watermark(SOURCE, KEY).unwrap().unwrap();
+                    let pos = mark.source_space_pos;
+                    let repeated = hub.snapshot().get(relation, &[42; 32]).unwrap();
+                    assert_eq!(
+                        repeated.map(|r| r.fields[&fixture::KEY.0].clone()),
+                        (pos >= 3).then_some(Value::Int(3))
+                    );
+                    assert_eq!(mark.source_batch, if pos == 0 { 0 } else { pos + 1 });
+                    for id in 64..128u8 {
+                        let row = hub.snapshot().get(relation, &[id; 32]).unwrap();
+                        assert_eq!(row.is_some(), u64::from(127 - id) < pos * CHUNK as u64);
+                    }
+                    if observed.last() != Some(&pos) {
+                        observed.push(pos);
+                        if pos == 1 {
+                            hub.catch_up(|w| w.upsert(relation, &live)).unwrap();
+                        }
+                    }
+                }
+                if let Some(work) = result {
+                    assert!(work[&HUB].transactions >= 3);
+                    break;
+                }
+            }
+        });
+        assert_eq!(observed, [0, 1, 3, 4]);
+        let hub = ParkedRead::open(&nodes[1].path).unwrap();
+        assert_eq!(hub.snapshot().get(relation, &live.id).unwrap(), Some(live));
+    }
+
+    #[test]
+    fn oversized_restore_defers_before_writing_any_hub_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let (nodes, mut engine) = setup(root.path());
+        run(&nodes, &mut engine).unwrap();
+        let hub = ParkedRead::open(&nodes[1].path).unwrap();
+        let version = hub.writer_version().unwrap();
+        let mark = hub.snapshot().watermark(SOURCE, KEY).unwrap();
+        drop(hub);
+        for page in 0..4 {
+            ParkedRead::open(&nodes[0].path)
+                .unwrap()
+                .catch_up(|w| {
+                    if page == 0 {
+                        w.fork_generation(1)?;
+                    }
+                    for i in 0..CHUNK {
+                        let mut row = engine.row((page * CHUNK + i) as u8, 2);
+                        row.occurrence = Some(vec![1; 48 * 1024]);
+                        w.upsert(engine.relation, &row)?;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        let error = run(&nodes, &mut engine).unwrap_err();
+        assert!(
+            error.to_string().contains("atomic payload budget"),
+            "{error}"
+        );
+        let hub = ParkedRead::open(&nodes[1].path).unwrap();
+        assert_eq!(hub.writer_version().unwrap(), version);
+        assert_eq!(hub.snapshot().watermark(SOURCE, KEY).unwrap(), mark);
+        assert_eq!(
+            hub.snapshot().get(engine.relation, &[0; 32]).unwrap(),
+            Some(engine.row(0, 1))
+        );
     }
 
     #[test]
