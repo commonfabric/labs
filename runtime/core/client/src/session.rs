@@ -109,6 +109,10 @@ struct Destination {
 /// A lease on a shared socket. Clones share request routing and interface metadata.
 #[derive(Clone)]
 pub struct Client {
+    pub(crate) space_keys: Arc<std::sync::Mutex<BTreeMap<Id, Vec<u8>>>>,
+    pub(crate) busy: Arc<std::sync::Mutex<std::collections::BTreeSet<Id>>>,
+    pub(crate) generations: Arc<std::sync::Mutex<BTreeMap<Id, u64>>>,
+    pub(crate) interaction: Option<commonfabric_core_protocol::interaction::Session>,
     commands: mpsc::Sender<Command>,
     routes: Arc<Routes>,
     session: u32,
@@ -548,6 +552,10 @@ impl Client {
             branch,
             reads_for,
             session: ready.session,
+            interaction: ready.interaction,
+            space_keys: Default::default(),
+            generations: Default::default(),
+            busy: Default::default(),
             routes: ready.routes,
             principal: ready.principal,
             token: ready.token,
@@ -643,6 +651,7 @@ fn disconnected() -> std::io::Error {
 mod tests;
 
 struct Ready {
+    interaction: Option<commonfabric_core_protocol::interaction::Session>,
     lock_edits: bool,
     session: u32,
     principal: MlDsa65Did,
@@ -667,6 +676,7 @@ struct Opening {
 }
 
 struct Proof {
+    anchor: Id,
     requires_write_bound: bool,
     client_nonce: [u8; 16],
     principal: MlDsa65Did,
@@ -716,7 +726,12 @@ impl Opening {
         let requires_write_bound = actor.acts_for && actor.scope.reads.is_some();
         let open = Control::Open(Open {
             kind: ClientKind::Row,
-            understands: vec!["base".into(), WRITE_BOUND.into(), LOCK_EDITS.into()],
+            understands: vec![
+                "base".into(),
+                "d52".into(),
+                WRITE_BOUND.into(),
+                LOCK_EDITS.into(),
+            ],
             requires: if requires_write_bound {
                 vec!["base".into(), WRITE_BOUND.into()]
             } else {
@@ -734,6 +749,12 @@ impl Opening {
             client: None,
         });
         self.proof = Some(Proof {
+            anchor: commonfabric_core_identity::session_anchor(
+                identity,
+                &nonce,
+                &client_nonce,
+                key.public_key(),
+            ),
             requires_write_bound,
             client_nonce,
             principal: actor.principal,
@@ -923,6 +944,16 @@ impl Connection {
 
     async fn dispatch(&mut self, bytes: Vec<u8>) -> Result<()> {
         let kind = session::kind(&bytes).ok_or("Invalid envelope")?;
+        if kind == 43 {
+            let failure = commonfabric_core_protocol::interaction::Failure::decode(&bytes)
+                .map_err(|_| "Invalid interaction failure")?;
+            if let Some(lease) = self.leases.get_mut(&failure.session)
+                && let Some(routes) = lease.routes.upgrade()
+            {
+                routes.dispatch(bytes.into(), &mut lease.sequence)?;
+            }
+            return Ok(());
+        }
         if kind > session::FURTHER {
             return Ok(());
         }
@@ -1000,7 +1031,21 @@ impl Connection {
                 }
                 self.limit = route.max_sessions.or(self.limit);
                 let routes = Arc::new(Routes::default());
+                let (_, fields) = commonfabric_core_protocol::wire::Reader::message(&bytes)
+                    .map_err(|_| "Invalid welcome")?;
+                let interaction = fields
+                    .optional_fields::<14>()
+                    .map_err(|_| "Invalid welcome")?[13]
+                    .map(|_| commonfabric_core_protocol::interaction::Session::decode(&bytes))
+                    .transpose()
+                    .map_err(|_| "Invalid session binding")?;
+                if interaction.as_ref().is_some_and(|binding| {
+                    u32::from(binding.session_slot) != id || binding.session_anchor != proof.anchor
+                }) {
+                    return Err("Unexpected session binding".into());
+                }
                 let ready = Ready {
+                    interaction,
                     lock_edits: offers.iter().any(|name| name == LOCK_EDITS),
                     session: id,
                     principal: proof.principal.clone(),

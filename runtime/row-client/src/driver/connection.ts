@@ -29,7 +29,13 @@ import {
   type SpaceReply,
   type Welcome,
 } from "../protocol/mod.ts";
-import { decodeFailure, type Failure } from "../trusted/interaction.ts";
+import {
+  checkedWelcome,
+  decodeFailure,
+  type Failure,
+  type Session,
+  sessionAnchor,
+} from "../trusted/interaction.ts";
 
 /** Proofs for a single principal, checked against the challenge clock. */
 export interface SessionOptions {
@@ -88,6 +94,8 @@ class Opening {
   principal?: string;
   bound?: bigint;
   clock = 0;
+  anchor?: Bytes;
+  interaction?: Session;
 
   /** Constructs an instance for the initial or a further handshake. */
   constructor(
@@ -106,13 +114,22 @@ class Opening {
     this.bound = readsFor
       ? verifyReadsFor(actor, readsFor, time, () => false).expires
       : actor.expires;
+    const signature = this.key.sign(
+      signed("open", nonce, identity + authority),
+    );
+    this.anchor = sessionAnchor(
+      identity,
+      nonce,
+      this.nonce,
+      signature.subarray(0, 1952),
+    );
     return encodeControl({
       kind: "open",
       clientKind: "row",
       clientNonce: this.nonce,
       signingKey: this.key.did,
-      signature: this.key.sign(signed("open", nonce, identity + authority)),
-      understands: ["base", "presence"],
+      signature,
+      understands: ["base", "presence", "d52"],
       requires: ["base"],
       chain: chain.map(encodeDelegation),
       scope: scope && encodeScope(scope),
@@ -204,6 +221,11 @@ export class Connection {
         socket.close();
       }
     };
+  }
+
+  /** Returns the authenticated session binding for signed requests. */
+  interaction(session: number) {
+    return this.#leases.get(session)?.proof?.interaction;
   }
 
   /** Socket authority bound to every challenge signature. */
@@ -317,6 +339,10 @@ export class Connection {
         message.serverSignature,
       )
     ) throw new Error("Invalid authenticated welcome");
+    if (message.interaction) {
+      if (!opening.anchor) throw new Error("Missing session challenge");
+      opening.interaction = checkedWelcome(bytes, session, opening.anchor);
+    }
     this.#maxSessions = message.maxSessions ?? this.#maxSessions;
     const lease = { proof: opening };
     this.#schedule(session, lease, message.expires, message.renewalNonce);

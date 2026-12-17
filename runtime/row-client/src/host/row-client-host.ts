@@ -1,5 +1,10 @@
 /** Coordinates a row session's transport, browser core, and renderer. */
 
+import {
+  ReviewLabels,
+  saveOutcomeQuery,
+  templateEvidence,
+} from "../trusted/interaction.ts";
 import type { SubmitGuest } from "../guest/compiled.ts";
 import { PresenceBridge } from "../presence/bridge.ts";
 import { encodeSpaceMessage, type SpaceReply } from "../protocol/space.ts";
@@ -12,6 +17,7 @@ import { CollaborativeEditor } from "../bindings/collaborative.ts";
 import {
   type Bytes,
   encodeMessage,
+  encodeOutcomeQuery,
   encodeTextEdit,
   type EventMessage,
   type EventOutcome,
@@ -19,11 +25,14 @@ import {
   type KnownClientMessage,
   type KnownServerMessage,
   type LockMode,
+  type OutcomeQuery,
+  outcomeQuery,
   type Positions,
   type RefusalMessage,
   type SaveCondition,
   type SavePatternResult,
   type SaveResult,
+  type Settled,
   type SourceBundle,
   type SourceReply,
   type SourceResult,
@@ -57,7 +66,7 @@ import type {
   EntryCounter,
 } from "../worker/mod.ts";
 import type { HostCoreCodec, RenderBatch } from "./core-codec.ts";
-import { PendingEvents } from "./pending-events.ts";
+import { PendingEvents, uncertainMiss } from "./pending-events.ts";
 import {
   browserClock,
   browserFrameScheduler,
@@ -121,9 +130,14 @@ export interface PatternSave extends SourceBundle {
 }
 
 /** Terminal save outcome after any server-directed retries. */
-export type PatternSaveResult = Exclude<SaveResult, { kind: "busy" }>;
+export type PatternSaveResult =
+  | Exclude<SaveResult, { kind: "busy" }>
+  | {
+    readonly kind: "recovered";
+    readonly outcome: Extract<Settled["state"], { kind: "found" }>["outcome"];
+  };
 
-/** A request lives only for the connection on which it was issued. */
+/** An authenticated installation survives a disconnect until its receipt is known. */
 type PendingSource =
   & { readonly reject: (error: Error) => void }
   & (
@@ -135,6 +149,12 @@ type PendingSource =
     | {
       readonly kind: "save";
       readonly bytes: Bytes;
+      readonly install?: {
+        space: string;
+        clientEventId: string;
+        created: bigint;
+        sentGeneration?: bigint;
+      };
       readonly resolve: (result: PatternSaveResult) => void;
       cancelRetry?: () => void;
     }
@@ -151,6 +171,7 @@ interface Subscription {
   window: ViewWindow;
   confirmedWindow?: ViewWindow;
   positions?: Positions;
+  render?: { seq: bigint; labels: ReviewLabels };
   request?: Request;
   cancelRetry?: () => void;
   retryAt?: number;
@@ -193,6 +214,11 @@ export class RowClientHost {
   readonly #clock: Clock;
   readonly #scheduler: FrameScheduler;
   readonly #pending = new PendingEvents();
+  readonly #queries = new Map<number, {
+    query: OutcomeQuery;
+    origin: EventMessage | number;
+    cancel?: () => void;
+  }>();
   #presence?: PresenceBridge;
   readonly #editors = new Set<CollaborativeEditor>();
   readonly #sourceRequests = new Map<number, PendingSource>();
@@ -367,14 +393,27 @@ export class RowClientHost {
   /**
    * Sends a snapshot of the bundle. Initializes a missing lock or updates
    * the supplied lock by default. Returns diagnostics at compiler locations.
-   * A disconnect or sequence gap rejects the save without replaying it.
+   * On reconnect, a signed save first queries its installation receipt.
    */
   async savePattern(bundle: PatternSave): Promise<PatternSaveResult> {
     const requestId = ++this.#nextRequest;
+    const space = this.#sourceSpace(bundle.space);
+    const baseline = Array.from(this.#subscriptions.values()).find(
+      (sub) => sub.view.space === space && sub.positions,
+    )?.positions;
+    const install = this.#options.transport.welcome?.interaction
+      ? {
+        space,
+        clientEventId: crypto.getRandomValues(new Uint8Array(32)).toHex(),
+        created: BigInt(this.#clock.now()),
+        sentGeneration: baseline && (baseline.generation ?? 0n),
+      }
+      : undefined;
     const bytes = encodeMessage({
       kind: "save",
+      clientEventId: install?.clientEventId,
       requestId,
-      space: this.#sourceSpace(bundle.space),
+      space,
       bundle,
       lockMode: bundle.lockMode ??
         (bundle.lock === undefined ? "init" : "update"),
@@ -386,6 +425,7 @@ export class RowClientHost {
     >();
     this.#sourceRequests.set(requestId, {
       kind: "save",
+      install,
       bytes,
       resolve,
       reject,
@@ -421,26 +461,39 @@ export class RowClientHost {
     const { positions } = sub;
     const owningRow = target.owningRow ?? instance;
     const requestId = ++this.#nextRequest;
-    const reply = Promise.withResolvers<
-      Extract<SpaceReply, { kind: "nonce" }> | undefined
-    >();
-    const bytes = encodeSpaceMessage({
-      kind: "review",
-      requestId,
-      space,
-      instance,
-      verbId: target.handler,
-      action: {
-        owningRow,
-        templateHash: target.templateHash,
-        actionNode: target.node,
-        positions,
-      },
-    });
-    this.#reviews.set(requestId, reply.resolve);
-    if (!this.#options.transport.send(bytes)) {
-      this.#reviews.delete(requestId);
-      return;
+    const transport = this.#options.transport;
+    const bindings = sub.render?.labels.bindings(target);
+    const render = sub.render && bindings
+      ? { seq: sub.render.seq, bindings }
+      : undefined;
+    const reply = Promise.withResolvers<string | undefined>();
+    if (transport.welcome?.interaction) {
+      if (!render) return;
+      // This identifier belongs to the shell confirmation. The delivery
+      // time and validity are checked independently by the server.
+      reply.resolve(crypto.getRandomValues(new Uint8Array(32)).toHex());
+    } else {
+      const bytes = encodeSpaceMessage({
+        kind: "review",
+        requestId,
+        space,
+        instance,
+        verbId: target.handler,
+        action: {
+          owningRow,
+          templateHash: target.templateHash,
+          actionNode: target.node,
+          positions,
+        },
+      });
+      this.#reviews.set(
+        requestId,
+        (challenge) => reply.resolve(challenge?.nonce),
+      );
+      if (!transport.send(bytes)) {
+        this.#reviews.delete(requestId);
+        return;
+      }
     }
     const epoch = this.#recoveryEpoch;
     return (event: RenderEvent) => {
@@ -467,13 +520,25 @@ export class RowClientHost {
           disclosed_bindings: target.disclosed,
           inputs: Object.keys(values),
           decision: { values, proposal: { instance, row: owningRow } },
-          nonce: challenge.nonce,
+          nonce: challenge,
         });
         if (
           epoch === this.#recoveryEpoch &&
           this.#subscriptions.get(sub.view.subId) === sub
         ) {
-          this.submit(event, encodeSignedGestureEvidence(proof));
+          const bytes = encodeSignedGestureEvidence(proof);
+          this.submit(
+            event,
+            render
+              ? templateEvidence(
+                render,
+                sub.view,
+                positions,
+                bytes,
+                proof.payload,
+              )
+              : bytes,
+          );
         }
       }).catch(() =>
         this.#options.renderer?.onRefused?.({
@@ -531,6 +596,8 @@ export class RowClientHost {
           this.#pending.add(
             result.subId,
             evidence ? { ...result.event, evidence } : result.event,
+            undefined,
+            this.#subscriptions.get(result.subId)?.positions?.generation ?? 0n,
           );
         }
         submitted?.(result);
@@ -692,7 +759,12 @@ export class RowClientHost {
           dependencies: [],
           sessionValues: new Uint8Array(),
         };
-        this.#pending.add(subId, event);
+        this.#pending.add(
+          subId,
+          event,
+          undefined,
+          this.#subscriptions.get(subId)?.positions?.generation ?? 0n,
+        );
         this.#options.onTextEdit?.(event);
         this.#flushEvents();
         return event.clientEventId;
@@ -747,7 +819,7 @@ export class RowClientHost {
     this.#awaitingRecoveryAnchor = this.#recoveringSubs.size > 0;
     if (!connected) {
       for (const editor of this.#editors) editor.disconnect();
-      this.#cancelSources("Row session disconnected");
+      this.#cancelSources("Row session disconnected", true);
       this.#pending.disconnect([
         this.#deliveringOutcomes,
         ...Array.from(this.#deferredFrames, ({ message }) => message.outcomes),
@@ -759,10 +831,45 @@ export class RowClientHost {
         this.#request(sub, "subscribe");
       }
       for (const editor of this.#editors) editor.connect();
-      this.#pending.resend();
+      this.#recoverPending();
       this.#restoringConnection = false;
       return this.#resumeAfterBaseline(this.#recoveryEpoch);
     }, true);
+  }
+
+  #recoverPending() {
+    this.#queries.clear();
+    for (const [id, pending] of this.#sourceRequests) {
+      if (pending.kind !== "save" || !pending.install) continue;
+      const { space, clientEventId } = pending.install;
+      const query = saveOutcomeQuery(++this.#nextRequest, space, clientEventId);
+      this.#lookup(query, id);
+    }
+    const epoch = this.#recoveryEpoch;
+    for (const event of this.#pending.uncertain()) {
+      void this.#queryOutcome(event, epoch).catch((error) => {
+        if (epoch === this.#recoveryEpoch) this.#fail(error);
+      });
+    }
+    this.#pending.resend();
+  }
+
+  async #queryOutcome(event: EventMessage, epoch: number) {
+    const requestId = ++this.#nextRequest;
+    const query = await outcomeQuery(requestId, event);
+    if (this.#closing || epoch !== this.#recoveryEpoch) return;
+    this.#lookup(query, event);
+  }
+
+  /** CALL-18 retries a lookup independently of the invocation it protects. */
+  #lookup(query: OutcomeQuery, origin: EventMessage | number) {
+    this.#queries.set(query.requestId, { query, origin });
+    const bytes = encodeOutcomeQuery(query);
+    if (typeof origin === "number") {
+      this.#sendSource(origin, bytes);
+    } else if (!this.#options.transport.send(bytes)) {
+      this.#queries.delete(query.requestId);
+    }
   }
 
   #receive(bytes: Bytes): void {
@@ -771,11 +878,17 @@ export class RowClientHost {
       this.#presence?.receive(bytes);
       return;
     }
-    let message: KnownServerMessage | Extract<SpaceReply, { kind: "nonce" }>;
+    let message:
+      | KnownServerMessage
+      | Settled
+      | Extract<SpaceReply, { kind: "nonce" }>;
     try {
       const decoded = decodeRowDelivery(bytes);
       if (decoded.kind === "unknown") return;
       message = decoded;
+      if (bytes[5] === 43 && decoded.kind === "frame") {
+        bytes = encodeMessage(decoded);
+      }
     } catch (error) {
       this.#fail(error);
       return;
@@ -789,6 +902,92 @@ export class RowClientHost {
       return;
     }
     this.#lastSeq = message.seq;
+    if (
+      message.kind === "settled" ||
+      (message.kind === "refusal" && message.subId === 0)
+    ) {
+      const attempt = this.#queries.get(message.requestId);
+      if (attempt) {
+        const { origin, query } = attempt;
+        const delay = message.kind === "settled"
+          ? message.state.kind === "admitted" ? 100 : undefined
+          : message.reason === "busy"
+          ? message.retryAfterMs
+          : undefined;
+        if (delay !== undefined) {
+          attempt.cancel = this.#retryAt(this.#clock.now() + delay, () => {
+            this.#queries.delete(query.requestId);
+            if (
+              typeof origin === "number"
+                ? this.#sourceRequests.has(origin)
+                : this.#pending.spaceFor(origin.clientEventId)
+            ) {
+              this.#lookup(
+                { ...query, requestId: ++this.#nextRequest },
+                origin,
+              );
+            }
+          });
+          return;
+        }
+        this.#queries.delete(message.requestId);
+        if (typeof origin === "number") {
+          this.#recoverSave(origin, message);
+          return;
+        }
+        if (message.kind === "refusal") return;
+        const event = origin;
+        const key = query.clientEventId;
+        const { state, seq } = message;
+        let terminalError: Error | undefined;
+        if (state.kind === "not-recorded") {
+          if (!this.#pending.spaceFor(event.clientEventId)) return;
+          const reason = this.#pending.miss(event, state);
+          if (reason === "not-applied") {
+            this.#pending.hold(event.clientEventId, false);
+            this.#flushEvents();
+            return;
+          }
+          terminalError = new Error(
+            reason + " for event " + event.clientEventId,
+          );
+          this.#settlement?.reject(terminalError);
+          this.#settlement = undefined;
+        } else if (state.kind === "admitted") return;
+        else if (state.outcome.clientEventId !== key) {
+          this.#fail(new Error("Mismatched receipt"));
+          return;
+        }
+        message = {
+          kind: "frame",
+          seq,
+          plans: new Uint8Array(),
+          identifiers: new Uint8Array(),
+          labels: new Uint8Array(),
+          deltas: [],
+          outcomes: [
+            state.kind === "found"
+              ? { ...state.outcome, clientEventId: event.clientEventId }
+              : {
+                kind: "rejected",
+                clientEventId: event.clientEventId,
+                reason: { class: event.evidence ? "evidence" : "invalid" },
+              },
+          ],
+        };
+        this.#receiveView(message, encodeMessage(message), deliveryBytes);
+        if (terminalError) {
+          // The core may still be waiting for a baseline. Release the host
+          // queue before reporting the miss to a handler that can throw.
+          if (this.#pending.spaceFor(event.clientEventId)) {
+            this.#pending.settle(message.outcomes, this.#clock.now());
+            this.#flushEvents();
+          }
+          this.#options.onError?.(terminalError);
+        }
+        return;
+      } else if (message.kind === "settled") return;
+    }
     if (
       message.kind === "nonce" ||
       (message.kind === "refusal" && message.subId === 0 &&
@@ -833,6 +1032,15 @@ export class RowClientHost {
       );
       return;
     }
+    this.#receiveView(message, bytes, deliveryBytes);
+  }
+
+  /** Orders view deliveries behind any baseline required for recovery. */
+  #receiveView(
+    message: ViewMessage,
+    bytes: Bytes,
+    deliveryBytes: number,
+  ): void {
     const response = message.kind === "first" || message.kind === "refusal"
       ? message
       : undefined;
@@ -858,6 +1066,14 @@ export class RowClientHost {
     }
     if (!this.#checkDeliveryCapacity(deliveryBytes)) return;
     if (message.kind === "frame") {
+      for (const end of message.refusals ?? []) {
+        const sub = this.#subscriptions.get(end.subId);
+        if (!sub || sub.request && sub.request.requestId !== end.requestId) {
+          continue;
+        }
+        this.unmount(end.subId);
+        this.#options.onSubscriptionRefused?.(end.subId);
+      }
       for (const delta of message.deltas) {
         if (this.#catchUp(delta) && this.#recoveringSubs.has(delta.subId)) {
           this.#recoveryReplies.add(delta.subId);
@@ -1096,10 +1312,10 @@ export class RowClientHost {
   }
 
   #recover(
-    gap: KnownServerMessage | Extract<SpaceReply, { kind: "nonce" }>,
+    gap: KnownServerMessage | Settled | Extract<SpaceReply, { kind: "nonce" }>,
     deliveryBytes: number,
   ): void {
-    this.#cancelSources("Row session sequence gap");
+    this.#cancelSources("Row session sequence gap", true);
     if (this.#subscriptions.size === 0) {
       this.#fail(
         new Error("Cannot recover row sequence without a subscription"),
@@ -1127,7 +1343,7 @@ export class RowClientHost {
         this.#request(sub, "subscribe");
       }
       for (const editor of this.#editors) editor.connect();
-      this.#pending.resend();
+      this.#recoverPending();
       this.#restoringConnection = false;
       this.#flushEvents();
     }, true);
@@ -1164,6 +1380,25 @@ export class RowClientHost {
   }
 
   #applyDelivery(message: ViewMessage, epoch: number): void {
+    const transport = this.#options.transport;
+    const render = (projection: Bytes, previous?: ReviewLabels) => {
+      if (
+        !transport.welcome?.interaction ||
+        (message.kind !== "frame" && message.kind !== "first")
+      ) return;
+      const labels = previous ?? new ReviewLabels();
+      try {
+        labels.apply(projection, message.kind === "frame");
+      } catch (error) {
+        // Prediction payloads without a confirmed row projection cannot authorize a review.
+        if (error instanceof TypeError || error instanceof RangeError) return;
+        throw error;
+      }
+      return {
+        seq: transport.deliverySequence?.(message.seq) ?? message.seq,
+        labels,
+      };
+    };
     switch (message.kind) {
       case "first": {
         if (message.identifiers.length) {
@@ -1172,6 +1407,7 @@ export class RowClientHost {
         }
         const sub = this.#subscriptions.get(message.subId);
         if (sub) {
+          sub.render = render(message.rows);
           sub.positions = message.positions;
           sub.includeChanges = false;
           if (
@@ -1188,6 +1424,7 @@ export class RowClientHost {
         for (const delta of message.deltas) {
           const sub = this.#subscriptions.get(delta.subId);
           if (!sub) continue;
+          sub.render = render(delta.delta, sub.render?.labels);
           sub.positions = delta.positions;
           if (
             delta.requestId !== undefined &&
@@ -1290,12 +1527,38 @@ export class RowClientHost {
     return spaces.values().next().value!;
   }
 
+  /** A recovered receipt has the plan hash but no compiler output or lock. */
+  #recoverSave(id: number, reply: Settled | RefusalMessage) {
+    const pending = this.#sourceRequests.get(id);
+    if (pending?.kind !== "save" || !pending.install) return;
+    const { created, sentGeneration, clientEventId } = pending.install;
+    const state = reply.kind === "settled" ? reply.state : undefined;
+    if (
+      state?.kind === "not-recorded" &&
+      !uncertainMiss(created, sentGeneration, state)
+    ) {
+      this.#sendSource(id, pending.bytes);
+      return;
+    }
+    this.#sourceRequests.delete(id);
+    if (
+      state?.kind === "found" && state.outcome.clientEventId === clientEventId
+    ) {
+      pending.resolve({ kind: "recovered", outcome: state.outcome });
+    } else {
+      pending.reject(new Error("Save outcome unknown"));
+    }
+  }
+
   /** Registers failures against the caller even on a synchronous send. */
   #sendSource(id: number, bytes: Bytes): void {
     const pending = this.#sourceRequests.get(id);
     if (!pending) return;
     try {
-      if (!this.#options.transport.send(bytes)) {
+      const created = pending.kind === "save"
+        ? pending.install?.created
+        : undefined;
+      if (!this.#options.transport.send(bytes, created)) {
         throw new Error("Source request was not sent");
       }
     } catch (error) {
@@ -1334,15 +1597,21 @@ export class RowClientHost {
     }
   }
 
-  /** Discards unsatisfied requests and any delayed save snapshots. */
-  #cancelSources(reason: string): void {
+  /** Keeps only recoverable installations while replacing the connection. */
+  #cancelSources(reason: string, reconnecting = false): void {
+    for (const attempt of this.#queries.values()) attempt.cancel?.();
+    this.#queries.clear();
     for (const resolve of this.#reviews.values()) resolve();
     this.#reviews.clear();
-    for (const pending of this.#sourceRequests.values()) {
-      if (pending.kind === "save") pending.cancelRetry?.();
+    for (const [id, pending] of this.#sourceRequests) {
+      if (pending.kind === "save") {
+        pending.cancelRetry?.();
+        pending.cancelRetry = undefined;
+        if (reconnecting && pending.install) continue;
+      }
+      this.#sourceRequests.delete(id);
       pending.reject(new Error(reason));
     }
-    this.#sourceRequests.clear();
   }
 
   #request(sub: Subscription, kind: Request["kind"]): void {

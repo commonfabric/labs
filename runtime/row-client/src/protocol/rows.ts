@@ -81,19 +81,23 @@ function check(type: StructuralType, value: ResultValue): void {
   throw new TypeError("Row value disagrees with the declared type");
 }
 
-/** Resolves labels only in this packet. Every class starts at its first use. */
-function readEdits(
-  bytes: Bytes,
-  fields: readonly InterfaceField[],
-  delta: boolean,
-): RowEdit[] {
-  if (delta && bytes.length === 0) return [];
+type ProjectedColumn = Omit<Column, "field">;
+type ProjectionEdit =
+  | Exclude<RowEdit, { kind: "update" }>
+  | {
+    kind: "update";
+    id: string;
+    support?: number;
+    label?: Bytes;
+    fields: Map<number, ProjectedColumn | undefined>;
+  };
+
+/** Resolves the packet-local label table shared by all delivered windows. */
+export function projectionEdits(bytes: Bytes, delta: boolean) {
   const r = new FrameReader(bytes, "payload");
-  if (
-    (delta ? (r.u32() !== 1 || r.u8() !== 3) : r.u32() !== 0) || r.u32() !== 1
-  ) throw new TypeError("Expected a single row projection");
-  r.u32();
-  if (r.u32() !== 0) throw new TypeError("Unexpected template slot");
+  if (delta ? r.u32() !== 1 || r.u8() !== 3 : r.u32() !== 0) {
+    throw new TypeError("Expected a confirmed projection");
+  }
   const classes: Bytes[] = [];
   const label = () => {
     const index = r.u32();
@@ -102,37 +106,77 @@ function readEdits(
     if (!bytes) throw new TypeError("Invalid label index");
     return bytes;
   };
-  const declarations = new Map(fields.map((f) => [f.id, f]));
-  const edits = r.list((): RowEdit => {
-    const tag = r.u8();
-    if (tag === 3) return { kind: "existence", label: label() };
-    const id = r.bytes(32).toHex();
-    if (tag === 0) return { kind: "remove", id };
-    if (tag === 1) return { kind: "place", id, at: r.u32() };
-    if (tag !== 2) throw new TypeError("Invalid row edit");
-    const existence = r.bool() ? { label: label() } : {};
-    const values = new Map<number, Column | undefined>();
-    r.list(() => {
-      const id = r.u32();
-      const field = declarations.get(id);
-      if (!field || values.has(id)) {
-        throw new TypeError("Invalid column identifier");
-      }
-      if (!r.bool()) {
-        values.set(id, undefined);
-        return;
-      }
-      const wrapped = r.bool();
-      const value = r.bool() ? readValue(r) : undefined;
-      if (value) check(field.type, value);
-      const labels = r.list(label);
-      r.list(() => r.bytes(36));
-      values.set(id, { field, wrapped, ...(value ? { value } : {}), labels });
+  const windows = r.list(() => {
+    const view = r.u32();
+    const slot = r.u32();
+    const edits = r.list((): ProjectionEdit => {
+      const tag = r.u8();
+      if (tag === 3) return { kind: "existence", label: label() };
+      const id = r.bytes(32).toHex();
+      if (tag === 0) return { kind: "remove", id };
+      if (tag === 1) return { kind: "place", id, at: r.u32() };
+      if (tag !== 2 && tag !== 4) throw new TypeError("Invalid row edit");
+      const support = tag === 4 ? r.u32() : undefined;
+      const existence = r.bool() ? { label: label() } : {};
+      const fields = new Map<number, ProjectedColumn | undefined>();
+      r.list(() => {
+        const id = r.u32();
+        if (fields.has(id)) throw new TypeError("Duplicate column");
+        if (!r.bool()) return fields.set(id, undefined);
+        const wrapped = r.bool();
+        const value = r.bool() ? readValue(r) : undefined;
+        const labels = r.list(label);
+        r.list(() => r.bytes(36));
+        return fields.set(id, { wrapped, ...(value ? { value } : {}), labels });
+      });
+      return { kind: "update", id, support, ...existence, fields };
     });
-    return { kind: "update", id, ...existence, fields: values };
+    return { view, slot, edits };
   });
+  if (delta) {
+    // A window change appends the optional row cursor and requested count.
+    const trailer = r.rest();
+    if (trailer.length) {
+      const window = new FrameReader(trailer, "payload");
+      if (window.bool()) window.bytes(32);
+      window.u32();
+      window.end();
+    }
+  }
   r.end();
-  return edits;
+  return windows;
+}
+
+function readEdits(
+  bytes: Bytes,
+  fields: readonly InterfaceField[],
+  delta: boolean,
+): RowEdit[] {
+  if (delta && !bytes.length) return [];
+  const windows = projectionEdits(bytes, delta);
+  if (windows.length !== 1 || windows[0].slot !== 0) {
+    throw new TypeError("Expected a single row projection");
+  }
+  const declarations = new Map(fields.map((f) => [f.id, f]));
+  return windows[0].edits.map((edit): RowEdit => {
+    if (edit.kind !== "update") return edit;
+    if (edit.support !== undefined) {
+      throw new TypeError("Unexpected support row");
+    }
+    const values = new Map<number, Column | undefined>();
+    for (const [id, column] of edit.fields) {
+      const field = declarations.get(id);
+      if (!field) throw new TypeError("Invalid column identifier");
+      if (column?.value) check(field.type, column.value);
+      values.set(id, column && { field, ...column });
+    }
+    return {
+      kind: "update",
+      id: edit.id,
+      ...(edit.label && { label: edit.label }),
+      fields: values,
+    };
+  });
 }
 
 /** Refuses a stale description before reading any values. */

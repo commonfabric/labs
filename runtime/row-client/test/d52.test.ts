@@ -1,0 +1,825 @@
+import { expect } from "@std/expect";
+
+import { describe, it } from "@commonfabric/test-support/test";
+
+import { PendingEventsStore } from "../src/host/pending-events.ts";
+import { parseDid, SigningKey } from "../src/identity/mod.ts";
+import { RowDriver } from "../src/driver/mod.ts";
+import { RowClientHost } from "../src/host/row-client-host.ts";
+import type { RowTransportListener } from "../src/host/transport.ts";
+import {
+  type Bytes,
+  decodeClientMessage,
+  decodeControl,
+  decodeOutcomeQuery,
+  decodeServerMessage,
+  encodeControl,
+  encodeMessage,
+  encodeResolution,
+  encodeSettled,
+  FrameWriter,
+} from "../src/protocol/mod.ts";
+import { testDom } from "./dom.ts";
+import { Setter, VisibleRows } from "../src/trusted/burst.ts";
+import {
+  attachSession,
+  checkDelivery,
+  decodeMicro,
+  decodeSigned,
+  disclosesDigest,
+  initialHead,
+  type Review,
+  ReviewLabels,
+  sessionAnchor,
+  sign,
+  signInvocation,
+  signSave,
+  snapshotDigest,
+  spaceDigest,
+  stepHead,
+  verify,
+} from "../src/trusted/interaction.ts";
+
+const bytes = (n = 32, b = 0) => new Uint8Array(n).fill(b);
+function fixture() {
+  const key = new SigningKey(bytes());
+  const publicKey = key.publicKey;
+  const anchor = sessionAnchor(key.did, bytes(16), bytes(16, 1), publicKey);
+  const binding = {
+    sessionSlot: 3,
+    sessionAnchor: anchor,
+    welcome: {
+      microMacKey: bytes(32, 7),
+      sealAgeMs: 500,
+      maxUnsealedFrames: 2,
+      maxUnsealedBytes: 1024,
+      sealDeadlineMs: 1000,
+      renderValidityMs: 100n,
+    },
+  };
+  const target = { instance: bytes(), handler: 1 };
+  const space = {
+    digest: spaceDigest(publicKey),
+    instance: bytes(32, 8),
+    planHash: bytes(),
+  };
+  return { key, publicKey, binding, target, space };
+}
+
+function recoveryHost(throwOnError = false) {
+  const { document, root } = testDom();
+  const sent: Bytes[] = [];
+  const errors: unknown[] = [];
+  const times: (bigint | undefined)[] = [];
+  let now = 123;
+  const retries = new Set<() => void>();
+  const advance = (ms: number) => {
+    now += ms;
+    for (const run of Array.from(retries)) {
+      retries.delete(run);
+      run();
+    }
+  };
+  let listener: RowTransportListener;
+  const queried = Promise.withResolvers<Bytes>();
+  const success = () => {
+    const w = new FrameWriter();
+    w.u8(0);
+    return w.finish();
+  };
+  const event = {
+    kind: "event" as const,
+    clientEventId: bytes(32, 4).toHex(),
+    space: bytes().toHex(),
+    instance: bytes(32, 2).toHex(),
+    handler: 1,
+    planHash: bytes().toHex(),
+    arguments: bytes(2),
+    sessionValues: bytes(0),
+    createdAtMs: 123,
+    dependencies: [],
+  };
+  const host = new RowClientHost({
+    document,
+    root,
+    onError: (e) => {
+      errors.push(e);
+      if (throwOnError) throw e;
+    },
+    sessionId: bytes().toHex(),
+    entryCounter: { count() {} },
+    transport: {
+      welcome: {
+        kind: "welcome",
+        principal: fixture().key.did,
+        interaction: bytes(1),
+        expires: 1000n,
+        retryWindowMs: 100n,
+        token: bytes(),
+        renewalNonce: bytes(16),
+        limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+        serverSignature: bytes(),
+      },
+      listen(l) {
+        listener = l;
+        l.connected(true);
+        return () => {};
+      },
+      send(b, created) {
+        times.push(created);
+        sent.push(b);
+        if (b[5] === 24) queried.resolve(b);
+        return true;
+      },
+      close() {},
+    },
+    core: {
+      deliver: success,
+      submit: success,
+      tick: success,
+      unsubscribe: success,
+    },
+    codec: {
+      encodeGesture: () => bytes(),
+      decodeSubmit: () => ({ subId: 1, event, changes: [] }),
+      decodeChanges: () => ({ changes: [] }),
+      encodeDelivery: (b) => b,
+      decodeDelivery: () => [],
+    },
+    clock: { now: () => now },
+    scheduler: {
+      requestFrame: () => () => {},
+      delay: (run) => {
+        retries.add(run);
+        return () => retries.delete(run);
+      },
+    },
+  });
+  return {
+    errors,
+    host,
+    listener: listener!,
+    queried,
+    event,
+    sent,
+    times,
+    advance,
+  };
+}
+
+describe("D52 session-bound interactions", () => {
+  it("keeps short reviewed IDs held on a generation-zero miss without a saved generation", async () => {
+    let records: unknown;
+    const open = () =>
+      new PendingEventsStore("d52", "principal", "tab", {
+        read: () => records,
+        write: (_key, queue) => {
+          records = queue;
+        },
+      });
+    const store = open();
+    store.track({
+      kind: "event",
+      clientEventId: "01",
+      space: "aa",
+      instance: "bb",
+      handler: 1,
+      arguments: bytes(),
+      sessionValues: bytes(0),
+      dependencies: [],
+      createdAtMs: 100,
+      evidence: bytes(),
+    }, "Grant");
+    expect((await store.persist()).saved).toBe(true);
+    const queue = open();
+    expect(
+      await queue.recover("01", () =>
+        Promise.resolve({
+          kind: "not-recorded",
+          trimmedBeforeMs: 0n,
+        })),
+    ).toEqual({ kind: "fresh-gesture-required" });
+    const restored = open();
+    await restored.load();
+    restored.replay(() => {
+      throw new Error("Replayed stale evidence");
+    });
+  });
+
+  for (const reason of ["fresh-gesture-required", "unknowable"]) {
+    for (const throws of [false, true]) {
+      const suffix = throws ? " when onError throws" : "";
+      it("releases the space after " + reason + suffix, async () => {
+        const { errors, host, listener, queried, event, sent } = recoveryHost(
+          throws,
+        );
+        try {
+          host.subscribe({
+            subId: 1,
+            space: event.space,
+            instance: event.instance,
+            view: 1,
+            parameters: bytes(0),
+            window: { cursor: bytes(0), count: 1 },
+            includeChanges: false,
+          });
+          host.submit({
+            instance: 1,
+            bindingIndex: 1,
+            eventType: "click",
+            handles: {},
+          }, bytes(16));
+          listener!.connected(false);
+          listener!.connected(true);
+          expect(sent.map((b) => b[5])).toEqual([0, 3, 0]);
+          const query = decodeOutcomeQuery(await queried.promise);
+          expect(query.clientEventId).toBe(event.clientEventId);
+          const receive = () =>
+            listener!.receive(
+              encodeSettled({
+                kind: "settled",
+                seq: 1n,
+                requestId: query.requestId,
+                state: {
+                  kind: "not-recorded",
+                  trimmedBeforeMs: reason === "unknowable" ? 124n : 0n,
+                },
+              }),
+            );
+          if (throws) expect(receive).toThrow(reason);
+          else receive();
+          expect(sent.map((b) => b[5])).toEqual([0, 3, 0, 24]);
+          expect(
+            host.accessForTestingOnly.pendingEventSpace(event.clientEventId),
+          )
+            .toBeUndefined();
+          expect(errors).toHaveLength(1);
+          expect(String(errors[0])).toContain(reason);
+          event.clientEventId = bytes(32, 7).toHex();
+          host.submit({
+            instance: 1,
+            bindingIndex: 1,
+            eventType: "click",
+            handles: {},
+          });
+          expect(sent.at(-1)?.[5]).toBe(3);
+        } finally {
+          await host.close();
+        }
+      });
+    }
+  }
+
+  it("recovers a signed installation without resending a settled save", async () => {
+    const { host, listener, queried, sent, times } = recoveryHost();
+    const { key, publicKey, binding, space } = fixture();
+    try {
+      const saving = host.savePattern({
+        space: parseDid(key.did)!.toHex(),
+        entry: "main.tsx",
+        modules: new Map([["main.tsx", bytes(4)]]),
+        condition: { kind: "first" },
+      });
+      const save = decodeClientMessage(sent[0]);
+      if (save.kind !== "save") throw new Error("Expected save");
+      const signed = decodeSigned(
+        signSave(save, publicKey, binding, key, 1n, times[0]),
+      );
+      expect(verify(signed, binding, publicKey, space)).toBe(true);
+      listener.connected(false);
+      listener.connected(true);
+      const query = decodeOutcomeQuery(await queried.promise);
+      expect(query.clientEventId).toBe(save.clientEventId);
+      listener.receive(encodeSettled({
+        kind: "settled",
+        seq: 1n,
+        requestId: query.requestId,
+        state: { kind: "not-recorded", trimmedBeforeMs: 0n },
+      }));
+      expect(sent[2]).toEqual(sent[0]);
+      expect(times[2]).toBe(times[0]);
+      listener.connected(false);
+      listener.connected(true);
+      const second = decodeOutcomeQuery(sent[3]);
+      listener.receive(encodeSettled({
+        kind: "settled",
+        seq: 1n,
+        requestId: second.requestId,
+        state: {
+          kind: "found",
+          outcome: {
+            kind: "committed",
+            clientEventId: query.clientEventId,
+            generation: 1n,
+            positions: { space: 2n },
+            minted: [],
+            result: { kind: "value", value: { kind: "bytes", value: bytes() } },
+          },
+        },
+      }));
+      expect((await saving).kind).toBe("recovered");
+      expect(sent.map((b) => b[5])).toEqual([8, 24, 8, 24]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("retries only the lookup on busy or admitted and holds a save across a gap", async () => {
+    const { host, listener, sent, advance } = recoveryHost();
+    try {
+      const saving = host.savePattern({
+        space: bytes().toHex(),
+        entry: "main.tsx",
+        modules: new Map([["main.tsx", bytes(4)]]),
+      });
+      listener.connected(false);
+      listener.connected(true);
+      const query = decodeOutcomeQuery(sent[1]);
+      listener.receive(
+        encodeMessage({
+          kind: "refusal",
+          seq: 1n,
+          subId: 0,
+          requestId: query.requestId,
+          reason: "busy",
+          retryAfterMs: 70,
+        }),
+      );
+      advance(69);
+      expect(sent).toHaveLength(2);
+      advance(1);
+      listener.receive(
+        encodeSettled({
+          kind: "settled",
+          seq: 2n,
+          requestId: decodeOutcomeQuery(sent[2]).requestId,
+          state: { kind: "admitted" },
+        }),
+      );
+      advance(100);
+      listener.receive(
+        encodeSettled({
+          kind: "settled",
+          seq: 3n,
+          requestId: decodeOutcomeQuery(sent[3]).requestId,
+          state: {
+            kind: "not-recorded",
+            generation: 3n,
+            journalGapGen: 2n,
+            trimmedBeforeMs: 0n,
+          },
+        }),
+      );
+      await expect(saving).rejects.toThrow("Save outcome unknown");
+      expect(sent.map((b) => b[5])).toEqual([8, 24, 24, 24]);
+    } finally {
+      await host.close();
+    }
+  });
+
+  it("keeps the caller's SPACE-25 recovery ID even when the reply is lost", async () => {
+    const { key, binding } = fixture();
+    const sent: Bytes[] = [];
+    const socket = {
+      url: "ws://localhost",
+      readyState: WebSocket.OPEN,
+      send: (b: Bytes) => {
+        sent.push(b);
+      },
+      close() {},
+    } as WebSocket;
+    const deliver = (b: Bytes) =>
+      socket.onmessage!(
+        new MessageEvent("message", { data: b.slice().buffer }),
+      );
+    const opening = RowDriver.authenticate(
+      socket,
+      parseDid(key.did)!.toHex(),
+      key,
+      key.did,
+    );
+    deliver(
+      encodeControl({
+        kind: "challenge",
+        nonce: bytes(16),
+        identity: key.did,
+        time: 0n,
+        offers: ["base"],
+        requires: [],
+      }),
+    );
+    const open = decodeControl(sent[0]);
+    if (open.kind !== "open") throw new Error("Missing open");
+    const utf8 = (s: string) => new TextEncoder().encode(s);
+    deliver(attachSession(
+      encodeControl({
+        kind: "welcome",
+        principal: key.did,
+        expires: 60000n,
+        renewalNonce: bytes(16, 8),
+        retryWindowMs: 100n,
+        token: bytes(),
+        limits: { message: 65536, window: 50, eventsPerSecond: 1 },
+        serverSignature: key.sign(
+          Uint8Array.of(
+            ...utf8("cf-row/welcome\0"),
+            ...open.clientNonce,
+            ...utf8(key.did),
+          ),
+        ),
+      }),
+      {
+        ...binding,
+        sessionSlot: 0,
+        sessionAnchor: sessionAnchor(
+          key.did,
+          bytes(16),
+          open.clientNonce,
+          key.publicKey,
+        ),
+      },
+    ));
+    const driver = await opening;
+    const resolving = driver.resolve("cf://localhost/" + key.did + "/~space");
+    const instance = bytes(32, 3).toHex();
+    const plan = bytes(32, 5).toHex();
+    deliver(encodeResolution({
+      kind: "resolved",
+      seq: 1n,
+      requestId: 1,
+      result: {
+        kind: "found",
+        entity: instance,
+        space: parseDid(key.did)!.toHex(),
+        canonical: "cf://localhost/" + key.did + "/~space",
+        target: { kind: "instance", lineage: bytes().toHex(), plan },
+      },
+    }));
+    expect((await resolving).kind).toBe("found");
+    expect(await driver.spaceInstance()).toBe(instance);
+    const recovering = driver.recover(10n, () => true);
+    await Promise.resolve();
+    expect(sent.map((b) => b[5])).toEqual([14, 20, 41]);
+    const recovery = decodeSigned(sent[2]);
+    if (recovery.kind !== "event") throw new Error("Expected recovery event");
+    expect(recovery.planHash.toHex()).toBe(plan);
+    expect(recovery.target.instance.toHex()).toBe(instance);
+    const id = bytes(32, 15).toHex();
+    const call = driver.reviewSpace(
+      { instance: bytes().toHex(), planHash: bytes().toHex(), handler: 1 },
+      bytes(8),
+      () => Promise.resolve(true),
+      id,
+    );
+    await Promise.resolve();
+    expect(sent).toHaveLength(4);
+    socket.onclose!(new CloseEvent("close"));
+    await expect(recovering).rejects.toThrow();
+    await expect(call).rejects.toThrow();
+    const signed = decodeSigned(sent[3]);
+    if (signed.kind !== "event") throw new Error("Missing review");
+    expect(signed.clientEventId.toHex()).toBe(id);
+  });
+
+  it("CONN-26 and CLIENT-112 sign immediately, rotate and retain the predecessor", () => {
+    const { key, publicKey, binding, target, space } = fixture();
+    const sent: Bytes[] = [];
+    let slot = 0;
+    const sender = new Setter(
+      {
+        binding,
+        key,
+        generation: 7n,
+        nextSlot: () => ++slot,
+        nextSequence: () => 1n,
+        send: (m) => sent.push(m),
+      },
+      publicKey,
+      bytes(),
+      target,
+    );
+    sender.edit(bytes(1, 1), 1);
+    expect(sent).toHaveLength(1);
+    const event = decodeSigned(sent[0]);
+    expect(verify(event, binding, publicKey, space)).toBe(true);
+    expect(verify(event, { ...binding, sessionSlot: 1 }, publicKey, space))
+      .toBe(false);
+    expect(
+      verify(event, { ...binding, sessionAnchor: bytes() }, publicKey, space),
+    ).toBe(false);
+    if (event.kind !== "event") throw new Error("Missing immediate event");
+    expect(sender.pending).toHaveLength(1);
+    expect(sender.pending[0].sentGeneration).toBe(7n);
+    sender.settled(event.clientEventId);
+    sender.edit(bytes(1, 2), 2);
+    sender.edit(bytes(1, 3), 3);
+    const first = decodeMicro(sent[1], 3, binding.welcome.microMacKey);
+    const second = decodeMicro(sent[2], 3, binding.welcome.microMacKey);
+    expect(() => decodeMicro(sent[2], 3, bytes())).toThrow();
+    const head = stepHead(
+      stepHead(
+        initialHead(binding.sessionAnchor, first.opening!),
+        1,
+        first.stepBytes,
+      ),
+      2,
+      second.stepBytes,
+    );
+    const seal = decodeSigned(sent[3]);
+    if (seal.kind !== "seal") throw new Error("Missing seal");
+    expect(verify(seal, binding, publicKey, space, target)).toBe(true);
+    expect(seal.burst.chainHead).toEqual(head);
+    sender.edit(bytes(1, 4), 4);
+    sender.disconnect();
+    expect(
+      decodeMicro(sent[4], 3, binding.welcome.microMacKey).opening
+        ?.afterBurstId,
+    ).toEqual(seal.burst.burstId);
+    expect(sender.pending[0].sentGeneration).toBe(7n);
+    expect(sender.pending[0].coalescedArgument).toEqual(bytes(1, 3));
+    expect(sender.replay()).toEqual(seal.burst.burstId);
+    const replay = decodeSigned(sent[5]);
+    if (replay.kind !== "event") throw new Error("Missing standalone recovery");
+    expect(replay.clientEventId).toEqual(seal.burst.burstId);
+    expect(replay.arguments).toEqual(bytes(1, 3));
+    expect(verify(replay, binding, publicKey, space)).toBe(true);
+    sender.settled(seal.burst.burstId);
+    expect(sender.pending).toHaveLength(1);
+    sender.replay();
+    const successor = decodeSigned(sent[6]);
+    if (successor.kind !== "event") throw new Error("Missing successor");
+    expect(successor.afterBurstId).toEqual(replay.clientEventId);
+    expect(successor.dependencies.length).toBe(0);
+  });
+
+  it("CLIENT-112 re-signs the logical event on reconnect with its dependencies intact", () => {
+    const { key, publicKey, binding, space, target } = fixture();
+    const request = {
+      kind: "event" as const,
+      instance: target.instance.toHex(),
+      handler: 1,
+      arguments: bytes(5),
+      sessionValues: bytes(0),
+      createdAtMs: 50,
+      clientEventId: bytes(32, 4).toHex(),
+      space: parseDid(key.did)!.toHex(),
+      planHash: space.planHash.toHex(),
+      dependencies: [bytes(16, 6).toHex()],
+    };
+    const second = { ...binding, sessionSlot: 4, sessionAnchor: bytes(32, 9) };
+    const a = decodeSigned(
+      signInvocation(request, publicKey, binding, key, 3n, 0),
+    );
+    const b = decodeSigned(
+      signInvocation(request, publicKey, second, key, 1n, 0),
+    );
+    if (a.kind !== "event" || b.kind !== "event") {
+      throw new Error("Missing event");
+    }
+    expect(a.clientEventId).toEqual(b.clientEventId);
+    expect(a.dependencies.toHex()).toEqual(
+      "0100000010000000" + request.dependencies[0],
+    );
+    expect(a.dependencies).toEqual(b.dependencies);
+    expect(verify(a, second, publicKey, space)).toBe(false);
+    expect(verify(b, second, publicKey, space)).toBe(true);
+    expect(() => signInvocation(request, bytes(1952, 1), second, key, 1n, 0))
+      .toThrow();
+  });
+
+  it("SPACE-25 signs the reserved verb without a challenge and rejects another target", () => {
+    const { key, publicKey, binding, space } = fixture();
+    const proof = sign(
+      {
+        kind: "event",
+        sessionSlot: binding.sessionSlot,
+        requestId: 1,
+        spaceId: publicKey,
+        target: { instance: space.instance, handler: 1 },
+        authority: { kind: "space", surface: 1 },
+        createdAtMs: 42n,
+        eventSeq: 1n,
+        planHash: space.planHash,
+        arguments: bytes(12),
+        dependencies: bytes(0),
+        sessionScopeValues: bytes(0),
+        clientEventId: bytes(32),
+      },
+      binding.sessionAnchor,
+      key,
+    );
+    if (proof.kind !== "event") throw new Error("Expected event");
+    expect(verify(proof, binding, publicKey, space)).toBe(true);
+    expect(
+      verify(
+        { ...proof, target: { ...proof.target, instance: bytes(32, 4) } },
+        binding,
+        publicKey,
+        space,
+      ),
+    ).toBe(false);
+    expect(
+      verify({ ...proof, arguments: bytes(12, 7) }, binding, publicKey, space),
+    ).toBe(false);
+  });
+
+  function confirmedProjection() {
+    const labels = new ReviewLabels();
+    const row = bytes(32, 6);
+    const target = {
+      view: 1,
+      planHash: bytes().toHex(),
+      columns: new Map([["0", 2]]),
+      disclosed: { "0": "Room" },
+    };
+    const packet = (delta: boolean, column: number, label: number) => {
+      const w = new FrameWriter("payload");
+      w.u32(delta ? 1 : 0);
+      if (delta) w.u8(3);
+      w.u32(1);
+      w.u32(1);
+      w.u32(0);
+      w.u32(delta ? 1 : 2);
+      if (!delta) {
+        w.u8(3);
+        w.u32(0);
+        w.blob(bytes(1, 7));
+      }
+      w.u8(2);
+      w.bytes(row);
+      w.bool(!delta);
+      if (!delta) w.u32(0);
+      w.u32(1);
+      w.u32(column);
+      w.bool(true);
+      w.bool(false);
+      w.bool(false);
+      w.u32(1);
+      w.u32(delta ? 0 : 1);
+      w.blob(bytes(1, label));
+      w.u32(0);
+      return w.finish();
+    };
+    labels.apply(packet(false, 2, 1), false);
+    const pinned = labels.bindings(target)!;
+    const digest = snapshotDigest(pinned);
+    return { labels, packet, target, pinned, digest };
+  }
+
+  it("keeps confirmed review labels on window replies with and without a cursor", () => {
+    const { labels, packet, target, digest } = confirmedProjection();
+    const delta = packet(true, 3, 4);
+    for (const cursor of [undefined, bytes(32, 8)]) {
+      const change = new FrameWriter("payload");
+      change.bytes(delta);
+      change.bool(cursor !== undefined);
+      if (cursor) change.bytes(cursor);
+      change.u32(10);
+      const payload = change.finish();
+      const frame = decodeServerMessage(encodeMessage({
+        kind: "frame",
+        seq: 2n,
+        plans: bytes(0),
+        identifiers: bytes(0),
+        labels: bytes(0),
+        deltas: [{
+          subId: 1,
+          requestId: 12,
+          positions: { space: 2n },
+          delta: payload,
+        }],
+        outcomes: [],
+      }));
+      if (frame.kind !== "frame") throw new Error("Missing window reply");
+      labels.apply(frame.deltas[0].delta, true);
+      expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+      expect(() => labels.apply(payload.slice(0, -1), true)).toThrow();
+      expect(() => labels.apply(new Uint8Array([...payload, 0]), true))
+        .toThrow();
+    }
+  });
+
+  it("pins the disclosed column across unrelated edits and detects a label-only change", () => {
+    const { labels, packet, target, pinned, digest } = confirmedProjection();
+    labels.apply(packet(true, 3, 4), true);
+    expect(snapshotDigest(labels.bindings(target)!)).toEqual(digest);
+    labels.apply(packet(true, 2, 5), true);
+    expect(snapshotDigest(labels.bindings(target)!)).not.toEqual(digest);
+    expect(snapshotDigest(pinned)).toEqual(digest);
+  });
+
+  it("CLIENT-65 binds the disclosed labels, delivered sequence and inclusive render lifetime", () => {
+    const { key, publicKey, binding, target, space } = fixture();
+    const current = [{
+      name: bytes(1),
+      value: bytes(2),
+      label: bytes(1),
+      provenance: bytes(1),
+      threshold: bytes(1),
+    }];
+    const review: Review = {
+      kind: "review",
+      templateHash: bytes(),
+      actionNode: 1,
+      path: bytes(1),
+      instanceHandle: bytes(1),
+      rowHandle: bytes(1),
+      renderedPositions: bytes(8),
+      renderSeq: 5n,
+      snapshotDigest: snapshotDigest(current),
+      disclosesDigest: disclosesDigest(current),
+      inputsDigest: bytes(),
+    };
+    const event = sign(
+      {
+        kind: "event",
+        sessionSlot: 3,
+        requestId: 1,
+        spaceId: publicKey,
+        target,
+        authority: review,
+        createdAtMs: 100n,
+        eventSeq: 1n,
+        planHash: bytes(),
+        arguments: bytes(),
+        dependencies: bytes(0),
+        sessionScopeValues: bytes(0),
+        clientEventId: bytes(16),
+      },
+      binding.sessionAnchor,
+      key,
+    );
+    expect(verify(event, binding, publicKey, space)).toBe(true);
+    const delivery = {
+      expected: review,
+      renderedAtMs: 10n,
+      validityMs: binding.welcome.renderValidityMs,
+      actsFor: false,
+    };
+    expect(checkDelivery(delivery, review, 110n, current)).toBe("valid");
+    expect(checkDelivery(delivery, review, 111n, current)).toBe("stale-render");
+    expect(checkDelivery(delivery, { ...review, renderSeq: 6n }, 110n, current))
+      .toBe("invalid");
+    current[0].label[0] = 2;
+    expect(checkDelivery(delivery, review, 110n, current)).toBe("invalid");
+  });
+
+  it("VIEW-93 keeps trusted rows confirmed while pending edits survive reversion", () => {
+    const rows = new VisibleRows("a");
+    rows.provisional(1n, { rows: "ab" });
+    expect(rows.confirmed).toBe("a");
+    expect(rows.visible((r) => r + "c")).toBe("abc");
+    rows.provisional(2n);
+    expect(rows.visible((r) => r + "c")).toBe("ac");
+    expect(() => rows.sealed(1n)).toThrow();
+    rows.provisional(3n, { rows: "ad" });
+    rows.sealed(3n);
+    expect(rows.confirmed).toBe("ad");
+  });
+
+  it("CALL-10 holds uncertain actions across a restore gap and requires fresh review on a proven miss", async () => {
+    const store = new PendingEventsStore("d52", "principal", "tab", {
+      read: () => undefined,
+      write: () => {},
+    });
+    for (
+      const [id, gen, kind] of [
+        ["01", 1n, "unknowable"],
+        [
+          "02",
+          2n,
+          "fresh-gesture-required",
+        ],
+        ["03", undefined, "unknowable"],
+        ["04", 0n, "fresh-gesture-required"],
+      ] as const
+    ) {
+      store.track(
+        {
+          kind: "event",
+          clientEventId: id,
+          space: "aa",
+          instance: "bb",
+          handler: 1,
+          arguments: bytes(),
+          dependencies: [],
+          createdAtMs: 100,
+          sessionValues: bytes(0),
+          evidence: bytes(),
+        },
+        "Grant",
+        gen,
+      );
+      const result = await store.recover(
+        id,
+        () =>
+          Promise.resolve({
+            kind: "not-recorded",
+            trimmedBeforeMs: 100n,
+            ...(id === "04" ? {} : { generation: 3n, journalGapGen: 2n }),
+          }),
+      );
+      expect(result?.kind).toBe(kind);
+    }
+  });
+});

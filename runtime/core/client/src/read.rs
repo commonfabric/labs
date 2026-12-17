@@ -171,6 +171,23 @@ impl Client {
             )
             .await?;
         let reply = Described::decode(&bytes).ok_or("Expected described")?;
+        let (_, mut fields) = commonfabric_core_protocol::wire::Reader::message(&bytes)
+            .map_err(|_| "Invalid description")?;
+        fields.u64().map_err(|_| "Missing sequence")?;
+        if let Some(public) = fields
+            .optional_fields::<16>()
+            .map_err(|_| "Invalid description fields")?[15]
+        {
+            if commonfabric_core_identity::did_from_public_key(public.try_into()?).digest() != space
+            {
+                return Err("Invalid described space key".into());
+            }
+            let mut keys = self.space_keys.lock().unwrap();
+            if keys.len() >= 256 {
+                keys.pop_first();
+            }
+            keys.insert(space, public.to_vec());
+        }
         if let Some(plan) = plan {
             if reply.plan_hash != plan {
                 return Err(Failure(json!({"status":"plan-changed"})).into());
@@ -407,6 +424,14 @@ impl Client {
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((inbox, first))
         })
         .await??;
+        if let (ServerMessage::First(_), Some(generation)) =
+            ServerMessage::decode_positioned(&first)?
+        {
+            self.generations
+                .lock()
+                .unwrap()
+                .insert(space(address)?, generation);
+        }
         Ok(FollowHandle {
             address: address.clone(),
             id,

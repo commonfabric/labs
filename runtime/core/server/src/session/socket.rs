@@ -9,7 +9,7 @@ use crate::{
     protocol::{EventOutcome, FrameMessage, ReasonClass, Refusal, RefusalMessage, ServerMessage},
 };
 use commonfabric_core_abi::administration::{self, Options};
-use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe};
+use commonfabric_core_abi::describe::{DESCRIBE, DESCRIBED, Describe, Described};
 use commonfabric_core_abi::outcome_query::{OUTCOME, OutcomeQuery, SETTLED};
 use commonfabric_core_abi::resolve::{RESOLVE, RESOLVED, Resolve, Resolved, ResolvedMessage};
 use commonfabric_core_abi::session::{self, Closing, Control, Further, Refused, Routing as Route};
@@ -172,9 +172,25 @@ fn authenticate(
     if std::time::Instant::now() >= challenge.expires {
         return Err(invalid());
     }
-    let (lease, mut welcome) =
+    let (mut lease, mut welcome) =
         auth.deployment
             .open(&challenge.nonce, authority, open, route.reads_for)?;
+    let (_, fields) =
+        commonfabric_core_protocol::wire::Reader::message(bytes).map_err(|_| invalid())?;
+    if fields.optional_fields::<14>().map_err(|_| invalid())?[13].is_some() {
+        let binding = commonfabric_core_protocol::interaction::Session::decode(bytes)
+            .map_err(|_| invalid())?;
+        if binding.session_anchor != lease.interaction.session_anchor {
+            return Err(invalid());
+        }
+        lease.signed = true;
+    }
+    if lease.signed
+        && let Control::Welcome { offers, .. } = &mut welcome
+        && !offers.iter().any(|s| s == "d52")
+    {
+        offers.push("d52".into());
+    }
     if lease.presence.is_some()
         && let Control::Welcome { offers, .. } = &mut welcome
     {
@@ -315,6 +331,16 @@ fn resolved(request_id: u32, result: Resolved) -> Option<Vec<u8>> {
     .encode()
 }
 
+fn append_field(bytes: &mut Vec<u8>, tag: u8, field: &[u8]) {
+    let count = u32::from_le_bytes(bytes[18..22].try_into().unwrap());
+    bytes[18..22].copy_from_slice(&(count + 1).to_le_bytes());
+    bytes.push(tag);
+    bytes.extend((field.len() as u32).to_le_bytes());
+    bytes.extend(field);
+    let size = (bytes.len() - 10) as u32;
+    bytes[6..10].copy_from_slice(&size.to_le_bytes());
+}
+
 fn event_reply(id: &[u8], kind: Outcome) -> ServerMessage {
     ServerMessage::Frame(FrameMessage {
         seq: 1,
@@ -338,6 +364,124 @@ impl Drop for Routing {
 }
 
 impl Routing {
+    /// Check retry identity before spending a sequence number. An unsettled
+    /// predecessor or an expired render leaves the sequence available.
+    async fn signed_request(
+        &self,
+        verified: crate::lifecycle::interaction::VerifiedEvent,
+        sequences: &mut crate::lifecycle::interaction::Sequences,
+        number: u32,
+        seq: &mut u64,
+        outgoing: &mpsc::Sender<Packet>,
+    ) -> Result<Option<(Request, Options)>, End> {
+        use crate::lifecycle::interaction::Invocation;
+        let options = verified.options;
+        Ok(match verified.message {
+            Invocation::Save(save) => {
+                let commonfabric_core_abi::source::SourceMessage::SavePattern {
+                    request_id,
+                    ref space,
+                    ..
+                } = save
+                else {
+                    return Err(End::Protocol);
+                };
+                let recorded = self
+                    .state
+                    .directory
+                    .save_recorded(
+                        &self.peer,
+                        options.branch,
+                        space.as_slice().try_into().map_err(|_| End::Protocol)?,
+                        options.client_event_id.as_deref().ok_or(End::Protocol)?,
+                    )
+                    .await
+                    .map_err(|_| Closing::Restart)?;
+                if !recorded && !sequences.reserve(verified.ticket, None, request_id) {
+                    return Err(End::Protocol);
+                }
+                Some((Request::Source(save), options))
+            }
+            Invocation::Event(event, after) => {
+                let actor = self.peer.session.principal;
+                let directory = &self.state.directory;
+                let recorded = match options.branch {
+                    Some(branch) => directory.branch_recorded(&self.peer, branch, &event).await,
+                    None => directory.predecessor_settled(actor, &event, &event.client_event_id),
+                }
+                .map_err(|_| Closing::Restart)?;
+                let auth = &self.peer.verified;
+                let now = crate::lifecycle::now();
+                if !recorded
+                    && event.evidence.is_some()
+                    && (now
+                        .checked_sub(event.created_at_ms as u64)
+                        .is_none_or(|age| age > auth.validity)
+                        || verified.review.as_ref().is_some_and(|r| {
+                            auth.renders
+                                .lock()
+                                .ok()
+                                .and_then(|history| history.resolve(&event, r, now, auth.validity))
+                                .is_none()
+                        }))
+                {
+                    use commonfabric_core_protocol::interaction::{Failure, Reason};
+                    *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
+                    let bytes = Failure {
+                        session: number,
+                        seq: *seq,
+                        request_id: verified.request_id,
+                        client_event_id: event.client_event_id,
+                        reason: Reason::StaleRender,
+                    }
+                    .encode()
+                    .map_err(|_| End::Protocol)?;
+                    outgoing
+                        .send(Packet {
+                            number,
+                            bytes,
+                            closing: false,
+                        })
+                        .await
+                        .map_err(|_| Closing::Restart)?;
+                    return Ok(None);
+                }
+                if !recorded
+                    && let Some(after) = after
+                    && !self
+                        .state
+                        .directory
+                        .predecessor_settled(actor, &event, &after)
+                        .map_err(|_| Closing::Restart)?
+                {
+                    *seq = seq.checked_add(1).ok_or(Closing::Restart)?;
+                    let mut bytes =
+                        event_reply(&event.client_event_id, Outcome::Busy { retry_after_ms: 50 })
+                            .encode()
+                            .map_err(|_| End::Protocol)?;
+                    bytes[10..18].copy_from_slice(&seq.to_le_bytes());
+                    outgoing
+                        .send(Packet {
+                            number,
+                            bytes,
+                            closing: false,
+                        })
+                        .await
+                        .map_err(|_| Closing::Restart)?;
+                    return Ok(None);
+                }
+                if !recorded && !sequences.reserve(verified.ticket, Some(&event.client_event_id), 0)
+                {
+                    return Err(End::Protocol);
+                }
+                Some((
+                    Request::View(ClientMessage::Event(event), ReadOptions::default()),
+                    options,
+                ))
+            }
+        })
+    }
+
     async fn dispatch(
         &self,
         state: &Arc<HttpState>,
@@ -518,8 +662,13 @@ fn register(
     state: &Arc<HttpState>,
     lease: &Lease,
     session: SpaceSession,
-    verified: Verified,
+    mut verified: Verified,
 ) -> Option<Routing> {
+    verified.validity = lease.interaction.welcome.as_ref()?.render_validity_ms;
+    verified.interaction = Some((
+        lease.interaction.session_slot,
+        lease.interaction.session_anchor,
+    ));
     let (peer, output) = Peer::channel(
         (
             lease.public_id,
@@ -553,6 +702,43 @@ fn register(
     })
 }
 
+// The interaction codecs deliberately reject branch extensions. Recognize the
+// branch on a structurally valid burst so the writer can refuse just that edit.
+fn branch_burst(bytes: &[u8], slots: &mut BTreeMap<u16, [u8; 16]>) -> Option<Vec<u8>> {
+    use commonfabric_core_protocol::interaction::{Body, Micro, Signed};
+    let mut body = bytes
+        .strip_suffix(bytes.last_chunk::<8>()?)?
+        .strip_suffix(&[administration::BRANCH, 8, 0, 0, 0])?
+        .to_vec();
+    let len = u32::try_from(body.len().checked_sub(10)?).ok()?;
+    body[6..10].copy_from_slice(&len.to_le_bytes());
+    if body[5] == 39 {
+        let n = body.last_mut()?;
+        *n = n.checked_sub(1)?;
+        let frame = Micro::decode(&body).ok()?;
+        if let Some(open) = frame.opening {
+            slots.insert(frame.burst_slot, open.burst_id);
+        }
+        // A continuation carries only the session and burst slots. If the
+        // opening never arrived, use that pair to identify the rejection.
+        Some(match slots.get(&frame.burst_slot) {
+            Some(id) => id.to_vec(),
+            None => [
+                frame.session_slot.to_le_bytes(),
+                frame.burst_slot.to_le_bytes(),
+            ]
+            .concat(),
+        })
+    } else {
+        let count = body.last_chunk_mut::<4>()?;
+        *count = u32::from_le_bytes(*count).checked_sub(1)?.to_le_bytes();
+        let Body::Seal { burst, .. } = Signed::decode(&body).ok()?.body else {
+            return None;
+        };
+        Some(burst.burst_id.to_vec())
+    }
+}
+
 async fn run(
     state: Arc<HttpState>,
     number: u32,
@@ -563,6 +749,11 @@ async fn run(
     outgoing: mpsc::Sender<Packet>,
 ) -> Option<()> {
     let mut seq = 0u64;
+    let mut descriptions = BTreeMap::new();
+    let mut resolutions = BTreeMap::<u32, (_, Option<[u8; 32]>)>::new();
+    let mut burst_slots = BTreeMap::new();
+    let mut signed_session = lease.signed;
+    let mut sequences = crate::lifecycle::interaction::Sequences::default();
     let mut ended = lease.ended.clone();
     let mut waiting = None;
     let relay = routing.peer.presence.get().cloned();
@@ -580,6 +771,26 @@ async fn run(
                 _ = ended.changed() => return Err(ended.borrow().unwrap_or(Closing::Authority).into()),
                 packet=routing.next_packet()=> {
                     let mut bytes = packet.map_err(|reason| lease.live().err().unwrap_or(reason))?;
+                    sequences.delivered(&bytes);
+                    if bytes[5]==DESCRIBED && let Some(reply)=Described::decode(&bytes)
+                        && let Some(space)=descriptions.remove(&reply.request_id)
+                        && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)?{
+                        append_field(&mut bytes,16,&key);
+                    }else if bytes[5]==RESOLVED && let Some(reply)=ResolvedMessage::decode(&bytes)
+                        && let Some((space,instance))=resolutions.remove(&reply.request_id) {
+                        // An invitee already knows the opaque reserved instance. Release
+                        // only the signing coordinates, without granting interface access.
+                        let plan = state.directory.reserved_plan();
+                        if (matches!(reply.result, Resolved::Found{space:found,..} if found==space)
+                            || instance.is_some_and(|id|state.directory.invite_target(&routing.peer,space,id)))
+                            && let Some(key)=state.directory.public_key(space).map_err(|_|Closing::Restart)? {
+                            append_field(&mut bytes,16,&key);
+                            append_field(&mut bytes,17,&plan);
+                        }
+                    }else if bytes[5]==6 && let Ok(ServerMessage::Refusal(m))=ServerMessage::decode(&bytes){
+                        descriptions.remove(&m.request_id);
+                        resolutions.remove(&m.request_id);
+                    }
                     if let Err(reason) = lease.live() {
                         if let Ok((frame, _)) = FrameMessage::decode_batch(&bytes) {
                             waiting = frame.outcomes.into_iter().find_map(|reply| {
@@ -595,6 +806,10 @@ async fn run(
                     }
                     seq=seq.checked_add(1).ok_or(Closing::Restart)?;
                     bytes[10..18].copy_from_slice(&seq.to_le_bytes());
+                    if signed_session {
+                        let auth=&routing.peer.verified;
+                        auth.renders.lock().map_err(|_|Closing::Restart)?.delivered(&bytes,seq,crate::lifecycle::now(),auth.validity);
+                    }
                     bytes
                 }
                 msg=incoming.recv()=> {
@@ -606,17 +821,89 @@ async fn run(
                         }
                         continue;
                     }
-                    if bytes[5] == 17 {
+                    if matches!(bytes[5],39|40) {
+                        use commonfabric_core_protocol::interaction::{Micro,Signed,Body,Failure,Reason};
+                        lease.live()?;
+                        let binding=&lease.interaction;
+                        // A MAC authenticates a step, but only a checked coalescing
+                        // handler can release a projection. Never echo caller rows.
+                        signed_session=true;
+                        if let Some(id)=branch_burst(&bytes,&mut burst_slots) {
+                            let mut reply=event_reply(&id,crate::queue::rejected(ReasonClass::Invalid)).encode().map_err(|_|End::Protocol)?;
+                            seq=seq.checked_add(1).ok_or(Closing::Restart)?;
+                            reply[10..18].copy_from_slice(&seq.to_le_bytes());
+                            reply
+                        }else if bytes[5]==39 {
+                            let limits=binding.welcome.as_ref().ok_or(End::Protocol)?;
+                            let frame=Micro::verified(&bytes,binding.session_slot,&limits.micro_mac_key).map_err(|_|End::Protocol)?;
+                            let Some(open)=frame.opening else {continue};
+                            burst_slots.insert(frame.burst_slot,open.burst_id);
+                            let mut reply=event_reply(&open.burst_id,crate::queue::rejected(ReasonClass::Invalid)).encode().map_err(|_|End::Protocol)?;
+                            seq=seq.checked_add(1).ok_or(Closing::Restart)?;
+                            reply[10..18].copy_from_slice(&seq.to_le_bytes());
+                            reply
+                        } else {
+                            let seal=Signed::decode(&bytes).map_err(|_|End::Protocol)?;
+                            let Body::Seal{burst,..}=seal.body else {return Err(End::Protocol)};
+                            seq=seq.checked_add(1).ok_or(Closing::Restart)?;
+                            Failure{session:number,seq,request_id:seal.request_id,client_event_id:burst.burst_id.to_vec(),reason:Reason::ExpiredBurst(burst.burst_id)}
+                                .encode().map_err(|_|End::Protocol)?
+                        }
+
+                    } else if bytes[5] == 17 {
                         lease.live()?;
                         let Some(Control::Renew{signature})=Control::decode(&bytes) else {return Err(End::Protocol)};
                         lease.renew(&signature,state.auth.deployment.config.lifetime_ms)?.encode().ok_or(Closing::Restart)?
                     } else {
-                        if let Some((request,extensions))=request(&bytes,&lease.authority)? {
+                        let decoded = if matches!(bytes[5],41|42) {
+                            signed_session=true;
+                            lease.live()?;
+                            let verified=sequences.event(&lease,&state.directory,&bytes).ok_or(End::Protocol)?;
+                            routing.signed_request(verified, &mut sequences, number, &mut seq, &outgoing).await?
+                        } else {
+                            let decoded=request(&bytes,&lease.authority)?;
+                            if signed_session && matches!(&decoded,
+                                Some((Request::View(ClientMessage::Event(_),_),_))
+                                | Some((Request::Source(SourceMessage::SavePattern{..}),Options{check:false,..}))
+                            ) {
+                                return Err(End::Protocol);
+                            }
+                            if let Some((Request::View(ClientMessage::Event(event),_),_))=&decoded
+                                && event.evidence.as_deref().is_some_and(|b|commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()) {
+                                return Err(End::Protocol)
+                            }
+                            decoded
+                        };
+                        if let Some((request,extensions))=decoded {
                             if let Request::View(ClientMessage::Event(event), _) = &request {
                                 waiting = Some(event.client_event_id.clone());
                             }
                             lease.live()?;
+                            if let Request::View(m,_) = &request {
+                                routing.peer.verified.renders.lock().map_err(|_|Closing::Restart)?.request(m);
+                            }
+                            let genesis=match &request{
+                                Request::Create(m)=>Some(m.genesis.clone()),
+                                Request::Resolve(m,Some(address)) if signed_session && address.tokens().is_empty() && Resolve::requests_coordinates(&bytes) => {
+                                    if resolutions.len() >= 1024 { return Err(End::Protocol) }
+                                    if let Some(space)=address.space().and_then(crate::auth::parse_did) {
+                                        let instance=match address.entity() {
+                                            Some(commonfabric_core_address::Entity::Row(id))=>Some(*id),
+                                            _=>None
+                                        };
+                                        resolutions.insert(m.request_id,(space.digest(),instance));
+                                    }
+                                    None
+                                }
+                                Request::Describe(m) if signed_session => {
+                                    if descriptions.len() >= 1024 { return Err(End::Protocol) }
+                                    descriptions.insert(m.request_id, m.space);
+                                    None
+                                }
+                                _=>None
+                            };
                             routing.dispatch(&state, &lease, request, extensions).await?;
+                            if let Some(g)=genesis{state.directory.remember_genesis(&g).map_err(|_|Closing::Restart)?;}
                             waiting = None;
                         }
                         continue;
@@ -721,12 +1008,20 @@ async fn write(
     limit: Option<u32>,
     bytes: Vec<u8>,
 ) -> Option<()> {
-    let bytes = Route {
-        session: number,
-        max_sessions: limit,
-        ..Default::default()
-    }
-    .attach(bytes)?;
+    let bytes = if bytes.get(5) == Some(&43) {
+        let failure = commonfabric_core_protocol::interaction::Failure::decode(&bytes).ok()?;
+        if failure.session != number {
+            return None;
+        }
+        bytes
+    } else {
+        Route {
+            session: number,
+            max_sessions: limit,
+            ..Default::default()
+        }
+        .attach(bytes)?
+    };
     timeout(WRITE_DEADLINE, socket.send(Message::Binary(bytes.into())))
         .await
         .ok()?
@@ -749,11 +1044,14 @@ async fn multiplex(
     let mut opened = Some(first);
     let result = async {
         loop {
-            if let Some((lease,(session,verified,kind),welcome)) = opened.take() {
+            if let Some((mut lease,(session,verified,kind),welcome)) = opened.take() {
                 let number = next;
                 next = next.checked_add(1)?;
+                lease.interaction.session_slot = number.try_into().ok()?;
                 let routing = register(state,&lease,session,verified)?;
-                write(socket, number, Some(limit), welcome.encode_with_presence(lease.presence)?).await?;
+                let bytes = welcome.encode_with_presence(lease.presence)?;
+                let bytes = if lease.signed {lease.interaction.attach(&bytes).ok()?} else {bytes};
+                write(socket, number, Some(limit), bytes).await?;
                 let (tx, rx) = mpsc::channel(32);
                 let worker = workers.spawn(run(state.clone(), number, lease, kind, routing, rx, outgoing.clone()));
                 sessions.insert(number, (tx, worker));
@@ -790,6 +1088,7 @@ async fn multiplex(
                 return write(socket, 0, None, end_message(End::Protocol)?).await;
             };
             if kind > session::FURTHER
+                && !matches!(kind,39..=42)
                 && kind != commonfabric_core_abi::collaborative::ROOM
                 && kind != commonfabric_core_protocol::presence::PRESENT
             {
@@ -800,7 +1099,7 @@ async fn multiplex(
                 session::FURTHER => {
                     if Further::decode(&bytes).is_none() || pending.is_some() {
                         invalid()
-                    } else if sessions.len() >= limit as usize {
+                    } else if sessions.len() >= limit as usize || next > u16::MAX.into() {
                         refuse(Refused::Unavailable, vec![])
                     } else if let Some(challenge) = auth.challenge() {
                         let response = auth.deployment.challenge(challenge.nonce);
@@ -824,9 +1123,16 @@ async fn multiplex(
                     }
                 }
                 _ => {
-                    let Some(Route {
-                        session: number, ..
-                    }) = Route::decode(&bytes)
+                    // Interaction envelopes carry a key slot in the fixed prefix.
+                    // Appending another session route would change the micro MAC.
+                    let route = match kind {
+                        39..=42 => {
+                            let offset=if kind==39 {10} else {14};
+                            bytes.get(offset..offset+2).map(|v| u32::from(u16::from_le_bytes([v[0],v[1]])))
+                        }
+                        _ => Route::decode(&bytes).map(|route|route.session)
+                    };
+                    let Some(number) = route
                     else {
                         return write(socket, 0, None, end_message(End::Protocol)?).await;
                     };

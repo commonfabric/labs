@@ -4,6 +4,7 @@ import { hmac } from "@noble/hashes/hmac.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 
 import {
+  didFromDigest,
   didFromPublicKey,
   type SigningKey,
   verifyPrincipalSignature,
@@ -14,6 +15,17 @@ import {
   FrameWriter,
   readEnvelope,
 } from "../protocol/binary.ts";
+import {
+  lockModes,
+  writeAdministration,
+  writeBundle,
+} from "../protocol/source.ts";
+import type {
+  EventMessage,
+  OutcomeQuery,
+  SavePattern,
+} from "../protocol/messages.ts";
+import { projectionEdits } from "../protocol/rows.ts";
 import { decodeControl } from "../protocol/session.ts";
 
 function check(ok: boolean): asserts ok {
@@ -41,6 +53,13 @@ function payload(write: (w: FrameWriter) => void) {
   write(w);
   return w.finish();
 }
+/** Encodes the same ordered identifier list used by an event. */
+function dependencyBytes(ids: readonly string[]) {
+  if (!ids.length) return new Uint8Array();
+  check(new Set(ids).size === ids.length);
+  return payload((w) => w.list([...ids], (id) => w.identifier(id)));
+}
+
 function short(w: FrameWriter, n: number) {
   check(Number.isInteger(n) && n >= 0 && n <= 65535);
   w.u8(n & 255);
@@ -137,6 +156,15 @@ export function decodeSession(bytes: Bytes): Session {
 export function attachSession(control: Bytes, session: Session) {
   const { kind, body } = readEnvelope(control);
   check(kind === (session.welcome ? 15 : 14));
+  const decoded = decodeControl(control);
+  if (decoded.kind === "welcome" && decoded.interaction) {
+    const bound = decodeSession(control);
+    check(
+      same(bound.sessionAnchor, session.sessionAnchor) &&
+        bound.sessionSlot === session.sessionSlot,
+    );
+    return control;
+  }
   const r = new FrameReader(body, "payload");
   const w = new FrameWriter();
   w.u8(kind);
@@ -330,6 +358,7 @@ export interface LiveBurst extends Burst {
   chainHead: Bytes;
 }
 export interface ReplayBurst extends Burst {
+  sentGeneration?: bigint;
   kind: "replay";
   target: Target;
   coalescedArgument: Bytes;
@@ -833,4 +862,255 @@ export function checkDelivery(
       same(disclosesDigest(current), evidence.disclosesDigest)
     ? "valid"
     : "invalid";
+}
+
+/** Verifies the assigned slot and both nonces before installing transport keys. */
+export function checkedWelcome(bytes: Bytes, slot: number, anchor: Bytes) {
+  const binding = decodeSession(bytes);
+  check(
+    binding.welcome !== undefined && binding.sessionSlot === slot &&
+      same(anchor, binding.sessionAnchor),
+  );
+  return binding;
+}
+
+interface ReviewRow {
+  label?: Bytes;
+  columns: Map<number, readonly Bytes[]>;
+}
+
+interface ReviewWindow {
+  view: number;
+  label?: Bytes;
+  rows: Map<string, ReviewRow>;
+}
+
+/** Keeps confirmed labels across incremental edits until focus pins a review. */
+export class ReviewLabels {
+  readonly #windows = new Map<string, ReviewWindow>();
+
+  /** Applies label-only edits as well as replacements and removals. */
+  apply(bytes: Bytes, delta: boolean) {
+    if (!delta) this.#windows.clear();
+    if (!bytes.length) return;
+    for (const { view, slot, edits } of projectionEdits(bytes, delta)) {
+      const key = view + "/" + slot;
+      const window: ReviewWindow = this.#windows.get(key) ??
+        { view, rows: new Map() };
+      this.#windows.set(key, window);
+      for (const edit of edits) {
+        if (edit.kind === "existence") window.label = edit.label.slice();
+        if (edit.kind === "remove") window.rows.delete(edit.id);
+        if (edit.kind !== "update" || edit.support !== undefined) continue;
+        const row: ReviewRow = window.rows.get(edit.id) ??
+          { columns: new Map() };
+        if (edit.label) row.label = edit.label.slice();
+        for (const [column, field] of edit.fields) {
+          if (field) {
+            row.columns.set(
+              column,
+              field.labels.map((label) => label.slice()),
+            );
+          } else row.columns.delete(column);
+        }
+        window.rows.set(edit.id, row);
+      }
+    }
+  }
+
+  /** Copies only the mounted row's disclosed fields into the gesture. */
+  bindings(
+    target: {
+      view: number;
+      owningRow?: string;
+      columns: ReadonlyMap<string, number>;
+      disclosed: Record<string, string>;
+      planHash: string;
+    },
+  ): Binding[] | undefined {
+    if (!target.columns.size) return [];
+    for (const window of this.#windows.values()) {
+      if (window.view !== target.view || !window.label) continue;
+      const id = target.owningRow ??
+        (window.rows.size === 1 ? window.rows.keys().next().value : undefined);
+      if (!id) continue;
+      const row = window.rows.get(id);
+      if (!row?.label) continue;
+      const result: Binding[] = [];
+      for (const [name, column] of target.columns) {
+        const labels = row.columns.get(column);
+        if (!labels) return;
+        const records = [window.label, row.label, ...labels];
+        result.push({
+          name: text.encode(name),
+          value: text.encode(target.disclosed[name]),
+          threshold: Uint8Array.fromHex(target.planHash),
+          label: payload((w) => {
+            for (const record of records) w.blob(record);
+          }),
+          provenance: payload((w) => {
+            w.u32(window.view);
+            w.bytes(Uint8Array.fromHex(id));
+            w.u32(column);
+          }),
+        });
+      }
+      return result;
+    }
+  }
+}
+
+/** Binds a shell confirmation to the confirmed delivery that supplied the action. */
+export function templateEvidence(
+  render: { seq: bigint; bindings: Binding[] },
+  sub: { subId: number; view: number },
+  positions: { space: bigint; user?: bigint },
+  proof: Bytes,
+  json: string,
+) {
+  const e = JSON.parse(json);
+  const inputs = Object.entries<string>(e.user_inputs).map(([k, v]) => ({
+    name: text.encode(k),
+    value: text.encode(v),
+    label: new Uint8Array(),
+    provenance: new Uint8Array(),
+    threshold: new Uint8Array(),
+  }));
+  const evidence: Review = {
+    kind: "review",
+    templateHash: Uint8Array.fromHex(e.template_hash),
+    actionNode: Number(e.action_node),
+    path: payload((w) => {
+      w.u32(sub.subId);
+      w.u32(sub.view);
+      w.bytes(proof);
+    }),
+    instanceHandle: Uint8Array.fromHex(e.instance),
+    rowHandle: Uint8Array.fromHex(e.owning_row),
+    renderedPositions: payload((w) => {
+      w.u64(positions.space);
+      if (positions.user !== undefined) w.u64(positions.user);
+    }),
+    renderSeq: render.seq,
+    snapshotDigest: snapshotDigest(render.bindings),
+    disclosesDigest: disclosesDigest(render.bindings),
+    inputsDigest: disclosesDigest(inputs),
+  };
+  return payload((w) => {
+    w.u8(2);
+    w.u64(BigInt(e.gesture_time));
+    w.u8(1);
+    w.bytes(review(evidence, false));
+  });
+}
+
+/** Signs the logical invocation at send time, including after session replacement. */
+export function signInvocation(
+  request: EventMessage,
+  spaceId: Bytes,
+  binding: Session,
+  key: SigningKey,
+  eventSeq: bigint,
+  requestId: number,
+  reviewedSpace = false,
+) {
+  if (
+    !request.planHash || (reviewedSpace && !!request.evidence) ||
+    didFromPublicKey(spaceId) !==
+      didFromDigest(Uint8Array.fromHex(request.space))
+  ) throw new Error("Invalid signed event target");
+  let authority: Event["authority"] = reviewedSpace
+    ? { kind: "space", surface: 1 }
+    : { kind: "ordinary" };
+  let createdAtMs = BigInt(request.createdAtMs);
+  if (request.evidence) {
+    const r = new FrameReader(request.evidence, "payload");
+    check(r.u8() === 2);
+    createdAtMs = r.u64();
+    authority = readAuthority(r);
+    check(authority.kind === "review");
+    r.end();
+  }
+  return encodeSigned(sign(
+    {
+      kind: "event",
+      spaceId,
+      sessionSlot: binding.sessionSlot,
+      requestId,
+      eventSeq,
+      createdAtMs,
+      clientEventId: Uint8Array.fromHex(request.clientEventId),
+      branch: request.branch,
+      planHash: Uint8Array.fromHex(request.planHash),
+      target: {
+        instance: Uint8Array.fromHex(request.instance),
+        handler: request.handler,
+        owningRow: request.owningRow,
+      },
+      arguments: request.arguments,
+      sessionScopeValues: request.sessionValues,
+      dependencies: dependencyBytes(request.dependencies),
+      authority,
+    },
+    binding.sessionAnchor,
+    key,
+  ));
+}
+
+/** Addresses the installation receipt independently of the source request ID. */
+export function saveOutcomeQuery(
+  requestId: number,
+  space: string,
+  clientEventId: string,
+): OutcomeQuery {
+  return {
+    kind: "outcome",
+    requestId,
+    space,
+    clientEventId,
+    target: sha256(text.encode("cf-save-v2\0")).toHex(),
+  };
+}
+
+/** Signs the same source ABI fields consumed by the installation writer. */
+export function signSave(
+  request: SavePattern,
+  spaceId: Bytes,
+  binding: Session,
+  key: SigningKey,
+  eventSeq: bigint,
+  createdAtMs = BigInt(Date.now()),
+) {
+  if (
+    request.check || !request.clientEventId ||
+    didFromPublicKey(spaceId) !==
+      didFromDigest(Uint8Array.fromHex(request.space))
+  ) throw new Error("Invalid signed save target");
+  const fields: [number, Bytes][] = [];
+  writeAdministration(request, fields);
+  const field = (tag: number) =>
+    fields.find(([id]) => id === tag)?.[1] ?? new Uint8Array();
+  return encodeSigned(sign(
+    {
+      kind: "save",
+      requestId: request.requestId,
+      sessionSlot: binding.sessionSlot,
+      spaceId,
+      eventSeq,
+      createdAtMs,
+      clientEventId: Uint8Array.fromHex(request.clientEventId),
+      branch: request.branch,
+      bundle: payload((w) => writeBundle(w, request.bundle)),
+      compileOptions: cat(
+        Uint8Array.of(lockModes.indexOf(request.lockMode)),
+        field(14),
+      ),
+      expectedPlanHash: request.expectedPlanHash
+        ? Uint8Array.fromHex(request.expectedPlanHash)
+        : undefined,
+      condition: field(7),
+    },
+    binding.sessionAnchor,
+    key,
+  ));
 }

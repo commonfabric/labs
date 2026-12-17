@@ -40,6 +40,28 @@ fn request(bytes: &[u8]) -> Option<u32> {
     (id != 0).then_some(id)
 }
 
+/// Scopes a concrete event target to one branch for CALL-18 recovery.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn branch_target(target: [u8; 32], id: u64) -> [u8; 32] {
+    commonfabric_core_ir::bundle::content_hash(&[target.as_slice(), &id.to_le_bytes()].concat())
+}
+
+/// The full installation receipt includes the lock at the committed revision.
+/// Keep its lookup distinct from the plan-only save receipt.
+pub fn installation_target(branch: Option<u64>) -> [u8; 32] {
+    let mut target = *b"cf-install-receipt-v2\0\0\0\0\0\0\0\0\0\0\0";
+    if let Some(id) = branch {
+        target[23] = 1;
+        target[24..].copy_from_slice(&id.to_le_bytes());
+    }
+    target
+}
+
+pub fn installation_branch(target: [u8; 32]) -> Option<Option<u64>> {
+    let branch = (target[23] == 1).then(|| u64::from_le_bytes(*target.last_chunk().unwrap()));
+    (target == installation_target(branch)).then_some(branch)
+}
+
 impl OutcomeQuery {
     pub fn encode(&self) -> Option<Vec<u8>> {
         if self.request_id == 0 {

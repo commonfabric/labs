@@ -13,12 +13,112 @@ use crate::{
 use commonfabric_core_abi::space::{decode_evidence, read_arguments, space_verb};
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::space_instance::{
-    AdminError, Call, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId,
+    AdminError, Call, Installation, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId, Subject,
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
 use commonfabric_core_store::{events::EventTarget, log::EventOutcome, schema::Value};
 
+impl super::Directory {
+    pub(crate) async fn branch_recorded(
+        &self,
+        peer: &Peer,
+        branch: u64,
+        event: &EventMessage,
+    ) -> HostResult<bool> {
+        let space = event.space.as_slice().try_into()?;
+        if !peer.verified.covers(&space) {
+            return Ok(false);
+        }
+        let mut turn = self.shared.turn(space).await;
+        turn.slot.wake(&self.shared, space)?;
+        let Some(live) = turn
+            .slot
+            .live
+            .as_ref()
+            .filter(|l| l.can_read_branch_receipt(peer, branch))
+        else {
+            return Ok(false);
+        };
+        let actor = peer.session.principal;
+        let target = EventTarget {
+            instance: event.instance.as_slice().try_into()?,
+            handler: event.handler,
+            owning_row: event
+                .owning_row
+                .as_deref()
+                .map(TryInto::try_into)
+                .transpose()?,
+        };
+        if target == live.target(SpaceVerbId::Remove as u32) {
+            return Ok(live
+                .branch_receipt(actor, branch, &event.client_event_id)
+                .map_err(|_| "Branch lookup failed")?
+                .is_some());
+        }
+        Ok(live
+            .core
+            .branch_receipt(actor, branch, target, &event.client_event_id)
+            .map_err(|_| "Branch lookup failed")?
+            .is_some())
+    }
+
+    /// A duplicate install has no sequence cost, even after the window moves.
+    pub(crate) async fn save_recorded(
+        &self,
+        peer: &Peer,
+        branch: Option<u64>,
+        space: [u8; 32],
+        event: &[u8],
+    ) -> HostResult<bool> {
+        if !peer.verified.covers(&space)
+            || peer.verified.bounded()
+            || !peer.verified.permits(super::views::LINEAGE.0, "save")
+        {
+            return Ok(false);
+        }
+        let mut turn = self.shared.turn(space).await;
+        turn.slot.wake(&self.shared, space)?;
+        if let Some(id) = branch
+            && let Some(live) = turn.slot.live.as_ref()
+        {
+            return Ok(live.branch_install(peer, id, event)?.is_some());
+        }
+        Ok(turn.slot.live.as_ref().is_some_and(|live| {
+            matches!(
+                live.core.saved_receipt(peer.session.principal, event),
+                Ok(Some(_)) | Err(AdminError::Save(_))
+            )
+        }))
+    }
+}
+
 impl Live {
+    // Branch admission is shared by the owners. Each receipt lookup also
+    // matches the session principal against the actor recorded on the event.
+    fn admits_branch_receipts(&self, peer: &Peer) -> bool {
+        peer.access(self).is_some_and(|role| role.is_owner())
+            && peer.verified.owner_metadata()
+            && peer.verified.live(now()).is_ok()
+    }
+
+    pub(super) fn can_read_branch_receipt(&self, peer: &Peer, id: u64) -> bool {
+        self.admits_branch_receipts(peer)
+            && self
+                .core
+                .branch_ids(peer.session.principal)
+                .is_ok_and(|mut ids| ids.any(|branch| branch == id))
+    }
+
+    fn undisclosed(&self, key: Retry) -> SettledState {
+        SettledState::Found(call::Outcome {
+            observation: None,
+            event: Some(key.event.to_vec()),
+            request: None,
+            generation: self.generation,
+            disposition: call::Disposition::Undisclosed,
+        })
+    }
+
     fn target(&self, handler: u32) -> EventTarget {
         EventTarget {
             instance: self.instance,
@@ -64,6 +164,77 @@ impl Live {
     }
 
     pub(super) fn lookup(&mut self, key: Retry, peer: &Peer) -> HostResult<SettledState> {
+        let install = commonfabric_core_protocol::outcome_query::installation_branch(key.target);
+        if (install.is_some() || key.target == content_hash(b"cf-save-v2\0"))
+            && !peer.verified.bounded()
+            && peer.verified.permits(super::views::LINEAGE.0, "save")
+        {
+            let actor = peer.session.principal;
+            let receipt = if let Some(Some(id)) = install {
+                if !self.can_read_branch_receipt(peer, id) {
+                    return Ok(self.undisclosed(key));
+                }
+                self.core.branch_installation(actor, id, &key.event)
+            } else {
+                self.core
+                    .saved_receipt(actor, &key.event)
+                    .and_then(|receipt| {
+                        receipt
+                            .map(|saved| {
+                                let (lock, imports) = if install.is_some() {
+                                    self.core.save_files(actor, saved)?
+                                } else {
+                                    Default::default()
+                                };
+                                Ok(Installation {
+                                    saved,
+                                    lock,
+                                    imports,
+                                })
+                            })
+                            .transpose()
+                    })
+            };
+            let disposition = match receipt {
+                Ok(Some(Installation {
+                    saved,
+                    lock,
+                    imports,
+                })) => {
+                    let bytes = if install.is_some() {
+                        self.installation_reply(key.event, saved, lock, imports)?
+                    } else {
+                        saved.plan_hash.0.to_vec()
+                    };
+                    Some(call::Disposition::Committed {
+                        positions: call::Positions {
+                            space: saved.position,
+                            user: None,
+                        },
+                        result: call::Shown::Value(call::Value::Bytes(bytes)),
+                        minted: vec![],
+                    })
+                }
+                Err(AdminError::Save(reason)) => Some(call::Disposition::Refused {
+                    reason: call::Reason::new(reason.class()),
+                }),
+                Ok(None) => None,
+                Err(AdminError::Refused(_)) => Some(call::Disposition::Undisclosed),
+                Err(_) => return Err("Cannot read installation receipt".into()),
+            };
+            if let Some(disposition) = disposition {
+                let mut receipt = call::Outcome {
+                    observation: None,
+                    event: Some(key.event.to_vec()),
+                    request: None,
+                    generation: self.generation,
+                    disposition,
+                };
+                peer.verified
+                    .bind_observation(&mut receipt, Default::default());
+                return Ok(SettledState::Found(receipt));
+            }
+        }
         for handler in SPACE_VERBS.into_iter().map(|(_, v)| v as u32).chain(
             commonfabric_core_exec::space_instance::following::VERBS
                 .iter()
@@ -78,6 +249,7 @@ impl Live {
                 )?
             {
                 let mut receipt = receipt;
+                receipt.generation = self.generation;
                 if !peer.verified.owner_metadata() {
                     receipt.disposition = call::Disposition::Undisclosed;
                 }
@@ -85,23 +257,131 @@ impl Live {
                 return Ok(SettledState::Found(receipt));
             }
         }
-        self.application
-            .receipts
-            .query_in(self.core.store(), key, &peer.verified)
+        let mut state =
+            self.application
+                .receipts
+                .query_in(self.core.store(), key, &peer.verified)?;
+        if let SettledState::Found(r) = &mut state {
+            r.generation = self.generation;
+        }
+        let SettledState::NotRecorded { trimmed_before_ms } = state else {
+            return Ok(state);
+        };
+        // Remove is the only space verb admitted on a branch. Match its
+        // target before opening an image and its sender before reporting
+        // even an undisclosed outcome (CALL-20).
+        let remove = SpaceVerbId::Remove as u32;
+        let target = EventMessage::target_for(self.instance, remove, None);
+        let actor = peer.session.principal;
+        let admitted = self.admits_branch_receipts(peer);
+        let owner = if admitted {
+            actor
+        } else {
+            self.journal_owner()?
+        };
+        let mut branches = self
+            .core
+            .branch_ids(owner)
+            .map_err(|_| "Cannot list branches")?;
+        if let Some(id) = branches.find(|&id| {
+            commonfabric_core_protocol::outcome_query::branch_target(target, id) == key.target
+        }) && let Some(mut receipt) = self
+            .removal_receipt(owner, actor, id, &key.event)
+            .map_err(|_| "Cannot read branch receipt")?
+        {
+            if !admitted {
+                return Ok(self.undisclosed(key));
+            }
+            receipt.generation = self.generation;
+            self.space_observation(peer, remove, &mut receipt)?;
+            return Ok(SettledState::Found(receipt));
+        }
+        if let Some(path) = super::restore::location(self.core.store().path())? {
+            if self.generation > 0
+                && let Some((target, mut receipt)) = super::restore::restored_receipt(&path, key)?
+            {
+                let instance = *target.first_chunk::<32>().ok_or("Invalid journal target")?;
+                receipt.generation = self.generation;
+                receipt.event = Some(key.event.to_vec());
+                if instance == self.instance {
+                    let handler = u32::from_le_bytes(target[32..].try_into()?);
+                    if !peer.verified.owner_metadata() {
+                        receipt.disposition = call::Disposition::Undisclosed;
+                    }
+                    self.space_observation(peer, handler, &mut receipt)?;
+                } else {
+                    if target
+                        == (EventTarget {
+                            instance,
+                            handler: commonfabric_core_abi::collaborative::EDIT,
+                            owning_row: None,
+                        })
+                        .encode()
+                    {
+                        crate::exec_core::hide_version(&mut receipt);
+                    }
+                    self.application.receipts.deliver_in(
+                        self.core.store(),
+                        &peer.verified,
+                        instance,
+                        content_hash(&target),
+                        &mut receipt,
+                    )?;
+                }
+                return Ok(SettledState::Found(receipt));
+            }
+            let gap = super::restore::checkpoint_state(&path)?.journal_gap_gen;
+            if gap != 0 || self.generation > 0 {
+                return Ok(SettledState::NotRecordedWithRestore {
+                    trimmed_before_ms,
+                    restore: commonfabric_core_protocol::outcome_query::RestoreGeneration {
+                        generation: self.generation,
+                        journal_gap_gen: (gap != 0).then_some(gap),
+                    },
+                });
+            }
+        }
+        Ok(state)
+    }
+
+    // The host needs a current owner to read the private journal when
+    // the sender has lost branch admission (CALL-21).
+    fn journal_owner(&self) -> HostResult<PrincipalId> {
+        self.core
+            .store()
+            .members()
+            .snapshot()
+            .ok_or("Cannot read members")?
+            .into_iter()
+            .find_map(|entry| match entry.member.subject {
+                Subject::Principal(id) if entry.member.role.is_owner() => Some(id),
+                _ => None,
+            })
+            .ok_or_else(|| "Missing space owner".into())
     }
 
     fn branch_receipt(
         &self,
         actor: PrincipalId,
         id: u64,
-        m: &EventMessage,
+        event: &[u8],
     ) -> Result<Option<call::Outcome>, AdminError> {
-        let (_, events) = self.core.branch_image(actor, id)?;
+        self.removal_receipt(actor, actor, id, event)
+    }
+
+    fn removal_receipt(
+        &self,
+        owner: PrincipalId,
+        actor: PrincipalId,
+        id: u64,
+        event: &[u8],
+    ) -> Result<Option<call::Outcome>, AdminError> {
+        let (_, events) = self.core.branch_image(owner, id)?;
         Ok(events.into_iter().find_map(|e| {
             if e.target == b"cf-space/remove"
                 && e.principal == actor.0
                 && let EventOutcome::Invocation { receipt, .. } = e.outcome
-                && receipt.event.as_ref() == Some(&m.client_event_id)
+                && receipt.event.as_deref() == Some(event)
             {
                 Some(*receipt)
             } else {
@@ -133,7 +413,7 @@ impl Live {
                 return Ok(rejected(ReasonClass::NotFound));
             }
             if let Some(r) = self
-                .branch_receipt(actor, id, m)
+                .branch_receipt(actor, id, &m.client_event_id)
                 .map_err(|_| "Cannot read branch receipt")?
             {
                 return Ok(Outcome::Receipt(Box::new(r)));
@@ -185,6 +465,12 @@ impl Live {
                 refusal?
             }
         };
+        if branch.is_none()
+            && matches!(m.handler, 1..=8 | 19 | 20)
+            && matches!(receipt.disposition, call::Disposition::Committed { .. })
+        {
+            super::restore::capture(self.core.store(), self.instance)?;
+        }
         self.position = self
             .core
             .store()
@@ -221,9 +507,51 @@ impl Live {
             1..=5 | 7 => {
                 let evidence = m.evidence.as_deref().and_then(decode_evidence);
                 let verb = space_verb(m.handler, &m.arguments).ok_or(invalid)?;
+                if evidence.is_none()
+                    && m.evidence.as_deref().is_some_and(|b| {
+                        commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()
+                    })
+                {
+                    let proof = self.signed_space(peer, m, verb.id(), verb.args_digest(), time)?;
+                    return Ok(self.core.invoke(
+                        &proof,
+                        session,
+                        key,
+                        verb,
+                        Some(&proof.evidence()),
+                        time,
+                    )?);
+                }
                 Ok(self
                     .core
                     .invoke(&ReviewCrypto, session, key, verb, evidence.as_ref(), time)?)
+            }
+            6 if m.evidence.as_deref().is_some_and(|b| {
+                commonfabric_core_protocol::interaction::Signed::decode(b).is_ok()
+            }) =>
+            {
+                let args = read_arguments(&m.arguments).ok_or(invalid)?;
+                let Some(Value::Bytes(bytes)) = args.get(&1).filter(|_| args.len() == 1) else {
+                    return Err(invalid.into());
+                };
+                let position =
+                    u64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| invalid)?);
+                let proof = self.signed_space(
+                    peer,
+                    m,
+                    SpaceVerbId::Recover,
+                    content_hash(&m.arguments),
+                    time,
+                )?;
+                self.core
+                    .recover(&proof, session, position, Some(&proof.evidence()), time)?;
+                self.core
+                    .store()
+                    .space_receipt(actor, self.target(m.handler), key)?
+                    .ok_or_else(|| {
+                        commonfabric_core_store::binding::Error::Format("Missing recovery receipt")
+                            .into()
+                    })
             }
             19 | 20 => {
                 use commonfabric_core_identity::{Delegation, Revocation};
@@ -347,7 +675,7 @@ impl Live {
             _ => {
                 self.admin(peer, m, branch, compiled)?;
                 match branch {
-                    Some(id) => self.branch_receipt(actor, id, m)?,
+                    Some(id) => self.branch_receipt(actor, id, &m.client_event_id)?,
                     None => self
                         .core
                         .store()

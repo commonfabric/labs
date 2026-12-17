@@ -1,0 +1,1315 @@
+//! Signed deployment sockets, crash recovery and live SPACE contracts.
+#![cfg(not(target_arch = "wasm32"))]
+#![forbid(unsafe_code)]
+
+#[allow(dead_code)]
+#[path = "../../tests/browser/fixture.rs"]
+mod fixture;
+#[allow(dead_code)]
+#[path = "support/socket.rs"]
+mod socket;
+
+use commonfabric_core_abi::session::{ClientKind, Control, Open};
+use commonfabric_core_exec::space_instance::{
+    self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, SpaceVerbId, Subject,
+    space_review_signing_bytes,
+};
+use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::{
+    HostResult,
+    auth::{Auth, PROTOCOL, did},
+    directory::CreationPolicy,
+    http::serve_directory,
+    lifecycle::{
+        SessionConfig,
+        chain::{Policy, Revocations},
+        open_bytes,
+    },
+    protocol::*,
+};
+use futures_util::{SinkExt, StreamExt};
+use socket::{LIMIT, Socket, key};
+use std::{
+    fs,
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle, time::timeout};
+use tokio_tungstenite::{
+    connect_async,
+    tungstenite::{Message, client::IntoClientRequest},
+};
+
+include!("support/directory.rs");
+
+#[tokio::test]
+async fn xspace_61_downgrade_ends_only_the_members_window() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    commit(
+        &mut owner,
+        target,
+        1,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let mut viewer = server.connect(2).await;
+    subscribe(&mut viewer, target, 1).await;
+    subscribe(&mut viewer, target, 3).await;
+    commit(
+        &mut owner,
+        target,
+        2,
+        SpaceVerb::Grant(person(2), Role::Sender),
+    )
+    .await;
+    let (frame, ends) = FrameMessage::decode_batch(&receive(&mut viewer).await).unwrap();
+    assert_eq!(ends.len(), 1);
+    assert_eq!(ends[0].sub_id, 3);
+    assert_eq!(ends[0].seq, frame.seq);
+    assert_eq!(frame.deltas.len(), 1);
+    assert_eq!(frame.deltas[0].sub_id, 1);
+    commit(
+        &mut owner,
+        target,
+        3,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let (next, ends) = FrameMessage::decode_batch(&receive(&mut viewer).await).unwrap();
+    assert!(ends.is_empty());
+    assert_eq!(next.seq, frame.seq + 1);
+    assert_eq!(next.deltas[0].sub_id, 1);
+    drop((owner, viewer));
+    server.stop().await;
+}
+
+use commonfabric_core_identity::{session_anchor, sha256};
+use commonfabric_core_protocol::interaction as wire;
+
+async fn authenticate(
+    s: &mut Socket,
+    server: &Server,
+    challenge: &[u8],
+    slot: u16,
+    signer: u8,
+) -> wire::Session {
+    let Control::Challenge {
+        nonce, identity, ..
+    } = Control::decode(challenge).unwrap()
+    else {
+        panic!("challenge")
+    };
+    let client_nonce = [11; 16];
+    let open = Control::Open(Open {
+        kind: ClientKind::Engine(commonfabric_core_abi::session::CoreSupport {
+            formats: vec![1],
+            profiles: vec![commonfabric_core_verify::BOOTSTRAP_EXECUTION_PROFILE.0],
+        }),
+        understands: vec!["base".into(), "d52".into()],
+        requires: vec![],
+        client_nonce,
+        signing_key: key(signer).did().to_string(),
+        signature: key(signer)
+            .try_sign(&open_bytes(&nonce, &identity, &server.addr.to_string()))
+            .unwrap()
+            .to_vec(),
+        chain: vec![],
+        scope: None,
+        client: None,
+    });
+    let binding = wire::Session::decode(&exchange(s, open.encode().unwrap()).await).unwrap();
+    assert_eq!(binding.session_slot, slot);
+    assert_eq!(
+        binding.session_anchor,
+        session_anchor(&identity, &nonce, &client_nonce, key(signer).public_key())
+    );
+    binding
+}
+
+#[tokio::test]
+async fn t_conn_16_and_space_12_signed_grant_has_no_preflight_and_slots_are_isolated() {
+    use commonfabric_core_protocol::{
+        describe::{Describe, Described},
+        session::Further,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut s, a) = signed_socket(&server).await;
+    let challenge = exchange(&mut s, Further.encode()).await;
+    let b = authenticate(&mut s, &server, &challenge, 1, 1).await;
+    assert_ne!(a.session_anchor, b.session_anchor);
+    assert_ne!(
+        a.welcome.as_ref().unwrap().micro_mac_key,
+        b.welcome.unwrap().micro_mac_key
+    );
+    let instance = create(&mut s, &genesis(10, 1, 7)).await;
+    let describe = Describe {
+        request_id: 2,
+        instance,
+        space: id(10),
+    };
+    let plan_hash = Described::decode(&exchange(&mut s, describe.encode().unwrap()).await)
+        .unwrap()
+        .plan_hash
+        .0;
+    let mut signed = wire::Signed {
+        request_id: 3,
+        session_slot: 0,
+        space: key(10).public_key().to_vec(),
+        body: wire::Body::Invoke(wire::Invocation {
+            branch: None,
+            client_event_id: vec![33; 32],
+            event_seq: 1,
+            created_at_ms: now(),
+            action: wire::Action::Event(Box::new(wire::Event {
+                target: wire::Target {
+                    instance,
+                    handler: 1,
+                    owning_row: None,
+                },
+                plan_hash,
+                arguments: SpaceVerb::Grant(person(2), Role::Reader).arguments(),
+                authority: wire::Authority::Space(2),
+                session_scope_values: vec![],
+                dependencies: vec![],
+                after_burst_id: None,
+                sealed_burst: None,
+            })),
+        }),
+        signature: vec![],
+    };
+    let payload = signed.payload(a.session_anchor, None, sha256).unwrap();
+    assert!(payload.starts_with(b"cf-space-gesture-v2\0"));
+    signed.signature = key(1).try_sign(&payload).unwrap()[1952..].to_vec();
+    for _ in 0..2 {
+        let bytes = exchange(&mut s, signed.encode().unwrap()).await;
+        let (reply, _) = FrameMessage::decode_batch(&bytes).unwrap();
+        assert!(
+            matches!(reply.outcomes[0].kind, Outcome::Committed { .. }),
+            "{reply:?}"
+        );
+    }
+    let mut stale = signed.clone();
+    let wire::Body::Invoke(call) = &mut stale.body else {
+        unreachable!()
+    };
+    call.event_seq = 2;
+    call.client_event_id = vec![51; 32];
+    call.created_at_ms = now() - 60001;
+    let wire::Action::Event(action) = &mut call.action else {
+        unreachable!()
+    };
+    action.arguments = SpaceVerb::Grant(person(3), Role::Reader).arguments();
+    stale.signature = key(1)
+        .try_sign(&stale.payload(a.session_anchor, None, sha256).unwrap())
+        .unwrap()[1952..]
+        .to_vec();
+    let reply = exchange(&mut s, stale.encode().unwrap()).await;
+    assert_eq!(
+        wire::Failure::decode(&reply).unwrap().reason,
+        wire::Reason::StaleRender
+    );
+    // A valid signature cannot attest to a delivery this session never saw.
+    let mut unseen = stale.clone();
+    let wire::Body::Invoke(call) = &mut unseen.body else {
+        unreachable!()
+    };
+    call.created_at_ms = now();
+    let wire::Action::Event(action) = &mut call.action else {
+        unreachable!()
+    };
+    action.authority = wire::Authority::Reviewed(Box::new(
+        commonfabric_core_kernel::trusted::interaction::Review {
+            template_hash: [23; 32],
+            action_node: 4,
+            path: vec![1; 8],
+            instance_handle: instance.to_vec(),
+            row_handle: instance.to_vec(),
+            rendered_positions: vec![0; 8],
+            render_seq: 999,
+            snapshot_digest: [1; 32],
+            discloses_digest: [2; 32],
+            inputs_digest: [3; 32],
+        },
+    ));
+    unseen.signature = key(1)
+        .try_sign(&unseen.payload(a.session_anchor, None, sha256).unwrap())
+        .unwrap()[1952..]
+        .to_vec();
+    let reply = exchange(&mut s, unseen.encode().unwrap()).await;
+    assert_eq!(
+        wire::Failure::decode(&reply).unwrap().reason,
+        wire::Reason::StaleRender
+    );
+    let mut ordinary = signed.clone();
+    let wire::Body::Invoke(i) = &mut ordinary.body else {
+        unreachable!()
+    };
+    i.client_event_id = vec![34; 32];
+    i.event_seq = 300;
+    let wire::Action::Event(e) = &mut i.action else {
+        unreachable!()
+    };
+    e.authority = wire::Authority::Ordinary;
+    e.target.handler = SpaceVerbId::Unname as u32;
+    e.arguments = commonfabric_core_abi::space::arguments(
+        &[(
+            1,
+            commonfabric_core_protocol::outcome::Value::Bytes(b"unused".to_vec()),
+        )]
+        .into(),
+    )
+    .unwrap();
+    let payload = ordinary.payload(a.session_anchor, None, sha256).unwrap();
+    assert!(payload.starts_with(b"cf-event-v2\0"));
+    ordinary.signature = key(1).try_sign(&payload).unwrap()[1952..].to_vec();
+    let mut busy = ordinary.clone();
+    let wire::Body::Invoke(call) = &mut busy.body else {
+        unreachable!()
+    };
+    call.client_event_id = vec![97; 16];
+    let wire::Action::Event(action) = &mut call.action else {
+        unreachable!()
+    };
+    action.after_burst_id = Some([98; 16]);
+    busy.signature = key(1)
+        .try_sign(&busy.payload(a.session_anchor, None, sha256).unwrap())
+        .unwrap()[1952..]
+        .to_vec();
+    let response = exchange(&mut s, busy.encode().unwrap()).await;
+    assert!(matches!(
+        FrameMessage::decode_batch(&response).unwrap().0.outcomes[0].kind,
+        Outcome::Busy { .. }
+    ));
+    let bytes = exchange(&mut s, ordinary.encode().unwrap()).await;
+    let (reply, _) = FrameMessage::decode_batch(&bytes).unwrap();
+    assert_eq!(reply.outcomes[0].client_event_id, vec![34; 32]);
+    assert!(
+        matches!(
+            reply.outcomes[0].kind,
+            Outcome::Committed { .. } | Outcome::Refused { .. }
+        ),
+        "{reply:?}"
+    );
+    // An older signed retry must still find the grant after an intervening call.
+    let bytes = exchange(&mut s, signed.encode().unwrap()).await;
+    assert!(matches!(
+        FrameMessage::decode_batch(&bytes).unwrap().0.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let mut setter = Setter::new(
+        a.clone(),
+        key(10).public_key(),
+        wire::Target {
+            instance,
+            handler: 1,
+            owning_row: None,
+        },
+        plan_hash,
+    )
+    .unwrap();
+    let signer = key(1);
+    setter.edit(&signer, 10, [10; 16], 2, 3, vec![1]).unwrap();
+    let micro = setter.edit(&signer, 11, [11; 16], 2, 4, vec![2]).unwrap();
+    let mut branched = micro[0].clone();
+    *branched.last_mut().unwrap() = 1;
+    add_branch(&mut branched);
+    let response = exchange(&mut s, branched).await;
+    assert_invalid(&response);
+    let mut step = wire::Micro::decode(&micro[0]).unwrap();
+    step.opening = None;
+    step.burst_seq = 2;
+    let mut continuation = step.encode().unwrap();
+    *continuation.last_mut().unwrap() = 1;
+    add_branch(&mut continuation);
+    assert_invalid(&exchange(&mut s, continuation).await);
+    let bytes = exchange(&mut s, micro[0].clone()).await;
+    let (invalid, _) = FrameMessage::decode_batch(&bytes).unwrap();
+    assert!(
+        matches!(&invalid.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::Invalid)
+    );
+    let seal = setter.seal(&signer, 15).unwrap();
+    let mut branched = seal.clone();
+    let n = branched.len();
+    branched[n - 4] = 1;
+    add_branch(&mut branched);
+    assert_invalid(&exchange(&mut s, branched).await);
+    let expired = wire::Failure::decode(&exchange(&mut s, seal).await).unwrap();
+    assert_eq!(expired.reason, wire::Reason::ExpiredBurst([11; 16]));
+    assert_eq!(expired.seq, invalid.seq + 2);
+    signed.session_slot = 1;
+    let closed = exchange(&mut s, signed.encode().unwrap()).await;
+    assert_eq!(closed[5], 19);
+    subscribe(&mut s, (id(10), instance), 1).await;
+    let mut viewer = server.connect(2).await;
+    subscribe(&mut viewer, (id(10), instance), 3).await;
+    drop((s, viewer));
+    server.stop().await;
+}
+
+use commonfabric_core_client::burst::Setter;
+use commonfabric_core_server::lifecycle::{
+    burst::{Bursts, Error},
+    live_root::{Change, Projection, Window},
+};
+use tokio::time::Instant;
+
+fn binding() -> wire::Session {
+    wire::Session {
+        session_slot: 7,
+        session_anchor: [5; 32],
+        welcome: Some(wire::Limits {
+            micro_mac_key: [6; 32],
+            seal_age_ms: 500,
+            seal_deadline_ms: 1000,
+            max_unsealed_frames: 2,
+            max_unsealed_bytes: 4096,
+            render_validity_ms: 60000,
+        }),
+    }
+}
+
+fn sender() -> Setter {
+    Setter::new(
+        binding(),
+        key(10).public_key(),
+        wire::Target {
+            instance: [4; 32],
+            handler: 2,
+            owning_row: None,
+        },
+        [3; 32],
+    )
+    .unwrap()
+}
+
+fn projection(value: u8) -> Projection {
+    Projection {
+        rows: vec![value],
+        spans: vec![],
+    }
+}
+
+#[tokio::test]
+async fn t_client_32_chain_is_authenticated_and_only_exact_projections_promote() {
+    let mut client = sender();
+    let signer = key(1);
+    let context = binding();
+    let mut server = Bursts::default();
+    let start = Instant::now();
+    let immediate = client.edit(&signer, 1, [1; 16], 0, 1, vec![1]).unwrap();
+    let signed = wire::Signed::decode(&immediate[0]).unwrap();
+    let payload = signed
+        .payload(context.session_anchor, None, sha256)
+        .unwrap();
+    assert!(payload.starts_with(b"cf-event-v2\0"));
+    commonfabric_core_identity::verify_indexed(
+        signer.public_key(),
+        7,
+        signed.session_slot,
+        &payload,
+        &signed.signature,
+    )
+    .unwrap();
+    client.settled([1; 16]);
+    let first = client.edit(&signer, 2, [2; 16], 0, 2, vec![2]).unwrap();
+    assert_eq!(
+        server.micro(&context, &first[0], start, |_, _| Err(Error::Busy)),
+        Err(Error::Busy)
+    );
+    assert!(
+        server
+            .micro(&context, &first[0], start, |_, _| Ok(()))
+            .unwrap()
+    );
+    assert!(
+        !server
+            .micro(&context, &first[0], start, |_, _| panic!(
+                "duplicate executed"
+            ))
+            .unwrap()
+    );
+    let second = client.edit(&signer, 3, [3; 16], 0, 3, vec![3]).unwrap();
+    let positions = Positions {
+        space: 1,
+        user: None,
+    };
+    let mut window = Window::new(positions, projection(1));
+    assert!(window.apply_provisional(None).is_none());
+    server
+        .micro(&context, &second[0], start, |_, step| {
+            assert!(matches!(
+                window.apply_provisional(Some(projection(step[0]))),
+                Some(Change::Provisional(_))
+            ));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(window.first(true), (&projection(1), None));
+    assert_eq!(window.first(false).1.unwrap().projection, projection(3));
+    let seal = wire::Signed::decode(&second[1]).unwrap();
+    let mut other = seal.clone();
+    other.space = vec![22; 32];
+    let target = wire::Target {
+        instance: [4; 32],
+        handler: 2,
+        owning_row: None,
+    };
+    let wrong_space = other
+        .payload(context.session_anchor, Some(&target), sha256)
+        .unwrap();
+    other.signature = signer.try_sign(&wrong_space).unwrap()[1952..].to_vec();
+    assert_eq!(
+        server.seal(
+            &context,
+            signer.public_key(),
+            &other,
+            start,
+            |_, _| panic!()
+        ),
+        Err(Error::Invalid)
+    );
+    assert_eq!(
+        server.seal(&context, key(2).public_key(), &seal, start, |_, _| panic!()),
+        Err(Error::Invalid)
+    );
+    server
+        .seal(&context, signer.public_key(), &seal, start, |o, steps| {
+            assert_eq!(o.burst_id, [2; 16]);
+            assert_eq!(steps, &[vec![2], vec![3]]);
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        window.seal(
+            Positions {
+                space: 2,
+                user: None
+            },
+            projection(3),
+            None
+        ),
+        Change::Sealed {
+            promoted_provisional_rev: 1,
+            ..
+        }
+    ));
+    let next = client.edit(&signer, 4, [4; 16], 1, 4, vec![4]).unwrap();
+    let past = start - Duration::from_secs(2);
+    server
+        .micro(&context, &next[0], past, |o, _| {
+            assert_eq!(o.after_burst_id, Some([2; 16]));
+            window.apply_provisional(Some(projection(4)));
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(server.expired().await[0].burst_id, [4; 16]);
+    assert!(matches!(window.revert(None), Some(Change::Reverted { .. })));
+    assert_eq!(window.first(false), (&projection(3), None));
+    assert_eq!(client.pending()[0].coalesced_argument, vec![3]);
+    client.disconnect();
+    let mut fresh = binding();
+    fresh.session_anchor = [8; 32];
+    fresh.session_slot = 6;
+    for (seq, id) in [(1, [2; 16]), (2, [4; 16])] {
+        let replay =
+            wire::Signed::decode(&client.replay(&fresh, &signer, seq).unwrap().unwrap()).unwrap();
+        let payload = replay.payload(fresh.session_anchor, None, sha256).unwrap();
+        commonfabric_core_identity::verify_indexed(
+            signer.public_key(),
+            6,
+            replay.session_slot,
+            &payload,
+            &replay.signature,
+        )
+        .unwrap();
+        let wire::Body::Invoke(i) = replay.body else {
+            panic!()
+        };
+        assert_eq!(i.client_event_id, id);
+        let wire::Action::Event(e) = i.action else {
+            panic!()
+        };
+        assert_eq!(e.after_burst_id, (seq == 2).then_some([2; 16]));
+        assert!(e.dependencies.is_empty());
+        client.settled(id);
+    }
+    assert!(client.replay(&fresh, &signer, 3).unwrap().is_none());
+}
+
+#[test]
+fn t_store_31_anchors_survive_prefix_deletion_and_a_later_parent() {
+    use commonfabric_core_kernel::text::{Coalescer, Side, layout};
+    let mut a = Coalescer::default();
+    let mut b = Coalescer::default();
+    a.splice(0, 0..0, &[65, 66, 67], None).unwrap();
+    let anchor = a.spans()[0]
+        .deltas([1; 16])
+        .next()
+        .unwrap()
+        .anchor(1, Side::After)
+        .unwrap();
+    a.splice(0, 0..1, &[], None).unwrap();
+    b.splice(0, 0..0, &[88], Some(anchor)).unwrap();
+    let (a, b) = (a.spans(), b.spans());
+    for order in [
+        [([1; 16], &a[0]), ([2; 16], &b[0])],
+        [([2; 16], &b[0]), ([1; 16], &a[0])],
+    ] {
+        let text = layout(&order)
+            .unwrap()
+            .into_iter()
+            .map(|u| u.value)
+            .collect::<Vec<_>>();
+        assert_eq!(String::from_utf16(&text).unwrap(), "BXC");
+    }
+}
+
+#[test]
+fn t_store_30_signer_interning_preserves_one_key_across_burst_signatures() {
+    use commonfabric_core_store::{binding::Store, signers};
+    let mut store = Store::open_in_memory().unwrap();
+    let signer = key(1);
+    let public = signer.public_key();
+    let id = store.write(|w| signers::intern(w, public)).unwrap();
+    assert_eq!(id, store.write(|w| signers::intern(w, public)).unwrap());
+    let stored = store.read(|s| signers::by_id(s, id)).unwrap().unwrap();
+    assert_eq!(&stored, public);
+    assert!(
+        store
+            .read(|s| signers::by_key(s, key(2).public_key()))
+            .unwrap()
+            .is_none()
+    );
+    let mut client = sender();
+    let mut server = Bursts::default();
+    let t = Instant::now();
+    client.edit(&signer, 1, [1; 16], 0, 1, vec![1]).unwrap();
+    let first = client.edit(&signer, 2, [2; 16], 1, 2, vec![2]).unwrap();
+    server
+        .micro(&binding(), &first[0], t, |_, _| Ok(()))
+        .unwrap();
+    let seal = wire::Signed::decode(&client.seal(&signer, 3).unwrap()).unwrap();
+    server
+        .seal(&binding(), &stored, &seal, t, |_, _| Ok(()))
+        .unwrap();
+    assert_eq!(
+        server.seal(&binding(), &stored, &seal, t, |_, _| panic!()),
+        Err(Error::Expired)
+    );
+}
+
+#[test]
+fn t_client_32_conflicting_authenticated_step_drops_chain_and_a_rebase_cannot_promote() {
+    let mut sender = sender();
+    let mut server = Bursts::default();
+    let signer = key(1);
+    let t = Instant::now();
+    sender.edit(&signer, 1, [1; 16], 0, 1, vec![1]).unwrap();
+    let first = sender.edit(&signer, 2, [2; 16], 1, 2, vec![2]).unwrap();
+    server
+        .micro(&binding(), &first[0], t, |_, _| Ok(()))
+        .unwrap();
+    let mut other = wire::Micro::decode(&first[0]).unwrap();
+    other.step_bytes.push(1);
+    other
+        .authenticate(&binding().welcome.unwrap().micro_mac_key)
+        .unwrap();
+    assert_eq!(
+        server.micro(&binding(), &other.encode().unwrap(), t, |_, _| panic!()),
+        Err(Error::Protocol)
+    );
+    assert!(server.drop_due(None).is_empty());
+    let mut window = Window::new(
+        Positions {
+            space: 1,
+            user: None,
+        },
+        projection(1),
+    );
+    window.apply_provisional(Some(projection(2)));
+    let next = Positions {
+        space: 2,
+        user: None,
+    };
+    assert!(
+        matches!(window.seal(next,projection(2),Some(projection(3))),Change::Confirmed{remaining:Some(ref overlay),..} if overlay.base_positions==next)
+    );
+    assert!(matches!(
+        window.revert(None),
+        Some(Change::Reverted {
+            remaining: None,
+            ..
+        })
+    ));
+    assert_eq!(window.first(false), (&projection(2), None));
+}
+
+#[test]
+fn immediate_edit_survives_disconnect_until_settlement() {
+    let mut client = sender();
+    let signer = key(1);
+    client.set_generation(7);
+    client.edit(&signer, 10, [1; 16], 1, 1, vec![7]).unwrap();
+    client.disconnect();
+    assert_eq!(client.pending().len(), 1);
+    assert_eq!(client.pending()[0].sent_generation, Some(7));
+    assert_eq!(client.pending()[0].coalesced_argument, vec![7]);
+    assert!(client.replay(&binding(), &signer, 2).unwrap().is_some());
+    client.settled([1; 16]);
+    assert!(client.pending().is_empty());
+}
+
+#[test]
+fn reverting_a_durable_lookalike_reveals_an_earlier_writer() {
+    let mut w = Window::new(
+        Positions {
+            space: 1,
+            user: None,
+        },
+        projection(1),
+    );
+    w.apply_provisional(Some(projection(2)));
+    w.apply_provisional(Some(projection(1)));
+    assert!(
+        matches!(w.revert(Some(projection(2))),Some(Change::Reverted{remaining:Some(ref p),..}) if p.projection==projection(2))
+    );
+    assert_eq!(w.first(false).1.unwrap().projection, projection(2));
+}
+
+fn add_branch(frame: &mut Vec<u8>) {
+    frame.extend([6, 8, 0, 0, 0]);
+    frame.extend(3u64.to_le_bytes());
+    let len = (frame.len() - 10) as u32;
+    frame[6..10].copy_from_slice(&len.to_le_bytes());
+}
+
+fn assert_invalid(bytes: &[u8]) {
+    let reply = FrameMessage::decode_batch(bytes).unwrap().0;
+    assert!(
+        matches!(&reply.replies[0].kind,Outcome::Rejected{reason} if reason.class()==ReasonClass::Invalid)
+    );
+}
+const SOURCE: &str = r#"
+import {pattern,handler,type PatternState,type Default} from '@commonfabric/pattern-language';
+type Item = {title:string; priority:Default<number,1>};
+type State = {items:Default<Item[],[]>};
+const append = handler<{title:string},State>(({title},s)=>{s.items.push({title});});
+export const List = pattern((s:PatternState<State>)=>({add:append(s),count:s.items.length}));
+"#;
+
+#[tokio::test]
+async fn branch_continuation_without_an_opening_rejects_only_the_edit() {
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut socket, binding) = signed_socket(&server).await;
+    let mut continuation = wire::Micro {
+        session_slot: binding.session_slot,
+        burst_slot: 17,
+        burst_seq: 2,
+        opening: None,
+        step_bytes: vec![1],
+        mac: [0; 16],
+    }
+    .encode()
+    .unwrap();
+    *continuation.last_mut().unwrap() = 1;
+    add_branch(&mut continuation);
+    assert_invalid(&exchange(&mut socket, continuation).await);
+    create(&mut socket, &genesis(10, 1, 7)).await;
+    drop(socket);
+    server.stop().await;
+}
+
+fn signed_install(
+    binding: &wire::Session,
+    signer: u8,
+    branch: Option<u64>,
+) -> (Vec<u8>, wire::Signed) {
+    use commonfabric_core_abi::source::{LockMode, SourceBundle, SourceMessage};
+    let raw = SourceMessage::SavePattern {
+        request_id: 7,
+        space: id(10).to_vec(),
+        bundle: SourceBundle {
+            entry: "main.tsx".into(),
+            modules: [("main.tsx".into(), SOURCE.into())].into(),
+            lock: None,
+        },
+        lock_mode: LockMode::Init,
+        expected_plan_hash: None,
+    }
+    .encode()
+    .unwrap();
+    let mut signed = wire::Signed {
+        request_id: 7,
+        session_slot: 0,
+        space: key(10).public_key().to_vec(),
+        body: wire::Body::Invoke(wire::Invocation {
+            branch,
+            event_seq: 1,
+            created_at_ms: now(),
+            client_event_id: vec![7; 32],
+            action: wire::Action::Save(wire::Save {
+                bundle: raw[50..raw.len() - 6].to_vec(),
+                compile_options: vec![1],
+                expected_plan_hash: None,
+                condition: vec![0],
+            }),
+        }),
+        signature: vec![],
+    };
+    signed.signature = key(signer)
+        .try_sign(
+            &signed
+                .payload(binding.session_anchor, None, sha256)
+                .unwrap(),
+        )
+        .unwrap()[1952..]
+        .to_vec();
+    (raw, signed)
+}
+
+#[tokio::test]
+async fn installing_saves_require_a_signed_invocation() {
+    use commonfabric_core_abi::source::{SaveResult, SourceMessage};
+    let temp = tempfile::tempdir().unwrap();
+    let server = Server::start(temp.path(), 99).await;
+    let (mut s, binding) = signed_socket(&server).await;
+    create(&mut s, &genesis(10, 1, 7)).await;
+    let (raw, signed) = signed_install(&binding, 1, None);
+    // Advance the window with a second installation before redelivering
+    // the original request. Both the sequence and request ID are old.
+    let mut newer = signed.clone();
+    newer.request_id = 8;
+    let wire::Body::Invoke(invocation) = &mut newer.body else {
+        unreachable!()
+    };
+    invocation.event_seq = 300;
+    invocation.client_event_id = vec![8; 32];
+    newer.signature = key(1)
+        .try_sign(&newer.payload(binding.session_anchor, None, sha256).unwrap())
+        .unwrap()[1952..]
+        .to_vec();
+    for request in [&signed, &newer, &signed] {
+        let bytes = exchange(&mut s, request.encode().unwrap()).await;
+        assert!(
+            matches!(
+                SourceMessage::decode(&bytes),
+                Some(SourceMessage::SavePatternResult {
+                    request_id,
+                    result: SaveResult::Accepted { .. },
+                    ..
+                }) if request_id == request.request_id
+            ),
+            "{:?}",
+            SourceMessage::decode(&bytes)
+        );
+    }
+    assert_eq!(exchange(&mut s, raw).await[5], 19);
+    drop(s);
+    server.stop().await;
+}
+
+async fn signed_socket(server: &Server) -> (Socket, wire::Session) {
+    signed_socket_as(server, 1).await
+}
+
+async fn signed_socket_as(server: &Server, signer: u8) -> (Socket, wire::Session) {
+    let mut request = format!("ws://{}/ws", server.addr)
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", PROTOCOL.parse().unwrap());
+    let (inner, _) = connect_async(request).await.unwrap();
+    let mut s = Socket {
+        inner,
+        instance: [0; 32],
+    };
+    let challenge = receive(&mut s).await;
+    let a = authenticate(&mut s, server, &challenge, 0, signer).await;
+    (s, a)
+}
+
+async fn instantiate(owner: &mut Socket, target: Space, lock: &[u8]) -> [u8; 32] {
+    use call::Value;
+    use commonfabric_core_abi::space::arguments;
+    use commonfabric_core_compiler::PlanLock;
+
+    let lock = PlanLock::parse(std::str::from_utf8(lock).unwrap()).unwrap();
+    let args = arguments(
+        &[
+            (1, Value::Bytes(hex::decode(&lock.lineage).unwrap())),
+            (2, Value::Record(Default::default())),
+            (3, Value::Bool(false)),
+        ]
+        .into(),
+    )
+    .unwrap();
+    let created = invoke(
+        owner,
+        event(target, 2, SpaceVerbId::Instantiate, args, None),
+    )
+    .await;
+    let Outcome::Receipt(o) = &created.replies[0].kind else {
+        panic!("{created:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(Value::Bytes(id)),
+        ..
+    } = &o.disposition
+    else {
+        panic!("{o:?}")
+    };
+
+    id.as_slice().try_into().unwrap()
+}
+
+#[tokio::test]
+async fn co_owner_recovers_and_retries_branch_changes_outside_the_sequence_window() {
+    use commonfabric_core_abi::{
+        describe::{Describe, Described},
+        source::{SaveResult, SourceMessage},
+        space::arguments,
+    };
+    use commonfabric_core_protocol::outcome_query::{
+        OutcomeQuery, Settled, branch_target, installation_target,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let (mut installer, session) = signed_socket(&server).await;
+    let (_, save) = signed_install(&session, 1, None);
+    let saved = exchange(&mut installer, save.encode().unwrap()).await;
+    let Some(SourceMessage::SavePatternResult {
+        result: SaveResult::Accepted { lock, .. },
+        ..
+    }) = SourceMessage::decode(&saved)
+    else {
+        panic!("Expected installation")
+    };
+    let instance = instantiate(&mut owner, target, &lock).await;
+    let one = |value| arguments(&[(1, call::Value::Bytes(value))].into()).unwrap();
+    let fork = invoke(
+        &mut owner,
+        event(
+            target,
+            51,
+            SpaceVerbId::Branch,
+            one(2u64.to_le_bytes().to_vec()),
+            None,
+        ),
+    )
+    .await;
+    let Outcome::Receipt(receipt) = &fork.replies[0].kind else {
+        panic!("{fork:?}")
+    };
+    let Disposition::Committed {
+        result: Shown::Value(call::Value::Bytes(branch)),
+        ..
+    } = &receipt.disposition
+    else {
+        panic!("{receipt:?}")
+    };
+    let branch = u64::from_le_bytes(branch.as_slice().try_into().unwrap());
+    commit(
+        &mut owner,
+        target,
+        52,
+        SpaceVerb::Grant(person(2), Role::Owner),
+    )
+    .await;
+    let (mut socket, binding) = signed_socket_as(&server, 2).await;
+    let (_, install) = signed_install(&binding, 2, Some(branch));
+    let install = install.encode().unwrap();
+    let accepted = exchange(&mut socket, install.clone()).await;
+    let installation = |bytes: &[u8]| {
+        let Some(SourceMessage::SavePatternResult {
+            result, outcome, ..
+        }) = SourceMessage::decode(bytes)
+        else {
+            panic!("Expected installation receipt")
+        };
+        assert!(matches!(result, SaveResult::Accepted { .. }));
+        (result, outcome)
+    };
+    let original = installation(&accepted);
+    let query = OutcomeQuery {
+        request_id: 9,
+        space_id: target.0,
+        target: installation_target(Some(branch)),
+        client_event_id: [7; 32],
+    }
+    .encode()
+    .unwrap();
+    let recovered = Settled::decode(&exchange(&mut socket, query.clone()).await).unwrap();
+    let SettledState::Found(call::Outcome {
+        disposition:
+            Disposition::Committed {
+                result: Shown::Value(call::Value::Bytes(bytes)),
+                ..
+            },
+        ..
+    }) = recovered.state
+    else {
+        panic!("{recovered:?}")
+    };
+    assert_eq!(installation(&bytes).0, original.0);
+    // Even the branch creator cannot recover another actor's installation.
+    let other = Settled::decode(&exchange(&mut owner, query.clone()).await).unwrap();
+    assert!(matches!(other.state, SettledState::NotRecorded { .. }));
+
+    let description = Describe {
+        request_id: 1,
+        space: target.0,
+        instance: target.1,
+    };
+    let plan_hash = Described::decode(&exchange(&mut socket, description.encode().unwrap()).await)
+        .unwrap()
+        .plan_hash
+        .0;
+    let sign = |seq: u32, branch, handler: SpaceVerbId, arguments| {
+        let mut signed = wire::Signed {
+            request_id: seq,
+            session_slot: 0,
+            space: key(10).public_key().to_vec(),
+            signature: vec![],
+            body: wire::Body::Invoke(wire::Invocation {
+                client_event_id: vec![seq as u8; 32],
+                created_at_ms: now(),
+                event_seq: seq.into(),
+                branch,
+                action: wire::Action::Event(Box::new(wire::Event {
+                    target: wire::Target {
+                        instance: target.1,
+                        handler: handler as u32,
+                        owning_row: None,
+                    },
+                    plan_hash,
+                    arguments,
+                    authority: wire::Authority::Ordinary,
+                    dependencies: vec![],
+                    session_scope_values: vec![],
+                    after_burst_id: None,
+                    sealed_burst: None,
+                })),
+            }),
+        };
+        signed.signature = key(2)
+            .try_sign(
+                &signed
+                    .payload(binding.session_anchor, None, sha256)
+                    .unwrap(),
+            )
+            .unwrap()[1952..]
+            .to_vec();
+        signed.encode().unwrap()
+    };
+    let remove = sign(2, Some(branch), SpaceVerbId::Remove, one(instance.to_vec()));
+    let newer = sign(
+        300,
+        None,
+        SpaceVerbId::Branch,
+        one(2u64.to_le_bytes().to_vec()),
+    );
+    let first = exchange(&mut socket, remove.clone()).await;
+    let first = FrameMessage::decode_batch(&first).unwrap().0;
+    assert!(matches!(first.outcomes[0].kind, Outcome::Committed { .. }));
+    let removal = OutcomeQuery {
+        request_id: 10,
+        space_id: target.0,
+        target: branch_target(
+            EventMessage::target_for(target.1, SpaceVerbId::Remove as u32, None),
+            branch,
+        ),
+        client_event_id: [2; 32],
+    }
+    .encode()
+    .unwrap();
+    let recovered = Settled::decode(&exchange(&mut socket, removal.clone()).await).unwrap();
+    let SettledState::Found(receipt) = recovered.state else {
+        panic!("{recovered:?}")
+    };
+    assert_eq!(Outcome::Receipt(Box::new(receipt)), first.replies[0].kind);
+
+    let advanced = exchange(&mut socket, newer).await;
+    let advanced = FrameMessage::decode_batch(&advanced).unwrap().0;
+    assert!(matches!(
+        advanced.outcomes[0].kind,
+        Outcome::Committed { .. }
+    ));
+    let replay = exchange(&mut socket, remove).await;
+    assert_eq!(
+        FrameMessage::decode_batch(&replay).unwrap().0.replies,
+        first.replies
+    );
+    let replay = exchange(&mut socket, install).await;
+    assert_eq!(installation(&replay), original);
+
+    commit(
+        &mut owner,
+        target,
+        53,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    commit(
+        &mut owner,
+        target,
+        54,
+        SpaceVerb::Grant(person(3), Role::Reader),
+    )
+    .await;
+    let mut other_reader = server.connect(3).await;
+    let other = Settled::decode(&exchange(&mut other_reader, removal.clone()).await).unwrap();
+    assert!(matches!(other.state, SettledState::NotRecorded { .. }));
+    let mut reader = server.connect(2).await;
+    for request in [query, removal] {
+        let denied = Settled::decode(&exchange(&mut reader, request).await).unwrap();
+        assert!(
+            matches!(
+                denied.state,
+                SettledState::Found(call::Outcome {
+                    disposition: Disposition::Undisclosed,
+                    ..
+                })
+            ),
+            "{denied:?}"
+        );
+    }
+    drop((reader, other_reader, socket, installer, owner));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn signed_template_uses_the_confirmed_delivery_without_a_nonce_request() {
+    use call::Value;
+    use commonfabric_core_abi::{
+        administration::{Condition, Options},
+        source::{LockMode, SaveResult, SourceBundle, SourceMessage},
+        space::arguments,
+    };
+    use commonfabric_core_compiler::{CompileRequest, CompileResponse, compile_in_process};
+    use commonfabric_core_ir::plan::{decode_executable, template_hash};
+    use commonfabric_core_kernel::trusted::{
+        SignedGesture,
+        interaction::{Binding, Review, discloses_digest, snapshot_digest},
+    };
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    const REVIEWED: &str = r#"
+import { pattern, handler, UI, type PatternState, type Default, type TrustedActionWrite } from "@commonfabric/pattern-language";
+type State = {
+  title: Default<string, "Room">;
+  saved: TrustedActionWrite<Default<string, "">, typeof save>;
+};
+const save = handler<{ detail: { value: string } }, State>(({ detail }, s) => {
+  s.saved = detail.value;
+});
+export default pattern((s: PatternState<State>) => ({
+  save: save(s), saved: s.saved,
+  [UI]: <div>{s.title}<cf-input discloses={[s.title]} oncf-submit={save(s)} />{s.saved}</div>
+}));
+"#;
+
+    let entry = "main.tsx".to_owned();
+    let modules = std::collections::BTreeMap::from([(entry.clone(), REVIEWED.to_owned())]);
+    let CompileResponse::Analyzed {
+        executable: Some(compiled),
+        ..
+    } = compile_in_process(&CompileRequest {
+        entry: entry.clone(),
+        modules: modules.clone(),
+        lock: None,
+        lock_mode: commonfabric_core_compiler::LockMode::Init,
+        edits: Default::default(),
+        limits: Default::default(),
+    })
+    else {
+        panic!("Expected an executable")
+    };
+    let hash = compiled.plan_hash;
+    // Pin the lineage before startup so the saved plan has the configured hash.
+    let bundle = SourceBundle {
+        entry,
+        modules,
+        lock: Some(compiled.updated_lock.to_json().unwrap().into_bytes()),
+    };
+    let plan = decode_executable(&compiled.plan_bytes).unwrap();
+    let (_, export) = plan.interface.verbs.first_key_value().unwrap();
+    let template = plan.templates.values().next().unwrap();
+    let template_hash = template_hash(template).unwrap();
+
+    let settings = json!({"creators":{did(&id(1)):2},"endorsed_plans":[hex::encode(hash)]});
+    fs::write(dir.path().join("creation.json"), settings.to_string()).unwrap();
+    let server = Server::start(dir.path(), 99).await;
+    let (mut owner, target) = setup(&server).await;
+    let instance: [u8; 32] = {
+        let save = SourceMessage::SavePattern {
+            request_id: 4,
+            space: target.0.to_vec(),
+            expected_plan_hash: None,
+            lock_mode: LockMode::Check,
+            bundle,
+        };
+        let options = Options {
+            condition: Some(Condition::First),
+            client_event_id: Some(vec![1; 32]),
+            ..Default::default()
+        };
+        let reply = exchange(&mut owner, save.encode_with(&options).unwrap()).await;
+        let (response, _) = SourceMessage::decode_with(&reply).unwrap();
+        let SourceMessage::SavePatternResult {
+            result: SaveResult::Accepted {
+                lock, plan_hash, ..
+            },
+            ..
+        } = response
+        else {
+            panic!("{response:?}")
+        };
+        assert_eq!(plan_hash, hash);
+        instantiate(&mut owner, target, &lock).await
+    };
+    let (browser, session) = signed_socket(&server).await;
+    let (mut browser, first) = socket::subscription(
+        browser,
+        target.0.to_vec(),
+        instance.to_vec(),
+        true,
+        template.view.0,
+    )
+    .await;
+    let mut positions = json!({"space":first.positions.space});
+    let mut rendered_positions = first.positions.space.to_le_bytes().to_vec();
+    if let Some(user) = first.positions.user {
+        positions["user"] = json!(user);
+        rendered_positions.extend(user.to_le_bytes());
+    }
+    let created = now();
+    let payload = json!({
+        "plan_hash":hex::encode(hash),"template_hash":hex::encode(template_hash),"action_node":"0",
+        "instance":hex::encode(instance),"owning_row":hex::encode(instance),"positions":positions,
+        "disclosed_digest":hex::encode(content_hash(br#"[["0","Room"]]"#)),
+        "user_inputs":{"detail":"committed"},"nonce":hex::encode([88;32]),"gesture_time":created
+    })
+    .to_string();
+    let signature = key(1)
+        .try_sign(format!("cf-gesture\n{payload}").as_bytes())
+        .unwrap()
+        .to_vec();
+    let mut path = first.sub_id.to_le_bytes().to_vec();
+    path.extend(template.view.0.to_le_bytes());
+    path.extend(SignedGesture { payload, signature }.encode_evidence());
+    use commonfabric_core_protocol::{
+        payload::{Edit, decode_projection, evidence},
+        wire::Writer,
+    };
+    let projection = decode_projection(&first.rows, false).unwrap();
+    let edits = &projection[&(template.view, 0)];
+    let column = template.holes.first_key_value().unwrap().1.field.0;
+    let mut labels = Writer::payload();
+    let mut provenance = template.view.0.to_le_bytes().to_vec();
+    for edit in edits {
+        match edit {
+            Edit::Existence(l) => evidence::encode(&mut labels, l).unwrap(),
+            Edit::Update {
+                id,
+                label: Some(label),
+                fields,
+                support: None,
+            } => {
+                evidence::encode(&mut labels, label).unwrap();
+                for l in &fields[&column].as_ref().unwrap().labels {
+                    evidence::encode(&mut labels, l).unwrap();
+                }
+                provenance.extend(id.as_bytes());
+                provenance.extend(column.to_le_bytes());
+            }
+            _ => {}
+        }
+    }
+    // An unrelated membership change advances the space without changing the title.
+    commit(
+        &mut owner,
+        target,
+        45,
+        SpaceVerb::Grant(person(2), Role::Reader),
+    )
+    .await;
+    let shown = [Binding {
+        name: b"0",
+        value: b"Room",
+        label: &labels.finish(),
+        provenance: &provenance,
+        threshold: &hash,
+    }];
+    let inputs = [Binding {
+        name: b"detail",
+        value: b"committed",
+        label: &[],
+        provenance: &[],
+        threshold: &[],
+    }];
+    let evidence = Review {
+        template_hash,
+        action_node: 0,
+        path,
+        instance_handle: instance.to_vec(),
+        row_handle: instance.to_vec(),
+        rendered_positions,
+        render_seq: first.seq,
+        snapshot_digest: snapshot_digest(&shown, sha256).unwrap(),
+        discloses_digest: discloses_digest(&shown, sha256).unwrap(),
+        inputs_digest: discloses_digest(&inputs, sha256).unwrap(),
+    };
+    let detail = Value::Record([(0, Value::text(&"committed".into()))].into());
+    let mut signed = wire::Signed {
+        request_id: 43,
+        session_slot: 0,
+        space: key(10).public_key().to_vec(),
+        signature: vec![],
+        body: wire::Body::Invoke(wire::Invocation {
+            client_event_id: vec![77; 32],
+            event_seq: 1,
+            created_at_ms: created,
+            branch: None,
+            action: wire::Action::Event(Box::new(wire::Event {
+                target: wire::Target {
+                    instance,
+                    handler: export.handler.0,
+                    owning_row: None,
+                },
+                plan_hash: hash,
+                arguments: arguments(&[(0, detail)].into()).unwrap(),
+                authority: wire::Authority::Reviewed(Box::new(evidence)),
+                dependencies: vec![],
+                session_scope_values: vec![0; 4],
+                sealed_burst: None,
+                after_burst_id: None,
+            })),
+        }),
+    };
+    signed.signature = key(1)
+        .try_sign(
+            &signed
+                .payload(session.session_anchor, None, sha256)
+                .unwrap(),
+        )
+        .unwrap()[1952..]
+        .to_vec();
+    let reply = exchange(&mut browser, signed.encode().unwrap()).await;
+    let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{:?}",
+        frame.replies
+    );
+    server.stop().await;
+}

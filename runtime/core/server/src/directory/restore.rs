@@ -5,6 +5,7 @@ use crate::HostResult;
 use commonfabric_core_exec::outbox::RequestId;
 use commonfabric_core_store::{
     binding::{self, Error},
+    events::EventTarget,
     members::AuthorityRecord,
     outbox::{Attempt, Outbox},
 };
@@ -18,13 +19,65 @@ use std::{
 #[serde(default)]
 pub(super) struct Restore {
     pub ingress: u64,
+    pub journal_gap_gen: u64,
     pub follows: Option<commonfabric_core_store::space::follow::FollowHistory>,
     pub authority: Vec<AuthorityRecord>,
     pub revocations: Vec<Vec<u8>>,
     attempts: Vec<Attempt>,
+    retry_ingresses: std::collections::BTreeSet<i64>,
 }
 
+/// On open, the space transaction can be one sync ahead of the directory.
+/// Recovery also runs before catalog construction reads revocation proofs.
 pub(super) fn read_restore(path: &Path) -> HostResult<Restore> {
+    use super::{
+        create::{Registration, read_registration},
+        layout,
+    };
+    let mut state = checkpoint_state(path)?;
+    let Some(id) = path
+        .file_name()
+        .and_then(|x| x.to_str())
+        .and_then(crate::auth::decode_hex)
+    else {
+        return Ok(state);
+    };
+    let Some(root) = path
+        .ancestors()
+        .skip(1)
+        .take(3)
+        .find(|p| p.file_name().is_some_and(|x| x == "restore"))
+        .and_then(Path::parent)
+    else {
+        return Ok(state);
+    };
+    let Registration::Active { instance, .. } = read_registration(root, id)? else {
+        return Ok(state);
+    };
+    let file = layout::locate(&root.join("data"), id)?.join("space.sqlite");
+    if !file.try_exists()? {
+        return Ok(state);
+    }
+    let db = reader(&file)?;
+    if state.ingress > 0
+        || counter(&db, "ingress_bound")? > 0
+        || path.with_extension("entries").try_exists()?
+    {
+        let mut log = entries(path)?;
+        let tx = log.transaction()?;
+        capture_changes(&db, &tx, instance, &state.authority)?;
+        let bound = counter(&db, "ingress_bound")?.max(state.ingress);
+        if bound > 0 {
+            tx.execute("INSERT OR IGNORE INTO bounds VALUES(?)", [bound])?;
+        }
+        state.ingress = bound;
+        merge(&tx, &mut state)?;
+        tx.commit()?;
+    }
+    Ok(state)
+}
+
+pub(super) fn checkpoint_state(path: &Path) -> HostResult<Restore> {
     let bytes = fs::read(path)?;
     if bytes.first() == Some(&b'[') {
         return Ok(Restore {
@@ -41,8 +94,11 @@ pub(crate) fn record_bound(database: &Path, bound: u64) -> binding::Result<()> {
     let path = location(database)
         .map_err(|_| Error::Format("Invalid restore path"))?
         .ok_or(Error::Format("Missing restore directory"))?;
-    let mut state = read_restore(&path).map_err(|_| Error::Format("Missing restore journal"))?;
+    let mut state =
+        checkpoint_state(&path).map_err(|_| Error::Format("Missing restore journal"))?;
     if bound > state.ingress {
+        install_origins(database).map_err(|_| Error::CommitOutcomeIndeterminate)?;
+        append_bound(&path, bound).map_err(|_| Error::CommitOutcomeIndeterminate)?;
         state.ingress = bound;
         let bytes =
             serde_json::to_vec(&state).map_err(|_| Error::Format("Invalid restore journal"))?;
@@ -73,6 +129,9 @@ pub(crate) fn first_dispatch(store: &binding::Store) -> HostResult<bool> {
 /// Repair either half of an interrupted mirror before sending or settling.
 pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
     let path = journal(outbox)?;
+    if location(outbox.store().path())?.is_some() {
+        install_origins(outbox.store().path())?;
+    }
     let ready = outbox.ready()?;
     if !path.try_exists()? {
         // A standalone writer may have queued requests before its first
@@ -88,7 +147,10 @@ pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
         }
         replace(&path, &serde_json::to_vec(&Restore::default())?)?;
     }
-    let state = read_restore(&path)?;
+    let mut state = checkpoint_state(&path)?;
+    if path.with_extension("entries").try_exists()? && location(outbox.store().path())?.is_some() {
+        merge(&reader(&path.with_extension("entries"))?, &mut state)?;
+    }
     let mut ids = ready.into_iter().collect::<std::collections::BTreeSet<_>>();
     // A terminal response may have committed before the last mirror sync.
     for saved in &state.attempts {
@@ -114,16 +176,26 @@ pub(crate) fn reconcile(outbox: &mut Outbox, initial: bool) -> HostResult<()> {
 
 pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<()> {
     let path = journal(outbox)?;
-    let mut state = read_restore(&path)?;
+    let mut state = checkpoint_state(&path)?;
+    let retry_count = state.retry_ingresses.len();
     let current = outbox
         .attempt(id, number)?
         .ok_or("Missing outbox attempt")?;
+    if location(outbox.store().path())?.is_some() {
+        let db = reader(outbox.store().path())?;
+        let origins = originating_retries(&db, id)?;
+        capture_attempt(&path, &current, &origins)?;
+        retain_retries(&reader(&path.with_extension("entries"))?, &mut state)?;
+    }
     if let Some(saved) = state
         .attempts
         .iter_mut()
         .find(|r| r.reservation.idempotency_key == id && r.number == number)
     {
         if *saved == current {
+            if state.retry_ingresses.len() != retry_count {
+                replace(&path, &serde_json::to_vec(&state)?)?;
+            }
             return Ok(());
         }
         if saved.reservation != current.reservation || saved.egress.is_some() {
@@ -134,4 +206,965 @@ pub(crate) fn mirror(outbox: &Outbox, id: RequestId, number: u32) -> HostResult<
         state.attempts.push(current);
     }
     replace(&path, &serde_json::to_vec(&state)?)
+}
+
+// SERVER-48. Keep append-only entries separate from the replaceable directory
+// checkpoint. Each row names its original space ingress, even after a restore.
+use commonfabric_core_store::log::EventOutcome;
+use rusqlite::{Connection, OptionalExtension, params};
+
+fn entries(path: &Path) -> HostResult<Connection> {
+    let db = Connection::open(path.with_extension("entries"))?;
+    db.execute_batch("PRAGMA synchronous=FULL;
+        CREATE TABLE IF NOT EXISTS origin(singleton INTEGER PRIMARY KEY CHECK(singleton=1),identity BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS history(position INTEGER PRIMARY KEY,record BLOB NOT NULL);
+        CREATE TABLE IF NOT EXISTS statements(kind TEXT,issuer BLOB,id BLOB,statement BLOB NOT NULL,
+        PRIMARY KEY(kind,issuer,id));
+        CREATE TABLE IF NOT EXISTS consumed(nonce BLOB PRIMARY KEY,space BLOB,principal BLOB,verb INTEGER,
+        expires INTEGER,consumed INTEGER,evidence BLOB,surface INTEGER);
+        CREATE TABLE IF NOT EXISTS retries(ingress INTEGER PRIMARY KEY,principal BLOB NOT NULL,
+        target BLOB NOT NULL,retry_key BLOB NOT NULL,batch INTEGER NOT NULL,outcome BLOB NOT NULL,
+        UNIQUE(principal,target,retry_key));
+        CREATE TABLE IF NOT EXISTS lookup_keys(principal BLOB,target BLOB,event BLOB,ingress INTEGER,
+        PRIMARY KEY(principal,target,event));
+        CREATE TABLE IF NOT EXISTS bounds(bound INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS gaps(generation INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS dispatch(id BLOB NOT NULL,attempt INTEGER NOT NULL,
+        terminal INTEGER NOT NULL,record BLOB NOT NULL,PRIMARY KEY(id,attempt,terminal));
+        CREATE TABLE IF NOT EXISTS plane(kind TEXT NOT NULL,id INTEGER NOT NULL,record BLOB NOT NULL,
+        PRIMARY KEY(kind,id));")?;
+    Ok(db)
+}
+
+fn append_bound(path: &Path, bound: u64) -> HostResult<()> {
+    entries(path)?.execute("INSERT OR IGNORE INTO bounds VALUES(?)", [bound])?;
+    Ok(())
+}
+
+fn reader(path: &Path) -> HostResult<Connection> {
+    Ok(Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )?)
+}
+
+// The store assigns immutable numeric IDs to label atoms, classes, policies
+// and grant records, including claim consumption and revocation.
+const PLANE: [(&str, &str); 4] = [
+    ("label_atoms", "atom"),
+    ("label_dict", "class"),
+    ("policies", "policy"),
+    ("grants", "record"),
+];
+
+fn capture_plane(db: &Connection, log: &Connection) -> HostResult<()> {
+    for (table, column) in PLANE {
+        let last: i64 = log.query_row(
+            "SELECT coalesce(max(id),-1) FROM plane WHERE kind=?",
+            [table],
+            |r| r.get(0),
+        )?;
+        let mut read = db.prepare(&format!(
+            "SELECT id,{column} FROM {table} WHERE id>? ORDER BY id"
+        ))?;
+        let mut rows = read.query([last])?;
+        while let Some(row) = rows.next()? {
+            log.execute(
+                "INSERT INTO plane VALUES(?,?,?)",
+                params![table, row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn capture_retries(db: &Connection, log: &Connection, instance: [u8; 32]) -> HostResult<()> {
+    let mut query = db.prepare(
+        "SELECT ingress,principal,target,retry_key,batch,outcome FROM events
+        WHERE retry_key IS NOT NULL AND outcome IS NOT NULL AND substr(target,1,32)=?",
+    )?;
+    let mut rows = query.query([instance])?;
+    while let Some(row) = rows.next()? {
+        let origin = Origin::read(row)?;
+        if origin.target.len() == 36
+            && matches!(
+                u32::from_le_bytes(origin.target[32..].try_into()?),
+                1..=8 | 19 | 20
+            )
+        {
+            origin.capture(log)?;
+        }
+    }
+    Ok(())
+}
+
+impl Origin {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            ingress: row.get(0)?,
+            principal: row.get(1)?,
+            target: row.get(2)?,
+            event: row.get(3)?,
+            batch: row.get(4)?,
+            outcome: row.get(5)?,
+        })
+    }
+
+    fn capture(&self, log: &Connection) -> HostResult<()> {
+        if !matches!(
+            EventOutcome::decode(&self.outcome)?,
+            EventOutcome::Invocation { applied: true, .. }
+        ) {
+            return Ok(());
+        }
+        let key = crate::exec_core::Retry::new(
+            self.principal,
+            commonfabric_core_ir::bundle::content_hash(&self.target),
+            &self.event,
+        );
+        log.execute(
+            "INSERT OR IGNORE INTO lookup_keys VALUES(?,?,?,?)",
+            params![self.principal, key.target, key.event, self.ingress],
+        )?;
+        log.execute(
+            "INSERT INTO retries VALUES(?,?,?,?,?,?) ON CONFLICT(ingress) DO NOTHING",
+            params![
+                self.ingress,
+                self.principal,
+                self.target,
+                self.event,
+                self.batch,
+                self.outcome
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+fn claim(row: &rusqlite::Row<'_>) -> rusqlite::Result<impl rusqlite::Params + use<>> {
+    Ok((
+        row.get::<_, Vec<u8>>(0)?,
+        row.get::<_, Vec<u8>>(1)?,
+        row.get::<_, Vec<u8>>(2)?,
+        row.get::<_, i64>(3)?,
+        row.get::<_, i64>(4)?,
+        row.get::<_, i64>(5)?,
+        row.get::<_, Option<Vec<u8>>>(6)?,
+        row.get::<_, Option<i64>>(7)?,
+    ))
+}
+
+const STATEMENTS: [(&str, &str); 2] = [("delegations", "id"), ("revocations", "target")];
+
+fn capture_changes(
+    db: &Connection,
+    log: &Connection,
+    instance: [u8; 32],
+    authority: &[AuthorityRecord],
+) -> HostResult<()> {
+    let identity: [u8; 32] =
+        db.query_row("SELECT v FROM meta WHERE k='store_instance_id'", [], |r| {
+            r.get(0)
+        })?;
+    log.execute("INSERT OR IGNORE INTO origin VALUES(1,?)", [identity])?;
+    if log.query_row("SELECT identity FROM origin", [], |r| {
+        r.get::<_, [u8; 32]>(0)
+    })? != identity
+    {
+        return Err("Restore journal belongs to another space".into());
+    }
+    let prior: u64 = log.query_row("SELECT coalesce(max(position),0) FROM history", [], |r| {
+        r.get(0)
+    })?;
+    for change in authority.iter().filter(|r| r.position > prior) {
+        log.execute(
+            "INSERT INTO history VALUES(?,?)",
+            params![change.position, rmp_serde::to_vec(change)?],
+        )?;
+    }
+    for (table, column) in STATEMENTS {
+        let mut stmt = db.prepare(&format!("SELECT issuer,{column},statement FROM {table}"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            log.execute(
+                "INSERT OR IGNORE INTO statements VALUES(?,?,?,?)",
+                params![
+                    table,
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?
+                ],
+            )?;
+        }
+    }
+    let mut stmt=db.prepare("SELECT nonce,space,principal,verb,expires,consumed,evidence,surface FROM review_nonces WHERE consumed IS NOT NULL")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        log.execute(
+            "INSERT OR IGNORE INTO consumed VALUES(?,?,?,?,?,?,?,?)",
+            claim(row)?,
+        )?;
+    }
+    capture_plane(db, log)?;
+    capture_retries(db, log, instance)
+}
+
+// Compare the independent checkpoint before the active database can repair
+// a truncated sidecar and conceal an interval lost from both databases.
+fn covers(log: &Connection, state: &Restore) -> HostResult<bool> {
+    let (bound, gap): (u64, u64) = log.query_row(
+        "SELECT coalesce((SELECT max(bound) FROM bounds),0),
+                coalesce((SELECT max(generation) FROM gaps),0)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if bound < state.ingress || gap < state.journal_gap_gen {
+        return Ok(false);
+    }
+    let mut rows = log.prepare(
+        "SELECT r.ingress FROM retries r JOIN lookup_keys k USING(ingress,principal) ORDER BY r.ingress",
+    )?;
+    let mut present = rows.query_map([], |r| r.get::<_, i64>(0))?;
+    for expected in &state.retry_ingresses {
+        loop {
+            match present.next().transpose()? {
+                Some(id) if id < *expected => continue,
+                Some(id) if id == *expected => break,
+                _ => return Ok(false),
+            }
+        }
+    }
+    for record in &state.authority {
+        if !log.query_row(
+            "SELECT EXISTS(SELECT 1 FROM history WHERE position=? AND record=?)",
+            params![record.position, rmp_serde::to_vec(record)?],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+    }
+    for proof in &state.revocations {
+        if !log.query_row(
+            "SELECT EXISTS(SELECT 1 FROM statements WHERE kind='revocations' AND statement=?)",
+            [proof],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+    }
+    for attempt in &state.attempts {
+        if !log.query_row(
+            "SELECT EXISTS(SELECT 1 FROM dispatch
+                WHERE id=? AND attempt=? AND terminal=? AND record=?)",
+            params![
+                rmp_serde::to_vec(&attempt.reservation.idempotency_key)?,
+                attempt.number,
+                attempt.egress.is_some(),
+                rmp_serde::to_vec(attempt)?
+            ],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// The sidecar can be one commit ahead. Never shrink the expected set when
+// opening a store that may have trimmed some of the original invocations.
+fn retain_retries(log: &Connection, state: &mut Restore) -> HostResult<()> {
+    let mut rows = log.prepare("SELECT ingress FROM retries")?;
+    for row in rows.query_map([], |r| r.get::<_, i64>(0))? {
+        state.retry_ingresses.insert(row?);
+    }
+    Ok(())
+}
+
+fn merge(log: &Connection, state: &mut Restore) -> HostResult<()> {
+    retain_retries(log, state)?;
+    let mut history = log.prepare("SELECT record FROM history ORDER BY position")?;
+    let mut rows = history.query([])?;
+    let mut n = 0;
+    while let Some(row) = rows.next()? {
+        let record: AuthorityRecord = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+        if let Some(known) = state.authority.get(n) {
+            if known != &record {
+                return Err("Conflicting authority history".into());
+            }
+        } else {
+            state.authority.push(record);
+        }
+        n += 1;
+    }
+    let mut statements =
+        log.prepare("SELECT statement FROM statements WHERE kind='revocations'")?;
+    for bytes in statements.query_map([], |r| r.get::<_, Vec<u8>>(0))? {
+        let bytes = bytes?;
+        if !state.revocations.contains(&bytes) {
+            state.revocations.push(bytes)
+        }
+    }
+    let mut attempts = log.prepare("SELECT record FROM dispatch ORDER BY id,attempt,terminal")?;
+    let mut rows = attempts.query([])?;
+    while let Some(row) = rows.next()? {
+        let current: Attempt = rmp_serde::from_slice(&row.get::<_, Vec<u8>>(0)?)?;
+        if let Some(saved) = state.attempts.iter_mut().find(|a| {
+            a.reservation.idempotency_key == current.reservation.idempotency_key
+                && a.number == current.number
+        }) {
+            if saved.reservation != current.reservation
+                || (saved.egress.is_some() && current.egress.is_some() && *saved != current)
+            {
+                return Err("Conflicting outbox history".into());
+            }
+            if current.egress.is_some() {
+                *saved = current
+            }
+        } else {
+            state.attempts.push(current)
+        }
+    }
+    Ok(())
+}
+
+/// Mirrors the committed authority change before the directory publishes it.
+pub(super) fn capture(store: &binding::Store, instance: [u8; 32]) -> HostResult<()> {
+    let Some(path) = location(store.path())? else {
+        return Ok(());
+    };
+    let db = reader(store.path())?;
+    let mut log = entries(&path)?;
+    let tx = log.transaction()?;
+    capture_changes(&db, &tx, instance, &store.authority_records()?)?;
+    if !path.try_exists()? {
+        tx.commit()?;
+        return Ok(());
+    }
+    let mut state = checkpoint_state(&path)?;
+    let count = state.retry_ingresses.len();
+    retain_retries(&tx, &mut state)?;
+    tx.commit()?;
+    if count != state.retry_ingresses.len() {
+        replace(&path, &serde_json::to_vec(&state)?)?;
+    }
+    Ok(())
+}
+
+// The open store registers this VFS. All writers must truncate the old WAL
+// frames when starting a new cycle or the store can reject the next open.
+pub(super) fn space_writer(database: &Path) -> rusqlite::Result<Connection> {
+    let db = Connection::open_with_flags_and_vfs(
+        database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+        "cf_store_observed",
+    )?;
+    db.execute_batch(
+        "PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=0;
+         PRAGMA fullfsync=ON; PRAGMA checkpoint_fullfsync=ON;
+         PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON;",
+    )?;
+    Ok(db)
+}
+
+// A rule firing changes the pending event's batch when it settles. Preserve
+// its source before that update, then bind the retries to the outbox request
+// in the same transaction as the effect. Ordinary batches never open the log.
+fn install_origins(database: &Path) -> HostResult<()> {
+    let mut connection = space_writer(database)?;
+    let db = connection.transaction()?;
+    db.execute_batch("
+      CREATE TABLE IF NOT EXISTS rule_sources(batch INTEGER,source INTEGER,PRIMARY KEY(batch,source));
+      CREATE TABLE IF NOT EXISTS rule_origins(
+        source INTEGER,ingress INTEGER,principal BLOB,target BLOB,retry_key BLOB,
+        batch INTEGER,outcome BLOB,PRIMARY KEY(source,ingress));
+      CREATE TRIGGER IF NOT EXISTS retain_rule_origins AFTER INSERT ON events
+      WHEN NEW.retry_key IS NULL AND NEW.outcome IS NULL
+      BEGIN
+        INSERT OR IGNORE INTO rule_origins
+        SELECT NEW.batch,ingress,principal,target,retry_key,batch,outcome
+        FROM events WHERE batch=NEW.batch AND retry_key IS NOT NULL AND outcome IS NOT NULL;
+        INSERT OR IGNORE INTO rule_origins
+        SELECT NEW.batch,ingress,principal,target,retry_key,o.batch,outcome
+        FROM rule_sources s JOIN rule_origins o USING(source) WHERE s.batch=NEW.batch;
+      END;
+      CREATE TABLE IF NOT EXISTS outbox_origins(request BLOB,ingress INTEGER,principal BLOB,target BLOB,retry_key BLOB,batch INTEGER,outcome BLOB,PRIMARY KEY(request,ingress));
+      CREATE TRIGGER IF NOT EXISTS remember_rule_source BEFORE UPDATE OF outcome ON events
+      WHEN OLD.retry_key IS NULL AND OLD.outcome IS NULL AND NEW.batch>OLD.batch
+      BEGIN
+        INSERT OR IGNORE INTO rule_sources VALUES(NEW.batch,OLD.batch);
+      END;
+      DROP TRIGGER IF EXISTS remember_issue_scan;
+      DROP TRIGGER IF EXISTS remember_deferred_issue_source;
+      DROP TRIGGER IF EXISTS remember_issue_source;
+      DROP TABLE IF EXISTS issue_scans;
+      CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
+      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
+      BEGIN
+        INSERT OR IGNORE INTO rule_sources SELECT NEW.batch,source FROM issue_sources
+        WHERE target=NEW.target;
+        DELETE FROM issue_sources WHERE target=NEW.target;
+      END;
+    ")?;
+    if !db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='outbox')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        db.commit()?;
+        return Ok(());
+    }
+    db.execute_batch(
+        "
+      CREATE TRIGGER IF NOT EXISTS remember_effect_origins AFTER INSERT ON outbox
+      BEGIN
+        INSERT OR IGNORE INTO outbox_origins
+        SELECT NEW.idempotency_key,ingress,principal,target,retry_key,batch,outcome
+        FROM events WHERE batch=NEW.batch AND retry_key IS NOT NULL AND outcome IS NOT NULL;
+        INSERT OR IGNORE INTO outbox_origins
+        SELECT NEW.idempotency_key,ingress,principal,target,retry_key,o.batch,outcome
+        FROM rule_sources s JOIN rule_origins o USING(source) WHERE s.batch=NEW.batch;
+      END;
+    ",
+    )?;
+    db.commit()?;
+    Ok(())
+}
+
+/// Pins the first scan of each unmarked candidate before the scan can settle.
+/// The marker includes the user for per-user rules. A per-space marker can
+/// fire under another writer after the original scan has been trimmed.
+pub(super) fn remember_issue_sources(
+    database: &Path,
+    batch: u64,
+    targets: impl Iterator<Item = EventTarget>,
+) -> HostResult<()> {
+    let mut connection = space_writer(database)?;
+    let tx = connection.transaction()?;
+    {
+        let mut remember =
+            tx.prepare("INSERT OR IGNORE INTO issue_sources(target,source) VALUES(?,?)")?;
+        for target in targets {
+            remember.execute(params![target.encode(), batch])?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+struct Origin {
+    ingress: i64,
+    principal: [u8; 32],
+    target: Vec<u8>,
+    event: Vec<u8>,
+    batch: i64,
+    outcome: Vec<u8>,
+}
+
+fn originating_retries(db: &Connection, id: RequestId) -> HostResult<Vec<Origin>> {
+    let mut query = db.prepare(
+        "SELECT ingress,principal,target,retry_key,batch,outcome
+         FROM outbox_origins WHERE request=? ORDER BY ingress",
+    )?;
+    let mut rows = query.query([id])?;
+    let mut origins = vec![];
+    while let Some(row) = rows.next()? {
+        origins.push(Origin::read(row)?);
+    }
+    Ok(origins)
+}
+
+fn capture_attempt(path: &Path, attempt: &Attempt, origins: &[Origin]) -> HostResult<()> {
+    let id = attempt.reservation.idempotency_key;
+    let mut log = entries(path)?;
+    let tx = log.transaction()?;
+    for origin in origins {
+        origin.capture(&tx)?;
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?)",
+        params![
+            rmp_serde::to_vec(&id)?,
+            attempt.number,
+            attempt.egress.is_some(),
+            rmp_serde::to_vec(attempt)?
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// A restored effect can predate every retained batch in the backup.
+pub(super) fn restored_receipt(
+    path: &Path,
+    key: crate::exec_core::Retry,
+) -> HostResult<Option<(Vec<u8>, crate::protocol::call::Outcome)>> {
+    let file = path.with_extension("entries");
+    if !file.try_exists()? {
+        return Ok(None);
+    }
+    let log = reader(&file)?;
+    let row = log
+        .query_row(
+            "SELECT r.target,r.outcome FROM lookup_keys k JOIN retries r USING(ingress)
+        WHERE k.principal=? AND k.target=? AND k.event=? AND r.principal=k.principal",
+            params![key.principal, key.target, key.event],
+            |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    let Some((target, bytes)) = row else {
+        return Ok(None);
+    };
+    let EventOutcome::Invocation { receipt, .. } = EventOutcome::decode(&bytes)? else {
+        return Err("Invalid journal receipt".into());
+    };
+    Ok(Some((target, *receipt)))
+}
+
+fn counter(db: &Connection, name: &str) -> HostResult<u64> {
+    Ok(db
+        .query_row("SELECT v FROM meta WHERE k=?", [name], |r| {
+            r.get::<_, [u8; 8]>(0)
+        })
+        .optional()?
+        .map_or(0, u64::from_le_bytes))
+}
+
+fn install(
+    db: &mut Connection,
+    log: &Connection,
+    generation: u64,
+    bound: u64,
+    gap: u64,
+) -> HostResult<()> {
+    let tx = db.transaction()?;
+    for (table, column) in PLANE {
+        let mut query = log.prepare("SELECT id,record FROM plane WHERE kind=? ORDER BY id")?;
+        let mut rows = query.query([table])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let bytes: Vec<u8> = row.get(1)?;
+            let sql = format!("SELECT {column} FROM {table} WHERE id=?");
+            if let Some(saved) = tx
+                .query_row(&sql, [id], |r| r.get::<_, Vec<u8>>(0))
+                .optional()?
+            {
+                if saved != bytes {
+                    return Err("Conflicting restore plane".into());
+                }
+            } else {
+                tx.execute(
+                    &format!("INSERT INTO {table}(id,{column}) VALUES(?,?)"),
+                    params![id, bytes],
+                )?;
+            }
+        }
+    }
+    for (table, column) in STATEMENTS {
+        let mut stmt = log.prepare("SELECT issuer,id,statement FROM statements WHERE kind=?")?;
+        let mut rows = stmt.query([table])?;
+        while let Some(row) = rows.next()? {
+            let sql = format!(
+                "INSERT INTO {table}(issuer,{column},statement) VALUES(?,?,?) ON CONFLICT(issuer,{column}) DO UPDATE SET statement=excluded.statement WHERE statement=excluded.statement"
+            );
+            if tx.execute(
+                &sql,
+                params![
+                    row.get::<_, Vec<u8>>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?
+                ],
+            )? != 1
+            {
+                return Err("Conflicting delegation statement".into());
+            }
+        }
+    }
+    let mut claims = log.prepare(
+        "SELECT nonce,space,principal,verb,expires,consumed,evidence,surface FROM consumed",
+    )?;
+    let mut rows = claims.query([])?;
+    while let Some(row) = rows.next()? {
+        if tx.execute("INSERT INTO review_nonces(nonce,space,principal,verb,expires,consumed,evidence,surface) VALUES(?,?,?,?,?,?,?,?)
+          ON CONFLICT(nonce) DO UPDATE SET consumed=excluded.consumed,evidence=excluded.evidence,surface=excluded.surface
+          WHERE space=excluded.space AND principal=excluded.principal AND verb=excluded.verb AND expires=excluded.expires
+          AND (consumed IS NULL OR consumed=excluded.consumed)",claim(row)?)?!=1 {return Err("Conflicting review claim".into())}
+    }
+    let mut query = log.prepare(
+        "SELECT ingress,principal,target,retry_key,batch,outcome FROM retries ORDER BY ingress",
+    )?;
+    let mut rows = query.query([])?;
+    while let Some(row) = rows.next()? {
+        let ingress: i64 = row.get(0)?;
+        let bytes: Vec<u8> = row.get(5)?;
+        let mut outcome = EventOutcome::decode(&bytes)?;
+        let EventOutcome::Invocation { receipt, .. } = &mut outcome else {
+            return Err("Invalid restored receipt".into());
+        };
+        receipt.generation = generation;
+        if tx.execute("INSERT INTO events(ingress,principal,target,retry_key,batch,outcome)
+             VALUES(?,?,?,?,?,?) ON CONFLICT(ingress) DO UPDATE SET outcome=excluded.outcome
+             WHERE principal=excluded.principal AND target=excluded.target AND retry_key=excluded.retry_key",
+             params![ingress,row.get::<_,Vec<u8>>(1)?,row.get::<_,Vec<u8>>(2)?,row.get::<_,Vec<u8>>(3)?,row.get::<_,i64>(4)?,outcome.encode()?])?!=1 {
+            return Err("Conflicting restore retry".into())
+        }
+    }
+    for (name, n) in [
+        ("generation", generation),
+        ("ingress_bound", bound),
+        ("journal_gap_gen", gap),
+    ] {
+        if n != 0 {
+            tx.execute(
+                "INSERT OR REPLACE INTO meta(k,v) VALUES(?,?)",
+                params![name, n.to_le_bytes()],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+impl super::Directory {
+    fn key_path(&self, id: super::SpaceId) -> HostResult<PathBuf> {
+        Ok(super::layout::locate(&self.shared.root.join("restore"), id)?.with_extension("pub"))
+    }
+
+    pub(crate) fn remember_genesis(
+        &self,
+        genesis: &commonfabric_core_abi::space::Genesis,
+    ) -> HostResult<()> {
+        let Some(public) = genesis.signature.first_chunk::<1952>() else {
+            return Ok(());
+        };
+        if commonfabric_core_identity::did_from_public_key(public).digest() != genesis.space_id {
+            return Ok(());
+        }
+        let path = self.key_path(genesis.space_id)?;
+        if path.with_extension("").is_file() && !path.try_exists()? {
+            replace(&path, public)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn public_key(&self, id: super::SpaceId) -> HostResult<Option<Vec<u8>>> {
+        let path = self.key_path(id)?;
+        Ok(if path.try_exists()? {
+            Some(fs::read(path)?)
+        } else {
+            None
+        })
+    }
+
+    /// A refused predecessor also satisfies CLIENT-116 ordering. The query
+    /// is scoped to this acting principal and this exact invocation site.
+    pub(crate) fn predecessor_settled(
+        &self,
+        actor: commonfabric_core_exec::space_instance::PrincipalId,
+        event: &crate::protocol::EventMessage,
+        prior: &[u8],
+    ) -> HostResult<bool> {
+        let space = event.space.as_slice().try_into()?;
+        let file =
+            super::layout::locate(&self.shared.root.join("data"), space)?.join("space.sqlite");
+        if !file.try_exists()? {
+            return Ok(false);
+        }
+        let target = commonfabric_core_store::events::EventTarget {
+            instance: event.instance.as_slice().try_into()?,
+            handler: event.handler,
+            owning_row: event
+                .owning_row
+                .as_deref()
+                .map(TryInto::try_into)
+                .transpose()?,
+        };
+        Ok(reader(&file)?.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE principal=? AND target=? AND retry_key=? AND outcome IS NOT NULL)",
+          params![actor.0,target.encode(),prior],|r|r.get(0))?)
+    }
+
+    /// Restores an offline directory space from a consistent SQLite backup.
+    /// The operator must explicitly accept a gap for missing or stale history.
+    pub fn restore_backup(
+        root: &Path,
+        id: super::SpaceId,
+        backup: &Path,
+        accept_gap: bool,
+    ) -> HostResult<u64> {
+        use super::{
+            create::{Registration, read_registration},
+            layout,
+        };
+        let lock = fs::File::options()
+            .write(true)
+            .open(root.join("writer.lock"))?;
+        lock.try_lock()?;
+        let Registration::Active {
+            owner,
+            genesis,
+            instance,
+            generation,
+        } = read_registration(root, id)?
+        else {
+            return Err("Inactive space".into());
+        };
+        let directory = layout::locate(&root.join("data"), id)?;
+        let file = directory.join("space.sqlite");
+        let path = layout::locate(&root.join("restore"), id)?;
+        let present = file.try_exists()?;
+        if !present
+            && (file.with_extension("sqlite-wal").try_exists()?
+                || file.with_extension("sqlite-shm").try_exists()?)
+        {
+            return Err("Detached SQLite files require recovery".into());
+        }
+        let current = present.then(|| binding::Store::open(&file)).transpose()?;
+        let mut state = if path.try_exists()? {
+            checkpoint_state(&path)?
+        } else if accept_gap {
+            Restore::default()
+        } else {
+            return Err("Missing restore journal".into());
+        };
+        let tmp = tempfile::tempdir_in(&directory)?;
+        let staged = tmp.path().join("space.sqlite");
+        let source = reader(backup)?;
+        let identity = |db: &Connection| {
+            db.query_row("SELECT v FROM meta WHERE k='store_instance_id'", [], |r| {
+                r.get::<_, [u8; 32]>(0)
+            })
+        };
+        let active = reader(if present { &file } else { backup })?;
+        if identity(&source)? != identity(&active)? {
+            return Err("Wrong space backup".into());
+        }
+        let sidecar = path.with_extension("entries");
+        let covered = if sidecar.try_exists()? {
+            covers(&reader(&sidecar)?, &state)?
+        } else {
+            state.ingress == 0
+                && state.retry_ingresses.is_empty()
+                && state.attempts.is_empty()
+                && state.revocations.is_empty()
+                && state.journal_gap_gen == 0
+        };
+        let stale = !covered
+            || counter(&source, "ingress_bound")? > state.ingress
+            || counter(&source, "generation")? > generation
+            || !path.try_exists()?;
+        if stale && !accept_gap {
+            return Err("Stale restore journal".into());
+        }
+        if let Some(current) = &current {
+            if current.space_genesis()?.is_none_or(|g| g.space_id != id) {
+                return Err("Wrong active space".into());
+            }
+            let authority = current.authority_records()?;
+            if authority.starts_with(&state.authority) {
+                state.authority = authority
+            } else if !state.authority.starts_with(&authority) {
+                return Err("Conflicting authority history".into());
+            }
+            capture(current, instance)?;
+        }
+        let log = entries(&path)?;
+        if let Some(origin) = log
+            .query_row("SELECT identity FROM origin", [], |r| {
+                r.get::<_, [u8; 32]>(0)
+            })
+            .optional()?
+            && origin != identity(&source)?
+        {
+            return Err("Wrong backup lineage".into());
+        }
+        if !covered {
+            state.retry_ingresses.clear();
+        }
+        merge(&log, &mut state)?;
+        let last: u64 = log.query_row("SELECT coalesce(max(generation),0) FROM gaps", [], |r| {
+            r.get(0)
+        })?;
+        let next = generation
+            .max(last)
+            .max(state.journal_gap_gen)
+            .max(counter(&active, "generation")?)
+            .max(counter(&active, "journal_gap_gen")?)
+            .max(counter(&source, "journal_gap_gen")?)
+            .max(counter(&source, "generation")?)
+            .checked_add(1)
+            .ok_or("Generation exhausted")?;
+        let bound: u64 = log.query_row("SELECT coalesce(max(bound),0) FROM bounds", [], |r| {
+            r.get(0)
+        })?;
+        state.ingress = state
+            .ingress
+            .max(bound)
+            .max(counter(&source, "ingress_bound")?)
+            .max(counter(&active, "ingress_bound")?);
+        state.journal_gap_gen = state
+            .journal_gap_gen
+            .max(last)
+            .max(counter(&active, "journal_gap_gen")?)
+            .max(counter(&source, "journal_gap_gen")?);
+        if stale {
+            state.journal_gap_gen = next;
+        }
+        source.execute(
+            "VACUUM INTO ?",
+            [staged.to_str().ok_or("Invalid restore path")?],
+        )?;
+        drop(source);
+        drop(active);
+        drop(current);
+        install(
+            &mut Connection::open(&staged)?,
+            &log,
+            next,
+            state.ingress,
+            state.journal_gap_gen,
+        )?;
+        {
+            let mut store = binding::Store::open(&staged)?;
+            if store.space_genesis()?.is_none_or(|g| g.space_id != id) {
+                return Err("Wrong space backup".into());
+            }
+            if state.authority.is_empty() && accept_gap {
+                state.authority = store.authority_records()?
+            }
+            store.restore_authority(&state.authority)?;
+            if let Some(history) = &state.follows {
+                store.restore_follows(history)?;
+            }
+        }
+        for db in [&staged, &file] {
+            if !db.try_exists()? {
+                continue;
+            }
+            let db = Connection::open(db)?;
+            let busy: i64 = db.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            if busy != 0 {
+                return Err("Space is still in use".into());
+            }
+        }
+        if stale {
+            log.execute("INSERT OR IGNORE INTO bounds VALUES(?)", [state.ingress])?;
+            for record in &state.authority {
+                log.execute(
+                    "INSERT OR IGNORE INTO history VALUES(?,?)",
+                    params![record.position, rmp_serde::to_vec(record)?],
+                )?;
+            }
+            for a in &state.attempts {
+                log.execute(
+                    "INSERT OR IGNORE INTO dispatch VALUES(?,?,?,?)",
+                    params![
+                        rmp_serde::to_vec(&a.reservation.idempotency_key)?,
+                        a.number,
+                        a.egress.is_some(),
+                        rmp_serde::to_vec(a)?
+                    ],
+                )?;
+            }
+        }
+        if state.journal_gap_gen > 0 {
+            log.execute(
+                "INSERT OR IGNORE INTO gaps VALUES(?)",
+                [state.journal_gap_gen],
+            )?;
+        }
+        replace(&path, &serde_json::to_vec(&state)?)?;
+        fs::File::open(&staged)?.sync_all()?;
+        fs::rename(staged, &file)?;
+        fs::File::open(&directory)?.sync_all()?;
+        replace(
+            &layout::locate(&root.join("records"), id)?,
+            &serde_json::to_vec(&Registration::Active {
+                owner,
+                genesis,
+                instance,
+                generation: next,
+            })?,
+        )?;
+        Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_markers_inherit_only_their_first_scan_across_writers() -> HostResult<()> {
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("space.sqlite");
+        let store = binding::Store::open(&path)?;
+        install_origins(store.path())?;
+        let db = space_writer(&path)?;
+        let actor = [1u8; 32];
+        let target = |marker| EventTarget {
+            instance: [3; 32],
+            handler: 4,
+            owning_row: Some([marker; 32]),
+        };
+        let scan = EventTarget {
+            handler: u32::MAX - 4,
+            ..target(0)
+        };
+        // The first scan of this instance sees only marker 5. A later
+        // scan sees two new markers and revisits the deferred one.
+        for (batch, markers) in [(10, vec![5]), (20, vec![5, 6, 7])] {
+            db.execute(
+                "INSERT INTO events VALUES(?,?,?,?,?,?)",
+                params![
+                    batch,
+                    actor,
+                    target(0).encode(),
+                    [batch as u8; 32],
+                    batch,
+                    b"accepted"
+                ],
+            )?;
+            db.execute(
+                "INSERT INTO events(ingress,principal,target,batch) VALUES(?,?,?,?)",
+                params![batch + 1, actor, scan.encode(), batch],
+            )?;
+            remember_issue_sources(&path, batch, markers.into_iter().map(target))?;
+            db.execute(
+                "UPDATE events SET outcome=? WHERE ingress=?",
+                params![b"delivered", batch + 1],
+            )?;
+            db.execute("DELETE FROM events WHERE batch=?", [batch])?;
+        }
+        drop(db);
+        install_origins(store.path())?;
+        let db = space_writer(&path)?;
+        for (marker, writer, expected) in [(6, actor, 20), (7, [2; 32], 20), (5, actor, 10)] {
+            let batch = 30 + marker;
+            db.execute(
+                "INSERT INTO events VALUES(?,?,?,?,?,?)",
+                params![
+                    batch,
+                    writer,
+                    target(marker).encode(),
+                    [marker; 32],
+                    batch,
+                    b"accepted"
+                ],
+            )?;
+            let origins = db
+                .prepare(
+                    "SELECT ingress FROM rule_sources JOIN rule_origins USING(source)
+                 WHERE rule_sources.batch=?",
+                )?
+                .query_map([batch], |row| row.get::<_, i64>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(origins, [expected]);
+        }
+        assert_eq!(
+            db.query_row("SELECT count(*) FROM issue_sources", [], |r| r
+                .get::<_, i64>(0))?,
+            0
+        );
+        Ok(())
+    }
 }

@@ -10,9 +10,22 @@ import {
   type SettledState,
 } from "../protocol/mod.ts";
 
+/** A miss proves non-execution only inside the retained, continuous history. */
+export function uncertainMiss(
+  created: bigint,
+  sent: bigint | undefined,
+  state: Extract<SettledState, { kind: "not-recorded" }>,
+) {
+  return created < state.trimmedBeforeMs ||
+    (state.journalGapGen !== undefined &&
+      (sent === undefined || sent < state.journalGapGen)) ||
+    (sent !== undefined && sent > (state.generation ?? 0n));
+}
+
 /** Event identity and dependencies retained until settlement. */
 interface Pending {
   readonly reviewed: boolean;
+  readonly sentGeneration?: bigint;
   /** Subscription that produced the event. */
   readonly subId: number;
 
@@ -39,6 +52,7 @@ interface Transmission {
 
   /** Whether the current send pass has transmitted the event. */
   sent: boolean;
+  attempted?: boolean;
 
   /** A lookup is in flight on this connection. */
   querying?: boolean;
@@ -66,8 +80,13 @@ export class PendingEvents {
   }
 
   /** Retains the canonical copy of an event the core has produced. */
-  add(subId: number, event: EventMessage, label?: string): void {
-    this.#add(subId, event, encodeMessage(event), label);
+  add(
+    subId: number,
+    event: EventMessage,
+    label?: string,
+    generation?: bigint,
+  ): void {
+    this.#add(subId, event, encodeMessage(event), label, generation);
   }
 
   /** Imports an exact wire image, including fields unknown to this build. */
@@ -81,8 +100,14 @@ export class PendingEvents {
     ) {
       throw new TypeError("Invalid stored event");
     }
-    this.#add(0, event, bytes, action.label);
-    if (action.held) this.hold(action.clientEventId, true);
+    if (
+      action.sentGeneration !== undefined &&
+      (typeof action.sentGeneration !== "bigint" || action.sentGeneration < 0n)
+    ) throw new TypeError("Invalid sent generation");
+    this.#add(0, event, bytes, action.label, action.sentGeneration);
+    if (action.held || event.instance.length === 64) {
+      this.hold(action.clientEventId, true);
+    }
   }
 
   /** Action labels and identifiers without copying the queued wire images. */
@@ -141,6 +166,8 @@ export class PendingEvents {
         // A stale review requires a fresh disclosure from the subscribed view.
         if (
           outcome.kind === "plan-changed" ||
+          (outcome.kind === "rejected" &&
+            outcome.reason.class === "stale-render") ||
           (pending.reviewed && outcome.kind === "refused" &&
             outcome.reason.class === "evidence")
         ) {
@@ -192,6 +219,36 @@ export class PendingEvents {
     if (!transmission) return;
     transmission.held = held;
     transmission.sent = false;
+  }
+
+  /** Fences sent invocations before any resumed subscription can flush them. */
+  uncertain() {
+    const events: EventMessage[] = [];
+    for (const pending of this.#events.values()) {
+      const tx = pending.transmission;
+      if (!tx?.attempted) continue;
+      const event = decodeClientMessage(tx.bytes);
+      if (event.kind !== "event") throw new TypeError("Invalid invocation");
+      // Only the compiled row protocol has fixed-width invocation targets.
+      if (event.instance.length !== 64 || event.space.length !== 64) continue;
+      tx.held = true;
+      if (event.branch === undefined) events.push(event);
+    }
+    return events;
+  }
+
+  /** Checks a negative CALL-18 response against the original send evidence. */
+  miss(
+    event: EventMessage,
+    state: Extract<SettledState, { kind: "not-recorded" }>,
+  ) {
+    const sent = this.#events.get(event.clientEventId)?.sentGeneration;
+    if (uncertainMiss(BigInt(event.createdAtMs), sent, state)) {
+      return "unknowable";
+    }
+    return event.evidence !== undefined
+      ? "fresh-gesture-required"
+      : "not-applied";
   }
 
   /** Marks all outstanding events for retransmission. */
@@ -256,6 +313,7 @@ export class PendingEvents {
       }
       if (!send(transmission.bytes)) return nextRetry;
       transmission.sent = true;
+      transmission.attempted = true;
       pending.outstandingSends++;
       transmission.retryAt = undefined;
     }
@@ -268,13 +326,20 @@ export class PendingEvents {
     this.#events.clear();
   }
 
-  #add(subId: number, event: EventMessage, bytes: Bytes, label?: string): void {
+  #add(
+    subId: number,
+    event: EventMessage,
+    bytes: Bytes,
+    label?: string,
+    generation?: bigint,
+  ): void {
     const id = event.clientEventId;
     if (this.#events.has(id) || event.dependencies.includes(id)) {
       throw new TypeError("Invalid pending event identity");
     }
     this.#events.set(id, {
       reviewed: event.evidence !== undefined,
+      sentGeneration: generation,
       subId,
       space: event.space,
       dependencies: [...event.dependencies],
@@ -282,6 +347,7 @@ export class PendingEvents {
         clientEventId: id,
         space: event.space,
         instance: event.instance,
+        ...(generation === undefined ? {} : { sentGeneration: generation }),
         label,
       },
       outstandingSends: 0,
@@ -311,6 +377,8 @@ export class PendingEvents {
 
 /** A user-visible action still awaiting its final outcome. */
 export interface UnconfirmedAction {
+  /** Last confirmed generation when the invocation was sent. */
+  readonly sentGeneration?: bigint;
   /** Original retry identifier. */
   readonly clientEventId: string;
   /** Destination of the event. */
@@ -363,14 +431,14 @@ export class PendingEventsStore {
   }
 
   /** Records a gesture before transport, including events paused for a plan. */
-  track(event: EventMessage, label: string): void {
+  track(event: EventMessage, label: string, generation?: bigint): void {
     if (
       !label.trim() ||
       this.#restored.spaceFor(event.clientEventId) !== undefined
     ) {
       throw new TypeError("Invalid pending action");
     }
-    this.#live.add(0, event, label);
+    this.#live.add(0, event, label, generation);
   }
 
   /** Validates the entire saved queue before making any event replayable. */
@@ -466,9 +534,17 @@ export class PendingEventsStore {
         await this.settle(state.outcome);
         return state.outcome;
       case "not-recorded":
-        if (event.createdAtMs > state.trimmedBeforeMs) {
-          await hold(false);
-          return { kind: "not-applied" } as const;
+        if (
+          event.createdAtMs > state.trimmedBeforeMs ||
+          state.generation !== undefined || event.instance.length === 64 ||
+          event.clientEventId.length >= 32 ||
+          queue.actions.some((a) =>
+            a.clientEventId === id && a.sentGeneration !== undefined
+          )
+        ) {
+          const kind = queue.miss(event, state);
+          await hold(kind !== "not-applied");
+          return { kind } as const;
         }
         await hold(true);
         return { kind: "outside-retry-window" } as const;
@@ -483,6 +559,7 @@ export class PendingEventsStore {
 
   /** Makes unsettled retries ready on the next authenticated connection. */
   reconnect(): void {
+    this.#restored.uncertain();
     this.#restored.resend();
   }
 

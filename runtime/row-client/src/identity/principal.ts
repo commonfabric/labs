@@ -107,6 +107,11 @@ export class SigningKey {
     this.#did = didFromPublicKey(publicKey);
   }
 
+  /** A caller may retain the public key without retaining the signing capability. */
+  get publicKey() {
+    return this.#public.slice();
+  }
+
   /** Canonical signing key identifier. */
   get did() {
     return this.#did;

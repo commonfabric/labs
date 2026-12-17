@@ -494,6 +494,7 @@ fn captured_world(parent: &World, relations: &std::collections::BTreeSet<Relatio
 /// Rebuilds only bindings of a currently mounted control under the viewer's display ceiling.
 pub(in crate::directory) struct Action {
     pub disclosed: BTreeMap<String, String>,
+    pub bindings: BTreeMap<String, (Vec<u8>, Vec<u8>)>,
     pub inputs: BTreeMap<u32, String>,
     pub input_wrappers: BTreeMap<u32, u32>,
     pub captures: BTreeMap<u32, Datum>,
@@ -634,8 +635,38 @@ impl Live {
             return None;
         }
         let mut disclosed = BTreeMap::new();
+        let mut bindings = BTreeMap::new();
         for hole in discloses {
-            let value = row.field(template.holes[hole].field).ok()?;
+            let column = template.holes[hole].field;
+            let value = row.field(column).ok()?;
+            // The browser receives canonical, viewer-specific labels. Bind the
+            // field and its containing row and view, including optional wrappers.
+            let (output, delivered) = image
+                .iter()
+                .filter(|((view, _), _)| *view == template.view)
+                .find_map(|(_, output)| {
+                    output
+                        .rows
+                        .iter()
+                        .find(|r| r.id == row.id)
+                        .map(|r| (output, r))
+                })?;
+            let field = delivered.fields.get(&column.0)?;
+            let mut record = commonfabric_core_protocol::wire::Writer::payload();
+            for label in [&output.existence, &delivered.label]
+                .into_iter()
+                .chain(&field.labels)
+            {
+                commonfabric_core_protocol::payload::evidence::encode(
+                    &mut record,
+                    &peer.verified.redact(label.clone()),
+                )
+                .ok()?;
+            }
+            let mut provenance = template.view.0.to_le_bytes().to_vec();
+            provenance.extend(row.id.as_bytes());
+            provenance.extend(column.0.to_le_bytes());
+            bindings.insert(hole.0.to_string(), (record.finish(), provenance));
             let shown = match &*value.value {
                 Value::Text(text) | Value::Principal(text) => {
                     String::from_utf16(&text.to_utf16()).ok()?
@@ -686,6 +717,7 @@ impl Live {
         }
         Some(Action {
             disclosed,
+            bindings,
             inputs,
             input_wrappers,
             captures,

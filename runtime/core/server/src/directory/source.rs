@@ -103,6 +103,42 @@ struct Reply<'a> {
     generation: u64,
 }
 
+impl Live {
+    pub(super) fn branch_install(
+        &self,
+        peer: &Peer,
+        id: u64,
+        key: &[u8],
+    ) -> HostResult<Option<core::Installation>> {
+        if !self.can_read_branch_receipt(peer, id) {
+            return Ok(None);
+        }
+        self.core
+            .branch_installation(peer.session.principal, id, key)
+            .map_err(|_| "Cannot read branch installation".into())
+    }
+
+    pub(super) fn installation_reply(
+        &self,
+        event: [u8; 32],
+        saved: Saved,
+        lock: Vec<u8>,
+        imports: Vec<[u8; 32]>,
+    ) -> HostResult<Vec<u8>> {
+        Reply {
+            entry: "",
+            id: 1,
+            generation: self.generation,
+            options: Options {
+                client_event_id: Some(event.to_vec()),
+                ..Default::default()
+            },
+        }
+        .accepted(saved, lock, imports)
+        .ok_or_else(|| "Invalid installation receipt".into())
+    }
+}
+
 impl Reply<'_> {
     fn encode(&self, result: SaveResult, outcome: Option<call::Outcome>) -> Option<Vec<u8>> {
         SourceMessage::SavePatternResult {
@@ -412,6 +448,15 @@ impl Live {
         let key = content_hash(&[peer.id.as_slice(), &request_id.to_le_bytes()].concat());
         let event = o.client_event_id.as_deref().unwrap_or(&key);
         if !o.check {
+            if let Some(id) = o.branch
+                && let Some(core::Installation {
+                    saved,
+                    lock,
+                    imports,
+                }) = self.branch_install(peer, id, event)?
+            {
+                return Ok((reply.accepted(saved, lock, imports), false));
+            }
             let receipt = if o.branch.is_none() {
                 match self.core.saved_receipt(actor, event) {
                     Ok(receipt) => receipt,
