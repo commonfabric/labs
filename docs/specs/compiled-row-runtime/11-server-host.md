@@ -76,7 +76,12 @@ One process serves many spaces. Its threads are of five kinds:
   ([Client and rendering](09-client-and-rendering.md)). Frames are binary.
   Their payload is the encoding the `abi` crate defines, which the host
   passes to the core unparsed beyond the envelope it needs for routing: the
-  space, the kind of message, and a request identifier.
+  kind of message, the space (by full `SpaceId`, by the 32-byte
+  `space_digest` of [SPACE-1](21-spaces-and-membership.md#what-a-space-is) on
+  an opening `micro` frame or `seal`, or by `(session_slot, burst_slot)` on a
+  continuation `micro` frame resolved from the session's open-burst table,
+  CLIENT-113), and a request identifier on messages that pair a request with
+  a response or outcome (`micro` frames carry no request identifier).
 - **SERVER-9.** Every message kind has one specified byte encoding. A test
   encodes and decodes each kind. A size the server reports for a message is
   the length of its encoding.
@@ -84,7 +89,9 @@ One process serves many spaces. Its threads are of five kinds:
   to the outcome and to the deltas the event caused, so one gesture can be
   traced through the queue, the turn, the sync, and the send.
 - **SERVER-11.** The server sends an outcome only after the batch that holds
-  the event is durable, and sends a delta only for a durable position.
+  the event is durable, and sends a confirmed delta only for a durable
+  position (while speculative live-root deltas are tagged `provisional` or
+  `reverted` with no durable position change, VIEW-93).
 - **SERVER-12.** Each session has a bounded outbound buffer. When a session
   does not read, the server drops that session's queued deltas, marks its
   subscriptions for resynchronization, and continues. A slow session never
@@ -138,7 +145,8 @@ no second way to write.
 - **SERVER-21.** Events of one session run in the order the session sent
   them. Events of different sessions run in the order they were admitted.
 - **SERVER-22.** A turn takes every queued event up to the batch caps of
-  SERVER-2.
+  SERVER-2, admitting or deferring an `event` that carries a `sealed_burst`
+  as an atomic two-event pair (CLIENT-115, CALL-2).
 - **SERVER-23.** When a space's queue is full, the server answers a new
   event with a `busy` outcome that says when to retry. It never drops an
   event without an outcome. A later event of the same session that depends
@@ -164,8 +172,14 @@ no second way to write.
 - **SERVER-26.** A person's own gesture is admitted as it arrives, and an
   event a rule produces is admitted without shaping (D13).
 - **SERVER-27.** Each event produced by a rule or by another space carries a
-  causal root and a hop count that the engine maintains. An event whose hop
-  count exceeds the bound is refused with an outcome.
+  causal root and a hop count that the engine maintains (and a local rule
+  activation also carries the `(principal, target, client_event_id,
+  created_at_ms)` retry record(s) and settled outcome(s) of the session
+  event(s) in this space that armed or coalesced into it under
+  [VIEW-64](07-queries-views-and-rules.md#rules), so any `outbox` request the
+  rule enqueues preserves its initiating caller(s) across a backup restore,
+  [EFFECT-8, EFFECT-11](10-effects-and-agents.md), SERVER-48). An event whose
+  hop count exceeds the bound is refused with an outcome.
 - **SERVER-28.** A rule's pending activations and a space's outgoing
   messages are rows written in the commit that caused them. After a restart
   the server reads them back before it admits anything new for the space.
@@ -278,6 +292,15 @@ CREATE TABLE spaces (
   open_mark  INTEGER NOT NULL    -- 1 while the space is open in this process
 );
 CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
+
+CREATE TABLE dep_edges (
+  consumer_space BLOB NOT NULL,
+  source_space   BLOB NOT NULL,
+  edge_kind      INTEGER NOT NULL, -- 1 = RuleTrigger, 2 = DerivedExport
+  export_key     BLOB NOT NULL,
+  PRIMARY KEY (consumer_space, source_space, edge_kind, export_key)
+) WITHOUT ROWID;
+CREATE INDEX dep_by_source ON dep_edges (source_space, edge_kind, consumer_space);
 ```
 
 - **SERVER-29.** The core decides how a space is opened. The host calls
@@ -289,8 +312,11 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
   reads, then parks the least recently used spaces that have no
   subscription.
 - **SERVER-31.** Parking writes the space's `next_due`: the earliest of its
-  due rules, its expiries that fire rules, and its lease renewals. The timer
-  loads the due times at start and wakes a space when its time comes. Parking
+  due rules, its expiries that fire rules, and its space-owned lease
+  renewals (peer `RuleWatch` registrations for parked cross-space rules are
+  renewed by the host's peer directory timer without waking the space,
+  [XSPACE-64](12-across-spaces-and-servers.md)). The timer loads the due
+  times at start and wakes a space when its time comes. Parking
   also writes the source and the lineage of each follow of the space, which
   an operator's command reads to wake the spaces that follow a publication
   ([FOLLOW-54](25-releases-and-following.md#learning-of-a-release)).
@@ -304,6 +330,58 @@ CREATE INDEX spaces_due ON spaces (next_due) WHERE next_due IS NOT NULL;
   parallel across the space workers.
 - **SERVER-35.** After a park the process holds no memory for the space,
   measured from outside the store.
+- **SERVER-60.** Each open space runs one incremental core instance (D50)
+  that serves browser sessions and row clients alike (D23). A write from a
+  row client updates the open space's memory image in place and never
+  retires or resets browser subscriptions. When a batch's sync returns
+  (SERVER-11), the host atomically publishes an immutable
+  `Arc<PublishedSpaceHead>` holding the space's generation, durable batch
+  and partition positions, `policy_pos` and `grant_pos`, persistent
+  memory-image root, role snapshot, and exported artifacts with their
+  durable `export_rev` counters into a lock-free process table, so
+  cross-space readers never wait for the source space's writer turn.
+- **SERVER-61.** The host maintains the active cross-space demand graph
+  over open spaces ([XSPACE-58](12-across-spaces-and-servers.md)) and
+  computes topological ranks over synchronous `DerivedExport` edges alone
+  (`0` with no open derived upstream, or one above the maximum rank of its
+  open derived upstreams; asynchronous `RuleTrigger` edges are excluded so
+  reciprocal cross-space rules never form a rank cycle). When a space
+  publishes a head whose `export_rev`, `policy_pos`, `grant_pos`, or role
+  snapshot changed, the wave coordinator schedules dirty open consumers
+  (including authority-only consumers, XSPACE-57) in rank order: spaces at
+  equal rank run in parallel across the space workers (SERVER-1), and
+  overlapping upstream commits advance the wave's pinned target position
+  together across all dirty paths at each rank barrier (waiting for slower
+  dirty branches to reach that target position rather than pairing one
+  branch at $p + 1$ with a sibling still at $p$) so a diamond consumer
+  evaluates only on exact causally matched cuts.
+- **SERVER-62.** `dep_edges` records each cross-space dependency by kind:
+  `RuleTrigger` for a space with a rule watching the source (and
+  transitively `rule_backed` `DerivedExport` hops upstream of a parked
+  `RuleTrigger` consumer, such as $C \to B \to R$), and `DerivedExport` for
+  a derived view, wish, or stored foreign handle with no downstream rule
+  consumer. When `source_space` commits, the host wakes parked spaces that
+  match `(source_space, RuleTrigger)` (so in $C \to B \to R$ a commit in
+  $C$ wakes $B$ to refresh its export and wake $R$ if triggered) and wakes
+  zero parked spaces that hold only non-rule-backed `DerivedExport` edges.
+  When `source_space` is on another server, the directory maintains a
+  server-level `RuleWatch` registration without keeping the parked consumer
+  space open in memory
+  ([XSPACE-64](12-across-spaces-and-servers.md#chains-diamonds-parked-rules-and-membership-across-servers)).
+- **SERVER-63.** Operator observability (SERVER-40, SERVER-41) records
+  cross-space graph and cold-chain metrics with no row field values:
+  per-export hot and parked consumer counts, `export_rev` change rate,
+  cold-chain wake depth (`1..=16`), `change_index` catch-up spans,
+  `history_floor` misses, and time spent catching up shared intermediate
+  hubs during a cold open. Configuration provides `background_catchup`
+  (`CF_BACKGROUND_CATCHUP`, default `measure-only`, or `budgeted` with
+  thresholds set from those metrics). Under `budgeted`, when an upstream
+  commit advances an export on a shared hub that exceeds the configured
+  wake-heat and lag threshold and space workers have idle capacity, the
+  host queues `1 ms`-budgeted background catch-up turns (SERVER-4) that
+  yield to every live user or rule turn, refresh the hub's
+  `interface_relation` and `upstream_watermarks` before `history_floor`
+  trims past them, and park the hub back to zero memory (SERVER-35).
 
 ### Faults
 
@@ -399,27 +477,46 @@ relies on are taken outside the code they measure:
   closed to reads, to events, and to the dispatcher until SERVER-49 has
   reconciled it.
 - **SERVER-48.** The directory keeps a _restore journal_ for each space. It
-  is append-only and holds the three things a restored file must not
-  forget: every change to the monotone plane of
+  is append-only and holds the things a restored file must not forget: every
+  change to the monotone plane of
   [LABEL-51](08-labels-and-policy.md#grants-and-revocation) (a grant, a
-  revocation, a change to the access-control list, a consumed claim), the
-  reservation and the egress record of every effect attempt
-  ([EFFECT-11](10-effects-and-agents.md)), and the bound of every reserved
-  block of ingress identifiers (STORE-13). An entry is written and synced
-  after the space's own transaction is durable, and before the batch is
-  acknowledged, an effect it reserved is sent, or an identifier of the
-  block is handed out. A batch that changes none of these writes nothing
-  to the directory. After a crash between the two syncs the space holds an
-  entry the journal lacks, and opening the space appends it.
+  revocation, a change to the access-control list, a consumed claim) together
+  with the `(principal, target, client_event_id)` retry record and settled
+  outcome of each session event in that batch that made one, the reservation
+  (including every originating session event retry record and settled outcome
+  carried from `outbox` across direct handler writes and local rule firings,
+  SERVER-27, [EFFECT-8, EFFECT-11](10-effects-and-agents.md)) and
+  the egress record of every effect attempt, the bound of every reserved
+  block of ingress identifiers (STORE-13), and the space's monotonic highest
+  forced-restore gap generation `journal_gap_gen` preserved in the directory
+  across file replacements. An
+  entry is written and synced after the space's own transaction is durable,
+  and before the batch is acknowledged, any confirmed subscriber delta or
+  cross-space head of the batch is released, an effect it reserved is sent,
+  or an identifier of the block is handed out. A batch that changes none of
+  these writes nothing to the directory. After a crash between the two syncs
+  the space holds an entry the journal lacks, and opening the space appends
+  it.
 - **SERVER-49.** Restoring a space raises its generation and then applies
-  the journal to the restored file. Each plane entry the file lacks is
-  written, so a revocation made and a claim consumed after the backup hold
-  again. Each attempt the journal shows as reserved or recorded is handled
-  as [EFFECT-12](10-effects-and-agents.md) handles an attempt it finds, so
-  nothing that left is sent again. The ingress bound is raised to the
-  journal's. Only then does the space open. A space restored with no
-  journal, or with a journal older than its file, opens only by an
-  operator's decision, which is recorded.
+  the journal to the restored file. Each plane entry and journaled `events`
+  retry record the file lacks (from monotone-plane commits and from reserved
+  effect attempts, including ordinary verbs that enqueued an outbox request
+  directly or through a local rule firing that reached step 3 of EFFECT-11)
+  is written, so a revocation made, a claim consumed, and the
+  settled outcome of any reviewed or dispatched-effect event committed after
+  the backup hold again (both a redelivery under STORE-15 and `outcome` under
+  [CALL-18](20-invocation-and-outcomes.md) return that settled outcome in
+  the new generation without minting a new ingress identifier or sending a
+  second effect). Each attempt the journal shows as reserved or
+  recorded is handled as [EFFECT-12](10-effects-and-agents.md) handles an
+  attempt it finds, so nothing that left is sent again. The ingress bound is
+  raised to the journal's. A space restored with no journal, or with a
+  journal older than its file, opens only by an operator's decision, which
+  advances the directory's monotonic `journal_gap_gen = max(journal_gap_gen,
+  new_gen)` before opening; every restore writes the directory's current
+  `journal_gap_gen` (if any) into the restored file's `meta` before the space
+  opens, so restoring an older pre-gap backup again with a newer journal
+  still preserves the gap for `first` (CONN-16) and `outcome` (CALL-18).
 
 ## Failure modes this design rules out
 
@@ -444,6 +541,9 @@ relies on are taken outside the code they measure:
 | A restored snapshot replays an effect that already left | SERVER-47 to SERVER-49 | T-SERVER-14 | A-048, D-025 |
 | A restored snapshot holds a grant that was revoked after the backup, or a claim that was consumed after it, and a new session is decided against that state | SERVER-47 to SERVER-49 | T-SERVER-14 | D-001 |
 | Startup pulls optional code onto the path of the first screen | SERVER-8, and the size budgets of module 09 | T-SERVER-15 | A-064 |
+| An open space runs two evaluators—an incremental one and a stateless SQLite rebuilder—or retires the warm engine when a row client commits | SERVER-60, D50 | T-SERVER-18 | |
+| A commit in a popular space wakes thousands of parked spaces that hold only derived views, or a diamond wave evaluates its join space twice | SERVER-61, SERVER-62 | T-SERVER-18 | |
+| Background pre-warming of parked intermediate spaces starves live turns, retains heap after finishing, or logs row values in telemetry | SERVER-4, SERVER-35, SERVER-41, SERVER-63 | T-SERVER-18 | |
 
 ## Tests
 
@@ -500,16 +600,26 @@ relies on are taken outside the code they measure:
   this specification names, an end-to-end test through the socket exercises
   it. A build step lists public items of the core that no entry point
   reaches.
-- **T-SERVER-14. Restore.** A space is backed up. It then receives events,
+- **T-SERVER-14. Restore.** A space is backed up. It then receives events
+  (including an ordinary non-reviewed verb whose only write enqueues an
+  outbox request, and an ordinary `addMessage`-style verb whose row write
+  fires a local rule in a later batch that enqueues and dispatches an outbox
+  request, with both callers' acknowledgments dropped),
   sends an effect, has a grant revoked, has a one-use claim consumed, and
   gives out a reference to a row created after the backup. It is restored.
   Its generation is higher and an old session is told to start again. No
   read and no event is accepted before the journal is applied. Afterward
-  the effect is not sent a second time, a new session of the revoked
+  no effect is sent a second time (including when the callers reconnect and
+  query `outcome` or retry both the direct-outbox verb and the
+  rule-triggering verb, each receiving the restored `Settled` outcome with
+  one send recorded at the sink), a new session of the revoked
   principal is refused, the claim cannot be used again, and a row created
   at the same site does not get the identifier the earlier reference
   names. A restore with the journal removed does not open without an
-  operator's decision.
+  operator's decision; when opened by operator decision, `journal_gap_gen`
+  persists in the directory so a later journaled write followed by restoring
+  the original pre-gap backup a second time with the newer journal still
+  reports `journal_gap_gen` and keeps missing pre-gap keys `Unknowable`.
 - **T-SERVER-15. Kill.** The process is killed at random moments under load.
   After each restart every acknowledged event is present, no event is half
   applied, and no ingress identifier is reused.
@@ -539,6 +649,28 @@ relies on are taken outside the code they measure:
   over its bound is answered `busy` while another principal's compile
   runs. No session receives the diagnostics of a bundle another session
   sent.
+- **T-SERVER-18. Unified space engine, wave scheduling, and cold-chain
+  telemetry.** A browser session and a row client subscribe to and write
+  the same open space: both share one memory image, no subscription is
+  reset, and cross-space reads of the space's published head proceed while
+  a slow batch is running without waiting for the space's writer turn. One
+  upstream space $C$ has a hot diamond ($C \to \{B_1, B_2\} \to A$), two
+  parked `RuleTrigger` consumers, and 2,000 parked `DerivedExport`
+  consumers: a commit in $C$ wakes the two `RuleTrigger` spaces, opens
+  zero of the 2,000 `DerivedExport` files, and runs $A$ once after $B_1$
+  and $B_2$ run in parallel. When both $B_1$ and $B_2$ project $C$'s
+  monotonic counter and two rapid commits in $C$ advance $B_1$ to $p + 1$
+  while $B_2$ is held at $p$, every frame emitted by $A$ shows equal
+  counters from both branches (never $(p + 1, p)$ or $(p + 1, p - 1)$),
+  reciprocal `RuleTrigger` edges alongside a `DerivedExport` edge form no
+  rank cycle, and in a parked chain $C \to B \to R$ where $R$'s rule watches
+  $B$'s derived export with `background_catchup = measure-only`, a commit in
+  $C$ wakes $B$ and fires $R$'s rule once before both re-park. Opening a
+  cold 3-hop chain records wake
+  depth, delta spans, and hub catch-up time in operator metrics with zero
+  row values; switching `background_catchup` to `budgeted` refreshes a
+  shared parked hub during idle capacity without exceeding `T-SERVER-2`
+  fairness bounds and returns the hub's memory to zero on re-park.
 
 ## Interfaces to other modules
 

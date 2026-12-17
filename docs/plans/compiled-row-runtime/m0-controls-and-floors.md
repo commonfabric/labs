@@ -27,23 +27,27 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
 
 - [ ] **Goal.** [The multi-runtime harness](../../../patterns/integration/multi-runtime-harness.ts)
       can run a scenario with an injected 50 ms round trip on the socket
-      between each client and the server, the space's access-control list
+      between each client and the server (or 0 ms for a loopback row,
+      TGT-15), the space's access-control list
       enforced, a file-backed store, and a parked start.
 - **Read first.** Targets and measurement: "End-to-end targets" and its
   conditions, TGT-3, TGT-4, TGT-15.
 - **Files owned.** The harness, and a new delay proxy beside it.
 - **Tests.** T-TGT-4: an empty round trip through the proxy takes 50 ms
-  within a stated tolerance. A scenario that starts parked shows no open
-  database file for the space before the first request.
+  (and 0 ms in loopback mode) within a stated tolerance. A scenario that
+  starts parked shows no open database file for the space before the first
+  request.
 - **Out of scope.** Changing what today's runtime does.
 - **Done when.** One existing integration scenario passes with all four
   conditions on.
 
 ### M0.2 Each control ends where its target ends
 
-- [ ] **Goal.** For each end-to-end target there is a scenario on today's
-      runtime that starts at the gesture or navigation and ends when the
-      stated viewers' screens show the result.
+- [ ] **Goal.** For each end-to-end target that today's runtime has a
+      counterpart for (listing any row with no counterpart and its reason,
+      TGT-15), there is a scenario on today's runtime that starts at the
+      row's declared start event and ends at its declared end event
+      (TGT-2).
       [The vote-burst benchmark](../../../patterns/integration/lunch-poll-vote-burst.bench.ts)
       is the starting point for the vote and is not itself the control: it
       drives worker clients with no browser and ends when the vote rows
@@ -61,8 +65,9 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   at least 300 samples before a 95th percentile is printed for it.
 - **Out of scope.** Fixing the product. A scenario that cannot run under the
   conditions is reported with its failure.
-- **Done when.** One scenario per row of the end-to-end table runs to its
-  endpoint under M0.1's conditions.
+- **Done when.** Every row of the end-to-end table runs to its declared
+  endpoint under its stated M0.1 conditions, or is listed with the reason
+  today's runtime has no counterpart.
 
 ### M0.3 Server controls
 
@@ -159,9 +164,9 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F4 | A check of 1,000 label identifiers against a memo table |
   | F5 | One event: a function that reads one row, looks up one pair of labels in the memo table, writes one row, and adjusts one tally |
   | F6 | One transaction that writes one row and one log record, with one sync |
-  | F7 | One transaction that writes 100 rows and one log record, with one sync |
+  | F7 | One transaction that writes 100 rows and one log record, with one sync (also taken at 51 rows for a caught-up export relation and its watermark row) |
   | F8 | Two transactions in two database files, each with one sync, the second started when the first is durable |
-  | F9 | Opening a database file and reading the pages for one indexed lookup, for one file and for 100 files in parallel |
+  | F9 | Opening a database file and reading the pages for one indexed lookup, for 1 file, for 3 files in parallel, for 20 files in parallel, and for 100 files in parallel |
   | F10 | Loading 10,000 rows from SQLite into column arrays |
   | F11 | Comparing two stored positions |
   | F12 | Reading 50 entries by key range from an index of 10,000 entries and applying them to a 50-row window |
@@ -190,6 +195,12 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | F35 | Transactions of 100 and of 1,000 of F34's rows, one after another, each with one sync, and each sent as one request on a local socket by a client process that waits for the response before it sends the next. It is reported as rows and bytes of text a second over the whole store, over its first tenth, and over its last tenth. |
   | F36 | Opening the file of F30 in a process that has not read it, and reading F30's window |
   | F37 | The resident memory of a process that holds F30's window, F31's window, and F32's window open and reads each again after each of 1,000 writes of F34, with a page cache of 64 MiB, less the resident memory of the same process on an empty file. And the size of the file as a multiple of the bytes of text it holds. Each is one figure at each size, read from outside the process, and not a series of samples. |
+  | F38 | Verifying one ML-DSA-65 signature over a 256-byte message against an already-decoded public key in memory |
+  | F39 | Checking one 16-byte keyed hash over a 128-byte frame and updating one row in a persistent 256-row column chunk in memory, with no SQLite call and no sync |
+  | F40 | Swapping an atomic `Arc` snapshot head and running a two-rank diamond wave ($C \to \{B_1, B_2\} \to A$) across space worker threads, where each rank reads the upstream snapshot array in memory and updates one derived slot (also reporting its single-head atomic `Arc` swap alone) |
+  | F41 | Computing both SHA-256 digests of CLIENT-65: `snapshot_digest` over five 32-byte bindings, five 64-byte canonical label records, and one 32-byte component provenance record, and `discloses_digest` over the five 32-byte values |
+  | F42 | The arena and resident memory added by one per-viewer-class 50-row sorted window cursor and two-entry binding map over a shared 10,000-row column array in Rust, measured across 16 viewer classes as one figure (TGT-18) |
+  | F43 | Dropping one session's 32-row persistent-chunk overlay root in memory, rebasing one remaining provisional text edit onto the durable string, and queueing revert deltas for four subscriber sockets |
 
 - **The floor of each target.** Every row of the target tables has a floor
   or a sum of floors (TGT-18). The results script prints the sum beside
@@ -203,8 +214,19 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | Shared edit, local feedback | F5 in the WebAssembly build + F15 |
   | Shared edit, durable confirmation | F16 + F5 + F6 |
   | Shared edit, convergence | F16 + F5 + F6 + F15c. F15c is F15 taken in three browsers at once: one fan-out, timed to the last browser's completion, for each sample. The three browsers draw at the same time, so their work is not summed. The summed work is reported beside it. |
+  | Reviewed action, durable confirmation | F16 + F38 + F41 + F5 + F8 |
+  | Reviewed action, second viewer | F16 + F38 + F41 + F5 + F8 + F15 |
+  | High-frequency burst edit, pending reflection | F16 + F39 + F5 + F15 (or F27 in place of F15 on the shared-note workload) |
+  | High-frequency burst edit, pending reflection on loopback | F39 + F5 + F28 + F15 (or F27 in place of F15 on the shared-note workload) |
+  | Unsealed burst edit, revert on a second viewer | Half of F16 + F43 + F15 |
   | One event | F5 |
   | One event through the durable commit | F5 + F6 |
+  | One discrete signed event (non-reviewed) | F38 + F5 |
+  | The same non-reviewed signed event, through the durable commit | F38 + F5 + F6 |
+  | One reviewed gesture (`TrustedActionWrite`), through the space and directory commits | F38 + F41 + F5 + F8 |
+  | One high-frequency micro-frame | F39 + F5 |
+  | A batch seal of 32 micro-frames | F38 + F26 + F6 |
+  | Revert of an unsealed micro-frame chain | F43 |
   | A burst of 100 concurrent events | 100 × F5 + F7 |
   | A two-hop join or walk over 2,000 rows | F3 within one set of arrays |
   | The CFC check of 800 reads and 200 writes | F4 |
@@ -214,8 +236,15 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | A parked view brought up to date with 50 changes | F12 |
   | A cold view read once over 1,000 rows | F2 over 1,000 rows |
   | Waking a space parked on disk | F9 for one file + F1 in SQLite |
+  | Read a mounted wish or foreign instance export whose published revision has not changed | F11 |
   | A join across two spaces | F3 across two sets of arrays |
+  | Hot one-hop derived view propagation in memory | F5 + F40's single-head atomic `Arc` swap |
+  | Hot three-hop diamond propagation ($C \to \{B_1, B_2\} \to A$) | F40 |
+  | Hot fan-out from one producer commit to 100 open consumer spaces | F13 |
+  | Hot cross-space membership revocation propagation in memory | F4 + F40 |
   | A rule fired across spaces, through both commits | 2 × F5 + F8 |
+  | Cold three-hop chain wake and incremental catch-up | F9 for 3 files in parallel + F12 + 2 × (F7 taken at 51 rows, for 50 distinct changed projected rows plus 1 watermark row on both $B$ and $A$) |
+  | Cold three-hop chain read once | F9 for 3 files in parallel + F12 |
   | A summary from 100 spaces in parallel | F13 |
   | The same with all 100 spaces parked | F9 for 100 files |
   | A read from a mirror under a current lease | F1 in memory |
@@ -251,6 +280,8 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   | A bulk write of rows with their text | F35 |
   | The memory the server holds for the large store, and the size of its files | F37 |
   | What one event of a bulk write carries, one text value, and a bound that a request reaches | None. Each is a bound on a size or a count, TGT-18 gives such a target no floor, and T-TGT-14 asserts each. |
+  | Server memory per additional active viewer class on an open 10,000-row board | F42, asserted against the 64 KiB bound by T-TGT-15 |
+  | Wire overhead of opening and continuation micro-frames, wire bytes of a key-indexed ML-DSA-65 signature, and zero foreground wakes of parked derived-export spaces | None. Each is a bound on a wire size or a count, TGT-18 gives such a target no floor, and T-TGT-15 asserts each. |
 
 - **Search floors at many classes.** F18 is also taken with its readable
   rows in 1,000 classes of 100 rows each, and F19, F20, and F23 with their
@@ -280,8 +311,10 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
   identifier no parked or open row of "Rulings needed" cites, and on a
   built requirement of such a row that has no marker.
 - **Tests.** T-TGT-1: the script fails if a target row lacks a floor or
-  its sum of floors from M0.7's table, lacks a control where one exists,
-  or lacks its counts. A row for today's runtime carries the counts that
+  its sum of floors from M0.7's table (or the named asserting test where
+  TGT-18 gives a size, wire, or count bound no floor), lacks a control or a
+  recorded reason today's runtime has no counterpart (TGT-15, TGT-16), or
+  lacks its counts. A row for today's runtime carries the counts that
   runtime can report, and names each count it cannot. The marker script
   has tests of its own over a fixture tree and a fixture table of rows: it
   passes when every marker names a requirement an unruled row cites and
@@ -296,9 +329,12 @@ reference machine. 0.7 needs 0.4, whose workspace holds its crate, and
 
 ## Gate
 
-- Every end-to-end target has a control under the stated conditions, and
-  every server target has a control or a recorded reason.
-- Every target has a floor or a stated sum of floors, by M0.7's table.
+- Every end-to-end target and every server target has a control under the
+  stated conditions, or a recorded reason today's runtime has no counterpart
+  (TGT-15, TGT-16).
+- Every read, write, memory, rate, and disk-size target has a floor or a
+  stated sum of floors by M0.7's table, and every size, wire, or count bound
+  that TGT-18 gives no floor names the test that asserts it (T-TGT-1).
 - The reference machine is chosen and its sync is verified.
 - The owner has read the floors against the targets. A target whose floor
   already misses it is changed in the specification, or the design that

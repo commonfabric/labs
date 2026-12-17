@@ -225,6 +225,19 @@ CREATE TABLE change_index (
 ) WITHOUT ROWID;
 CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
                          bytes BLOB NOT NULL) WITHOUT ROWID;
+CREATE TABLE signers    (signer_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                         public_key BLOB NOT NULL UNIQUE);
+CREATE TABLE upstream_watermarks (
+  source_space     BLOB NOT NULL,
+  export_key       BLOB NOT NULL,
+  source_gen       INTEGER NOT NULL,
+  source_batch     INTEGER NOT NULL,
+  source_space_pos INTEGER NOT NULL,
+  export_rev       INTEGER NOT NULL,
+  next_clock_ms    INTEGER,
+  authority_deps   BLOB NOT NULL,
+  PRIMARY KEY (source_space, export_key)
+) WITHOUT ROWID;
 ```
 
 | Table | Holds | Meaning owned by |
@@ -236,6 +249,8 @@ CREATE TABLE blobs      (hash BLOB PRIMARY KEY, refs INTEGER NOT NULL,
 | `batch_log` | One record per batch | This module |
 | `change_index` | Committed changes by key. Each partition has its own positions (STORE-43), so an entry names its partition. | This module, read by [07](07-queries-views-and-rules.md) and [12](12-across-spaces-and-servers.md) |
 | `blobs` | Large values, each stored once (STORE-76), and the modules and encodings of bundles (STORE-82) | This module |
+| `signers` | Interned ML-DSA-65 signing public keys for session-submitted event, `save`, and batch-seal signatures, independent of the event's acting principal (STORE-86) | This module, verified by [09](09-client-and-rendering.md) and [17](17-connection-and-compatibility.md) |
+| `upstream_watermarks` | Each foreign export's last absorbed generation, source batch number, source space-partition position, durable export revision, next expiry or date-bucket bound, and transitive authority positions (STORE-87) | This module, read by [12](12-across-spaces-and-servers.md) |
 | `labels`, `label_atoms` | The label dictionary | [08](08-labels-and-policy.md) |
 | `policies`, `grants` | Declared policy, and the monotone plane of grants, revocations, and consumed claims | [08](08-labels-and-policy.md) |
 | `plans` | Installed plans by hash, each with its source record and its debug section where it has them (STORE-82) | [03](03-compiler-and-plan.md) |
@@ -353,7 +368,8 @@ bounded (CORE-111), so the time one batch can take is bounded.
   a derived relation before a handler in the batch reads it.
 - **STORE-26.** The transaction of step 6 holds the batch's log record, its
   changed rows in every partition, its `events` rows, its change-index
-  entries, its derived-relation rows, new dictionary entries, policy and
+  entries, its derived-relation rows, new dictionary entries, new `signers`
+  rows (STORE-86), updated `upstream_watermarks` rows (STORE-87), policy and
   grant records, outbox rows, and the new positions. It is one transaction
   with one sync. Space-partition rows and user-partition rows of one event
   never commit apart.
@@ -394,13 +410,17 @@ keeps.
 | --- | --- |
 | Header | Batch number, the space's generation, the position each partition reached, the coarse time of the batch |
 | Remote basis | For a batch admitted behind a freshness fence: each remote space, its generation, and the position its authority confirmed (XSPACE-34) |
-| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), the evidence submitted with it, the time it was admitted, the seed for randomness, and the outcome |
+| Events | For each event: ingress identifier, principal, target, the hash of the plan it ran under, arguments as admitted ([SHARE-6](23-sharing-and-invitations.md#an-invitation)) with their labels, where a large value is named by its hash (STORE-85), for a session-submitted event its `signer_id` (STORE-86) with the event or batch-seal signature and any gesture evidence and reconstructed labeled action render slice submitted with it (CLIENT-65, CLIENT-72; absent for an event no session sent, LABEL-99), the time it was admitted, the seed for randomness, and the outcome |
 | Prior values | For each row the batch changed: relation, identifier, the header as it was before the batch, and each changed field as it was, or a mark that the row did not exist. A large value is named by its hash (STORE-76). |
 | Plane records | Policy changes, grants, revocations, and consumed claims made in the batch |
 
-- **STORE-31.** The state at any retained earlier position is rebuilt by
-  applying prior values backward from the head. Undo, a rehearsal branch,
-  and recovery read prior values from here.
+- **STORE-31.** The state at any retained earlier position (that is, after a
+  batch $B_{\text{base}}$) is rebuilt by applying `Prior values` backward
+  from the head through only the batches $B > B_{\text{base}}$ (reading
+  nothing of $B_{\text{base}}$'s own record, and reading current tables
+  directly when no batch committed after $B_{\text{base}}$). Undo, a
+  rehearsal branch, reviewed-render reconstruction (CLIENT-72), and recovery
+  read prior values from here.
 - **STORE-32.** Running the logged events again from a retained position,
   with their recorded times and seeds, reproduces the rows and labels of the
   head. Only inputs are logged: a value that can be recomputed from earlier
@@ -429,6 +449,35 @@ keeps.
   the value for as long as the record is kept: a trim releases it
   (STORE-64), and the bytes go when no row and no record holds them.
   Replay reads an argument's bytes from `blobs` by the hash in the record.
+- **STORE-86.** Each ML-DSA-65 public key that signs a session-submitted
+  event, an installing `save` (LIFE-66), or a batch seal in a space is
+  stored once by key alone in `signers` under a monotonic `signer_id`,
+  written in the transaction of the first batch that uses that key
+  (STORE-26), while each event entry in `batch_log` continues to record its
+  own acting `principal` (IDENT-9, IDENT-11). For every session-submitted
+  event, `batch_log` names `signer_id` and stores the raw 3,309-byte
+  signature (or references the batch's shared seal signature for a sealed
+  micro-frame chain), never repeating the 1,952-byte public key per event;
+  an event that no session sent (LABEL-99) records no `signer_id` and no
+  client signature.
+- **STORE-87.** Each space persists its monotonic per-export `export_rev`
+  in `meta` when a batch commits (never on a read). When a batch under
+  sustained demand updates a local `interface_relation` row (VIEW-86) or a
+  space-scoped cross-space derived relation from another space's export,
+  the same transaction writes `(source_space, export_key, source_gen,
+  source_batch, source_space_pos, export_rev, next_clock_ms,
+  authority_deps)` into `upstream_watermarks` (STORE-26), where
+  `source_batch` is the source's batch number for comparison against
+  `history_floor` (STORE-44, STORE-64; never sent to clients),
+  `source_space_pos` is the source's space-partition position (STORE-43),
+  `next_clock_ms` is the earliest of any row `expiry` (VIEW-38) and any
+  date- or time-bucket boundary (VIEW-31) read by the export (`NULL` when
+  neither applies), `authority_deps` encodes `(space, generation,
+  policy_pos, grant_pos)` for every transitive `authority_spaces`
+  dependency (XSPACE-57), and `export_key` encodes the source instance,
+  the export's permanent identifier, and the canonical digest of bound
+  parameters. Keeping watermarks inside the consumer space's own file makes
+  a backup and a restore of the space self-contained (SERVER-46, XSPACE-14).
 
 ### The memory image
 
@@ -543,15 +592,81 @@ A _position_ is a point in a space's order of commits.
   `meta` inside it, and takes the root registered for those positions. The
   store keeps the root of every position an open read transaction can show.
 - **STORE-48.** A read does not pass through the sequencer and creates no
-  event.
+  event, apart from a `skip` read that drops a withheld contributor and
+  owes the durable audit record of [VIEW-10](07-queries-views-and-rules.md)
+  and [LABEL-84](08-labels-and-policy.md).
+- **STORE-88.** Alongside the durable root of STORE-46, an open space may
+  hold a speculative _live root_ in memory while one or more sessions have
+  unsealed high-frequency micro-frame chains
+  ([CLIENT-113](09-client-and-rendering.md)). The live root layers each
+  active burst's verified speculative overlay on top of the durable root by
+  copying only changed chunks (STORE-34), maintaining for each edited `Text`
+  field an arrival-ordered list of provisional slices `(principal, target,
+  burst_id, span_token, base_offset, coord_start, len)` anchored to
+  `durable_root`'s `Text` version (`base_version`), where each newly
+  inserted UTF-16 code unit in an action is assigned an immutable monotonic
+  per-action creation coordinate `coord` (`0, 1, ...`, never reused or
+  shifted when earlier, prefix, or interior characters are deleted in the
+  same burst, with coalesced edits preserving the left-to-right sequence of
+  surviving `(coord_start, text)` slices and zero-width deleted
+  `(coord_start, len)` tombstones), and `span_token =
+  Trunc128(HMAC-SHA256(space_mint_secret, "cf-text-burst-v2\0" ||
+  abi(principal, target) || retry_key))` is a 16-byte opaque token derived
+  from the space's durable mint secret
+  ([SPACE-6](21-spaces-and-membership.md)) over the canonical acting
+  `principal`, `target`, and retry key (`burst_id` or `client_event_id`)
+  that hides `principal` and `burst_id` while distinguishing equal retry
+  keys across principals or targets and surviving a disconnect or server
+  restart (CLIENT-114). Entering a micro-frame into the live root via
+  `apply_provisional` writes zero bytes to SQLite, `batch_log`,
+  `change_index`, or `outbox`. One-shot reads (VIEW-10), rules (VIEW-63),
+  and every read from another space (XSPACE-14) read the durable root alone.
+  Durable sequencer batches always run against the durable root; every
+  committed `Text` edit (whether from an ordinary `event`, a sealed burst,
+  or a replayed burst under `client_event_id = burst_id`) records in the
+  retained edit history of STORE-79 and `batch_log` its derived
+  `span_token`, its left-to-right `(coord_start, text)` slices and deleted
+  `(coord_start, len)` tombstones, and any `(span_token, coord, side)`
+  provisional-span anchor carried by its changes. Under `DATA-82`'s
+  connected anchor-group ordering (ordering each anchor group as a
+  contiguous unit against independent insertions at the same offset by the
+  earliest committed member of the group, and placing each anchored child at
+  `(coord, side)` of its target `span_token`), live sealing and every
+  post-disconnect or post-restart commit permutation converge to the anchor
+  tree's exact character order (preserving commit order across independent
+  groups, and relocating any orphan-child slices and their DATA-84 anchors
+  in place when their target `span_token` commits late), `Text.version`, and
+  anchors and no durable commit ever depends on an unsealed micro-frame.
+- **STORE-89.** When a session seals an open micro-frame burst with an
+  ML-DSA-65 batch signature ([CLIENT-115](09-client-and-rendering.md)), or
+  recovers an expired or disconnected burst as a single ordinary `event`
+  with `client_event_id = burst_id` and `sealed_burst = None` (or via
+  `ReplayBurst` ahead of a second invocation, CLIENT-116, CALL-2), admission
+  first checks any `after_burst_id` ordering predecessor on `(principal,
+  target)`: if that earlier rotated burst is not yet admitted or settled,
+  admission returns `busy` so same-target bursts always run in creation
+  order, whereas once `after_burst_id` settles—even if `after_burst_id`
+  settled as `Refused`—an independently valid successor burst proceeds
+  without `CLIENT-47` cancellation. The sequencer then checks `(principal,
+  target, retry_key = burst_id)` in `events_retry` (STORE-15) and, if
+  unrecorded, commits the burst's coalesced writes against the durable root
+  in one transaction with one sync (STORE-26, STORE-80), recording the
+  `events` row under `burst_id`, the burst steps or coalesced argument, and
+  the signature in `batch_log` and advancing the durable root. When a
+  burst's seal deadline passes without a valid signature
+  ([CLIENT-116](09-client-and-rendering.md)), the space drops only that
+  expired burst's overlay from the live root in memory (preserving any newer
+  rotated burst on its own per-burst chain, and dropping all open bursts of
+  the session when the session ends or equivocates) with zero SQLite reads
+  and zero syncs.
 
 ### Durability
 
-- **STORE-49.** One server process owns a space's file. It holds an
-  operating-system lock beside the file while the space is open, and
-  increments a writer epoch in `meta` when it opens the space. A second
-  writer fails to take the lock, and a transaction from a writer with a
-  stale epoch fails.
+- **STORE-49.** At most one server process writes a space's file. While open
+  in writer mode (STORE-57, STORE-90), it holds an operating-system writer
+  lock beside the file and increments a writer epoch in `meta` when it
+  acquires writer mode. A second writer fails to take the lock, and a
+  transaction from a writer with a stale epoch fails.
 - **STORE-50.** The database uses write-ahead journaling with
   `synchronous = FULL`. On macOS it sets `fullfsync` and
   `checkpoint_fullfsync`. On every platform the binding names the sync call
@@ -594,9 +709,11 @@ within a grace period.
 - **STORE-56.** A park writes nothing for a view. A view is answered by an
   index or by a derived relation, and both are already durable.
 - **STORE-57.** `open_space` is the one place that wakes a space. A host
-  does not open the file first. A wake takes the lock, opens the database,
-  reads `meta`, and loads nothing else until a request needs it. It compiles
-  no plan, replays no log record, and rebuilds no operator.
+  does not open the file first. A writer wake takes the writer lock and
+  increments the writer epoch (STORE-49), opens the database, reads `meta`,
+  and loads nothing else until a request needs it (whereas a read-only wake
+  defers writer acquisition under STORE-90). Neither mode compiles a plan,
+  replays a log record, or rebuilds an operator.
 - **STORE-58.** The pages a wake reads are bounded and are the same whatever
   the space's history holds.
 - **STORE-59.** A wake that fails at any step leaves the space parked: no
@@ -605,6 +722,21 @@ within a grace period.
 - **STORE-60.** A rule can come due in a parked space. The directory entry
   of step 3 is what the server host reads to wake it
   ([Server host](11-server-host.md)).
+- **STORE-90.** When a parked space is opened solely to serve a read or an
+  upstream probe/catch-up read ([XSPACE-60](12-across-spaces-and-servers.md))
+  and has no queued write or dirty watermark of its own, `open_space` opens
+  it in read-only mode: it reads `meta` and the requested index or
+  `change_index` pages inside a read transaction without taking the writer
+  lock, incrementing the writer epoch, or performing a sync. When a
+  read-only open space receives its first writing turn (including a
+  downstream consumer catching up under sustained demand such as a
+  maintained subscription, a rule wake, or SERVER-63's budgeted hub turn,
+  whereas a one-shot `read` or `subscribe` with `once` performs zero durable
+  catch-up or watermark writes across the chain under XSPACE-60, promoting
+  only a space that owes a durable `skip`-read audit record under VIEW-10 and
+  LABEL-84), it promotes to writer mode by taking the exclusive writer lock,
+  re-reading `meta` to verify positions, and bumping the writer epoch of
+  STORE-49 before running the sequencer.
 
 ### Recovery
 
@@ -637,8 +769,9 @@ around it.
   its cost grows with the file.
 
 - **STORE-79.** Each committed edit of a text field is a row of
-  `text_ops`, written in the batch's transaction with the row's new text
-  and version. The store keeps a field's edits for at least the retention
+  `text_ops`, written in the batch's transaction with the row's new text,
+  version, and `span_token` slice coordinates and tombstones (DATA-82,
+  STORE-88). The store keeps a field's edits for at least the retention
   window of the batch log, and an edit stated against an earlier version
   than the oldest kept is refused as stale. Recovery needs nothing of this
   table that the batch log does not hold.
@@ -651,13 +784,24 @@ around it.
 Every table that only grows has a rule that shortens it.
 
 - **STORE-64.** The space has a _history floor_: the oldest batch whose
-  record is kept. A trim advances the floor and removes, in bounded
-  transactions off the commit path, the `batch_log` records, `change_index`
-  entries, and `events` rows below it, and the `blobs` rows nothing holds
-  any longer. The database uses incremental vacuuming, and a trim returns
-  the pages it freed, so the file shrinks when its content does.
-- **STORE-65.** The retry window is no longer than the history window, so
-  an outcome is kept for as long as STORE-17 lets its event arrive.
+  record is kept. A trim advances the floor by age on SERVER-16's clock
+  (never by batch count alone, and never past any batch $B > B_{\text{render}}$
+  needed under STORE-31 by an open session's still-valid `render_seq`
+  delivery within `render_validity_ms`, CLIENT-68, so another principal's
+  private writes cannot shorten a confirmed render's lifetime) and removes,
+  in bounded transactions off the commit path, the `batch_log` records,
+  `change_index` entries, and `events` rows older than the history window,
+  the `blobs` rows nothing holds any longer, and any `signers` rows
+  referenced by no retained `batch_log` record and no active session (never
+  reusing a trimmed `signer_id`). The database uses incremental vacuuming,
+  and a trim returns the pages it freed, so the file shrinks when its
+  content does.
+- **STORE-65.** Both the retry window and the reviewed-render validity
+  window `render_validity_ms` ([CLIENT-68](09-client-and-rendering.md)) are
+  no longer than the history window, so an outcome is kept for as long as
+  STORE-17 lets its event arrive and the historical render state needed by
+  CLIENT-72 is kept throughout `render_validity_ms` independent of private
+  activity in other partitions.
 - **STORE-66.** An integrity record is removed from the dictionary when no
   stored row and no retained log record refers to it. Confidentiality
   classes are kept.
@@ -703,6 +847,8 @@ Every table that only grows has a rule that shortens it.
 | A change to one small field of a row rewrites its large field into the table and the log, and a trim never shrinks the file | STORE-76, STORE-64 | T-STORE-23 | D-027 |
 | The first commit after a wake pays a second sync to create the log | Parking step 2 | T-STORE-2 | D-027 |
 | A row with two references has one link label for both | STORE-75 | T-DATA-5 | D-028 |
+| Every signed event repeats a 1,952-byte ML-DSA-65 public key in `batch_log`, or an unsealed micro-frame writes unsigned rows into SQLite and forces a compensating transaction on disconnect | STORE-86, STORE-88, STORE-89 | T-STORE-30, T-STORE-31 | |
+| Waking parked upstream spaces for a read bumps each space's writer epoch and forces a sync per space | STORE-90 | T-STORE-31 | |
 
 ## Tests
 
@@ -848,6 +994,30 @@ after the database is closed and reopened.
   a restart, replay of the log gives the same row. After the row is
   removed, the value stays while the log record is kept, and goes at the
   trim that removes the record.
+- **T-STORE-30. Interned signers and sealed bursts.** One device ML-DSA-65
+  key opens two sessions in one space—one acting as the person and one
+  acting as the person's profile (IDENT-9, IDENT-11)—commits 100 signed
+  discrete events across both sessions, and seals a burst of 32 text
+  micro-frames. `signers` holds one row for the shared signing public key
+  while `batch_log` records each event's distinct acting `principal` beside
+  that `signer_id` without repeating the 1,952-byte key, the 32-frame seal
+  writes the text row once with one sync and one batch signature, replaying
+  the log after a reopen reproduces the exact rows, versions, and labels,
+  and trimming `batch_log` past those batches after the sessions close
+  removes the unreferenced `signers` row without reusing its `signer_id`.
+- **T-STORE-31. Speculative live root, revert, and read-only wakes.** Session
+  A streams 10 unsealed micro-frames into a space while Session B commits a
+  signed discrete event to another row and a cross-space reader reads the
+  space. The cross-space reader and SQLite hold Session B's commit and zero
+  bytes of Session A's unsealed frames (`syncs` equals 1, for B alone).
+  Session A's seal deadline expires: the live root drops A's overlay with
+  zero SQLite reads and zero syncs, leaving B's durable row intact. A
+  parked upstream space $C$ and consumer $B$ with stored
+  `upstream_watermarks` are opened for a read-only probe (`syncs` equals 0
+  and writer epoch unchanged on both); when $C$ has new matching rows, $C$
+  stays at 0 syncs and unchanged writer epoch while $B$ promotes to writer
+  mode once to commit its updated `interface_relation` and
+  `upstream_watermarks` rows, which survive a close and reopen.
 
 ## Interfaces to other modules
 

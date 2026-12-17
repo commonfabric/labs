@@ -109,20 +109,24 @@ M11.1's parity harness and M11.6's skill exist.
   changes", "Plan upgrades".
 - **Files owned.** `runtime/core/exec/src/upgrade/` and the compiler's
   field-history file format.
-- **Tests.** T-LIFE-1 to T-LIFE-4, and T-LIFE-10.
+- **Tests.** T-LIFE-1 to T-LIFE-4, T-LIFE-10, and the live plan-upgrade
+  queue and restart cases of T-CALL-9 and T-CALL-11.
 - **Done when.** M11.1's upgrade tests pass, and T-LIFE-3 holds its bound.
 
 ### M11.3 Undo, branches, and recovery
 
 - [ ] **Goal.** Undo, branches, merge, and recovery do what LIFE-18 to
       LIFE-25 say.
-- **Needs.** Nothing more. Its rows have no ruling and are built as
-  proposed.
+- **Needs.** [C.8](contracts-lane.md) for `recover` evidence and space
+  membership records. Its rows have no ruling and are built as proposed.
 - **Read first.** Lifecycle and migration: "Undo and branches". Labels and
-  policy: LABEL-51 to LABEL-53.
+  policy: LABEL-51 to LABEL-53. Spaces and membership: SPACE-9, SPACE-20,
+  SPACE-25.
 - **Files owned.** `runtime/core/store/src/history/`.
-- **Tests.** T-LIFE-8.
-- **Done when.** M11.1's tests of undo, branch, merge, and recovery pass.
+- **Tests.** T-LIFE-8, and the point-in-time recovery cases of T-SPACE-5,
+  T-SPACE-8, and T-SPACE-12.
+- **Done when.** M11.1's tests of undo, branch, merge, and recovery and the
+  point-in-time recovery cases of T-SPACE-5, T-SPACE-8, and T-SPACE-12 pass.
 
 ### M11.4 The transition tool
 

@@ -28,7 +28,10 @@ figure to be compared with.
 ## Work packages
 
 M6.1 comes first. M6.2 to M6.5 own different modules and run at the same
-time. M6.7 needs M6.2. M6.6 needs all of them.
+time. M6.7 needs M6.2. M6.6 needs all of them and [C.8](contracts-lane.md)
+(building on direct-principal sessions and local outcome handling from C.2
+and C.7 to supply the member relation, `SPACE-25` `grant`/`revoke`/`delete`
+evidence, and the 10,000-member `T-LABEL-43` wave cases).
 
 ### M6.1 Tests across spaces
 
@@ -81,6 +84,11 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 - **Rules.** The contract is checked when the binding is made. Parameters
   and requested fields are sent to the source. Identifiers of one space's
   dictionary are never compared with another's.
+- **Tests.** T-XSPACE-16's derived-read and stored-reference cases,
+  T-XSPACE-17's derived-read cases, and T-LABEL-43's cross-space
+  point-lookup and grant-revocation cases (with [C.8](contracts-lane.md)
+  completing its 10,000-member `~space/grant` and `~space/revoke` wave cases
+  before M6.6).
 
 ### M6.3 Rules across spaces, and two commits
 
@@ -105,7 +113,9 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
 - **Files owned.** `runtime/core/server/src/directory/`.
 - **Tests.** A parked space with a due rule is woken at its time. A parked
   space with nothing due holds no memory and no open file, by measurement.
-  The directory's memory per parked space is reported.
+  The directory's memory per parked space is reported. T-STORE-31's
+  read-only wake and watermark cases, T-XSPACE-17's parked catch-up and
+  wake cases, and T-SERVER-18's wake-policy and cold-chain telemetry cases.
 
 ### M6.5 Threads and fairness
 
@@ -128,6 +138,8 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   [M11](m11-lifecycle-and-rewrite.md) and is run there. A count shows that
   the number of space workers does not grow with the number of open spaces.
   A fault in one space's handler leaves every other space serving.
+  T-SERVER-18's topological wave scheduling and background catch-up
+  fairness cases.
 
 ### M6.7 Root instances, home spaces, and wishes
 
@@ -144,21 +156,30 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   is built (LABEL-98). The host's sources name no export (T-SERVER-11).
   Until the compiler lowers `Wish`, the tests state wishes in
   hand-written plans.
-- **Tests.** T-DATA-24 and T-LABEL-33, written first, and the second
-  case of T-SERVER-11.
+- **Tests.** T-DATA-24 and T-LABEL-33, written first, the second case of
+  T-SERVER-11, T-XSPACE-16's dynamic-wish cases, and T-VIEW-28's unified
+  wish and link cases.
 
 ### M6.6 The figures, and Gate A's record
 
-- [ ] **Goal.** The server targets across spaces are reported beside floors
-      and controls, and one record states every target of
+- [ ] **Goal.** The server targets across spaces (including multi-hop waves,
+      revocation waves, cold catch-up, viewer-class memory, and zero parked
+      derived-export wakes of T-TGT-15) are reported beside floors and
+      controls, and one record states every target of
       [the gate](../../specs/compiled-row-runtime/01-targets-and-measurement.md#the-gate)
-      apart from those across servers.
+      apart from those across servers, the large-store targets, and M8's
+      signed-interaction and speculative-burst targets.
 - **Role.** One implementer for the benchmarks, the measurer for the
   record.
 - **Rules.** The record is the results script's table at one commit on the
-  reference machine. It states for each row: the target, the figure at
-  median and at the 95th percentile, the floor, the control, the counts at
-  three sizes, and what the figure does not exercise. The measurer also
+  reference machine. It states for each timed latency row: the target, the
+  figure at median and at the 95th percentile, the floor, the control, the
+  counts at three sizes, and what the figure does not exercise; for the
+  viewer-class memory bound, the single arena and resident figures beside
+  floor F42 (TGT-18); and for the zero-parked-wake count bound, the exact
+  foreground wake, page-read, and write counts with `background_catchup =
+  measure-only` (which have no floor; SERVER-63's optional idle-sweep page
+  reads and syncs are counted and reported apart). The measurer also
   runs the matched comparison of TGT-41: the implementer adds to
   `runtime/core/workloads/` an arrangement of each workload's rows as one
   encoded document per entity, with no index beyond the identifier, behind
@@ -175,15 +196,18 @@ time. M6.7 needs M6.2. M6.6 needs all of them.
   workload, compared with each other and not only each against its own
   tests.
 - Every target holds at median and at the 95th percentile on hand-written
-  plans, apart from the targets across servers, which
-  [M10](m10-two-servers.md) decides. A target that does not hold is a
-  missed gate: the record says which and by how much, and the owner
-  decides what follows.
+  plans, apart from the targets across servers ([M10](m10-two-servers.md)),
+  the large-store targets ([the large-store lane](large-store-lane.md)), and
+  the signed-interaction and speculative-burst targets ([M8](m8-client.md)).
+  A target that does not hold is a missed gate: the record says which and
+  by how much, and the owner decides what follows.
 - For every read target, the read after a write and another viewer's
   first read hold it as the repeated read does.
-- Each target holds as unrelated history grows by a factor of ten and of
-  one hundred with the visible window fixed, and no count grows with
-  unrelated history (TGT-21).
+- For every target decided at Gate A, each figure holds as unrelated
+  history grows by a factor of ten and of one hundred with the visible
+  window fixed, and no count for those operations grows with unrelated
+  history (TGT-21; D52's signed-interaction and burst count and scaling
+  checks run at M8's gate).
 - The workload patterns are written in the language by
   [L.1](language-lane.md) with nothing encoded around it.
 - The owner reads the record and decides whether the work continues,
