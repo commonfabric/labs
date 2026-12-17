@@ -110,7 +110,7 @@ impl Refresh {
     fn seek(
         &mut self,
         s: &Snapshot<'_>,
-        ranges: &[BoundRange],
+        ranges: &[&BoundRange],
         derived: &BTreeMap<[u8; 32], bool>,
         delta: Option<&TransientExportDelta>,
         now: u64,
@@ -381,7 +381,7 @@ pub trait ColdEngine {
         Err("Missing durable skip audit handler".into())
     }
     /// Apply the supplied rows idempotently. Background refreshes arrive
-    /// one input at a time, with full and reset flags on the first page.
+    /// one export at a time, with full and reset flags on the first page.
     fn persist(
         &self,
         consumer: SpaceId,
@@ -586,7 +586,16 @@ impl ColdCatchup {
             let mut incremental = vec![];
             let mut grouped = vec![];
             let start = Instant::now();
+            // One watermark covers every range of an export. Plan its cuts
+            // over their union, keeping exports in first-input order.
+            let mut by_export = BTreeMap::<_, Vec<_>>::new();
             for input in &node.inputs {
+                by_export.entry(input.source).or_default().push(input);
+            }
+            for input in &node.inputs {
+                let Some(inputs) = by_export.remove(&input.source) else {
+                    continue;
+                };
                 checkpoint(turns)?;
                 let (source, key) = input.source;
                 let read = &reads[&source];
@@ -621,7 +630,7 @@ impl ColdCatchup {
                     &mark,
                     history_floor(&snapshot)?,
                     now,
-                    input.bucket_ms,
+                    inputs.iter().filter_map(|i| i.bucket_ms).min(),
                     delta,
                 );
                 let mut derived = BTreeMap::new();
@@ -656,7 +665,8 @@ impl ColdCatchup {
                     watermark: mark,
                 };
                 checkpoint(turns)?;
-                let spans = update.seek(&snapshot, &input.ranges, &derived, delta, now, turns)?;
+                let ranges: Vec<_> = inputs.iter().flat_map(|i| &i.ranges).collect();
+                let spans = update.seek(&snapshot, &ranges, &derived, delta, now, turns)?;
                 if let (Some(turns), Some(old)) = (turns, &old)
                     && plan.changes_after.is_some()
                 {
@@ -1223,6 +1233,81 @@ mod tests {
         assert_eq!(observed, [0, 1, 3, 4]);
         let hub = ParkedRead::open(&nodes[1].path).unwrap();
         assert_eq!(hub.snapshot().get(relation, &live.id).unwrap(), Some(live));
+    }
+
+    #[test]
+    fn background_retries_all_ranges_sharing_an_incremental_watermark() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut nodes, mut engine) = setup(root.path());
+        let other_owner = [4; 32];
+        nodes[1].inputs = [SOURCE, other_owner]
+            .into_iter()
+            .map(|owner| Input {
+                source: (SOURCE, KEY),
+                bucket_ms: None,
+                ranges: vec![BoundRange {
+                    relation: engine.relation,
+                    index: Index::Owner,
+                    visibility: 0,
+                    prefix: vec![Some(Value::Ref(owner))],
+                    lower: vec![],
+                    upper: vec![],
+                }],
+            })
+            .collect();
+        let [source, hub] = &nodes;
+        let hub_path = &hub.path;
+        run(&nodes, &mut engine).unwrap();
+        let baseline = ParkedRead::open(hub_path).unwrap();
+        let mark = baseline.snapshot().watermark(SOURCE, KEY).unwrap().unwrap();
+        drop(baseline);
+
+        // The first range fills a page. The second fails in the same revision.
+        let mut rows: Vec<_> = (0..=CHUNK as u8).map(|id| engine.row(id, 2)).collect();
+        rows[CHUNK].owner = other_owner;
+        ParkedRead::open(&source.path)
+            .unwrap()
+            .catch_up(|w| {
+                let mut changes = vec![];
+                for row in &rows {
+                    w.upsert(engine.relation, row)?;
+                    changes.push((row.id, true));
+                }
+                w.advance_derived_export(KEY, Some(&changes))?;
+                Ok(())
+            })
+            .unwrap();
+
+        engine.interrupt = true;
+        let error = run(&nodes, &mut engine).unwrap_err();
+        assert!(
+            error.to_string().contains("Interrupted on second page"),
+            "{error}"
+        );
+        let hub = ParkedRead::open(hub_path).unwrap();
+        assert_eq!(
+            hub.snapshot().watermark(SOURCE, KEY).unwrap(),
+            Some(mark.clone())
+        );
+        for row in &rows {
+            assert_eq!(
+                hub.snapshot().get(engine.relation, &row.id).unwrap(),
+                Some(engine.row(row.id[0], 1))
+            );
+        }
+        drop(hub);
+
+        engine.interrupt = false;
+        run(&nodes, &mut engine).unwrap();
+        let hub = ParkedRead::open(hub_path).unwrap();
+        let snapshot = hub.snapshot();
+        assert_eq!(
+            snapshot.watermark(SOURCE, KEY).unwrap().unwrap().export_rev,
+            mark.export_rev + 1
+        );
+        for row in rows {
+            assert_eq!(snapshot.get(engine.relation, &row.id).unwrap(), Some(row));
+        }
     }
 
     #[test]
