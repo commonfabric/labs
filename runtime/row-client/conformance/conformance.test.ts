@@ -249,8 +249,8 @@ function commandLine(dir: string, key: string): Surface {
               await Deno.readFile(join(dir, "journal", id + ".entry")),
               "payload",
             );
-            expect(entry.bytes(5)).toEqual(
-              new TextEncoder().encode("CFJR\x01"),
+            expect(entry.bytes(4)).toEqual(
+              new TextEncoder().encode("CFJR"),
             );
             const event = decodeClientMessage(entry.blob());
             if (event.kind !== "event") {

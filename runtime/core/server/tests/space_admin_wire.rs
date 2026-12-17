@@ -4530,9 +4530,8 @@ async fn instance_arguments_check_each_provider_as_the_current_reader() {
             .join("journal-1")
             .join(format!("{}.entry", hex::encode([24; 32])));
         let entry = fs::read(path).unwrap();
-        let mut payload = commonfabric_core_protocol::wire::Reader::payload(
-            entry.strip_prefix(b"CFJR\x01").unwrap(),
-        );
+        let mut payload =
+            commonfabric_core_protocol::wire::Reader::payload(entry.strip_prefix(b"CFJR").unwrap());
         let bytes = commonfabric_core_protocol::payload::blob(&mut payload).unwrap();
         let ClientMessage::Event(mut message) = ClientMessage::decode(bytes).unwrap() else {
             panic!()
