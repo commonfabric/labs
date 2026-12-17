@@ -811,16 +811,17 @@ impl trusted::SessionCrypto for SpaceProof<'_> {
             && payload
                 == commonfabric_core_exec::space_instance::space_review_signing_bytes(&self.review)
             && signature == self.envelope.signature
-            && self
-                .envelope
-                .verify(
-                    &self.verifier,
-                    &self.peer.verified.public_key,
-                    self.instance,
-                    super::views::plan().0,
-                    None,
-                )
-                .is_ok()
+            && self.peer.verified.public_key.as_deref().is_some_and(|key| {
+                self.envelope
+                    .verify(
+                        &self.verifier,
+                        key,
+                        self.instance,
+                        super::views::plan().0,
+                        None,
+                    )
+                    .is_ok()
+            })
     }
     fn decode(&self, _: &str) -> Option<trusted::Evidence> {
         None
@@ -886,7 +887,7 @@ impl Live {
         envelope
             .verify(
                 &verifier,
-                &peer.verified.public_key,
+                peer.verified.public_key.as_deref().ok_or(invalid)?,
                 self.instance,
                 super::views::plan().0,
                 None,

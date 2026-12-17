@@ -347,7 +347,7 @@ impl Deployment {
                 self.key.did().as_str(),
                 nonce,
                 &m.client_nonce,
-                &verified.public_key,
+                verified.public_key.as_deref().ok_or_else(invalid)?,
             ),
             welcome: Some(commonfabric_core_protocol::interaction::Limits {
                 micro_mac_key: random()?,
@@ -490,6 +490,74 @@ impl Deployment {
             },
             welcome,
         ))
+    }
+}
+
+impl Deployment {
+    /// Leases one interconnect stream's session: `principal` acting as
+    /// itself ([`chain::direct`]), as a row client, at `authority`. The
+    /// router renews its client's session and the session ends with the
+    /// stream, so the lease has no expiry of its own; it ends when it is
+    /// dropped, or when the operator revokes it as any other.
+    pub(crate) fn admit_routed(
+        &self,
+        principal: PrincipalId,
+        authority: &str,
+    ) -> Result<Lease, Closing> {
+        let verified = chain::direct(
+            principal,
+            self.config.delegations.as_ref(),
+            now(),
+            *self.key.redaction_key(),
+        )
+        .map_err(|_| Closing::Authority)?;
+        let signing_key = verified.signer().to_string();
+        let unavailable = |_: Box<Control>| Closing::Restart;
+        let public_id = random().map_err(unavailable)?;
+        let token = random().map_err(unavailable)?;
+        let renewal_nonce = random().map_err(unavailable)?;
+        let (end, ended) = watch::channel(None);
+        let mut registry = self.sessions.0.lock().expect("sessions");
+        // The router negotiated features with the client, so the session
+        // understands exactly what the deployment requires.
+        let requirements = Requirements {
+            understands: registry.features.requires.clone(),
+            requires: vec![],
+        };
+        registry.sessions.insert(
+            token,
+            Active {
+                verified,
+                expires: u64::MAX,
+                requirements,
+                end,
+                _client: None,
+            },
+        );
+        drop(registry);
+        Ok(Lease {
+            // The router verified the client's `open`, so the host holds
+            // no key to check signed interactions against and binds none.
+            signed: false,
+            live_edits: false,
+            restore_gap: false,
+            interaction: commonfabric_core_protocol::interaction::Session {
+                session_slot: 0,
+                session_anchor: [0; 32],
+                welcome: None,
+            },
+            presence: None,
+            authority: authority.to_owned(),
+            sessions: self.sessions.clone(),
+            public_id,
+            engine: false,
+            signing_key,
+            renewal_nonce,
+            configured: u64::MAX,
+            deadline: None,
+            token,
+            ended,
+        })
     }
 }
 

@@ -1162,6 +1162,7 @@ pub async fn serve(
     if !auth.dev_reload {
         auth.deployment.config.builds.clone_from(&builds.listed);
     }
+    let interconnect = auth.interconnect.take();
     let compile_frame = compile.max_frame_bytes;
     let slots = compile
         .workers
@@ -1222,6 +1223,13 @@ pub async fn serve(
         .layer(middleware::from_fn_with_state(state.clone(), cross_origin))
         .with_state(state.clone());
     eprintln!("Compiled-row server listening on {}", state.address);
+    if let Some(interconnect) = interconnect {
+        eprintln!(
+            "Accepting routers on {}",
+            interconnect.endpoint.local_addr()?
+        );
+        connections.spawn(accept_routers(state.clone(), interconnect));
+    }
     let mut shutdown = pin!(shutdown);
     let mut http = JoinSet::new();
     loop {
@@ -1271,6 +1279,46 @@ async fn accepted_streams_disable_nagle() {
         .unwrap();
     let (stream, _) = accept_stream(&mut listener).await;
     assert!(stream.nodelay().unwrap());
+}
+
+/// Accepts routers on the interconnect until shutdown, which closes every
+/// connection and so ends their streams.
+async fn accept_routers(state: Arc<HttpState>, interconnect: crate::interconnect::Interconnect) {
+    let crate::interconnect::Interconnect { endpoint, gate } = interconnect;
+    loop {
+        let incoming = tokio::select! {
+            _ = state.stopping.cancelled() => break,
+            incoming = endpoint.accept() => match incoming {
+                Some(incoming) => incoming,
+                None => break,
+            },
+        };
+        let connection = router_connection(state.clone(), gate.clone(), incoming);
+        state.connections.spawn(connection);
+    }
+    endpoint.close(quinn::VarInt::from_u32(0), b"shutdown");
+}
+
+/// Serves each stream a router opens as a session of its own.
+async fn router_connection(
+    state: Arc<HttpState>,
+    gate: Arc<dyn crate::interconnect::InterconnectGate>,
+    incoming: quinn::Incoming,
+) {
+    let Ok(connection) = incoming.await else {
+        return;
+    };
+    while let Ok((send, mut recv)) = connection.accept_bi().await {
+        let (state, gate) = (state.clone(), gate.clone());
+        state.clone().connections.spawn(async move {
+            match crate::interconnect::StreamOpenHeader::read(&mut recv).await {
+                Ok(header) => socket::routed(state, gate, header, send, recv).await,
+                Err(_) => {
+                    let _ = recv.stop(quinn::VarInt::from_u32(crate::interconnect::REFUSED));
+                }
+            }
+        });
+    }
 }
 
 /// Serves one HTTP connection with graceful shutdown until its task is aborted.

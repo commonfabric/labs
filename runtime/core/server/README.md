@@ -275,3 +275,50 @@ See
 for the signature inputs and
 [Spaces and membership](../../../docs/specs/compiled-row-runtime/21-spaces-and-membership.md)
 for the administration verbs.
+
+## Router interconnect
+
+A router that fronts several servers reaches each one over `cf-crrt/1`, a
+QUIC connection that carries every session it routes there as one
+bidirectional stream. The `interconnect` module implements the server's end.
+Pass `Auth::with_interconnect` an `Interconnect` bound with
+`interconnect::server_config`, and the server accepts routers on it until
+shutdown. The connection is TLS 1.3 with the ALPN `cf-crrt/1` and a client
+certificate that chains to the configured router roots. Key exchange is the
+hybrid `X25519MLKEM768` or `SECP384R1` (aws-lc-rs); a router offering only
+`X25519` or `P-256` is refused.
+
+The router verifies its client's `open` and starts each stream with a header:
+`CRRT\x01`, a 16-byte session identifier, the 32-byte principal (the digest its
+`did:peer:3` carries), the epoch as a little-endian `u64`, and the space's DID
+as a length byte and its text. After the header each direction is a sequence of
+frames, a little-endian `u32` length and then the bytes. Towards the server a
+frame is one CRAB message of at most `MAX_FRAME_BYTES`. Towards the router it is
+tag 0 and a CRAB message, tag 1 and the server's epoch (stale epoch), or tag 2
+followed by 0, or by 1 and the server's epoch (gate closed). A refusal is the
+last frame on its stream.
+
+The server serves each stream as a session of its own: the principal acting as
+itself, with no delegation chain, scope or read grant, through the same
+dispatch as the session socket. A request may act only on the header's space,
+and the server answers any other with its refusal, as it answers a request for
+a space the session cannot see. The router renews the client's session, so a
+renewal on a stream ends it. A session that ends for another reason ends the
+stream without a CRAB `closing`, since the router's client session goes on.
+
+The `InterconnectGate` the `Interconnect` holds decides whether a stream may act
+on its space at its epoch. The server asks when the stream opens, before each
+request, and whenever the gate reports a change for the space, so an idle
+stream is refused too. A refused stream receives the refusal and ends; other
+streams on the connection carry on. A request the gate admitted before a
+refusal can still commit. `GateTable` is a gate the operator sets directly.
+
+A router verifies its client's `open` with
+`lifecycle::chain::verify_routed_open`, given the statement the client signed
+(`open_bytes` of the router's nonce, the identity its `challenge` named, and
+the authority). It accepts only an `open` with no chain and no scope, since
+the header can name nothing more than the principal, and returns that
+principal. The verification needs only `commonfabric-core-identity` and the
+session types of `commonfabric-core-protocol` with default features off; a
+crate holding `lifecycle::chain`'s verification alone would give a router
+the verifier without this crate's storage and HTTP dependencies.

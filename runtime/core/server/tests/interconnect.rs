@@ -1,0 +1,883 @@
+//! The router interconnect, `cf-crrt/1`, against a real signed directory: a
+//! router's QUIC connection and its streams, the gate, the space each
+//! stream is confined to, and byte vectors that `cf-crab-wire` (the
+//! router's implementation, in `common-cluster`) wrote, so the two
+//! implementations agree on every byte.
+#![cfg(not(target_arch = "wasm32"))]
+#![forbid(unsafe_code)]
+
+use std::{
+    fs,
+    net::{Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use commonfabric_core_abi::session::{ClientKind, Open, Refused};
+use commonfabric_core_exec::space_instance::{
+    self as core, PrincipalId, ReviewSurface, Role, SpaceVerb, Subject, space_review_signing_bytes,
+};
+use commonfabric_core_identity::{Delegation, Kind, MlDsa65Did, Scope, SigningKey};
+use commonfabric_core_ir::bundle::content_hash;
+use commonfabric_core_server::{
+    HostResult,
+    auth::{Auth, did},
+    directory::CreationPolicy,
+    http::serve_directory,
+    interconnect::{
+        self, GateRefusal, GateTable, HostMsg, Interconnect, MAX_FRAME_BYTES, MAX_HOST_FRAME,
+        StreamOpenHeader, WireError,
+    },
+    lifecycle::{SessionConfig, Sessions, chain::verify_routed_open, open_bytes},
+    protocol::*,
+};
+use rustls::crypto::aws_lc_rs::kx_group;
+use tokio::{net::TcpListener, sync::oneshot, task::JoinHandle};
+
+type Identity = (
+    Vec<rustls::pki_types::CertificateDer<'static>>,
+    rustls::pki_types::PrivateKeyDer<'static>,
+);
+
+fn key(n: u8) -> SigningKey {
+    SigningKey::from_seed(&[n; 32])
+}
+
+fn id(n: u8) -> [u8; 32] {
+    key(n).did().digest()
+}
+
+fn space(n: u8) -> MlDsa65Did {
+    MlDsa65Did::from_digest(id(n))
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// A certificate authority.
+struct Ca {
+    cert: rustls::pki_types::CertificateDer<'static>,
+    issuer: rcgen::Issuer<'static, rcgen::KeyPair>,
+}
+
+impl Ca {
+    fn new(name: &str) -> Self {
+        let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, name);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap().der().clone();
+        Self {
+            cert,
+            issuer: rcgen::Issuer::new(params, key),
+        }
+    }
+
+    fn roots(&self) -> rustls::RootCertStore {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(self.cert.clone()).unwrap();
+        roots
+    }
+
+    fn issue(&self, name: &str, usage: rcgen::ExtendedKeyUsagePurpose) -> Identity {
+        let mut params = rcgen::CertificateParams::new(vec![name.to_owned()]).unwrap();
+        params.extended_key_usages = vec![usage];
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.signed_by(&key, &self.issuer).unwrap();
+        let key = rustls::pki_types::PrivatePkcs8KeyDer::from(key.serialize_der());
+        (vec![cert.der().clone()], key.into())
+    }
+
+    fn router(&self) -> Identity {
+        self.issue("router.test", rcgen::ExtendedKeyUsagePurpose::ClientAuth)
+    }
+}
+
+/// A signed directory serving the interconnect, whose gate the test sets.
+struct Host {
+    addr: SocketAddr,
+    gate: Arc<GateTable>,
+    sessions: Sessions,
+    /// Issues host certificates; routers trust it.
+    hosts: Ca,
+    /// Issues router certificates; the host trusts it.
+    routers: Ca,
+    stop: oneshot::Sender<()>,
+    task: JoinHandle<HostResult<()>>,
+    _dir: tempfile::TempDir,
+}
+
+impl Host {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let public = dir.path().join("public");
+        fs::create_dir_all(&public).unwrap();
+        let (hosts, routers) = (Ca::new("hosts"), Ca::new("routers"));
+        let (chain, cert_key) =
+            hosts.issue("host.test", rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+        let config = interconnect::server_config(
+            chain,
+            cert_key,
+            routers.roots(),
+            interconnect::transport(1 << 20, 8 << 20, 64),
+        )
+        .unwrap();
+        let gate = Arc::new(GateTable::default());
+        let endpoint = Interconnect::bind(
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 0)),
+            config,
+            gate.clone(),
+        )
+        .unwrap();
+        let addr = endpoint.local_addr().unwrap();
+        let auth = Auth::new(key(99), SessionConfig::default())
+            .unwrap()
+            .with_interconnect(endpoint);
+        let sessions = auth.sessions();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (stop, done) = oneshot::channel();
+        let policy = CreationPolicy {
+            creators: [(did(&id(1)), 4)].into(),
+            ..Default::default()
+        };
+        let task = tokio::spawn(serve_directory(
+            listener,
+            public,
+            auth,
+            dir.path().join("directory"),
+            policy,
+            commonfabric_core_server::compile::CompileConfig {
+                mode: commonfabric_core_server::compile::CompileMode::InProcess,
+                ..Default::default()
+            },
+            async {
+                let _ = done.await;
+            },
+        ));
+        Self {
+            addr,
+            gate,
+            sessions,
+            hosts,
+            routers,
+            stop,
+            task,
+            _dir: dir,
+        }
+    }
+
+    async fn stop(self) {
+        drop(self.sessions);
+        self.stop.send(()).unwrap();
+        self.task.await.unwrap().unwrap();
+    }
+
+    /// A router's client configuration: TLS 1.3, `cf-crrt/1`, key exchange
+    /// limited to `kx`, presenting `identity` if any.
+    fn client(
+        &self,
+        kx: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+        identity: Option<Identity>,
+    ) -> quinn::ClientConfig {
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: kx,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(self.hosts.roots());
+        let mut tls = match identity {
+            Some((chain, key)) => builder.with_client_auth_cert(chain, key).unwrap(),
+            None => builder.with_no_client_auth(),
+        };
+        tls.alpn_protocols = vec![interconnect::ALPN.to_vec()];
+        let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls).unwrap();
+        quinn::ClientConfig::new(Arc::new(crypto))
+    }
+
+    async fn connect(
+        &self,
+        config: quinn::ClientConfig,
+    ) -> (
+        quinn::Endpoint,
+        Result<quinn::Connection, quinn::ConnectionError>,
+    ) {
+        let endpoint = quinn::Endpoint::client(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let connection = endpoint
+            .connect_with(config, self.addr, "host.test")
+            .unwrap()
+            .await;
+        (endpoint, connection)
+    }
+
+    /// A router: a trusted certificate and the hybrid key exchange.
+    async fn router(&self) -> (quinn::Endpoint, quinn::Connection) {
+        let config = self.client(vec![kx_group::X25519MLKEM768], Some(self.routers.router()));
+        let (endpoint, connection) = self.connect(config).await;
+        (endpoint, connection.unwrap())
+    }
+}
+
+/// One routed session: a stream on a router's connection.
+struct Route {
+    send: quinn::SendStream,
+    recv: quinn::RecvStream,
+}
+
+impl Route {
+    async fn open(
+        connection: &quinn::Connection,
+        principal: u8,
+        space_seed: u8,
+        epoch: u64,
+    ) -> Self {
+        let header = StreamOpenHeader {
+            session_id: [principal; 16],
+            principal: PrincipalId(id(principal)),
+            space: space(space_seed),
+            target_epoch: epoch,
+        };
+        let (mut send, recv) = connection.open_bi().await.unwrap();
+        send.write_all(&header.encode()).await.unwrap();
+        Self { send, recv }
+    }
+
+    async fn send(&mut self, message: Vec<u8>) {
+        interconnect::write_frame(&mut self.send, &message)
+            .await
+            .unwrap();
+    }
+
+    /// The next host frame, or `None` once the host finished the stream.
+    async fn next(&mut self) -> Option<HostMsg> {
+        let frame = interconnect::read_frame(&mut self.recv, MAX_HOST_FRAME)
+            .await
+            .unwrap()?;
+        Some(HostMsg::decode(&frame).unwrap())
+    }
+
+    async fn crab(&mut self) -> Vec<u8> {
+        match self.next().await {
+            Some(HostMsg::Crab(message)) => message,
+            other => panic!("Expected a CRAB message, got {other:?}"),
+        }
+    }
+
+    async fn exchange(&mut self, message: Vec<u8>) -> Vec<u8> {
+        self.send(message).await;
+        self.crab().await
+    }
+
+    /// The stream's refusal, after which the host sends nothing more.
+    async fn refused(&mut self) -> GateRefusal {
+        let refusal = match self.next().await {
+            Some(HostMsg::Refused(refusal)) => refusal,
+            other => panic!("Expected a refusal, got {other:?}"),
+        };
+        assert_eq!(self.next().await, None);
+        refusal
+    }
+}
+
+fn create(n: u8) -> Vec<u8> {
+    let mut genesis = Genesis {
+        space_id: id(n),
+        first_owner: id(1),
+        created_at_ms: 7,
+        root: None,
+        signature: vec![],
+    };
+    genesis.signature = key(n).try_sign(&genesis.signing_bytes()).unwrap().to_vec();
+    Create {
+        request_id: 1,
+        genesis,
+    }
+    .encode()
+    .unwrap()
+}
+
+/// Creates space `n` on `route`, returning its instance.
+async fn created(route: &mut Route, n: u8) -> [u8; 32] {
+    let reply = route.exchange(create(n)).await;
+    let Ok(Created {
+        result: CreateResult::Created { space_instance, .. },
+        ..
+    }) = Created::decode(&reply).ok_or(())
+    else {
+        panic!("Create refused")
+    };
+    space_instance
+}
+
+type Target = ([u8; 32], [u8; 32]);
+
+fn subscription((space, instance): Target, view: u32) -> Vec<u8> {
+    ClientMessage::Subscribe(SubscribeMessage {
+        sub_id: view,
+        request_id: 9,
+        space: space.to_vec(),
+        instance: instance.to_vec(),
+        view,
+        parameters: vec![],
+        window: ViewWindow {
+            cursor: vec![],
+            count: 20,
+        },
+        held_plan_hashes: vec![],
+        positions: None,
+        include_changes: false,
+    })
+    .encode()
+    .unwrap()
+}
+
+/// A granted reader, as a signed space verb.
+fn grant(n: u8) -> SpaceVerb<'static> {
+    SpaceVerb::Grant(Subject::Principal(PrincipalId(id(n))), Role::Reader)
+}
+
+/// An event for `verb`, signed by principal 1 over the nonce the host
+/// issued for it.
+async fn signed(route: &mut Route, target: Target, n: u8, verb: SpaceVerb<'_>) -> EventMessage {
+    let review = Review {
+        space_id: target.0,
+        request_id: 5,
+        verb_id: verb.id() as u32,
+    };
+    let nonce = Nonce::decode(&route.exchange(review.encode().unwrap()).await)
+        .unwrap()
+        .nonce;
+    let mut evidence = space_review_signing_bytes(&core::Review {
+        space_id: target.0,
+        verb_id: verb.id(),
+        args_digest: content_hash(&verb.arguments()),
+        nonce,
+        gesture_time_ms: now() as i64,
+        surface: ReviewSurface::Terminal,
+    });
+    evidence.extend(key(1).try_sign(&evidence).unwrap());
+    event(target, n, verb, Some(evidence))
+}
+
+fn event(
+    (space, instance): Target,
+    n: u8,
+    verb: SpaceVerb<'_>,
+    evidence: Option<Vec<u8>>,
+) -> EventMessage {
+    EventMessage {
+        space: space.to_vec(),
+        instance: instance.to_vec(),
+        handler: verb.id() as u32,
+        client_event_id: vec![n; 32],
+        plan: None,
+        created_at_ms: now() as f64,
+        arguments: verb.arguments(),
+        evidence,
+        session_values: vec![],
+        owning_row: None,
+        dependencies: vec![],
+    }
+}
+
+async fn invoke(route: &mut Route, event: &EventMessage) -> FrameMessage {
+    let reply = route
+        .exchange(ClientMessage::Event(event.clone()).encode().unwrap())
+        .await;
+    let (frame, _) = FrameMessage::decode_batch(&reply).unwrap();
+    assert_eq!(frame.outcomes[0].client_event_id, event.client_event_id);
+    frame
+}
+
+async fn commit(route: &mut Route, target: Target, n: u8, verb: SpaceVerb<'_>) -> EventMessage {
+    let event = signed(route, target, n, verb).await;
+    let frame = invoke(route, &event).await;
+    assert!(
+        matches!(frame.outcomes[0].kind, Outcome::Committed { .. }),
+        "{frame:?}"
+    );
+    event
+}
+
+/// What the host recorded for `event`.
+async fn settled(route: &mut Route, target: Target, event: &EventMessage) -> SettledState {
+    let query = OutcomeQuery {
+        request_id: 7,
+        space_id: target.0,
+        target: event.outcome_target().unwrap(),
+        client_event_id: event.client_event_id.clone().try_into().unwrap(),
+    };
+    Settled::decode(&route.exchange(query.encode().unwrap()).await)
+        .unwrap()
+        .state
+}
+
+fn hex(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// `cf-crab-wire`'s encodings of a header for session `11..`, principal
+/// `22..`, epoch `0x0102030405060708` and the space whose digest is `33..`,
+/// and of each kind of host frame.
+const HEADER_VECTOR: &str = "4352525401111111111111111111111111111111112222222222222222222222222222222222222222222222222222222222222222080706050403020139646964\
+3a706565723a337a516d526e576e51566b32774364426947423448534d4c56703574786161727a7461576138314b665967734a675834";
+fn host_vectors() -> [(&'static str, HostMsg); 4] {
+    [
+        ("004352414201", HostMsg::Crab(b"CRAB\x01".to_vec())),
+        (
+            "010700000000000000",
+            HostMsg::Refused(GateRefusal::StaleEpoch { current: 7 }),
+        ),
+        (
+            "0200",
+            HostMsg::Refused(GateRefusal::GateClosed { current: None }),
+        ),
+        (
+            "02010900000000000000",
+            HostMsg::Refused(GateRefusal::GateClosed { current: Some(9) }),
+        ),
+    ]
+}
+
+#[test]
+fn headers_and_host_frames_match_the_routers_bytes() {
+    let header = StreamOpenHeader {
+        session_id: [0x11; 16],
+        principal: PrincipalId([0x22; 32]),
+        space: MlDsa65Did::from_digest([0x33; 32]),
+        target_epoch: 0x0102_0304_0506_0708,
+    };
+    let bytes = hex(HEADER_VECTOR);
+    assert_eq!(header.encode(), bytes);
+    assert_eq!(StreamOpenHeader::decode(&bytes), Ok((header, bytes.len())));
+    for (vector, message) in host_vectors() {
+        assert_eq!(message.encode(), hex(vector));
+        assert_eq!(HostMsg::decode(&hex(vector)), Ok(message));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_routed_session_subscribes_commits_and_reads_its_outcome() {
+    let host = Host::start().await;
+    host.gate.open(space(10).as_str(), 1);
+    let (_endpoint, connection) = host.router().await;
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+
+    let first = route.exchange(subscription(target, 3)).await;
+    let ServerMessage::First(first) = ServerMessage::decode(&first).unwrap() else {
+        panic!("Subscription refused")
+    };
+    assert_eq!(first.sub_id, 3);
+    assert_eq!(&first.dictionaries.identifiers[4..36], &target.1);
+
+    let event = signed(&mut route, target, 1, grant(3)).await;
+    let frame = invoke(&mut route, &event).await;
+    assert!(matches!(frame.outcomes[0].kind, Outcome::Committed { .. }));
+    assert_eq!(frame.deltas.len(), 1);
+    assert_eq!(frame.deltas[0].sub_id, 3);
+    assert!(matches!(
+        settled(&mut route, target, &event).await,
+        SettledState::Found(call::Outcome {
+            disposition: Disposition::Committed { .. },
+            ..
+        })
+    ));
+    // The stream is the session: it holds one lease, released with it.
+    assert_eq!(host.sessions.active(), 1);
+    route.send.finish().unwrap();
+    assert_eq!(route.next().await, None);
+    host.stop().await;
+}
+
+/// The handshake fails with TLS alert `alert` and no session opens.
+async fn refused_handshake(host: &Host, config: quinn::ClientConfig, alert: u8) {
+    let (_endpoint, connection) = host.connect(config).await;
+    // In TLS 1.3 a client can finish before the server has checked its
+    // certificate; it then sees the server close the connection.
+    let error = match connection {
+        Err(error) => error,
+        Ok(connection) => connection.closed().await,
+    };
+    let code = match &error {
+        quinn::ConnectionError::TransportError(e) => e.code,
+        quinn::ConnectionError::ConnectionClosed(c) => c.error_code,
+        other => panic!("Unexpected connection error: {other}"),
+    };
+    assert_eq!(code, quinn::TransportErrorCode::crypto(alert), "{error}");
+    assert_eq!(host.sessions.active(), 0);
+}
+
+const HANDSHAKE_FAILURE: u8 = 40;
+const UNKNOWN_CA: u8 = 48;
+const CERTIFICATE_REQUIRED: u8 = 116;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn only_a_router_certificate_and_hybrid_key_exchange_connect() {
+    let host = Host::start().await;
+    host.gate.open(space(10).as_str(), 1);
+    let hybrid = || vec![kx_group::X25519MLKEM768];
+    refused_handshake(&host, host.client(hybrid(), None), CERTIFICATE_REQUIRED).await;
+    let intruder = Some(Ca::new("intruders").router());
+    refused_handshake(&host, host.client(hybrid(), intruder), UNKNOWN_CA).await;
+    // A host's certificate is not a router's, whatever its usage.
+    let impostor = Some(
+        host.hosts
+            .issue("host.test", rcgen::ExtendedKeyUsagePurpose::ClientAuth),
+    );
+    refused_handshake(&host, host.client(hybrid(), impostor), UNKNOWN_CA).await;
+    for weak in [kx_group::X25519, kx_group::SECP256R1] {
+        let client = host.client(vec![weak], Some(host.routers.router()));
+        refused_handshake(&host, client, HANDSHAKE_FAILURE).await;
+    }
+    // A trusted router with P-384 alone is served.
+    let p384 = host.client(vec![kx_group::SECP384R1], Some(host.routers.router()));
+    let (_endpoint, connection) = host.connect(p384).await;
+    let mut route = Route::open(&connection.unwrap(), 1, 10, 1).await;
+    created(&mut route, 10).await;
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stream_acts_only_on_the_space_its_header_names() {
+    let host = Host::start().await;
+    for n in [10, 11] {
+        host.gate.open(space(n).as_str(), 1);
+    }
+    let (_endpoint, connection) = host.router().await;
+    let mut other = Route::open(&connection, 1, 11, 1).await;
+    let elsewhere = (id(11), created(&mut other, 11).await);
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    // Neither creating, subscribing to nor writing to another space.
+    let Some(Created {
+        result: CreateResult::Refused,
+        ..
+    }) = Created::decode(&route.exchange(create(12)).await)
+    else {
+        panic!("Creating another space was not refused")
+    };
+    let refusal = route.exchange(subscription(elsewhere, 2)).await;
+    assert!(matches!(
+        ServerMessage::decode(&refusal),
+        Ok(ServerMessage::Refusal(RefusalMessage {
+            reason: Refusal::Refused,
+            ..
+        }))
+    ));
+    let write = signed(&mut other, elsewhere, 4, grant(3)).await;
+    let frame = invoke(&mut route, &write).await;
+    assert!(
+        matches!(&frame.outcomes[0].kind, Outcome::Refused { reason } if reason.class() == ReasonClass::NotFound),
+        "{frame:?}"
+    );
+    // The stream still serves its own space, and the other space holds no
+    // trace of the refused write.
+    let target = (id(10), created(&mut route, 10).await);
+    commit(&mut route, target, 5, grant(3)).await;
+    assert!(matches!(
+        settled(&mut other, elsewhere, &write).await,
+        SettledState::NotRecorded { .. }
+    ));
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_gate_refuses_new_streams_and_ends_open_ones_before_their_next_write() {
+    let host = Host::start().await;
+    let space = space(10);
+    let (_endpoint, connection) = host.router().await;
+    // No view of the space at all.
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    assert_eq!(
+        route.refused().await,
+        GateRefusal::GateClosed { current: None }
+    );
+    host.gate.open(space.as_str(), 1);
+    let mut route = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut route, 10).await);
+    commit(&mut route, target, 1, grant(3)).await;
+    let pending = signed(&mut route, target, 2, grant(4)).await;
+
+    // The epoch advances: the open stream ends without another request,
+    // and its next write is never read.
+    host.gate.open(space.as_str(), 2);
+    assert_eq!(
+        route.refused().await,
+        GateRefusal::StaleEpoch { current: 2 }
+    );
+    let late = ClientMessage::Event(pending.clone()).encode().unwrap();
+    let _ = interconnect::write_frame(&mut route.send, &late).await;
+    let mut stale = Route::open(&connection, 1, 10, 1).await;
+    assert_eq!(
+        stale.refused().await,
+        GateRefusal::StaleEpoch { current: 2 }
+    );
+    // A stream from the future finds the gate closed at the host's epoch.
+    let mut early = Route::open(&connection, 1, 10, 3).await;
+    assert_eq!(
+        early.refused().await,
+        GateRefusal::GateClosed { current: Some(2) }
+    );
+
+    let mut current = Route::open(&connection, 1, 10, 2).await;
+    assert!(matches!(
+        settled(&mut current, target, &pending).await,
+        SettledState::NotRecorded { .. }
+    ));
+    let sealed = signed(&mut current, target, 3, grant(5)).await;
+    host.gate.seal(space.as_str());
+    assert_eq!(
+        current.refused().await,
+        GateRefusal::GateClosed { current: Some(2) }
+    );
+    let mut closed = Route::open(&connection, 1, 10, 2).await;
+    assert_eq!(
+        closed.refused().await,
+        GateRefusal::GateClosed { current: Some(2) }
+    );
+
+    host.gate.open(space.as_str(), 3);
+    let mut reopened = Route::open(&connection, 1, 10, 3).await;
+    for write in [&pending, &sealed] {
+        assert!(matches!(
+            settled(&mut reopened, target, write).await,
+            SettledState::NotRecorded { .. }
+        ));
+    }
+    // Control: the same query finds a write that did commit.
+    let committed = commit(&mut reopened, target, 6, grant(6)).await;
+    assert!(matches!(
+        settled(&mut reopened, target, &committed).await,
+        SettledState::Found(_)
+    ));
+    host.gate.forget(space.as_str());
+    assert_eq!(
+        reopened.refused().await,
+        GateRefusal::GateClosed { current: None }
+    );
+    host.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn streams_on_one_connection_are_isolated_sessions() {
+    let host = Host::start().await;
+    for n in [10, 11] {
+        host.gate.open(space(n).as_str(), 1);
+    }
+    let (_endpoint, connection) = host.router().await;
+    let mut writer = Route::open(&connection, 1, 10, 1).await;
+    let target = (id(10), created(&mut writer, 10).await);
+    let mut watcher = Route::open(&connection, 1, 10, 1).await;
+    let mut fenced = Route::open(&connection, 1, 11, 1).await;
+    let elsewhere = (id(11), created(&mut fenced, 11).await);
+    let mut outsider = Route::open(&connection, 2, 10, 1).await;
+
+    let ServerMessage::First(_) =
+        ServerMessage::decode(&watcher.exchange(subscription(target, 3)).await).unwrap()
+    else {
+        panic!("Subscription refused")
+    };
+    // Principal 2 is no member of the space: its stream is its own.
+    assert!(matches!(
+        ServerMessage::decode(&outsider.exchange(subscription(target, 3)).await),
+        Ok(ServerMessage::Refusal(_))
+    ));
+    assert_eq!(host.sessions.active(), 4);
+
+    // Fencing one space and resetting another stream leave the rest as
+    // they were.
+    host.gate.seal(space(11).as_str());
+    assert_eq!(
+        fenced.refused().await,
+        GateRefusal::GateClosed { current: Some(1) }
+    );
+    outsider.send.reset(quinn::VarInt::from_u32(1)).unwrap();
+    commit(&mut writer, target, 1, grant(3)).await;
+    let (frame, _) = FrameMessage::decode_batch(&watcher.crab().await).unwrap();
+    assert_eq!(frame.deltas[0].sub_id, 3);
+    host.gate.open(space(11).as_str(), 2);
+    let mut reopened = Route::open(&connection, 1, 11, 2).await;
+    commit(&mut reopened, elsewhere, 2, grant(3)).await;
+    host.stop().await;
+}
+
+#[test]
+fn a_router_attributes_streams_only_to_a_principal_acting_as_itself() {
+    let statement = open_bytes(&[4; 16], key(98).did().as_str(), "router.test");
+    let open = |signer: u8, chain: Vec<Vec<u8>>, scope: Option<Vec<u8>>| Open {
+        kind: ClientKind::Row,
+        understands: vec!["base".into()],
+        requires: vec![],
+        client_nonce: [8; 16],
+        signing_key: key(signer).did().to_string(),
+        signature: key(signer).try_sign(&statement).unwrap().to_vec(),
+        chain,
+        scope,
+        client: None,
+    };
+    assert_eq!(
+        verify_routed_open(&open(1, vec![], None), &statement),
+        Ok(PrincipalId(id(1)))
+    );
+    // A proof for another statement, or by another key, proves nothing.
+    let other = open_bytes(&[5; 16], key(98).did().as_str(), "router.test");
+    assert_eq!(
+        verify_routed_open(&open(1, vec![], None), &other),
+        Err(Refused::Authentication)
+    );
+    let mut forged = open(1, vec![], None);
+    forged.signing_key = key(2).did().to_string();
+    assert_eq!(
+        verify_routed_open(&forged, &statement),
+        Err(Refused::Authentication)
+    );
+    // A delegated or narrowed session carries authority a stream header
+    // cannot name, so the router may not route it.
+    let start = now() / 1000 * 1000;
+    let link = Delegation::issue(
+        &key(1),
+        key(2).did().clone(),
+        Kind::ActsFor,
+        Scope::ALL,
+        start,
+        Some(start + 60_000),
+    )
+    .unwrap()
+    .encode()
+    .unwrap();
+    assert_eq!(
+        verify_routed_open(&open(2, vec![link], None), &statement),
+        Err(Refused::Authentication)
+    );
+    assert_eq!(
+        verify_routed_open(&open(1, vec![], Some(vec![0])), &statement),
+        Err(Refused::Authentication)
+    );
+}
+
+/// A deterministic generator, so a failure reproduces.
+struct Bytes(u64);
+
+impl Bytes {
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+
+    fn take(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| self.next() as u8).collect()
+    }
+}
+
+#[test]
+fn decoding_arbitrary_bytes_never_panics_and_round_trips_what_it_accepts() {
+    let mut random = Bytes(0x9e37_79b9_7f4a_7c15);
+    let header = StreamOpenHeader {
+        session_id: [1; 16],
+        principal: PrincipalId([2; 32]),
+        space: space(10),
+        target_epoch: 3,
+    }
+    .encode();
+    for case in 0..20_000 {
+        let bytes = match case % 4 {
+            0 => {
+                let len = (random.next() % 160) as usize;
+                random.take(len)
+            }
+            // A valid header cut short, or with bytes after it.
+            1 => header[..(random.next() as usize % header.len())].to_vec(),
+            2 => [header.clone(), random.take(8)].concat(),
+            // A valid header with one byte changed.
+            _ => {
+                let mut bytes = header.clone();
+                let at = random.next() as usize % bytes.len();
+                bytes[at] = random.next() as u8;
+                bytes
+            }
+        };
+        if let Ok((decoded, len)) = StreamOpenHeader::decode(&bytes) {
+            assert_eq!(decoded.encode(), bytes[..len]);
+            assert_eq!(decoded.space.as_str().len(), 57);
+        }
+        if let Ok(message) = HostMsg::decode(&bytes) {
+            assert_eq!(message.encode(), bytes);
+        }
+    }
+    assert_eq!(
+        StreamOpenHeader::decode(&header[..61]),
+        Err(WireError::Truncated)
+    );
+    assert_eq!(
+        StreamOpenHeader::decode(&header[..62]),
+        Err(WireError::Truncated)
+    );
+    let mut not_a_did = header.clone();
+    not_a_did[62] = b'x';
+    assert_eq!(StreamOpenHeader::decode(&not_a_did), Err(WireError::Space));
+    for frame in [
+        vec![],
+        vec![3],
+        vec![1, 0],
+        vec![2],
+        vec![2, 0, 0],
+        vec![2, 1, 0],
+    ] {
+        assert_eq!(HostMsg::decode(&frame), Err(WireError::HostFrame));
+    }
+}
+
+#[tokio::test]
+async fn framing_refuses_oversized_and_truncated_frames() {
+    let mut random = Bytes(7);
+    for _ in 0..2_000 {
+        let len = (random.next() % 24) as usize;
+        let bytes = random.take(len);
+        let mut reader = bytes.as_slice();
+        // Each read either ends cleanly, yields a frame within the limit,
+        // or fails; none panics or allocates past the limit.
+        while let Ok(Some(frame)) = interconnect::read_frame(&mut reader, 8).await {
+            assert!(frame.len() <= 8);
+        }
+    }
+    let oversized = u32::try_from(MAX_FRAME_BYTES + 1).unwrap().to_le_bytes();
+    let error = interconnect::read_frame(&mut oversized.as_slice(), MAX_FRAME_BYTES)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    let truncated = [5, 0, 0, 0, 1, 2];
+    let error = interconnect::read_frame(&mut truncated.as_slice(), 8)
+        .await
+        .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+    assert_eq!(
+        interconnect::read_frame(&mut [5u8, 0].as_slice(), 8)
+            .await
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::UnexpectedEof
+    );
+    let mut written = vec![];
+    interconnect::write_frame(&mut written, b"abc")
+        .await
+        .unwrap();
+    assert_eq!(written, [3, 0, 0, 0, b'a', b'b', b'c']);
+    assert_eq!(
+        interconnect::read_frame(&mut written.as_slice(), 8)
+            .await
+            .unwrap(),
+        Some(b"abc".to_vec())
+    );
+}

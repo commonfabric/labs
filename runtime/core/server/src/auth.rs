@@ -23,6 +23,8 @@ pub struct Auth {
     pub(crate) host_origins: BTreeSet<String>,
     pub(crate) deployment: Deployment,
     pub(crate) dev_reload: bool,
+    /// Routers reach the deployment here, besides the session socket.
+    pub(crate) interconnect: Option<crate::interconnect::Interconnect>,
     pending: Semaphore,
     lifetime: Duration,
 }
@@ -34,6 +36,7 @@ impl Auth {
             host_origins: BTreeSet::new(),
             deployment: Deployment::new(key, config)?,
             dev_reload: false,
+            interconnect: None,
             pending: Semaphore::new(1024),
             lifetime: Duration::from_secs(30),
         })
@@ -42,6 +45,13 @@ impl Auth {
     /// Advertises the signed identities of the deployment's published system patterns.
     pub fn with_system_patterns(mut self) -> Self {
         self.deployment.system_patterns = true;
+        self
+    }
+
+    /// Accepts routers on `interconnect` while the server runs, serving
+    /// each stream as a session its router authenticated.
+    pub fn with_interconnect(mut self, interconnect: crate::interconnect::Interconnect) -> Self {
+        self.interconnect = Some(interconnect);
         self
     }
 

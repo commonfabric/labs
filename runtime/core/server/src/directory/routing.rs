@@ -141,6 +141,12 @@ impl Drop for Peer {
 }
 
 impl Peer {
+    /// The space `request` acts on, finding a subscription's in this
+    /// session's own subscriptions, or `None` if it names none.
+    pub(crate) fn space_of(&self, request: &Request) -> Option<Vec<u8>> {
+        request.space(&self.subs.lock().expect("session subscriptions"))
+    }
+
     pub fn channel(
         identity: (SpaceId, commonfabric_core_address::Authority),
         engine: bool,
