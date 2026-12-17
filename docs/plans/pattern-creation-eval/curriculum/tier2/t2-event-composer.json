@@ -76,7 +76,7 @@
       {
         "who": "Mateo",
         "role": "writer",
-        "tries": "give Pine Quartet a 2:30 p.m. set with four chairs",
+        "tries": "give Pine Quartet a 2:30 p.m. set with a four-microphone sound cue",
         "succeedsWhen": "he lands on the new quartet’s details with the correct cue and the schedule contains that set exactly once"
       },
       {

@@ -95,7 +95,7 @@
     "mustNotSee": [
       {
         "who": "Lin",
-        "what": "In either tab, any field value or validation error from the other tab before a successful booking"
+        "what": "In either tab, any field value or validation error from the other tab while that other tab holds an unfinished slip, including after the first tab commits a booking"
       },
       {
         "who": "Sofia",

@@ -38,12 +38,25 @@ The other ten specs omit both fields.
 
 ## How to run a spec
 
-Pipeline 2 requires a dedicated compiled-row curriculum runner. The two-identity
-browser judge cannot cover the full curriculum. The runner reads both tier
-directories, extracts only `spec` into an isolated builder workspace and holds
-back `evaluation`. It supports one to five compiled-row roles per scenario,
-multiple sessions per principal and lockfile evolution across upgrades of a
-running instance.
+These files are runner-agnostic curriculum inputs for Pipeline 2. Any harness
+that executes them reads `tier1/` and `tier2/`, copies only `spec` (plus `id`
+and `title`) into an isolated builder workspace and holds back `evaluation`.
+Locally, the compiled-row toolchain in this repository provides the gates:
+
+```sh
+# 1. Authoring typecheck and native compilation with lockfile initialization
+cargo run --locked --manifest-path runtime/core/Cargo.toml \
+  -p commonfabric-core-compiler --bin commonfabric-compiler -- \
+  --compile main.tsx --out-dir ./out --init-lock root.lock
+
+# 2. Deterministic multi-principal tests (supports 1-5 roles and sessions)
+bin/cf test --json --seed 42 main.test.tsx
+```
+
+An evaluation harness wraps those commands with a builder step, an independent
+evaluator pass against `evaluation`, and lockfile reconciliation (`--check-lock`
+and `--lock`) for specs with `changes`. The two-identity browser judge cannot
+cover the full multi-role curriculum on its own.
 
 1. Compile, deploy and open the pattern. Check for page errors. Compare the
    build with the target primitives and expected surface. Eleven specs expect

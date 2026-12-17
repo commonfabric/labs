@@ -121,6 +121,6 @@
       }
     ],
     "changes": [],
-    "notes": "Use two potters and distinct concurrent sessions for Ingrid. Compare PerSpace queue updates, PerUser defaults and PerSession notes. Vary private defaults with the visible batches held fixed. Check shelf moves and explicit Presence clearing via present in native tests. Use live connected clients to verify that disconnecting each tab without an explicit clear removes just its mark from Mateo’s view."
+    "notes": "Use two potters and distinct concurrent sessions for Ingrid. Compare PerSpace queue updates, PerUser defaults and PerSession notes. Vary private defaults with the visible batches held fixed. Check shelf moves and explicit Presence clearing by assigning undefined, then read present to verify the result in native tests. Use live connected clients to verify that disconnecting each tab without an explicit clear removes just its mark from Mateo’s view."
   }
 }
