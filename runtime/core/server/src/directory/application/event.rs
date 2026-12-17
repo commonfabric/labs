@@ -1959,7 +1959,7 @@ impl Execution<'_> {
                         peer.access(live).is_none_or(|role| role < required)
                             || !peer.active()
                             || peer.verified.live(now()).is_err()
-                            || (peer.session.acts_for
+                            || ((peer.session.acts_for || peer.verified.restricts_verbs())
                                 && definition.exported_verb.is_none_or(|v| {
                                     verb_access(peer, v.0, plan, self.core).is_none()
                                 }))
@@ -2430,7 +2430,8 @@ impl Execution<'_> {
                         } else {
                             match &*payload.value {
                                 Value::Record(_)
-                                    if !effect.repeatable && matches!(input, Input::Verb(..)) =>
+                                    if !effect.repeatable
+                                        && matches!(input, Input::Verb(..) | Input::Issue(..)) =>
                                 {
                                     commonfabric_core_exec::outbox::native::Request::public(
                                         payload, &labels, false,
@@ -3173,6 +3174,7 @@ impl Live {
         use commonfabric_core_store::events::reserved_bound;
         let registry = self.application.effects.clone();
         let mut spare = None;
+        let space = self.core.space_id();
         let store = self.core.into_store()?;
         let mut dispatcher = if let Some((mut dispatcher, bound)) = suspended.take() {
             spare = Some(dispatcher.resume_writer(store, bound)?);
@@ -3182,11 +3184,24 @@ impl Live {
         };
         *deadline = dispatcher.drive(&registry, now() as i64, waker)?;
         let publications = dispatcher.take_publications();
-        let replies = Response::pending(&dispatcher)?;
+        let mut replies = Response::pending(&dispatcher)?;
+        // Publish one response at a time when a downstream writer rule
+        // depends on this space. Pending responses remain in ingress order.
+        let more = replies.len() > 1
+            && self
+                .application
+                .directory
+                .upgrade()
+                .map(|d| d.catalog.rule_wakes(space, true))
+                .transpose()?
+                .is_some_and(|ids| !ids.is_empty());
+        if more {
+            replies.truncate(1);
+        }
         // A failed final attempt can leave a retry ready with no active
         // channel. Start it on the next tick through the same handoff.
-        self.application.pending =
-            deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
+        self.application.pending = more
+            || deadline.is_none() && !dispatcher.waiting_for_workers(&registry, worker_deadline)?;
         let store = if deadline.is_some() {
             // The dispatcher's channels and cancellation tokens stay
             // alive while its writer is checked out by the directory.
@@ -3238,7 +3253,9 @@ impl Live {
         for instance in publications {
             self.publish_response(instance)?;
         }
+        self.application.response_writer = None;
         for reply in replies {
+            self.application.response_writer = Some(PrincipalId(reply.queued.principal));
             let installed = reply.installation(&self, registry)?;
             if let Some(row) = reply.target.owning_row
                 && let Some(installed) = &installed
@@ -3509,7 +3526,9 @@ fn commit(
     // A new device grant can start within this coarse execution tick.
     // Check its actual validity at commit, including any durable clock floor.
     let ingress = queued.ingress;
-    let proof = caller.and_then(|(peer, _, _)| peer.provenance());
+    let proof = caller
+        .and_then(|(peer, _, _)| peer.provenance())
+        .or_else(|| effects.refused_writer.clone());
     let mut prepare = text.prepare();
     let report = check.submit(
         &mut sequencer,

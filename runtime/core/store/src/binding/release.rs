@@ -19,11 +19,10 @@ pub struct ReleaseMigration {
 pub(crate) struct MigrationImage {
     relation: u32,
     layout: u32,
-    rows: Vec<Row>,
+    digest: Id,
 }
 
 struct Job {
-    replay: Option<Vec<Row>>,
     schema: Schema,
     sources: BTreeMap<RelationKey, Schema>,
     indexes: Vec<Index>,
@@ -45,101 +44,120 @@ impl ReleaseMigration {
         candidate: &ExecutablePlan,
         work: BTreeMap<RelationId, BTreeSet<RelationId>>,
     ) -> Result<Self> {
+        let migration = store.write_batch(|w| {
+            steps::Step::Begin(
+                encode_executable(candidate)?,
+                work.iter()
+                    .map(|(id, inputs)| (id.0, inputs.iter().map(|i| i.0).collect()))
+                    .collect(),
+            )
+            .record(w.db())?;
+            Self::prepare(w, candidate, work)
+        })?;
+        store
+            .release_jobs
+            .entry(candidate.header.lineage)
+            .or_default()
+            .push(Arc::downgrade(&migration._lease));
+        Ok(migration)
+    }
+
+    pub(super) fn prepare(
+        w: &Writer<'_>,
+        candidate: &ExecutablePlan,
+        work: BTreeMap<RelationId, BTreeSet<RelationId>>,
+    ) -> Result<Self> {
         let plan = executable_hash(candidate)?;
         let lineage = candidate.header.lineage;
         let mut schemas = Schema::derive(candidate).map_err(Error::Format)?;
         let mut jobs = BTreeMap::new();
         let mut scans = VecDeque::new();
-        store.write(|w| {
-            w.write_op(|db| {
-                let mut catalog = w.catalog.clone();
-                db.batch(
-                    "CREATE TABLE IF NOT EXISTS release_spares(
+        w.write_op(|db| {
+            let mut catalog = w.catalog.clone();
+            db.batch(
+                "CREATE TABLE IF NOT EXISTS release_spares(
                 lineage BLOB, relation INTEGER, generation INTEGER, schema BLOB NOT NULL,
                 PRIMARY KEY(lineage,relation,generation)) WITHOUT ROWID",
-                )?;
-                for (relation, inputs) in work {
-                    let dest = RelationKey { lineage, relation };
-                    if catalog.aggregates.contains_key(&dest) || inputs.is_empty() {
-                        return Err(Error::Format("Invalid release rewrite"));
-                    }
-                    let mut schema = schemas.remove(&relation).ok_or(STALE)?;
-                    schema.layout = catalog
-                        .layouts
-                        .last_key_value()
-                        .map_or(Some(1), |(&n, _)| n.checked_add(1))
-                        .ok_or(STALE)?;
-                    schema.generation = schema.layout;
-                    let table = schema.table(dest);
-                    stage_table(db, &mut catalog, candidate, dest, &schema)?;
-                    let mut sources = BTreeMap::new();
-                    for relation in inputs {
-                        let source = RelationKey { lineage, relation };
-                        let old = catalog.schema(source)?;
-                        let name = old.table(source);
-                        for (op, row) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
-                            db.batch(&format!(
-                                "CREATE TRIGGER {table}_{name}_{op} AFTER {op} ON {name}
+            )?;
+            for (relation, inputs) in work {
+                let dest = RelationKey { lineage, relation };
+                if catalog.aggregates.contains_key(&dest) || inputs.is_empty() {
+                    return Err(Error::Format("Invalid release rewrite"));
+                }
+                let mut schema = schemas.remove(&relation).ok_or(STALE)?;
+                schema.layout = catalog
+                    .layouts
+                    .last_key_value()
+                    .map_or(Some(1), |(&n, _)| n.checked_add(1))
+                    .ok_or(STALE)?;
+                schema.generation = schema.layout;
+                let table = schema.table(dest);
+                stage_table(db, &mut catalog, candidate, dest, &schema)?;
+                let mut sources = BTreeMap::new();
+                for relation in inputs {
+                    let source = RelationKey { lineage, relation };
+                    let old = catalog.schema(source)?;
+                    let name = old.table(source);
+                    for (op, row) in [("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")] {
+                        db.batch(&format!(
+                            "CREATE TRIGGER {table}_{name}_{op} AFTER {op} ON {name}
                              BEGIN INSERT INTO {table}_dirty VALUES ({row}.id)
                              ON CONFLICT DO NOTHING; END"
-                            ))?;
-                        }
-                        sources.insert(source, old.clone());
-                        scans.push_back(Scan {
-                            dest,
-                            source,
-                            after: vec![],
-                        });
+                        ))?;
                     }
-                    let indexes = schema.indexes.keys().map(|s| index_id(s)).collect();
-                    jobs.insert(
+                    sources.insert(source, old.clone());
+                    scans.push_back(Scan {
                         dest,
-                        Job {
-                            replay: None,
-                            schema,
-                            sources,
-                            indexes,
-                        },
-                    );
+                        source,
+                        after: vec![],
+                    });
                 }
-                w.installed.set(catalog).map_err(|_| STALE)
-            })
+                let indexes = schema.indexes.keys().map(|s| index_id(s)).collect();
+                jobs.insert(
+                    dest,
+                    Job {
+                        schema,
+                        sources,
+                        indexes,
+                    },
+                );
+            }
+            w.installed.set(catalog).map_err(|_| STALE)
         })?;
-        let lease = Arc::new(());
-        store
-            .release_jobs
-            .entry(lineage)
-            .or_default()
-            .push(Arc::downgrade(&lease));
         Ok(Self {
-            _lease: lease,
+            _lease: Arc::new(()),
             plan,
             jobs,
             scans,
         })
     }
 
-    // The stage is prepared outside the log. Capture the verified result,
-    // since the migration program and its source rows may later disappear.
+    // The signed cutover only names generations. Each scan or dirty
+    // page already committed its transformed rows with a replay step.
     pub(crate) fn image(&self, writer: &Writer<'_>) -> Result<Vec<MigrationImage>> {
         self.jobs
             .iter()
-            .map(|(&key, job)| {
-                let schema = &job.schema;
-                let rows = staged_rows(writer.db(), writer.catalog, key, schema)?;
+            .map(|(key, job)| {
                 Ok(MigrationImage {
+                    digest: page_digest(writer.db(), job.schema.layout)?,
                     relation: key.relation.0,
-                    layout: schema.layout,
-                    rows,
+                    layout: job.schema.layout,
                 })
             })
             .collect()
     }
 
-    pub(crate) fn from_image(plan: &ExecutablePlan, image: Vec<MigrationImage>) -> Result<Self> {
+    pub(crate) fn from_image(
+        writer: &Writer<'_>,
+        plan: &ExecutablePlan,
+        image: Vec<MigrationImage>,
+    ) -> Result<Self> {
         let mut schemas = Schema::derive(plan).map_err(Error::Format)?;
         let mut jobs = BTreeMap::new();
         for entry in image {
+            if page_digest(writer.db(), entry.layout)? != entry.digest {
+                return Err(STALE);
+            }
             let relation = RelationId(entry.relation);
             let mut schema = schemas.remove(&relation).ok_or(STALE)?;
             schema.layout = entry.layout;
@@ -153,7 +171,6 @@ impl ReleaseMigration {
                     schema,
                     sources: Default::default(),
                     indexes: vec![],
-                    replay: Some(entry.rows),
                 },
             );
         }
@@ -176,7 +193,8 @@ impl ReleaseMigration {
         if limit == 0 {
             return Err(STALE);
         }
-        store.write(|w| {
+        let limit = limit.min(1024);
+        store.write_batch(|w| {
             w.write_op(|db| {
                 let (dest, ids) = if let Some(scan) = self.scans.front_mut() {
                     let src = &self.jobs[&scan.dest].sources[&scan.source];
@@ -190,11 +208,6 @@ impl ReleaseMigration {
                         |r| r.get::<_, Id>(0),
                     )?;
                     let dest = scan.dest;
-                    if ids.len() < limit as usize {
-                        self.scans.pop_front();
-                    } else {
-                        scan.after = ids.last().unwrap().to_vec();
-                    }
                     (dest, ids)
                 } else {
                     let Some(page) = self.dirty(db, limit)? else {
@@ -203,7 +216,9 @@ impl ReleaseMigration {
                     page
                 };
                 let job = &self.jobs[&dest];
-                let name = job.schema.table(dest);
+                let count = ids.len();
+                let mut changes = Vec::new();
+                let mut bytes = 0;
                 for id in ids {
                     let mut sources = BTreeMap::new();
                     for &source in job.sources.keys() {
@@ -212,7 +227,7 @@ impl ReleaseMigration {
                         }
                     }
                     if sources.is_empty() {
-                        remove(db, w.catalog, &name, &job.schema, id)?;
+                        changes.push((id, None));
                     } else {
                         if sources.len() != job.sources.len() {
                             return Err(Error::Format("Missing migration input"));
@@ -238,9 +253,24 @@ impl ReleaseMigration {
                         if row.id != id {
                             return Err(STALE);
                         }
-                        rows::upsert(db, w.catalog, &name, &name, &job.schema, &row)?;
+                        bytes += to_bytes(&row)?.len();
+                        changes.push((id, Some(row)));
                     }
-                    db.execute(&format!("DELETE FROM {name}_dirty WHERE id=?"), [id])?;
+                    if bytes >= 4 * 1024 * 1024 {
+                        break;
+                    }
+                }
+                if let Some(scan) = self.scans.front_mut() {
+                    if changes.len() == count && count < limit as usize {
+                        self.scans.pop_front();
+                    } else {
+                        scan.after = changes.last().ok_or(STALE)?.0.to_vec();
+                    }
+                }
+                if !changes.is_empty() {
+                    apply_page(w, dest, job.schema.layout, &changes)?;
+                    steps::Step::Page(dest.lineage.0, dest.relation.0, job.schema.layout, changes)
+                        .record(db)?;
                 }
                 Ok(self.scans.is_empty() && self.dirty(db, 1)?.is_none())
             })
@@ -271,24 +301,12 @@ impl ReleaseMigration {
         plan: &ExecutablePlan,
     ) -> Result<()> {
         for (&key, job) in &self.jobs {
-            if let Some(rows) = &job.replay {
-                let schema = &job.schema;
-                let name = schema.table(key);
-                if let Some((existing, _)) = catalog.layouts.get(&schema.layout) {
-                    if *existing != name || staged_rows(db, catalog, key, schema)? != *rows {
-                        return Err(STALE);
-                    }
-                } else {
-                    db.batch(
-                        "CREATE TABLE IF NOT EXISTS release_spares(
-                        lineage BLOB, relation INTEGER, generation INTEGER, schema BLOB NOT NULL,
-                        PRIMARY KEY(lineage,relation,generation)) WITHOUT ROWID",
-                    )?;
-                    stage_table(db, catalog, plan, key, schema)?;
-                    for row in rows {
-                        rows::upsert(db, catalog, &name, &name, schema, row)?;
-                    }
-                }
+            if catalog
+                .layouts
+                .get(&job.schema.layout)
+                .is_none_or(|(name, _)| *name != job.schema.table(key))
+            {
+                return Err(STALE);
             }
         }
         if executable_hash(plan)? != self.plan
@@ -307,6 +325,10 @@ impl ReleaseMigration {
         for (&key, job) in &self.jobs {
             let schema = &job.schema;
             let name = schema.table(key);
+            db.execute(
+                "DELETE FROM meta WHERE k=?",
+                [format!("stage/{}", schema.layout)],
+            )?;
             detach(db, &name)?;
             db.batch(&format!("DROP TABLE {name}_dirty"))?;
             if db.execute(
@@ -358,21 +380,49 @@ impl ReleaseMigration {
     }
 }
 
-fn staged_rows(
-    db: &Database,
-    catalog: &Catalog,
+fn page_digest(db: &Database, layout: u32) -> Result<Id> {
+    Ok(db
+        .query(
+            "SELECT v FROM meta WHERE k=?",
+            [format!("stage/{layout}")],
+            |r| r.get(0),
+        )?
+        .pop()
+        .unwrap_or_default())
+}
+
+pub(super) fn apply_page(
+    w: &Writer<'_>,
     key: RelationKey,
-    schema: &Schema,
-) -> Result<Vec<Row>> {
+    layout: u32,
+    changes: &[(Id, Option<Row>)],
+) -> Result<()> {
+    let db = w.db();
+    let bytes = db
+        .query(
+            "SELECT schema FROM release_spares WHERE lineage=? AND relation=? AND generation=?",
+            params![key.lineage.0, key.relation.0, layout],
+            |r| r.get::<_, Vec<u8>>(0),
+        )?
+        .pop()
+        .ok_or(STALE)?;
+    let schema: Schema = from_bytes(&bytes)?;
     let name = schema.table(key);
-    let select = format!(
-        "SELECT {} FROM {name} ORDER BY id",
-        schema.value_columns().join(", ")
-    );
-    rows::select_rows(db, &select, [], schema)?
-        .into_iter()
-        .map(|raw| raw.decode(db, catalog, &name, schema))
-        .collect()
+    let prior = page_digest(db, layout)?;
+    let digest = commonfabric_core_ir::bundle::content_hash(&to_bytes(&(prior, changes))?);
+    db.execute(
+        "INSERT OR REPLACE INTO meta VALUES(?,?)",
+        params![format!("stage/{layout}"), digest],
+    )?;
+    for (id, row) in changes {
+        match row {
+            Some(row) if row.id == *id => rows::upsert(db, w.catalog, &name, &name, &schema, row)?,
+            Some(_) => return Err(STALE),
+            None => remove(db, w.catalog, &name, &schema, *id)?,
+        }
+        db.execute(&format!("DELETE FROM {name}_dirty WHERE id=?"), [id])?;
+    }
+    Ok(())
 }
 
 fn stage_table(
@@ -507,7 +557,13 @@ impl Store {
         // rolls the page back at its WAL bound, so retry from the same IDs.
         let mut rows = limit;
         loop {
-            match self.write(|w| reclaim_page(w, lineage, rows)) {
+            match self.write(|w| {
+                let changed = reclaim_page(w, lineage, rows)?;
+                if changed {
+                    steps::Step::Reclaim(lineage.0, rows).record(w.db())?;
+                }
+                Ok(changed)
+            }) {
                 Err(Error::WalBudgetExceeded) if rows > 1 => rows /= 2,
                 result => return result,
             }
@@ -515,7 +571,7 @@ impl Store {
     }
 }
 
-fn reclaim_page(w: &Writer<'_>, lineage: LineageId, limit: u32) -> Result<bool> {
+pub(super) fn reclaim_page(w: &Writer<'_>, lineage: LineageId, limit: u32) -> Result<bool> {
     w.write_op(|db| {
         // Detach abandoned stages before deleting their former inputs.
         // Otherwise cleanup itself would generate a dirty ID per row.
@@ -548,6 +604,10 @@ fn reclaim_page(w: &Writer<'_>, lineage: LineageId, limit: u32) -> Result<bool> 
             )?
             .is_empty()
         {
+            db.execute(
+                "DELETE FROM meta WHERE k=?",
+                [format!("stage/{}", schema.layout)],
+            )?;
             detach(db, &name)?;
             // A crash can leave an arbitrary number of concurrent writes
             // tracked. Reclaim their IDs under the same budget as row data.

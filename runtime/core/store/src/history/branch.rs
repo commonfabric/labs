@@ -82,7 +82,10 @@ impl Branch {
     pub fn fork(store: &mut Store, actor: PrincipalId, id: u64, base_batch: u64) -> Result<Self> {
         authorize(store, actor, Role::Writer)?;
         let mut branch = Self::base(store, id, base_batch)?;
-        store.write(|writer| writer.fork_branch(id, base_batch))?;
+        store.write(|writer| {
+            writer.fork_branch(id, base_batch)?;
+            binding::steps::Step::Fork(id, base_batch).record(writer.db())
+        })?;
         branch.next = 1;
         Ok(branch)
     }
@@ -167,17 +170,28 @@ impl Branch {
         make: impl FnOnce(&binding::Writer<'_>) -> binding::Result<Entry>,
     ) -> Result<()> {
         self.current(store)?;
-        let entry = store.write(|writer| {
+        let entry = store.write_batch(|writer| {
             let entry = make(writer)?;
             let bytes = rmp_serde::to_vec(&entry)
                 .map_err(|_| binding::Error::Format("Cannot encode branch record"))?;
-            writer.write_op(|db| {
-                db.execute(
-                    "INSERT INTO meta VALUES (?,?)",
-                    params![key(self.id, self.next), bytes],
-                )?;
-                Ok(())
-            })?;
+            let mut blobs = Vec::new();
+            if let Entry::Event { changes, .. } = &entry {
+                for change in changes {
+                    if let log::PriorRowState::Existed(prior) = &change.prior {
+                        for field in prior.changed_fields.values() {
+                            if let log::PriorFieldValue::BlobHash { hash, .. } = field {
+                                blobs.push(
+                                    binding::fetch_blob(writer.db(), hash)?
+                                        .ok_or(binding::Error::Format("Missing branch blob"))?
+                                        .into(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            writer.append_branch(self.id, self.next, &bytes)?;
+            binding::steps::Step::Branch(self.id, self.next, bytes, blobs).record(writer.db())?;
             Ok(entry)
         })?;
         self.apply(store, entry)
@@ -462,6 +476,21 @@ pub fn merge_branch(
 }
 
 impl binding::Writer<'_> {
+    pub(crate) fn append_branch(
+        &self,
+        id: u64,
+        sequence: u64,
+        entry: &[u8],
+    ) -> binding::Result<()> {
+        self.write_op(|db| {
+            db.execute(
+                "INSERT INTO meta VALUES (?,?)",
+                params![key(id, sequence), entry],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Writes a branch base inside the creating event's transaction. The
     /// host pins the base and opens the branch after commit.
     pub fn fork_branch(&self, id: u64, base_batch: u64) -> binding::Result<()> {

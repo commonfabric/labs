@@ -239,7 +239,9 @@ impl Changes {
                     }
                     let plan = commonfabric_core_ir::plan::decode_executable(&bytes)?;
                     let migration = image
-                        .map(|image| crate::binding::ReleaseMigration::from_image(&plan, image))
+                        .map(|image| {
+                            crate::binding::ReleaseMigration::from_image(writer, &plan, image)
+                        })
                         .transpose()?;
                     writer.install_release_schema(&plan, migration.as_ref())?;
                 }

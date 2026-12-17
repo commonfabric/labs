@@ -808,6 +808,19 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
     fs::copy(&source, &copy).unwrap();
     let mut store = Store::open(&source)?;
     let mut dest = Store::open(&copy)?;
+    let mut checkpoint = |store: &Store, batch| -> Result<_> {
+        let report = store.read(|s| {
+            Sequencer::open(&mut dest, Default::default())?.replay_batch(
+                s,
+                0,
+                batch,
+                &mut |_, _, _| panic!("unexpected handler"),
+                Default::default(),
+            )
+        })?;
+        equivalent(&source, &copy)?;
+        Ok(report)
+    };
 
     let mut executable = plan(LINEAGE, 1, 2);
     let key = RelationKey {
@@ -887,6 +900,7 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
     let install = SourceInstall::with_receipt(save, 100, &plans, &record, &files, Some(receipt))?;
     Sequencer::open(&mut store, Default::default())?.save_source(install, None)?;
 
+    checkpoint(&store, 1)?;
     let class = LabelStore::open(&store)
         .unwrap()
         .write(&mut store, |tx| {
@@ -932,26 +946,28 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
             )?;
             w.label_instance(id, class)?;
             w.insert_installation(key.lineage, b"installed")?;
-            w.upsert(
-                key,
-                &Row {
-                    id: [33; 32],
-                    partition: 0,
-                    owner: *id.as_bytes(),
-                    issuer: None,
-                    expiry: None,
-                    version: 1,
-                    occurrence: None,
-                    labels: RowLabels {
-                        existence: class,
-                        ..Default::default()
+            for n in [33, 34] {
+                w.upsert(
+                    key,
+                    &Row {
+                        id: [n; 32],
+                        partition: 0,
+                        owner: *id.as_bytes(),
+                        issuer: None,
+                        expiry: None,
+                        version: 1,
+                        occurrence: None,
+                        labels: RowLabels {
+                            existence: class,
+                            ..Default::default()
+                        },
+                        fields: [(1, Value::Int(42))].into(),
+                        field_labels: [(1, class)].into(),
+                        reference_labels: Default::default(),
+                        visibility: [(Index::Owner, class)].into(),
                     },
-                    fields: [(1, Value::Int(42))].into(),
-                    field_labels: [(1, class)].into(),
-                    reference_labels: Default::default(),
-                    visibility: [(Index::Owner, class)].into(),
-                },
-            )?;
+                )?;
+            }
             w.initialize_root(Some(OWNER))?;
             w.set_root(Some(id))?;
             assert!(w.root_event(OWNER, &[42; 32], Some(id))?);
@@ -964,6 +980,9 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
             Ok(Value::Bytes(id.as_bytes().to_vec()).into())
         },
     )?;
+    let report = checkpoint(&store, 2)?;
+    assert_eq!(report.rule_firings, live.rule_firings);
+    assert_eq!(report.outbox, live.outbox);
     let project = |tx: &SpaceTransaction<'_, '_>, relation, bytes: Vec<u8>| {
         tx.writer.publish_projection(
             &Definition {
@@ -990,6 +1009,37 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         tx.record_admin(AdminChange::Branch { id: 100, base: 2 })?;
         Ok(Value::Unit.into())
     })?;
+    let mut private = Branch::open(&store, OWNER, 100).unwrap();
+    let mut overlay = EventOverlay::new(EventOutcome::Accepted(vec![]));
+    let mut row = store.read(|s| s.get(key, &[33; 32]))?.unwrap();
+    row.fields.insert(1, Value::Int(85));
+    overlay.upserts.push((key, row));
+    overlay.outbox.push(OutboxEntry {
+        idempotency_key: [32; 32],
+        sink: b"private".to_vec(),
+        payload: b"branch".to_vec(),
+        label: class,
+        principal: OWNER.0,
+        expires_at_ms: 500,
+    });
+    private
+        .record(
+            &mut store,
+            commonfabric_core_store::sequencer::QueuedEvent {
+                ingress: 1,
+                principal: OWNER.0,
+                target: target(10).encode(),
+                retry_key: None,
+                plan_hash: hash.0,
+                arguments: vec![],
+                evidence: None,
+                admitted_at_ms: 100,
+                random_seed: [0; 32],
+            },
+            overlay,
+        )
+        .unwrap();
+    checkpoint(&store, 3)?;
     let digest = invitations::digest(SPACE, INV, SECRET);
     let mut call = event(&invite);
     call.review = Some(evidence);
@@ -1027,12 +1077,14 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         project(tx, 3, INV.to_vec())?;
         Ok(Value::Unit.into())
     })?;
+    checkpoint(&store, 4)?;
     let join = fresh(&mut store, USER, 8, 5);
     submit(&mut store, &event(&join), |tx| {
         tx.redeem(INV, PresentedDigest::new(SPACE, INV, SECRET))?;
         project(tx, 5, INV.to_vec())?;
         Ok(Value::Unit.into())
     })?;
+    checkpoint(&store, 5)?;
     let signed = statement(
         &publisher,
         1,
@@ -1059,7 +1111,6 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         },
     )?;
 
-    let follow_id = follow(&mut store);
     let server = SigningKey::from_seed(&[91; 32]);
     let mut next = executable.clone();
     next.header.execution_profile = ProfileHash([2; 32]);
@@ -1068,11 +1119,20 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         &next,
         [(key.relation, [key.relation].into())].into(),
     )?;
-    assert!(migration.turn(&mut store, 10, |_, mut inputs, _| {
+    assert!(!migration.turn(&mut store, 1, |_, mut inputs, _| {
         let mut row = inputs.remove(&key.relation).unwrap();
         row.fields.insert(1, Value::Int(84));
         Ok(row)
     })?);
+    checkpoint(&store, 6)?;
+    let follow_id = follow(&mut store);
+    assert!(migration.turn(&mut store, 2, |_, mut inputs, _| {
+        let mut row = inputs.remove(&key.relation).unwrap();
+        assert_eq!(row.id, [34; 32]);
+        row.fields.insert(1, Value::Int(86));
+        Ok(row)
+    })?);
+    checkpoint(&store, 7)?;
     let cutover = fresh(&mut store, OWNER, 11, 7);
     submit(&mut store, &event(&cutover), |tx| {
         let Statement::Upgrade(mut record) = upgrade(&server, follow_id, 1).statement else {
@@ -1097,32 +1157,28 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
         )?;
         Ok(Value::Unit.into())
     })?;
-    for batch in 1..=8 {
-        let report = store.read(|s| {
-            Sequencer::open(&mut dest, Default::default())?.replay_batch(
-                s,
-                0,
-                batch,
-                &mut |_, _, _| panic!("unexpected handler"),
-                Default::default(),
-            )
-        })?;
-        if batch == 2 {
-            assert_eq!(report.rule_firings, live.rule_firings);
-            assert_eq!(report.outbox, live.outbox);
-        }
-    }
+    checkpoint(&store, 8)?;
+    let replayed = Branch::open(&dest, OWNER, 100).unwrap();
+    assert_eq!(replayed.events(), private.events());
+    assert_eq!(replayed.effects(), private.effects());
+    assert_eq!(replayed.effects().len(), 1);
     assert_eq!(
         dest.read(|s| s.get(key, &[33; 32]))?.unwrap().fields[&1],
         Value::Int(84)
+    );
+    assert_eq!(
+        dest.read(|s| s.get(key, &[34; 32]))?.unwrap().fields[&1],
+        Value::Int(86)
     );
     assert_eq!(dest.read(|s| s.instance_label(id))?, Some(class));
     assert_eq!(dest.installation(key.lineage)?, Some(b"installed".to_vec()));
     assert_eq!(dest.read(|s| s.root_instance())?.unwrap().id, id);
     assert_eq!(dest.list_publications()?.len(), 1);
     assert_eq!(invitations::redemptions(&dest, OWNER).unwrap().len(), 1);
-    store.park()?;
-    dest.park()?;
+    Ok(())
+}
+
+fn equivalent(source: &Path, copy: &Path) -> Result<()> {
     let db = Connection::open(source)?;
     db.execute("ATTACH DATABASE ? AS replay", [copy.to_str().unwrap()])?;
     let tables = |schema: &str| -> rusqlite::Result<Vec<String>> {
@@ -1136,9 +1192,17 @@ fn sequencer_restores_the_complete_space_including_private_projections_and_deliv
     assert_eq!(names, tables("replay")?);
     for name in names {
         let table = format!("\"{}\"", name.replace('"', "\"\""));
-        let columns = db
-            .prepare(&format!("SELECT * FROM main.{table}"))?
-            .column_count();
+        let columns = |schema: &str| -> rusqlite::Result<Vec<String>> {
+            Ok(db
+                .prepare(&format!("SELECT * FROM {schema}.{table}"))?
+                .column_names()
+                .into_iter()
+                .map(str::to_owned)
+                .collect())
+        };
+        let names = columns("main")?;
+        assert_eq!(names, columns("replay")?, "{table}");
+        let columns = names.len();
         let order = (1..=columns)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()

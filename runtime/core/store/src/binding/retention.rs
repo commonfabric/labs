@@ -82,6 +82,7 @@ impl Store {
                 super::MergeStep::Cleanup(_) | super::MergeStep::Retire
             )
         });
+        cleanup_pending |= self.maintenance(|db| super::steps::retire(db, history_floor))?;
         let before = self.free_pages()?;
         if before != 0 {
             self.maintenance(|db| {

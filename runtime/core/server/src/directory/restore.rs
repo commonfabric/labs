@@ -603,6 +603,10 @@ fn install_origins(database: &Path) -> HostResult<()> {
       DROP TRIGGER IF EXISTS remember_deferred_issue_source;
       DROP TRIGGER IF EXISTS remember_issue_source;
       DROP TABLE IF EXISTS issue_scans;
+      CREATE TABLE IF NOT EXISTS issue_writers(target BLOB PRIMARY KEY,writer BLOB NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS consume_issue_writer AFTER INSERT ON events
+      WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
+      BEGIN DELETE FROM issue_writers WHERE target=NEW.target; END;
       CREATE TABLE IF NOT EXISTS issue_sources(target BLOB PRIMARY KEY,source INTEGER NOT NULL);
       CREATE TRIGGER IF NOT EXISTS consume_issue_source AFTER INSERT ON events
       WHEN length(NEW.target)=68 AND substr(NEW.target,37)=NEW.retry_key
@@ -637,25 +641,40 @@ fn install_origins(database: &Path) -> HostResult<()> {
     Ok(())
 }
 
-/// Pins the first scan of each unmarked candidate before the scan can settle.
-/// The marker includes the user for per-user rules. A per-space marker can
-/// fire under another writer after the original scan has been trimmed.
-pub(super) fn remember_issue_sources(
+/// Pin a marker before checking the interval budget. Later scans may
+/// observe the same key but cannot substitute their own authority.
+pub(super) fn issue_writers(
     database: &Path,
-    batch: u64,
+    batch: Option<u64>,
+    writer: &super::routing::RuleWriter,
     targets: impl Iterator<Item = EventTarget>,
-) -> HostResult<()> {
+) -> HostResult<Vec<super::routing::RuleWriter>> {
     let mut connection = space_writer(database)?;
     let tx = connection.transaction()?;
-    {
-        let mut remember =
-            tx.prepare("INSERT OR IGNORE INTO issue_sources(target,source) VALUES(?,?)")?;
-        for target in targets {
-            remember.execute(params![target.encode(), batch])?;
+    let mut writers = Vec::new();
+    let bytes = rmp_serde::to_vec(writer)?;
+    for target in targets {
+        let key = target.encode();
+        if tx.execute(
+            "INSERT OR IGNORE INTO issue_writers VALUES(?,?)",
+            params![key, bytes],
+        )? == 1
+            && let Some(batch) = batch
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO issue_sources VALUES(?,?)",
+                params![key, batch],
+            )?;
         }
+        let stored: Vec<u8> = tx.query_row(
+            "SELECT writer FROM issue_writers WHERE target=?",
+            [key],
+            |r| r.get(0),
+        )?;
+        writers.push(rmp_serde::from_slice(&stored)?);
     }
     tx.commit()?;
-    Ok(())
+    Ok(writers)
 }
 
 struct Origin {
@@ -1135,7 +1154,14 @@ mod tests {
                 "INSERT INTO events(ingress,principal,target,batch) VALUES(?,?,?,?)",
                 params![batch + 1, actor, scan.encode(), batch],
             )?;
-            remember_issue_sources(&path, batch, markers.into_iter().map(target))?;
+            let writer = super::super::routing::RuleWriter::new(
+                commonfabric_core_store::events::PrincipalId([batch as u8; 32]),
+                None,
+            );
+            let writers =
+                issue_writers(&path, Some(batch), &writer, markers.into_iter().map(target))?;
+            assert_eq!(writers[0].actor.0, [10; 32]);
+            assert!(writers.iter().skip(1).all(|w| w == &writer));
             db.execute(
                 "UPDATE events SET outcome=? WHERE ingress=?",
                 params![b"delivered", batch + 1],

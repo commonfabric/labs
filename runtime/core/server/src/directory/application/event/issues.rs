@@ -1,6 +1,7 @@
 //! Evaluate trigger queries with the causing session's projection. Marker
 //! rows and handler writes share the sequencer transaction.
 use super::*;
+use crate::directory::routing::RuleWriter;
 use commonfabric_core_exec::{issues::Candidates, outbox::idempotency_key};
 use commonfabric_core_store::schema::Value as Stored;
 
@@ -127,11 +128,51 @@ impl Live {
     /// its live delegation chain and write bound.
     pub(in crate::directory) fn fire_space_issues(
         mut self,
-        peer: &Peer,
+        writer: &RuleWriter,
+        peer: Option<&Peer>,
         settings: &CreationPolicy,
     ) -> HostResult<Self> {
-        let actor = peer.session.principal;
-        if !peer.access(&self).is_some_and(Role::can_write) || peer.verified.live(now()).is_err() {
+        let actor = writer.actor;
+        if !self.core.role(actor).is_some_and(Role::can_write)
+            || (writer.session.is_some() && peer.is_none())
+            || peer.is_some_and(|p| {
+                !p.access(&self).is_some_and(Role::can_write) || p.verified.live(now()).is_err()
+            })
+        {
+            self = self.with_ingress(settings)?;
+            let time = now() as i64;
+            let target = EventTarget {
+                instance: self.instance,
+                handler: ISSUE_SCAN,
+                owning_row: None,
+            };
+            let Some(Admission::New(entry)) = self
+                .application
+                .reserved()?
+                .admit(actor, target, None, time, time)?
+            else {
+                return Err("Missing refusal ingress".into());
+            };
+            let queued = entry.queue([0; 32], vec![], None, time, [0; 32]);
+            let mut store = self.core.into_store()?;
+            let overlay = EventOverlay::new(EventOutcome::Refused(RefusalReason::class(
+                ReasonClass::Policy,
+            )));
+            let mut effects = Effects::default();
+            effects.refused_writer = writer.proof.clone();
+            let report = commit(
+                &mut store,
+                &mut self.application.sequencing,
+                &self.application.effects,
+                None,
+                queued,
+                (overlay, vec![], effects),
+                None,
+            )?;
+            let store =
+                Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
+            self.core = SpaceInstance::open(store, settings.sender_role)?;
+            settings.configure(&mut self.core);
             return Ok(self);
         }
         for instance in self.core.rule_instances().collect::<Vec<_>>() {
@@ -157,8 +198,7 @@ impl Live {
             let target = *id.as_bytes();
             self = self.prepare_actor(actor, target, &installed, settings)?;
             let changed;
-            (self, changed) =
-                self.fire_issues(Some(peer), actor, target, &installed, None, settings)?;
+            (self, changed) = self.fire_issues(peer, actor, target, &installed, None, settings)?;
             if changed {
                 self.publish_response(target)?;
             }
@@ -292,16 +332,21 @@ impl Live {
                     };
                     unmarked.push((target, marker, row_owner, arg, shape));
                 }
-                if let Some(batch) = source
-                    && !unmarked.is_empty()
-                {
-                    crate::directory::restore::remember_issue_sources(
-                        self.core.store().path(),
-                        batch,
-                        unmarked.iter().map(|(target, ..)| *target),
-                    )?;
+                if unmarked.is_empty() {
+                    continue;
                 }
-                for (target, marker, row_owner, arg, shape) in unmarked {
+                let writers = crate::directory::restore::issue_writers(
+                    self.core.store().path(),
+                    source,
+                    &RuleWriter::new(actor, peer),
+                    unmarked.iter().map(|(target, ..)| *target),
+                )?;
+                for ((target, marker, row_owner, arg, shape), writer) in
+                    unmarked.into_iter().zip(writers)
+                {
+                    if writer != RuleWriter::new(actor, peer) {
+                        continue;
+                    }
                     let used = usage.entry(shape.clone()).or_default();
                     if *used >= rule.budget.effects as usize {
                         // Leave the key unmarked so the latest state can

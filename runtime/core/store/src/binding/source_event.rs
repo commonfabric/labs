@@ -28,8 +28,10 @@ struct Installation {
     #[serde(with = "serde_bytes")]
     bundle: Vec<u8>,
     plans: Vec<Declaration>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     receipt: Option<crate::kept::SaveReceipt>,
+    #[serde(with = "serde_bytes")]
+    ingress_bound: [u8; 8],
 }
 
 #[derive(Serialize, Deserialize)]
@@ -99,6 +101,7 @@ impl<'a> SourceInstall<'a> {
         };
         let evidence = to_bytes(&Installation {
             receipt: receipt.clone(),
+            ingress_bound: [0; 8],
             compiler_version: record.compiler_version.clone(),
             bundle: bundle.encode()?,
             plans: plans
@@ -180,7 +183,8 @@ impl Sequencer<'_> {
             return Err(invalid());
         }
         let saved: Installation = from_bytes(evidence)?;
-        if to_bytes(&saved)? != evidence {
+        let bound = u64::from_le_bytes(saved.ingress_bound);
+        if bound < event.ingress || to_bytes(&saved)? != evidence {
             return Err(invalid());
         }
         let bundle = SourceBundle::decode(&saved.bundle)?;
@@ -238,6 +242,7 @@ impl Sequencer<'_> {
                 checked: source.validate(&plans, Some(&files))?,
             },
             None,
+            bound,
         )
     }
 
@@ -254,7 +259,13 @@ impl Sequencer<'_> {
         {
             return Err(Error::Format("Cannot save a followed lineage"));
         }
-        self.commit_source(install, image)
+        let mut install = install;
+        let bound = crate::events::reserved_bound(self.store())?.max(install.event.ingress);
+        let evidence = install.event.evidence.as_mut().expect("save payload");
+        let mut saved: Installation = from_bytes(evidence)?;
+        saved.ingress_bound = bound.to_le_bytes();
+        *evidence = to_bytes(&saved)?;
+        self.commit_source(install, image, bound)
     }
 
     // Replay uses the original admission decision even when the restored
@@ -263,6 +274,7 @@ impl Sequencer<'_> {
         &mut self,
         install: SourceInstall<'_>,
         image: Option<&mut MemoryImage>,
+        bound: u64,
     ) -> Result<BatchReport> {
         let SourceInstall {
             receipt,
@@ -284,10 +296,10 @@ impl Sequencer<'_> {
                 // A replay destination can begin without any reservations.
                 // Its next admission must start beyond the copied event.
                 writer.write_op(|db| {
-                    if meta(db, "ingress_bound")? < ingress {
+                    if meta(db, "ingress_bound")? < bound {
                         db.execute(
                             "INSERT OR REPLACE INTO meta VALUES ('ingress_bound', ?)",
-                            [ingress.to_le_bytes()],
+                            [bound.to_le_bytes()],
                         )?;
                     }
                     Ok(())

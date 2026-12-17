@@ -19,6 +19,7 @@ pub(crate) mod sender;
 pub use sender::SenderLimits;
 mod source;
 mod source_event;
+pub(crate) mod steps;
 
 #[cfg(test)]
 mod event_crash_tests;

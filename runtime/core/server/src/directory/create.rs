@@ -561,6 +561,8 @@ pub(crate) struct Shared {
     pub(super) heads: Arc<crate::exec_core::HeadTable>,
     pub(super) cold: Mutex<super::catchup::Mounted>,
     pub(super) federation: super::federation::Federation,
+    pub(super) recovered_rules: i64,
+    pub(super) waves: Mutex<BTreeMap<SpaceId, tokio_util::sync::CancellationToken>>,
     pub(super) published: Mutex<BTreeMap<SpaceId, (u64, u64)>>,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
@@ -716,7 +718,9 @@ impl Directory {
         let worlds = super::engine::WorldPool::new(workers)?;
         let homes = crate::exec_core::roots::Homes::default();
         let cold = Mutex::new(super::catchup::Mounted::new()?);
+        let recovered_rules = catalog.queued_through()?;
         let shared = Arc::new_cyclic(|weak| Shared {
+            recovered_rules,
             weak: weak.clone(),
             file_deadlines: Default::default(),
             #[cfg(test)]
@@ -725,6 +729,7 @@ impl Directory {
             homes,
             cold,
             federation: Default::default(),
+            waves: Default::default(),
             published: Default::default(),
             watchers: Default::default(),
             authority: Default::default(),
@@ -1046,6 +1051,9 @@ impl SpaceSlot {
                 let mut live = live;
                 directory.prepare_live(id, &mut live, self.home(id))?;
                 directory.following.watch(&mut live)?;
+                if directory.recovered_rules != 0 {
+                    live = directory.drain_rule_queue(live, None, None)?;
+                }
                 self.live = Some(Box::new(live));
                 self.last_activity = Instant::now();
             } else {
@@ -1089,7 +1097,22 @@ impl Shared {
         }
     }
 
+    // A source cannot publish the next writer's rows until its rule
+    // consumers have evaluated the current cut. Projection reads still
+    // need the source turn while that wave is in flight.
     pub(crate) async fn turn(&self, id: SpaceId) -> Turn {
+        loop {
+            let turn = self.projection_turn(id).await;
+            let wave = self.waves.lock().unwrap().get(&id).cloned();
+            let Some(wave) = wave else {
+                return turn;
+            };
+            drop(turn);
+            wave.cancelled().await;
+        }
+    }
+
+    pub(super) async fn projection_turn(&self, id: SpaceId) -> Turn {
         let lease = self.lease(id);
         let guard = lease.slot.clone().lock_owned().await;
         lease.turn(guard)

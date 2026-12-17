@@ -1013,6 +1013,7 @@ use commonfabric_core_store::{
 
 #[derive(Default)]
 pub(super) struct Effects {
+    pub refused_writer: Option<commonfabric_core_store::space::Provenance>,
     /// Only the durable request binding may name this private response row.
     pub progress: Option<(RelationKey, commonfabric_core_store::binding::Row)>,
     pub issue_result: Option<(

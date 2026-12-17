@@ -246,7 +246,7 @@ fn serve(dir: &Shared, peer: &Peer, request: Request) -> Option<Reply> {
             let wake = dir.rule_wake(remote, &w, core.store()).ok()?;
             if !wake.revoked {
                 dir.catalog.acknowledge_watch(remote, &w).ok()?;
-                dir.track_watch(w.source_space, peer);
+                dir.track_watch(peer);
             }
             Some(Reply::RuleWake(wake))
         }

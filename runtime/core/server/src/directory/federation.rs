@@ -47,7 +47,7 @@ type Audience = (SpaceId, SpaceId, SpaceId);
 
 #[derive(Default)]
 pub(super) struct Federation {
-    sources: Mutex<BTreeMap<SpaceId, BTreeMap<SpaceId, WeakPeer>>>,
+    routes: Mutex<BTreeMap<SpaceId, Vec<WeakPeer>>>,
     consumers: Mutex<BTreeMap<Stream, Arc<Consumer>>>,
     paths: Mutex<BTreeMap<(SpaceId, SpaceId), Mounted>>,
     roles: Mutex<BTreeMap<Audience, Arc<Role>>>,
@@ -328,24 +328,48 @@ impl Shared {
         Ok(watch.revocation())
     }
 
-    pub(super) fn track_watch(&self, source: SpaceId, peer: &Peer) {
-        self.federation
-            .sources
+    pub(super) fn track_watch(&self, peer: &Peer) {
+        let mut routes = self.federation.routes.lock().unwrap();
+        let links = routes.entry(peer.remote().digest()).or_default();
+        links.retain(|link| link.upgrade().is_some());
+        if !links.iter().any(|link| link.same_link(peer)) {
+            links.push(peer.downgrade());
+        }
+    }
+
+    // A release exchange can close while a watch is in flight. Retry on
+    // another authenticated link using the same durable receiver cursor.
+    fn push_on_live_link(&self, remote: SpaceId, wake: &RuleWake) -> HostResult<()> {
+        let peers = self
+            .federation
+            .routes
             .lock()
             .unwrap()
-            .entry(source)
-            .or_default()
-            .insert(peer.remote().digest(), peer.downgrade());
+            .get(&remote)
+            .into_iter()
+            .flatten()
+            .filter_map(WeakPeer::upgrade)
+            .collect::<Vec<_>>();
+        let mut result: HostResult<()> = Err("No live rule connection".into());
+        for peer in peers {
+            result = peer.push_watch(&self.catalog, wake);
+            if result.is_ok() {
+                break;
+            }
+        }
+        result
     }
 
     pub(super) fn retry_revocations(self: &Arc<Self>, peer: Peer) {
+        self.track_watch(&peer);
         let host = self.clone();
         self.tasks.spawn_blocking(move || {
             match host.catalog.pending_ends(peer.remote().digest()) {
                 Ok(watches) => {
                     for watch in watches {
-                        host.track_watch(watch.source_space, &peer);
-                        if let Err(error) = peer.push_watch(&host.catalog, &watch.revocation()) {
+                        if let Err(error) =
+                            host.push_on_live_link(peer.remote().digest(), &watch.revocation())
+                        {
                             eprintln!("Rule revocation deferred: {error}");
                         }
                     }
@@ -380,21 +404,10 @@ impl Shared {
                     if !wake.revoked && wake.events.is_empty() {
                         return Ok(());
                     }
-                    let peer = host
-                        .federation
-                        .sources
-                        .lock()
-                        .unwrap()
-                        .get(&source)
-                        .and_then(|links| links.get(&remote))
-                        .and_then(WeakPeer::upgrade);
                     // The receiver can wait for another space to commit.
                     drop(turn);
-                    if let Some(peer) = peer
-                        && (wake.revoked
-                            || host.catalog.registered_watch(remote, &watch)?.is_some())
-                    {
-                        peer.push_watch(&host.catalog, &wake)?;
+                    if wake.revoked || host.catalog.registered_watch(remote, &watch)?.is_some() {
+                        host.push_on_live_link(remote, &wake)?;
                     }
                     Ok(())
                 })
@@ -446,6 +459,87 @@ async fn revocation_cancels_a_registered_rule_even_on_a_quiet_cut() -> HostResul
     store.set_member(reader, Some(Role::Reader))?;
     assert!(host.rule_wake(remote, &watch, &store).is_err());
     Ok(())
+}
+
+#[test]
+fn short_release_connection_leaves_watch_push_and_revocation_live() -> HostResult<()> {
+    use crate::peers::{Control, Request};
+    use commonfabric_core_identity::SigningKey;
+    use std::{
+        net::{TcpListener, TcpStream},
+        time::Duration,
+    };
+    let pair = || {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let socket = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let open = |stream, a, b| {
+            Peer::open(
+                stream,
+                Arc::new(SigningKey::from_seed(&[a; 32])),
+                SigningKey::from_seed(&[b; 32]).did().clone(),
+                &[77; 32],
+                Duration::from_secs(5),
+            )
+            .unwrap()
+        };
+        std::thread::scope(|scope| {
+            let remote = scope.spawn(|| open(listener.accept().unwrap().0, 2, 1));
+            (open(socket, 1, 2), remote.join().unwrap())
+        })
+    };
+    let root = tempfile::tempdir()?;
+    let dir = Directory::open(root.path(), Default::default())?;
+    let host = &dir.shared;
+    let ((watch_link, _rx), (_receiver, calls)) = pair();
+    let remote = watch_link.remote().digest();
+    host.track_watch(&watch_link);
+    let ((release, _), short) = pair();
+    host.track_watch(&release);
+    drop(short);
+    drop(release);
+    let watch = RuleWatch {
+        source_space: [2; 32],
+        consumer: [3; 32],
+        watch: [4; 32],
+        source_gen: 0,
+        acked_by_gen: [(0, Default::default())].into(),
+        latest_state: false,
+    };
+    host.catalog.register_consumer(remote, &watch)?;
+    std::thread::scope(|scope| -> HostResult<()> {
+        scope.spawn(move || {
+            for revoked in [false, true] {
+                calls
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .handle(|_, request| {
+                        let Request::Control(Control::RuleWake(wake)) = request else {
+                            panic!()
+                        };
+                        assert_eq!(wake.revoked, revoked);
+                        let mut ack = wake.cursor;
+                        ack.acked_by_gen.get_mut(&0).unwrap().verified_through_batch = 1;
+                        Ok(Reply::RuleAck(ack))
+                    })
+                    .unwrap();
+            }
+        });
+        host.push_on_live_link(
+            remote,
+            &RuleWake {
+                cursor: watch.clone(),
+                events: vec![],
+                through: [(0, 1)].into(),
+                revoked: false,
+            },
+        )?;
+        let current = host.catalog.registered_watch(remote, &watch)?.unwrap();
+        assert_eq!(current.acked_by_gen[&0].verified_through_batch, 1);
+        host.catalog.defer_revocation(remote, &current)?;
+        host.push_on_live_link(remote, &current.revocation())?;
+        assert!(host.catalog.pending_ends(remote)?.is_empty());
+        Ok(())
+    })
 }
 
 #[test]

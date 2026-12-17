@@ -563,12 +563,44 @@ impl Shared {
     }
 }
 
-// A delayed wave must not attribute a newer source cut to this session.
+// Only a live verified session can supply narrowed authority. Persist
+// its identity and attribution, never a reusable credential.
+#[derive(Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+pub(super) struct RuleWriter {
+    pub actor: PrincipalId,
+    pub session: Option<SpaceId>,
+    pub proof: Option<commonfabric_core_store::space::Provenance>,
+}
+
+impl RuleWriter {
+    pub(super) fn new(actor: PrincipalId, peer: Option<&Peer>) -> Self {
+        Self {
+            actor,
+            session: peer
+                .filter(|p| {
+                    !p.verified.unrestricted()
+                        || !p.verified.chain().is_empty()
+                        || p.verified.has_read_grant()
+                })
+                .map(|p| p.id),
+            proof: peer.and_then(Peer::provenance),
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RuleCause {
-    peer: Arc<Peer>,
-    source: SpaceId,
-    cut: (u64, u64),
+    writer: RuleWriter,
+    peer: Option<Arc<Peer>>,
+}
+
+impl RuleCause {
+    fn session(peer: &Arc<Peer>) -> Self {
+        Self {
+            writer: RuleWriter::new(peer.session.principal, Some(peer)),
+            peer: Some(peer.clone()),
+        }
+    }
 }
 
 struct Waiting {
@@ -672,7 +704,7 @@ impl Shared {
     ) -> HostResult<()> {
         let release = live.release(replies, changed, None, Publication::Application(instance));
         let sources = self.finish_sources(live);
-        self.invalidate_from(live.core.space_id(), Some(writer.clone()));
+        self.invalidate_from(live.core.space_id(), Some(RuleCause::session(writer)))?;
         release.and(sources)
     }
 
@@ -1315,7 +1347,7 @@ impl Shared {
             }
         }
         if write {
-            self.invalidate_from(id, Some(peer.clone()));
+            self.invalidate_from(id, Some(RuleCause::session(peer)))?;
         }
         slot.last_activity = std::time::Instant::now();
         if slot.live.as_ref().is_some_and(|l| l.application.pending) {
@@ -1445,10 +1477,16 @@ impl Shared {
     }
 
     pub(super) fn invalidate_home(self: &Arc<Self>, home: SpaceId) {
-        self.invalidate_from(home, None);
+        if let Err(error) = self.invalidate_from(home, None) {
+            eprintln!("Cannot invalidate home: {error}");
+        }
     }
 
-    fn invalidate_from(self: &Arc<Self>, home: SpaceId, writer: Option<Arc<Peer>>) {
+    fn invalidate_from(
+        self: &Arc<Self>,
+        home: SpaceId,
+        writer: Option<RuleCause>,
+    ) -> HostResult<()> {
         let mut cause = None;
         let mut rule_targets = BTreeSet::new();
         if let Some(head) = self.heads.get(home) {
@@ -1456,25 +1494,18 @@ impl Shared {
             let cut = (p.generation, p.space_position);
             let advanced = self.published.lock().unwrap().insert(home, cut) != Some(cut);
             if advanced {
-                cause = writer.map(|peer| RuleCause {
-                    peer,
-                    source: home,
-                    cut,
-                });
+                cause = writer.map(|writer| (cut, writer));
                 self.push_watches(home);
                 if let Err(error) = self.cold.lock().unwrap().advanced(home, &self.catalog) {
                     eprintln!("Cannot schedule cold catch-up: {error}");
                 }
-                match self.catalog.rule_wakes(home, true) {
-                    Ok(ids) => rule_targets.extend(ids),
-                    Err(e) => eprintln!("Cannot read rule dependencies: {e}"),
-                }
+                rule_targets.extend(self.catalog.rule_wakes(home, true)?);
             }
         }
         let ranks = {
             let mut watchers = self.watchers.lock().unwrap();
             if !watchers.contains_key(&home) && rule_targets.is_empty() {
-                return;
+                return Ok(());
             }
             super::wave::WaveCoordinator::delivery_ranks(home, |source| {
                 let mut targets = if source == home {
@@ -1503,28 +1534,98 @@ impl Shared {
                 targets
             })
         };
+        let mut targets = BTreeSet::new();
+        if let Some((cut, writer)) = &cause {
+            for group in &ranks {
+                for (&id, inputs) in group {
+                    for &input in inputs {
+                        if self.catalog.triggers_rule(input, id)? {
+                            targets.insert(id);
+                            break;
+                        }
+                    }
+                }
+            }
+            self.catalog
+                .queue_rules(home, *cut, &writer.writer, &targets)?;
+        }
+        let wave = (!targets.is_empty()).then(|| {
+            let token = CancellationToken::new();
+            self.waves.lock().unwrap().insert(home, token.clone());
+            token
+        });
+        let cause = cause.map(|(_, cause)| (home, cause.peer));
         let directory = self.clone();
         self.tasks.spawn(async move {
+            let mut dispatch = BTreeSet::new();
             for group in ranks {
                 let turns = group
                     .into_iter()
                     .map(|(id, inputs)| {
-                        directory.refresh_sources(
+                        let wake = rule_targets.contains(&id);
+                        (
                             id,
-                            inputs,
-                            BTreeSet::new(),
-                            rule_targets.contains(&id),
-                            cause.clone(),
+                            wake,
+                            directory.refresh_sources(
+                                id,
+                                inputs,
+                                BTreeSet::new(),
+                                wake,
+                                cause.clone(),
+                            ),
                         )
                     })
                     .collect::<Vec<_>>();
-                for turn in turns {
-                    if !matches!(turn.await, Ok(true)) {
-                        return;
+                let mut failed = false;
+                for (id, wake, turn) in turns {
+                    if matches!(turn.await, Ok(true)) {
+                        if wake {
+                            dispatch.insert(id);
+                        }
+                    } else {
+                        failed = true;
                     }
+                }
+                if failed {
+                    break;
+                }
+            }
+            if let Some(token) = wave {
+                directory.waves.lock().unwrap().remove(&home);
+                token.cancel();
+            }
+            // Every descendant has released its ancestor reservations.
+            for id in dispatch {
+                let turn = directory.turn(id).await;
+                if turn
+                    .slot
+                    .live
+                    .as_ref()
+                    .is_some_and(|l| l.application.pending)
+                {
+                    directory.deliver(turn);
                 }
             }
         });
+        Ok(())
+    }
+
+    pub(super) fn drain_rule_queue(
+        &self,
+        mut live: Live,
+        source: Option<SpaceId>,
+        peer: Option<&Peer>,
+    ) -> HostResult<Live> {
+        for (id, writer) in
+            self.catalog
+                .pending_rules(live.core.space_id(), source, self.recovered_rules)?
+        {
+            let peer = peer.filter(|p| RuleWriter::new(p.session.principal, Some(p)) == writer);
+            let _use = self.authority.read().expect("authority turn");
+            live = live.fire_space_issues(&writer, peer, &self.policy)?;
+            self.catalog.finish_rule(id)?;
+        }
+        Ok(live)
     }
 
     // Home projections pin the published cut. Only a deferred instance
@@ -1535,7 +1636,7 @@ impl Shared {
         homes: BTreeSet<SpaceId>,
         mut spaces: BTreeSet<SpaceId>,
         wake: bool,
-        cause: Option<RuleCause>,
+        cause: Option<(SpaceId, Option<Arc<Peer>>)>,
     ) -> tokio::task::JoinHandle<bool> {
         let directory = self.clone();
         self.tasks.spawn(async move {
@@ -1544,7 +1645,7 @@ impl Shared {
             for space in spaces {
                 let turn = tokio::select! {
                     _ = directory.stop.cancelled() => return false,
-                    turn = directory.turn(space) => turn,
+                    turn = directory.projection_turn(space) => turn,
                 };
                 turns.insert(space, turn);
             }
@@ -1566,20 +1667,9 @@ impl Shared {
                 if turn.slot.live.is_some()
                     && let Err(e) = turn.slot.update(|mut live| {
                         *live.application.sources.get_mut() = turns;
-                        let mut trigger = false;
-                        if wake {
-                            for &source in &homes {
-                                trigger |= directory.catalog.triggers_rule(source, id)?;
-                            }
-                        }
                         let mut live = live.refresh_home(homes, &directory.policy)?;
-                        if trigger && let Some(cause) = cause
-                            && directory.heads.get(cause.source).is_some_and(|head| {
-                                let position = head.root.positions();
-                                (position.generation, position.space_position) == cause.cut
-                            })
-                        {
-                            live = live.fire_space_issues(&cause.peer, &directory.policy)?;
+                        if wake && let Some((source,peer))=cause {
+                            live=directory.drain_rule_queue(live,Some(source),peer.as_deref())?;
                         }
                         directory.finish_sources(&mut live)?;
                         Ok(live)
@@ -1588,7 +1678,7 @@ impl Shared {
                     eprintln!("Home refresh failed: {e}");
                     return false;
                 }
-                if turn.slot.live.as_ref().is_some_and(|l| l.application.pending) {
+                if !wake && turn.slot.live.as_ref().is_some_and(|l| l.application.pending) {
                     directory.deliver(turn);
                 }
                 true
@@ -1600,6 +1690,16 @@ impl Shared {
     pub(super) fn deliver(self: &Arc<Self>, mut turn: Turn) {
         if let Some(wait) = &turn.slot.delivering {
             wait.notify_one();
+            return;
+        }
+        if self.waves.lock().unwrap().contains_key(&turn.id) {
+            let shared = self.clone();
+            let id = turn.id;
+            drop(turn);
+            self.tasks.spawn(async move {
+                let turn = shared.turn(id).await;
+                shared.deliver(turn);
+            });
             return;
         }
         turn.slot.delivering = Some(Arc::default());
@@ -1665,49 +1765,61 @@ impl Shared {
             let waker = waker.clone();
             // Return the dispatcher to the async task before waiting on its
             // channels. A refresh holding this turn may need the last thread.
-            let step = tokio::task::spawn_blocking(move || -> HostResult<_> {
-                let _permit = permit;
-                turn.slot.wake(&shared, id)?;
-                while turn
-                    .slot
-                    .live
-                    .as_ref()
-                    .is_some_and(|live| live.application.pending || suspended.is_some())
-                {
-                    if shared.stop.is_cancelled() {
-                        return Err("Directory stopped".into());
-                    }
-                    let mut next = None;
-                    turn.slot.update(|live| {
-                        let before = live.application.changed.as_ref().map(|c| c.0);
-                        let mut live = live.drive_connectors(
-                            &shared.policy,
-                            &mut suspended,
-                            &waker,
-                            &mut next,
-                            &mut deadline,
-                        )?;
-                        shared.finish_sources(&mut live)?;
-                        if before != live.application.changed.as_ref().map(|c| c.0) {
-                            shared.invalidate_home(id);
-                        }
-                        Ok(live)
-                    })?;
-                    if let Some(at) = next
-                        && !turn.slot.live.as_ref().unwrap().application.pending
+            let step =
+                tokio::task::spawn_blocking(move || -> HostResult<_> {
+                    let _permit = permit;
+                    turn.slot.wake(&shared, id)?;
+                    while turn
+                        .slot
+                        .live
+                        .as_ref()
+                        .is_some_and(|live| live.application.pending || suspended.is_some())
                     {
-                        return Ok(Continue((at, suspended, deadline)));
+                        if shared.stop.is_cancelled() {
+                            return Err("Directory stopped".into());
+                        }
+                        let mut next = None;
+                        turn.slot.update(|live| {
+                            let before = live.application.changed.as_ref().map(|c| c.0);
+                            let mut live = live.drive_connectors(
+                                &shared.policy,
+                                &mut suspended,
+                                &waker,
+                                &mut next,
+                                &mut deadline,
+                            )?;
+                            shared.finish_sources(&mut live)?;
+                            if before != live.application.changed.as_ref().map(|c| c.0) {
+                                let cause = live.application.response_writer.take().map(|actor| {
+                                    RuleCause {
+                                        writer: RuleWriter::new(actor, None),
+                                        peer: None,
+                                    }
+                                });
+                                shared.invalidate_from(id, cause)?;
+                            }
+                            Ok(live)
+                        })?;
+                        if turn.slot.live.as_ref().unwrap().application.pending
+                            && shared.waves.lock().unwrap().contains_key(&id)
+                        {
+                            return Ok(Continue((0, suspended, deadline)));
+                        }
+                        if let Some(at) = next
+                            && !turn.slot.live.as_ref().unwrap().application.pending
+                        {
+                            return Ok(Continue((at, suspended, deadline)));
+                        }
                     }
-                }
-                turn.slot.delivering = None;
-                let notices = match turn.slot.live.as_ref() {
-                    Some(live) => live.notices()?,
-                    None => vec![],
-                };
-                shared.schedule_worker(id, deadline);
-                Ok(Break(notices))
-            })
-            .await??;
+                    turn.slot.delivering = None;
+                    let notices = match turn.slot.live.as_ref() {
+                        Some(live) => live.notices()?,
+                        None => vec![],
+                    };
+                    shared.schedule_worker(id, deadline);
+                    Ok(Break(notices))
+                })
+                .await??;
             match step {
                 Break(notices) => break notices,
                 Continue((at, dispatcher, worker_deadline)) => {
@@ -3332,14 +3444,15 @@ mod tests {
     use commonfabric_core_store::binding::Store;
 
     fn connect(host: &Deployment) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
-        connect_writer(host, false)
+        connect_writer(host, AuthorityCase::Direct)
     }
 
     fn connect_writer(
         host: &Deployment,
-        delegated: bool,
+        case: AuthorityCase,
     ) -> (crate::lifecycle::Lease, Arc<Peer>, DeliveryQueue) {
         use commonfabric_core_identity::{Covered, Delegation, Kind, Scope};
+        let delegated = matches!(case, AuthorityCase::Delegate | AuthorityCase::Revoked);
         let owner = SigningKey::from_seed(&[2; 32]);
         let signer = SigningKey::from_seed(&[if delegated { 4 } else { 2 }; 32]);
         let session = Session {
@@ -3364,6 +3477,18 @@ mod tests {
             )
             .unwrap();
             (vec![grant.encode().unwrap()], Some(scope.encode().unwrap()))
+        } else if matches!(case, AuthorityCase::Narrowed) {
+            (
+                vec![],
+                Some(
+                    Scope {
+                        verbs: Covered::Only(vec![]),
+                        ..Scope::ALL
+                    }
+                    .encode()
+                    .unwrap(),
+                ),
+            )
         } else {
             (vec![], None)
         };
@@ -3908,22 +4033,66 @@ export const Form=pattern((s:PatternState<State>)=>({
         Ok(())
     }
 
+    #[test]
+    fn queued_rule_causes_survive_reopen_and_duplicate_notifications() -> HostResult<()> {
+        use super::super::catalog::Catalog;
+        let dir = tempfile::tempdir()?;
+        let source = [1; 32];
+        let target = [2; 32];
+        let first = RuleWriter::new(PrincipalId([3; 32]), None);
+        let next = RuleWriter::new(PrincipalId([4; 32]), None);
+        let catalog = Catalog::open(dir.path(), false)?;
+        for (cut, writer) in [(1, &first), (1, &next), (2, &next)] {
+            catalog.queue_rules(source, (0, cut), writer, &[target].into())?;
+        }
+        drop(catalog);
+        let catalog = Catalog::open(dir.path(), false)?;
+        let causes = catalog.pending_rules(target, None, catalog.queued_through()?)?;
+        assert_eq!(causes.len(), 2);
+        assert_eq!(causes[0].1.actor, first.actor);
+        assert_eq!(causes[1].1.actor, next.actor);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn grouped_commit_wakes_parked_rule_consumers_at_each_rank() -> HostResult<()> {
-        check_rule_delivery(false, Role::Writer, false).await?;
-        check_rule_delivery(true, Role::Writer, false).await?;
-        check_rule_delivery(true, Role::Reader, false).await?;
+        check_rule_delivery(false, Role::Writer, AuthorityCase::Direct).await?;
+        check_rule_delivery(true, Role::Writer, AuthorityCase::Direct).await?;
+        check_rule_delivery(true, Role::Reader, AuthorityCase::Direct).await?;
         Ok(())
     }
 
     #[tokio::test]
     async fn parked_writer_retains_the_delegation_and_bound_when_the_verb_is_refused()
     -> HostResult<()> {
-        check_rule_delivery(true, Role::Writer, true).await?;
+        check_rule_delivery(true, Role::Writer, AuthorityCase::Delegate).await?;
         Ok(())
     }
 
-    async fn check_rule_delivery(open_hub: bool, role: Role, delegated: bool) -> HostResult<()> {
+    #[derive(Clone, Copy)]
+    enum AuthorityCase {
+        Direct,
+        Delegate,
+        Narrowed,
+        Revoked,
+    }
+
+    #[tokio::test]
+    async fn parked_writer_obeys_a_self_narrowed_verb_list() -> HostResult<()> {
+        check_rule_delivery(true, Role::Writer, AuthorityCase::Narrowed).await
+    }
+
+    #[tokio::test]
+    async fn parked_writer_rechecks_revocation_under_the_authority_fence() -> HostResult<()> {
+        check_rule_delivery(true, Role::Writer, AuthorityCase::Revoked).await
+    }
+
+    async fn check_rule_delivery(
+        open_hub: bool,
+        role: Role,
+        case: AuthorityCase,
+    ) -> HostResult<()> {
+        let permitted = role.can_write() && matches!(case, AuthorityCase::Direct);
         use super::super::{
             catalog::EdgeKind,
             catchup::{BoundRange, ColdEngine, Export, Input, Refresh, TransientExportDelta},
@@ -4004,40 +4173,39 @@ export const Form=pattern((s:PatternState<State>)=>({
             }
         }
 
-        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
-        let (_lease, peer, _output) = connect_writer(&host, delegated);
+        use commonfabric_core_identity::{DelegationId, MlDsa65Did, Target};
+        #[derive(Default)]
+        struct Revoked(Mutex<Weak<Shared>>);
+        impl crate::lifecycle::chain::Revocations for Revoked {
+            fn revoked(&self, _: &MlDsa65Did, _: DelegationId, _: &MlDsa65Did) -> Option<bool> {
+                let Some(shared) = self.0.lock().unwrap().upgrade() else {
+                    return Some(false);
+                };
+                assert!(matches!(
+                    shared.authority.try_write(),
+                    Err(std::sync::TryLockError::WouldBlock)
+                ));
+                Some(true)
+            }
+            fn record(&self, _: &MlDsa65Did, _: &Target) -> HostResult<()> {
+                unreachable!()
+            }
+        }
+        let revocation = Arc::new(Revoked::default());
+        let mut config = crate::lifecycle::SessionConfig::default();
+        if matches!(case, AuthorityCase::Revoked) {
+            config.delegations.as_mut().unwrap().revocations = revocation.clone();
+        }
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), config)?;
+        let (_lease, peer, _output) = connect_writer(&host, case);
         let dir = tempfile::tempdir()?;
-        let directory = super::super::Directory::open(
-            dir.path(),
-            super::super::CreationPolicy {
-                default: Some(4),
-                ..Default::default()
-            },
-        )?;
-        let shared = &directory.shared;
-        let create = |n| -> HostResult<SpaceId> {
-            let key = SigningKey::from_seed(&[n; 32]);
-            let id = key.did().digest();
-            let mut g = commonfabric_core_abi::space::Genesis {
-                space_id: id,
-                first_owner: id,
-                root: None,
-                created_at_ms: 0,
-                signature: vec![],
-            };
-            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
-            directory.create(PrincipalId(id), &g)?;
-            Ok(id)
-        };
-        let (source, hub, consumer) = (create(7)?, create(8)?, create(9)?);
-        let subscriber = create(10)?;
         use commonfabric_core_compiler::{
             CompileRequest, CompileResponse, LockMode, compile_in_process,
         };
         let code = r#"
-import {pattern, handler, once, type PatternState, type PerSpace, type Default} from "@commonfabric/pattern-language";
+import {pattern, handler, once, fetch, type PatternState, type PerSpace, type Default} from "@commonfabric/pattern-language";
 interface State { incoming:PerSpace<Default<string,"">>; stamp:PerSpace<Default<string,"">> }
-const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;});
+const save=handler<{text:string},State>(({text},s)=>{s.stamp=text;fetch({method:"POST",url:"/save",body:text,sink:"save"});});
 export const Work=pattern((s:PatternState<State>)=>{
  const send=save(s);
  const saved=once(send,{text:s.incoming});
@@ -4059,6 +4227,73 @@ export const Work=pattern((s:PatternState<State>)=>{
             panic!("Invalid rule fixture")
         };
         let plan = commonfabric_core_ir::plan::decode_executable(&compiled.plan_bytes)?;
+        use crate::connectors::{Connector, Delivery, Registry, Reply, SinkBinding};
+        use commonfabric_core_exec::outbox::SinkSpec;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        struct Sink(Arc<Mutex<Vec<Vec<u8>>>>);
+        impl Connector for Sink {
+            fn sink_id(&self) -> [u8; 32] {
+                [7; 32]
+            }
+            fn accepts(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn decodes(&self, _: &[u8]) -> bool {
+                true
+            }
+            fn send(&mut self, d: Delivery<'_>) -> Reply {
+                self.0.lock().unwrap().push(d.bytes.to_vec());
+                Reply::Immediate(Ok(vec![]))
+            }
+        }
+        let mut registry = Registry::default();
+        registry.register(
+            SinkSpec {
+                sink_id: [7; 32],
+                ceiling: vec![],
+                integrity: vec![],
+                response_confidentiality: vec![],
+                repeatable: false,
+                idempotent: true,
+                max_retries: 0,
+                max_response_bytes: 4096,
+            },
+            Sink(calls.clone()),
+            vec![SinkBinding {
+                plan: commonfabric_core_ir::plan::executable_hash(&plan)?,
+                effect: *plan.effects.keys().next().unwrap(),
+                name: "save".into(),
+                site: commonfabric_core_ir::identity::SiteId([8; 32]),
+                grant: [9; 32],
+                lifetime: std::time::Duration::from_secs(60),
+                demand_installer: None,
+            }],
+        )?;
+        let directory = super::super::Directory::with_effects(
+            dir.path(),
+            super::super::CreationPolicy {
+                default: Some(4),
+                ..Default::default()
+            },
+            registry.into(),
+        )?;
+        let shared = &directory.shared;
+        let create = |n| -> HostResult<SpaceId> {
+            let key = SigningKey::from_seed(&[n; 32]);
+            let id = key.did().digest();
+            let mut g = commonfabric_core_abi::space::Genesis {
+                space_id: id,
+                first_owner: id,
+                root: None,
+                created_at_ms: 0,
+                signature: vec![],
+            };
+            g.signature = key.try_sign(&g.signing_bytes())?.to_vec();
+            directory.create(PrincipalId(id), &g)?;
+            Ok(id)
+        };
+        let (source, hub, consumer) = (create(7)?, create(8)?, create(9)?);
+        let subscriber = create(10)?;
         let lineage = plan.header.lineage;
         let (&relation, fields) = compiled
             .updated_lock
@@ -4102,6 +4337,18 @@ export const Work=pattern((s:PatternState<State>)=>{
             |id| super::super::sharded_path(&dir.path().join("data"), id).join("space.sqlite");
         let mut store = Store::open(path(consumer))?;
         store.set_member(Subject::Principal(peer.session.principal), Some(role))?;
+        use commonfabric_core_store::labels::{Grant, LabelStore};
+        LabelStore::open(&store)?.write(&mut store, |tx| {
+            tx.record_grant(Grant {
+                id: [9; 32],
+                kind: "send".into(),
+                resource: [7; 32],
+                grantee: commonfabric_core_kernel::Atom::User(crate::auth::did(
+                    &peer.session.principal.0,
+                )),
+                deadline: None,
+            })
+        })?;
         store.park()?;
         let fixture_plan = fixture::fixture();
         let numbers = RelationKey {
@@ -4192,7 +4439,6 @@ export const Work=pattern((s:PatternState<State>)=>{
             );
             // Check the intermediate before the leaf can mask a skipped
             // refresh by pulling its ancestors during its own cold start.
-            turn.slot.live.as_mut().unwrap().application.pending = true;
             drop(turn);
             write(10, 2)?;
             assert!(
@@ -4243,6 +4489,7 @@ export const Work=pattern((s:PatternState<State>)=>{
             .lock()
             .unwrap()
             .insert(source, (0, if open_hub { 2 } else { 1 }));
+        *revocation.0.lock().unwrap() = Arc::downgrade(shared);
         shared.publish_group(live, &peer, [], true, instance)?;
         drop(turn);
         shared.tasks.close();
@@ -4252,18 +4499,12 @@ export const Work=pattern((s:PatternState<State>)=>{
         let rows = live.core.store().read(|s| s.scan_relation(key))?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].fields[&incoming], Value::text(&"42".into()));
-        let expected = Value::text(
-            &if role.can_write() && !delegated {
-                "42"
-            } else {
-                ""
-            }
-            .into(),
-        );
+        let expected = Value::text(&if permitted { "42" } else { "" }.into());
         assert_eq!(rows[0].fields[&stamp], expected);
         assert_eq!(*observed.lock().unwrap(), [expected]);
+        assert_eq!(calls.lock().unwrap().len(), usize::from(permitted));
         assert!(!live.application.pending);
-        if role.can_write() {
+        {
             let event = live
                 .core
                 .store()
@@ -4276,11 +4517,17 @@ export const Work=pattern((s:PatternState<State>)=>{
                 .remove(0);
             assert_eq!(event.principal, peer.session.principal.0);
             assert_ne!(event.principal, consumer);
+            if !role.can_write() || matches!(case, AuthorityCase::Revoked) {
+                assert!(matches!(
+                    event.outcome,
+                    commonfabric_core_store::log::EventOutcome::Refused(_)
+                ));
+            }
             assert_eq!(
                 live.core.store().event_provenance(event.ingress)?,
                 peer.provenance()
             );
-            if delegated {
+            if matches!(case, AuthorityCase::Delegate) {
                 let floor = commonfabric_core_kernel::FactoredLabel::try_from(
                     peer.verified.write_bound().unwrap(),
                 )?;

@@ -523,6 +523,31 @@ impl<'a> Sequencer<'a> {
             &QueuedEvent,
             &mut OverlayView<'_>,
         ) -> Result<EventOverlay>,
+        options: BatchOptions<'_>,
+    ) -> Result<BatchReport> {
+        if self.durable().generation != generation
+            || self.durable().batch.checked_add(1) != Some(batch)
+        {
+            return Err(Error::Format(
+                "Replay destination is not at the preceding batch",
+            ));
+        }
+        crate::binding::steps::replay(self.store, source, generation, batch - 1)?;
+        let report = self.replay_record(source, generation, batch, handler, options)?;
+        crate::binding::steps::replay(self.store, source, generation, batch)?;
+        Ok(report)
+    }
+
+    fn replay_record(
+        &mut self,
+        source: &Snapshot<'_>,
+        generation: u64,
+        batch: u64,
+        handler: &mut impl FnMut(
+            &ExecutablePlan,
+            &QueuedEvent,
+            &mut OverlayView<'_>,
+        ) -> Result<EventOverlay>,
         mut options: BatchOptions<'_>,
     ) -> Result<BatchReport> {
         let record = read_batch(source, generation, batch)?

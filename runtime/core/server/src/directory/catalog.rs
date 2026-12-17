@@ -93,6 +93,11 @@ impl Catalog {
                 source_space BLOB,export_key BLOB,consumer BLOB,
                 PRIMARY KEY(source_space,export_key,consumer)) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS mounted_exports ON export_consumers(consumer);
+            CREATE TABLE IF NOT EXISTS rule_queue(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, consumer BLOB NOT NULL, source BLOB NOT NULL,
+                generation INTEGER NOT NULL, position INTEGER NOT NULL, writer BLOB NOT NULL,
+                UNIQUE(consumer,source,generation,position));
+            CREATE INDEX IF NOT EXISTS pending_rules ON rule_queue(consumer,id);
             CREATE TABLE IF NOT EXISTS rule_watches (
                 peer BLOB,source_space BLOB,consumer BLOB,watch BLOB,registration BLOB NOT NULL,upstream INTEGER NOT NULL,
                 PRIMARY KEY(peer,source_space,consumer,watch,upstream)) WITHOUT ROWID;
@@ -186,6 +191,10 @@ impl Catalog {
             [id],
         )?;
         tx.execute("DELETE FROM active WHERE space_id=?", [id])?;
+        tx.execute(
+            "DELETE FROM rule_queue WHERE consumer=?1 OR source=?1",
+            [id],
+        )?;
         tx.execute("DELETE FROM follows WHERE space_id=?", [id])?;
         tx.execute(
             "DELETE FROM export_consumers WHERE consumer=?1 OR source_space=?1",
@@ -568,6 +577,61 @@ impl Catalog {
 
     pub(super) fn parked_downstream(&self, source: SpaceId) -> HostResult<usize> {
         Ok(self.db().query_row("SELECT count(DISTINCT consumer) FROM dep_edges WHERE source_space=? AND NOT EXISTS (SELECT 1 FROM active WHERE space_id=consumer)",[source],|r|r.get(0))?)
+    }
+
+    pub(super) fn queue_rules(
+        &self,
+        source: SpaceId,
+        cut: (u64, u64),
+        writer: &super::routing::RuleWriter,
+        targets: &BTreeSet<SpaceId>,
+    ) -> HostResult<()> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let bytes = rmp_serde::to_vec(writer)?;
+        let mut db = self.db();
+        let tx = db.transaction()?;
+        for target in targets {
+            tx.execute("INSERT INTO rule_queue(consumer,source,generation,position,writer) VALUES(?,?,?,?,?)
+                ON CONFLICT(consumer,source,generation,position) DO NOTHING",params![target,source,cut.0,cut.1,bytes])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(super) fn queued_through(&self) -> HostResult<i64> {
+        Ok(self
+            .db()
+            .query_row("SELECT coalesce(max(id),0) FROM rule_queue", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    pub(super) fn pending_rules(
+        &self,
+        consumer: SpaceId,
+        source: Option<SpaceId>,
+        recovered: i64,
+    ) -> HostResult<Vec<(i64, super::routing::RuleWriter)>> {
+        let db = self.db();
+        let mut stmt = db.prepare_cached(
+            "SELECT id,writer FROM rule_queue WHERE consumer=? AND (source=? OR id<=?) ORDER BY id",
+        )?;
+        stmt.query_map(params![consumer, source, recovered], |r| {
+            Ok((r.get(0)?, r.get::<_, Vec<u8>>(1)?))
+        })?
+        .map(|row| {
+            let (id, bytes) = row?;
+            Ok((id, rmp_serde::from_slice(&bytes)?))
+        })
+        .collect()
+    }
+
+    pub(super) fn finish_rule(&self, id: i64) -> HostResult<()> {
+        self.db()
+            .execute("DELETE FROM rule_queue WHERE id=?", [id])?;
+        Ok(())
     }
 
     pub(super) fn triggers_rule(&self, source: SpaceId, consumer: SpaceId) -> HostResult<bool> {

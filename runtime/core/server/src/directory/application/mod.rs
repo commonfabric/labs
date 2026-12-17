@@ -65,6 +65,7 @@ pub(super) struct Worker {
     pub space: RefCell<Option<ExecSpaceCore>>,
     page: RefCell<Option<reads::SharedPage>>,
     // Only a contiguous row batch can carry a destination check forward.
+    pub(super) response_writer: Option<commonfabric_core_store::events::PrincipalId>,
     pub(super) changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
     executable: RefCell<BTreeMap<PlanHash, Executable>>,
@@ -241,6 +242,7 @@ impl Worker {
         reservations(store)?;
         Ok(Self {
             space: RefCell::new(Some(core)),
+            response_writer: None,
             changed: None,
             page: Default::default(),
             assets: Default::default(),
