@@ -52,6 +52,38 @@ export function relay(
   let peer: ReturnType<typeof binarySocket> | undefined;
   let closed = false;
   let running: Promise<void> | undefined;
+  let awaitingDecision = false;
+  const held: Uint8Array[] = [];
+  let heldBytes = 0;
+
+  /** Holds frames ahead of the review decision until the new branch is known. */
+  function receive(bytes: Uint8Array): boolean {
+    if (awaitingDecision) {
+      if (held.length >= 256 || heldBytes + bytes.length > MAX_FRAME_BYTES) {
+        return false;
+      }
+      held.push(Uint8Array.from(bytes));
+      heldBytes += bytes.length;
+      return true;
+    }
+    if (
+      upstream.readyState !== WebSocket.OPEN ||
+      upstream.bufferedAmount + bytes.length > MAX_FRAME_BYTES * 2
+    ) return false;
+    if (!(bytes.buffer instanceof ArrayBuffer)) return false;
+    const payload = new Uint8Array(
+      bytes.buffer,
+      bytes.byteOffset,
+      bytes.length,
+    );
+    try {
+      const routed = history ? history.route(payload) : payload;
+      // Presence publications are disposable under backpressure.
+      return !routed || transport.send(routed) || routed[5] === 37;
+    } catch {
+      return false;
+    }
+  }
 
   /** Reestablishes the engine after a directory operation retires its clients. */
   async function reconnect() {
@@ -107,7 +139,11 @@ export function relay(
     try {
       result = await history!.command(message, (value) => {
         if (closed) history!.confirm(false);
-        else peer?.control(value);
+        else {
+          awaitingDecision = history!.reviewing;
+          peer?.control(value);
+          peer?.resume();
+        }
       });
     } catch (error) {
       result = {
@@ -115,12 +151,23 @@ export function relay(
         active: history!.activeId,
       };
     }
-    if (switchView && !closed) await reconnect();
+    awaitingDecision = false;
+    if (switchView && !closed) {
+      await reconnect();
+      if (closed) return;
+      for (const bytes of held) {
+        if (!receive(bytes)) return peer?.close();
+      }
+      held.length = 0;
+      heldBytes = 0;
+    }
     peer?.control(result);
   }
   function control(message: string) {
     if (!history) return false;
-    if (history.reviewing && (message === "confirm" || message === "cancel")) {
+    if (awaitingDecision && (message === "confirm" || message === "cancel")) {
+      // The socket can read another frame before the command resumes.
+      awaitingDecision = false;
       history.confirm(message === "confirm");
       return true;
     }
@@ -155,27 +202,9 @@ export function relay(
       peer = binarySocket(
         socket,
         upgrade.compress,
-        (bytes) => {
-          if (
-            upstream.readyState !== WebSocket.OPEN ||
-            upstream.bufferedAmount + bytes.length > MAX_FRAME_BYTES * 2
-          ) return false;
-          if (!(bytes.buffer instanceof ArrayBuffer)) return false;
-          const payload = new Uint8Array(
-            bytes.buffer,
-            bytes.byteOffset,
-            bytes.length,
-          );
-          try {
-            const routed = history ? history.route(payload) : payload;
-            // Presence publications are disposable under backpressure.
-            return !routed || transport.send(routed) || routed[5] === 37;
-          } catch {
-            return false;
-          }
-        },
+        receive,
         history ? control : undefined,
-        () => upstream.readyState === WebSocket.OPEN || !!history?.reviewing,
+        () => upstream.readyState === WebSocket.OPEN || awaitingDecision,
       );
       for (const bytes of queued.splice(0)) peer.send(bytes);
     },
