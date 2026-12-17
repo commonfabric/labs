@@ -525,6 +525,7 @@ describe("AcpDriver", () => {
           });
           expect(result.status).toBe("failed");
           expect(result.error?.code).toBe("acp-session-exists");
+          expect(result.result).toEqual({ nativeSessionId: "agent-session-1" });
           expect(result.affectedSession).toBeUndefined();
           expect(
             (await f.driver.listSessions()).sessions.map((summary) =>
@@ -539,12 +540,13 @@ describe("AcpDriver", () => {
       it("refuses a start whose ID names a start still creating its session", async () => {
         const f = await startAgent([], SOURCE);
         try {
-          const first = f.driver.startSession("chosen-id", { text: "hello" });
-          const second = await f.driver.startSession("chosen-id", {
-            text: "again",
-          });
+          const [first, second] = await Promise.all([
+            f.driver.startSession("chosen-id", { text: "hello" }),
+            f.driver.startSession("chosen-id", { text: "again" }),
+          ]);
+          expect(first.status).toBe("succeeded");
           expect(second.error?.code).toBe("acp-session-exists");
-          expect((await first).status).toBe("succeeded");
+          expect(second.result).toBeUndefined();
         } finally {
           await f.stop();
         }

@@ -774,13 +774,14 @@ prompt. The agent chooses the session ID, so the result names it in
 `nativeSessionId` in `result`; events carry it, and the session's summary
 carries the ID the start named as `startedAs`. `prompt()`, `cancel()`,
 `readSession()`, and `sendInput()` accept either ID. A start ID names one
-session: a start whose ID a session the driver holds answers to, by either ID,
-or that another start still creating its session named, fails with code
-`acp-session-exists` and creates nothing. The driver forgets start IDs when it
-stops. A `mode` is set with `session/set_mode` before the first prompt. ACP
-reports a session's modes only once the session exists, so a mode the new
-session does not offer, or one the agent refuses to set, is found after
-`session/new`: the start is then unsupported or failed with
+session. A start fails with code `acp-session-exists`, and creates nothing, when
+its ID is already a session's start ID or agent ID, or when another start still
+creating its session named the same ID. Where a session holds the ID, the
+refusal's `result` names that session's agent ID as `nativeSessionId`. The
+driver forgets start IDs when it stops. A `mode` is set with `session/set_mode`
+before the first prompt. ACP reports a session's modes only once the session
+exists, so a mode the new session does not offer, or one the agent refuses to
+set, is found after `session/new`: the start is then unsupported or failed with
 `affectedSession: null`, the driver keeps nothing of the session, and it calls
 `session/close` when the agent advertises it. An agent without `session/close`
 keeps the empty session. Once the first prompt is sent the session stays: a

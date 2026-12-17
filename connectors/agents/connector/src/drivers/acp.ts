@@ -786,13 +786,15 @@ export class AcpDriver implements AgentDriver {
       );
     }
     // A start ID names one session, so a retried start cannot create a
-    // second session under it.
-    if (
-      this.#pendingStarts.has(nativeSessionId) ||
-      this.#sessionNamed(nativeSessionId) !== undefined
-    ) {
+    // second session under it. The refusal names the session that exists,
+    // for a sender whose first start's receipt was lost.
+    const existing = this.#sessionNamed(nativeSessionId);
+    if (existing !== undefined || this.#pendingStarts.has(nativeSessionId)) {
       return {
         status: "failed",
+        ...(existing === undefined
+          ? {}
+          : { result: { nativeSessionId: existing } }),
         error: {
           code: "acp-session-exists",
           message: `ACP session already exists: ${nativeSessionId}`,
