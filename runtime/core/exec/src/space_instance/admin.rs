@@ -756,10 +756,7 @@ impl SpaceInstance {
     ) -> Result<Option<Installation>> {
         self.owner(actor)?;
         let branch = self.open_branch(actor, id)?;
-        let Some((index, event)) = branch_save(branch.events(), actor, key) else {
-            return Ok(None);
-        };
-        Ok(Some(rehearsal_details(event, index)?.0))
+        Ok(branch_installation_receipt(branch.events(), actor, key)?)
     }
 
     /// The compile hook runs once for a fresh request. A check never opens
@@ -1146,6 +1143,17 @@ pub fn branch_save<'a>(
             && e.principal == actor.0
             && e.arguments.get(3).is_some_and(|arg| arg.value == key)
     })
+}
+
+/// Recovers the original lock and imports from an authorized branch journal.
+pub fn branch_installation_receipt(
+    events: &[BranchEvent],
+    actor: PrincipalId,
+    key: &[u8],
+) -> binding::Result<Option<Installation>> {
+    branch_save(events, actor, key)
+        .map(|(index, event)| rehearsal_details(event, index).map(|(receipt, _)| receipt))
+        .transpose()
 }
 
 pub fn rehearsal(event: &BranchEvent, index: usize) -> binding::Result<(Saved, ExecutablePlan)> {

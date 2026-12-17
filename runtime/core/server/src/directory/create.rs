@@ -325,7 +325,7 @@ struct Resident {
 
 /// Every queued caller owns a lease, including while waiting for the writer.
 /// The last lease drops after its guard, even on cancellation.
-struct Lease {
+pub(super) struct Lease {
     id: SpaceId,
     slot: Slot,
     registry: Arc<Mutex<Registry>>,
@@ -1137,7 +1137,7 @@ impl Shared {
         (slot.open && !slot.fenced).then(|| slot.readers.clone())
     }
 
-    fn lease(&self, id: SpaceId) -> Lease {
+    pub(super) fn lease(&self, id: SpaceId) -> Lease {
         let mut registry = self.registry.lock().expect("directory registry");
         let slot = registry.slots.entry(id).or_insert_with(|| {
             let slot = SpaceSlot::new(Registration::Unknown);
@@ -1233,6 +1233,11 @@ impl Shared {
             let Some(mut turn) = self.lease(id).try_turn() else {
                 continue;
             };
+            // A caller can acquire a reader lease after the candidate scan
+            // and release the writer before the sweeper takes its turn.
+            if self.registry.lock().unwrap().slots[&id].callers != 1 {
+                continue;
+            }
             match turn.slot.park_idle(idle, &self.catalog, &self.homes, id) {
                 Ok(false) => continue,
                 Ok(true) => parked += 1,

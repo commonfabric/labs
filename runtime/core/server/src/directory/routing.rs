@@ -352,24 +352,107 @@ type BurstKey = (SpaceId, [u8; 16]);
 struct ActiveEdit {
     key: BurstKey,
     writer: Weak<Peer>,
+    role: Option<Role>,
+    opened: tokio::time::Instant,
     message: crate::protocol::EventMessage,
 }
 
 pub(super) struct Provisional {
     edits: Vec<ActiveEdit>,
+    previews: BTreeMap<Vec<BurstKey>, Option<Projection>>,
+    viewer_role: Option<Role>,
     window: Window,
 }
 
 impl Provisional {
-    // Replay independent setters over the current durable rows. Keeping the
-    // order of the last step lets a canceled writer reveal an earlier edit.
-    fn project(&self, live: &Live, viewer: &Peer, demand: &Demand, sub: u32) -> Option<Projection> {
-        if self.edits.is_empty() {
+    // A verified setter replaces one statically bound field. The last step
+    // of each handler determines its contribution to the shared preview.
+    fn contributors<'a>(
+        edits: impl DoubleEndedIterator<Item = &'a ActiveEdit>,
+    ) -> Vec<&'a ActiveEdit> {
+        let mut handlers = BTreeSet::new();
+        let mut edits: Vec<_> = edits
+            .rev()
+            .filter(|edit| handlers.insert(edit.message.handler))
+            .collect();
+        edits.reverse();
+        edits
+    }
+
+    fn active<'a>(&'a self, live: &'a Live) -> impl DoubleEndedIterator<Item = &'a ActiveEdit> {
+        self.edits.iter().filter(|edit| {
+            edit.writer.upgrade().is_some_and(|writer| {
+                writer.direct()
+                    && writer.access(live) == edit.role
+                    && edit.role.is_some_and(Role::can_write)
+                    && writer.ids.lock().unwrap().permits(&edit.message)
+            })
+        })
+    }
+
+    // Cache only checked projections for this viewer and durable base.
+    // Each setter can survive a disconnect. For distinct handlers, also
+    // prepare their combined effects in deadline order. Expiry does no
+    // snapshot work, even when maintenance pauses admission (STORE-89).
+    fn project(
+        &mut self,
+        live: &Live,
+        viewer: &Peer,
+        demand: &Demand,
+        sub: u32,
+    ) -> Option<Projection> {
+        self.viewer_role = viewer.read_access(live);
+        for edit in &mut self.edits {
+            edit.role = edit.writer.upgrade().and_then(|writer| writer.access(live));
+        }
+        let mut previews = BTreeMap::new();
+        let mut prepare = |edits: &[&ActiveEdit]| {
+            let keys = edits.iter().map(|e| e.key).collect();
+            previews
+                .entry(keys)
+                .or_insert_with(|| Self::render(live, viewer, demand, sub, edits));
+        };
+        let mut remaining: Vec<_> = self.active(live).collect();
+        for &edit in &remaining {
+            prepare(&[edit]);
+        }
+        while let Some(first) = remaining.iter().min_by_key(|edit| edit.opened) {
+            let opened = first.opened;
+            let edits = Self::contributors(remaining.iter().copied());
+            if edits.len() <= 1 {
+                break;
+            }
+            prepare(&edits);
+            remaining.retain(|edit| edit.opened > opened);
+        }
+        self.previews = previews;
+        self.cached(live, viewer)
+    }
+
+    fn cached(&self, live: &Live, viewer: &Peer) -> Option<Projection> {
+        if !self.viewer_role?.can_read()
+            || viewer.read_access(live) != self.viewer_role
+            || viewer.verified.live(crate::lifecycle::now()).is_err()
+        {
             return None;
         }
+        let keys: Vec<_> = Self::contributors(self.active(live))
+            .iter()
+            .map(|e| e.key)
+            .collect();
+        self.previews.get(&keys)?.clone()
+    }
+
+    fn render(
+        live: &Live,
+        viewer: &Peer,
+        demand: &Demand,
+        sub: u32,
+        edits: &[&ActiveEdit],
+    ) -> Option<Projection> {
         let directory = live.application.directory.upgrade()?;
         let mut prefix = super::application::Prefix::new();
-        for edit in &self.edits {
+        for edit in edits {
             let Some(writer) = edit.writer.upgrade().filter(|w| w.active()) else {
                 continue;
             };
@@ -498,6 +581,8 @@ impl Shared {
                     .take()
                     .unwrap_or_else(|| Provisional {
                         edits: vec![],
+                        previews: BTreeMap::new(),
+                        viewer_role: None,
                         window: Window::new(
                             positions,
                             Projection {
@@ -507,9 +592,16 @@ impl Shared {
                         ),
                     });
                 let key = (peer.id, o.burst_id);
-                overlay.edits.retain(|e| e.key != key);
+                let opened = overlay
+                    .edits
+                    .iter()
+                    .position(|e| e.key == key)
+                    .map(|i| overlay.edits.remove(i).opened)
+                    .unwrap_or_else(tokio::time::Instant::now);
                 overlay.edits.push(ActiveEdit {
                     key,
+                    opened,
+                    role: None,
                     writer: Arc::downgrade(peer),
                     message: message.clone(),
                 });
@@ -547,7 +639,7 @@ impl Shared {
                 let n = p.edits.len();
                 p.edits.retain(|e| e.key != (peer.id, burst));
                 if p.edits.len() != n {
-                    let preview = p.project(live, &viewer, demand, sub);
+                    let preview = p.cached(live, &viewer);
                     changes.extend(p.update(preview).and_then(|c| Provisional::change(sub, c)));
                 }
                 if !p.edits.is_empty() {
@@ -2330,10 +2422,11 @@ impl Shared {
             return Ok(());
         }
         let access = membership.unwrap_or(Role::Sender);
-        if matches!(
-            request,
-            Request::Outcome(_) | Request::View(ClientMessage::Event(_), _)
-        ) {
+        // Branch receipts come from a private journal pinned by its open
+        // branch. Advancing ordinary retention would open another snapshot.
+        if matches!(request, Request::View(ClientMessage::Event(_), _))
+            || matches!(request, Request::Outcome(_)) && admission.branch_outcome.is_none()
+        {
             live.core.retain_outcomes(
                 crate::lifecycle::now() as i64,
                 self.policy.clock_lead_ms.unwrap_or(60_000),
@@ -3134,7 +3227,8 @@ impl Shared {
                     target: m.target,
                     event: m.client_event_id,
                 };
-                let state = live.lookup(key, peer)?;
+                let state =
+                    live.lookup(key, peer, admission.branch_outcome.map(|result| *result))?;
                 if matches!(state, crate::protocol::SettledState::Found(_)) {
                     let mut retries = peer.retries.lock().unwrap();
                     retries.insert(key);
@@ -3675,6 +3769,7 @@ impl Ingress {
 
 #[derive(Default)]
 pub(crate) struct Admission {
+    pub(super) branch_outcome: Option<Box<super::receipts::BranchOutcome>>,
     deferred: bool,
     _slot: Option<QueueSlot>,
     presented: Option<Presentation>,
@@ -4172,6 +4267,59 @@ mod tests {
         drop(held);
         assert_eq!(directory.park_idle(std::time::Duration::ZERO)?, 1);
         assert!(shared.read_metadata(&peer, &describe(3)).is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn branch_receipt_keeps_an_unsubscribed_space_resident() -> HostResult<()> {
+        use std::time::Duration;
+
+        let host = Deployment::new(SigningKey::from_seed(&[1; 32]), Default::default())?;
+        let (_lease, peer, _output) = connect(&host);
+        let root = tempfile::tempdir()?;
+        let directory = super::super::Directory::open(
+            root.path(),
+            super::super::CreationPolicy {
+                default: Some(1),
+                ..Default::default()
+            },
+        )?;
+        let (id, _) = create_space(&directory, &peer)?;
+        let pool = crate::http::lookup_pool()?;
+        let mut turn = directory.shared.turn(id).await;
+        turn.slot.wake(&directory.shared, id)?;
+        let live = turn.slot.live.as_mut().unwrap();
+        let base = live.core.store().read(|s| s.image_positions())?.batch;
+        let branch = live.core.branch(peer.session, base).unwrap();
+        let reader = live.core.store().reader()?;
+        drop(turn);
+
+        let (blocked, waiting) = tokio::sync::oneshot::channel();
+        let (paused, ready) = tokio::sync::oneshot::channel();
+        let (resume, wait) = std::sync::mpsc::channel();
+        let limit = Duration::from_secs(10);
+        let maintenance = std::thread::spawn(move || {
+            reader.pause_reads_for_test(
+                move || {
+                    let _ = blocked.send(());
+                },
+                || {
+                    paused.send(()).unwrap();
+                    wait.recv_timeout(limit).unwrap();
+                },
+            )
+        });
+        ready.await?;
+        let mut lookup =
+            Box::pin(directory.save_recorded(&pool, &peer, Some(branch), id, &[9; 32]));
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        tokio::time::timeout(limit, waiting).await??;
+        assert!(directory.shared.available(id).is_some());
+        assert_eq!(directory.park_idle(Duration::ZERO)?, 0);
+        resume.send(())?;
+        assert!(!lookup.await?);
+        maintenance.join().unwrap()?;
+        assert_eq!(directory.park_idle(Duration::ZERO)?, 1);
         Ok(())
     }
 

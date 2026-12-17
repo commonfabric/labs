@@ -549,7 +549,7 @@ impl Routing {
         let directory = state.directory.shared.clone();
         let peer = peer.clone();
         let mut request = request;
-        let Some(admission) = directory.admit(&peer, &mut request, true) else {
+        let Some(mut admission) = directory.admit(&peer, &mut request, true) else {
             return Ok(());
         };
         let prepare = matches!(
@@ -609,7 +609,17 @@ impl Routing {
         } else {
             request
         };
-        let turn = directory.route(&peer, &request).await;
+        let turn = if let Request::Outcome(query) = &request {
+            Some(
+                state
+                    .directory
+                    .outcome_turn(&state.lookups, &peer, query, &mut admission)
+                    .await
+                    .map_err(|_| Closing::Restart)?,
+            )
+        } else {
+            directory.route(&peer, &request).await
+        };
         let sessions = state.auth.sessions();
         state
             .lookup(move || {
@@ -984,6 +994,7 @@ impl Edits {
 }
 
 enum Lookup {
+    Outcome(Result<(), Closing>),
     Invocation(Result<Box<SignedLookup>, End>),
     Seal(Result<bool, BurstError>),
 }
@@ -1103,6 +1114,10 @@ async fn run(
                 }=> {
                     let Some((bytes, lookup)) = msg else {return Ok(())};
                     pending = None;
+                    if let Some(Lookup::Outcome(result)) = lookup {
+                        result?;
+                        continue;
+                    }
                     if bytes[5] == commonfabric_core_protocol::presence::PRESENT {
                         lease.live()?;
                         if let Some(relay) = &relay {
@@ -1132,7 +1147,7 @@ async fn run(
                             let Body::Seal{burst,..}=&seal.body else {return Err(End::Protocol)};
                             let slot = burst.burst_slot;
                             let result = match lookup {
-                                Some(Lookup::Invocation(_)) => return Err(End::Protocol),
+                                Some(Lookup::Invocation(_) | Lookup::Outcome(_)) => return Err(End::Protocol),
                                 Some(Lookup::Seal(result)) => {
                                     edits.sealing = None;
                                     if matches!(result, Ok(true)) {
@@ -1225,7 +1240,14 @@ async fn run(
                                 }
                                 _=>()
                             };
-                            Routing::dispatch(&peer, &state, lease.token, request, extensions).await?;
+                            let dispatch = Routing::dispatch(&peer, &state, lease.token, request, extensions);
+                            if bytes[5] == OUTCOME {
+                                pending = Some(maybe_done(Box::pin(async move {
+                                    (bytes, Lookup::Outcome(dispatch.await))
+                                }) as BoxFuture<'_, _>));
+                                continue;
+                            }
+                            dispatch.await?;
                             routing.peer.verified.invocation.lock().map_err(|_|Closing::Restart)?.take();
 
                             waiting = None;

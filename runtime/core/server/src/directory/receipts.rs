@@ -1,7 +1,11 @@
 //! The space writer records decisions in the same batch as their changes.
 //! Retry and outcome queries read those decisions without replaying a verb.
 
-use super::{Peer, create::Live};
+use super::{
+    Peer,
+    create::{Live, Turn},
+    routing::Admission,
+};
 use crate::{
     HostResult,
     exec_core::Retry,
@@ -14,10 +18,19 @@ use commonfabric_core_abi::space::{decode_evidence, read_arguments, space_verb};
 use commonfabric_core_address::{Address, Entity};
 use commonfabric_core_exec::space_instance::{
     AdminError, Call, Installation, Presentation, PrincipalId, SPACE_VERBS, SpaceVerbId, Subject,
-    branch_invocation, branch_save,
+    branch_installation_receipt, branch_invocation, branch_save,
 };
 use commonfabric_core_ir::{bundle::content_hash, identity::Id};
-use commonfabric_core_store::{events::EventTarget, history::Branch, schema::Value};
+use commonfabric_core_store::{
+    events::EventTarget,
+    history::{Branch, BranchEvent},
+    schema::Value,
+};
+
+pub(super) enum BranchOutcome {
+    Install(Option<Installation>),
+    Remove(u64, Option<call::Outcome>),
+}
 
 impl super::Directory {
     pub(crate) async fn branch_recorded(
@@ -78,16 +91,7 @@ impl super::Directory {
         target: Option<EventTarget>,
         event: &[u8],
     ) -> HostResult<bool> {
-        let mut turn = self.shared.turn(space).await;
-        if turn.slot.live.is_none() {
-            let shared = self.shared.clone();
-            turn = pool
-                .lookup(move || -> HostResult<_> {
-                    turn.slot.wake(&shared, space)?;
-                    Ok(turn)
-                })
-                .await??;
-        }
+        let turn = self.receipt_turn(pool, space).await?;
         let Some(live) = turn.slot.live.as_ref() else {
             return Ok(false);
         };
@@ -102,32 +106,145 @@ impl super::Directory {
             return Ok(false);
         }
         let remove = live.target(SpaceVerbId::Remove as u32);
-        let generation = live.generation;
-        // Maintenance can pause snapshot admission indefinitely. Release
-        // the writer before waiting for either the pool or the read lane.
-        drop(turn);
-        let readers = self.shared.readers(space).ok_or("Missing branch reader")?;
         let event = event.to_vec();
-        pool.lookup(move || -> HostResult<bool> {
-            let mut readers = readers.lock().unwrap();
-            let lane = readers
-                .as_mut()
-                .filter(|r| r.generation == generation)
-                .ok_or("Branch reader changed")?;
-            let events = lane.reader.read(|s| Branch::receipt_events(s, actor, id))?;
+        self.read_branch(pool, turn, actor, id, move |events| {
             Ok(match target {
-                None => branch_save(&events, actor, &event).is_some(),
+                None => branch_save(events, actor, &event).is_some(),
                 Some(target) => {
                     let target = if target == remove {
                         b"cf-space/remove".to_vec()
                     } else {
                         target.encode()
                     };
-                    branch_invocation(&events, actor, &target, &event).is_some()
+                    branch_invocation(events, actor, &target, &event).is_some()
                 }
             })
         })
+        .await
+    }
+
+    async fn receipt_turn(
+        &self,
+        pool: &crate::http::LookupPool,
+        space: super::SpaceId,
+    ) -> HostResult<Turn> {
+        let mut turn = self.shared.turn(space).await;
+        if turn.slot.live.is_none() {
+            let shared = self.shared.clone();
+            turn = pool
+                .lookup(move || -> HostResult<_> {
+                    turn.slot.wake(&shared, space)?;
+                    Ok(turn)
+                })
+                .await??;
+        }
+        Ok(turn)
+    }
+
+    async fn read_branch<T: Send + 'static>(
+        &self,
+        pool: &crate::http::LookupPool,
+        turn: Turn,
+        owner: PrincipalId,
+        id: u64,
+        read: impl FnOnce(&[BranchEvent]) -> HostResult<T> + Send + 'static,
+    ) -> HostResult<T> {
+        let space = turn.id;
+        let generation = turn
+            .slot
+            .live
+            .as_ref()
+            .ok_or("Missing branch space")?
+            .generation;
+        // The reader can wait through maintenance without holding the writer.
+        // Keep the space resident until the worker releases the lane, even
+        // if the requesting socket disconnects while the work is queued.
+        let lease = self.shared.lease(space);
+        drop(turn);
+        let readers = self.shared.readers(space).ok_or("Missing branch reader")?;
+        pool.lookup(move || {
+            let _lease = lease;
+            let mut readers = readers.lock().unwrap();
+            let lane = readers
+                .as_mut()
+                .filter(|r| r.generation == generation)
+                .ok_or("Branch reader changed")?;
+            let events = lane.reader.read(|s| Branch::receipt_events(s, owner, id))?;
+            drop(readers);
+            read(&events)
+        })
         .await?
+    }
+
+    /// Matches private journal targets before dispatch. Delivery checks the
+    /// current session, membership and branch admission under the next turn.
+    pub(crate) async fn outcome_turn(
+        &self,
+        pool: &crate::http::LookupPool,
+        peer: &Peer,
+        query: &commonfabric_core_abi::outcome_query::OutcomeQuery,
+        admission: &mut Admission,
+    ) -> HostResult<Turn> {
+        use commonfabric_core_protocol::outcome_query::{branch_target, installation_branch};
+        let space = query.space_id;
+        if !peer.verified.covers(&space) {
+            return Ok(self.shared.turn(space).await);
+        }
+        let turn = self.receipt_turn(pool, space).await?;
+        let Some(live) = turn.slot.live.as_ref().filter(|l| peer.access(l).is_some()) else {
+            return Ok(turn);
+        };
+        let actor = peer.session.principal;
+        let event = query.client_event_id;
+        let install = installation_branch(query.target);
+        let (owner, id) = if let Some(Some(id)) = install {
+            if !peer.verified.permits(super::views::LINEAGE.0, "save")
+                || peer.verified.bounded()
+                || !live.can_read_branch_receipt(peer, id)
+            {
+                return Ok(turn);
+            }
+            (actor, id)
+        } else {
+            let owner = if live.admits_branch_receipts(peer) {
+                actor
+            } else {
+                live.journal_owner()?
+            };
+            let target = EventMessage::target_for(live.instance, SpaceVerbId::Remove as u32, None);
+            let Some(id) = live
+                .core
+                .branch_ids(owner)
+                .map_err(|_| "Cannot list branches")?
+                .find(|&id| branch_target(target, id) == query.target)
+            else {
+                return Ok(turn);
+            };
+            (owner, id)
+        };
+        let generation = live.generation;
+        let result = self
+            .read_branch(pool, turn, owner, id, move |events| {
+                Ok(if install.is_some() {
+                    BranchOutcome::Install(branch_installation_receipt(events, actor, &event)?)
+                } else {
+                    BranchOutcome::Remove(
+                        id,
+                        branch_invocation(events, actor, b"cf-space/remove", &event).cloned(),
+                    )
+                })
+            })
+            .await?;
+        let turn = self.receipt_turn(pool, space).await?;
+        if turn
+            .slot
+            .live
+            .as_ref()
+            .is_some_and(|l| l.generation == generation)
+        {
+            admission.branch_outcome = Some(Box::new(result));
+        }
+        Ok(turn)
     }
 }
 
@@ -202,7 +319,12 @@ impl Live {
         Ok(())
     }
 
-    pub(super) fn lookup(&mut self, key: Retry, peer: &Peer) -> HostResult<SettledState> {
+    pub(super) fn lookup(
+        &mut self,
+        key: Retry,
+        peer: &Peer,
+        mut branch: Option<BranchOutcome>,
+    ) -> HostResult<SettledState> {
         let install = commonfabric_core_protocol::outcome_query::installation_branch(key.target);
         if (install.is_some() || key.target == content_hash(b"cf-save-v2\0"))
             && !peer.verified.bounded()
@@ -213,7 +335,10 @@ impl Live {
                 if !self.can_read_branch_receipt(peer, id) {
                     return Ok(self.undisclosed(key));
                 }
-                self.core.branch_installation(actor, id, &key.event)
+                match branch.take() {
+                    Some(BranchOutcome::Install(receipt)) => Ok(receipt),
+                    _ => return Ok(self.undisclosed(key)),
+                }
             } else {
                 self.core
                     .saved_receipt(actor, &key.event)
@@ -274,6 +399,14 @@ impl Live {
                 return Ok(SettledState::Found(receipt));
             }
         }
+        if let Some(BranchOutcome::Remove(id, Some(mut receipt))) = branch {
+            if !self.can_read_branch_receipt(peer, id) {
+                return Ok(self.undisclosed(key));
+            }
+            receipt.generation = self.generation;
+            self.space_observation(peer, SpaceVerbId::Remove as u32, &mut receipt)?;
+            return Ok(SettledState::Found(receipt));
+        }
         for handler in SPACE_VERBS.into_iter().map(|(_, v)| v as u32).chain(
             commonfabric_core_exec::space_instance::following::VERBS
                 .iter()
@@ -306,35 +439,6 @@ impl Live {
         let SettledState::NotRecorded { trimmed_before_ms } = state else {
             return Ok(state);
         };
-        // Remove is the only space verb admitted on a branch. Match its
-        // target before opening an image and its sender before reporting
-        // even an undisclosed outcome (CALL-20).
-        let remove = SpaceVerbId::Remove as u32;
-        let target = EventMessage::target_for(self.instance, remove, None);
-        let actor = peer.session.principal;
-        let admitted = self.admits_branch_receipts(peer);
-        let owner = if admitted {
-            actor
-        } else {
-            self.journal_owner()?
-        };
-        let mut branches = self
-            .core
-            .branch_ids(owner)
-            .map_err(|_| "Cannot list branches")?;
-        if let Some(id) = branches.find(|&id| {
-            commonfabric_core_protocol::outcome_query::branch_target(target, id) == key.target
-        }) && let Some(mut receipt) = self
-            .removal_receipt(owner, actor, id, &key.event)
-            .map_err(|_| "Cannot read branch receipt")?
-        {
-            if !admitted {
-                return Ok(self.undisclosed(key));
-            }
-            receipt.generation = self.generation;
-            self.space_observation(peer, remove, &mut receipt)?;
-            return Ok(SettledState::Found(receipt));
-        }
         if let Some(path) = super::restore::location(self.core.store().path())? {
             if self.generation > 0
                 && let Some((target, mut receipt)) = super::restore::restored_receipt(&path, key)?
