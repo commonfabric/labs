@@ -43,9 +43,9 @@ as "Creating or adopting it" says; any other such pointer is left as it is.
 
 An identity has one inbox, and Home's own program runs it. Home creates it, or
 adopts one of its own that a profile already advertises. An inbox Home did not
-make, such as one a loom daemon created, Home replaces with its own when it
-holds that inbox, when the deciding profile advertises it and it is usable, or
-both: it keeps reading each replaced inbox, and points every profile that
+make, such as one an older loom daemon created, Home replaces with its own when
+it holds that inbox, when the deciding profile advertises it and it is usable,
+or both: it keeps reading each replaced inbox, and points every profile that
 advertised one at its own. So the inbox senders deliver to keeps everything an
 offer says, whatever program the replaced one ran. A client such as a loom
 daemon makes no inbox of its own: it adopts the inbox the profile advertises,
@@ -212,13 +212,13 @@ nothing clears it.
 Home adopts or replaces again only when an ensure runs, which is at a runtime
 worker's first bring-up of Home, and again at the worker's next bring-up of
 Home if that ensure failed. So when a pointer moves away from the inbox Home
-holds, as when a daemon writes the pointer last or the owner points a profile
-elsewhere, Home goes on holding the earlier inbox while senders deliver to the
-new one, until the next runtime worker to start brings Home up. Nothing watches
+holds, as when the owner points a profile elsewhere, Home goes on holding the
+earlier inbox while senders deliver to the new one, until the next runtime
+worker to start brings Home up. Nothing watches
 the pointers in between. A loom daemon instead reads its profile's pointer
-again at intervals. A daemon that asks Home for the inbox, as "Requesting it"
-says, writes no pointer of its own, so the pointer moves this way only when
-the owner points a profile elsewhere.
+again at intervals. A loom daemon writes no pointer of its own, as "Requesting
+it" says, so the pointer moves this way only when the owner points a profile
+elsewhere.
 
 Home opens without waiting for the ensure, which reads every profile's pointer
 and loads inbox documents in other spaces. The ensure itself waits for Home's
