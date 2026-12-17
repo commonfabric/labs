@@ -194,7 +194,7 @@ impl Live {
         if depth >= 12 {
             return None;
         }
-        let mut current = self.execution().project_with(
+        let current = self.execution().project_with(
             peer.session.principal,
             Some(peer),
             instance,
@@ -203,6 +203,17 @@ impl Live {
             labels,
             None,
         )?;
+        self.compose_projection(peer, installed, skip, current, depth)
+    }
+
+    pub(super) fn compose_projection(
+        &self,
+        peer: &Peer,
+        installed: &InstancePlan,
+        skip: bool,
+        mut current: Projection,
+        depth: usize,
+    ) -> Option<Projection> {
         if installed.branch.is_some()
             || installed.plan.interface.requires.is_empty()
             || installed.ui.as_ref().is_some_and(Ui::configured)
@@ -210,7 +221,10 @@ impl Live {
             return Some(current);
         }
         let mut targets = BTreeMap::new();
-        for (key, row) in &current.world.rows {
+        for key in &current.handles {
+            let Some(row) = current.world.rows.get(key) else {
+                continue;
+            };
             for (&field, v) in &row.fields {
                 let ty = installed.plan.relations[&key.relation].fields[&field].ty.ty;
                 commonfabric_core_exec::instances::visit_handles(

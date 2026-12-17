@@ -68,20 +68,29 @@ fn a_browser_decodes_only_the_sorted_window() {
     let checked = std::env::var_os("CF_CHECK_LOADS").is_some();
     assert_eq!(records.len(), 12);
     for (size, requests) in [1_000, 10_000].into_iter().zip(records.chunks_exact(6)) {
-        for request in &requests[..4] {
+        for (tab, request) in requests[..4].iter().enumerate() {
             assert_eq!(request["request"], "subscribe");
-            assert_eq!(request["rows_decoded"], 20 + if checked { size } else { 0 });
+            assert_eq!(
+                request["rows_decoded"],
+                if checked {
+                    size + 20
+                } else if tab == 0 {
+                    20
+                } else {
+                    0
+                }
+            );
         }
-        // A configured append needs the global occurrence order across
-        // authors. Fan-out adds one window for each of the two principals.
-        // Promotion reads the appended row and the row being changed.
+        // The global occurrence order is promoted once into the shared
+        // image. The request readers decode one shared public window and
+        // a point read for the second event's update.
         // Checked publications compare a full load for every tab.
         for (request, writer) in requests[4..].iter().zip([size, size + 2]) {
             assert_eq!(request["request"], "event");
             let decoded = if checked {
                 2 * writer + 4 * (size + 1 + 20)
             } else {
-                writer + 40
+                20 + u64::from(writer != size)
             };
             assert_eq!(request["rows_decoded"], decoded);
         }

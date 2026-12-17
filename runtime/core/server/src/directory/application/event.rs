@@ -58,6 +58,36 @@ pub(super) enum Input<'a> {
 type Prefix = BTreeMap<(RelationKey, [u8; 32]), Row>;
 
 impl Live {
+    /// Installs the net row keys only after the sequencer has synced the batch.
+    pub(super) fn install_batch(
+        engine: &mut Option<super::super::engine::Engine>,
+        application: &mut super::Worker,
+        store: Store,
+        report: &BatchReport,
+    ) -> HostResult<Store> {
+        super::reads::SharedPage::advance(application.page.get_mut(), report);
+        application.changed = Some((
+            report.durable.batch,
+            report.changed.iter().map(|(_, id)| *id).collect(),
+        ));
+        let Some(queue) = engine.take() else {
+            if let Some(core) = application.space.get_mut() {
+                core.directory_committed(&store, report)?;
+            }
+            return Ok(store);
+        };
+        let delta = BatchReport {
+            durable: report.durable.clone(),
+            changed: report.changed.clone(),
+            ..Default::default()
+        };
+        let (queue, store, state) =
+            queue.committed(store, application.sequencing.state.take(), delta)?;
+        application.sequencing.state = state;
+        *engine = Some(queue);
+        Ok(store)
+    }
+
     /// Batch plain local row verbs. A retry, a guard, a derived read or
     /// another plane ends the prefix before the ordinary path handles it.
     pub(in crate::directory) fn application_group(
@@ -66,8 +96,7 @@ impl Live {
         settings: &CreationPolicy,
     ) -> HostResult<(Self, Vec<Outcome>, bool)> {
         let (first, head) = calls[0];
-        if self.engine.is_some()
-            || head.instance == self.instance
+        if head.instance == self.instance
             || first.engine
             || !first.direct()
             || !first.verified.covers(&self.core.space_id())
@@ -320,6 +349,12 @@ impl Live {
                 }
                 report => {
                     let report = report?;
+                    store = Self::install_batch(
+                        &mut self.engine,
+                        &mut self.application,
+                        store,
+                        &report,
+                    )?;
                     changed = !report.changed.is_empty();
                     if report.outcomes.len() != entries.len() {
                         return Err("Missing group receipt".into());
@@ -855,6 +890,12 @@ impl Live {
                             }
                             report => report?,
                         };
+                        let store = Self::install_batch(
+                            &mut self.engine,
+                            &mut self.application,
+                            store,
+                            &report,
+                        )?;
                         let Some((_, EventOutcome::Invocation { receipt, .. })) =
                             report.outcomes.into_iter().next()
                         else {
@@ -1290,6 +1331,7 @@ impl Execution<'_> {
     ) -> Result<Prepared, ReasonClass> {
         let plan = &installed.plan;
         let assets;
+        let checked;
         let verified = if installed.branch.is_none() && !plan.sub_plans.is_empty() {
             let core = self.core.ok_or(ReasonClass::Invalid)?;
             assets = self
@@ -1302,7 +1344,11 @@ impl Execution<'_> {
                 .installed
                 .verified()
         } else {
-            commonfabric_core_verify::verify_plan(plan).map_err(|_| ReasonClass::Invalid)?
+            checked = self
+                .application
+                .checked(installed)
+                .ok_or(ReasonClass::Invalid)?;
+            checked.verified()
         };
         let actor = PrincipalId(event.principal);
         let declined = |d| {
@@ -2932,7 +2978,7 @@ impl Live {
                         )
                     });
                 let mut store = self.core.into_store()?;
-                commit(
+                let report = commit(
                     &mut store,
                     &mut self.application.sequencing,
                     &self.application.effects,
@@ -2941,6 +2987,8 @@ impl Live {
                     prepared,
                     None,
                 )?;
+                let store =
+                    Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
                 self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
                 self.position = self
@@ -3008,7 +3056,6 @@ impl Live {
         replies: Vec<Response>,
     ) -> HostResult<Self> {
         for instance in publications {
-            self.retire_engine();
             self.publish_response(instance)?;
         }
         for reply in replies {
@@ -3052,12 +3099,15 @@ impl Live {
                     reply.queued,
                     &overlay.rule_firings,
                 )?;
-                self.core = SpaceInstance::open(outbox.into_store(), settings.sender_role)?;
+                let store = Self::install_batch(
+                    &mut self.engine,
+                    &mut self.application,
+                    outbox.into_store(),
+                    &report,
+                )?;
+                self.core = SpaceInstance::open(store, settings.sender_role)?;
                 settings.configure(&mut self.core);
-                if report.changed.is_empty() {
-                    self.advance_idle_engine(&report)?;
-                } else {
-                    self.retire_engine();
+                if !report.changed.is_empty() {
                     self.publish_response(reply.target.instance)?;
                     if staged {
                         self = self.drain_issues(None, settings)?.0;
@@ -3131,16 +3181,14 @@ impl Live {
                 None,
             )?;
             self.application.pending |= !report.outbox.is_empty();
+            let store =
+                Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
             self.core = SpaceInstance::open(store, settings.sender_role)?;
             settings.configure(&mut self.core);
-            if report.changed.is_empty() {
-                self.advance_idle_engine(&report)?;
-            }
             if staged {
                 self = self.drain_issues(None, settings)?.0;
             }
             if !report.changed.is_empty() {
-                self.retire_engine();
                 self.publish_response(reply.target.instance)?;
             }
         }

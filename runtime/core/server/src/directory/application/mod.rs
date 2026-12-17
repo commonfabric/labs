@@ -46,7 +46,7 @@ use commonfabric_core_store::{
     schema::RelationKey,
 };
 use commonfabric_core_verify::{InstalledPlan, VerifiedPlan};
-pub(super) use read::{Fanout, Read};
+pub(super) use read::{Fanout, Read, Released};
 use std::{cell::RefCell, collections::BTreeMap, sync::Arc};
 
 /// Occurrence flags are scoped to a single authenticated connection.
@@ -56,6 +56,11 @@ pub(super) type SessionColumns = BTreeMap<
 >;
 
 pub(super) struct Worker {
+    // The queue takes ownership of this core when its first session joins.
+    pub space: RefCell<Option<ExecSpaceCore>>,
+    page: RefCell<Option<reads::SharedPage>>,
+    // Only a contiguous row batch can carry a destination check forward.
+    changed: Option<(u64, std::collections::BTreeSet<[u8; 32]>)>,
     assets: RefCell<Option<crate::http::RetainedPlans>>,
     executable: RefCell<BTreeMap<PlanHash, Executable>>,
     mounts: RefCell<ui::Mounts>,
@@ -80,7 +85,7 @@ pub(super) struct Worker {
 /// has been in the space.
 #[derive(Default)]
 struct Sequencing {
-    state: Option<commonfabric_core_store::sequencer::SequencerState>,
+    pub(super) state: Option<commonfabric_core_store::sequencer::SequencerState>,
     /// The first free position among the rows one owner holds in a relation.
     /// A commit that does anything but append to the relation drops it.
     positions: BTreeMap<(RelationKey, [u8; 32]), u64>,
@@ -103,6 +108,10 @@ struct Executable {
 }
 
 impl Worker {
+    pub(super) fn clear_page(&mut self) {
+        self.page.get_mut().take();
+        self.changed = None;
+    }
     /// Keeps verification evidence with the immutable code for hot installations.
     /// The byte comparison also covers a replacement under a stale store key.
     pub(super) fn executable(
@@ -216,6 +225,9 @@ impl Worker {
         // needs no new ingress, and other writers may advance the bound.
         reservations(store)?;
         Ok(Self {
+            space: RefCell::new(Some(core)),
+            changed: None,
+            page: Default::default(),
             assets: Default::default(),
             executable: Default::default(),
             mounts: Default::default(),
@@ -250,6 +262,9 @@ struct MountedSearch {
 }
 
 struct Projection {
+    narrowed: bool,
+    pins: crate::exec_core::WindowTargets,
+    handles: Vec<commonfabric_core_exec::RowKey>,
     mounted: MountedSearch,
     search: Option<TextRead>,
     seeks: BTreeMap<(RelationId, SearchIndexId), Vec<u32>>,
@@ -417,9 +432,7 @@ impl Live {
         self.composed(peer, instance, installed, skip, LabelDictionary::new(), 0)
     }
 
-    /// Projects the instance for a request that reads the relations `named`.
-    /// With `None`, and for an instance that composes others, the projection
-    /// loads every relation.
+    /// Limits the consumer before resolving the handles selected by its view.
     fn projection_of(
         &self,
         peer: &Peer,
@@ -428,11 +441,7 @@ impl Live {
         skip: bool,
         named: Option<reads::Named>,
     ) -> Option<Projection> {
-        let named = reads::local(&installed.plan, named);
-        if named.is_none() {
-            return self.projection(peer, instance, installed, skip);
-        }
-        self.execution().project_with(
+        let current = self.execution().project_with(
             peer.session.principal,
             Some(peer),
             instance,
@@ -440,7 +449,8 @@ impl Live {
             skip,
             LabelDictionary::new(),
             named,
-        )
+        )?;
+        self.compose_projection(peer, installed, skip, current, 0)
     }
 }
 
@@ -519,7 +529,42 @@ impl Execution<'_> {
                 scope != Scope::PerSession && id == owner(instance, principal, scope)
             }
         };
-        let mut collect = |key: RelationKey, row: commonfabric_core_store::binding::Row| {
+        // Only the independent load oracle and historical replay read a full
+        // relation from the snapshot. Live reads share the sequenced root.
+        let relation_rows = |snapshot: &commonfabric_core_store::binding::Snapshot<'_>,
+                             key: RelationKey|
+         -> commonfabric_core_store::binding::Result<
+            Vec<commonfabric_core_store::image::Row>,
+        > {
+            let Some(live) = self.live.filter(|_| !read::check_loads()) else {
+                return Ok(snapshot
+                    .scan_relation(key)?
+                    .into_iter()
+                    .map(Into::into)
+                    .collect());
+            };
+            let root = live
+                .with_space_engine(|engine| {
+                    engine.directory_root(live.core.store(), plan, key.relation, &head)
+                })
+                .map_err(|_| {
+                    commonfabric_core_store::binding::Error::Format("Cannot load directory image")
+                })?;
+            let source =
+                root.relation(key)
+                    .ok_or(commonfabric_core_store::binding::Error::Format(
+                        "Missing directory relation",
+                    ))?;
+            source
+                .slots()
+                .map(|slot| {
+                    source.unindexed_row(slot).ok_or(
+                        commonfabric_core_store::binding::Error::Format("Unreadable directory row"),
+                    )
+                })
+                .collect()
+        };
+        let mut collect = |key: RelationKey, row: commonfabric_core_store::image::Row| {
             let scope = plan.relations[&key.relation].scope;
             let marker = plan
                 .rules
@@ -543,7 +588,7 @@ impl Execution<'_> {
             {
                 rows.push(ConfirmedRow {
                     relation: key.relation,
-                    row: row.into(),
+                    row,
                 });
             }
         };
@@ -589,7 +634,9 @@ impl Execution<'_> {
                 commonfabric_core_store::history::Branch::open(core.store(), actor, view.branch_id)
                     .ok()?;
             if installed.ui.is_some() {
-                context::public_base(&branch, core.store(), plan, &mut base, &mut collect)?;
+                context::public_base(&branch, core.store(), plan, &mut base, |k, r| {
+                    collect(k, r.into())
+                })?;
             }
             let mut keys = base
                 .iter()
@@ -598,7 +645,7 @@ impl Execution<'_> {
             if installed.ui.is_some() {
                 contextual = context::resolve(&branch, actor, installed, &store, base)?;
                 for (&(key, _), row) in &contextual {
-                    collect(key, row.clone());
+                    collect(key, row.clone().into());
                 }
             }
             keys.extend(image.candidates.iter().filter_map(|&(owner, number, id)| {
@@ -617,7 +664,7 @@ impl Execution<'_> {
             let clearance = crate::describe::clearance_at(actor, &store, time);
             for (key, id) in keys {
                 if let Some(row) = branch.get(core.store(), actor, &clearance, key, &id).ok()? {
-                    collect(key, row.clone());
+                    collect(key, row.clone().into());
                 }
             }
             let bindings = core
@@ -671,7 +718,19 @@ impl Execution<'_> {
                 .read(|snapshot| {
                     let id = Id::from_bytes(instance);
                     let mut bindings = if let Some(child) = snapshot.instance(id)? {
-                        snapshot.authenticated_bindings(child)?
+                        let bindings = snapshot.authenticated_bindings(child)?;
+                        if let Some(live) = self.live {
+                            live.with_space_engine(|engine| {
+                                engine.track_directory_instance(child, &bindings);
+                                Ok(())
+                            })
+                            .map_err(|_| {
+                                commonfabric_core_store::binding::Error::Format(
+                                    "Missing space engine",
+                                )
+                            })?;
+                        }
+                        bindings
                     } else {
                         snapshot.bindings(id)?
                     };
@@ -747,7 +806,7 @@ impl Execution<'_> {
                                 && collection.is_none()
                                 && let Some(row) = snapshot.get(key, request.row.id.as_bytes())?
                             {
-                                collect(key, row);
+                                collect(key, row.into());
                             }
                             continue;
                         }
@@ -769,7 +828,7 @@ impl Execution<'_> {
                                     .is_none_or(|end| end >= time as i64)
                                 {
                                     if site.scan_only {
-                                        for row in snapshot.scan_relation(key)? {
+                                        for row in relation_rows(snapshot, key)? {
                                             collect(key, row);
                                         }
                                     }
@@ -777,7 +836,7 @@ impl Execution<'_> {
                                 } else {
                                     // An unpublished site or uncollected expiry cannot
                                     // supply the live statistics for this snapshot.
-                                    for row in snapshot.scan_relation(key)? {
+                                    for row in relation_rows(snapshot, key)? {
                                         collect(key, row);
                                     }
                                 }
@@ -830,7 +889,7 @@ impl Execution<'_> {
                                     append_positions.insert(relation, position);
                                     continue;
                                 }
-                                for row in snapshot.scan_relation(key)? {
+                                for row in relation_rows(snapshot, key)? {
                                     collect(key, row);
                                 }
                                 continue;
@@ -840,7 +899,7 @@ impl Execution<'_> {
                             pending_windows.push((key, window.clone()));
                             continue;
                         }
-                        for mut row in snapshot.scan_relation(key)? {
+                        for mut row in relation_rows(snapshot, key)? {
                             if let Some(source) = collection {
                                 if row.owner != source {
                                     continue;
@@ -861,31 +920,6 @@ impl Execution<'_> {
                 },
             )
         };
-        if !configured && installed.branch.is_none() && !plan.interface.field_scopes.is_empty() {
-            reader
-                .read(|s| compose::flags(s, plan, &principal, &mut rows))
-                .ok()?;
-            if let Some(peer) = peer {
-                let flags = peer.columns.lock().ok()?;
-                for row in &mut rows {
-                    for (field, scope) in &plan.interface.field_scopes {
-                        if *scope == Scope::PerSession
-                            && row.relation == field.relation
-                            && let Some(value) = flags.get(&(
-                                self.core?.space_id(),
-                                instance,
-                                installed.hash,
-                                row.row.id,
-                                field.clone(),
-                            ))
-                        {
-                            row.row.fields.insert(field.field.0, value.value.clone());
-                            row.row.field_labels.insert(field.field.0, value.label);
-                        }
-                    }
-                }
-            }
-        }
         let mut policy = BrowserPolicy {
             viewer_role: self.core.and_then(|c| c.role(actor)),
             instance,
@@ -1111,7 +1145,7 @@ impl Execution<'_> {
                 .read(|snapshot| {
                     if configured {
                         if let Some(prefix) = prefix
-                            && let Some(found) = reads::configured_window(
+                            && let Some(found) = self.application.public_page(
                                 snapshot,
                                 key,
                                 &window,
@@ -1119,15 +1153,15 @@ impl Execution<'_> {
                                 &prefix,
                             )?
                         {
-                            return Ok(Some(found));
+                            return Ok(Some(found.into_iter().map(Into::into).collect()));
                         }
-                        return snapshot.scan_relation(key).map(Some);
+                        return relation_rows(snapshot, key).map(Some);
                     }
                     if !viewer.projection_admitted(snapshot, key, &instance)? {
                         // A grant outside this space requires actor clearance only
                         // if Home supplies a fallback. Let the full load decide.
                         if viewer.has_read_grant && viewer.grant.is_none() {
-                            return snapshot.scan_relation(key).map(Some);
+                            return relation_rows(snapshot, key).map(Some);
                         }
                         return Ok(None);
                     }
@@ -1152,7 +1186,7 @@ impl Execution<'_> {
                                 grouped_labels.push((relation, id));
                             }
                         }
-                        return Ok(Some(found));
+                        return Ok(Some(found.into_iter().map(Into::into).collect()));
                     }
                     // Strict scans observe every live row's existence.
                     // The owner index carries exactly that label. Let the
@@ -1164,21 +1198,61 @@ impl Execution<'_> {
                         withheld_membership.push((relation, class));
                         return Ok(Some(vec![]));
                     }
-                    snapshot.scan_relation(key).map(Some)
+                    relation_rows(snapshot, key).map(Some)
                 })
                 .ok()??;
             rows.extend(
                 selected
                     .into_iter()
                     .filter(|row| (configured || row.owner == instance) && row.partition == 0)
-                    .map(|row| ConfirmedRow {
-                        relation,
-                        row: row.into(),
-                    }),
+                    .map(|row| ConfirmedRow { relation, row }),
             );
+        }
+        if !configured && installed.branch.is_none() && !plan.interface.field_scopes.is_empty() {
+            reader
+                .read(|s| compose::flags(s, plan, &principal, &mut rows))
+                .ok()?;
+            if let Some(peer) = peer {
+                let flags = peer.columns.lock().ok()?;
+                for row in &mut rows {
+                    for (field, scope) in &plan.interface.field_scopes {
+                        if *scope == Scope::PerSession
+                            && row.relation == field.relation
+                            && let Some(value) = flags.get(&(
+                                self.core?.space_id(),
+                                instance,
+                                installed.hash,
+                                row.row.id,
+                                field.clone(),
+                            ))
+                        {
+                            row.row.fields.insert(field.field.0, value.value.clone());
+                            row.row.field_labels.insert(field.field.0, value.label);
+                        }
+                    }
+                }
+            }
         }
         let local = if installed.branch.is_some() && installed.ui.is_some() && skip {
             ui::local_rows(plan, &policy, &rows)
+        } else if installed.branch.is_none() && skip && configured && installed.ui.is_some() {
+            // Pin candidates before materialization consumes the page. Only
+            // a fully released row may enter the recipient's prediction set.
+            rows.iter()
+                .filter(|entry| {
+                    let row = &entry.row;
+                    loaded
+                        .as_ref()
+                        .is_some_and(|load| load.windows.contains_key(&entry.relation))
+                        && row.partition == 0
+                        && row.labels == Default::default()
+                        && row.field_labels.is_empty()
+                        && row.reference_labels.is_empty()
+                        && !row.fields.values().any(inputs::has_reference)
+                        && reads::local_fields(plan, entry.relation)
+                })
+                .cloned()
+                .collect()
         } else {
             vec![]
         };
@@ -1193,7 +1267,37 @@ impl Execution<'_> {
             let shape = reads::resolved_class(&store, id)?;
             classes.insert(id, labels.intern(ui::portable(shape)?).ok()?);
         }
+        let mut handles = Vec::new();
+        let mut pins = BTreeMap::new();
         for row in &rows {
+            // Class validation already visits the loaded rows. Record only
+            // candidates for typed edge resolution on this same pass.
+            let indexed = loaded
+                .as_ref()
+                .is_some_and(|load| load.windows.contains_key(&row.relation));
+            if indexed || !configured && !plan.interface.requires.is_empty() {
+                let targets = crate::exec_core::targets(&row.row.fields);
+                if !targets.is_empty() {
+                    if indexed {
+                        pins.insert(
+                            (
+                                RelationKey {
+                                    lineage: plan.header.lineage,
+                                    relation: row.relation,
+                                },
+                                row.row.id,
+                            ),
+                            targets,
+                        );
+                    }
+                    if !configured && !plan.interface.requires.is_empty() {
+                        handles.push(commonfabric_core_exec::RowKey {
+                            relation: row.relation,
+                            id: Id::from_bytes(row.row.id),
+                        });
+                    }
+                }
+            }
             let row = &row.row;
             for &id in row
                 .field_labels
@@ -1458,6 +1562,9 @@ impl Execution<'_> {
             };
         }
         Some(Projection {
+            narrowed: loaded.is_some(),
+            pins,
+            handles,
             mounted,
             search: pending_search.map(|(query, site)| TextRead {
                 query,

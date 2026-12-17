@@ -483,12 +483,14 @@ impl Live {
         let (row, _) = self.visible_instance(peer, Id::from_bytes(id), None)?;
         let bytes = self.core.executable_bytes(row.plan).ok()??;
         let decoded;
+        let retained;
         let plan = if let Some(plan) = self
             .engine
             .as_ref()
             .and_then(|engine| engine.plan(row.plan, &bytes))
         {
-            plan
+            retained = plan;
+            &*retained
         } else {
             decoded = self
                 .application

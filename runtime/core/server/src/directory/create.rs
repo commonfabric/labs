@@ -273,6 +273,7 @@ impl SpaceSlot {
         &mut self,
         idle_after: Duration,
         catalog: &Catalog,
+        homes: &crate::exec_core::roots::Homes,
         id: SpaceId,
     ) -> HostResult<bool> {
         if let Some(live) = &mut self.live
@@ -283,6 +284,12 @@ impl SpaceSlot {
         {
             if !live.consumers.is_empty() {
                 catalog.replace_follows(id, &super::follow::index(live)?)?;
+            }
+            if matches!(self.record,Registration::Active{owner,..} if owner==id)
+                && let Some(head) =
+                    live.with_space_engine(|engine| Ok(engine.head_reader().load()))?
+            {
+                head.park_home(homes);
             }
             self.readers.lock().unwrap().take();
             if !self.live.take().unwrap().park()? {
@@ -543,6 +550,7 @@ pub(crate) struct Shared {
     #[cfg(test)]
     pub(super) collected: tokio::sync::Notify,
     pub(super) homes: crate::exec_core::roots::Homes,
+    pub(super) heads: crate::exec_core::HeadTable,
     pub(super) watchers: Mutex<super::routing::Watchers>,
     pub(super) authority: std::sync::RwLock<()>,
     effects: Registries,
@@ -699,6 +707,7 @@ impl Directory {
             #[cfg(test)]
             collected: Default::default(),
             homes: Default::default(),
+            heads: Default::default(),
             watchers: Default::default(),
             authority: Default::default(),
             effects,
@@ -1118,7 +1127,7 @@ impl Shared {
             let Some(mut turn) = self.lease(id).try_turn() else {
                 continue;
             };
-            match turn.slot.park_idle(idle, &self.catalog, id) {
+            match turn.slot.park_idle(idle, &self.catalog, &self.homes, id) {
                 Ok(false) => continue,
                 Ok(true) => parked += 1,
                 Err(error) => {
@@ -1135,6 +1144,7 @@ impl Shared {
             });
             !targets.is_empty()
         });
+        self.heads.retain(|id| registry.slots.contains_key(id));
         self.homes
             .retain(|id| registry.slots.contains_key(id) || watchers.contains_key(id));
         let second = crate::lifecycle::now() / 1000;
@@ -1149,6 +1159,10 @@ impl Shared {
     /// Never wait for another writer while holding the consumer's turn.
     pub(super) fn load_home(&self, id: SpaceId) -> HostResult<()> {
         if self.homes.get(id).is_none() {
+            // A resident Home with no designation is a published miss.
+            if self.heads.get(id).is_some() {
+                return Ok(());
+            }
             let Some(mut turn) = self.lease(id).try_turn() else {
                 return Err("Home writer busy".into());
             };
@@ -1163,8 +1177,9 @@ impl Shared {
     }
 
     fn prepare_live(&self, id: SpaceId, live: &Live, home: bool) -> HostResult<()> {
+        live.attach_head(self)?;
         if home {
-            self.homes.load(&live.core, id)?;
+            live.with_space_engine(|engine| engine.directory_home(&live.core, &self.homes))?;
         }
         self.ingress
             .lock()

@@ -997,7 +997,11 @@ impl Shared {
         if home && write {
             if let Some(live) = slot.live.as_ref() {
                 if live.engine.is_none() {
-                    self.homes.load(&live.core, id)?;
+                    live.with_space_engine(|engine| {
+                        engine.directory_home(&live.core, &self.homes)
+                    })?;
+                } else if let Some(engine) = &live.engine {
+                    engine.mount_home(id);
                 }
             } else {
                 self.homes.remove(id);
@@ -1067,8 +1071,8 @@ impl Shared {
         }
     }
 
-    // Acquire all known writers in space order before refreshing. Additional
-    // sources discovered during projection still use nonblocking acquisition.
+    // Home projections pin the published cut. Only a deferred instance
+    // projection supplies additional source reservations for a retry.
     fn refresh_sources(
         self: &Arc<Self>,
         id: SpaceId,
@@ -1077,7 +1081,7 @@ impl Shared {
     ) {
         let directory = self.clone();
         self.tasks.spawn(async move {
-            spaces.extend([id, home]);
+            spaces.insert(id);
             let mut turns = BTreeMap::new();
             for space in spaces {
                 let turn = tokio::select! {
@@ -1870,7 +1874,7 @@ impl Shared {
                             return Err(error);
                         }
                         if m.handler == 27 {
-                            live.retire_engine();
+                            live.retire_engine()?;
                         }
                         if m.handler <= 24 {
                             self.following.changed(id);
@@ -2032,7 +2036,7 @@ impl Shared {
                     )
                     && branch.is_none()
                 {
-                    live.retire_engine();
+                    live.retire_engine()?;
                 }
                 if committed
                     && changed
@@ -2126,9 +2130,6 @@ impl Shared {
                         client_event_id: m.client_event_id.clone(),
                         kind,
                     };
-                    if changed && branch.is_none() {
-                        live.retire_engine();
-                    }
                     live.publish(
                         peer,
                         Some(event),
@@ -2237,7 +2238,7 @@ impl Live {
 
     pub(super) fn publication_changed(&mut self, installed: bool) -> HostResult<()> {
         if installed {
-            self.retire_engine();
+            self.retire_engine()?;
         }
         self.release(
             None,
@@ -2294,6 +2295,7 @@ impl Live {
         if changed {
             let mut subscribers = std::mem::take(&mut self.subscribers);
             let mut fanout = super::application::Fanout::default();
+            let mut pending = Vec::new();
             let mut publish = |subscriber: &mut Subscriber, outcome: Option<EventOutcome>| {
                 let Some(peer) = subscriber.peer.upgrade() else {
                     return false;
@@ -2302,6 +2304,10 @@ impl Live {
                 let mut batch = frame();
                 let mut ended = Vec::new();
                 let mut policies = Vec::new();
+                // Preserve atomic multi-demand frames and enqueue each author
+                // before starting the independent recipient checks.
+                let background =
+                    (outcome.is_none() && subscriber.demands.len() == 1).then_some(&peer);
                 subscriber.demands.retain(|&sub, demand| {
                     if branch.is_some() && branch != demand.branch {
                         return true;
@@ -2361,9 +2367,17 @@ impl Live {
                     let tables = &mut batch.dictionaries;
                     let before = (tables.plans.len(),tables.identifiers.len(),tables.labels.len());
                     let released = if let Some(mut read) = demand.application.take() {
-                        let result = read.release_with(self,&peer,demand,sub,tables,true,Some(&mut fanout));
+                        use super::application::Released;
+                        let result = read.release_with(self,&peer,demand,sub,tables,true,Some(&mut fanout),background);
                         demand.application = Some(read);
-                        result
+                        match result {
+                            Some(Released::Pending(job)) => {
+                                pending.push((peer.clone(),sub,job));
+                                return true;
+                            }
+                            Some(Released::Ready(bytes)) => Some(bytes),
+                            None => None,
+                        }
                     } else {
                         demand.release(self,&peer,sub,tables,true)
                     };
@@ -2418,6 +2432,41 @@ impl Live {
                 }
             }
             subscribers.retain(|_, subscriber| publish(subscriber, None));
+            for (peer, sub, job) in pending {
+                let subscriber = subscribers.get_mut(&peer.id).expect("retained subscriber");
+                let demand = subscriber.demands.get_mut(&sub).expect("pending demand");
+                let mut batch = frame();
+                let mut ended = Vec::new();
+                let mut policies = Vec::new();
+                if let Some(delta) = job.finish(
+                    demand.application.as_mut().expect("browser"),
+                    &mut batch.dictionaries,
+                ) {
+                    policies.push(0..batch.dictionaries.identifiers.len());
+                    batch.deltas.push(SubscriptionDelta {
+                        sub_id: sub,
+                        request_id: None,
+                        positions: demand.positions(self.positions_for(&peer, demand.branch)),
+                        delta,
+                    });
+                } else {
+                    ended.push((sub, demand.request));
+                    subscriber.demands.remove(&sub);
+                }
+                let mut subs = peer.subs.lock().expect("session subscriptions");
+                if !ended.is_empty() {
+                    subs.remove(&sub);
+                }
+                if self
+                    .send_batch(&peer, batch, &ended, &policies, Some(subscriber))
+                    .is_err()
+                {
+                    peer.closed.cancel();
+                }
+                if subscriber.demands.is_empty() {
+                    subscribers.remove(&peer.id);
+                }
+            }
             subscribers.extend(retained);
             self.subscribers = subscribers;
         }

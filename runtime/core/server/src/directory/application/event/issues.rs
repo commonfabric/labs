@@ -374,10 +374,15 @@ impl Live {
                     self.application.pending |= !report.outbox.is_empty();
                     fired |= success && !report.changed.is_empty();
                     changed |= !report.changed.is_empty();
+                    let mut store = Self::install_batch(
+                        &mut self.engine,
+                        &mut self.application,
+                        store,
+                        &report,
+                    )?;
                     self.application.replenish(&mut store)?;
                     self.core = SpaceInstance::open(store, settings.sender_role)?;
                     settings.configure(&mut self.core);
-                    self.retire_engine();
                 }
             }
             if !fired {
@@ -604,10 +609,10 @@ impl Live {
             prepared,
             None,
         )?;
+        let store = Self::install_batch(&mut self.engine, &mut self.application, store, &report)?;
         self.core = SpaceInstance::open(store, settings.sender_role)?;
         settings.configure(&mut self.core);
         if !report.changed.is_empty() {
-            self.retire_engine();
             self.publish_response(target.instance)?;
         }
         Ok(self)

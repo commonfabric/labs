@@ -10,6 +10,7 @@ pub(crate) use editor::Cursor;
 pub use engine::{
     HeadReader, LoadedInstance, PublishedExport, PublishedSpaceHead, SpaceEngine, Target,
 };
+pub(crate) use engine::{HeadTable, WindowLease, WindowTargets, targets};
 pub(crate) mod diagnostics;
 mod dispatch;
 use diagnostics::{Failure, report};
@@ -147,6 +148,7 @@ struct Peer {
 
 /// One installed instance per lineage, with independent session release history.
 pub struct BrowserBindings {
+    directory_image: Option<MemoryImage>,
     links: Option<Arc<dyn LinkResolver>>,
     publication: engine::Publication,
     roots: roots::Roots,
@@ -384,6 +386,7 @@ impl BrowserBindings {
             admission: Arc::new(std::sync::RwLock::new(assets.clone())),
             assets,
             seed,
+            directory_image: None,
             links: None,
             publication: Default::default(),
             roots: Default::default(),
@@ -428,6 +431,7 @@ impl BrowserBindings {
                 Ok(())
             })?;
             if !seeds.is_empty() {
+                self.directory_image = None;
                 labels.write(store, |tx| {
                     for ((relation, _), row) in seeds {
                         tx.upsert_row(relation, &row)?;
@@ -1865,11 +1869,7 @@ impl BrowserBindings {
 
 impl Bindings for BrowserBindings {
     fn replace_assets(&mut self, assets: Arc<PlanAssets>) {
-        let handles = self
-            .publication
-            .dependencies
-            .get_mut()
-            .expect("handle table");
+        let mut handles = self.publication.dependencies.lock().expect("handle table");
         for id in std::mem::take(&mut self.publication.instances).into_keys() {
             handles.replace(engine::Owner::Instance(id), Default::default());
         }
@@ -1994,7 +1994,18 @@ impl Bindings for BrowserBindings {
             commonfabric_core_exec::space_instance::PublishedRoles::load(store.members())
                 .ok_or("Unavailable role snapshot")?;
         self.publication.position = LabelStore::open(store)?.position();
-        let mut image = world::load(store)?;
+        let mut image = match self.directory_image.take() {
+            Some(image)
+                if image.sequenced().positions() == &store.read(|s| s.image_positions())? =>
+            {
+                image
+            }
+            _ => {
+                self.publication.dependencies = Default::default();
+                self.publication.instances.clear();
+                world::load(store)?
+            }
+        };
         if self.root_required() {
             self.prepare_exports(store, &mut image)?;
             self.publish_roots(store, &LabelStore::open(store)?, image.sequenced(), None)?;

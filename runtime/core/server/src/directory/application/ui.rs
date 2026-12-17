@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::{
-    directory::views::Demand,
     exec_core::install,
     protocol::{Dictionaries, ServerMessage, SubscribeMessage},
 };
@@ -418,6 +417,282 @@ impl Mounts {
     }
 }
 
+#[derive(Default)]
+struct Addresses(BTreeMap<[u8; 32], String>);
+
+impl crate::exec_core::LinkResolver for Addresses {
+    fn inside(&self, _: crate::session::ActingSession, id: [u8; 32]) -> Option<String> {
+        self.0.get(&id).cloned()
+    }
+
+    fn outside(&self, url: &str) -> bool {
+        outside_url(url)
+    }
+}
+
+#[derive(PartialEq)]
+struct Authority {
+    peer: [u8; 32],
+    generation: u64,
+    role: commonfabric_core_store::schema::Role,
+    position: commonfabric_core_kernel::MemoPosition,
+    time: u64,
+}
+
+/// Destinations belong to one checked subscription. Never reuse a foreign
+/// destination, a denial, or a lookup across a gap in the row reports.
+#[derive(Default)]
+pub(super) struct Destinations {
+    window: crate::exec_core::LinkWindow,
+    authority: Option<Authority>,
+    batch: u64,
+    addresses: Addresses,
+    handles: BTreeSet<[u8; 32]>,
+}
+
+impl Destinations {
+    // Resolve direct links to the current page in one reader snapshot.
+    // A different installation, an alias, or an ambiguous target goes
+    // through the general address resolver.
+    fn page_addresses(
+        live: &Live,
+        peer: &Peer,
+        installed: &InstancePlan,
+        authority: &Authority,
+        batch: u64,
+        cached: impl Fn(&[u8; 32]) -> bool,
+    ) -> Option<Addresses> {
+        use commonfabric_core_address::{Address, Entity};
+        use commonfabric_core_ir::identity::{Cause, Partition, mint};
+        use commonfabric_core_store::instances::mint_instance;
+        let page = live.application.page.borrow();
+        let (key, rows) = page.as_ref()?.current(authority.generation, batch)?;
+        let plan = &installed.plan;
+        if !authority.role.can_read()
+            || !installed.ui.as_ref()?.configured()
+            || key.lineage != plan.header.lineage
+            || plan.relations.get(&key.relation)?.scope != Scope::PerSpace
+        {
+            return None;
+        }
+        let store = live.core.store();
+        let space = live.core.space_id();
+        let actor = peer.session.principal;
+        let roles = commonfabric_core_exec::roles::SpaceRoles::new(store.members());
+        let resolver = crate::resolve::Resolver {
+            verified: Some(&peer.verified),
+            authority: &peer.authority,
+            space,
+            actor,
+            roles: &roles,
+        };
+        let access = crate::exec_core::RowAccess {
+            actor,
+            role: authority.role,
+            authority: Some(&peer.verified),
+        };
+        let configured = install::configured(store, key.lineage).ok()??;
+        if configured.plan != installed.hash
+            || !resolver
+                .active_owner(store, *configured.id.as_bytes())
+                .ok()?
+        {
+            return None;
+        }
+        let mut owners = BTreeSet::new();
+        let mut addresses = Addresses::default();
+        live.reader
+            .borrow_mut()
+            .read(|s| {
+                if s.instance_plans(key.lineage)? != [installed.hash] {
+                    return Ok(());
+                }
+                let Ok(mut labels) = LabelStore::load(s) else {
+                    return Ok(());
+                };
+                let prior = s
+                    .relations()
+                    .into_iter()
+                    .take_while(|k| *k != key)
+                    .map(|k| {
+                        let identity = &live.application.identity;
+                        let owner = mint_instance(identity, 0, SiteId(k.lineage.0), 0);
+                        let mut site = k.lineage.0;
+                        site[..4].copy_from_slice(&k.relation.0.to_le_bytes());
+                        (
+                            k,
+                            mint(
+                                identity,
+                                &Cause::State {
+                                    owner,
+                                    site: SiteId(site),
+                                    partition: Partition::Space,
+                                },
+                            ),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                'row: for row in rows {
+                    let id = Id::from_bytes(row.id);
+                    if cached(&row.id)
+                        || row.partition != 0
+                        || row.id == live.instance
+                        || s.instance(id)?.is_some()
+                        || s.external_instance(id)?.is_some()
+                    {
+                        continue;
+                    }
+                    for (other, alias) in &prior {
+                        if id == *alias || s.get(*other, &row.id)?.is_some() {
+                            continue 'row;
+                        }
+                    }
+                    if !owners.contains(&row.owner) {
+                        if s.instance(Id::from_bytes(row.owner))?.is_some()
+                            || !resolver.active_owner(store, row.owner).unwrap_or(false)
+                        {
+                            continue;
+                        }
+                        owners.insert(row.owner);
+                    }
+                    if access
+                        .effective(s, &mut labels, key, row, plan, None)
+                        .is_some()
+                        && let Ok(address) = Address::new(
+                            peer.authority.clone(),
+                            Some(did(&space)),
+                            Some(Entity::Row(row.id)),
+                            vec![],
+                        )
+                    {
+                        addresses.0.insert(row.id, address.to_string());
+                    }
+                }
+                Ok(())
+            })
+            .ok()?;
+        Some(addresses)
+    }
+
+    pub(super) fn release(
+        &mut self,
+        live: &Live,
+        peer: &Peer,
+        installed: &InstancePlan,
+        policy: &BrowserPolicy,
+        image: &mut views::Image,
+        dependencies: &mut BTreeSet<[u8; 32]>,
+    ) -> Option<()> {
+        let plan = &installed.plan;
+        if !plan
+            .templates
+            .values()
+            .flat_map(|t| t.holes.values())
+            .any(|h| matches!(h.sink, SinkClass::InsideLink | SinkClass::OutsideLink))
+        {
+            return Some(());
+        }
+        if installed.branch.is_some() || !peer.direct() {
+            *self = Self::default();
+            live.release_links(peer, plan, image, dependencies);
+            return Some(());
+        }
+        let position = live
+            .reader
+            .borrow_mut()
+            .read(|s| s.image_positions())
+            .ok()?;
+        let authority = Authority {
+            peer: peer.id,
+            generation: position.generation,
+            role: peer.access(live)?,
+            position: policy.position,
+            time: policy.time,
+        };
+        let dirty = live.application.changed.as_ref().filter(|(batch, _)| {
+            *batch == position.batch && self.batch.checked_add(1) == Some(*batch)
+        });
+        let reuse = self.authority.as_ref() == Some(&authority)
+            && (dirty.is_some() || position.batch == self.batch);
+        let cached = |id: &[u8; 32]| {
+            reuse
+                && dirty.is_none_or(|(_, keys)| !keys.contains(id))
+                && self.addresses.0.contains_key(id)
+        };
+        let mut handles = BTreeSet::new();
+        let mut prepared = None;
+        let mut next = Addresses::default();
+        let mut local = true;
+        for ((view, _), output) in image.iter() {
+            for hole in plan
+                .templates
+                .values()
+                .filter(|t| t.view == *view)
+                .flat_map(|t| t.holes.values())
+                .filter(|h| h.sink == SinkClass::InsideLink)
+            {
+                for row in &output.rows {
+                    let Some(Value::Ref(id)) =
+                        row.fields.get(&hole.field.0).and_then(|f| f.value.as_ref())
+                    else {
+                        continue;
+                    };
+                    dependencies.insert(*id);
+                    if !handles.insert(*id) {
+                        continue;
+                    }
+                    if cached(id) {
+                        next.0.insert(*id, self.addresses.0[id].clone());
+                        continue;
+                    }
+                    let page = prepared.get_or_insert_with(|| {
+                        Self::page_addresses(
+                            live,
+                            peer,
+                            installed,
+                            &authority,
+                            position.batch,
+                            cached,
+                        )
+                        .unwrap_or_default()
+                    });
+                    if let Some(address) = page.0.get(id) {
+                        next.0.insert(*id, address.clone());
+                        continue;
+                    }
+                    let mut targets = BTreeSet::new();
+                    if let Some(address) = live.link_address(peer, *id, &mut targets) {
+                        next.0.insert(*id, address);
+                    }
+                    local &= targets.len() == 1;
+                    dependencies.extend(targets);
+                }
+            }
+        }
+        // Entering and leaving rows do not invalidate retained rows. A
+        // changed resolution of an existing handle can change identical
+        // raw output, including a previously withheld destination.
+        if !reuse
+            || handles
+                .intersection(&self.handles)
+                .any(|id| next.0.get(id) != self.addresses.0.get(id))
+        {
+            self.window = Default::default();
+        }
+        self.handles = handles;
+        let actor = crate::session::ActingSession {
+            id: crate::session::SessionId(u64::from_le_bytes(peer.id[..8].try_into().ok()?)),
+            principal: peer.session.principal,
+        };
+        self.window
+            .release(plan, actor, Some(&next), image, &mut Default::default());
+        self.batch = position.batch;
+        self.authority = local.then_some(authority);
+        self.addresses = next;
+        Some(())
+    }
+}
+
 pub(super) struct Browser {
     session_inputs: BTreeSet<[u8; 32]>,
     pub(super) paint: Option<Vec<u8>>,
@@ -479,6 +754,7 @@ impl Browser {
         assets: Option<&crate::http::PlanAssets>,
         request: &BrowserSubscription,
         mut projection: Projection,
+        destinations: &RefCell<Destinations>,
         dependencies: &mut BTreeSet<[u8; 32]>,
         failure: &mut Option<(ReadFailure, bool)>,
         scan: &mut Option<super::TextRead>,
@@ -550,7 +826,19 @@ impl Browser {
         check(eval, request, display, &image, labels)
             .inspect_err(|&cause| *failure = Some((ReadFailure { cause, bound: None }, false)))
             .ok()?;
-        live.release_links(peer, plan, &mut image, dependencies);
+        if read::check_loads() && !projection.narrowed {
+            // The reference read must not inherit cached destination decisions.
+            live.release_links(peer, plan, &mut image, dependencies);
+        } else {
+            destinations.borrow_mut().release(
+                live,
+                peer,
+                installed,
+                policy,
+                &mut image,
+                dependencies,
+            )?;
+        }
         if !saved.is_empty() {
             for ((view, _), output) in &mut image {
                 // Conditional regions share the enclosing view's columns.
@@ -593,7 +881,29 @@ impl Browser {
             policy
                 .inputs
                 .retain(|_, field| plan.relations[&field.relation].scope == Scope::PerSession);
-            vec![]
+            // A mapped window can rename columns. Keep the storage key
+            // only when the checked row released every stored value.
+            let mut candidates = projection
+                .local
+                .into_iter()
+                .map(|entry| (entry.row.id, entry))
+                .collect::<BTreeMap<_, _>>();
+            let mut confirmed = Vec::new();
+            for output in image.values() {
+                for shown in &output.rows {
+                    if let Some(entry) = candidates.remove(shown.id.as_bytes())
+                        && !entry.row.fields.is_empty()
+                        && entry
+                            .row
+                            .fields
+                            .values()
+                            .all(|v| shown.fields.values().any(|f| f.value.as_ref() == Some(v)))
+                    {
+                        confirmed.push(entry);
+                    }
+                }
+            }
+            confirmed
         };
 
         let mut used = policy.bindings.values().copied().collect::<BTreeSet<_>>();
@@ -610,6 +920,7 @@ impl Browser {
             .map(|id| Some((id, portable(projection.classes.class_shape(id)?)?)))
             .collect::<Option<Vec<_>>>()?;
         Some(read::Rendered {
+            pins: projection.pins,
             policy,
             classes,
             positions,
@@ -623,9 +934,9 @@ impl Browser {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn release(
         &mut self,
-        live: &Live,
+        live: Option<&Live>,
         peer: &Peer,
-        demand: &Demand,
+        request_id: u32,
         tables: &mut Dictionaries,
         recipient: &mut Recipient,
         installed: &InstancePlan,
@@ -680,7 +991,7 @@ impl Browser {
                 settlements: vec![],
                 deltas: vec![client::ConfirmedDelta {
                     subscription: sub,
-                    request_id: changed.then_some(demand.request),
+                    request_id: changed.then_some(request_id),
                     window: changed.then(|| window.clone()),
                     policy: Some(policy.clone()),
                     space_position: positions.space,
@@ -746,7 +1057,7 @@ impl Browser {
             }
             let first = client::First {
                 sequence: 1,
-                request_id: demand.request,
+                request_id,
                 policy: policy.clone(),
                 session: session.clone(),
                 subscription: request,
@@ -799,6 +1110,7 @@ impl Browser {
         self.providers
             .retain(|key, _| rendered.providers.contains_key(key));
         for (&key, &hash) in &rendered.providers {
+            let live = live?;
             let mut mounts = live.application.mounts.borrow_mut();
             let state = mounts.get(peer, 0, key, hash).unwrap_or_default();
             mounts

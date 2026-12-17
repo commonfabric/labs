@@ -91,9 +91,9 @@ fn a_session_field_needs_a_join_before_windowing() {
 }
 
 #[test]
-fn an_import_can_read_other_instances() {
+fn an_import_preserves_the_consumers_declared_read_set() {
     let mut plan = fixture();
-    assert!(local(&plan, verb(&plan)).is_some());
+    let before = verb(&plan).unwrap();
     plan.interface.requires.insert(
         InterfaceId(0),
         MinimumInterface {
@@ -104,7 +104,7 @@ fn an_import_can_read_other_instances() {
             allow_skip: false,
         },
     );
-    assert!(local(&plan, verb(&plan)).is_none());
+    assert_eq!(verb(&plan).unwrap().relations, before.relations);
 }
 
 #[test]

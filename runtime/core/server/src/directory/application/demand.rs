@@ -397,7 +397,12 @@ impl Live {
                 let report = requests.fire(&mut outbox, &check, queued)?;
                 self.application.pending |= !report.outbox.is_empty();
                 changed = !report.changed.is_empty();
-                store = outbox.into_store();
+                store = Self::install_batch(
+                    &mut self.engine,
+                    &mut self.application,
+                    outbox.into_store(),
+                    &report,
+                )?;
             }
         }
         self.application.replenish(&mut store)?;
